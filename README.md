@@ -97,6 +97,7 @@ cswap auto --model Fable             # also switch when the Fable weekly limit i
 cswap auto --strategy weekly-first   # spend the soonest-expiring weekly quota first
 cswap auto --once                    # single check-and-switch, for cron/scripts
 cswap auto --dry-run                 # log what it would do, never switch
+cswap auto --tui                     # run the loop inside the dashboard's auto-switch screen
 ```
 
 <details>
