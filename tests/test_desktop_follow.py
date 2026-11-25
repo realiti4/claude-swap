@@ -154,6 +154,15 @@ def test_task_runs_windowless_and_every_minute(monkeypatch):
     cmd = calls[0]
     assert cmd[cmd.index("/SC") + 1] == "MINUTE" and cmd[cmd.index("/MO") + 1] == "1"
     assert "desktop-follow --ensure" in cmd[cmd.index("/TR") + 1]
+    settings = calls[1][-1]
+    assert "DisallowStartIfOnBatteries = $false" in settings and "StopIfGoingOnBatteries = $false" in settings
+
+
+def test_a_task_that_cannot_run_on_battery_is_still_installed(monkeypatch, capsys):
+    monkeypatch.setattr(df.sys, "platform", "win32")
+    monkeypatch.setattr(df.subprocess, "run", lambda cmd, **kw: type("R", (), {"returncode": int(cmd[0] == "powershell")})())
+    df.install_task()
+    assert "could not be set to run on battery" in capsys.readouterr().out
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows process flags")

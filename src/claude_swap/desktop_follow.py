@@ -347,6 +347,29 @@ def install_task() -> None:
     )
     if result.returncode != 0:
         raise ClaudeSwitchError(f"could not create the scheduled task: {result.stderr.strip() or result.stdout.strip()}")
+    allow_task_on_battery()
+
+
+def allow_task_on_battery() -> None:
+    """A task made by schtasks does not run on battery, and has no flag to say otherwise: the proxy
+    would go unhealed and stored tokens unrenewed on an unplugged laptop. A failure here is printed
+    and leaves the task as it is."""
+    script = (
+        f"$t = Get-ScheduledTask -TaskName '{TASK_NAME}' -ErrorAction Stop; "
+        "$t.Settings.DisallowStartIfOnBatteries = $false; "
+        "$t.Settings.StopIfGoingOnBatteries = $false; "
+        "Set-ScheduledTask -InputObject $t -ErrorAction Stop | Out-Null"
+    )
+    try:
+        result = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
+            capture_output=True, text=True, check=False, timeout=60,
+        )
+        failed = result.returncode != 0
+    except (OSError, subprocess.SubprocessError):
+        failed = True
+    if failed:
+        print("Warning: the scheduled task could not be set to run on battery.")
 
 
 def remove_task() -> None:
