@@ -165,6 +165,10 @@ const kindW = (q, k) => k === 'o' ? q.o * W.output : k === 'i' ? q.i * W.input :
 const kindRaw = (q, k) => k === 'o' ? q.o : k === 'i' ? q.i : k === 'r' ? q.r : q.c5 + q.c1;
 const fmt = n => n >= 1e9 ? (n / 1e9).toFixed(1) + 'B' : n >= 1e6 ? (n / 1e6).toFixed(n >= 1e7 ? 0 : 1) + 'M' : n >= 1e3 ? (n / 1e3).toFixed(n >= 1e5 ? 0 : 1) + 'K' : String(Math.round(n));
 const pc = n => (Math.round(n * 10) / 10) + '%';
+// Math.min(...list) throws "Maximum call stack size exceeded" from about 120,000 values, and the whole
+// request list is far longer than that over a month: loop instead.
+const minOf = (list, f) => { let m = Infinity; for (const x of list) { const v = f(x); if (v < m) m = v; } return m; };
+const maxOf = (list, f) => { let m = -Infinity; for (const x of list) { const v = f(x); if (v > m) m = v; } return m; };
 const two = n => String(n).padStart(2, '0');
 const dayKey = t => { const d = new Date(t); return d.getFullYear() + '-' + two(d.getMonth() + 1) + '-' + two(d.getDate()); };
 const stamp = t => { const d = new Date(t); return dayKey(t).slice(5) + ' ' + two(d.getHours()) + ':' + two(d.getMinutes()); };
@@ -306,8 +310,8 @@ function lineChart(host, series, o) {
   if (!all.length) return empty(host, o.empty);
   const w = Math.max(host.clientWidth, 320), hgt = 260, m = { l: 44, r: 128, t: 12, b: 28 };
   const sv = svg(host, w, hgt);
-  const x0 = o.zeroX ? 0 : Math.min(...all.map(p => p[0])), x1 = Math.max(...all.map(p => p[0]), x0 + 1);
-  const yMax = o.yMax || niceMax(Math.max(...all.map(p => p[1])) * 1.05);
+  const x0 = o.zeroX ? 0 : minOf(all, p => p[0]), x1 = Math.max(maxOf(all, p => p[0]), x0 + 1);
+  const yMax = o.yMax || niceMax(maxOf(all, p => p[1]) * 1.05);
   const X = x => m.l + (x - x0) / (x1 - x0) * (w - m.l - m.r), Y = y => hgt - m.b - y / yMax * (hgt - m.t - m.b);
   for (let i = 0; i <= 4; i++) {
     const v = yMax * i / 4;
@@ -372,10 +376,10 @@ function daily(host, lg, V) {
   const t0 = cutoff();
   const reqs = D.requests.filter(r => r.a && r.t >= t0);
   if (!reqs.length) return empty(host, 'No requests in this range yet.');
-  const days = []; const lo = Math.min(...reqs.map(r => r.t)), hi = D.generated;
+  const days = []; const lo = minOf(reqs, r => r.t), hi = D.generated;
   for (let t = new Date(lo).setHours(0, 0, 0, 0); t <= hi; t += 864e5) days.push(dayKey(t));
   const per = V.map(v => { const m = new Map(days.map(d => [d, { o: 0, c: 0, i: 0, r: 0, ro: 0, rc: 0, ri: 0, rr: 0, n: 0 }])); for (const q of v.R) { const e = m.get(dayKey(q.t)); if (!e) continue; e.n++; for (const k of ['o', 'c', 'i', 'r']) { e[k] += kindW(q, k); e['r' + k] += kindRaw(q, k); } } return m; });
-  const peak = niceMax(Math.max(1, ...per.flatMap(m => [...m.values()].map(e => e.o + e.c + e.i + e.r))) * 1.02);
+  const peak = niceMax(Math.max(1, maxOf(per.flatMap(m => [...m.values()]), e => e.o + e.c + e.i + e.r)) * 1.02);
   const cols = host.clientWidth >= 640 ? Math.min(2, V.length) : 1, cellW = (host.clientWidth - 16 * (cols - 1)) / cols;
   host.replaceChildren();
   V.forEach((v, vi) => {

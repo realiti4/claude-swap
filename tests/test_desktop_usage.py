@@ -149,3 +149,11 @@ def test_the_ledgers_session_and_request_class_reach_the_report():
     assert (reqs[1].session, reqs[1].klass) == ("", "")
     data = data_script(du.build_report(reqs, {}))
     assert '"c":"subagent"' in data and '"c":"main"' in data
+
+
+def test_the_page_never_spreads_the_request_list_into_min_or_max():
+    # Math.min(...list) throws "Maximum call stack size exceeded" from about 120,000 values, which a
+    # month of requests passes: the page then drew nothing but its placeholders.
+    page = render()
+    assert "Math.min(...reqs" not in page and "Math.min(...all" not in page and "Math.max(...all" not in page
+    assert "const minOf" in page and "const maxOf" in page
