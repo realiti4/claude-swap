@@ -54,7 +54,9 @@ what keeps it from opening one. Only the macOS build was read for this.
 
 One sign-in runs at a time. The scratch directory has a fixed path, which
 fixes the name of its Keychain item, so a run that died half-way is cleaned
-up by the next one.
+up by the next one. A sign-in does not start until both are gone: the
+read-back takes the Keychain item before the credential file, so an item
+left by an earlier sign-in could be returned as this one's login.
 
 This module must not import ``switcher``.
 """
@@ -166,11 +168,12 @@ def run(
         )
     scratch = scratch_dir(backup_dir)
     try:
-        _remove_scratch(scratch)
-        if scratch.exists():
+        if not _remove_scratch(scratch):
             raise SignInError(
-                f"Could not clear the sign-in directory {scratch}. Remove it "
-                "and retry."
+                "Could not clear what an earlier sign-in left behind: the "
+                f"directory {scratch} or, on macOS, its Keychain item. A "
+                "locked or busy Keychain is the usual cause. Retry, and "
+                "remove the directory if it is still there."
             )
         scratch.mkdir(mode=0o700, parents=True)
         try:
@@ -225,7 +228,11 @@ def _read_sign_in(scratch: Path) -> SignIn:
     )
 
 
-def _remove_scratch(scratch: Path) -> None:
-    """Delete the scratch directory and its Keychain item, if either exists."""
-    delete_macos_keychain_entry(scratch)
+def _remove_scratch(scratch: Path) -> bool:
+    """Delete the scratch directory and its Keychain item, if either exists.
+
+    ``False`` when one of them may still be there.
+    """
+    item_gone = delete_macos_keychain_entry(scratch)
     shutil.rmtree(scratch, ignore_errors=True)
+    return item_gone and not scratch.exists()

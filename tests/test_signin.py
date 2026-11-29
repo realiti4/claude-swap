@@ -234,6 +234,18 @@ def test_what_a_dead_run_left_behind_is_cleared_before_the_next_one(
     assert result.email == "b@example.com"
 
 
+def test_a_keychain_item_that_cannot_be_cleared_stops_the_sign_in(
+    monkeypatch, backup
+):
+    claude = FakeClaude()
+    monkeypatch.setattr(signin, "delete_macos_keychain_entry", lambda d: False)
+
+    with pytest.raises(SignInError, match="earlier sign-in"):
+        _run(monkeypatch, backup, claude)
+
+    assert claude.calls == 0
+
+
 @pytest.mark.skipif(sys.platform != "darwin", reason="the Keychain is macOS-only")
 def test_the_scratch_keychain_item_is_read_and_then_deleted(
     monkeypatch, backup, block_real_keychain
@@ -249,3 +261,26 @@ def test_the_scratch_keychain_item_is_read_and_then_deleted(
 
     assert result.credentials == CREDS
     assert not block_real_keychain.item_exists(service, account)
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="the Keychain is macOS-only")
+def test_an_earlier_sign_ins_keychain_item_is_never_read_back(
+    monkeypatch, backup, block_real_keychain
+):
+    """The item an earlier sign-in left cannot be deleted. The read-back
+    takes the item before the credential file, so the sign-in does not
+    start."""
+    service = keychain_service_name(signin.scratch_dir(backup))
+    account = macos_keychain.keychain_account_name()
+    block_real_keychain.set_password(service, account, "another account's login")
+
+    def busy(*args, **kwargs):
+        raise macos_keychain.KeychainError("busy")
+
+    monkeypatch.setattr(macos_keychain, "delete_password", busy)
+    claude = FakeClaude()
+
+    with pytest.raises(SignInError, match="earlier sign-in"):
+        _run(monkeypatch, backup, claude)
+
+    assert claude.calls == 0
