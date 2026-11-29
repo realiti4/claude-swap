@@ -8305,191 +8305,11 @@ class ClaudeAccountSwitcher:
             # back-up-current step: it would either write account-None-*
             # backups or (force) poison the stored backup with stale creds.
             if force_activate or current_identity is None or current_account is None:
-                # Account left: None on a fresh machine (no live account at
-                # all); an unnumbered ref for an unmanaged live account (slot
-                # unknown to cswap); a numbered ref when --force ran with a
-                # managed live login.
-                if current_identity is None:
-                    from_ref = None
-                elif current_account is None:
-                    from_ref = account_ref(None, current_identity[0])
-                else:
-                    from_ref = account_ref(int(current_account), current_identity[0])
-                target_creds = self._read_target_credentials(
-                    target_account, target_email
+                return self._activate_stored_login(
+                    data, target_account, current_identity, current_account,
+                    force_activate=force_activate, emit_output=emit_output,
+                    warnings_out=warnings_out,
                 )
-                target_config = self._read_account_config(target_account, target_email)
-                if not target_config:
-                    raise SwitchError(
-                        f"Account-{target_account} has no stored config backup. "
-                        f"Re-add with: cswap --add-account --slot {target_account}"
-                    )
-                try:
-                    target_config_data = json.loads(target_config)
-                except json.JSONDecodeError as exc:
-                    raise SwitchError(f"Invalid backup config: {exc}")
-                target_oauth = target_config_data.get("oauthAccount")
-                if not target_oauth:
-                    raise SwitchError("Invalid oauthAccount in backup")
-
-                # Snapshot live state so a mid-operation failure can be
-                # undone, config identity or not: a wiped or half-written
-                # ~/.claude.json can orphan a live credential whose
-                # machine-shared MCP state must still reach the composer
-                # below (#135) — and the rollback, should activation fail
-                # partway. Fail fast when the snapshot is unreadable (None:
-                # the credentials file exists but could not be read) rather
-                # than overwrite state that has no safety copy; "" means
-                # absent in every backend and composes/restores nothing.
-                rollback_config_text: str | None = None
-                rollback_creds: str | None = self._read_credentials()
-                if rollback_creds is None:
-                    raise CredentialReadError(
-                        "Cannot snapshot live credentials before activation"
-                    )
-                if current_identity is None:
-                    # Fresh machine: normalize "" so the stash, composer, and
-                    # rollback all see "nothing to preserve".
-                    rollback_creds = rollback_creds or None
-                if config_path.exists():
-                    try:
-                        rollback_config_text = config_path.read_text(
-                            encoding="utf-8"
-                        )
-                    except OSError as e:
-                        raise ConfigError(
-                            f"Cannot snapshot live config before activation: {e}"
-                        )
-
-                # Invariant II (issue #117): this path skips the backup step,
-                # so the live credential it replaces would otherwise have no
-                # surviving copy — stash it first. For an unmanaged or
-                # config-orphaned live login the stash is the only copy
-                # anywhere; for --force it guards against the "stale" live
-                # login actually being the fresher generation. A failed stash
-                # aborts, except under --force where the user explicitly
-                # asked for the overwrite.
-                if rollback_creds and rollback_creds != target_creds:
-                    try:
-                        self._stash_live_credential(
-                            rollback_creds,
-                            "displaced-live-login",
-                            current_account or "unmanaged",
-                            None,
-                        )
-                    except Exception as e:
-                        if not force_activate:
-                            raise SwitchError(
-                                "Could not preserve the live credential before "
-                                f"activation (safety-copy write failed: {e}); "
-                                "aborting rather than destroying it"
-                            )
-                        msg = (
-                            "Could not preserve the replaced live credential "
-                            f"(safety-copy write failed: {e}) — proceeding "
-                            "because --force explicitly rewrites the live login."
-                        )
-                        if emit_output:
-                            warning(msg)
-                        else:
-                            warnings_out.append(msg)
-
-                creds_written = False
-                config_written = False
-                try:
-                    self._write_credentials(
-                        self._prepare_credentials_for_activation(
-                            target_creds, rollback_creds
-                        )
-                    )
-                    creds_written = True
-
-                    # Mirror the normal switch path: preserve existing local
-                    # settings/projects when ~/.claude.json already exists, only
-                    # swapping in oauthAccount. Fall back to the full imported
-                    # config when no usable local config exists.
-                    # `_read_json` answers None for ABSENT and for TORN alike,
-                    # so a torn ~/.claude.json fell to the else branch and the
-                    # 1-key backup config was written over the user's whole
-                    # file — measured through the public `switch_to`:
-                    # `switched: True` returned with `projects`, `mcpServers`
-                    # and `userID` gone.
-                    #
-                    # Back it up before replacing it, rather than refusing.
-                    # Upstream REPLACES a malformed config here on purpose
-                    # (`test_clean_switch_fallback_when_local_config_malformed`
-                    # — a machine being seeded by import, where the leftover
-                    # file is noise), and nothing in scope separates that from
-                    # a working install whose config just tore: measured, both
-                    # reach this line with `current_account` set and
-                    # `_get_current_account()` None. So keep upstream's
-                    # behaviour and stop it being LOSSY: the bytes survive next
-                    # to the config, named, and the switch still lands.
-                    existing_config = (
-                        self._read_json(config_path) if config_path.exists() else None
-                    )
-                    if existing_config is not None:
-                        # `is not None`, not truthiness. A VALID but empty `{}`
-                        # is readable and loses nothing by being spliced; the
-                        # falsy form sent it down the salvage branch and told
-                        # the user it "could not be parsed", which is the same
-                        # ""-vs-None conflation this branch exists to separate.
-                        existing_config["oauthAccount"] = target_oauth
-                        self._write_json(config_path, existing_config)
-                    else:
-                        if config_path.exists():
-                            salvage = self._salvage_unreadable(
-                                config_path, emit_output, warnings_out
-                            )
-                            del salvage
-                        self._write_json(config_path, target_config_data)
-                    config_written = True
-
-                    data["activeAccountNumber"] = int(target_account)
-                    data["lastUpdated"] = get_timestamp()
-                    self._write_json(self.sequence_file, data)
-                except Exception:
-                    if config_written and rollback_config_text is not None:
-                        try:
-                            # By rename, never in place: a running Claude Code
-                            # watches ~/.claude.json, and a truncate-then-write
-                            # shows it an empty file (#419).
-                            atomic_write_text(config_path, rollback_config_text)
-                        except Exception as e:
-                            self._logger.error(
-                                f"Failed to rollback config: {e}"
-                            )
-                    if creds_written and rollback_creds is not None:
-                        try:
-                            self._write_credentials(rollback_creds)
-                        except Exception as e:
-                            self._logger.error(
-                                f"Failed to rollback credentials: {e}"
-                            )
-                    raise
-
-                if force_activate and current_identity is not None:
-                    self._logger.info(
-                        f"Activated account {target_account} "
-                        "(forced, backup of current login skipped)"
-                    )
-                else:
-                    self._logger.info(
-                        f"Activated account {target_account} (no prior live account)"
-                    )
-                if emit_output:
-                    print(
-                        f"{accent('Activated')} Account-{target_account} ({target_email})"
-                    )
-                    print()
-                    self._print_switch_followup()
-                    print()
-                self._replan_new_active(
-                    target_account,
-                    target_email,
-                    data["accounts"][target_account].get("organizationUuid", ""),
-                )
-                return {"from": from_ref, "to": to_ref, "warnings": warnings_out}
 
             current_email, _ = current_identity
             from_ref = account_ref(int(current_account), current_email)
@@ -8795,6 +8615,218 @@ class ClaudeAccountSwitcher:
             except Exception as e:
                 self._logger.warning(f"Post-switch usage display failed: {e!r}")
                 print(dimmed("  (usage display unavailable — run `cswap --list` to retry)"))
+            print()
+            self._print_switch_followup()
+            print()
+        self._replan_new_active(
+            target_account,
+            target_email,
+            data["accounts"][target_account].get("organizationUuid", ""),
+        )
+        return {"from": from_ref, "to": to_ref, "warnings": warnings_out}
+
+    def _activate_stored_login(
+        self,
+        data: dict,
+        target_account: str,
+        current_identity: tuple[str, str] | None,
+        current_account: str | None,
+        *,
+        force_activate: bool,
+        emit_output: bool,
+        warnings_out: list[str],
+    ) -> dict:
+        """Write a slot's stored login over the live one, without first
+        backing the live one up into a slot.
+
+        The direct activation of ``_perform_switch``, which says when it is
+        taken. The caller holds cswap's lock and Claude Code's credential and
+        config locks, and passes what it read under them: the roster, the
+        live identity and the slot that identity has, if any. The live
+        credential this replaces is kept in a safety copy, and a failure
+        part-way restores the live store.
+
+        Returns what ``_perform_switch`` returns.
+        """
+        target_email = data["accounts"][target_account]["email"]
+        to_ref = account_ref(int(target_account), target_email)
+        config_path = self._get_claude_config_path()
+        # Account left: None on a fresh machine (no live account at
+        # all); an unnumbered ref for an unmanaged live account (slot
+        # unknown to cswap); a numbered ref when --force ran with a
+        # managed live login.
+        if current_identity is None:
+            from_ref = None
+        elif current_account is None:
+            from_ref = account_ref(None, current_identity[0])
+        else:
+            from_ref = account_ref(int(current_account), current_identity[0])
+        target_creds = self._read_target_credentials(
+            target_account, target_email
+        )
+        target_config = self._read_account_config(target_account, target_email)
+        if not target_config:
+            raise SwitchError(
+                f"Account-{target_account} has no stored config backup. "
+                f"Re-add with: cswap --add-account --slot {target_account}"
+            )
+        try:
+            target_config_data = json.loads(target_config)
+        except json.JSONDecodeError as exc:
+            raise SwitchError(f"Invalid backup config: {exc}")
+        target_oauth = target_config_data.get("oauthAccount")
+        if not target_oauth:
+            raise SwitchError("Invalid oauthAccount in backup")
+
+        # Snapshot live state so a mid-operation failure can be
+        # undone, config identity or not: a wiped or half-written
+        # ~/.claude.json can orphan a live credential whose
+        # machine-shared MCP state must still reach the composer
+        # below (#135) — and the rollback, should activation fail
+        # partway. Fail fast when the snapshot is unreadable (None:
+        # the credentials file exists but could not be read) rather
+        # than overwrite state that has no safety copy; "" means
+        # absent in every backend and composes/restores nothing.
+        rollback_config_text: str | None = None
+        rollback_creds: str | None = self._read_credentials()
+        if rollback_creds is None:
+            raise CredentialReadError(
+                "Cannot snapshot live credentials before activation"
+            )
+        if current_identity is None:
+            # Fresh machine: normalize "" so the stash, composer, and
+            # rollback all see "nothing to preserve".
+            rollback_creds = rollback_creds or None
+        if config_path.exists():
+            try:
+                rollback_config_text = config_path.read_text(
+                    encoding="utf-8"
+                )
+            except OSError as e:
+                raise ConfigError(
+                    f"Cannot snapshot live config before activation: {e}"
+                )
+
+        # Invariant II (issue #117): this path skips the backup step,
+        # so the live credential it replaces would otherwise have no
+        # surviving copy — stash it first. For an unmanaged or
+        # config-orphaned live login the stash is the only copy
+        # anywhere; for --force it guards against the "stale" live
+        # login actually being the fresher generation. A failed stash
+        # aborts, except under --force where the user explicitly
+        # asked for the overwrite.
+        if rollback_creds and rollback_creds != target_creds:
+            try:
+                self._stash_live_credential(
+                    rollback_creds,
+                    "displaced-live-login",
+                    current_account or "unmanaged",
+                    None,
+                )
+            except Exception as e:
+                if not force_activate:
+                    raise SwitchError(
+                        "Could not preserve the live credential before "
+                        f"activation (safety-copy write failed: {e}); "
+                        "aborting rather than destroying it"
+                    )
+                msg = (
+                    "Could not preserve the replaced live credential "
+                    f"(safety-copy write failed: {e}) — proceeding "
+                    "because --force explicitly rewrites the live login."
+                )
+                if emit_output:
+                    warning(msg)
+                else:
+                    warnings_out.append(msg)
+
+        creds_written = False
+        config_written = False
+        try:
+            self._write_credentials(
+                self._prepare_credentials_for_activation(
+                    target_creds, rollback_creds
+                )
+            )
+            creds_written = True
+
+            # Mirror the normal switch path: preserve existing local
+            # settings/projects when ~/.claude.json already exists, only
+            # swapping in oauthAccount. Fall back to the full imported
+            # config when no usable local config exists.
+            # `_read_json` answers None for ABSENT and for TORN alike,
+            # so a torn ~/.claude.json fell to the else branch and the
+            # 1-key backup config was written over the user's whole
+            # file — measured through the public `switch_to`:
+            # `switched: True` returned with `projects`, `mcpServers`
+            # and `userID` gone.
+            #
+            # Back it up before replacing it, rather than refusing.
+            # Upstream REPLACES a malformed config here on purpose
+            # (`test_clean_switch_fallback_when_local_config_malformed`
+            # — a machine being seeded by import, where the leftover
+            # file is noise), and nothing in scope separates that from
+            # a working install whose config just tore: measured, both
+            # reach this line with `current_account` set and
+            # `_get_current_account()` None. So keep upstream's
+            # behaviour and stop it being LOSSY: the bytes survive next
+            # to the config, named, and the switch still lands.
+            existing_config = (
+                self._read_json(config_path) if config_path.exists() else None
+            )
+            if existing_config is not None:
+                # `is not None`, not truthiness. A VALID but empty `{}`
+                # is readable and loses nothing by being spliced; the
+                # falsy form sent it down the salvage branch and told
+                # the user it "could not be parsed", which is the same
+                # ""-vs-None conflation this branch exists to separate.
+                existing_config["oauthAccount"] = target_oauth
+                self._write_json(config_path, existing_config)
+            else:
+                if config_path.exists():
+                    salvage = self._salvage_unreadable(
+                        config_path, emit_output, warnings_out
+                    )
+                    del salvage
+                self._write_json(config_path, target_config_data)
+            config_written = True
+
+            data["activeAccountNumber"] = int(target_account)
+            data["lastUpdated"] = get_timestamp()
+            self._write_json(self.sequence_file, data)
+        except Exception:
+            if config_written and rollback_config_text is not None:
+                try:
+                    # By rename, never in place: a running Claude Code
+                    # watches ~/.claude.json, and a truncate-then-write
+                    # shows it an empty file (#419).
+                    atomic_write_text(config_path, rollback_config_text)
+                except Exception as e:
+                    self._logger.error(
+                        f"Failed to rollback config: {e}"
+                    )
+            if creds_written and rollback_creds is not None:
+                try:
+                    self._write_credentials(rollback_creds)
+                except Exception as e:
+                    self._logger.error(
+                        f"Failed to rollback credentials: {e}"
+                    )
+            raise
+
+        if force_activate and current_identity is not None:
+            self._logger.info(
+                f"Activated account {target_account} "
+                "(forced, backup of current login skipped)"
+            )
+        else:
+            self._logger.info(
+                f"Activated account {target_account} (no prior live account)"
+            )
+        if emit_output:
+            print(
+                f"{accent('Activated')} Account-{target_account} ({target_email})"
+            )
             print()
             self._print_switch_followup()
             print()
