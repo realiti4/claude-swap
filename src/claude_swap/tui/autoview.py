@@ -787,7 +787,8 @@ class AutoScreen(Screen):
                 # locked keychain.
                 why = data.sentinel_label(
                     USAGE_API_KEY if acc.kind == "api_key"
-                    else acc.usage.sentinel or USAGE_NO_CREDENTIALS
+                    else acc.usage.sentinel or USAGE_NO_CREDENTIALS,
+                    acc.number,
                 )
                 rows[acc.number] = CandidateRow(
                     Text(acc.number, style=palette.muted),
@@ -811,7 +812,8 @@ class AutoScreen(Screen):
             if acc.usage.sentinel is not None:
                 free_text = True
                 usage.append(
-                    data.sentinel_label(acc.usage.sentinel), style=palette.muted
+                    data.sentinel_label(acc.usage.sentinel, acc.number),
+                    style=palette.muted,
                 )
                 ranked.append(((998.0,), acc.number))
             elif binding is None:

@@ -1260,6 +1260,67 @@ class TestCLICommands:
             token="tok", email="u@example.com", slot=3
         )
 
+    @pytest.mark.parametrize(
+        "argv, expected_args, expected_kwargs",
+        [
+            (
+                ["login"],
+                (None,),
+                {"email": None, "sso": False, "alias": None, "open_browser": False},
+            ),
+            (
+                ["login", "2", "--sso", "--browser"],
+                ("2",),
+                {"email": None, "sso": True, "alias": None, "open_browser": True},
+            ),
+            (
+                ["login", "--email", "b@example.com", "--alias", "work"],
+                (None,),
+                {
+                    "email": "b@example.com", "sso": False, "alias": "work",
+                    "open_browser": False,
+                },
+            ),
+        ],
+        ids=["bare", "account", "email-and-alias"],
+    )
+    def test_login_dispatches_to_switcher(
+        self, temp_home: Path, argv, expected_args, expected_kwargs
+    ):
+        """A bare `login` signs in to another account; `login <num|email>`
+        names a stored one."""
+        from claude_swap.switcher import ClaudeAccountSwitcher
+
+        with patch.object(sys, "argv", ["claude-swap", *argv]), patch.object(
+            ClaudeAccountSwitcher, "login_account"
+        ) as mock_login, patch(
+            "claude_swap.update_check.check_for_update", return_value=None
+        ):
+            cli.main()
+
+        mock_login.assert_called_once_with(*expected_args, **expected_kwargs)
+
+    def test_sso_without_login_errors(self, capsys):
+        with patch.object(sys, "argv", ["claude-swap", "--list", "--sso"]):
+            with pytest.raises(SystemExit) as excinfo:
+                cli.main()
+        assert excinfo.value.code == 2
+        assert "--sso can only be used with 'login'" in capsys.readouterr().err
+
+    def test_browser_without_login_errors(self, capsys):
+        with patch.object(sys, "argv", ["claude-swap", "--list", "--browser"]):
+            with pytest.raises(SystemExit) as excinfo:
+                cli.main()
+        assert excinfo.value.code == 2
+        assert "--browser can only be used with 'login'" in capsys.readouterr().err
+
+    def test_login_does_not_take_json(self, capsys):
+        with patch.object(sys, "argv", ["claude-swap", "login", "--json"]):
+            with pytest.raises(SystemExit) as excinfo:
+                cli.main()
+        assert excinfo.value.code == 2
+        assert "--json can only be used with" in capsys.readouterr().err
+
     def test_add_token_in_help(self):
         """The add-token subcommand and the still-visible --email modifier appear."""
         result = subprocess.run(
