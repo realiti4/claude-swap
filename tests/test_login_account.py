@@ -11,6 +11,7 @@ from unittest.mock import patch
 import pytest
 
 from claude_swap import signin
+from claude_swap.credentials import ActiveCredentials
 from claude_swap.exceptions import (
     ConfigError,
     SignInError,
@@ -700,6 +701,36 @@ def test_an_empty_slot_recorded_active_does_not_overwrite_another_live_login(
     assert s._read_active_credentials().value == _creds("live-old")
     live = json.loads(s._get_claude_config_path().read_text(encoding="utf-8"))
     assert live["oauthAccount"]["emailAddress"] == "a@example.com"
+
+
+@pytest.mark.parametrize(
+    "read",
+    [ActiveCredentials("", True, True), ActiveCredentials(None, False, False)],
+    ids=["degraded", "failed"],
+)
+def test_an_unanswered_live_read_does_not_activate_the_empty_slot_recorded_active(
+    temp_home: Path, capsys, read
+):
+    """A locked Keychain or a credentials file that will not read is not
+    "Claude Code is logged out": a login may sit behind it, and activating
+    would write over it with no safety copy. The slot keeps the new login."""
+    s = _with_empty_slot_2(temp_home)
+    s.switch_to("2", json_output=True)
+    s._write_credentials(_creds("unseen-live"))
+    capsys.readouterr()
+
+    with patch.object(s._store, "_read_active_credentials", return_value=read), \
+         patch.object(
+             s, "_activate_stored_login", wraps=s._activate_stored_login
+         ) as activate:
+        _login(s, _sign_in(*B), "2")
+
+    activate.assert_not_called()
+    assert s._read_account_credentials("2", "b@example.com") == _creds("new")
+    assert s._read_active_credentials().value == _creds("unseen-live")
+    live = json.loads(s._get_claude_config_path().read_text(encoding="utf-8"))
+    assert "oauthAccount" not in live
+    assert "now uses the new login" not in capsys.readouterr().out
 
 
 # -- refusals before and after the sign-in -----------------------------------
