@@ -1,9 +1,26 @@
 <!-- README rule: say what the user can do, give a minimal example, and mention only caveats that change their decision.
      Mechanics go in docs/, rationale in the PR. When behavior changes, edit the existing text instead of appending. -->
 
-# claude-swap
+<p align="center">
+  <img src="https://raw.githubusercontent.com/realiti4/claude-swap/main/assets/banner.png" alt="claude-swap" width="760">
+</p>
 
-Multi-account switcher for Claude Code. Easily switch between multiple Claude accounts without logging out, or let it switch for you before you hit a rate limit. Track usage for every account in a live dashboard, and run accounts in parallel. Works with both the Claude Code CLI and the VS Code extension.
+<p align="center">
+  <b>claude-swap is a multi-account switcher for Claude Code.</b>
+</p>
+
+<p align="center">
+  <a href="#installation">Install</a> ·
+  <a href="#usage">Usage</a> ·
+  <a href="#automatic-switching">Auto-switch</a> ·
+  <a href="#interactive-dashboard-tui">Dashboard</a> ·
+  <a href="#menu-bar-macos">Menu bar</a> ·
+  <a href="#documentation">Docs</a>
+</p>
+
+---
+
+Easily switch between multiple Claude accounts without logging out, or let it switch for you before you hit a rate limit. Track usage for every account in a live dashboard, and run accounts in parallel. Works with both the Claude Code CLI and the VS Code extension.
 
 ## Installation
 
