@@ -314,6 +314,62 @@ def test_a_failed_config_write_leaves_the_slot_with_the_login_it_had(
     assert s._read_account_credentials("2", "b@example.com") == _creds("old2")
 
 
+def test_a_slot_that_changed_hands_during_the_sign_in_is_not_replaced(
+    temp_home: Path,
+):
+    """Account 2 was B when the command started. The slots were swapped
+    while the browser was open and the browser came back as C, which now
+    sits in slot 2: C's stored login is not what was asked to be replaced."""
+    s = _switcher(temp_home, stored=((1, A), (2, B), (3, C)))
+
+    def swap_then_return(*args, **kwargs):
+        s.swap_accounts("2", "3")
+        return _sign_in(*C)
+
+    with patch("claude_swap.signin.run", side_effect=swap_then_return):
+        with pytest.raises(SignInError, match="Account 2 is b@example.com"):
+            s.login_account("2")
+
+    assert s._read_account_credentials("2", "c@example.com") == _creds("old3")
+
+
+def test_the_named_account_moved_during_the_sign_in_is_reported(temp_home: Path):
+    s = _switcher(temp_home, stored=((1, A), (2, B), (3, C)))
+
+    def swap_then_return(*args, **kwargs):
+        s.swap_accounts("2", "3")
+        return _sign_in(*B)
+
+    with patch("claude_swap.signin.run", side_effect=swap_then_return):
+        with pytest.raises(SignInError, match="removed or moved"):
+            s.login_account("2")
+
+    assert s._read_account_credentials("3", "b@example.com") == _creds("old2")
+
+
+def test_the_dead_mark_is_read_under_the_lock(temp_home: Path):
+    """Read before the lock, the mark could be cleared by another cswap that
+    repaired the slot in between, and that repair would then be replaced."""
+    from claude_swap.locking import FileLock
+
+    s = _switcher(temp_home, stored=((1, A), (2, B)))
+    lock_held = []
+
+    def dead(num, email):
+        probe = FileLock(s.lock_file)
+        free = probe.acquire(timeout=0)
+        if free:
+            probe.release()
+        lock_held.append(not free)
+        return False
+
+    with patch.object(s, "_slot_token_dead", side_effect=dead):
+        _login(s, _sign_in(*B))
+
+    assert lock_held == [True]
+    assert s._read_account_credentials("2", "b@example.com") == _creds("old2")
+
+
 # -- the account Claude Code is using ----------------------------------------
 
 
@@ -442,6 +498,20 @@ def test_a_switch_made_while_the_browser_was_open_is_left_standing(
     out = capsys.readouterr().out
     assert "Updated credentials" in out
     assert "now uses the new login" not in out
+
+
+def test_a_live_login_under_another_account_id_is_not_rewritten(temp_home: Path):
+    """The live config names the same address and organization under another
+    account id: the slot is renewed and the live login is left alone."""
+    s = _switcher(temp_home, live=("a@example.com", "org-a", "u-a-other"))
+    s._write_credentials(_creds("live-other"))
+
+    with patch.object(s, "_activate_stored_login") as activate:
+        _login(s, _sign_in(*A), "1")
+
+    activate.assert_not_called()
+    assert s._read_account_credentials("1", "a@example.com") == _creds("new")
+    assert s._read_active_credentials().value == _creds("live-other")
 
 
 def test_the_live_account_without_a_slot_is_left_to_add(temp_home: Path, capsys):

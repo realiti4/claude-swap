@@ -4760,9 +4760,9 @@ class ClaudeAccountSwitcher:
           then the new login replaces it. A healthy login is left alone
           because the usual cause is the browser signing in an account it
           already held while another was wanted.
-        - With ``identifier`` the account that came back must be that slot's,
-          and with ``email`` it must have that address. Otherwise nothing is
-          stored.
+        - With ``identifier`` the account that came back must be the one
+          that slot held when the command started, and still hold it. With
+          ``email`` it must have that address. Otherwise nothing is stored.
         - The account Claude Code is using, when it has no slot, is left to
           ``cswap add``, which stores the login Claude Code holds.
 
@@ -4772,8 +4772,8 @@ class ClaudeAccountSwitcher:
         slot, so one that found the slot holding a newer login than the live
         store would replace the new login with the old one.
 
-        The ownership check and the dead-login lookup run before the locks
-        are taken; under them there is only local I/O.
+        The ownership check runs before the locks are taken; under them
+        there is only local I/O.
 
         Args:
             identifier: NUM|EMAIL|ALIAS of a stored account to sign in again.
@@ -4798,6 +4798,7 @@ class ClaudeAccountSwitcher:
                 raise ValidationError(str(e)) from e
 
         target: str | None = None
+        target_org = target_tag = ""
         hint = email
         if identifier is not None:
             if email is not None:
@@ -4805,7 +4806,13 @@ class ClaudeAccountSwitcher:
                     "--email cannot be combined with an account: the "
                     "account's stored address is used"
                 )
-            target, hint, _ = self.resolve_account(identifier)
+            target, hint, target_org = self.resolve_account(identifier)
+            target_tag = self._get_display_tag(
+                hint,
+                (self._get_sequence_data() or {})
+                .get("accounts", {}).get(target, {}).get("organizationName", ""),
+                target_org,
+            )
             if self._account_kind(target) == "api_key":
                 raise ValidationError(
                     f"Account {target} is an API key, which has no sign-in. "
@@ -4846,25 +4853,25 @@ class ClaudeAccountSwitcher:
                 f"You signed in as {result.email} [{tag}], not {email}. "
                 f"Nothing was changed. {self._OTHER_ACCOUNT_HINT}"
             )
+        identity = (result.email, result.organization_uuid)
+        if target is not None and identity != (hint, target_org):
+            raise SignInError(
+                f"You signed in as {result.email} [{tag}], but Account "
+                f"{target} is {hint} [{target_tag}]. Nothing was changed. "
+                f"{self._OTHER_ACCOUNT_HINT}"
+            )
         credentials = self._reject_foreign_credential_capture(
             result.credentials,
             result.email,
             result.organization_uuid,
             result.account_uuid,
         )
-        identity = (result.email, result.organization_uuid)
-        slot = self._find_account_slot(self._get_sequence_data() or {}, *identity)
-        dead_slot = (
-            slot
-            if slot is not None and self._slot_token_dead(slot, result.email)
-            else None
-        )
 
         activation_error: ClaudeSwitchError | None = None
         activation_warnings: list[str] = []
         with FileLock(self.lock_file), claude_credentials_lock(), claude_config_lock():
             outcome, account_num, is_live = self._store_sign_in(
-                result, credentials, target, alias, dead_slot
+                result, credentials, target, alias
             )
             if outcome == "updated" and is_live:
                 try:
@@ -4934,23 +4941,23 @@ class ClaudeAccountSwitcher:
         credentials: str,
         target: str | None,
         alias: str | None,
-        dead_slot: str | None,
     ) -> tuple[str, str | None, bool]:
         """Decide where a completed sign-in belongs and store it there.
 
-        The caller holds the locks a switch takes, and the roster and the
-        live identity are read again under them, so a slot removed or
-        re-added and a switch made while the browser was open are seen as
-        they are now. ``dead_slot`` is the slot whose stored login was marked
-        dead when the sign-in finished, if any.
+        The caller holds the locks a switch takes. The roster, the live
+        identity and the dead-login mark are read under them, so a slot
+        removed, moved or repaired and a switch made while the browser was
+        open are seen as they are now. ``target`` is the slot named on the
+        command line, which the caller has checked the sign-in against as
+        that slot was when the command started.
 
-        A slot is the account's when the address and the organization match.
-        When both the slot and the sign-in also carry an account id, the ids
-        must agree: an address can pass to a new account, and the switch's
-        backup treats that one as a different account
+        A slot is the account's when the address and the organization match,
+        and so is the live login. When both sides also carry an account id,
+        the ids must agree: an address can pass to a new account, and the
+        switch's backup treats that one as a different account
         (``_attribute_live_credential`` compares the id first), so its login
-        does not belong in the slot. A slot without an id gets the one that
-        came back.
+        belongs neither in the slot nor over that live login. A slot without
+        an id gets the one that came back.
 
         The config is written before the credential, so a config write that
         fails leaves the slot with the login it had.
@@ -4962,8 +4969,8 @@ class ClaudeAccountSwitcher:
         says whether the account is the one Claude Code is using.
 
         Raises:
-            SignInError: ``target`` names a slot that is not this account's,
-                or the account's slot records another account id.
+            SignInError: ``target`` no longer holds this account, or the
+                account's slot records another account id.
             ValidationError: ``alias`` belongs to another account.
         """
         data = self._get_sequence_data()
@@ -4973,21 +4980,9 @@ class ClaudeAccountSwitcher:
             result.email, result.organization_name, result.organization_uuid
         )
         if target is not None and slot != target:
-            record = accounts.get(target)
-            if record is None:
-                raise SignInError(
-                    f"Account {target} was removed while the sign-in was "
-                    "open. Nothing was changed."
-                )
-            target_tag = self._get_display_tag(
-                record.get("email", ""),
-                record.get("organizationName", ""),
-                record.get("organizationUuid", ""),
-            )
             raise SignInError(
-                f"You signed in as {result.email} [{tag}], but Account "
-                f"{target} is {record.get('email', '')} [{target_tag}]. "
-                f"Nothing was changed. {self._OTHER_ACCOUNT_HINT}"
+                f"Account {target} was removed or moved while the sign-in "
+                "was open. Nothing was changed."
             )
         stored_uuid = (
             (accounts[slot].get("uuid") or "").strip() if slot is not None else ""
@@ -5000,12 +4995,20 @@ class ClaudeAccountSwitcher:
                 f"If that account no longer exists, run: cswap remove {slot}, "
                 "then cswap login"
             )
-        is_live = self._live_identity_matches(
-            result.email, result.organization_uuid
+        live = self._get_current_identity_triple()
+        is_live = (
+            live is not None
+            and live[:2] == (result.email, result.organization_uuid)
+            and (not live[2] or not result.account_uuid
+                 or live[2] == result.account_uuid)
         )
         if slot is None and is_live:
             return "unmanaged", None, True
-        if slot is not None and target is None and slot != dead_slot:
+        if (
+            slot is not None
+            and target is None
+            and not self._slot_token_dead(slot, result.email)
+        ):
             return "kept", slot, is_live
 
         account_num = slot or str(self._get_next_account_number())
