@@ -23,6 +23,7 @@ It works on the same files and Keychain items Claude Code uses, and takes Claude
 - `switcher.py`: `ClaudeAccountSwitcher`. Slots, add, remove, switch, swap, move, usage collection and the token refresh gate. See the map below.
 - `autoswitch.py`: `AutoSwitchEngine`. Decides when to switch and reports through typed events; it never prints. `lines.py` holds the per-window switch lines.
 - `session.py`: `SessionManager`, behind `cswap run`. `mappings.py` maps a directory to an account.
+- `signin.py`: runs Claude Code's own sign-in in a scratch profile for `cswap login` and returns what it stored.
 - `usage_store.py`: `UsageStore`, the per-account usage table. `poll_policy.py` holds every polling number. `snapshot_source.py` is the read path for dashboards.
 - `oauth.py`: the token, usage and profile endpoints, the header probe, and the formatting of reset times. `subscription.py` reads the plan label; `pace.py` computes the weekly pace marker.
 - `transfer.py`: export and import. `settings.py`: `settings.json`. `migrations.py`: one-time data migrations. `update_check.py`: the PyPI version check.
@@ -44,7 +45,7 @@ It is one class of about 8,000 lines. The methods sit in roughly this order:
 | Slot lookup, aliases, reordering | `resolve_account`, `set_alias`, `swap_accounts`, `move_account` |
 | Per-account threshold, priority, disable | `set_account_threshold`, `set_account_priority`, `set_account_disabled` |
 | Refreshing a stored token | `consume_backup_grant` |
-| Adding and removing accounts | `add_account`, `add_account_from_token`, `remove_account` |
+| Adding and removing accounts | `add_account`, `add_account_from_token`, `login_account`, `remove_account` |
 | Fetching usage | `_fetch_active_usage`, `_fetch_account_usage`, `_collect_usage_entries` |
 | What dashboards read | `accounts_snapshot` |
 | `cswap list` and `cswap status` | `list_accounts`, `status` |
@@ -63,6 +64,7 @@ Everything lives under the backup root (its location per platform is in the [REA
 | `autoswitch_state.json` | `autoswitch.py` | Cooldown and quarantined accounts |
 | `mappings.json` | `mappings.py` | Directory to account |
 | `sessions/<num>-<email>/` | `session.py` | One Claude Code profile per account |
+| `signin/` | `signin.py` | The scratch Claude Code profile of a `cswap login`, present only while one runs |
 
 ## Flows that cross modules
 
@@ -106,6 +108,14 @@ If the account is already the active default login, it starts plain `claude` ins
 
 Read next: the module docstring of `session.py`.
 
+### A sign-in
+
+`cswap login` calls `login_account`, which starts with `signin.run`: Claude Code's own `claude auth login`, run with `CLAUDE_CONFIG_DIR` pointing at a scratch directory, so the live login is not touched. cswap speaks no OAuth for this. It reads back the account and the credential Claude Code stored in that directory and deletes it.
+
+`login_account` then checks whose credential it is and, under the three locks a switch takes, stores it in the slot that account already has or in a new one. A new slot is not activated. When the account is the one Claude Code is using, the live login is rewritten from the slot before the locks are released, so a switch never finds the slot holding a newer login than the live store.
+
+Read next: the module docstring of `signin.py`, and the docstring of `login_account`.
+
 ### Auto-switch
 
 `AutoSwitchEngine.tick` collects usage, ranks the candidates (`_rank_candidates`), freshens the chosen target's token (`_freshen_target`) and calls `switcher.switch_to`. `cswap auto`, the TUI's auto screen and the menu bar all run this same engine and render its events. Cooldown and quarantine are kept in `autoswitch_state.json` under their own lock, so a cron-driven `--once` and a long-running loop agree.
@@ -122,7 +132,7 @@ Read next: the module docstring of `autoswitch.py`. The rules as users see them 
 - **Polling numbers live in `poll_policy.py` only.**
 - **Collection and the engine tick never raise.** A failure becomes a state or an event.
 - **Surfaces hold no account logic.** Dashboards read through `SnapshotSource`; the engine does not print.
-- **Import direction.** `session.py` and `credentials.py` do not import `switcher.py`. `fsutil.py` imports nothing from the package. The TUI's heavy imports stay inside `tui.run`.
+- **Import direction.** `session.py`, `signin.py` and `credentials.py` do not import `switcher.py`. `fsutil.py` imports nothing from the package. The TUI's heavy imports stay inside `tui.run`.
 - **Paths come from `paths.py`.** Do not hardcode `~/.claude`; Claude Code's own resolution has cases that differ.
 
 ## Tests

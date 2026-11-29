@@ -12,7 +12,7 @@ import time
 from dataclasses import replace
 from functools import partial
 
-from textual.app import App
+from textual.app import App, SuspendNotSupported
 from textual.binding import Binding
 from textual.reactive import reactive
 from textual.worker import WorkerState
@@ -354,6 +354,44 @@ class CswapApp(App):
                 partial(self.switcher.add_account),
                 show_output=True,
             )
+
+    def action_add_signin(self) -> None:
+        self.push_screen(
+            ConfirmModal(
+                "Sign in to another account through Claude Code?\n\n"
+                "The dashboard steps aside and this terminal shows a sign-in "
+                "link: open it in a private window, sign in, and paste the "
+                "code back. The account you are using stays active.",
+                title="Add account",
+                yes_label="Sign in",
+            ),
+            self._on_signin_confirm,
+        )
+
+    def _on_signin_confirm(self, confirmed: bool | None) -> None:
+        """Hand the terminal to ``cswap login`` and show what it reported.
+
+        The one action that blocks the UI loop, on purpose: Claude Code's
+        sign-in is a terminal prompt, so the app is suspended until it
+        returns. ``run_action`` captures what cswap prints for the result
+        modal; the sign-in itself is a child process and writes to the
+        terminal directly.
+        """
+        if not confirmed:
+            return
+        if self.busy:
+            self.notify("Another action is still running", severity="warning")
+            return
+        try:
+            with self.suspend():
+                result = run_action(self.switcher.login_account)
+        except SuspendNotSupported:
+            self.notify(
+                "This terminal cannot be handed over. Run: cswap login",
+                severity="warning",
+            )
+            return
+        self._action_done("Sign in to another account", result, True)
 
     def action_add_token(self) -> None:
         self.push_screen(AddTokenModal(), self._on_token_form)
