@@ -9435,6 +9435,10 @@ class TestNothingReDerivesTheActiveSlotFromTheIdentityFile:
             # refused outright rather than un-spliced, because `accountUuid` is
             # recoverable from nowhere else.
             "switcher.py:add_account",
+            # Reads the literal triple for the sign-in's account id and takes
+            # (email, org) from `_live_login_identity` beside it; the id is
+            # dropped when the config names the pin, which has no login's id.
+            "switcher.py:_store_sign_in",
         }
         assert set(found) <= known, (
             "a NEW site re-derives the active slot from the identity file, "
@@ -9502,24 +9506,36 @@ class TestTheSwitchItselfNamesThePin:
         )
 
 
-class TestRenewingTheLiveSlotKeepsThePin:
-    """`cswap login` on the account Claude Code is using rewrites the live
-    login through `_activate_stored_login`, the same writer a `--force` switch
-    uses, so it owes the config the same pin identity and the same carry."""
+class TestRenewingAnAccountOnAPinnedHost:
+    """`cswap login` rewrites the live login through `_activate_stored_login`,
+    the writer a `--force` switch uses, when the renewed account is the one
+    Claude Code is using. On a pinned host the config names the PIN (slot 2)
+    while the live login is slot 1's, so it owes the config the pin identity
+    and the carry, and must read "is this the live account" from the login,
+    not from the config."""
+
+    @staticmethod
+    def _pinned_host(temp_home, monkeypatch):
+        from tests.test_login_account import A, B, _account, _creds, _switcher
+
+        s = _switcher(temp_home, live=A, stored=((1, A), (2, B)))
+        s._write_credentials(_creds("old1"))
+        s._get_claude_config_path().write_text(
+            json.dumps({"oauthAccount": _account(*B), "numStartups": 7}),
+            encoding="utf-8",
+        )
+        monkeypatch.setattr(
+            "claude_swap.pin._pinned_email_now", lambda sw: (B[0], B[1]))
+        carried = []
+        monkeypatch.setattr("claude_swap.pin.carry_live_pointers", carried.append)
+        return s, carried
 
     def test_the_live_config_names_the_pin_and_the_pointers_are_carried(
         self, temp_home: pathlib.Path, monkeypatch,
     ):
-        from tests.test_login_account import (
-            A, B, _creds, _login, _sign_in, _switcher,
-        )
+        from tests.test_login_account import A, B, _creds, _login, _sign_in
 
-        s = _switcher(temp_home, live=A, stored=((1, A), (2, B)))
-        monkeypatch.setattr(
-            "claude_swap.pin._pinned_email_now", lambda sw: (B[0], B[1]))
-        carried = []
-        monkeypatch.setattr(
-            "claude_swap.pin.carry_live_pointers", carried.append)
+        s, carried = self._pinned_host(temp_home, monkeypatch)
 
         _login(s, _sign_in(*A), "1")
 
@@ -9535,6 +9551,23 @@ class TestRenewingTheLiveSlotKeepsThePin:
         )
         assert live["numStartups"] == 7
         assert carried == [s], "the renewal did not carry the live pointers"
+
+    def test_renewing_the_pinned_slot_is_not_a_switch_to_it(
+        self, temp_home: pathlib.Path, monkeypatch,
+    ):
+        from tests.test_login_account import B, _creds, _login, _sign_in
+
+        s, carried = self._pinned_host(temp_home, monkeypatch)
+
+        _login(s, _sign_in(*B), "2")
+
+        assert s._read_account_credentials("2", B[0]) == _creds("new")
+        assert s._read_active_credentials().value == _creds("old1"), (
+            "DEFECT: the config names the pin, so renewing the pinned slot "
+            "read as renewing the live account and replaced the live login"
+        )
+        assert s._get_sequence_data()["activeAccountNumber"] == 1
+        assert carried == []
 
 
 class TestPinnedIdentityIsWhatTheBridgeOwnerBecomes:

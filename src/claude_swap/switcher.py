@@ -5845,7 +5845,7 @@ class ClaudeAccountSwitcher:
                 f"(org: {result.organization_uuid or 'personal'})"
             )
             print(f"{accent('Added')} Account {account_num}: {who}")
-            live = self._get_current_account()
+            live = self._live_login_identity()
             state = (
                 f"Claude Code is still signed in as {live[0]}."
                 if live
@@ -5934,6 +5934,13 @@ class ClaudeAccountSwitcher:
                 "then cswap login"
             )
         live = self._get_current_identity_triple()
+        # WHILE A PIN IS SET the config names the PIN, not the login. Read raw
+        # it makes the pinned slot "live" (renewing it would switch to it)
+        # and the live slot not (its renewal would leave the live login old).
+        # No server under these locks; the pin's account id is not the login's.
+        login = self._live_login_identity(ask_server=False)
+        if live is not None and login != live[:2]:
+            live = None if login is None else (*login, "")
         is_live = (
             live is not None
             and live[:2] == (result.email, result.organization_uuid)
