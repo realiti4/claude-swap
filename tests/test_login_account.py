@@ -441,9 +441,18 @@ def test_renewing_the_live_account_probes_refreshes_and_strikes_nothing(
     temp_home: Path,
 ):
     """A login just minted has nothing to probe: the activation gets no
-    ``probed_fp``, so it spends no refresh grant, marks nothing, and its
-    result carries no ``validated`` key."""
+    ``probed_fp``, so it spends no refresh grant, adds no mark, and its
+    result carries no ``validated`` key. The quarantine the login repairs is
+    cleared; the wall (the account's usage cap, which a login does not lift)
+    stands."""
+    from claude_swap.usage_store import FetchRecord
+
     s = _switcher(temp_home)
+    identity = ("a@example.com", "org-a")
+    s._usage_store.record({"1": FetchRecord(error="invalid_grant")}, {"1": identity})
+    s._usage_store.mark_at_limit("1", {"1": identity}, account_uuid="u-a")
+    before = s._usage_store.entries({"1": identity})["1"]
+    assert before.token_dead() and before.walled, "premise: struck and walled"
     seen = {}
     activate = s._activate_stored_login
 
@@ -463,7 +472,9 @@ def test_renewing_the_live_account_probes_refreshes_and_strikes_nothing(
         seam.assert_not_called()
     assert "validated" not in seen["result"]
     assert s._read_active_credentials().value == _creds("new")
-    assert not s._slot_token_dead("1", "a@example.com")
+    after = s._usage_store.entries({"1": identity})["1"]
+    assert not after.token_dead() and not s._slot_token_dead("1", identity[0])
+    assert after.walled and after.walled_until == before.walled_until
 
 
 def test_a_slot_read_that_comes_back_empty_does_not_clear_the_live_login(
