@@ -7998,6 +7998,116 @@ class TestProvenanceGuard:
         assert switcher.list_unclaimed_credentials() == {}
         assert any("already matches Account-2" in w for w in op["warnings"])
 
+    # -- #565: owner unresolved, another slot's backup already holds the login
+
+    def _switch_to_two(self, switcher, resolver=None):
+        """``switch_to("2")`` through the public entry point, with the
+        identity lookup answering ``resolver`` (nothing by default)."""
+        with patch.object(switcher, "list_accounts"), patch(
+            "claude_swap.oauth.fetch_oauth_profile",
+            side_effect=lambda token: resolver,
+        ):
+            return switcher.switch_to("2", json_output=True)
+
+    @pytest.mark.parametrize(
+        "live_access_token",
+        ["sk-stale-2", "sk-fresher-2"],
+        ids=["same-bytes", "same-refresh-token"],
+    )
+    def test_unresolved_login_another_slot_holds_is_not_backed_up(
+        self, temp_home, mock_claude_config, sample_sequence_data,
+        live_access_token,
+    ):
+        """The config names slot 1, the live login is the one slot 2 stores,
+        and the identity lookup answers nothing. Slot 1 keeps its own login:
+        backing the live one up there would replace it with a second copy of
+        slot 2's."""
+        switcher, creds_store, configs_store = self._setup_two_accounts(
+            temp_home, sample_sequence_data,
+        )
+        creds_store[("1", "test@example.com")] = self._A1_BACKUP
+        a2_backup = creds_store[("2", "account2@example.com")]
+        a2_config = configs_store[("2", "account2@example.com")]
+        live = json.loads(a2_backup)
+        live["claudeAiOauth"]["accessToken"] = live_access_token
+        live_state = {"creds": json.dumps(live)}
+        patches = self._install_store_patches(
+            switcher, creds_store, configs_store, live_state,
+        )
+        try:
+            assert switcher.current_account_number() == "1"
+            result = self._switch_to_two(switcher)
+        finally:
+            for p in patches:
+                p.stop()
+        assert result["switched"] is True
+        assert creds_store[("1", "test@example.com")] == self._A1_BACKUP
+        assert creds_store[("2", "account2@example.com")] == a2_backup
+        # Neither config backup was written: slot 2's still names slot 2, and
+        # the config that names slot 1 was not stored anywhere.
+        assert configs_store == {("2", "account2@example.com"): a2_config}
+        assert switcher.list_unclaimed_credentials() == {}
+        assert any(
+            "already matches Account-2" in w and "Account-1" in w
+            for w in result["warnings"]
+        )
+        activated = json.loads(live_state["creds"])["claudeAiOauth"]
+        assert activated["refreshToken"] == "rt-orig-2"
+        assert switcher.current_account_number() == "2"
+
+    def test_partial_identity_login_another_slot_holds_is_not_backed_up(
+        self, temp_home, mock_claude_config, sample_sequence_data,
+    ):
+        """A lookup answer too partial to name an owner is no answer either:
+        the stored backups still settle it."""
+        switcher, creds_store, configs_store = self._setup_two_accounts(
+            temp_home, sample_sequence_data,
+        )
+        creds_store[("1", "test@example.com")] = self._A1_BACKUP
+        a2_backup = creds_store[("2", "account2@example.com")]
+        live_state = {"creds": a2_backup}
+        patches = self._install_store_patches(
+            switcher, creds_store, configs_store, live_state,
+        )
+        try:
+            result = self._switch_to_two(switcher, resolver={
+                "uuid": "uuid-nobody", "email": None,
+                "organizationUuid": None,
+            })
+        finally:
+            for p in patches:
+                p.stop()
+        assert creds_store[("1", "test@example.com")] == self._A1_BACKUP
+        assert creds_store[("2", "account2@example.com")] == a2_backup
+        assert switcher.list_unclaimed_credentials() == {}
+        assert any("already matches Account-2" in w for w in result["warnings"])
+
+    def test_resolved_owner_outranks_another_slots_stored_copy(
+        self, temp_home, mock_claude_config, sample_sequence_data,
+    ):
+        """The stored backups are compared only when the lookup gave no
+        answer. A login it resolves to the outgoing slot is backed up there,
+        even when another slot's backup holds the same lineage."""
+        switcher, creds_store, configs_store = self._setup_two_accounts(
+            temp_home, sample_sequence_data,
+        )
+        creds_store[("1", "test@example.com")] = self._A1_BACKUP
+        live = creds_store[("2", "account2@example.com")]
+        live_state = {"creds": live}
+        patches = self._install_store_patches(
+            switcher, creds_store, configs_store, live_state,
+        )
+        try:
+            result = self._switch_to_two(switcher, resolver={
+                "uuid": "uuid-1", "email": "test@example.com",
+                "organizationUuid": "",
+            })
+        finally:
+            for p in patches:
+                p.stop()
+        assert creds_store[("1", "test@example.com")] == live
+        assert result["warnings"] == []
+
     # -- #489: a foreign credential that is the owning slot's newer generation
 
     @staticmethod
