@@ -754,27 +754,16 @@ class TestAccountRowDisabled:
         assert "disabled" not in row
 
 
-def test_the_relogin_remedy_names_the_switch_step():
-    """`cswap add` CAPTURES THE ACTIVE CREDENTIAL, so it refuses unless the
-    quarantined slot is the active one — it compares the live credential's
-    resolved owner against the slot named. A slot is normally quarantined
-    while some OTHER account is active, which is exactly when the remedy as
-    written cannot run: the user logs in, runs `cswap add`, and is told the
-    stored credential belongs to another account.
-
-    Its sibling `USAGE_NO_CREDENTIALS` has always named the switch first.
-    This one did not, and that missing word is the whole difference between a
-    remedy and a loop."""
+def test_the_relogin_remedy_runs_from_any_active_slot():
+    """A slot is normally quarantined while some OTHER account is active.
+    `cswap add` captures the ACTIVE credential and refuses then, which is why
+    the remedy once named a switch first. `cswap login` signs a slot in
+    without touching the active login, so the remedy needs no switch."""
     from claude_swap.switcher import SENTINEL_NOTES
-    from claude_swap.json_output import (
-        USAGE_NO_CREDENTIALS,
-        USAGE_RELOGIN_REQUIRED,
-    )
+    from claude_swap.json_output import USAGE_RELOGIN_REQUIRED
     relogin = SENTINEL_NOTES[USAGE_RELOGIN_REQUIRED]
-    assert "switch" in relogin.lower(), relogin
-    # THE CONTROL: the sibling already does this, so the assertion above is
-    # not merely describing whatever text happens to be there.
-    assert "switch" in SENTINEL_NOTES[USAGE_NO_CREDENTIALS].lower()
+    assert relogin.endswith("cswap login"), relogin
+    assert "switch" not in relogin.lower(), relogin
 
 
 class TestUsageFromJson:

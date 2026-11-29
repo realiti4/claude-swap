@@ -39,23 +39,23 @@ pipx upgrade claude-swap
 
 ## Usage
 
-### Add your first account
-
-Log into Claude Code with your first account, then:
+### Add the account you are logged in with
 
 ```bash
 cswap add
 ```
 
-### Add more accounts
+This saves the login Claude Code is using now.
 
-Log in with another account, then:
+### Add other accounts
 
 ```bash
-cswap add
+cswap login
 ```
 
-Do not run `/logout` first: current Claude Code may revoke the refresh token stored for the account you are leaving.
+This prints a sign-in link. Open it in a private window, sign in to the other account and paste the code back. A normal window that is already logged in to claude.ai would sign in that account again. The account you are using stays active.
+
+Logging in with another account inside Claude Code and running `cswap add` works too. Do not run `/logout` first: current Claude Code may revoke the refresh token stored for the account you are leaving.
 
 ### Switch accounts
 
@@ -197,15 +197,13 @@ Run `cswap` on its own (or `cswap tui`) for the full-screen dashboard: live usag
 
 ### Refresh expired tokens
 
-If an account's token expires, log back into Claude Code with that account and re-run:
+If an account's login expires or its refresh token dies (auto-switch quarantines and reports such an account), sign it in again:
 
 ```bash
-cswap add
+cswap login 2
 ```
 
-This will update the stored credentials without creating a duplicate.
-
-If the refresh token itself has died (auto-switch quarantines and reports such an account), log in with it and re-run `cswap add --slot N`, or replace its stored credentials from a known-good export: a plain `cswap import backup.cswap` replaces dead-token slots on its own (a stale export can carry an already-superseded token).
+This replaces the stored login without creating a duplicate, whether or not it is the account you are using. You can also replace its stored credentials from a known-good export: a plain `cswap import backup.cswap` replaces dead-token slots on its own (a stale export can carry an already-superseded token).
 
 ### Other commands
 
@@ -216,6 +214,7 @@ cswap config                    # Show or edit settings (see Configuration below
 cswap list                      # Show all accounts with 5h/7d usage and reset times
 cswap list --token-status       # Add source-labelled OAuth token diagnostics
 cswap status                    # Show current account
+cswap login --email me@x.com    # Sign in to another account, pre-filling its address
 cswap add --slot 3              # Add account to a specific slot (prompts before overwrite)
 cswap add --alias dev           # Add account and give it a short alias
 cswap remove 2                  # Remove an account
@@ -235,7 +234,7 @@ cswap alias                     # List all aliases
 cswap move 2 1                  # Assign an account to a slot (relocates to an empty slot, swaps if taken)
 cswap swap 2 3                  # Exchange two accounts' slot numbers
 cswap unclaimed                 # List stashed credential entries (slot + why they were stashed)
-cswap unclaimed --purge ID      # Drop one (deletes its bytes; recover with /login + `cswap add`)
+cswap unclaimed --purge ID      # Drop one (deletes its bytes; recover with `cswap login`)
 cswap tui                       # Interactive dashboard (also: bare `cswap`)
 cswap watch                     # Dashboard, opened on the live watch page
 cswap tui --auto                # Dashboard, opened on the auto-switch view, LIVE
@@ -275,6 +274,13 @@ Session-mode profiles (`cswap run`) live under the backup directory in `sessions
 On Linux/WSL, set `XDG_DATA_HOME` to override the default location.
 
 The log file, `claude-swap.log`, is in the backup directory too. Add `--debug` to a command (`cswap list --debug`) to record debug detail and print it to the terminal.
+
+<details>
+<summary>Shared home directories (NFS, clusters)</summary>
+
+If several machines share your home directory, run cswap on only one of them at a time, counting a `cswap auto` or dashboard left running and any session started with `cswap run`. cswap finds running sessions by local process id, and on NFS mounts where locks are local to each machine (`nolock`, `local_lock=all` or `local_lock=flock`) two machines can both take its lock and change the account list or refresh the same login at once.
+
+</details>
 
 ## Menu bar (macOS)
 
