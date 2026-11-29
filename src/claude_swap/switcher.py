@@ -153,6 +153,19 @@ def _pace_marker(window: dict, fetched_at: float | None) -> str:
     return "  (ahead of pace)" if result and result.ahead else ""
 
 
+def _passed_reset_body(window: dict) -> str:
+    """Row body for a window whose reset has passed
+    (``oauth.window_reset_passed``): when it ended, with no figure and no
+    marker, since the stored ones describe the window that ended. Laid out
+    like a current row, so the clocks share a column::
+
+        ├ 5h:    ?   reset  Nov 26 03:20
+        └ 7d:  22%   resets Nov 30 22:20  in 2d 23h
+    """
+    _countdown, clock = oauth.fresh_reset_strings(window)
+    return f"   ?   {'reset':<6} {clock}"
+
+
 def _usage_rows(usage: dict, fetched_at: float | None = None) -> list[tuple[str, str]]:
     """(label, body) rows for one usage measurement, unpadded.
 
@@ -173,6 +186,9 @@ def _usage_rows(usage: dict, fetched_at: float | None = None) -> list[tuple[str,
             rows.append(("$$", f"{pct:>3.0f}%   ${used:,.2f} / ${limit:,.2f}"))
     for label, w in (("5h", usage.get("five_hour")), ("7d", usage.get("seven_day"))):
         if w:
+            if oauth.window_reset_passed(w):
+                rows.append((label, _passed_reset_body(w)))
+                continue
             # Pace only applies to the weekly (7d) window, never 5h (issue #125).
             marker = _pace_marker(w, fetched_at) if label == "7d" else ""
             # ``pct`` None (utilization unavailable) renders as ``?``, never 0%.
@@ -184,6 +200,9 @@ def _usage_rows(usage: dict, fetched_at: float | None = None) -> list[tuple[str,
             else:
                 rows.append((label, f"{pct}{marker}"))
     for w in usage.get("scoped") or []:
+        if oauth.window_reset_passed(w):
+            rows.append((w["name"], _passed_reset_body(w)))
+            continue
         # Per-model weekly limits (e.g. Fable). Flag ones at/over the limit so a
         # maxed model — the usual reason to switch — stands out.
         marker = "  (!)" if w["pct"] >= 100 else _pace_marker(w, fetched_at)
@@ -351,13 +370,24 @@ def _usage_entry_lines(
     """Styled usage lines (sans indent) for one account's entry.
 
     Sentinel states render their note first, with a supplementary "last seen"
-    line when an older measurement exists. Measurements render as usual, age-
-    annotated once older than ``_USAGE_AGE_NOTE_S`` (stale-served); an account
-    with no measurement at all shows "usage unavailable" plus the last fetch
-    error, so a failing endpoint is visible instead of a silent blank. A
-    "login" row (``_login_row``) ends the block while the slot's stored login
-    is due for renewal, whichever branch, so it shows under a sentinel or a
-    missing measurement too.
+    line when an older measurement exists. Measurements render as usual, with
+    their age once older than ``_USAGE_AGE_NOTE_S``. A reading that is only
+    waiting for its next scheduled poll carries the age on its last row. One
+    whose latest fetch failed, or that is too old to drive a switch decision
+    (``UsageEntry.decision_value``), is headed by it instead, with the
+    failure, so no row below reads as current::
+
+        last read 1d ago (http-429)
+        ├ 5h:    ?   reset  Nov 26 03:20
+        └ 7d:  22%   resets Nov 30 22:20  in 2d 23h
+
+    Claude Code 2.1.332's usage screen heads a reading it could not refresh
+    the same way ("Showing last-known usage as of ... (couldn't refresh)").
+    An account with no measurement at all shows "usage unavailable" plus the
+    last fetch error, so a failing endpoint is visible instead of a silent
+    blank. A "login" row (``_login_row``) ends the block while the slot's
+    stored login is due for renewal, whichever branch, so it shows under a
+    sentinel or a missing measurement too.
     """
     login_row = _login_row(login_expires_at, entry.sentinel == USAGE_RELOGIN_REQUIRED)
     login_line = muted(_pad_row(*login_row, len(login_row[0]) + 1)) if login_row else None
@@ -378,17 +408,26 @@ def _usage_entry_lines(
         extra = (login_row,) if login_row is not None else ()
         lines = _format_usage_lines(entry.last_good, entry.fetched_at, extra_rows=extra)
         usage_count = len(lines) - len(extra)
+        out = []
         if (
             usage_count
             and entry.age_s is not None
             and entry.age_s > _USAGE_AGE_NOTE_S
             and entry.fetched_at is not None
         ):
-            lines[usage_count - 1] += f" · {format_age(int(entry.fetched_at * 1000))}"
-        return [
+            age = format_age(int(entry.fetched_at * 1000))
+            if entry.last_error:
+                note = ERROR_NOTES.get(entry.last_error, entry.last_error)
+                out.append(dimmed(f"last read {age} ({note})"))
+            elif entry.decision_value() is None:
+                out.append(dimmed(f"last read {age}"))
+            else:
+                lines[usage_count - 1] += f" · {age}"
+        out.extend(
             f"{dimmed('└' if j == len(lines) - 1 else '├')} {muted(line)}"
             for j, line in enumerate(lines)
-        ]
+        )
+        return out
     detail = "usage unavailable"
     if entry.last_error:
         detail += f" ({ERROR_NOTES.get(entry.last_error, entry.last_error)})"
@@ -8499,10 +8538,12 @@ class ClaudeAccountSwitcher:
           here would destroy this slot's only refresh token (issue #117's
           poisoning). Preserved in a safety copy, never written into any
           slot: identity proves ownership, not generation freshness.
-        - ``"foreign-synced"`` — resolved to another managed slot whose
-          stored backup already holds this exact lineage (for a bare API
-          key, these exact bytes); nothing needs preserving, nothing may be
-          written.
+        - ``"foreign-synced"`` — another slot's stored backup already holds
+          this exact lineage (for a bare API key, these exact bytes): either
+          the identity resolved to that slot, or it could not be resolved
+          and the backups were compared instead
+          (:meth:`_verdict_without_identity`). Nothing needs preserving,
+          nothing may be written.
         - ``"wiped"``          — an OAuth blob whose token fields are all
           empty: Claude Code's ``invalid_grant`` reaction empties
           ``accessToken``/``refreshToken`` in place, keeping the wrapper and
@@ -8553,6 +8594,8 @@ class ClaudeAccountSwitcher:
           backup here wrote slot 6's refresh token into slot 1's backup) —
           the identity oracle is advisory only in the sense that its
           failure never widens what gets written, only narrows it.
+          Returned only when no other slot's stored backup holds the
+          lineage either.
         """
         kind, foreign_slot = self._attribute_live_credential(
             current_account, current_email, original_creds, provenance, data,
@@ -8623,7 +8666,9 @@ class ClaudeAccountSwitcher:
                 current_account, live_oauth, backup, data
             ):
                 return ("own-rotated", None)
-            return ("unresolved", None)
+            return self._verdict_without_identity(
+                current_account, original_creds, data
+            )
         r_email = resolved.get("email") or ""
         r_org = resolved.get("organizationUuid") or ""
         r_uuid = (resolved.get("uuid") or "").strip()
@@ -8669,7 +8714,9 @@ class ClaudeAccountSwitcher:
             # any other oracle degradation, not preserve-and-skip.
             if r_email and resolved.get("organizationUuid") is not None:
                 return ("alien", None)
-            return ("unresolved", None)
+            return self._verdict_without_identity(
+                current_account, original_creds, data
+            )
         # A cross-slot attribution must be uuid-positive: an email+org match
         # against a slot with no recorded uuid (add-token placeholder) is not
         # evidence enough to name that slot in user output — treat as alien.
@@ -8751,6 +8798,44 @@ class ClaudeAccountSwitcher:
             if other_at and abs(live_at - other_at) <= _LINEAGE_STAMP_JITTER_MS:
                 return False
         return True
+
+    def _verdict_without_identity(
+        self, current_account: str, original_creds: str, data: dict
+    ) -> tuple[str, str | None]:
+        """The verdict when the live credential's owner could not be
+        resolved: ``"foreign-synced"`` when another slot's stored backup
+        already holds it, else ``"unresolved"``.
+
+        ``~/.claude.json`` can name one slot while the live store holds
+        another's login. At startup Claude Code (read in 2.1.322 and
+        2.1.332) can rewrite ``oauthAccount`` from the token that process
+        holds, so a host signed in to a different account relabels the
+        shared config. The identity lookup has no answer once the live
+        access token has expired (a 401, as reported in #565), which is the
+        usual state after the command line sat idle. Backing the login up
+        into the labelled slot would then replace that slot's own login with
+        a second copy of one another slot already stores.
+
+        Reached only after the outgoing slot's own backup was compared and
+        differs, so a match here is on another slot alone. Compared by bytes
+        or by refresh-token lineage, read fresh inside the switch's locks.
+        A match says where the login is already stored, not whose it is, so
+        it is consulted only when the lookup gave no answer. A backup that
+        is absent or cannot be read is no match.
+        """
+        fingerprint = oauth.credential_fingerprint(original_creds)
+        for num, account in data.get("accounts", {}).items():
+            if num == current_account:
+                continue
+            backup = self._read_account_credentials(
+                num, account.get("email", "")
+            )
+            if backup and (
+                backup == original_creds
+                or oauth.credential_fingerprint(backup) == fingerprint
+            ):
+                return ("foreign-synced", num)
+        return ("unresolved", None)
 
     def _stash_live_credential(
         self,
@@ -9519,9 +9604,9 @@ class ClaudeAccountSwitcher:
                     else:
                         warnings_out.append(msg)
                 elif kind == "foreign-synced":
-                    # Another managed account's bytes, and that slot already
-                    # holds this lineage — nothing needs preserving, nothing
-                    # may be written.
+                    # Another slot's stored backup already holds this
+                    # lineage — nothing needs preserving, nothing may be
+                    # written.
                     msg = (
                         "Credential ownership mismatch detected. The live "
                         f"credential already matches Account-{foreign_slot}'s "
