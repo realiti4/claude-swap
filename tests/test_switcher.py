@@ -14940,3 +14940,181 @@ class TestSalvageCopyMode:
         assert salvage.read_bytes() == config_path.read_bytes()
         assert salvage.stat().st_mode & 0o777 == 0o600
         assert not list(temp_home.glob("*.tmp"))
+
+
+class TestSessionProfileQuarantineRecovery:
+    """Issue #599: a fresh /login inside a quarantined slot's session profile
+    must be adopted before the quarantine scan condemns the slot."""
+
+    EMAIL, UUID, ORG = "slot2@example.com", "slot2-uuid", "slot2-org"
+
+    @classmethod
+    def _ident(cls) -> dict[str, tuple[str, str]]:
+        return {"2": (cls.EMAIL, cls.ORG)}
+
+    @staticmethod
+    def _usage() -> dict[str, dict[str, float]]:
+        return {"five_hour": {"pct": 12.0}, "seven_day": {"pct": 5.0}}
+
+    @staticmethod
+    def _cred(name: str, expires_in_s: int = 3600) -> str:
+        return json.dumps({
+            "claudeAiOauth": {
+                "accessToken": f"at-{name}",
+                "refreshToken": f"rt-{name}",
+                "expiresAt": int((time.time() + expires_in_s) * 1000),
+            }
+        })
+
+    def _quarantined_idle_slot(self, temp_home: Path, monkeypatch, old: str):
+        (temp_home / ".claude.json").write_text(json.dumps({
+            "oauthAccount": {
+                "emailAddress": "active@example.com",
+                "accountUuid": "active-uuid",
+                "organizationUuid": "active-org",
+            }
+        }))
+        s = ClaudeAccountSwitcher()
+        s._setup_directories()
+        s._write_json(s.sequence_file, {
+            "activeAccountNumber": 1,
+            "sequence": [1, 2],
+            "accounts": {
+                "1": {
+                    "email": "active@example.com",
+                    "uuid": "active-uuid",
+                    "organizationUuid": "active-org",
+                },
+                "2": {
+                    "email": self.EMAIL,
+                    "uuid": self.UUID,
+                    "organizationUuid": self.ORG,
+                },
+            },
+        })
+        s._write_account_credentials("1", "active@example.com", self._cred("active", 3600))
+        s._write_credentials(self._cred("active", 3600))
+        s._write_account_credentials("2", self.EMAIL, old)
+        claims = s._usage_store.reserve(["2"], self._ident(), respect_plans=False)
+        s._usage_store.record(
+            {"2": FetchRecord(
+                error="invalid_grant",
+                struck_fp=oauth.credential_fingerprint(old),
+            )},
+            self._ident(),
+            claims,
+        )
+        net = MagicMock()
+        net.usage.return_value = oauth.UsageOutcome(usage=self._usage())
+        net.refresh.return_value = oauth.RefreshOutcome(
+            credentials=None, error="invalid_grant"
+        )
+        monkeypatch.setattr(oauth, "try_fetch_usage_for_account", net.usage)
+        monkeypatch.setattr(oauth, "try_refresh_oauth_credentials", net.refresh)
+        after_backoff = s._usage_store.clock() + 600
+        s._usage_store.clock = lambda: after_backoff
+        return s, net
+
+    @staticmethod
+    def _seed_session(
+        s: ClaudeAccountSwitcher, creds: str, *, email: str = EMAIL, org: str = ORG
+    ) -> Path:
+        session_dir = s._session_dir("2", TestSessionProfileQuarantineRecovery.EMAIL)
+        session_dir.mkdir(parents=True, exist_ok=True)
+        (session_dir / ".credentials.json").write_text(creds)
+        (session_dir / ".claude.json").write_text(json.dumps({
+            "oauthAccount": {"emailAddress": email, "organizationUuid": org}
+        }))
+        return session_dir
+
+    def test_renewed_session_profile_heals_quarantined_slot(
+        self, temp_home: Path, monkeypatch
+    ):
+        from claude_swap.json_output import USAGE_RELOGIN_REQUIRED
+
+        old = self._cred("old", -3600)
+        s, net = self._quarantined_idle_slot(temp_home, monkeypatch, old)
+        entries = s._collect_usage_entries(s._build_accounts_info(), fetch={"2"})
+        assert entries["2"].sentinel == USAGE_RELOGIN_REQUIRED
+        assert net.mock_calls == []
+
+        new = self._cred("new", 7200)
+        self._seed_session(s, new)
+
+        healed = s._collect_usage_entries(s._build_accounts_info(), fetch={"2"})
+        assert healed["2"].sentinel is None
+        assert healed["2"].last_good == self._usage()
+        assert s._read_account_credentials("2", self.EMAIL) == new
+        assert not s._usage_store.entries(self._ident())["2"].token_dead()
+        net.refresh.assert_not_called()
+        net.usage.assert_called_once()
+
+    def test_live_session_is_not_adopted_or_unquarantined(
+        self, temp_home: Path, monkeypatch
+    ):
+        from claude_swap.json_output import USAGE_RELOGIN_REQUIRED
+
+        old = self._cred("old", -3600)
+        s, net = self._quarantined_idle_slot(temp_home, monkeypatch, old)
+        new = self._cred("new", 7200)
+        session_dir = self._seed_session(s, new)
+        records = session_dir / "sessions"
+        records.mkdir()
+        (records / f"{os.getpid()}.json").write_text(json.dumps({"pid": os.getpid()}))
+
+        entries = s._collect_usage_entries(s._build_accounts_info(), fetch={"2"})
+        assert entries["2"].sentinel == USAGE_RELOGIN_REQUIRED
+        assert s._read_account_credentials("2", self.EMAIL) == old
+        assert s._usage_store.entries(self._ident())["2"].token_dead()
+        assert net.mock_calls == []
+
+    def test_drifted_session_identity_stays_quarantined(
+        self, temp_home: Path, monkeypatch
+    ):
+        from claude_swap.json_output import USAGE_RELOGIN_REQUIRED
+
+        old = self._cred("old", -3600)
+        s, net = self._quarantined_idle_slot(temp_home, monkeypatch, old)
+        self._seed_session(s, self._cred("foreign", 7200), email="other@example.com")
+
+        entries = s._collect_usage_entries(s._build_accounts_info(), fetch={"2"})
+        assert entries["2"].sentinel == USAGE_RELOGIN_REQUIRED
+        assert s._read_account_credentials("2", self.EMAIL) == old
+        assert net.mock_calls == []
+
+    def test_stale_profile_stays_quarantined(self, temp_home: Path, monkeypatch):
+        from claude_swap.json_output import USAGE_RELOGIN_REQUIRED
+        from claude_swap.session import mark_session_stale
+
+        old = self._cred("old", -3600)
+        s, net = self._quarantined_idle_slot(temp_home, monkeypatch, old)
+        session_dir = self._seed_session(s, self._cred("new", 7200))
+        mark_session_stale(session_dir)
+
+        entries = s._collect_usage_entries(s._build_accounts_info(), fetch={"2"})
+        assert entries["2"].sentinel == USAGE_RELOGIN_REQUIRED
+        assert s._read_account_credentials("2", self.EMAIL) == old
+        assert net.mock_calls == []
+
+    def test_unfingerprinted_strike_does_not_adopt_or_unquarantine(
+        self, temp_home: Path, monkeypatch
+    ):
+        from claude_swap.json_output import USAGE_RELOGIN_REQUIRED
+
+        old = self._cred("old", -3600)
+        s, net = self._quarantined_idle_slot(temp_home, monkeypatch, old)
+        s._usage_store.clear_dead_token(["2"], self._ident(), claims={})
+        claims = s._usage_store.reserve(["2"], self._ident(), respect_plans=False)
+        s._usage_store.record(
+            {"2": FetchRecord(error="invalid_grant", struck_fp=None)},
+            self._ident(),
+            claims,
+        )
+        after_backoff = s._usage_store.clock() + 600
+        s._usage_store.clock = lambda: after_backoff
+        self._seed_session(s, self._cred("new", 7200))
+
+        entries = s._collect_usage_entries(s._build_accounts_info(), fetch={"2"})
+        assert entries["2"].sentinel == USAGE_RELOGIN_REQUIRED
+        assert s._read_account_credentials("2", self.EMAIL) == old
+        assert net.mock_calls == []

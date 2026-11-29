@@ -6221,7 +6221,13 @@ class ClaudeAccountSwitcher:
                 continue
             entry = entries[num]
             _i = info_by_num[num]
-            if self._entry_token_dead(entry, num, _i[1], _i[5], _i[4]):
+            dead = self._entry_token_dead(entry, num, _i[1], _i[5], _i[4])
+            if dead:
+                updated_info = self._try_adopt_quarantined_session(entry, num, _i)
+                if updated_info is not None:
+                    info_by_num[num] = _i = updated_info
+                    dead = self._entry_token_dead(entry, num, _i[1], _i[5], _i[4])
+            if dead:
                 if self._active_login_replaced(entry, _i):
                     relogged.add(num)
                 else:
@@ -6456,6 +6462,42 @@ class ClaudeAccountSwitcher:
         else:
             stored = backup
         return self._entry_token_dead(entry, num, email, stored, is_active)
+
+    def _try_adopt_quarantined_session(
+        self,
+        entry: UsageEntry,
+        num: str,
+        account_info: tuple[int, str, str, str, bool, str, str],
+    ) -> tuple[int, str, str, str, bool, str, str] | None:
+        """Adopt a renewed quiescent session-profile login for a quarantined slot.
+
+        Returns the refreshed account_info tuple when adoption updated the backup
+        and it can be re-read cleanly, else None.
+        """
+        acc_num, email, org_name, org_uuid, is_active, _creds, alias = account_info
+        profile = self._session_profile_ahead(num, email, org_uuid or "")
+        if not profile or entry.token_dead(
+            stored_fp=oauth.credential_fingerprint(profile)
+        ):
+            return None
+        try:
+            adopted = self._adopt_session_credential(num, email, org_uuid or "")
+        except LockError:
+            adopted = None
+        except (ClaudeSwitchError, OSError) as e:
+            self._logger.warning(
+                f"Could not adopt account {num}'s session profile "
+                f"credential into its backup: {e}"
+            )
+            adopted = None
+        if not adopted:
+            return None
+        if is_active:
+            return account_info
+        fresh_backup, unreadable = self._read_account_credentials_ex(num, email)
+        if unreadable:
+            return None
+        return (acc_num, email, org_name, org_uuid, is_active, fresh_backup, alias)
 
     def _entry_token_dead(
         self,
