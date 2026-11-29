@@ -112,7 +112,7 @@ Read next: the module docstring of `session.py`.
 
 `cswap login` calls `login_account`, which starts with `signin.run`: Claude Code's own `claude auth login`, run with `CLAUDE_CONFIG_DIR` pointing at a scratch directory, so the live login is not touched. cswap speaks no OAuth for this. It reads back the account and the credential Claude Code stored in that directory and deletes it.
 
-`login_account` then checks whose credential it is and, under cswap's lock, stores it in the slot that account already has or in a new one. A new slot is not activated. When the account is the one Claude Code is using, the live login is rewritten from the slot through the forced activation of `_perform_switch`.
+`login_account` then checks whose credential it is and, under the three locks a switch takes, stores it in the slot that account already has or in a new one. A new slot is not activated. When the account is the one Claude Code is using, the live login is rewritten from the slot before the locks are released, so a switch never finds the slot holding a newer login than the live store.
 
 Read next: the module docstring of `signin.py`, and the docstring of `login_account`.
 

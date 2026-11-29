@@ -4767,11 +4767,13 @@ class ClaudeAccountSwitcher:
           ``cswap add``, which stores the login Claude Code holds.
 
         When the replaced login is the one Claude Code is using, the live
-        login is then rewritten from the slot by the forced activation of
-        ``_perform_switch``, so the two do not hold different logins.
+        login is rewritten from the slot (``_activate_stored_login``) before
+        the locks are released. A switch backs the live login up into its
+        slot, so one that found the slot holding a newer login than the live
+        store would replace the new login with the old one.
 
-        The ownership check and the dead-login lookup run before the account
-        lock is taken; under it there is only local I/O.
+        The ownership check and the dead-login lookup run before the locks
+        are taken; under them there is only local I/O.
 
         Args:
             identifier: NUM|EMAIL|ALIAS of a stored account to sign in again.
@@ -4858,10 +4860,21 @@ class ClaudeAccountSwitcher:
             else None
         )
 
-        with FileLock(self.lock_file):
+        activation_error: ClaudeSwitchError | None = None
+        activation_warnings: list[str] = []
+        with FileLock(self.lock_file), claude_credentials_lock(), claude_config_lock():
             outcome, account_num, is_live = self._store_sign_in(
                 result, credentials, target, alias, dead_slot
             )
+            if outcome == "updated" and is_live:
+                try:
+                    self._activate_stored_login(
+                        self._get_sequence_data(), account_num, identity,
+                        account_num, force_activate=True, emit_output=False,
+                        warnings_out=activation_warnings,
+                    )
+                except ClaudeSwitchError as e:
+                    activation_error = e
 
         if outcome == "unmanaged":
             print(
@@ -4902,20 +4915,15 @@ class ClaudeAccountSwitcher:
             f"Updated credentials for account {account_num} by sign-in: "
             f"{result.email}"
         )
-        if is_live:
-            try:
-                op = self._perform_switch(
-                    account_num, emit_output=False, force_activate=True
-                )
-            except ClaudeSwitchError as e:
-                raise SwitchError(
-                    f"Account {account_num}'s stored login was updated, but "
-                    f"the login Claude Code is using was not rewritten: {e} "
-                    f"Once that is resolved, run: cswap switch {account_num} "
-                    "--force"
-                ) from e
-            for message in op.get("warnings", []):
-                warning(message)
+        if activation_error is not None:
+            raise SwitchError(
+                f"Account {account_num}'s stored login was updated, but the "
+                f"login Claude Code is using was not rewritten: "
+                f"{activation_error} Once that is resolved, run: cswap switch "
+                f"{account_num} --force"
+            ) from activation_error
+        for message in activation_warnings:
+            warning(message)
         print(f"{accent('Updated credentials')} for Account {account_num} ({who}).")
         if is_live:
             print(dimmed("Claude Code now uses the new login."))
@@ -4930,10 +4938,22 @@ class ClaudeAccountSwitcher:
     ) -> tuple[str, str | None, bool]:
         """Decide where a completed sign-in belongs and store it there.
 
-        The caller holds the account lock, and the roster is read again under
-        it, so a slot removed or re-added while the browser was open is seen
-        as it is now. ``dead_slot`` is the slot whose stored login was marked
+        The caller holds the locks a switch takes, and the roster and the
+        live identity are read again under them, so a slot removed or
+        re-added and a switch made while the browser was open are seen as
+        they are now. ``dead_slot`` is the slot whose stored login was marked
         dead when the sign-in finished, if any.
+
+        A slot is the account's when the address and the organization match.
+        When both the slot and the sign-in also carry an account id, the ids
+        must agree: an address can pass to a new account, and the switch's
+        backup treats that one as a different account
+        (``_attribute_live_credential`` compares the id first), so its login
+        does not belong in the slot. A slot without an id gets the one that
+        came back.
+
+        The config is written before the credential, so a config write that
+        fails leaves the slot with the login it had.
 
         Returns ``(outcome, slot, is_live)``. ``outcome`` is ``"added"`` or
         ``"updated"`` for a stored login, ``"kept"`` when the account's
@@ -4942,7 +4962,8 @@ class ClaudeAccountSwitcher:
         says whether the account is the one Claude Code is using.
 
         Raises:
-            SignInError: ``target`` names a slot that is not this account's.
+            SignInError: ``target`` names a slot that is not this account's,
+                or the account's slot records another account id.
             ValidationError: ``alias`` belongs to another account.
         """
         data = self._get_sequence_data()
@@ -4968,6 +4989,17 @@ class ClaudeAccountSwitcher:
                 f"{target} is {record.get('email', '')} [{target_tag}]. "
                 f"Nothing was changed. {self._OTHER_ACCOUNT_HINT}"
             )
+        stored_uuid = (
+            (accounts[slot].get("uuid") or "").strip() if slot is not None else ""
+        )
+        if stored_uuid and result.account_uuid and stored_uuid != result.account_uuid:
+            raise SignInError(
+                f"You signed in as {result.email} [{tag}], but Account {slot} "
+                "stores a different account under the same address and "
+                "organization (the account ids differ). Nothing was changed. "
+                f"If that account no longer exists, run: cswap remove {slot}, "
+                "then cswap login"
+            )
         is_live = self._live_identity_matches(
             result.email, result.organization_uuid
         )
@@ -4983,8 +5015,8 @@ class ClaudeAccountSwitcher:
                 raise ValidationError(
                     f"Alias '{alias}' is already used by account {conflict}"
                 )
-        self._write_account_credentials(account_num, result.email, credentials)
         self._write_account_config(account_num, result.email, result.config)
+        self._write_account_credentials(account_num, result.email, credentials)
         if slot is None:
             accounts[account_num] = {
                 "email": result.email,
@@ -4997,6 +5029,8 @@ class ClaudeAccountSwitcher:
             if int(account_num) not in sequence:
                 sequence.append(int(account_num))
                 sequence.sort()
+        elif not stored_uuid and result.account_uuid:
+            accounts[account_num]["uuid"] = result.account_uuid
         if alias is not None:
             accounts[account_num]["alias"] = alias
         data["lastUpdated"] = get_timestamp()

@@ -276,13 +276,51 @@ def test_an_account_can_be_named_by_alias(temp_home: Path):
     assert s._read_account_credentials("2", "b@example.com") == _creds("new")
 
 
+@pytest.mark.parametrize("named", [True, False])
+def test_an_address_that_now_belongs_to_another_account_stores_nothing(
+    temp_home: Path, named
+):
+    """Same address and organization, another account id: the slot's login
+    is not replaced and is not reported as already saved."""
+    s = _switcher(temp_home, stored=((1, A), (2, B)))
+    args = ("2",) if named else ()
+
+    with pytest.raises(SignInError, match="account ids differ") as e:
+        _login(s, _sign_in("b@example.com", "org-b", "u-b-recreated"), *args)
+
+    assert "cswap remove 2" in str(e.value)
+    assert s._read_account_credentials("2", "b@example.com") == _creds("old2")
+    assert s._get_sequence_data()["accounts"]["2"]["uuid"] == "u-b"
+
+
+def test_a_slot_without_an_account_id_gets_the_one_that_came_back(temp_home: Path):
+    s = _switcher(temp_home, stored=((1, A), (2, ("b@example.com", "org-b", ""))))
+
+    _login(s, _sign_in(*B), "2")
+
+    assert s._read_account_credentials("2", "b@example.com") == _creds("new")
+    assert s._get_sequence_data()["accounts"]["2"]["uuid"] == "u-b"
+
+
+def test_a_failed_config_write_leaves_the_slot_with_the_login_it_had(
+    temp_home: Path,
+):
+    s = _switcher(temp_home, stored=((1, A), (2, B)))
+
+    with patch.object(s, "_write_account_config", side_effect=OSError("disk full")):
+        with pytest.raises(OSError, match="disk full"):
+            _login(s, _sign_in(*B), "2")
+
+    assert s._read_account_credentials("2", "b@example.com") == _creds("old2")
+
+
 # -- the account Claude Code is using ----------------------------------------
 
 
 def test_the_live_account_with_a_healthy_login_is_left_alone(temp_home: Path):
     s = _switcher(temp_home)
 
-    with patch.object(s, "_perform_switch") as activate:
+    with patch.object(s, "_activate_stored_login") as activate:
         _login(s, _sign_in(*A))
 
     activate.assert_not_called()
@@ -295,30 +333,34 @@ def test_renewing_the_live_account_rewrites_the_live_login_from_the_slot(
     s = _switcher(temp_home)
     seen = {}
 
-    def activate(account_num, **kwargs):
+    def activate(data, target, identity, current, *, warnings_out, **kwargs):
         # The slot already holds the new login when the activation reads it.
         seen["slot"] = s._read_account_credentials("1", "a@example.com")
-        seen["call"] = (account_num, kwargs)
-        return {"warnings": ["a session is running"]}
+        seen["call"] = (target, identity, current, kwargs)
+        warnings_out.append("the old login could not be kept")
 
-    with patch.object(s, "_perform_switch", side_effect=activate):
+    with patch.object(s, "_activate_stored_login", side_effect=activate):
         _login(s, _sign_in(*A), "1")
 
     assert seen["slot"] == _creds("new")
-    assert seen["call"] == ("1", {"emit_output": False, "force_activate": True})
+    assert seen["call"] == (
+        "1", ("a@example.com", "org-a"), "1",
+        {"emit_output": False, "force_activate": True},
+    )
     captured = capsys.readouterr()
     assert "Claude Code now uses the new login" in captured.out
-    assert "a session is running" in captured.out + captured.err
+    assert "the old login could not be kept" in captured.out + captured.err
 
 
 def test_a_dead_live_account_is_repaired_without_naming_it(temp_home: Path):
     s = _switcher(temp_home)
 
     with patch.object(s, "_slot_token_dead", return_value=True), \
-         patch.object(s, "_perform_switch", return_value={"warnings": []}) as activate:
+         patch.object(s, "_activate_stored_login") as activate:
         _login(s, _sign_in(*A))
 
-    activate.assert_called_once_with("1", emit_output=False, force_activate=True)
+    activate.assert_called_once()
+    assert activate.call_args.args[1] == "1"
     assert s._read_account_credentials("1", "a@example.com") == _creds("new")
 
 
@@ -344,12 +386,62 @@ def test_a_failed_activation_says_the_slot_was_updated_and_what_to_run(
 ):
     s = _switcher(temp_home)
 
-    with patch.object(s, "_perform_switch", side_effect=SwitchError("busy.")):
+    with patch.object(
+        s, "_activate_stored_login", side_effect=SwitchError("busy.")
+    ):
         with pytest.raises(SwitchError, match="cswap switch 1 --force") as e:
             _login(s, _sign_in(*A), "1")
 
     assert "busy." in str(e.value)
     assert s._read_account_credentials("1", "a@example.com") == _creds("new")
+
+
+def test_a_switch_right_after_renewing_the_live_account_finds_both_in_step(
+    temp_home: Path,
+):
+    """Another cswap switches away the moment the renewal lets go of its
+    locks. The slot and the live store already hold the new login by then, so
+    the slot keeps it and the other switch stands."""
+    s = _switcher(temp_home, stored=((1, A), (2, B)))
+    s._write_credentials(_creds("live-old"))
+
+    # The first thing login_account does once its locks are released.
+    with patch.object(
+        s._usage_store, "clear_dead_token",
+        side_effect=lambda *a, **k: s.switch_to("2"),
+    ):
+        _login(s, _sign_in(*A), "1")
+
+    stored = json.loads(s._read_account_credentials("1", "a@example.com"))
+    assert stored["claudeAiOauth"]["refreshToken"] == "rt-new"
+    assert s._get_sequence_data()["activeAccountNumber"] == 2
+    live = json.loads(s._get_claude_config_path().read_text(encoding="utf-8"))
+    assert live["oauthAccount"]["emailAddress"] == "b@example.com"
+
+
+def test_a_switch_made_while_the_browser_was_open_is_left_standing(
+    temp_home: Path, capsys
+):
+    """The person switched to another account before the sign-in finished:
+    the slot gets the new login and the live login is not touched."""
+    s = _switcher(temp_home, stored=((1, A), (2, B)))
+    s._write_credentials(_creds("old1"))
+
+    def switch_then_return(*args, **kwargs):
+        s.switch_to("2")
+        capsys.readouterr()
+        return _sign_in(*A)
+
+    with patch("claude_swap.signin.run", side_effect=switch_then_return), \
+         patch.object(s, "_activate_stored_login") as activate:
+        s.login_account("1")
+
+    activate.assert_not_called()
+    assert s._read_account_credentials("1", "a@example.com") == _creds("new")
+    assert s._get_sequence_data()["activeAccountNumber"] == 2
+    out = capsys.readouterr().out
+    assert "Updated credentials" in out
+    assert "now uses the new login" not in out
 
 
 def test_the_live_account_without_a_slot_is_left_to_add(temp_home: Path, capsys):
