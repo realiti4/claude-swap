@@ -64,6 +64,7 @@ _SUBCOMMAND_FLAGS = {
     "ls": "--list",
     "status": "--status",
     "add": "--add-account",
+    "login": "--login",
     "add-token": "--add-token",
     "remove": "--remove-account",
     "rm": "--remove-account",
@@ -430,7 +431,7 @@ def _unclaimed_command(argv: list[str]) -> None:
         prog=f"{_prog_name()} unclaimed",
         description=(
             "List stashed credential entries, or purge one by id. "
-            "Purging deletes the bytes — recovery is /login + `cswap add`."
+            "Purging deletes the bytes — recovery is `cswap login`."
         ),
     )
     parser.add_argument(
@@ -1567,7 +1568,9 @@ Commands:
   %(prog)s status                     show current account
   %(prog)s switch                     rotate to the next account
   %(prog)s switch <num|email>         switch to a specific account
-  %(prog)s add                        add the current account
+  %(prog)s add                        add the account Claude Code is signed in as
+  %(prog)s login                      sign in to another account and add it; the active one stays
+  %(prog)s login <num|email>          sign in again as a stored account
   %(prog)s add-token [TOKEN|-]        register a setup-token or API key
   %(prog)s remove <num|email>         remove an account
   %(prog)s disable <num|email>        hold an account out of auto-rotation
@@ -1610,6 +1613,8 @@ Aliases: ls=list  rm=remove  update=upgrade""",
   %(prog)s list --json
   %(prog)s import-usage usage.json --hold 600  # adopt another machine's list --json
   %(prog)s add --slot 3                      # add to a specific slot
+  %(prog)s login --email me@example.com      # pre-fill the address on the sign-in page
+  %(prog)s login 2 --browser                 # the default browser already holds account 2
   %(prog)s add-token sk-ant-oat01-... --email me@example.com
   %(prog)s run 2 -- --resume                 # forward args after '--' to claude
   %(prog)s auto --once                       # single auto-switch tick (cron-friendly)
@@ -1683,7 +1688,22 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
             "Email address for the account. Optional with 'add-token'; "
             "defaults to setup-token-{slot}@token.local (or "
             "api-key-{slot}@token.local for API keys) since these tokens "
-            "carry no real email metadata."
+            "carry no real email metadata. With 'login', the address to "
+            "pre-fill on the sign-in page."
+        ),
+    )
+    parser.add_argument(
+        "--sso",
+        action="store_true",
+        help="Ask Claude Code for an SSO sign-in (use with 'login')",
+    )
+    parser.add_argument(
+        "--browser",
+        action="store_true",
+        help=(
+            "Let Claude Code open the sign-in in your default browser, which "
+            "signs in the account that browser already holds, instead of "
+            "printing a link to open yourself (use with 'login')"
         ),
     )
     parser.add_argument(
@@ -1694,7 +1714,7 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
     parser.add_argument(
         "--alias",
         metavar="NAME",
-        help="Set a short display alias for the account (use with 'add')",
+        help="Set a short display alias for the account (use with 'add' or 'login')",
     )
     parser.add_argument(
         "--force",
@@ -1877,13 +1897,20 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
         const="",
         help=argparse.SUPPRESS,
     )
+    group.add_argument(
+        "--login",
+        metavar="NUM|EMAIL",
+        nargs="?",
+        const="",
+        help=argparse.SUPPRESS,
+    )
 
     args = parser.parse_args(argv)
 
     # No action selected: emit a clean, subcommand-oriented message rather than
     # the raw argparse "one of the arguments ... is required" (which would list
     # the now-hidden legacy flags). Value actions can be falsy-but-set
-    # (--add-token uses const=""), so test those with `is not None`.
+    # (--add-token and --login use const=""), so test those with `is not None`.
     if not (
         args.add_account
         or args.list
@@ -1902,6 +1929,7 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
         or args.import_ is not None
         or args.import_usage is not None
         or args.add_token is not None
+        or args.login is not None
     ):
         parser.error("no command given — try '%(prog)s help'" % {"prog": _prog_name()})
 
@@ -1957,14 +1985,20 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
     if args.slot is not None and not (args.add_account or args.add_token is not None):
         parser.error("--slot can only be used with 'add' or 'add-token'")
 
-    if args.email is not None and args.add_token is None:
-        parser.error("--email can only be used with 'add-token'")
+    if args.email is not None and args.add_token is None and args.login is None:
+        parser.error("--email can only be used with 'add-token' or 'login'")
+
+    if args.sso and args.login is None:
+        parser.error("--sso can only be used with 'login'")
+
+    if args.browser and args.login is None:
+        parser.error("--browser can only be used with 'login'")
 
     if args.account is not None and not args.export:
         parser.error("--account can only be used with 'export'")
 
-    if args.alias is not None and not args.add_account:
-        parser.error("--alias can only be used with 'add'")
+    if args.alias is not None and not (args.add_account or args.login is not None):
+        parser.error("--alias can only be used with 'add' or 'login'")
 
     if args.force and not (args.import_ or args.switch_to):
         parser.error("--force can only be used with 'import' or 'switch <num|email>'")
@@ -2036,6 +2070,15 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
                 token=args.add_token,
                 email=args.email,
                 slot=args.slot,
+            )
+        elif args.login is not None:
+            # A bare `login` carries const="": sign in to another account.
+            switcher.login_account(
+                args.login or None,
+                email=args.email,
+                sso=args.sso,
+                alias=args.alias,
+                open_browser=args.browser,
             )
         elif args.remove_account:
             switcher.remove_account(args.remove_account)

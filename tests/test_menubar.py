@@ -900,8 +900,34 @@ def test_menu_note_keeps_the_state_and_drops_the_remedy():
     from claude_swap.switcher import USAGE_RELOGIN_REQUIRED
 
     note = menubar.SENTINEL_NOTES[USAGE_RELOGIN_REQUIRED]
-    assert "cswap add" in note, "premise: the note carries a remedy"
+    assert "cswap login" in note, "premise: the note carries a remedy"
     assert menubar.menu_note(note) == "re-login may be needed"
+
+
+def test_the_relogin_tooltip_names_the_account_to_sign_in_again():
+    from claude_swap.switcher import USAGE_RELOGIN_REQUIRED
+    from claude_swap.usage_store import UsageEntry
+
+    note = menubar._account_display_usage(
+        UsageEntry(sentinel=USAGE_RELOGIN_REQUIRED), 4
+    )
+    assert note.endswith("run: cswap login 4")
+    assert menubar.menu_note(note) == "re-login may be needed"
+
+
+def test_the_login_command_runs_cswap_login_and_only_that(tmp_path):
+    """The script a terminal opens for the menu bar's sign-in entry: the
+    resolved program, quoted, with ``login``."""
+    path = menubar.write_login_command(
+        tmp_path, ["/Users/some one/.local/bin/cswap"]
+    )
+
+    assert path == tmp_path / "login.command"
+    assert path.read_text(encoding="utf-8") == (
+        "#!/bin/sh\nexec '/Users/some one/.local/bin/cswap' login\n"
+    )
+    if sys.platform != "win32":
+        assert path.stat().st_mode & 0o777 == 0o700
 
 
 def test_every_sentinel_note_fits_a_menu_row():
@@ -931,7 +957,7 @@ def test_account_row_shows_the_sentinel_state_not_the_remedy():
         2, "b@x.com", menubar.SENTINEL_NOTES[USAGE_RELOGIN_REQUIRED]
     )
     assert label.endswith("re-login may be needed")
-    assert "cswap add" not in label
+    assert "cswap login" not in label
 
 
 def test_set_tooltip_reaches_the_native_item_and_tolerates_its_absence():

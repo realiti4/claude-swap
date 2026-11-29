@@ -575,7 +575,8 @@ class AutoScreen(Screen):
                 # locked keychain.
                 why = data.sentinel_label(
                     USAGE_API_KEY if acc.kind == "api_key"
-                    else acc.usage.sentinel or USAGE_NO_CREDENTIALS
+                    else acc.usage.sentinel or USAGE_NO_CREDENTIALS,
+                    acc.number,
                 )
                 entry.append(f"  {why}", style=palette.sev_warn)
                 lines[acc.number] = (None, head, entry)  # no stored login, no re-login note
@@ -595,7 +596,8 @@ class AutoScreen(Screen):
             head.append(acc.email, style=palette.foreground)
             if acc.usage.sentinel is not None:
                 entry.append(
-                    f"  {data.sentinel_label(acc.usage.sentinel)}", style=palette.muted
+                    f"  {data.sentinel_label(acc.usage.sentinel, acc.number)}",
+                    style=palette.muted,
                 )
                 ranked.append(((998.0,), acc.number))
             elif binding is None:
