@@ -11842,7 +11842,7 @@ class TestProvenanceGuard:
         assert entries[entry_id]["resolvedIdentity"]["uuid"] == "uuid-2"
         assert any(
             "ownership mismatch" in w and "belongs to Account-2" in w
-            and "cswap add --slot 2" in w
+            and "cswap login 2" in w
             for w in op["warnings"]
         ), op["warnings"]
         # The switch itself proceeded, onto the stored backup.

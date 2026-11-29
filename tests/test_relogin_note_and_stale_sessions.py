@@ -63,7 +63,7 @@ def test_the_relogin_note_does_not_condemn_a_live_credential_that_moved_on(
         f"{note!r} is false for the no_refresh_token half of this sentinel"
     )
     # The strike supports "the refresh failed" and nothing more.
-    assert "if it persists" in note and "cswap add" in note, (
+    assert "if it persists" in note and "cswap login" in note, (
         f"{note!r} must keep the remedy AND keep it conditional: one "
         "invalid_grant on a single-use grant does not require a re-login"
     )
