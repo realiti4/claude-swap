@@ -24,35 +24,17 @@ Easily switch between multiple Claude accounts without logging out, or let it sw
 
 ## Installation
 
-### Using uv (recommended)
-
 ```bash
-uv tool install claude-swap
-```
-
-### Using pipx
-
-```bash
-pipx install claude-swap
-```
-
-### From source
-
-```bash
-git clone https://github.com/realiti4/claude-swap.git
-cd claude-swap
-uv sync
-uv run cswap help
+uv tool install claude-swap     # or: pipx install claude-swap
 ```
 
 ### Updating
 
 ```bash
-cswap upgrade          # uv/pipx installs on macOS/Linux: auto-detects and upgrades
-# or run your installer directly:
-uv tool upgrade claude-swap
-pipx upgrade claude-swap
+cswap upgrade
 ```
+
+It finds your uv or pipx install and upgrades it. On Windows it prints the command to run instead.
 
 ## Usage
 
@@ -469,6 +451,10 @@ pipx uninstall claude-swap
 
 - Python 3.12+
 - Claude Code installed and logged in
+
+## Contributing
+
+[CONTRIBUTING.md](https://github.com/realiti4/claude-swap/blob/main/CONTRIBUTING.md) covers running from source, debugging, the tests and what a pull request should look like.
 
 ## License
 
