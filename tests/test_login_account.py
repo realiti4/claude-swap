@@ -514,6 +514,37 @@ def test_a_live_login_under_another_account_id_is_not_rewritten(temp_home: Path)
     assert s._read_active_credentials().value == _creds("live-other")
 
 
+@pytest.mark.parametrize("failing_write, slot_after", [(1, "old1"), (2, "new")])
+def test_a_roster_write_that_fails_while_renewing_the_live_account(
+    temp_home: Path, failing_write, slot_after
+):
+    """Renewing the live account writes the roster twice: with the slot, and
+    with the live rewrite. A failure of the first leaves the slot's login as
+    it was. A failure of the second leaves the new login in the slot and the
+    old one live, and the error says so and what to run."""
+    s = _switcher(temp_home)
+    s._write_credentials(_creds("live-old"))
+    write_json, roster_writes = s._write_json, []
+
+    def flaky(path, data, *args, **kwargs):
+        if path == s.sequence_file:
+            roster_writes.append(path)
+            if len(roster_writes) == failing_write:
+                raise OSError("disk full")
+        return write_json(path, data, *args, **kwargs)
+
+    expected = OSError if failing_write == 1 else SwitchError
+    with patch.object(s, "_write_json", side_effect=flaky):
+        with pytest.raises(expected, match="disk full") as e:
+            _login(s, _sign_in(*A), "1")
+
+    assert s._read_account_credentials("1", "a@example.com") == _creds(slot_after)
+    assert s._read_active_credentials().value == _creds("live-old")
+    if failing_write == 2:
+        assert "stored login was updated" in str(e.value)
+        assert "cswap switch 1 --force" in str(e.value)
+
+
 def test_the_live_account_without_a_slot_is_left_to_add(temp_home: Path, capsys):
     s = _switcher(temp_home, stored=())
 

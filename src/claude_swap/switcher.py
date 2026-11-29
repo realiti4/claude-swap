@@ -4867,7 +4867,7 @@ class ClaudeAccountSwitcher:
             result.account_uuid,
         )
 
-        activation_error: ClaudeSwitchError | None = None
+        activation_error: Exception | None = None
         activation_warnings: list[str] = []
         with FileLock(self.lock_file), claude_credentials_lock(), claude_config_lock():
             outcome, account_num, is_live = self._store_sign_in(
@@ -4880,7 +4880,9 @@ class ClaudeAccountSwitcher:
                         account_num, force_activate=True, emit_output=False,
                         warnings_out=activation_warnings,
                     )
-                except ClaudeSwitchError as e:
+                except (ClaudeSwitchError, OSError) as e:
+                    # A failed write included: the slot holds the new login
+                    # either way, and the message below says how to finish.
                     activation_error = e
 
         if outcome == "unmanaged":
@@ -4959,8 +4961,10 @@ class ClaudeAccountSwitcher:
         belongs neither in the slot nor over that live login. A slot without
         an id gets the one that came back.
 
-        The config is written before the credential, so a config write that
-        fails leaves the slot with the login it had.
+        An existing slot's credential is its last write: a write that fails
+        before it leaves the slot with the login it had, and nothing can fail
+        between it and the live rewrite that follows. A new slot is listed
+        last, so no slot is listed without a login.
 
         Returns ``(outcome, slot, is_live)``. ``outcome`` is ``"added"`` or
         ``"updated"`` for a stored login, ``"kept"`` when the account's
@@ -5019,8 +5023,8 @@ class ClaudeAccountSwitcher:
                     f"Alias '{alias}' is already used by account {conflict}"
                 )
         self._write_account_config(account_num, result.email, result.config)
-        self._write_account_credentials(account_num, result.email, credentials)
         if slot is None:
+            self._write_account_credentials(account_num, result.email, credentials)
             accounts[account_num] = {
                 "email": result.email,
                 "uuid": result.account_uuid,
@@ -5038,6 +5042,8 @@ class ClaudeAccountSwitcher:
             accounts[account_num]["alias"] = alias
         data["lastUpdated"] = get_timestamp()
         self._write_json(self.sequence_file, data)
+        if slot is not None:
+            self._write_account_credentials(account_num, result.email, credentials)
         return ("added" if slot is None else "updated"), account_num, is_live
 
     def remove_account(self, identifier: str, assume_yes: bool = False) -> None:
