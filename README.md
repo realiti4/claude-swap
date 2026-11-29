@@ -39,21 +39,21 @@ pipx upgrade claude-swap
 
 ## Usage
 
-### Add your first account
-
-Log into Claude Code with your first account, then:
+### Add the account you are logged in with
 
 ```bash
 cswap add
 ```
 
-### Add more accounts
+This saves the login Claude Code is using now.
+
+### Add other accounts
 
 ```bash
 cswap login
 ```
 
-This prints Claude Code's own sign-in link. Open it in a private window, sign in to the other account and paste the code back; the account you are using stays active. A normal window signs in the claude.ai account it already holds without asking, so `cswap login --browser` opens the link there only when that is the account you want.
+This prints a sign-in link. Open it in a private window, sign in to the other account and paste the code back. A normal window that is already logged in to claude.ai would sign in that account again. The account you are using stays active.
 
 Logging in with another account inside Claude Code and running `cswap add` works too. Do not run `/logout` first: current Claude Code may revoke the refresh token stored for the account you are leaving.
 
