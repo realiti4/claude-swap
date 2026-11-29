@@ -35,6 +35,7 @@ from __future__ import annotations
 import logging
 import os
 import random
+import sys
 import threading
 import time
 from contextlib import contextmanager
@@ -184,6 +185,12 @@ def proper_lockfile(
             break
         except FileExistsError:
             pass
+        except PermissionError:
+            # Windows answers a name whose directory is delete-pending (a
+            # peer removed it, a handle is still open) with ACCESS_DENIED.
+            # Cost: a real ACL denial there ends in ClaudeCodeLockTimeout.
+            if sys.platform != "win32":
+                raise
         if time.monotonic() - start > timeout:
             raise ClaudeCodeLockTimeout(
                 f"Could not acquire {lock_dir.name} — Claude Code appears "
@@ -191,10 +198,13 @@ def proper_lockfile(
             )
         try:
             held_mtime = os.stat(lock_dir).st_mtime
-        except FileNotFoundError:
+        except (FileNotFoundError, PermissionError) as e:
             # BACK OFF HERE TOO. A dangling symlink at the lock path answers
             # FileExistsError to mkdir and FileNotFoundError to stat, so this
-            # arm can repeat for the whole budget.
+            # arm can repeat for the whole budget. PermissionError is the
+            # delete-pending case above, Windows only.
+            if sys.platform != "win32" and not isinstance(e, FileNotFoundError):
+                raise
             _nap(_DECLINE_BACKOFF_S, start, timeout)
             continue
         if time.time() - held_mtime > staleness:

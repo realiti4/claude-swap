@@ -636,6 +636,84 @@ class _ForcedTakeoverRace:
         return os.rmdir(path, *args, **kwargs)
 
 
+def _fails_once(real, path, exc):
+    """`_raising`, but for the first call on `path` only: the retry must then
+    reach the real call. `fired` says whether the injection landed."""
+    fired: list[bool] = []
+
+    def stub(p, *a, **k):
+        if not fired and not isinstance(p, int) and os.fspath(p) == os.fspath(path):
+            fired.append(True)
+            raise exc
+        return real(p, *a, **k)
+
+    stub.fired = fired
+    return stub
+
+
+_DENIED = PermissionError(errno.EACCES, "Access is denied")
+
+
+class TestDeletePendingName:
+    """Windows answers `mkdir` and `stat` on a name whose directory was just
+    removed, but still has a handle open (delete pending), with
+    ERROR_ACCESS_DENIED: a PermissionError, not FileExistsError or
+    FileNotFoundError. On Windows that is contention to wait out; elsewhere it
+    is a real permission fault and must surface at once."""
+
+    @pytest.mark.parametrize("arm", ["mkdir", "stat"])
+    def test_a_denied_name_is_waited_out_on_windows(self, lock_dir, monkeypatch, arm):
+        monkeypatch.setattr(claude_locks, "sys", SimpleNamespace(platform="win32"))
+        if arm == "stat":
+            lock_dir.mkdir()
+            os.utime(lock_dir, (0, 0))  # stale: the retry takes it over
+        stub = _fails_once(getattr(os, arm), lock_dir, _DENIED)
+        monkeypatch.setattr(claude_locks.os, arm, stub)
+        with proper_lockfile(lock_dir, timeout=5.0):
+            assert lock_dir.is_dir()
+        assert stub.fired, "premise: the injection must have landed"
+
+    @pytest.mark.parametrize("arm", ["mkdir", "stat"])
+    def test_a_denied_name_still_raises_off_windows(self, lock_dir, monkeypatch, arm):
+        monkeypatch.setattr(claude_locks, "sys", SimpleNamespace(platform="linux"))
+        if arm == "stat":
+            lock_dir.mkdir()  # held and fresh: mkdir answers FileExistsError
+        monkeypatch.setattr(
+            claude_locks.os, arm, _raising(getattr(os, arm), lock_dir, _DENIED)
+        )
+        with pytest.raises(PermissionError):
+            with proper_lockfile(lock_dir, timeout=5.0):
+                pass
+
+    @pytest.mark.parametrize("arm", ["mkdir", "stat"])
+    def test_a_name_that_stays_denied_backs_off_then_times_out(
+        self, lock_dir, monkeypatch, arm
+    ):
+        """On Windows a real ACL denial is indistinguishable from delete
+        pending, so it ends in ClaudeCodeLockTimeout, and must not spin."""
+        monkeypatch.setattr(claude_locks, "sys", SimpleNamespace(platform="win32"))
+        real_mkdir, tries = os.mkdir, {"n": 0}
+
+        def mkdir(path, *a, **k):
+            if os.fspath(path) == os.fspath(lock_dir):
+                tries["n"] += 1
+                if arm == "mkdir":
+                    raise _DENIED
+            return real_mkdir(path, *a, **k)
+
+        if arm == "stat":
+            lock_dir.mkdir()
+            monkeypatch.setattr(
+                claude_locks.os, "stat", _raising(os.stat, lock_dir, _DENIED)
+            )
+        monkeypatch.setattr(claude_locks.os, "mkdir", mkdir)
+        _scripted_time(monkeypatch, 0.3)
+        with pytest.raises(ClaudeCodeLockTimeout):
+            with proper_lockfile(lock_dir, timeout=0.3):
+                pass
+        assert 1 < tries["n"] <= 20, f"{tries['n']} mkdir attempts in 0.3s"
+
+
 class TestLockPaths:
     def test_default_paths(self, temp_home, monkeypatch):
         monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
