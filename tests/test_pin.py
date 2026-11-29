@@ -9502,6 +9502,41 @@ class TestTheSwitchItselfNamesThePin:
         )
 
 
+class TestRenewingTheLiveSlotKeepsThePin:
+    """`cswap login` on the account Claude Code is using rewrites the live
+    login through `_activate_stored_login`, the same writer a `--force` switch
+    uses, so it owes the config the same pin identity and the same carry."""
+
+    def test_the_live_config_names_the_pin_and_the_pointers_are_carried(
+        self, temp_home: pathlib.Path, monkeypatch,
+    ):
+        from tests.test_login_account import (
+            A, B, _creds, _login, _sign_in, _switcher,
+        )
+
+        s = _switcher(temp_home, live=A, stored=((1, A), (2, B)))
+        monkeypatch.setattr(
+            "claude_swap.pin._pinned_email_now", lambda sw: (B[0], B[1]))
+        carried = []
+        monkeypatch.setattr(
+            "claude_swap.pin.carry_live_pointers", carried.append)
+
+        _login(s, _sign_in(*A), "1")
+
+        live = json.loads(s._get_claude_config_path().read_text(encoding="utf-8"))
+        # PREMISE: the renewal rewrote the live login, or the identity below
+        # is the untouched one.
+        assert s._read_active_credentials().value == _creds("new")
+        assert s._get_sequence_data()["activeAccountNumber"] == 1
+        assert live["oauthAccount"]["accountUuid"] == B[2], (
+            "DEFECT: renewing the live slot wrote its own account as the "
+            "bridge owner while a pin was set; got "
+            f"{live['oauthAccount']}"
+        )
+        assert live["numStartups"] == 7
+        assert carried == [s], "the renewal did not carry the live pointers"
+
+
 class TestPinnedIdentityIsWhatTheBridgeOwnerBecomes:
     """The identity file decides a live bridge's OWNER, so while a pin is set
     it has to name the pin.

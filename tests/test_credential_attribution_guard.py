@@ -447,6 +447,10 @@ EXPECTED_WRITE_SITE_ROSTER: dict[tuple[str, str], int] = {
     ("switcher.py", "_resync_rotated_backup"): 1,
     ("switcher.py", "_perform_switch_locked"): 1,
     ("switcher.py", "_rescue_foreign_successor"): 1,
+    # Reviewed 2026-11-29 (upstream `cswap login`): both writes follow
+    # `_reject_foreign_credential_capture` on the sign-in's own credential,
+    # attributed=True like `add_account`'s.
+    ("switcher.py", "_store_sign_in"): 2,
     ("transfer.py", "import_accounts"): 1,
 }
 
