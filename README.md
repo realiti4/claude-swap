@@ -270,6 +270,13 @@ On Linux/WSL, set `XDG_DATA_HOME` to override the default location.
 
 The log file, `claude-swap.log`, is in the backup directory too. Add `--debug` to a command (`cswap list --debug`) to record debug detail and print it to the terminal.
 
+<details>
+<summary>Shared home directories (NFS, clusters)</summary>
+
+If several machines share your home directory, run cswap on only one of them at a time, counting a `cswap auto` or dashboard left running and any session started with `cswap run`. cswap finds running sessions by local process id, and on NFS mounts where locks are local to each machine (`nolock`, `local_lock=all` or `local_lock=flock`) two machines can both take its lock and change the account list or refresh the same login at once.
+
+</details>
+
 ## Menu bar (macOS)
 
 <details>
