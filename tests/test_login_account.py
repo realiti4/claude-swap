@@ -1,0 +1,453 @@
+"""`cswap login` (ClaudeAccountSwitcher.login_account).
+
+The sign-in itself is `signin.run`, replaced here by the `SignIn` it would
+return; these tests are about which slot a completed sign-in lands in and
+what is left untouched.
+"""
+import json
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+
+from claude_swap import signin
+from claude_swap.exceptions import (
+    ConfigError,
+    SignInError,
+    SwitchError,
+    ValidationError,
+)
+from claude_swap.switcher import ClaudeAccountSwitcher
+
+
+def _creds(tag: str) -> str:
+    return json.dumps({"claudeAiOauth": {
+        "accessToken": f"sk-ant-oat01-{tag}", "refreshToken": f"rt-{tag}",
+        "expiresAt": 99999999999000}})
+
+
+def _account(email: str, org: str, uuid: str) -> dict:
+    return {
+        "emailAddress": email, "accountUuid": uuid,
+        "organizationUuid": org, "organizationName": f"{org} name" if org else "",
+    }
+
+
+def _sign_in(email: str, org: str, uuid: str, tag: str = "new") -> signin.SignIn:
+    account = _account(email, org, uuid)
+    return signin.SignIn(
+        email=email,
+        organization_uuid=org,
+        organization_name=account["organizationName"],
+        account_uuid=uuid,
+        credentials=_creds(tag),
+        config=json.dumps({"oauthAccount": account}),
+    )
+
+
+A = ("a@example.com", "org-a", "u-a")
+B = ("b@example.com", "org-b", "u-b")
+C = ("c@example.com", "org-c", "u-c")
+
+
+def _switcher(temp_home: Path, *, live=A, stored=((1, A),)) -> ClaudeAccountSwitcher:
+    """A switcher whose live login is ``live`` and whose slots are ``stored``."""
+    s = ClaudeAccountSwitcher()
+    s._setup_directories()
+    s._init_sequence_file()
+    if live is not None:
+        s._get_claude_config_path().write_text(
+            json.dumps({"oauthAccount": _account(*live), "numStartups": 7}),
+            encoding="utf-8",
+        )
+    data = s._get_sequence_data()
+    for num, (email, org, uuid) in stored:
+        data["accounts"][str(num)] = {
+            "email": email, "uuid": uuid, "organizationUuid": org,
+            "organizationName": f"{org} name", "added": "2026-01-01T00:00:00Z",
+        }
+        data["sequence"].append(num)
+        s._write_account_credentials(str(num), email, _creds(f"old{num}"))
+        s._write_account_config(
+            str(num), email, json.dumps({"oauthAccount": _account(email, org, uuid)})
+        )
+        if live is not None and (email, org) == live[:2]:
+            data["activeAccountNumber"] = num
+    s._write_json(s.sequence_file, data)
+    return s
+
+
+def _login(s: ClaudeAccountSwitcher, result, *args, **kwargs):
+    with patch("claude_swap.signin.run", return_value=result) as run:
+        s.login_account(*args, **kwargs)
+    return run
+
+
+# -- a new account -----------------------------------------------------------
+
+
+def test_a_new_account_gets_the_next_slot_and_is_not_activated(
+    temp_home: Path, capsys
+):
+    s = _switcher(temp_home)
+    live_before = s._get_claude_config_path().read_bytes()
+
+    _login(s, _sign_in(*B))
+
+    data = s._get_sequence_data()
+    assert data["accounts"]["2"]["email"] == "b@example.com"
+    assert data["accounts"]["2"]["uuid"] == "u-b"
+    assert data["accounts"]["2"]["organizationUuid"] == "org-b"
+    assert data["sequence"] == [1, 2]
+    assert s._read_account_credentials("2", "b@example.com") == _creds("new")
+    stored_config = json.loads(s._read_account_config("2", "b@example.com"))
+    assert stored_config["oauthAccount"]["emailAddress"] == "b@example.com"
+    # The login Claude Code is using, and cswap's record of it, are untouched.
+    assert data["activeAccountNumber"] == 1
+    assert s._get_claude_config_path().read_bytes() == live_before
+    out = capsys.readouterr().out
+    assert "Added" in out and "Account 2" in out
+    assert "still signed in as a@example.com" in out
+    assert "cswap switch 2" in out
+
+
+def test_a_new_account_with_no_live_login_says_how_to_start_using_it(
+    temp_home: Path, capsys
+):
+    s = _switcher(temp_home, live=None, stored=())
+
+    _login(s, _sign_in(*B))
+
+    assert s._get_sequence_data()["accounts"]["1"]["email"] == "b@example.com"
+    assert s._get_sequence_data()["activeAccountNumber"] is None
+    out = capsys.readouterr().out
+    assert "Claude Code is not signed in" in out and "cswap switch 1" in out
+
+
+def test_the_same_address_in_another_organization_is_a_new_account(temp_home: Path):
+    s = _switcher(temp_home)
+
+    _login(s, _sign_in("a@example.com", "org-other", "u-a2"))
+
+    accounts = s._get_sequence_data()["accounts"]
+    assert accounts["2"]["organizationUuid"] == "org-other"
+    assert s._read_account_credentials("1", "a@example.com") == _creds("old1")
+
+
+def test_an_alias_is_set_on_the_new_account(temp_home: Path):
+    s = _switcher(temp_home)
+
+    _login(s, _sign_in(*B), alias="Work")
+
+    assert s._get_sequence_data()["accounts"]["2"]["alias"] == "work"
+
+
+def test_an_alias_another_account_holds_stores_nothing(temp_home: Path):
+    s = _switcher(temp_home)
+    s.set_alias("1", "work")
+
+    with pytest.raises(ValidationError, match="already used by account 1"):
+        _login(s, _sign_in(*B), alias="work")
+
+    assert "2" not in s._get_sequence_data()["accounts"]
+
+
+def test_the_email_hint_is_passed_to_the_sign_in(temp_home: Path):
+    s = _switcher(temp_home)
+
+    run = _login(s, _sign_in(*B), email="b@example.com", sso=True)
+
+    run.assert_called_once_with(
+        s.backup_dir, email="b@example.com", sso=True, open_browser=False
+    )
+
+
+def test_the_link_is_left_to_the_person_unless_the_browser_is_asked_for(
+    temp_home: Path, capsys
+):
+    """By default the sign-in says where to open the link; with the browser
+    asked for, that is passed on and the instruction is not printed."""
+    s = _switcher(temp_home)
+
+    _login(s, _sign_in(*B))
+    assert "private window" in capsys.readouterr().out.split("Added")[0]
+
+    run = _login(s, _sign_in(*C), open_browser=True)
+    run.assert_called_once_with(s.backup_dir, email=None, sso=False, open_browser=True)
+    assert "Open the link below" not in capsys.readouterr().out
+
+
+def test_the_instruction_names_the_account_being_signed_in_again(
+    temp_home: Path, capsys
+):
+    s = _switcher(temp_home, stored=((1, A), (2, B)))
+
+    _login(s, _sign_in(*B), "2")
+
+    assert "sign in as b@example.com" in capsys.readouterr().out
+
+
+def test_a_sign_in_as_another_address_than_asked_stores_nothing(temp_home: Path):
+    s = _switcher(temp_home)
+
+    with pytest.raises(SignInError, match="not c@example.com") as e:
+        _login(s, _sign_in(*B), email="c@example.com")
+
+    assert "private window" in str(e.value)
+    assert list(s._get_sequence_data()["accounts"]) == ["1"]
+
+
+def test_a_cancelled_sign_in_changes_nothing(temp_home: Path, capsys):
+    s = _switcher(temp_home)
+    before = s.sequence_file.read_bytes()
+
+    _login(s, None)
+
+    assert s.sequence_file.read_bytes() == before
+    assert "cancelled" in capsys.readouterr().out.lower()
+
+
+# -- an account that already has a slot --------------------------------------
+
+
+def test_a_healthy_stored_login_is_left_alone(temp_home: Path, capsys):
+    """The browser signed in an account that is already saved while another
+    was wanted: the slot keeps the login it had."""
+    s = _switcher(temp_home, stored=((1, A), (2, B)))
+
+    _login(s, _sign_in(*B))
+
+    assert s._read_account_credentials("2", "b@example.com") == _creds("old2")
+    assert list(s._get_sequence_data()["accounts"]) == ["1", "2"]
+    out = capsys.readouterr().out
+    assert "Already saved" in out and "Account 2" in out
+    assert "private window" in out
+    assert "cswap login 2" in out
+
+
+def test_a_dead_stored_login_is_replaced(temp_home: Path, capsys):
+    s = _switcher(temp_home, stored=((1, A), (2, B)))
+    s.set_alias("2", "spare")
+
+    with patch.object(s, "_slot_token_dead", return_value=True), \
+         patch.object(s._usage_store, "clear_dead_token") as clear:
+        _login(s, _sign_in(*B))
+
+    assert s._read_account_credentials("2", "b@example.com") == _creds("new")
+    clear.assert_called_once_with(["2"], {"2": ("b@example.com", "org-b")})
+    data = s._get_sequence_data()
+    assert data["accounts"]["2"]["alias"] == "spare"
+    assert data["activeAccountNumber"] == 1
+    assert "Updated credentials" in capsys.readouterr().out
+
+
+def test_naming_the_account_replaces_even_a_healthy_login(temp_home: Path):
+    s = _switcher(temp_home, stored=((1, A), (2, B)))
+
+    run = _login(s, _sign_in(*B), "2")
+
+    assert s._read_account_credentials("2", "b@example.com") == _creds("new")
+    # The stored address is what gets pre-filled on the sign-in page.
+    run.assert_called_once_with(
+        s.backup_dir, email="b@example.com", sso=False, open_browser=False
+    )
+
+
+def test_naming_an_account_and_signing_in_as_another_stores_nothing(
+    temp_home: Path,
+):
+    """Neither the named slot nor a new one: the person asked for account 2."""
+    s = _switcher(temp_home, stored=((1, A), (2, B)))
+
+    with pytest.raises(SignInError, match="Account 2 is b@example.com") as e:
+        _login(s, _sign_in(*C), "2")
+
+    assert "c@example.com" in str(e.value)
+    assert s._read_account_credentials("2", "b@example.com") == _creds("old2")
+    assert list(s._get_sequence_data()["accounts"]) == ["1", "2"]
+
+
+def test_an_account_can_be_named_by_alias(temp_home: Path):
+    s = _switcher(temp_home, stored=((1, A), (2, B)))
+    s.set_alias("2", "spare")
+
+    _login(s, _sign_in(*B), "spare")
+
+    assert s._read_account_credentials("2", "b@example.com") == _creds("new")
+
+
+# -- the account Claude Code is using ----------------------------------------
+
+
+def test_the_live_account_with_a_healthy_login_is_left_alone(temp_home: Path):
+    s = _switcher(temp_home)
+
+    with patch.object(s, "_perform_switch") as activate:
+        _login(s, _sign_in(*A))
+
+    activate.assert_not_called()
+    assert s._read_account_credentials("1", "a@example.com") == _creds("old1")
+
+
+def test_renewing_the_live_account_rewrites_the_live_login_from_the_slot(
+    temp_home: Path, capsys
+):
+    s = _switcher(temp_home)
+    seen = {}
+
+    def activate(account_num, **kwargs):
+        # The slot already holds the new login when the activation reads it.
+        seen["slot"] = s._read_account_credentials("1", "a@example.com")
+        seen["call"] = (account_num, kwargs)
+        return {"warnings": ["a session is running"]}
+
+    with patch.object(s, "_perform_switch", side_effect=activate):
+        _login(s, _sign_in(*A), "1")
+
+    assert seen["slot"] == _creds("new")
+    assert seen["call"] == ("1", {"emit_output": False, "force_activate": True})
+    captured = capsys.readouterr()
+    assert "Claude Code now uses the new login" in captured.out
+    assert "a session is running" in captured.out + captured.err
+
+
+def test_a_dead_live_account_is_repaired_without_naming_it(temp_home: Path):
+    s = _switcher(temp_home)
+
+    with patch.object(s, "_slot_token_dead", return_value=True), \
+         patch.object(s, "_perform_switch", return_value={"warnings": []}) as activate:
+        _login(s, _sign_in(*A))
+
+    activate.assert_called_once_with("1", emit_output=False, force_activate=True)
+    assert s._read_account_credentials("1", "a@example.com") == _creds("new")
+
+
+def test_renewing_the_live_account_really_replaces_the_live_credential(
+    temp_home: Path,
+):
+    """The same, with the activation not replaced: the live store and the
+    live config's account section end up holding the new login."""
+    s = _switcher(temp_home)
+    s._write_credentials(_creds("live-old"))
+
+    _login(s, _sign_in(*A), "1")
+
+    assert s._read_active_credentials().value == _creds("new")
+    live = json.loads(s._get_claude_config_path().read_text(encoding="utf-8"))
+    assert live["oauthAccount"]["emailAddress"] == "a@example.com"
+    assert live["numStartups"] == 7
+    assert s._get_sequence_data()["activeAccountNumber"] == 1
+
+
+def test_a_failed_activation_says_the_slot_was_updated_and_what_to_run(
+    temp_home: Path,
+):
+    s = _switcher(temp_home)
+
+    with patch.object(s, "_perform_switch", side_effect=SwitchError("busy.")):
+        with pytest.raises(SwitchError, match="cswap switch 1 --force") as e:
+            _login(s, _sign_in(*A), "1")
+
+    assert "busy." in str(e.value)
+    assert s._read_account_credentials("1", "a@example.com") == _creds("new")
+
+
+def test_the_live_account_without_a_slot_is_left_to_add(temp_home: Path, capsys):
+    s = _switcher(temp_home, stored=())
+
+    _login(s, _sign_in(*A))
+
+    assert s._get_sequence_data()["accounts"] == {}
+    assert "cswap add" in capsys.readouterr().out
+
+
+# -- refusals before and after the sign-in -----------------------------------
+
+
+def test_a_credential_that_is_another_accounts_is_refused(temp_home: Path):
+    """What the scratch store held does not belong to the account the scratch
+    config names (a Keychain item left by a dead run): nothing is stored."""
+    s = _switcher(temp_home)
+
+    with patch("claude_swap.oauth.fetch_oauth_profile",
+               return_value={"uuid": "u-someone-else", "email": "x@example.com",
+                             "organizationUuid": "org-x"}):
+        with pytest.raises(ConfigError, match="does not belong"):
+            _login(s, _sign_in(*B))
+
+    assert list(s._get_sequence_data()["accounts"]) == ["1"]
+
+
+def test_an_account_and_an_email_together_are_rejected_before_signing_in(
+    temp_home: Path,
+):
+    s = _switcher(temp_home)
+
+    with patch("claude_swap.signin.run") as run:
+        with pytest.raises(ValidationError, match="--email cannot be combined"):
+            s.login_account("1", email="a@example.com")
+
+    run.assert_not_called()
+
+
+def test_an_api_key_account_has_no_sign_in(temp_home: Path):
+    s = _switcher(temp_home, stored=())
+    s.add_account_from_token("sk-ant-api03-key")
+
+    with patch("claude_swap.signin.run") as run:
+        with pytest.raises(ValidationError, match="API key"):
+            s.login_account("1")
+
+    run.assert_not_called()
+
+
+def test_a_setup_token_account_records_no_account_to_sign_in_as(temp_home: Path):
+    s = _switcher(temp_home, stored=())
+    s.add_account_from_token("sk-ant-oat01-setup")
+
+    with patch("claude_swap.signin.run") as run:
+        with pytest.raises(ValidationError, match="added from a token"):
+            s.login_account("1")
+
+    run.assert_not_called()
+
+
+def test_an_account_removed_during_the_sign_in_is_reported(temp_home: Path):
+    s = _switcher(temp_home, stored=((1, A), (2, B)))
+
+    def remove_then_return(*args, **kwargs):
+        s.remove_account("2", assume_yes=True)
+        return _sign_in(*B)
+
+    with patch("claude_swap.signin.run", side_effect=remove_then_return):
+        with pytest.raises(SignInError, match="was removed"):
+            s.login_account("2")
+
+    assert list(s._get_sequence_data()["accounts"]) == ["1"]
+
+
+# -- the surrounding messages -------------------------------------------------
+
+
+def test_add_on_an_account_already_saved_points_at_login(
+    temp_home: Path, capsys
+):
+    s = _switcher(temp_home)
+
+    with patch.object(s, "_read_capture_credentials", return_value=_creds("live")):
+        s.add_account()
+
+    out = capsys.readouterr().out
+    assert "Updated credentials" in out
+    assert "cswap login" in out
+
+
+def test_the_relogin_note_names_the_account_when_it_is_known():
+    from claude_swap.switcher import (
+        SENTINEL_NOTES, USAGE_RELOGIN_REQUIRED, USAGE_API_KEY, sentinel_note,
+    )
+
+    assert sentinel_note(USAGE_RELOGIN_REQUIRED, 3).endswith("run: cswap login 3")
+    assert sentinel_note(USAGE_RELOGIN_REQUIRED).endswith("run: cswap login")
+    assert sentinel_note(USAGE_API_KEY, 3) == SENTINEL_NOTES[USAGE_API_KEY]
+    assert sentinel_note("some other state", 3) == "some other state"

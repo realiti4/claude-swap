@@ -19,10 +19,12 @@ from claude_swap import macos_keychain
 
 from claude_swap.exceptions import (
     AccountNotFoundError,
+    ClaudeSwitchError,
     ConfigError,
     CredentialReadError,
     LockError,
     SessionError,
+    SignInError,
     SwitchError,
     ValidationError,
 )
@@ -312,13 +314,31 @@ ERROR_NOTES = {
     ),
 }
 
+#: Domain of the placeholder address ``add_account_from_token`` gives a token
+#: that carries no account of its own.
+TOKEN_PLACEHOLDER_DOMAIN = "@token.local"
+
 SENTINEL_NOTES = {
     USAGE_TOKEN_EXPIRED: "token expired — refresh deferred this pass; retries automatically",
     USAGE_FOREIGN_CREDENTIAL: "live credential belongs to another account — a switch repairs it",
     USAGE_API_KEY: "API key (no quota)",
     USAGE_KEYCHAIN_UNAVAILABLE: "keychain unavailable — locked or in use; try again",
-    USAGE_RELOGIN_REQUIRED: "re-login needed — refresh token dead; log in with Claude Code, then run: cswap add",
+    USAGE_RELOGIN_REQUIRED: "re-login needed — refresh token dead; run: cswap login",
 }
+
+
+def sentinel_note(sentinel: str, account_num: str | int | None = None) -> str:
+    """The note shown under an account in a sentinel state.
+
+    The re-login note ends in the command that repairs it. That command takes
+    the account's number when the caller has one, which pre-fills the
+    account's address on the sign-in page; without a number it still repairs
+    the account once the browser signs that account in.
+    """
+    note = SENTINEL_NOTES.get(sentinel, sentinel)
+    if sentinel == USAGE_RELOGIN_REQUIRED and account_num is not None:
+        return f"{note} {account_num}"
+    return note
 
 
 def last_seen_note(entry: UsageEntry) -> str | None:
@@ -359,7 +379,9 @@ def _plan_marker(record: dict | None, now: float) -> str:
 
 
 def _usage_entry_lines(
-    entry: UsageEntry, login_expires_at: float | None = None
+    entry: UsageEntry,
+    login_expires_at: float | None = None,
+    account_num: str | int | None = None,
 ) -> list[str]:
     """Styled usage lines (sans indent) for one account's entry.
 
@@ -386,7 +408,7 @@ def _usage_entry_lines(
     login_row = _login_row(login_expires_at, entry.sentinel == USAGE_RELOGIN_REQUIRED)
     login_line = muted(_pad_row(*login_row, len(login_row[0]) + 1)) if login_row else None
     if entry.sentinel is not None:
-        out = [dimmed(SENTINEL_NOTES.get(entry.sentinel, entry.sentinel))]
+        out = [dimmed(sentinel_note(entry.sentinel, account_num))]
         last_seen = last_seen_note(entry)
         children = []
         if last_seen is not None and entry.sentinel != USAGE_API_KEY:
@@ -2960,8 +2982,8 @@ class ClaudeAccountSwitcher:
                 self._logger.error(
                     "Account %s's consumed successor could not be persisted "
                     "or stashed — it survives only for this pass. Fix the "
-                    "storage failure, then re-login and `cswap add` if the "
-                    "slot strikes.", account_num, exc_info=True,
+                    "storage failure, then `cswap login %s` if the slot "
+                    "strikes.", account_num, account_num, exc_info=True,
                 )
         if stashed_reason in _DEMOTING_STASH_REASONS:
             # The successor is parked, not persisted: the slot still holds the
@@ -3270,7 +3292,7 @@ class ClaudeAccountSwitcher:
         Write-only storage: entries are created when a switch displaces live
         credential bytes it could not attribute to the outgoing slot, and are
         never consumed automatically — recovery from any such state is the
-        documented ``/login`` + ``cswap add [--slot N]``.
+        documented ``cswap login N``.
         """
         return self._store._list_unclaimed_credentials()
 
@@ -4306,6 +4328,7 @@ class ClaudeAccountSwitcher:
                 f"{accent('Updated credentials')} for Account {account_num} "
                 f"({current_email} {muted(f'[{tag}]')})."
             )
+            print(dimmed("To add a different account, run: cswap login"))
             return
 
         # Determine slot number and collect confirmation decisions
@@ -4537,7 +4560,7 @@ class ClaudeAccountSwitcher:
             if slot is None:
                 slot = self._get_next_account_number()
             label = "api-key" if is_api_key else "setup-token"
-            email = f"{label}-{slot}@token.local"
+            email = f"{label}-{slot}{TOKEN_PLACEHOLDER_DOMAIN}"
 
         # Don't silently overwrite/convert an existing account of the other kind:
         # identity is matched on (email, org) only, so an api-key and an OAuth
@@ -4706,6 +4729,279 @@ class ClaudeAccountSwitcher:
             f"{accent('Added')} Account {account_num}: {email} "
             f"{muted('[personal]')} {muted(f'(from {source_label})')}"
         )
+
+    #: Printed whenever a sign-in came back as an account other than the one
+    #: wanted.
+    _OTHER_ACCOUNT_HINT = (
+        "A browser signs in the claude.ai account it already holds. To "
+        "choose another, open the sign-in link in a private window or a "
+        "different browser profile."
+    )
+
+    def login_account(
+        self,
+        identifier: str | None = None,
+        *,
+        email: str | None = None,
+        sso: bool = False,
+        alias: str | None = None,
+        open_browser: bool = False,
+    ) -> None:
+        """Sign in to an account through Claude Code and store the login.
+
+        The sign-in runs in a scratch profile (see the ``signin`` module), so
+        it does not touch the login Claude Code is using. The slot follows
+        from the account that came back:
+
+        - An account with no slot gets the next one. It is stored, not
+          activated.
+        - An account that has a slot keeps its stored login, unless that
+          login is marked dead or the slot was named with ``identifier``;
+          then the new login replaces it. A healthy login is left alone
+          because the usual cause is the browser signing in an account it
+          already held while another was wanted.
+        - With ``identifier`` the account that came back must be that slot's,
+          and with ``email`` it must have that address. Otherwise nothing is
+          stored.
+        - The account Claude Code is using, when it has no slot, is left to
+          ``cswap add``, which stores the login Claude Code holds.
+
+        When the replaced login is the one Claude Code is using, the live
+        login is then rewritten from the slot by the forced activation of
+        ``_perform_switch``, so the two do not hold different logins.
+
+        The ownership check and the dead-login lookup run before the account
+        lock is taken; under it there is only local I/O.
+
+        Args:
+            identifier: NUM|EMAIL|ALIAS of a stored account to sign in again.
+            email: Address to pre-fill on the sign-in page.
+            sso: Ask Claude Code for an SSO sign-in.
+            alias: Short display alias to set on the stored account.
+            open_browser: Let Claude Code open the link in the default
+                browser, which signs in the account that browser already
+                holds. Without it the person opens the printed link.
+        """
+        from claude_swap import signin
+
+        self._refuse_session_shell()
+        self._setup_directories()
+        self._init_sequence_file()
+        self._migrate_org_fields()
+
+        if alias is not None:
+            try:
+                alias = normalize_alias(alias)
+            except ValueError as e:
+                raise ValidationError(str(e)) from e
+
+        target: str | None = None
+        hint = email
+        if identifier is not None:
+            if email is not None:
+                raise ValidationError(
+                    "--email cannot be combined with an account: the "
+                    "account's stored address is used"
+                )
+            target, hint, _ = self.resolve_account(identifier)
+            if self._account_kind(target) == "api_key":
+                raise ValidationError(
+                    f"Account {target} is an API key, which has no sign-in. "
+                    f"Replace the key with: cswap add-token --slot {target}"
+                )
+            if hint.endswith(TOKEN_PLACEHOLDER_DOMAIN):
+                raise ValidationError(
+                    f"Account {target} was added from a token and records no "
+                    "account to sign in as. Add the account itself with: "
+                    "cswap login"
+                )
+        elif email is not None and not self._validate_email(email):
+            raise ValidationError(f"Invalid email format: {email}")
+
+        if not open_browser:
+            wanted = hint if target is not None else "the account to add"
+            print(
+                f"Open the link below in a browser window where you can sign "
+                f"in as {wanted}, then paste the code it shows here."
+            )
+            print(dimmed(
+                "A window already signed in to claude.ai uses that account "
+                "without asking. Use a private window for a different one."
+            ))
+        result = signin.run(
+            self.backup_dir, email=hint, sso=sso, open_browser=open_browser
+        )
+        if result is None:
+            print(dimmed("Sign-in cancelled. Nothing was changed."))
+            return
+
+        tag = self._get_display_tag(
+            result.email, result.organization_name, result.organization_uuid
+        )
+        who = f"{result.email} {muted(f'[{tag}]')}"
+        if email is not None and result.email.lower() != email.lower():
+            raise SignInError(
+                f"You signed in as {result.email} [{tag}], not {email}. "
+                f"Nothing was changed. {self._OTHER_ACCOUNT_HINT}"
+            )
+        credentials = self._reject_foreign_credential_capture(
+            result.credentials,
+            result.email,
+            result.organization_uuid,
+            result.account_uuid,
+        )
+        identity = (result.email, result.organization_uuid)
+        slot = self._find_account_slot(self._get_sequence_data() or {}, *identity)
+        dead_slot = (
+            slot
+            if slot is not None and self._slot_token_dead(slot, result.email)
+            else None
+        )
+
+        with FileLock(self.lock_file):
+            outcome, account_num, is_live = self._store_sign_in(
+                result, credentials, target, alias, dead_slot
+            )
+
+        if outcome == "unmanaged":
+            print(
+                f"{who} is the account Claude Code is signed in as now. "
+                "Nothing was changed. Save it with: cswap add"
+            )
+            print(dimmed(self._OTHER_ACCOUNT_HINT))
+            return
+        if outcome == "kept":
+            print(
+                f"{accent('Already saved')} as Account {account_num} ({who}). "
+                "Its stored login was left as it is."
+            )
+            print(dimmed(self._OTHER_ACCOUNT_HINT))
+            print(dimmed(
+                f"To sign Account {account_num} in again: "
+                f"cswap login {account_num}"
+            ))
+            return
+
+        self._usage_store.clear_dead_token([account_num], {account_num: identity})
+        if outcome == "added":
+            self._logger.info(
+                f"Added account {account_num} by sign-in: {result.email} "
+                f"(org: {result.organization_uuid or 'personal'})"
+            )
+            print(f"{accent('Added')} Account {account_num}: {who}")
+            live = self._get_current_account()
+            state = (
+                f"Claude Code is still signed in as {live[0]}."
+                if live
+                else "Claude Code is not signed in."
+            )
+            print(dimmed(f"{state} To use this account: cswap switch {account_num}"))
+            return
+
+        self._logger.info(
+            f"Updated credentials for account {account_num} by sign-in: "
+            f"{result.email}"
+        )
+        if is_live:
+            try:
+                op = self._perform_switch(
+                    account_num, emit_output=False, force_activate=True
+                )
+            except ClaudeSwitchError as e:
+                raise SwitchError(
+                    f"Account {account_num}'s stored login was updated, but "
+                    f"the login Claude Code is using was not rewritten: {e} "
+                    f"Once that is resolved, run: cswap switch {account_num} "
+                    "--force"
+                ) from e
+            for message in op.get("warnings", []):
+                warning(message)
+        print(f"{accent('Updated credentials')} for Account {account_num} ({who}).")
+        if is_live:
+            print(dimmed("Claude Code now uses the new login."))
+
+    def _store_sign_in(
+        self,
+        result,
+        credentials: str,
+        target: str | None,
+        alias: str | None,
+        dead_slot: str | None,
+    ) -> tuple[str, str | None, bool]:
+        """Decide where a completed sign-in belongs and store it there.
+
+        The caller holds the account lock, and the roster is read again under
+        it, so a slot removed or re-added while the browser was open is seen
+        as it is now. ``dead_slot`` is the slot whose stored login was marked
+        dead when the sign-in finished, if any.
+
+        Returns ``(outcome, slot, is_live)``. ``outcome`` is ``"added"`` or
+        ``"updated"`` for a stored login, ``"kept"`` when the account's
+        healthy stored login was left alone, and ``"unmanaged"`` when the
+        account is the one Claude Code is using and has no slot. ``is_live``
+        says whether the account is the one Claude Code is using.
+
+        Raises:
+            SignInError: ``target`` names a slot that is not this account's.
+            ValidationError: ``alias`` belongs to another account.
+        """
+        data = self._get_sequence_data()
+        accounts = data.setdefault("accounts", {})
+        slot = self._find_account_slot(data, result.email, result.organization_uuid)
+        tag = self._get_display_tag(
+            result.email, result.organization_name, result.organization_uuid
+        )
+        if target is not None and slot != target:
+            record = accounts.get(target)
+            if record is None:
+                raise SignInError(
+                    f"Account {target} was removed while the sign-in was "
+                    "open. Nothing was changed."
+                )
+            target_tag = self._get_display_tag(
+                record.get("email", ""),
+                record.get("organizationName", ""),
+                record.get("organizationUuid", ""),
+            )
+            raise SignInError(
+                f"You signed in as {result.email} [{tag}], but Account "
+                f"{target} is {record.get('email', '')} [{target_tag}]. "
+                f"Nothing was changed. {self._OTHER_ACCOUNT_HINT}"
+            )
+        is_live = self._live_identity_matches(
+            result.email, result.organization_uuid
+        )
+        if slot is None and is_live:
+            return "unmanaged", None, True
+        if slot is not None and target is None and slot != dead_slot:
+            return "kept", slot, is_live
+
+        account_num = slot or str(self._get_next_account_number())
+        if alias is not None:
+            conflict = self._alias_in_use(alias, exclude_num=account_num)
+            if conflict is not None:
+                raise ValidationError(
+                    f"Alias '{alias}' is already used by account {conflict}"
+                )
+        self._write_account_credentials(account_num, result.email, credentials)
+        self._write_account_config(account_num, result.email, result.config)
+        if slot is None:
+            accounts[account_num] = {
+                "email": result.email,
+                "uuid": result.account_uuid,
+                "organizationUuid": result.organization_uuid,
+                "organizationName": result.organization_name,
+                "added": get_timestamp(),
+            }
+            sequence = data.setdefault("sequence", [])
+            if int(account_num) not in sequence:
+                sequence.append(int(account_num))
+                sequence.sort()
+        if alias is not None:
+            accounts[account_num]["alias"] = alias
+        data["lastUpdated"] = get_timestamp()
+        self._write_json(self.sequence_file, data)
+        return ("added" if slot is None else "updated"), account_num, is_live
 
     def remove_account(self, identifier: str, assume_yes: bool = False) -> None:
         """Remove account from managed accounts.
@@ -6378,8 +6674,8 @@ class ClaudeAccountSwitcher:
                     out.append(
                         f"Account-{other} and Account-{snum} hold the same "
                         f"credential ({email}) — one slot's backup was "
-                        "overwritten. Log in with the missing account and "
-                        "re-add it: cswap add --slot N"
+                        "overwritten. Sign the missing account in again: "
+                        "cswap login N"
                     )
                 else:
                     by_fp[fp] = snum
@@ -6456,9 +6752,8 @@ class ClaudeAccountSwitcher:
                     out.append(
                         f"Account-{other} and Account-{snum} report identical "
                         "usage and matching reset times — they may be the "
-                        "same account (issue #117). If it persists, log in "
-                        "with the missing account and re-add it: "
-                        "cswap add --slot N"
+                        "same account (issue #117). If it persists, sign "
+                        "the missing account in again: cswap login N"
                     )
                     break
         return out
@@ -6568,7 +6863,7 @@ class ClaudeAccountSwitcher:
             markers += _plan_marker(plans.get(str(num)), self._usage_store.clock())
             print(f"  {num}: {label}{tag}{markers}")
             login_expires_at = oauth.login_expires_at_epoch(creds)
-            for line in _usage_entry_lines(entries[str(num)], login_expires_at):
+            for line in _usage_entry_lines(entries[str(num)], login_expires_at, num):
                 print(f"     {line}")
 
             if show_token_status:
@@ -6738,7 +7033,7 @@ class ClaudeAccountSwitcher:
             entry, login_expires_at = self._active_account_usage(
                 account_num, current_email, current_org_uuid
             )
-            for line in _usage_entry_lines(entry, login_expires_at):
+            for line in _usage_entry_lines(entry, login_expires_at, account_num):
                 print(f"  {line}")
         else:
             print(f"{bolded('Status:')} {current_email} {dimmed('(not managed)')}")
@@ -8265,24 +8560,23 @@ class ClaudeAccountSwitcher:
                             "Credential ownership mismatch detected. The live "
                             "credential was preserved and was not written "
                             f"into Account-{current_account}. If Account-"
-                            f"{foreign_slot} later cannot authenticate, log "
-                            "in as it and run: cswap add --slot "
-                            f"{foreign_slot}"
+                            f"{foreign_slot} later cannot authenticate, "
+                            f"run: cswap login {foreign_slot}"
                         )
                     elif kind == "known-foreign":
                         msg = (
                             "The live credential was previously identified "
                             "as another account's. It was preserved and not "
                             f"written into Account-{current_account}. If the "
-                            "owning account later cannot authenticate, log "
-                            "in as it and run: cswap add"
+                            "owning account later cannot authenticate, sign "
+                            "it in again with: cswap login"
                         )
                     else:
                         msg = (
                             "The live login does not match a managed "
                             "account. It was preserved and not written into "
                             f"Account-{current_account}. If you need that "
-                            "account, log in as it and run: cswap add"
+                            "account, add it with: cswap login"
                         )
                     if emit_output:
                         warning(msg)
@@ -8323,8 +8617,7 @@ class ClaudeAccountSwitcher:
                             f"Account-{current_account}'s API key. The stored "
                             "key was kept and the login was preserved, not "
                             f"written into Account-{current_account}. If you "
-                            "need that account, log in as it and run: "
-                            "cswap add"
+                            "need that account, add it with: cswap login"
                         )
                         if emit_output:
                             warning(msg)
@@ -8358,8 +8651,7 @@ class ClaudeAccountSwitcher:
                     msg = (
                         f"{cause} Account-{current_account}'s stored backup "
                         "was kept. If the account cannot authenticate after "
-                        "switching back, log in with Claude Code and run: "
-                        "cswap add"
+                        f"switching back, run: cswap login {current_account}"
                     )
                     if emit_output:
                         warning(msg)

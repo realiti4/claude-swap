@@ -1862,7 +1862,7 @@ class CredentialStore:
     # may be the only live copy of some account's refresh token). Entries are
     # append-only base64 files with a JSON manifest carrying the
     # classification evidence; nothing consumes them automatically — recovery
-    # is the documented /login + `cswap add [--slot N]`, and these files are
+    # is the documented `cswap login N`, and these files are
     # forensic material for maintainers.
     #
     # Deliberately 0600 files on every platform, unlike the slot backups and
