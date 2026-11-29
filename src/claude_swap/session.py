@@ -320,21 +320,25 @@ def _keychain_account_name() -> str:
     return macos_keychain.keychain_account_name()
 
 
-def delete_macos_keychain_entry(session_dir: Path) -> None:
+def delete_macos_keychain_entry(session_dir: Path) -> bool:
     """Best-effort delete of a session profile's hashed keychain entry.
 
     No-op off macOS. Needed before seeding (Claude reads the keychain before
     the plaintext file, so a stale entry would shadow a fresh seed) and on
     profile removal (once the dir is gone the hashed name is unrecoverable).
+
+    Returns ``False`` when the delete failed, so the entry may still be
+    there; ``True`` when it is gone, was absent, or this is not macOS.
     """
     if Platform.detect() != Platform.MACOS:
-        return
+        return True
     try:
         macos_keychain.delete_password(
             keychain_service_name(session_dir), _keychain_account_name()
         )
     except macos_keychain.KEYCHAIN_ERRORS:
-        pass  # best-effort; absent entry is already success (rc 44)
+        return False  # best-effort; absent entry is already success (rc 44)
+    return True
 
 
 def read_session_credentials(session_dir: Path) -> str | None:

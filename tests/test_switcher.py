@@ -8793,7 +8793,7 @@ class TestProvenanceGuard:
         entries = switcher.list_unclaimed_credentials()
         assert len(entries) == 1
         assert any(
-            "ownership mismatch" in w and "cswap add --slot 2" in w
+            "ownership mismatch" in w and "cswap login 2" in w
             for w in op["warnings"]
         )
 
@@ -8838,7 +8838,7 @@ class TestProvenanceGuard:
         (entry_id,) = switcher.list_unclaimed_credentials()
         assert _read_safety_copy(switcher, entry_id) == live
         assert any(
-            "ownership mismatch" in w and "cswap add --slot 2" in w
+            "ownership mismatch" in w and "cswap login 2" in w
             for w in op["warnings"]
         )
 
@@ -9523,8 +9523,8 @@ class TestProvenanceGuard:
             "accessToken"] == "sk-stale-2"
         # Nothing worth stashing in an empty blob.
         assert switcher.list_unclaimed_credentials() == {}
-        # The user is told the slot needs a fresh login.
-        assert any("log in" in w.lower() for w in op["warnings"])
+        # The user is told how to sign the slot's account in again.
+        assert any("cswap login 1" in w for w in op["warnings"])
 
     def test_wiped_live_matching_wiped_backup_stays_quiet(
         self, temp_home, mock_claude_config, sample_sequence_data,
@@ -9583,7 +9583,7 @@ class TestProvenanceGuard:
             "accessToken"] == "sk-stale-2"
         # An OAuth-less blob holds nothing worth stashing.
         assert switcher.list_unclaimed_credentials() == {}
-        assert any("log in" in w.lower() for w in op["warnings"])
+        assert any("cswap login 1" in w for w in op["warnings"])
 
     def test_api_key_slot_still_backs_up_its_rotated_key(
         self, temp_home, mock_claude_config, sample_sequence_data,
