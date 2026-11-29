@@ -5706,8 +5706,9 @@ class ClaudeAccountSwitcher:
         slot, so one that found the slot holding a newer login than the live
         store would replace the new login with the old one.
 
-        The ownership check runs before the locks are taken; under them
-        there is only local I/O.
+        The ownership check, and under a pin the server's answer for the live
+        login, run before the locks are taken; under them there is only local
+        I/O.
 
         Args:
             identifier: NUM|EMAIL|ALIAS of a stored account to sign in again.
@@ -5801,6 +5802,8 @@ class ClaudeAccountSwitcher:
             result.account_uuid,
         )
 
+        # Memoizes whose the live login is, for `_store_sign_in` under the locks.
+        self._live_login_identity()
         activation_error: Exception | None = None
         activation_warnings: list[str] = []
         with FileLock(self.lock_file), claude_credentials_lock(), claude_config_lock():
@@ -5937,10 +5940,23 @@ class ClaudeAccountSwitcher:
         # WHILE A PIN IS SET the config names the PIN, not the login. Read raw
         # it makes the pinned slot "live" (renewing it would switch to it)
         # and the live slot not (its renewal would leave the live login old).
-        # No server under these locks; the pin's account id is not the login's.
-        login = self._live_login_identity(ask_server=False)
-        if live is not None and login != live[:2]:
-            live = None if login is None else (*login, "")
+        # `is_live` rewrites the live credential, so here only evidence counts,
+        # not the resolver's fallback to the recorded slot: the live credential
+        # is that slot's, or the server (memo: none under these locks) names
+        # its account. Otherwise nothing is live and the live login is left.
+        if live is not None and self._config_names_the_pin(*live[:2]):
+            recorded = data.get("activeAccountNumber")
+            mine = accounts.get(str(recorded)) or {}
+            if mine.get("email") and self._live_credential_is(
+                str(recorded), mine["email"]
+            ) is True:
+                live = (
+                    mine["email"],
+                    mine.get("organizationUuid") or "",
+                    mine.get("uuid") or "",
+                )
+            else:
+                live = self._login_identity_from_the_oracle(ask_server=False)
         is_live = (
             live is not None
             and live[:2] == (result.email, result.organization_uuid)

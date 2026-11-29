@@ -9435,9 +9435,10 @@ class TestNothingReDerivesTheActiveSlotFromTheIdentityFile:
             # refused outright rather than un-spliced, because `accountUuid` is
             # recoverable from nowhere else.
             "switcher.py:add_account",
-            # Reads the literal triple for the sign-in's account id and takes
-            # (email, org) from `_live_login_identity` beside it; the id is
-            # dropped when the config names the pin, which has no login's id.
+            # Reads the literal triple for the sign-in's account id. When the
+            # config names the pin it takes the login from the credential and
+            # the server's memo instead: the resolver's recorded-slot fallback
+            # is a guess, and `is_live` rewrites the live credential.
             "switcher.py:_store_sign_in",
         }
         assert set(found) <= known, (
@@ -9568,6 +9569,121 @@ class TestRenewingAnAccountOnAPinnedHost:
         )
         assert s._get_sequence_data()["activeAccountNumber"] == 1
         assert carried == []
+
+
+class TestRenewingWhenTheLiveLoginIsNotAttributed:
+    """While the config names the pin it cannot say whose the live login is,
+    and `cswap login` rewrites the live credential when the renewed account is
+    the one in use. So it is rewritten only on evidence: the live credential is
+    the recorded slot's, or the server names its account. A login nobody can
+    attribute is left alone, and the renewal only stores the slot."""
+
+    @staticmethod
+    def _host(temp_home, monkeypatch, *, recorded, config, pinned, oracle,
+              signed):
+        """The live credential is `_creds("live")`, which no slot's backup
+        holds. The server resolves the sign-in's token to ``signed`` and the
+        live one to ``oracle`` (None: it cannot say)."""
+        from tests.test_login_account import A, B, _account, _creds, _switcher
+
+        s = _switcher(temp_home, live=A, stored=((1, A), (2, B)))
+        data = s._get_sequence_data()
+        data["activeAccountNumber"] = recorded
+        s._write_json(s.sequence_file, data)
+        s._write_credentials(_creds("live"))
+        s._get_claude_config_path().write_text(
+            json.dumps({"oauthAccount": _account(*config), "numStartups": 7}),
+            encoding="utf-8",
+        )
+        monkeypatch.setattr(
+            "claude_swap.pin._pinned_email_now",
+            lambda sw: pinned and (pinned[0], pinned[1]))
+        monkeypatch.setattr("claude_swap.pin._wiring_present", lambda sw: True)
+        who = {"sk-ant-oat01-new": signed, "sk-ant-oat01-live": oracle}
+        monkeypatch.setattr(
+            "claude_swap.oauth.fetch_oauth_profile",
+            lambda token: who.get(token) and {
+                "email": who[token][0], "organizationUuid": who[token][1],
+                "uuid": who[token][2]})
+        carried = []
+        monkeypatch.setattr("claude_swap.pin.carry_live_pointers", carried.append)
+        return s, carried
+
+    @pytest.mark.parametrize("shape", [
+        # /login as the pinned account B, which the roster has not recorded.
+        "repair, server down", "repair, server names the login",
+        # The pin record is gone and the wiring is left: any config identity
+        # then reads as spliced, an unmanaged /login included.
+        "record gone, wiring left",
+        # The recorded slot IS the pinned one, so the fallback equals the
+        # config and a guard keyed on the two differing never fires.
+        "bare login over the pinned slot, server down",
+        "bare login over the pinned slot, server names the login",
+    ])
+    def test_a_login_nobody_can_attribute_is_not_replaced(
+        self, temp_home: pathlib.Path, monkeypatch, capsys, shape,
+    ):
+        from tests.test_login_account import A, B, C, _creds, _login, _sign_in
+
+        recorded, config, pinned, oracle, signed, slot = {
+            "repair, server down": (1, B, B, None, A, "1"),
+            "repair, server names the login": (1, B, B, B, A, "1"),
+            "record gone, wiring left": (1, C, None, None, A, "1"),
+            "bare login over the pinned slot, server down":
+                (2, B, B, None, B, "2"),
+            "bare login over the pinned slot, server names the login":
+                (2, B, B, C, B, "2"),
+        }[shape]
+        s, carried = self._host(
+            temp_home, monkeypatch, recorded=recorded, config=config,
+            pinned=pinned, oracle=oracle, signed=signed)
+        config_before = s._get_claude_config_path().read_bytes()
+
+        _login(s, _sign_in(*signed), slot)
+
+        assert s._read_account_credentials(slot, signed[0]) == _creds("new")
+        assert s._read_active_credentials().value == _creds("live"), (
+            "DEFECT: a live login nobody attributed to this account was "
+            "replaced by its renewal"
+        )
+        assert s._get_sequence_data()["activeAccountNumber"] == recorded
+        assert s._get_claude_config_path().read_bytes() == config_before
+        assert carried == []
+        assert "Claude Code now uses" not in capsys.readouterr().out
+
+    def test_a_live_credential_that_cannot_be_read_is_not_attribution(
+        self, temp_home: pathlib.Path, monkeypatch, capsys,
+    ):
+        from tests.test_login_account import A, _creds, _login, _sign_in
+
+        s, carried = TestRenewingAnAccountOnAPinnedHost._pinned_host(
+            temp_home, monkeypatch)
+        monkeypatch.setattr(s, "_live_credential_is", lambda num, email: None)
+
+        _login(s, _sign_in(*A), "1")
+
+        assert s._read_active_credentials().value == _creds("old1")
+        assert carried == []
+        assert "Claude Code now uses" not in capsys.readouterr().out
+
+    def test_the_server_naming_the_renewed_account_rewrites_the_live_login(
+        self, temp_home: pathlib.Path, monkeypatch, capsys,
+    ):
+        """The control: the live credential is a newer generation of A than
+        slot 1 holds, so only the server can say it is A's. It is asked
+        before the locks and read from the memo under them."""
+        from tests.test_login_account import A, B, _creds, _login, _sign_in
+
+        s, carried = self._host(
+            temp_home, monkeypatch, recorded=1, config=B, pinned=B, oracle=A,
+            signed=A)
+
+        _login(s, _sign_in(*A), "1")
+
+        assert s._read_active_credentials().value == _creds("new")
+        assert s._get_sequence_data()["activeAccountNumber"] == 1
+        assert carried == [s]
+        assert "Claude Code now uses the new login" in capsys.readouterr().out
 
 
 class TestPinnedIdentityIsWhatTheBridgeOwnerBecomes:
