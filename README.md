@@ -73,10 +73,11 @@ cswap switch user@example.com
 cswap switch dev                # or by alias, once set with `cswap alias 2 dev`
 ```
 
-Not sure which one? `cswap list` is the dashboard — every account's plan, 5-hour and 7-day usage and reset times at a glance:
+Not sure which one? `cswap list` shows every account's plan, 5-hour and 7-day usage and reset times at a glance, and `cswap watch` keeps that view live in the [dashboard](#interactive-dashboard-tui):
 
 ```bash
-cswap list
+cswap list     # one-off snapshot
+cswap watch    # live view, stays open
 ```
 
 Or let claude-swap auto-pick by remaining quota — `cswap switch --strategy best` (most quota left) or `--strategy next-available` (skip rate-limited accounts).
