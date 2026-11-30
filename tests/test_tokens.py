@@ -5,7 +5,6 @@ Transcripts are written to a temporary directory in the shape Claude Code
 """
 
 import json
-import os
 import time
 from datetime import datetime, timezone
 
@@ -28,6 +27,30 @@ def _reply(ts, msg_id, *, inp=10, cache_read=0, cache_write=0, out=5, model="cla
         "id": msg_id, "model": model, "content": [{"type": "text", "text": "secret reply"}],
         "usage": {"input_tokens": inp, "cache_read_input_tokens": cache_read,
                   "cache_creation_input_tokens": cache_write, "output_tokens": out}}}
+
+
+def _tool_result(ts):
+    """A "user" record that carries a tool's output back to the model.
+
+    It is not a prompt, but it is what triggers the next request, so its
+    time is that request's send time.
+    """
+    return {"type": "user", "timestamp": _iso(ts),
+            "message": {"role": "user", "content": [{"type": "tool_result", "content": "x"}]}}
+
+
+def _switch_line(ts, from_slot, to_slot):
+    """One claude-swap.log line, stamped the way logging_config stamps it (local time, ms)."""
+    stamp = datetime.fromtimestamp(ts)
+    return (f"{stamp:%Y-%m-%d %H:%M:%S},{stamp.microsecond // 1000:03d} - INFO - "
+            f"Switched from account {from_slot} to {to_slot}\n")
+
+
+def _log_switches(backup, *switches, name="claude-swap.log"):
+    """Write ``(ts, from, to)`` switches to the log (or a rotated copy of it)."""
+    (backup / name).write_text(
+        "".join(_switch_line(*sw) for sw in switches), encoding="utf-8"
+    )
 
 
 @pytest.fixture
@@ -143,14 +166,33 @@ def test_cache_survives_a_restart(env):
     assert reloaded.prompts()[0].sent == 42
 
 
-def test_no_text_is_stored(env):
+def test_no_text_or_path_is_stored(env):
     backup, config, project = env
     now = time.time()
-    _write(project / "s.jsonl", [_user(now - 10, "my private prompt"), _reply(now - 9, "m1")])
+    _write(project / "s.jsonl", [_user(now - 10, "zebra-prompt-text"), _reply(now - 9, "m1")])
     _ledger(backup, config)
     cached = (backup / "cache" / tokens.CACHE_FILENAME).read_text()
-    assert "private" not in cached and "secret" not in cached
-    assert "/home/x" not in cached  # project folder name only
+    # Neither the prompt nor the reply ("secret reply" in _reply).
+    assert "zebra-prompt-text" not in cached and "secret" not in cached
+    # The cwd is reduced to its folder name ("myproject").
+    assert "/home/x" not in cached
+    # No transcript path either: not the config dir (on macOS a tmp path under
+    # /private/var, on a real machine the home directory), and not Claude
+    # Code's project folder, which spells out the cwd ("-home-x-myproject").
+    assert str(config) not in cached
+    assert project.name not in cached
+
+
+def test_a_session_started_in_the_home_directory_shows_as_tilde(env, monkeypatch):
+    # The folder name of $HOME is the user name, which must not be stored.
+    backup, config, project = env
+    monkeypatch.setenv("HOME", "/home/zebrauser")
+    now = time.time()
+    _write(project / "s.jsonl", [
+        {**_user(now - 10), "cwd": "/home/zebrauser"}, _reply(now - 9, "m1"),
+    ])
+    assert _ledger(backup, config).prompts()[0].project == "~"
+    assert "zebrauser" not in (backup / "cache" / tokens.CACHE_FILENAME).read_text()
 
 
 def test_requests_are_credited_to_the_account_active_at_the_time(env):
@@ -169,11 +211,223 @@ def test_requests_are_credited_to_the_account_active_at_the_time(env):
     assert set(ledger.totals(0)) == {"1", "2"}
 
 
-
 def test_missing_projects_dir_is_harmless(tmp_path):
     ledger = tokens.Ledger(tmp_path, config_dir=tmp_path / "nothing")
     ledger.refresh(force=True)
     assert ledger.prompts() == []
+
+
+# -- Edge cases raised in review of #612 (zyuzka) ----------------------------
+#
+# A switch can land while a request is in flight, while a prompt is being
+# answered, while two sessions run side by side, or while a subagent works.
+# Each request must go to the account it was *sent* on. And one response can
+# appear in more than one record or file, and must be counted once.
+
+
+def test_request_in_flight_during_a_switch_stays_with_the_account_that_sent_it(env):
+    # Sent on account 1 at +100, switch to 2 at +105, reply written at +110.
+    # The reply's own timestamp is after the switch, but the request left
+    # (and was paid for) before it.
+    backup, config, project = env
+    base = time.time() - 1000
+    _log_switches(backup, (base + 105, "1", "2"))
+    _write(project / "s.jsonl", [_user(base + 100), _reply(base + 110, "m1", inp=40)])
+    ledger = _ledger(backup, config)
+    assert ledger.totals(0) == {
+        "1": {"sent": 40, "received": 5, "calls": 1, "prompts": 1, "cache_read": 0,
+              "uncertain_calls": 0, "uncertain_sent": 0}
+    }
+    assert ledger.prompts()[0].accounts == {"1": {"calls": 1, "sent": 40, "received": 5}}
+
+
+def test_a_switch_mid_prompt_splits_that_prompt_between_accounts(env):
+    # One prompt, two requests: the first on account 1, then a switch while a
+    # tool ran, then the second on account 2. Crediting the whole prompt to
+    # whoever was active when it was typed would bill account 1 for both.
+    backup, config, project = env
+    base = time.time() - 1000
+    _log_switches(backup, (base + 150, "1", "2"))
+    _write(project / "s.jsonl", [
+        _user(base + 100),
+        _reply(base + 101, "m1", inp=10, out=1),   # sent +100 -> account 1
+        _tool_result(base + 200),                  # tool finished after the switch
+        _reply(base + 201, "m2", inp=20, out=2),   # sent +200 -> account 2
+    ])
+    ledger = _ledger(backup, config)
+
+    [prompt] = ledger.prompts()
+    assert prompt.account == "1"  # who served the first request
+    assert prompt.split
+    assert prompt.accounts == {
+        "1": {"calls": 1, "sent": 10, "received": 1},
+        "2": {"calls": 1, "sent": 20, "received": 2},
+    }
+
+    totals = ledger.totals(0)
+    assert (totals["1"]["sent"], totals["2"]["sent"]) == (10, 20)
+    # A split prompt counts once under each account that served it.
+    assert totals["1"]["prompts"] == totals["2"]["prompts"] == 1
+
+
+def test_requests_just_after_a_switch_are_reported_as_uncertain(env):
+    # Crediting by send time assumes Claude Code used the new login from its
+    # first request after the switch. Nothing in the transcript proves it, so
+    # requests sent within UNCERTAIN_AFTER_SWITCH_S of a switch are counted
+    # separately, to show how much of the report rests on that assumption.
+    backup, config, project = env
+    base = time.time() - 1000
+    window = tokens.UNCERTAIN_AFTER_SWITCH_S
+    _log_switches(backup, (base + 100, "1", "2"))
+    _write(project / "s.jsonl", [
+        _user(base + 50), _reply(base + 51, "m1", inp=1),                  # before: sure
+        _tool_result(base + 110), _reply(base + 111, "m2", inp=2),         # 10 s after: unsure
+        _tool_result(base + 100 + window + 5), _reply(base + 100 + window + 6, "m3", inp=4),
+    ])
+    totals = _ledger(backup, config).totals(0)
+    assert (totals["1"]["uncertain_calls"], totals["1"]["uncertain_sent"]) == (0, 0)
+    assert (totals["2"]["uncertain_calls"], totals["2"]["uncertain_sent"]) == (1, 2)
+    assert totals["2"]["calls"] == 2  # still credited to the new account
+
+
+def test_overlapping_sessions_are_each_credited_by_time(env):
+    # Two terminals, one login. Session A runs across the switch, session B
+    # starts after it. Each request goes to the account of its own send time.
+    backup, config, project = env
+    base = time.time() - 1000
+    _log_switches(backup, (base + 300, "1", "2"))
+    _write(project / "a.jsonl", [
+        _user(base + 100), _reply(base + 101, "a1", inp=1),
+        _tool_result(base + 350), _reply(base + 351, "a2", inp=2),
+    ])
+    _write(project / "b.jsonl", [
+        _user(base + 200), _reply(base + 201, "b1", inp=4),
+        _tool_result(base + 400), _reply(base + 401, "b2", inp=8),
+    ])
+    totals = _ledger(backup, config).totals(0)
+    assert totals["1"]["sent"] == 1 + 4   # a1, b1: both sent before +300
+    assert totals["2"]["sent"] == 2 + 8   # a2, b2: both sent after
+    assert totals["1"]["prompts"] == totals["2"]["prompts"] == 2
+
+
+def test_subagent_requests_after_a_switch_go_to_the_new_account(env):
+    # The parent prompt was typed on account 1. Its subagent kept working
+    # after the switch to 2, and those requests were paid by 2.
+    backup, config, project = env
+    base = time.time() - 1000
+    _log_switches(backup, (base + 150, "1", "2"))
+    _write(project / "sess1.jsonl", [_user(base + 100), _reply(base + 101, "m1", inp=10)])
+    sub = project / "sess1" / "subagents"
+    sub.mkdir(parents=True)
+    _write(sub / "agent-a.jsonl", [
+        _user(base + 102, "parent's instructions"), _reply(base + 103, "s1", inp=20),
+        _tool_result(base + 200), _reply(base + 201, "s2", inp=40),
+    ])
+    [prompt] = _ledger(backup, config).prompts()
+    assert prompt.key == "sess1:1"  # joined the parent prompt, not "sess1:0"
+    assert {slot: share["sent"] for slot, share in prompt.accounts.items()} == {
+        "1": 10 + 20, "2": 40,
+    }
+
+
+def test_main_transcripts_are_read_before_subagent_transcripts():
+    # A subagent request finds its prompt in the parent's file, so the parent
+    # must be read first on a fresh scan, whatever order the directory lists.
+    from pathlib import Path
+    paths = [Path("p/sess1/subagents/a.jsonl"), Path("p/sess1.jsonl"), Path("p/zz.jsonl")]
+    ordered = sorted(paths, key=tokens._transcript_order)
+    assert ordered[-1].parent.name == "subagents"
+
+
+def test_a_response_copied_into_a_resumed_session_is_counted_once(env):
+    # Resuming or forking a session starts a new file that repeats earlier
+    # records, message ids included. Counting per file would double them.
+    backup, config, project = env
+    now = time.time()
+    original = [_user(now - 100), _reply(now - 99, "m1", inp=100)]
+    _write(project / "first.jsonl", original)
+    _write(project / "resumed.jsonl", original + [_user(now - 50), _reply(now - 49, "m2", inp=7)])
+    ledger = _ledger(backup, config)
+    assert sum(p.calls for p in ledger.prompts()) == 2
+    assert sum(row["sent"] for row in ledger.totals(0).values()) == 100 + 7
+
+
+def test_a_response_copied_into_a_later_scan_is_still_counted_once(env):
+    # Same as above, but the copy appears after the original was already
+    # read. The message ids remembered in the cache must catch it.
+    backup, config, project = env
+    now = time.time()
+    _write(project / "first.jsonl", [_user(now - 100), _reply(now - 99, "m1", inp=100)])
+    _ledger(backup, config)
+    _write(project / "resumed.jsonl", [_user(now - 100), _reply(now - 99, "m1", inp=100)])
+    restarted = _ledger(backup, config)  # loads the cache, then reads the copy
+    assert sum(p.calls for p in restarted.prompts()) == 1
+
+
+def test_a_block_after_a_tool_result_is_not_a_new_request(env):
+    # With parallel tool calls Claude Code writes: block 1 (tool call), its
+    # tool result, block 2 (tool call) - all from one response. Block 2
+    # repeats the message id and must not count as a second request.
+    backup, config, project = env
+    now = time.time()
+    _write(project / "s.jsonl", [
+        _user(now - 10), _reply(now - 9, "m1"), _tool_result(now - 8), _reply(now - 7, "m1"),
+    ])
+    assert _ledger(backup, config).prompts()[0].calls == 1
+
+
+def test_a_later_block_reporting_more_output_wins(env):
+    backup, config, project = env
+    now = time.time()
+    _write(project / "s.jsonl", [_user(now - 10), _reply(now - 9, "m1", out=5),
+                                 _reply(now - 8, "m1", out=9)])
+    assert _ledger(backup, config).prompts()[0].received == 9
+
+
+def test_a_long_gap_before_a_reply_falls_back_to_the_reply_time(env):
+    # A trigger an hour before its reply is not a real request time (the
+    # session was resumed, or the trigger record is missing). Use the reply
+    # time, which puts this request after the switch.
+    backup, config, project = env
+    base = time.time() - 10_000
+    _log_switches(backup, (base + 1800, "1", "2"))
+    _write(project / "s.jsonl", [_user(base), _reply(base + 3600, "m1")])
+    assert set(_ledger(backup, config).totals(0)) == {"2"}
+
+
+def test_switches_in_rotated_logs_are_read(env):
+    # The log rotates at 1 MB. A switch only in claude-swap.log.1 must still
+    # count, or older requests land on the wrong account.
+    backup, config, project = env
+    base = time.time() - 1000
+    _log_switches(backup, (base + 100, "1", "2"), name="claude-swap.log.1")
+    _log_switches(backup, (base + 500, "2", "3"))
+    _write(project / "s.jsonl", [
+        _user(base + 50), _reply(base + 51, "m1"),
+        _user(base + 200), _reply(base + 201, "m2"),
+        _user(base + 600), _reply(base + 601, "m3"),
+    ])
+    assert [p.account for p in _ledger(backup, config).prompts()] == ["1", "2", "3"]
+
+
+def test_switch_times_keep_their_milliseconds(env):
+    # Sent 0.3 s before a switch logged at ...,800 ms. Dropping the
+    # milliseconds would move the switch earlier than the request.
+    backup, config, project = env
+    base = float(int(time.time()) - 1000)
+    _log_switches(backup, (base + 0.8, "1", "2"))
+    _write(project / "s.jsonl", [_user(base + 0.5), _reply(base + 2, "m1")])
+    assert set(_ledger(backup, config).totals(0)) == {"1"}
+
+
+def test_a_cache_from_an_older_version_is_rebuilt(env):
+    backup, config, project = env
+    now = time.time()
+    _write(project / "s.jsonl", [_user(now - 10), _reply(now - 9, "m1", inp=42)])
+    cache = backup / "cache" / tokens.CACHE_FILENAME
+    cache.parent.mkdir()
+    cache.write_text(json.dumps({"version": 1, "files": {}, "requests": [[1, 2]], "prompts": {}}))
+    assert _ledger(backup, config).prompts()[0].sent == 42
 
 
 @pytest.mark.parametrize("n, text", [(812, "812"), (45_200, "45.2k"), (1_234_567, "1.2M")])
