@@ -130,6 +130,8 @@ cswap run 2 --require-session   # refuse rather than run plain claude if 2 is th
 
 Sessions use your normal `~/.claude` setup (settings, CLAUDE.md, skills, MCP servers, etc.), but each account keeps its own chat history — pass `--share-history` if you want your accounts to continue the same conversations.
 
+A session profile shares your `settings.json`, so it keeps transcripts as long as `~/.claude` does (`cleanupPeriodDays`, Claude Code's default 30 days). To give the profiles a retention of their own while `~/.claude` keeps its, set `cswap config set session.cleanupPeriodDays 30`: `cswap run` then launches profiles with `--settings '{"cleanupPeriodDays":30}'` (not the plain-`claude` launch on the default login, and not when you pass `--settings` yourself). Claude Code prunes a profile only when a session starts on it.
+
 Running the account that is already your default login launches plain `claude` on that login instead of a session (a second copy of the active credential would go stale), even when `CLAUDE_CONFIG_DIR` is already set. Scripts that need the isolation guaranteed can pass `--require-session`, which refuses in that case instead. The reverse is refused too: while a `cswap run` session of an account is live, `cswap switch` won't make it the default login, and rotation and auto-switch skip it.
 
 To run an account in a session *and* as the default login at the same time, give its session profile a login of its own once: `cswap run 2 --own-login` opens a browser login for account 2 into the profile (an agent already running there picks it up on its next token refresh). Its tokens are then independent of the stored account: cswap never re-seeds it from the stored credential or copies it back, `cswap run 2` keeps using it even while account 2 is the default login, and switching to account 2 stays allowed.
@@ -276,6 +278,7 @@ cswap config                              # list effective settings ("(default)"
 cswap config get autoswitch.threshold
 cswap config set autoswitch.threshold 80  # validated: rejects out-of-range values loudly
 cswap config set autoswitch.model Fable   # per-model switching (see "auto"); Fable,Opus for several
+cswap config set session.cleanupPeriodDays 30  # transcript retention of cswap run profiles
 cswap config unset autoswitch.threshold   # back to the default
 cswap config path                         # where settings.json lives
 ```

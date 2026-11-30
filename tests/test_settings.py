@@ -15,8 +15,10 @@ from claude_swap.settings import (
     SETTING_SPECS,
     atomic_write_json,
     AutoSwitchSettings,
+    SessionSettings,
     UiSettings,
     effective_settings,
+    load_session_settings,
     load_settings,
     load_ui_settings,
     merged_with_cli,
@@ -152,6 +154,48 @@ class TestUiSettings:
             set_setting(tmp_path, "ui.theme", "purple")
 
 
+class TestSessionSettings:
+    """``session.cleanupPeriodDays``: opt-in transcript retention for the
+    profiles ``cswap run`` launches. Unset (or unusable) means cswap passes
+    nothing and the profile inherits whatever ``~/.claude/settings.json``
+    says, so a bad value can never shorten anyone's retention."""
+
+    def test_missing_file_leaves_it_unset(self, tmp_path: Path):
+        assert load_session_settings(tmp_path) == SessionSettings()
+        assert SessionSettings().cleanup_period_days is None
+
+    def test_reads_days(self, tmp_path: Path):
+        settings_path(tmp_path).write_text(
+            json.dumps({"session": {"cleanupPeriodDays": 30}})
+        )
+        assert load_session_settings(tmp_path).cleanup_period_days == 30
+
+    @pytest.mark.parametrize("bad", [0, -5, True, "30", 30.5, None, 10**9])
+    def test_unusable_value_leaves_it_unset(self, tmp_path: Path, bad):
+        settings_path(tmp_path).write_text(
+            json.dumps({"session": {"cleanupPeriodDays": bad}})
+        )
+        assert load_session_settings(tmp_path).cleanup_period_days is None
+
+    def test_set_and_unset(self, tmp_path: Path):
+        assert set_setting(tmp_path, "session.cleanupPeriodDays", "30") == 30
+        raw = json.loads(settings_path(tmp_path).read_text())
+        assert raw == {"schemaVersion": 1, "session": {"cleanupPeriodDays": 30}}
+        assert unset_setting(tmp_path, "session.cleanupPeriodDays") is True
+        assert "session" not in json.loads(settings_path(tmp_path).read_text())
+
+    @pytest.mark.parametrize("bad", ["0", "-1", "30.5", "abc"])
+    def test_set_rejects_unusable_days(self, tmp_path: Path, bad):
+        with pytest.raises(ConfigError):
+            set_setting(tmp_path, "session.cleanupPeriodDays", bad)
+        assert not settings_path(tmp_path).exists()
+
+    def test_effective_settings_lists_it(self, tmp_path: Path):
+        set_setting(tmp_path, "session.cleanupPeriodDays", "30")
+        rows = {spec.dotted: (v, s) for spec, v, s in effective_settings(tmp_path)}
+        assert rows["session.cleanupPeriodDays"] == (30, True)
+
+
 class TestSettingSpecs:
     def test_registry_covers_every_dataclass_field(self):
         by_section: dict[str, set[str]] = {}
@@ -163,9 +207,16 @@ class TestSettingSpecs:
         assert by_section["ui"] == {
             f.name for f in UiSettings.__dataclass_fields__.values()
         }
+        assert by_section["session"] == {
+            f.name for f in SessionSettings.__dataclass_fields__.values()
+        }
 
     def test_defaults_match_dataclass(self):
-        sources = {"autoswitch": AutoSwitchSettings(), "ui": UiSettings()}
+        sources = {
+            "autoswitch": AutoSwitchSettings(),
+            "ui": UiSettings(),
+            "session": SessionSettings(),
+        }
         for spec in SETTING_SPECS.values():
             assert spec.default == getattr(sources[spec.section], spec.field)
 

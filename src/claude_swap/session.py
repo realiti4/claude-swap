@@ -61,7 +61,7 @@ from claude_swap.models import Platform
 from claude_swap.paths import get_default_global_config_path
 from claude_swap.printer import accent, dimmed, muted, warning
 from claude_swap.process_detection import ClaudeSession, scan_sessions
-from claude_swap.settings import atomic_write_json
+from claude_swap.settings import atomic_write_json, load_session_settings
 
 if TYPE_CHECKING:
     from claude_swap.switcher import ClaudeAccountSwitcher
@@ -664,7 +664,25 @@ class SessionManager:
             k: v for k, v in os.environ.items() if k not in AUTH_OVERRIDE_ENV_VARS
         }
         env["CLAUDE_CONFIG_DIR"] = str(session_dir)
-        self._exec(claude_bin, claude_args, env=env)
+        self._exec(claude_bin, self._with_profile_retention(claude_args), env=env)
+
+    def _with_profile_retention(self, claude_args: list[str]) -> list[str]:
+        """Prepend ``session.cleanupPeriodDays`` as a ``--settings`` layer.
+
+        Only for a session-profile launch, never the fast path: that one runs
+        plain claude on ``~/.claude``, where a profile retention would prune
+        the default login's own transcripts. A ``--settings`` the user passed
+        wins (claude takes one), so cswap then adds nothing and says so.
+        """
+        days = load_session_settings(self.switcher.backup_dir).cleanup_period_days
+        if days is None:
+            return claude_args
+        if any(a == "--settings" or a.startswith("--settings=") for a in claude_args):
+            print(dimmed(
+                "Not applying session.cleanupPeriodDays: --settings was given."
+            ))
+            return claude_args
+        return ["--settings", json.dumps({"cleanupPeriodDays": days}), *claude_args]
 
     def exec_default(self, claude_args: list[str]) -> NoReturn:
         """Launch plain Claude Code with the current default login.

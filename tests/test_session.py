@@ -45,6 +45,7 @@ from claude_swap.session import (
     slugify_email,
     stale_marker_for,
 )
+from claude_swap.settings import set_setting
 from claude_swap.switcher import ClaudeAccountSwitcher
 from tests.conftest import make_live
 
@@ -1326,6 +1327,53 @@ class TestRun:
 
         assert "CLAUDE_CONFIG_DIR" not in exc.value.env
         assert "already the active default login" in capsys.readouterr().out
+
+    def test_profile_launch_carries_cleanup_period(
+        self, manager, capture_exec, auth_status_tracks_seed, refresh_rotates
+    ):
+        """session.cleanupPeriodDays reaches the profile as a --settings layer,
+        which beats the user settings its symlinked settings.json inherits."""
+        set_setting(manager.switcher.backup_dir, "session.cleanupPeriodDays", "30")
+        with pytest.raises(_ExecCalled) as exc:
+            manager.run("2", ["--resume"])
+
+        assert exc.value.argv == [
+            "/fake/bin/claude", "--settings", '{"cleanupPeriodDays": 30}', "--resume",
+        ]
+        session_dir = session_dir_for(
+            manager.switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
+        )
+        assert exc.value.env["CLAUDE_CONFIG_DIR"] == str(session_dir)
+
+    def test_fast_path_never_carries_cleanup_period(
+        self, manager, capture_exec, monkeypatch
+    ):
+        """The fast path runs plain claude on ~/.claude: a profile retention
+        there would prune the default login's own transcripts."""
+        set_setting(manager.switcher.backup_dir, "session.cleanupPeriodDays", "30")
+        monkeypatch.setattr(
+            manager.switcher,
+            "_get_current_account",
+            lambda: (ACCOUNT_EMAIL, ORG_UUID),
+        )
+        with pytest.raises(_ExecCalled) as exc:
+            manager.run("2", ["--resume"])
+
+        assert exc.value.argv == ["/fake/bin/claude", "--resume"]
+
+    @pytest.mark.parametrize(
+        "own", [["--settings", "/x/s.json"], ["--settings=/x/s.json"]]
+    )
+    def test_own_settings_flag_wins(
+        self, manager, capture_exec, auth_status_tracks_seed, refresh_rotates,
+        capsys, own,
+    ):
+        set_setting(manager.switcher.backup_dir, "session.cleanupPeriodDays", "30")
+        with pytest.raises(_ExecCalled) as exc:
+            manager.run("2", own)
+
+        assert exc.value.argv == ["/fake/bin/claude", *own]
+        assert "session.cleanupPeriodDays" in capsys.readouterr().out
 
     def test_require_session_refuses_fast_path(
         self, manager, capture_exec, monkeypatch

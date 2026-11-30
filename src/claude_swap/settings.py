@@ -2,7 +2,8 @@
 
 One versioned JSON file for user-tunable claude-swap preferences, written
 atomically with the backup dir's 0600/0700 modes. v1 carries the
-``autoswitch`` and ``ui`` sections; other sections can be added additively.
+``autoswitch``, ``ui`` and ``session`` sections; other sections can be added
+additively.
 Unknown keys (future fields, other tools' experiments) survive a round trip.
 
 Reading is forgiving — a missing or corrupt file yields defaults with a logged
@@ -67,7 +68,27 @@ class UiSettings:
     theme: str = "auto"
 
 
-_SECTION_DEFAULT_SOURCES = {"autoswitch": AutoSwitchSettings, "ui": UiSettings}
+@dataclass(frozen=True)
+class SessionSettings:
+    """What ``cswap run`` adds to the session profiles it launches
+    (``session`` section).
+
+    ``cleanup_period_days`` is the profiles' transcript retention. A profile's
+    ``settings.json`` is a symlink to ``~/.claude/settings.json``, so without
+    it a profile keeps whatever retention the default login keeps, which may
+    be far longer than wanted for per-account transcripts. Set, it reaches
+    claude as a ``--settings`` layer, which beats user settings and leaves the
+    symlink alone. ``None`` (default) passes nothing.
+    """
+
+    cleanup_period_days: int | None = None
+
+
+_SECTION_DEFAULT_SOURCES = {
+    "autoswitch": AutoSwitchSettings,
+    "ui": UiSettings,
+    "session": SessionSettings,
+}
 
 
 @dataclass(frozen=True)
@@ -79,7 +100,7 @@ class SettingSpec:
     (`parse_setting_value`) read from here, so the two can't drift.
     """
 
-    section: str  # top-level JSON section ("autoswitch", "ui")
+    section: str  # top-level JSON section ("autoswitch", "ui", "session")
     json_key: str  # camelCase key inside the section
     field: str  # snake_case AutoSwitchSettings field
     kind: str  # "float" | "int" | "bool" | "choice"
@@ -138,6 +159,10 @@ SETTING_SPECS: dict[str, SettingSpec] = {
         SettingSpec(
             "ui", "theme", "theme", "choice", choices=("dark", "light", "auto"),
             help="Color theme; auto follows the terminal background",
+        ),
+        SettingSpec(
+            "session", "cleanupPeriodDays", "cleanup_period_days", "int", 1, 36500,
+            help="Transcript retention in days for cswap run profiles",
         ),
     )
 }
@@ -246,6 +271,23 @@ def load_ui_settings(backup_root: Path) -> UiSettings:
         )
         return default
     return UiSettings(theme=theme)
+
+
+def load_session_settings(backup_root: Path) -> SessionSettings:
+    """Load the session section. A missing or unusable value is ``None``, never
+    clamped: clamping 0 up to 1 day would prune nearly every transcript."""
+    raw = _read_raw(settings_path(backup_root))
+    section = raw.get("session")
+    if not isinstance(section, dict) or "cleanupPeriodDays" not in section:
+        return SessionSettings()
+    spec = SETTING_SPECS["session.cleanupPeriodDays"]
+    days = section["cleanupPeriodDays"]
+    if isinstance(days, bool) or not isinstance(days, int) or not spec.lo <= days <= spec.hi:
+        _logger.warning(
+            "settings.json: unusable %s %r; passing no retention", spec.dotted, days
+        )
+        return SessionSettings()
+    return SessionSettings(cleanup_period_days=days)
 
 
 def save_settings(backup_root: Path, settings: AutoSwitchSettings) -> None:
@@ -412,6 +454,7 @@ def effective_settings(backup_root: Path) -> list[tuple[SettingSpec, object, boo
     loaded = {
         "autoswitch": load_settings(backup_root),
         "ui": load_ui_settings(backup_root),
+        "session": load_session_settings(backup_root),
     }
     rows = []
     for spec in SETTING_SPECS.values():
