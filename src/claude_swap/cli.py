@@ -461,12 +461,19 @@ def _tokens_json(hours: float, totals: dict, prompts: list) -> dict:
     return {
         "schemaVersion": 1,
         "hours": hours,
-        # {slot: {sent, received, calls, prompts, cache_read}}; "?" = unknown
+        # {slot: {sent, received, calls, prompts, cache_read, uncertain_calls,
+        # uncertain_sent}}; "?" = unknown. "uncertain_*" = sent within a
+        # minute after a switch (see tokens.UNCERTAIN_AFTER_SWITCH_S).
         "totals": totals,
         "prompts": [
             {
                 "ts": p.ts,
+                # The account that served the first request. A switch while
+                # the prompt was being answered splits it: see "accounts".
                 "account": p.account,
+                # {slot: {calls, sent, received}}, one entry per account that
+                # paid for any of this prompt's requests (added in schema 1).
+                "accounts": p.accounts,
                 "project": p.project,
                 "calls": p.calls,
                 "sent": p.sent,
@@ -484,7 +491,7 @@ def _print_tokens_report(hours: float, totals: dict, prompts: list) -> None:
     """Print `cswap tokens` as two tables: totals per account, then recent prompts."""
     import time
 
-    from claude_swap.tokens import human, short_model
+    from claude_swap.tokens import UNCERTAIN_AFTER_SWITCH_S, human, short_model
 
     print(
         f"Tokens from this computer's Claude Code logs, last {hours:g}h "
@@ -507,18 +514,37 @@ def _print_tokens_report(hours: float, totals: dict, prompts: list) -> None:
         # request: how big the conversation got while answering it.
         print()
         print(
-            f"  {'time':<11} {'acct':<4} {'project':<16} {'model':<10} "
+            f"  {'time':<11} {'acct':<6} {'project':<16} {'model':<10} "
             f"{'calls':>5} {'sent':>8} {'recv':>7} {'peak ctx':>8}"
         )
         for p in prompts:
             when = time.strftime("%m-%d %H:%M", time.localtime(p.ts))
             models = ",".join(short_model(m) for m in p.models)
+            # A prompt that a switch split shows every account that paid for
+            # it, in order, e.g. "1>2". The totals above already put each
+            # request on the right account.
+            acct = ">".join(p.accounts) if p.accounts else (p.account or "?")
             print(
-                f"  {when:<11} #{p.account or '?':<3} {p.project[:16]:<16} "
+                f"  {when:<11} #{acct:<5} {p.project[:16]:<16} "
                 f"{models[:10]:<10} {p.calls:>5} {human(p.sent):>8} "
                 f"{human(p.received):>7} {human(p.peak_context):>8}"
             )
 
+    # How much of the above rests on Claude Code adopting a switch at once.
+    # Requests sent just after a switch may still have used the old login.
+    uncertain_calls = sum(row.get("uncertain_calls", 0) for row in totals.values())
+    if uncertain_calls:
+        uncertain_sent = sum(row.get("uncertain_sent", 0) for row in totals.values())
+        print(dimmed(
+            f"{uncertain_calls} calls ({human(uncertain_sent)} sent) left within "
+            f"{UNCERTAIN_AFTER_SWITCH_S:g}s after a switch. They are credited to the new "
+            "account, assuming Claude Code picked up the new login at once."
+        ))
+    if any(p.split for p in prompts):
+        print(dimmed(
+            "acct \"1>2\": a switch happened while that prompt was being answered; "
+            "each request is credited to the account it was sent on."
+        ))
     print(dimmed(
         "Only this computer is visible; claude.ai or other machines on the "
         "same accounts are not."
