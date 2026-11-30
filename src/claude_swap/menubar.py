@@ -569,6 +569,7 @@ def _account_display_usage(entry) -> dict | str | None:
 
 EMPTY_SNAPSHOT: dict = {
     "accounts": [],
+    "active_number": None,
     "active_email": None,
     "active_usage": None,
     "active_alias": None,
@@ -579,7 +580,8 @@ def _adapt_snapshot(snap) -> dict:
     """Adapt an ``AccountsSnapshot`` to the menu bar's render dict.
 
     Shape: ``{"accounts": [(num, email, is_active, display_usage, last_good, alias, disabled, fetched_at, login_expires_at, quarantined), ...],
-    "active_email": str | None, "active_usage": dict | str | None,
+    "active_number": str | None, "active_email": str | None,
+    "active_usage": dict | str | None,
     "active_alias": str | None}``. The snapshot itself is produced by
     ``SnapshotSource`` (the paced read path), so this is a pure transform — no
     fetching, no I/O. Per-account ``fetched_at`` is the underlying
@@ -589,6 +591,7 @@ def _adapt_snapshot(snap) -> dict:
     ``USAGE_RELOGIN_REQUIRED``) — no extra credential read.
     """
     accounts = []
+    active_number = None
     active_email = None
     active_usage = None
     active_alias = None
@@ -602,9 +605,11 @@ def _adapt_snapshot(snap) -> dict:
             )
         )
         if acc.is_active:
+            active_number = str(acc.number)
             active_email, active_usage, active_alias = acc.email, display, acc.alias
     return {
         "accounts": accounts,
+        "active_number": active_number,
         "active_email": active_email,
         "active_usage": active_usage,
         "active_alias": active_alias,
@@ -904,7 +909,7 @@ def run(switcher) -> int:
                 self._dirty = True  # picked up by on_sync_tick on the main thread
                 if store_only:
                     self._snapshot_source.refresh_plans()
-                self.switcher._artifacts.maybe_sync_artifacts(snap.get("active"))
+                self.switcher._artifacts.maybe_sync_artifacts(snap.get("active_number"))
             finally:
                 self._refreshing = False
 
@@ -1355,7 +1360,7 @@ def run(switcher) -> int:
                 return
 
             root = self.switcher.backup_dir
-            active = self.snapshot.get("active")
+            active = self.snapshot.get("active_number")
             self._start_artifact_job(
                 lambda on_prog: art.share_artifact(
                     root,

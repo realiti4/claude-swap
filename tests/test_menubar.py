@@ -575,6 +575,9 @@ def test_adapt_snapshot_shape_and_active_selection():
         ),
     ]
     snap = menubar._adapt_snapshot(_FakeSnap(accts))
+    # active_number is the slot the periodic artifact sync and the share
+    # action resolve the owning account by.
+    assert snap["active_number"] == "1"
     assert snap["active_email"] == "a@x.com"
     assert snap["active_usage"] == lg
     assert snap["active_alias"] == ""
