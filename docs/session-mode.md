@@ -78,7 +78,7 @@ Two exceptions:
 - `--require-session` refuses instead of launching. Use it in a script or wrapper that depends on the isolation, because a later `cswap switch` changes the account under a plain `claude`.
 - When the default login holds no usable token any more (missing, or emptied by Claude Code after a failed refresh), the account launches in its session profile from its stored login, since plain `claude` would only stop at "Not logged in".
 
-A bare `cswap run` in a directory with no mapping also starts plain `claude` on the default login.
+A bare `cswap run` in a directory with no mapping also starts plain `claude` on the default login. With `--require-session` it refuses instead.
 
 ## Tokens
 
@@ -101,6 +101,8 @@ If several machines share one home directory, see [Shared home directories](../R
 ## Environment
 
 `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, `CLAUDE_CODE_OAUTH_TOKEN` and the two file-descriptor variants (`CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR`, `CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR`) are removed from the session's environment, with a warning, because any of them would override the account you chose. A `CLAUDE_CONFIG_DIR` that is already set is replaced for the launch, also with a warning.
+
+`CLAUDE_SECURESTORAGE_CONFIG_DIR` is removed too, with a warning. While it is set, Claude Code reads its login from the credential store that variable names, not from the session profile.
 
 The plain `claude` launches described above get your environment unchanged.
 
