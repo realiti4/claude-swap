@@ -182,7 +182,7 @@ cd ~/work/client-app/src
 cswap run                       # → account 2, session mode
 ```
 
-Subfolders inherit the nearest mapped ancestor. In an unmapped directory, `cswap run` just launches plain `claude` with your default login. Mappings are per-machine (not part of `cswap export`) and are cleaned up when their account is removed.
+Subfolders inherit the nearest mapped ancestor. In an unmapped directory, `cswap run` just launches plain `claude` with your default login (with `--require-session` it refuses instead). Mappings are per-machine (not part of `cswap export`) and are cleaned up when their account is removed.
 
 </details>
 
