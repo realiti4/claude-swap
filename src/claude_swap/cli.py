@@ -57,7 +57,8 @@ def _prog_name() -> str:
 # users type `cswap list`, `cswap status`, `cswap add`, etc. instead of `--list`
 # / `--status` / `--add-account`, which all still work. `switch` is special-cased
 # below (a bare `switch` rotates; `switch <target>` jumps to one account) and
-# `run`/`auto` keep their own pre-dispatch parsers, so none of those are listed here.
+# `run`/`rc`/`remote-control`/`auto` keep their own pre-dispatch parsers, so none
+# of those are listed here.
 _SUBCOMMAND_FLAGS = {
     "help": "--help",
     "list": "--list",
@@ -110,50 +111,48 @@ def _translate_subcommand(argv: list[str]) -> list[str]:
     return argv
 
 
-def _run_command(argv: list[str]) -> None:
-    """Handle `cswap run NUM|EMAIL [--no-share] [-- <claude args>]`.
+# What `cswap rc` puts in front of the forwarded arguments. `claude rc` is the
+# shortcut of this subcommand: `claude rc --help` prints the page whose usage
+# line reads `claude remote-control [options]` (Claude Code 2.1.333).
+_REMOTE_CONTROL_ARGV = ("remote-control",)
 
-    Pre-dispatched before the main parser is built: a positional subcommand
-    can't coexist with main()'s mutually-exclusive flag group, and this keeps
-    the existing parser untouched. Limitation: `run` must be the
-    first argument (`cswap --debug run 2` is not supported; use
-    `cswap run 2 --debug`).
+# The two spellings of the Remote Control command, the long one first.
+_REMOTE_CONTROL_VERBS = ("remote-control", "rc")
 
-    On POSIX this execs claude and never returns; on Windows it exits with
-    claude's return code. Either way the post-dispatch update check in
-    main() is unreachable, which is intended.
+
+def _split_tail(argv: list[str]) -> tuple[list[str], list[str]]:
+    """Split a launch command's argv at the first `--`.
+
+    The head is parsed by cswap. The tail is forwarded to claude verbatim, so
+    a token in it is never read as a cswap option, even one that looks like
+    ours.
     """
-    # Everything after the first `--` is forwarded to claude verbatim.
     if "--" in argv:
         split = argv.index("--")
-        head, tail = argv[:split], argv[split + 1 :]
-    else:
-        head, tail = argv, []
+        return argv[:split], argv[split + 1 :]
+    return argv, []
 
+
+def _session_parser(
+    prog: str, description: str, epilog: str, account_help: str
+) -> argparse.ArgumentParser:
+    """Build the parser `cswap run` and `cswap rc` share.
+
+    Both launch claude through ``_run_launch``, so they take the same account
+    argument and the same options, with the same meaning. Only the wording
+    around them differs.
+    """
     parser = argparse.ArgumentParser(
-        prog=f"{_prog_name()} run",
-        description=(
-            "[EXPERIMENTAL] Launch Claude Code as a stored account in this "
-            "terminal only (the default login and other terminals are "
-            "unaffected)."
-        ),
+        prog=prog,
+        description=description,
         formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog="""
-Examples:
-  cswap run 2
-  cswap run user@example.com
-  cswap run 2 --no-share
-  cswap run 2 --no-share-history
-  cswap run 2 --require-session
-  cswap run 2 -- --resume
-        """,
+        epilog=epilog,
     )
     parser.add_argument(
         "account",
         nargs="?",
         metavar="NUM|EMAIL",
-        help="Account to run (number or email). Omit to use the current "
-        "directory's mapping (see `cswap map`).",
+        help=account_help,
     )
     parser.add_argument(
         "--no-share",
@@ -195,6 +194,44 @@ Examples:
         action="store_true",
         help="Enable debug logging",
     )
+    return parser
+
+
+def _run_command(argv: list[str]) -> None:
+    """Handle `cswap run NUM|EMAIL [--no-share] [-- <claude args>]`.
+
+    Pre-dispatched before the main parser is built: a positional subcommand
+    can't coexist with main()'s mutually-exclusive flag group, and this keeps
+    the existing parser untouched. Limitation: `run` must be the
+    first argument (`cswap --debug run 2` is not supported; use
+    `cswap run 2 --debug`).
+
+    On POSIX this execs claude and never returns; on Windows it exits with
+    claude's return code. Either way the post-dispatch update check in
+    main() is unreachable, which is intended.
+    """
+    head, tail = _split_tail(argv)
+    parser = _session_parser(
+        prog=f"{_prog_name()} run",
+        description=(
+            "[EXPERIMENTAL] Launch Claude Code as a stored account in this "
+            "terminal only (the default login and other terminals are "
+            "unaffected)."
+        ),
+        epilog="""
+Examples:
+  cswap run 2
+  cswap run user@example.com
+  cswap run 2 --no-share
+  cswap run 2 --no-share-history
+  cswap run 2 --require-session
+  cswap run 2 -- --resume
+        """,
+        account_help=(
+            "Account to run (number or email). Omit to use the current "
+            "directory's mapping (see `cswap map`)."
+        ),
+    )
     args = parser.parse_args(head)
 
     # The parser's --help belongs on stdout. Nothing printed after it does:
@@ -203,8 +240,51 @@ Examples:
         _run_launch(args, tail)
 
 
+def _rc_command(verb: str, argv: list[str]) -> None:
+    """Handle `cswap rc [NUM|EMAIL] [-- <remote-control args>]`.
+
+    ``verb`` is the spelling typed, `rc` or `remote-control`, and only names
+    the command in its help. The command is `cswap run` with
+    ``remote-control`` placed in front of the forwarded arguments: the same
+    parser, the same account resolution and the same launch, so every rule of
+    `cswap run` holds here too, the plain launch on the default login
+    included. Pre-dispatched like `run`, and like `run` it must be the first
+    argument.
+    """
+    head, tail = _split_tail(argv)
+    parser = _session_parser(
+        prog=f"{_prog_name()} {verb}",
+        description=(
+            "[EXPERIMENTAL] Start Claude Code Remote Control: shorthand for "
+            "`cswap run NUM|EMAIL -- remote-control`. The options below and "
+            "every launch rule are those of `cswap run`, which decides "
+            "whether claude starts in the account's session profile or on "
+            "the default login. `rc` and `remote-control` are one command."
+        ),
+        epilog="""
+Examples:
+  cswap rc 2
+  cswap rc user@example.com
+  cswap rc 2 --require-session
+  cswap rc 2 -- --name laptop --spawn worktree
+        """,
+        account_help=(
+            "Account to start Remote Control as (number or email). Omit to "
+            "use the current directory's mapping (see `cswap map`)."
+        ),
+    )
+    args = parser.parse_args(head)
+
+    # Stdout is claude's here as well: see _run_launch.
+    with contextlib.redirect_stdout(sys.stderr):
+        _run_launch(args, [*_REMOTE_CONTROL_ARGV, *tail])
+
+
 def _run_launch(args: argparse.Namespace, tail: list[str]) -> None:
-    """Resolve the account for `cswap run` and hand the terminal to claude.
+    """Resolve the account for `cswap run` or `cswap rc` and hand the terminal to claude.
+
+    ``tail`` is the complete claude argv: for `cswap rc` it already starts
+    with ``remote-control``.
 
     Runs with stdout redirected to stderr. Stdout belongs to claude, and a
     caller may be reading it as data (`cswap run 2 -- -p ... --output-format
@@ -1463,18 +1543,21 @@ def main() -> None:
     argv = sys.argv[1:]
     try:
         from claude_swap.appearance import cli_should_probe, cli_theme
-        # `run` execs a child that takes over the terminal, and `--json`
-        # must stay machine-readable — never probe (and emit the OSC query)
-        # in either case.
+        # `run` and `rc` exec a child that takes over the terminal, and
+        # `--json` must stay machine-readable — never probe (and emit the
+        # OSC query) in either case.
         probe = cli_should_probe(argv, colors_enabled=printer.colors_enabled())
         name = cli_theme(load_ui_settings(paths.get_backup_root()).theme, colors=probe)
         printer.set_theme(name)
     except Exception:
         pass  # theme is cosmetic; never block the CLI on it
 
-    # `run` and `auto` keep their dedicated pre-dispatch parsers.
+    # `run`, `rc` and `auto` keep their dedicated pre-dispatch parsers.
     if argv and argv[0] == "run":
         _run_command(argv[1:])
+        return  # only reachable in tests where exec/exit is mocked
+    if argv and argv[0] in _REMOTE_CONTROL_VERBS:
+        _rc_command(argv[0], argv[1:])
         return  # only reachable in tests where exec/exit is mocked
     if argv and argv[0] == "auto":
         _auto_command(argv[1:])
@@ -1543,6 +1626,7 @@ Commands:
   %(prog)s priority                   list account priorities
   %(prog)s run <num|email> [-- ...]   run as an account, this terminal only
   %(prog)s run                        run the current dir's mapped account
+  %(prog)s rc <num|email> [-- ...]    Remote Control as an account
   %(prog)s map <num|email> [path]     map a directory to an account
   %(prog)s map                        list directory mappings
   %(prog)s unmap [path]               remove a directory mapping

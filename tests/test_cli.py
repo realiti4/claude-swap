@@ -2486,6 +2486,297 @@ class TestRunAutoResolve:
         assert ("run", "2", [], True, True) in calls
 
 
+_RC_VERBS = ["rc", "remote-control"]
+
+
+class TestRcCommand:
+    """`cswap rc` / `cswap remote-control`: `cswap run` with `remote-control`
+    in front of the forwarded arguments."""
+
+    _dispatch = TestRunCommand._dispatch
+
+    @pytest.fixture(autouse=True)
+    def _backup_dir(self, tmp_path):
+        self.backup_dir = tmp_path
+
+    @pytest.mark.parametrize("verb", _RC_VERBS)
+    def test_dispatches_with_defaults(self, verb):
+        calls = self._dispatch([verb, "2"])
+        assert ("run", "2", ["remote-control"], True, None, False) in calls
+
+    @pytest.mark.parametrize("verb", _RC_VERBS)
+    def test_by_email(self, verb):
+        calls = self._dispatch([verb, "user@example.com"])
+        assert (
+            "run", "user@example.com", ["remote-control"], True, None, False,
+        ) in calls
+
+    @pytest.mark.parametrize(
+        ("flag", "expected"),
+        [
+            ("--no-share", (False, None, False)),
+            ("--share-history", (True, True, False)),
+            ("--no-share-history", (True, False, False)),
+            ("--require-session", (True, None, True)),
+        ],
+    )
+    def test_run_options_mean_the_same(self, flag, expected):
+        calls = self._dispatch(["rc", "2", flag])
+        assert ("run", "2", ["remote-control"], *expected) in calls
+
+    @pytest.mark.parametrize("verb", _RC_VERBS)
+    def test_tail_follows_remote_control(self, verb):
+        calls = self._dispatch(
+            [verb, "2", "--", "--name", "foo", "--spawn", "worktree"]
+        )
+        assert (
+            "run", "2",
+            ["remote-control", "--name", "foo", "--spawn", "worktree"],
+            True, None, False,
+        ) in calls
+
+    def test_tail_may_contain_cswap_flags(self):
+        """Args after `--` are not parsed by cswap, even if they look like ours."""
+        calls = self._dispatch(["rc", "2", "--", "--no-share", "--debug"])
+        assert (
+            "run", "2", ["remote-control", "--no-share", "--debug"],
+            True, None, False,
+        ) in calls
+
+    def test_only_the_first_separator_splits(self):
+        calls = self._dispatch(["rc", "2", "--", "--name", "a", "--", "b"])
+        assert (
+            "run", "2", ["remote-control", "--name", "a", "--", "b"],
+            True, None, False,
+        ) in calls
+
+    def test_debug_reaches_the_switcher(self):
+        with patch("claude_swap.session.SessionManager", MagicMock()), \
+             patch("claude_swap.cli.ClaudeAccountSwitcher") as switcher_cls, \
+             patch("os.geteuid", return_value=1000, create=True), \
+             patch.object(sys, "argv", ["claude-swap", "rc", "2", "--debug"]):
+            cli.main()
+        switcher_cls.assert_called_once_with(debug=True)
+
+    def test_option_prefix_is_accepted_as_for_run(self):
+        """The parser is `run`'s, argparse prefix matching included."""
+        with patch("claude_swap.session.SessionManager", MagicMock()), \
+             patch("claude_swap.cli.ClaudeAccountSwitcher") as switcher_cls, \
+             patch("os.geteuid", return_value=1000, create=True), \
+             patch.object(sys, "argv", ["claude-swap", "rc", "2", "--deb"]):
+            cli.main()
+        switcher_cls.assert_called_once_with(debug=True)
+
+    @pytest.mark.parametrize("verb", _RC_VERBS)
+    def test_unknown_flag_errors(self, verb, capsys):
+        with patch.object(sys, "argv", ["claude-swap", verb, "2", "--bogus"]):
+            with pytest.raises(SystemExit) as excinfo:
+                cli.main()
+        assert excinfo.value.code == 2
+        assert "unrecognized arguments: --bogus" in capsys.readouterr().err
+
+    @pytest.mark.parametrize("verb", _RC_VERBS)
+    def test_help(self, verb, capsys):
+        with patch.object(sys, "argv", ["claude-swap", verb, "--help"]):
+            with pytest.raises(SystemExit) as excinfo:
+                cli.main()
+        assert excinfo.value.code == 0
+        captured = capsys.readouterr()
+        assert captured.err == ""
+        assert f"usage: claude-swap {verb} " in captured.out
+        assert "Remote Control" in captured.out
+        assert "--no-share" in captured.out
+        assert "--share-history, --no-share-history" in captured.out
+        assert "--require-session" in captured.out
+
+    def test_main_help_mentions_rc(self):
+        result = subprocess.run(
+            [sys.executable, "-m", "claude_swap", "--help"],
+            capture_output=True,
+            text=True,
+            env=_subprocess_env(),
+        )
+        assert "rc <num|email> [-- ...]" in result.stdout
+
+    def test_session_error_exits_cleanly(self, capsys):
+        from claude_swap.exceptions import SessionError
+
+        class FailingSessionManager:
+            def __init__(self, switcher):
+                pass
+
+            def run(self, identifier, claude_args, **kwargs):
+                raise SessionError("no such account")
+
+        with patch("claude_swap.session.SessionManager", FailingSessionManager), \
+             patch("claude_swap.cli.ClaudeAccountSwitcher",
+                   return_value=MagicMock(backup_dir=self.backup_dir)), \
+             patch("os.geteuid", return_value=1000, create=True), \
+             patch.object(sys, "argv", ["claude-swap", "rc", "9"]):
+            with pytest.raises(SystemExit) as excinfo:
+                cli.main()
+        assert excinfo.value.code == 1
+        captured = capsys.readouterr()
+        assert captured.out == ""
+        assert "no such account" in captured.err
+
+
+class TestRcAutoResolve:
+    """`cswap rc` with no account resolves the cwd's mapping as `run` does."""
+
+    _fake_manager = TestRunAutoResolve._fake_manager
+    _fake_switcher = TestRunAutoResolve._fake_switcher
+
+    def _main(self, argv, backup, seq, calls):
+        with patch("claude_swap.session.SessionManager", self._fake_manager(calls)), \
+             patch("claude_swap.cli.ClaudeAccountSwitcher",
+                   return_value=self._fake_switcher(backup, seq)), \
+             patch("os.geteuid", return_value=1000, create=True), \
+             patch.object(sys, "argv", ["claude-swap", *argv]):
+            cli.main()
+
+    def _mapped(self, tmp_path, monkeypatch):
+        from claude_swap.mappings import MappingStore
+
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        backup = tmp_path / "backup"
+        backup.mkdir()
+        MappingStore(backup).set(repo, "work@co.com", "")
+        seq = {
+            "accounts": {"2": {"email": "work@co.com", "organizationUuid": "",
+                                "organizationName": ""}},
+            "sequence": [2],
+        }
+        monkeypatch.chdir(repo)
+        return backup, seq
+
+    @pytest.mark.parametrize("verb", _RC_VERBS)
+    def test_mapped_dir_runs_resolved_account(self, verb, tmp_path, monkeypatch):
+        backup, seq = self._mapped(tmp_path, monkeypatch)
+        calls = []
+        self._main([verb], backup, seq, calls)
+        assert ("run", "2", ["remote-control"], True, None) in calls
+
+    def test_mapped_dir_forwards_tail_and_options(self, tmp_path, monkeypatch):
+        backup, seq = self._mapped(tmp_path, monkeypatch)
+        calls = []
+        self._main(
+            ["rc", "--no-share-history", "--", "--name", "foo"], backup, seq, calls
+        )
+        assert ("run", "2", ["remote-control", "--name", "foo"], True, False) in calls
+
+    @pytest.mark.parametrize("verb", _RC_VERBS)
+    def test_unmapped_dir_falls_back_to_default(
+        self, verb, tmp_path, monkeypatch, capsys
+    ):
+        backup = tmp_path / "backup"
+        backup.mkdir()
+        scratch = tmp_path / "scratch"
+        scratch.mkdir()
+        monkeypatch.chdir(scratch)
+        calls = []
+        self._main(
+            [verb, "--", "--name", "foo"], backup,
+            {"accounts": {}, "sequence": []}, calls,
+        )
+        assert calls == [("exec_default", ["remote-control", "--name", "foo"])]
+        captured = capsys.readouterr()
+        assert captured.out == ""
+        assert "No account mapped" in captured.err
+
+    def test_removed_account_falls_back_with_warning(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        backup, _ = self._mapped(tmp_path, monkeypatch)
+        calls = []
+        self._main(["rc"], backup, {"accounts": {}, "sequence": []}, calls)
+        assert calls == [("exec_default", ["remote-control"])]
+        captured = capsys.readouterr()
+        assert captured.out == ""
+        assert "no longer exists" in captured.err
+
+
+_FAKE_CLAUDE = """#!/bin/sh
+# Stands in for claude: argv to stdout, one per line, and whether a profile
+# was selected to stderr.
+printf '%s\\n' "$@"
+if [ -n "${CLAUDE_CONFIG_DIR+set}" ]; then
+    echo "CLAUDE_CONFIG_DIR=set" >&2
+else
+    echo "CLAUDE_CONFIG_DIR=unset" >&2
+fi
+"""
+
+# Variables that would point the spawned CLI, or the claude it launches, at a
+# credential outside the isolated home.
+_CREDENTIAL_ENV_VARS = (
+    "CLAUDE_SECURESTORAGE_CONFIG_DIR",
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR",
+    "CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR",
+)
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32", reason="the stand-in claude is a shell script"
+)
+class TestRcLaunchesClaude:
+    """The real entry point, in a subprocess, launching a stand-in claude.
+
+    The home is empty, so no account and no mapping exists and the launch
+    takes the unmapped path: plain claude with the inherited environment.
+    """
+
+    def _launch(self, tmp_path, argv):
+        if os.geteuid() == 0:
+            pytest.skip("cswap refuses to launch as root outside a container")
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir(exist_ok=True)
+        fake = bin_dir / "claude"
+        fake.write_text(_FAKE_CLAUDE)
+        fake.chmod(0o755)
+        home = tmp_path / "home"
+        home.mkdir(exist_ok=True)
+        cwd = tmp_path / "cwd"
+        cwd.mkdir(exist_ok=True)
+        env = _subprocess_env(HOME=str(home))
+        for var in _CREDENTIAL_ENV_VARS:
+            env.pop(var, None)
+        # The stand-in's directory alone: an installed claude must not be
+        # reachable, whatever becomes of the stand-in.
+        env["PATH"] = str(bin_dir)
+        return subprocess.run(
+            [sys.executable, "-m", "claude_swap", *argv],
+            capture_output=True,
+            text=True,
+            # The unmapped-directory notice is not ASCII.
+            encoding="utf-8",
+            env=env,
+            cwd=cwd,
+            timeout=60,
+        )
+
+    @pytest.mark.parametrize("verb", _RC_VERBS)
+    def test_claude_receives_remote_control_and_the_tail(self, verb, tmp_path):
+        result = self._launch(tmp_path, [verb, "--", "--name", "probe"])
+        assert result.returncode == 0, result.stderr
+        assert result.stdout == "remote-control\n--name\nprobe\n"
+        assert "No account mapped" in result.stderr
+        assert "CLAUDE_CONFIG_DIR=unset" in result.stderr
+
+    def test_same_launch_as_run_with_remote_control_forwarded(self, tmp_path):
+        rc = self._launch(tmp_path, ["rc", "--", "--name", "probe"])
+        run = self._launch(
+            tmp_path, ["run", "--", "remote-control", "--name", "probe"]
+        )
+        assert rc.returncode == run.returncode == 0, rc.stderr + run.stderr
+        assert rc.stdout == run.stdout == "remote-control\n--name\nprobe\n"
+        assert "CLAUDE_CONFIG_DIR=unset" in run.stderr
+
+
 class TestDisableEnableDispatch:
     """`cswap disable`/`cswap enable` (and the legacy --disable-account /
     --enable-account flags) forward to switcher.set_account_disabled."""
