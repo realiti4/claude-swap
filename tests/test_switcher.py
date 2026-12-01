@@ -17089,6 +17089,21 @@ class TestConsumeGate:
         assert out.error == "live-store-current"
         assert not is_session_stale(sdir)
 
+    @staticmethod
+    def _lock_the_profile_keychain(monkeypatch, sdir: Path, seed: str):
+        """macOS with every Keychain call raising: the plain profile read
+        answers the plaintext seed, the strict one raises."""
+        from claude_swap import session
+        locked = MagicMock(side_effect=macos_keychain.KeychainError("locked"))
+        for fn in ("get_password", "set_password", "delete_password"):
+            monkeypatch.setattr(macos_keychain, fn, locked)
+        monkeypatch.setattr(session, "_STRICT_KEYCHAIN_RETRY_DELAY", 0)
+        monkeypatch.setattr(
+            session, "Platform", MagicMock(detect=lambda: Platform.MACOS,
+                                           MACOS=Platform.MACOS),
+        )
+        assert session.read_session_credentials(sdir) == seed
+
     def test_an_unreadable_profile_keychain_never_marks_the_level_profile(
         self, temp_home: Path, sample_sequence_data: dict, monkeypatch
     ):
@@ -17100,20 +17115,11 @@ class TestConsumeGate:
         the only valid generation. The mark is decided from the strict read
         (as `_write_account_credentials` reads the profile): unreadable is
         unknown, and unknown is not marked."""
-        from claude_swap import session
         from claude_swap.session import is_session_stale
         s = self._switcher(sample_sequence_data)
         s._write_account_credentials("1", "test@example.com", self._OLD)
         sdir, _ = self._profile_holding(s, self._OLD)
-        locked = MagicMock(side_effect=macos_keychain.KeychainError("locked"))
-        for fn in ("get_password", "set_password", "delete_password"):
-            monkeypatch.setattr(macos_keychain, fn, locked)
-        monkeypatch.setattr(session, "_STRICT_KEYCHAIN_RETRY_DELAY", 0)
-        monkeypatch.setattr(
-            session, "Platform", MagicMock(detect=lambda: Platform.MACOS,
-                                           MACOS=Platform.MACOS),
-        )
-        assert session.read_session_credentials(sdir) == self._OLD
+        self._lock_the_profile_keychain(monkeypatch, sdir, self._OLD)
 
         with patch("claude_swap.oauth.try_refresh_oauth_credentials",
                    return_value=oauth.RefreshOutcome(None, "invalid_grant")) \
@@ -17122,6 +17128,29 @@ class TestConsumeGate:
             s.consume_backup_grant("1", "test@example.com", self._OLD)
 
         post.assert_called_once()
+        assert not is_session_stale(sdir)
+
+    def test_an_unreadable_profile_keychain_never_marks_an_unreadable_identity_profile(
+        self, temp_home: Path, sample_sequence_data: dict, monkeypatch
+    ):
+        """The identity-unreadable arm marks the profile stale when its login
+        is provably not ahead of the backup (prof_exp <= cur_exp). With the
+        profile's Keychain item unreadable that figure is the plaintext seed's,
+        and the item may hold a newer generation: marking would make the next
+        `cswap run` drop it. Same strict read, same rule: unknown is no mark."""
+        from claude_swap.session import is_session_stale
+        s = self._switcher(sample_sequence_data)
+        s._write_account_credentials("1", "test@example.com", self._NEW)
+        sdir, _ = self._profile_holding(s, self._OLD)
+        (sdir / ".claude.json").write_text("not json")
+        self._lock_the_profile_keychain(monkeypatch, sdir, self._OLD)
+
+        with patch("claude_swap.oauth.try_refresh_oauth_credentials") as post, \
+             patch.object(s, "_live_session_pids", return_value=[]):
+            out = s.consume_backup_grant("1", "test@example.com", self._NEW)
+
+        post.assert_not_called()
+        assert out.error == "identity-unreadable"
         assert not is_session_stale(sdir)
 
     def test_the_gate_never_marks_a_live_sessions_profile(

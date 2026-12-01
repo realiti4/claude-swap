@@ -2987,6 +2987,28 @@ class ClaudeAccountSwitcher:
             )
         return creds
 
+    @staticmethod
+    def _profile_strictly_holds(session_dir: Path, creds: str) -> bool:
+        """Whether the session profile's strict read holds ``creds``' login.
+
+        The gate's marks drop the profile on the next `cswap run`, so they
+        rest on this read, not on ``read_session_credentials``: with the
+        profile's Keychain item unreadable the plain read answers the
+        plaintext seed, which may be level with a backup claude has rotated
+        past. Unreadable is unknown, and unknown is False.
+        """
+        from claude_swap.session import read_config_dir_credentials
+
+        try:
+            strict = read_config_dir_credentials(
+                str(session_dir), strict_keychain=True
+            )
+        except CredentialReadError:
+            return False
+        return bool(strict) and oauth.credential_fingerprint(
+            strict
+        ) == oauth.credential_fingerprint(creds)
+
     def _consume_backup_grant_locked(
         self,
         account_num: str,
@@ -2998,7 +3020,6 @@ class ClaudeAccountSwitcher:
         from claude_swap.session import (
             is_session_stale,
             mark_session_stale,
-            read_config_dir_credentials,
             read_session_credentials,
             session_dir_for,
             session_identity_drifted,
@@ -3173,7 +3194,15 @@ class ClaudeAccountSwitcher:
                         # (A possibly-ahead or unknown profile keeps
                         # deferring on every pass -- correct-and-incomplete,
                         # not fixed here.)
-                        if type(prof_exp) in (int, float) and prof_exp <= cur_exp:
+                        # `prof_exp` is the lenient read's, so it counts only
+                        # when the strict read holds the same login: with the
+                        # Keychain item unreadable it is the seed's, and the
+                        # item may be ahead (the mark drops the profile).
+                        if (
+                            type(prof_exp) in (int, float)
+                            and prof_exp <= cur_exp
+                            and self._profile_strictly_holds(sdir, profile)
+                        ):
                             if not mark_session_stale(sdir):
                                 self._logger.error(
                                     "Account %s's session profile identity "
@@ -3219,28 +3248,13 @@ class ClaudeAccountSwitcher:
                             refresh_input = profile
                             input_oauth = prof_oauth
                     # The profile holds the grant about to be POSTed, whether
-                    # it was resynced above or was level with the backup. The
-                    # mark is destructive (the next `cswap run` drops the
-                    # profile), so it is decided from the strict read: with
-                    # the profile's Keychain item unreadable the plain read
-                    # answers the plaintext seed, which may be level with a
-                    # backup claude has rotated past. Unreadable is no mark.
+                    # it was resynced above or was level with the backup.
                     if (
                         prof_oauth
                         and prof_oauth.get("refreshToken")
-                        and oauth.credential_fingerprint(profile)
-                        == oauth.credential_fingerprint(refresh_input)
+                        and self._profile_strictly_holds(sdir, refresh_input)
                     ):
-                        try:
-                            strict = read_config_dir_credentials(
-                                str(sdir), strict_keychain=True
-                            )
-                        except CredentialReadError:
-                            strict = None
-                        if strict and oauth.credential_fingerprint(
-                            strict
-                        ) == oauth.credential_fingerprint(refresh_input):
-                            spent_profile = sdir
+                        spent_profile = sdir
                 consumed_fp = oauth.credential_fingerprint(refresh_input)
 
                 # Ownership attribution for `refresh_input` — the ONE POST
