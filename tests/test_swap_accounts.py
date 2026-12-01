@@ -3592,14 +3592,20 @@ class TestSwapKeepsARefreshedLoginWithItsAccount:
         ) == _creds("stored-2", 1)
         assert switcher.list_unclaimed_credentials() == {}
 
-    def test_a_failed_swap_leaves_the_set_aside_login_in_its_slot(
-        self, temp_home: Path, sample_sequence_data: dict
+    def test_a_failed_swap_puts_back_the_set_aside_login_it_adopted(
+        self, temp_home: Path, sample_sequence_data_with_org: dict
     ):
         """The adoption runs before the swap's first write, so the rollback's
-        snapshot already holds the new login: a swap that fails after its
-        forward writes puts that login back, never the spent one."""
-        switcher = self._switcher(sample_sequence_data)
+        snapshot holds the new login. Same email, so the forward write
+        overwrites slot 1's key and the rollback has to put it back: the new
+        login, not the spent one."""
+        switcher = ClaudeAccountSwitcher()
+        switcher._setup_directories()
+        switcher._write_json(switcher.sequence_file, sample_sequence_data_with_org)
+        email = "user@example.com"
         stored, fresh = _creds("stored-1", 1), _creds("fresh-1", 9999999999999)
+        switcher._write_account_credentials("1", email, stored)
+        switcher._write_account_credentials("2", email, _creds("stored-2", 1))
         switcher._store._write_unclaimed_credential(
             fresh,
             {
@@ -3610,8 +3616,6 @@ class TestSwapKeepsARefreshedLoginWithItsAccount:
             },
         )
 
-        switcher._get_sequence_data_migrated()  # its write is not the one under test
-
         def failing_write_json(self, path, data):
             raise OSError("disk full (injected)")
 
@@ -3620,12 +3624,9 @@ class TestSwapKeepsARefreshedLoginWithItsAccount:
             with pytest.raises(OSError):
                 switcher.swap_accounts("1", "2")
 
-        assert switcher.read_account_credentials("1", self.SLOTS["1"]) == fresh
-        assert switcher.read_account_credentials(
-            "2", self.SLOTS["2"]
-        ) == _creds("stored-2", 1)
+        assert switcher.read_account_credentials("1", email) == fresh
+        assert switcher.read_account_credentials("2", email) == _creds("stored-2", 1)
         assert switcher.list_unclaimed_credentials() == {}
-        assert switcher._get_sequence_data()["accounts"]["1"]["email"] == self.SLOTS["1"]
 
     def test_a_refused_swap_never_stages_or_enters_the_rollback(
         self, temp_home: Path, sample_sequence_data_with_org: dict
