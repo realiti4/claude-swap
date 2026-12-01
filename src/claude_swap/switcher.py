@@ -3214,6 +3214,16 @@ class ClaudeAccountSwitcher:
                             self._write_account_credentials(
                                 account_num, email, profile
                             )
+                            # The write made the profile level with the backup,
+                            # so it keeps it; this gate spends that grant next.
+                            if not mark_session_stale(sdir):
+                                self._logger.error(
+                                    "Account %s's session profile could not "
+                                    "be marked stale before its grant was "
+                                    "consumed; it may stay reusable on a "
+                                    "spent grant if the persist fails.",
+                                    account_num,
+                                )
                             refresh_input = profile
                             input_oauth = prof_oauth
                 consumed_fp = oauth.credential_fingerprint(refresh_input)

@@ -17001,6 +17001,63 @@ class TestConsumeGate:
 
         assert posted["creds"] == profile_newer
 
+    @pytest.mark.parametrize("persist_fails", [True, False],
+                             ids=["persist-fails", "persist-lands"])
+    def test_a_resynced_profile_is_not_left_reusable_on_the_spent_grant(
+        self, temp_home: Path, sample_sequence_data: dict, monkeypatch,
+        persist_fails: bool,
+    ):
+        """The resync makes the backup hold the profile's own grant, then the
+        gate POSTs it. #638's catch-up arm keeps a profile the write made level
+        with the backup, so only the gate can say that grant is about to be
+        spent: when the persist after the POST fails, a profile left unmarked
+        passes `setup_session`'s reuse check (checked before the gate that
+        would adopt the stash) and launches claude on the spent refresh token.
+        """
+        from claude_swap.session import is_session_stale, session_dir_for
+        s = self._switcher(sample_sequence_data)
+        s._write_account_credentials("1", "test@example.com", self._OLD)
+        profile_newer = json.dumps({
+            "claudeAiOauth": {
+                "accessToken": "sk-prof", "refreshToken": "rt-prof",
+                "expiresAt": 5000,   # newer than the backup's, and expired: POSTs
+            }
+        })
+        sdir = session_dir_for(s.backup_dir, "1", "test@example.com")
+        sdir.mkdir(parents=True, exist_ok=True)
+        profile_file = sdir / ".credentials.json"
+        profile_file.write_text(profile_newer)
+        real_write = ClaudeAccountSwitcher._write_account_credentials
+        posted = []
+
+        def write(self_s, num, email, creds, **kw):
+            if persist_fails and posted:
+                raise OSError(28, "No space left on device")
+            return real_write(self_s, num, email, creds, **kw)
+
+        def mock_refresh(credentials, **kw):
+            posted.append(credentials)
+            return oauth.RefreshOutcome(self._NEW, None)
+
+        monkeypatch.setattr(
+            ClaudeAccountSwitcher, "_write_account_credentials", write
+        )
+        with patch("claude_swap.oauth.try_refresh_oauth_credentials",
+                   side_effect=mock_refresh), \
+             patch.object(s, "_live_session_pids", return_value=[]):
+            out = s.consume_backup_grant("1", "test@example.com", self._OLD)
+
+        assert posted == [profile_newer]
+        if persist_fails:
+            assert out.error == "transient" and out.credentials == self._NEW
+            assert s.list_unclaimed_credentials(), "successor must be stashed"
+        else:
+            assert out.error is None and not profile_file.exists()
+        assert not (profile_file.exists() and not is_session_stale(sdir)), (
+            "the profile's refresh token was spent by the POST, and nothing "
+            "keeps `cswap run` from reusing it"
+        )
+
     def test_a_lineage_already_condemned_as_foreign_is_never_consumed(
         self, temp_home: Path, sample_sequence_data: dict
     ):
