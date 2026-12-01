@@ -845,6 +845,12 @@ def _deterministic_colour(monkeypatch):
     # was already happening. Drop either one now and its own test dies.
     monkeypatch.delenv("FORCE_COLOR", raising=False)
     monkeypatch.delenv("NO_COLOR", raising=False)
+    # Python 3.14's argparse colours its help through `_colorize.can_colorize`,
+    # which lets PYTHON_COLORS=1 force colour even on a captured stdout, ahead
+    # of NO_COLOR and FORCE_COLOR. Tests asserting on `--help` text then see
+    # escape codes inside the strings. `printer` never reads this variable, so
+    # it is not part of the detection tests above.
+    monkeypatch.delenv("PYTHON_COLORS", raising=False)
     monkeypatch.setattr("claude_swap.printer._colors_enabled", None)
     # The OTHER latched global in the same module. `tui/app.py` calls
     # `printer.set_theme("light")`, a plain assignment with nothing restoring
