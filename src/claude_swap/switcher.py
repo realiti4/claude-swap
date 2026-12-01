@@ -1333,17 +1333,21 @@ class ClaudeAccountSwitcher:
         than an interactive prompt: session mode ends in an exec, so callers
         need a deterministic resolution.
 
+        The slot number and the record come from one read of the account
+        list. Read separately, a swap or move in another process between the
+        two reads would pair one account's slot number with another
+        account's email and organisation.
+
         Raises:
             AccountNotFoundError: identifier doesn't match any account.
             ConfigError: email matches multiple accounts.
         """
-        self._get_sequence_data_migrated()
-        account_num = self._resolve_account_identifier(identifier)
+        data = self._get_sequence_data_migrated() or {}
+        account_num = self._resolve_account_identifier(identifier, data)
         if not account_num:
             raise AccountNotFoundError(
                 f"No account found with identifier: {identifier}"
             )
-        data = self._get_sequence_data() or {}
         record = data.get("accounts", {}).get(account_num)
         if not record:
             raise AccountNotFoundError(f"Account-{account_num} does not exist")
@@ -1473,6 +1477,12 @@ class ClaudeAccountSwitcher:
         Nothing has moved yet at the call sites, so an unreadable verdict
         aborts here rather than committing a swap/move that silently drops
         the slot's live refresh token in favor of an empty destination.
+
+        A login that an earlier refresh got and could not save is adopted
+        into the backup first (``_adopt_stashed_successor``). It is set aside
+        under the slot number, which the caller is about to change, and the
+        backup it replaces holds a refresh token that is already spent. When
+        the set-aside logins cannot be read, that aborts as well.
         """
         creds, unreadable = self._read_account_credentials_ex(account_num, email)
         if unreadable:
@@ -1481,7 +1491,55 @@ class ClaudeAccountSwitcher:
                 "read (keychain unavailable?); nothing was changed. Retry "
                 "once it is readable again."
             )
-        return creds
+        try:
+            adopted = self._adopt_stashed_successor(account_num, email, creds)
+        except CredentialReadError as e:
+            raise ConfigError(
+                "The logins set aside by earlier refreshes could not be read, "
+                f"so whether Account-{account_num} has a newer login waiting "
+                "cannot be told. Nothing was changed. Retry once they are "
+                "readable again, or see `cswap unclaimed`."
+            ) from e
+        return adopted or creds
+
+    def _ensure_no_refresh_in_flight(self, account_num: str, action: str) -> None:
+        """Refuse a swap or move while the slot's stored login is being
+        refreshed. The caller holds ``self.lock_file``.
+
+        A refresh saves the login it gets back under the slot number it
+        started with, and only while that slot still stores the login it
+        sent (``consume_backup_grant``). After a swap or move in between,
+        the slot is empty or stores another account's login. The new login
+        is then set aside for the old number, where no later pass adopts
+        it, and the account's new slot keeps a refresh token that is
+        already spent.
+
+        A refresh holds the slot's consume lock from before it reads the
+        stored login until it has dealt with the reply, and it reads under
+        ``self.lock_file``. With ``self.lock_file`` held here, a free consume
+        lock therefore means no refresh has read the login it will send: one
+        that starts now reads the slot only after the relocation. The lock
+        is tried once and released, never waited for, because a refresh that
+        holds it needs ``self.lock_file`` to finish.
+
+        A lock file that cannot be opened refuses too: it says nothing about
+        whether a refresh holds the lock.
+        """
+        consume_lock = FileLock(self.credentials_dir / f".consume-{account_num}.lock")
+        try:
+            free = consume_lock.acquire(timeout=0)
+        except OSError as e:
+            raise ConfigError(
+                f"Account-{account_num}'s refresh lock could not be opened "
+                f"({e.strerror or e}), so whether its stored login is being "
+                "refreshed cannot be told. Nothing was changed."
+            ) from e
+        if not free:
+            raise LockError(
+                f"Account-{account_num}'s stored login is being refreshed "
+                f"right now. Nothing was changed; retry {action} in a moment."
+            )
+        consume_lock.release()
 
     def _swap_accounts_locked(self, first: str, second: str) -> tuple[str, str]:
         """Body of :meth:`swap_accounts`; the caller holds ``self.lock_file``.
@@ -1518,6 +1576,8 @@ class ClaudeAccountSwitcher:
         # under a running process.
         self._ensure_no_live_session(num_a, email_a, "--swap-accounts")
         self._ensure_no_live_session(num_b, email_b, "--swap-accounts")
+        self._ensure_no_refresh_in_flight(num_a, "--swap-accounts")
+        self._ensure_no_refresh_in_flight(num_b, "--swap-accounts")
 
         # A profile that rotated past its backup advances the backup first:
         # the backup is what moves, and the profile's Keychain item is deleted
@@ -1992,6 +2052,7 @@ class ClaudeAccountSwitcher:
         # Relocating backups/session under a live session-mode claude would
         # pull state out from under a running process.
         self._ensure_no_live_session(num_src, email, "--move-account")
+        self._ensure_no_refresh_in_flight(num_src, "--move-account")
 
         # Same as swap: the backup is what moves, and the profile's Keychain
         # item is deleted with the old slot key, so a profile that rotated
@@ -2091,24 +2152,41 @@ class ClaudeAccountSwitcher:
         self._logger.info(f"Moved slot: {num_src} ({email}) -> {target}")
 
     def slot_for_directory(self, directory: str | Path) -> tuple[str | None, str | None]:
-        """Resolve a directory to its mapped account slot, for `cswap run`.
+        """Resolve a directory to its mapped account slot.
 
         Returns (slot, email): (None, None) when no mapping covers the
         directory, (None, email) when a mapping exists but its account was
         removed, and (slot, email) when the mapping resolves.
         """
+        slot, email, _ = self.account_for_directory(directory)
+        return slot, email
+
+    def account_for_directory(
+        self, directory: str | Path
+    ) -> tuple[str | None, str | None, str]:
+        """Resolve a directory to its mapped account, for `cswap run`.
+
+        Returns (slot, email, organizationUuid): (None, None, "") when no
+        mapping covers the directory, (None, email, organizationUuid) when a
+        mapping exists but its account was removed, and all three when the
+        mapping resolves.
+
+        The email and organisation UUID are what the mapping names. The slot
+        is only where that account sat when this was read: a later swap or
+        move renumbers it, so a caller that acts on the slot hands the
+        identity along with it.
+        """
         from claude_swap.mappings import MappingStore
 
         match = MappingStore(self.backup_dir).resolve(directory)
         if match is None:
-            return None, None
+            return None, None, ""
         _, entry = match
         email = entry.get("email", "")
+        org_uuid = entry.get("organizationUuid", "") or ""
         seq = self._get_sequence_data_migrated() or {}
-        slot = self._find_account_slot(
-            seq, email, entry.get("organizationUuid", "") or ""
-        )
-        return slot, email
+        slot = self._find_account_slot(seq, email, org_uuid)
+        return slot, email, org_uuid
 
     def list_mappings(self) -> None:
         """Print all directory → account mappings (for `cswap map`)."""
@@ -4352,16 +4430,22 @@ class ClaudeAccountSwitcher:
             return ""
         return f" {muted(f'[{self._get_display_tag(email, org_name, org_uuid)}]')}"
 
-    def _find_account_by_alias(self, alias: str) -> str | None:
+    def _find_account_by_alias(
+        self, alias: str, data: dict | None = None
+    ) -> str | None:
         """Return the account number whose alias matches (case-insensitive), if any.
 
         An empty ``alias`` never matches: accounts without one store no
         ``alias`` key, and comparing against an empty string would otherwise
         match the first aliasless account.
+
+        ``data`` is the account list to look in. It is read here when the
+        caller does not hand one over.
         """
         if not alias:
             return None
-        data = self._get_sequence_data()
+        if data is None:
+            data = self._get_sequence_data()
         if not data:
             return None
         alias_key = alias.lower()
@@ -4377,10 +4461,17 @@ class ClaudeAccountSwitcher:
             return None
         return num
 
-    def _resolve_account_identifier(self, identifier: str) -> str | None:
+    def _resolve_account_identifier(
+        self, identifier: str, data: dict | None = None
+    ) -> str | None:
         """Resolve account identifier (number, alias, or email) to account number.
 
         Resolution precedence: number -> alias -> email.
+
+        ``data`` is the account list to resolve against. It is read here when
+        the caller does not hand one over. A caller that goes on to use the
+        slot's record passes the list it will take that record from, so both
+        answers describe the same moment.
 
         Raises:
             ConfigError: if the email matches multiple accounts (ambiguous).
@@ -4388,11 +4479,12 @@ class ClaudeAccountSwitcher:
         if identifier.isdigit():
             return identifier
 
-        data = self._get_sequence_data()
+        if data is None:
+            data = self._get_sequence_data()
         if not data:
             return None
 
-        alias_match = self._find_account_by_alias(identifier)
+        alias_match = self._find_account_by_alias(identifier, data)
         if alias_match is not None:
             return alias_match
 
