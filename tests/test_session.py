@@ -2116,7 +2116,7 @@ def one_email_two_accounts(seeded_switcher) -> ClaudeAccountSwitcher:
         OTHER_NUM, ACCOUNT_EMAIL, _stored_config(ACCOUNT_EMAIL, OTHER_ORG_UUID)
     )
     seeded_switcher._write_account_credentials(
-        ACCOUNT_NUM, ACCOUNT_EMAIL, _stored_login("personal")
+        ACCOUNT_NUM, ACCOUNT_EMAIL, _stored_login("personal"), attributed=True
     )
     seeded_switcher._write_account_config(
         ACCOUNT_NUM, ACCOUNT_EMAIL, _stored_config(ACCOUNT_EMAIL, "")
