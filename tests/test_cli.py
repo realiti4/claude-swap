@@ -1530,7 +1530,7 @@ class TestRunCommand:
             switcher = SimpleNamespace(
                 backup_dir=Path.cwd(),
                 _logger=None,
-                slot_for_directory=lambda cwd: (None, None),
+                account_for_directory=lambda cwd: (None, None, ""),
                 _is_running_in_container=lambda: True,
             )
             argv = ["cswap", "run", "--", sys.argv[1], "--output-format", "stream-json"]
@@ -2314,8 +2314,10 @@ class TestRunAutoResolve:
                 share=True,
                 share_history=None,
                 require_session=False,
+                expected_identity=None,
             ):
                 calls.append(("run", identifier, claude_args, share, share_history))
+                calls.append(("identity", expected_identity))
 
             def exec_default(self, claude_args):
                 calls.append(("exec_default", claude_args))
@@ -2330,6 +2332,9 @@ class TestRunAutoResolve:
         sw._find_account_slot = ClaudeAccountSwitcher._find_account_slot
         sw.slot_for_directory = (
             lambda d: ClaudeAccountSwitcher.slot_for_directory(sw, d)
+        )
+        sw.account_for_directory = (
+            lambda d: ClaudeAccountSwitcher.account_for_directory(sw, d)
         )
         return sw
 
@@ -2360,6 +2365,58 @@ class TestRunAutoResolve:
              patch.object(sys, "argv", ["claude-swap", "run"]):
             cli.main()
         assert ("run", "2", [], True, None) in calls
+
+    def test_mapped_dir_hands_over_the_mapped_identity(self, tmp_path, monkeypatch):
+        """The slot number alone names whichever account holds it later. The
+        email and organisation UUID of the mapping go with it, so the launch
+        can refuse a slot that was renumbered in between."""
+        from claude_swap.mappings import MappingStore
+
+        repo = tmp_path / "work" / "client-app"
+        repo.mkdir(parents=True)
+        backup = tmp_path / "backup"
+        backup.mkdir()
+        MappingStore(backup).set(repo, "work@co.com", "org-1")
+        seq = {
+            "accounts": {
+                "1": {
+                    "email": "work@co.com",
+                    "organizationUuid": "",
+                    "organizationName": "",
+                },
+                "2": {
+                    "email": "work@co.com",
+                    "organizationUuid": "org-1",
+                    "organizationName": "Co",
+                },
+            },
+            "sequence": [1, 2],
+        }
+        calls = []
+        monkeypatch.chdir(repo)
+        with patch("claude_swap.session.SessionManager", self._fake_manager(calls)), \
+             patch("claude_swap.cli.ClaudeAccountSwitcher",
+                   return_value=self._fake_switcher(backup, seq)), \
+             patch("os.geteuid", return_value=1000, create=True), \
+             patch.object(sys, "argv", ["claude-swap", "run"]):
+            cli.main()
+        assert ("run", "2", [], True, None) in calls
+        assert ("identity", ("work@co.com", "org-1")) in calls
+
+    def test_explicit_account_hands_over_no_identity(self, tmp_path, monkeypatch):
+        """With an account argument the launch settles on what that argument
+        resolves to first, inside ``SessionManager.run``."""
+        backup = tmp_path / "backup"
+        backup.mkdir()
+        calls = []
+        monkeypatch.chdir(tmp_path)
+        with patch("claude_swap.session.SessionManager", self._fake_manager(calls)), \
+             patch("claude_swap.cli.ClaudeAccountSwitcher",
+                   return_value=self._fake_switcher(backup, {"accounts": {}, "sequence": []})), \
+             patch("os.geteuid", return_value=1000, create=True), \
+             patch.object(sys, "argv", ["claude-swap", "run", "3"]):
+            cli.main()
+        assert ("identity", None) in calls
 
     def test_mapped_subdir_inherits(self, tmp_path, monkeypatch):
         from claude_swap.mappings import MappingStore

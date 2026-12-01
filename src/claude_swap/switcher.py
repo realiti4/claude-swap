@@ -1882,24 +1882,41 @@ class ClaudeAccountSwitcher:
         self._logger.info(f"Moved slot: {num_src} ({email}) -> {target}")
 
     def slot_for_directory(self, directory: str | Path) -> tuple[str | None, str | None]:
-        """Resolve a directory to its mapped account slot, for `cswap run`.
+        """Resolve a directory to its mapped account slot.
 
         Returns (slot, email): (None, None) when no mapping covers the
         directory, (None, email) when a mapping exists but its account was
         removed, and (slot, email) when the mapping resolves.
         """
+        slot, email, _ = self.account_for_directory(directory)
+        return slot, email
+
+    def account_for_directory(
+        self, directory: str | Path
+    ) -> tuple[str | None, str | None, str]:
+        """Resolve a directory to its mapped account, for `cswap run`.
+
+        Returns (slot, email, organizationUuid): (None, None, "") when no
+        mapping covers the directory, (None, email, organizationUuid) when a
+        mapping exists but its account was removed, and all three when the
+        mapping resolves.
+
+        The email and organisation UUID are what the mapping names. The slot
+        is only where that account sat when this was read: a later swap or
+        move renumbers it, so a caller that acts on the slot hands the
+        identity along with it.
+        """
         from claude_swap.mappings import MappingStore
 
         match = MappingStore(self.backup_dir).resolve(directory)
         if match is None:
-            return None, None
+            return None, None, ""
         _, entry = match
         email = entry.get("email", "")
+        org_uuid = entry.get("organizationUuid", "") or ""
         seq = self._get_sequence_data_migrated() or {}
-        slot = self._find_account_slot(
-            seq, email, entry.get("organizationUuid", "") or ""
-        )
-        return slot, email
+        slot = self._find_account_slot(seq, email, org_uuid)
+        return slot, email, org_uuid
 
     def list_mappings(self) -> None:
         """Print all directory → account mappings (for `cswap map`)."""
