@@ -14,6 +14,7 @@ import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from claude_swap import macos_keychain
 
@@ -107,7 +108,11 @@ from claude_swap.settings import (
     parse_model_names,
     settings_stamp,
 )
+if TYPE_CHECKING:
+    from claude_swap.list_view import BarLayout
+
 from claude_swap.usage_store import (
+    STALE_OK_S,
     FetchRecord,
     UsageEntry,
     UsageStore,
@@ -320,6 +325,7 @@ def _usage_entry_lines(
     entry: UsageEntry,
     login_expires_at: float | None = None,
     account_num: str | int | None = None,
+    layout: BarLayout | None = None,
 ) -> list[str]:
     """Styled usage lines (sans indent) for one account's entry.
 
@@ -342,7 +348,12 @@ def _usage_entry_lines(
     blank. A "login" row (``_login_row``) ends the block while the slot's
     stored login is due for renewal, whichever branch, so it shows under a
     sentinel or a missing measurement too.
+
+    With a ``layout`` (stdout is a terminal) the same block is drawn with
+    usage bars by ``_bar_entry_lines``.
     """
+    if layout is not None:
+        return _bar_entry_lines(entry, login_expires_at, account_num, layout)
     login_row = _login_row(login_expires_at, entry.sentinel == USAGE_RELOGIN_REQUIRED)
     login_line = muted(_pad_row(*login_row, len(login_row[0]) + 1)) if login_row else None
     if entry.sentinel is not None:
@@ -362,21 +373,10 @@ def _usage_entry_lines(
         extra = (login_row,) if login_row is not None else ()
         lines = _format_usage_lines(entry.last_good, entry.fetched_at, extra_rows=extra)
         usage_count = len(lines) - len(extra)
-        out = []
-        if (
-            usage_count
-            and entry.age_s is not None
-            and entry.age_s > _USAGE_AGE_NOTE_S
-            and entry.fetched_at is not None
-        ):
-            age = format_age(int(entry.fetched_at * 1000))
-            if entry.last_error:
-                note = ERROR_NOTES.get(entry.last_error, entry.last_error)
-                out.append(dimmed(f"last read {age} ({note})"))
-            elif entry.decision_value() is None:
-                out.append(dimmed(f"last read {age}"))
-            else:
-                lines[usage_count - 1] += f" · {age}"
+        head, suffix = _usage_age_head(entry, bool(usage_count))
+        out = [dimmed(head)] if head else []
+        if suffix is not None:
+            lines[usage_count - 1] += suffix
         out.extend(
             f"{dimmed('└' if j == len(lines) - 1 else '├')} {muted(line)}"
             for j, line in enumerate(lines)
@@ -389,6 +389,117 @@ def _usage_entry_lines(
     if login_line is not None:
         out.append(f"{dimmed('└')} {login_line}")
     return out
+
+
+def _usage_age_head(entry: UsageEntry, has_rows: bool) -> tuple[str | None, str | None]:
+    """``(head, suffix)`` for a measurement old enough to show its age
+    (``_usage_entry_lines``): a "last read" head when the reading failed or
+    is too old to drive a decision, else an age suffix for the last row.
+    Both None while the reading is current."""
+    if (
+        not has_rows
+        or entry.age_s is None
+        or entry.age_s <= _USAGE_AGE_NOTE_S
+        or entry.fetched_at is None
+    ):
+        return None, None
+    age = format_age(int(entry.fetched_at * 1000))
+    if entry.last_error:
+        note = ERROR_NOTES.get(entry.last_error, entry.last_error)
+        return f"last read {age} ({note})", None
+    if entry.decision_value() is None:
+        return f"last read {age}", None
+    return None, f" · {age}"
+
+
+def _bar_entry_lines(
+    entry: UsageEntry,
+    login_expires_at: float | None,
+    account_num: str | int | None,
+    layout: BarLayout,
+) -> list[str]:
+    """``_usage_entry_lines`` in the bar layout (``list_view``): the same
+    branches and wording, with a bar per window and the states coloured:
+    re-login and an expired login critical, an unavailable or old reading
+    in the warn colour, an API key neutral, a stale reading's bars dimmed.
+
+    Rich and ``list_view`` load here, on the terminal path only, so every
+    other command keeps its import time."""
+    from rich.text import Text
+
+    from claude_swap import list_view
+
+    pal = layout.palette
+    quarantined = entry.sentinel == USAGE_RELOGIN_REQUIRED
+    login_row = _login_row(login_expires_at, quarantined)
+    left = oauth.login_time_left(login_expires_at, quarantined)
+    login_expired = left is not None and left <= 0
+    login_style = pal.sev_crit if login_expired else pal.muted
+    compact_login = (
+        Text(_pad_row(*login_row, len(login_row[0]) + 1), style=login_style)
+        if login_row
+        else None
+    )
+
+    if entry.sentinel is not None:
+        if quarantined:
+            style = pal.sev_crit
+        elif entry.sentinel == USAGE_API_KEY:
+            style = pal.muted
+        else:
+            style = pal.sev_warn
+        head = Text(sentinel_note(entry.sentinel, account_num), style=style)
+        children = []
+        last_seen = last_seen_note(entry)
+        if last_seen is not None and entry.sentinel != USAGE_API_KEY:
+            children.append(Text(last_seen, style=pal.muted))
+        if compact_login is not None:
+            children.append(compact_login)
+        return [list_view.to_ansi(t) for t in (head, *list_view.tree(children))]
+
+    if entry.last_good is not None:
+        rows = build_usage_rows(entry.last_good, entry.fetched_at)
+        stale = entry.age_s is not None and entry.age_s > STALE_OK_S
+        lines = [list_view.usage_row_text(r, layout, stale=stale) for r in rows]
+        head, suffix = _usage_age_head(entry, bool(rows))
+        if suffix is not None:
+            lines[-1].append(suffix, style="dim")
+        if login_row is not None:
+            lines.append(list_view.login_row_text(*login_row, login_expired, layout))
+        out = [Text(head, style=pal.sev_warn)] if head else []
+        out.extend(list_view.tree(lines))
+        return [list_view.to_ansi(t) for t in out]
+
+    detail = "usage unavailable"
+    if entry.last_error:
+        detail += f" ({ERROR_NOTES.get(entry.last_error, entry.last_error)})"
+    out = [Text(detail, style=pal.sev_warn)]
+    if compact_login is not None:
+        out.extend(list_view.tree([compact_login]))
+    return [list_view.to_ansi(t) for t in out]
+
+
+def _bar_row_widths(
+    entry: UsageEntry, login_expires_at: float | None
+) -> tuple[list[str], list[int]]:
+    """Labels and tail widths of the bar rows ``_bar_entry_lines`` draws for
+    one entry, for ``BarLayout.fitted``. A sentinel or a missing measurement
+    draws no bar row."""
+    from claude_swap import list_view
+
+    if entry.sentinel is not None or entry.last_good is None:
+        return [], []
+    rows = build_usage_rows(entry.last_good, entry.fetched_at)
+    labels = [row.label for row in rows]
+    tails = [list_view.tail_width(row) for row in rows]
+    _head, suffix = _usage_age_head(entry, bool(rows))
+    if suffix is not None:
+        tails[-1] += len(suffix)
+    login_row = _login_row(login_expires_at, False)
+    if login_row is not None:
+        labels.append(login_row[0])
+        tails.append(len(login_row[1]))
+    return labels, tails
 
 
 def _label_token_status(source: str, credentials: str) -> str | None:
@@ -4021,9 +4132,16 @@ class ClaudeAccountSwitcher:
     ) -> str:
         """`` [org]`` for a per-account listing row, or ``""`` when ``ui.orgTag``
         (``mode``) hides it; ``emails`` lists every managed account's email."""
+        tag = self._tag_text(mode, emails, email, org_name, org_uuid)
+        return "" if tag is None else f" {muted(f'[{tag}]')}"
+
+    def _tag_text(
+        self, mode: str, emails: list[str], email: str, org_name: str, org_uuid: str
+    ) -> str | None:
+        """The org tag itself, unstyled, or None when ``ui.orgTag`` hides it."""
         if not org_tag_shown(mode, email, emails):
-            return ""
-        return f" {muted(f'[{self._get_display_tag(email, org_name, org_uuid)}]')}"
+            return None
+        return self._get_display_tag(email, org_name, org_uuid)
 
     def _find_account_by_alias(self, alias: str) -> str | None:
         """Return the account number whose alias matches (case-insensitive), if any.
@@ -6832,19 +6950,32 @@ class ClaudeAccountSwitcher:
         seq_data = self._get_sequence_data() or {}
         tag_mode = load_ui_settings(self.backup_dir).org_tag
         emails = [info[1] for info in accounts_info]
+        layout = self._bar_layout(
+            indent=5,
+            blocks=[
+                (entries[str(info[0])], oauth.login_expires_at_epoch(info[5]))
+                for info in accounts_info
+            ],
+        )
         print(bolded("Accounts:"))
         for i, (num, email, org_name, org_uuid, is_active, creds, alias) in enumerate(accounts_info):
-            tag = self._tag_suffix(tag_mode, emails, email, org_name, org_uuid)
-            label = f"{accent(alias)} ({email})" if alias else email
-            markers = ""
-            if is_active:
-                markers += f" {bold_accent('(active)')}"
-            if self._disabled_from_data(seq_data, str(num)):
-                markers += f" {muted('(disabled)')}"
-            markers += _plan_marker(plans.get(str(num)), self._usage_store.clock())
-            print(f"  {num}: {label}{tag}{markers}")
+            disabled = self._disabled_from_data(seq_data, str(num))
+            plan = plans.get(str(num))
+            if layout is not None:
+                tag_text = self._tag_text(tag_mode, emails, email, org_name, org_uuid)
+                print(self._bar_header(layout, num, email, alias, tag_text, is_active, disabled, plan))
+            else:
+                tag = self._tag_suffix(tag_mode, emails, email, org_name, org_uuid)
+                label = f"{accent(alias)} ({email})" if alias else email
+                markers = ""
+                if is_active:
+                    markers += f" {bold_accent('(active)')}"
+                if disabled:
+                    markers += f" {muted('(disabled)')}"
+                markers += _plan_marker(plan, self._usage_store.clock())
+                print(f"  {num}: {label}{tag}{markers}")
             login_expires_at = oauth.login_expires_at_epoch(creds)
-            for line in _usage_entry_lines(entries[str(num)], login_expires_at, num):
+            for line in _usage_entry_lines(entries[str(num)], login_expires_at, num, layout):
                 print(f"     {line}")
 
             if show_token_status:
@@ -6888,16 +7019,77 @@ class ClaudeAccountSwitcher:
 
                 print()
                 print(bolded("Running instances:"))
-                for (label, cwd), counts in groups.items():
-                    parts = []
-                    s = counts["sessions"]
-                    if s:
-                        parts.append(f"{s} session{'s' if s > 1 else ''}")
-                    if counts["ide"]:
-                        parts.append("IDE")
-                    print(f"  {dimmed('●')} {muted(label)}   {muted(cwd)}  {dimmed(f'({", ".join(parts)})')}")
+                if layout is not None:
+                    from claude_swap import list_view
+
+                    for line in list_view.instance_lines(groups.items(), layout.palette):
+                        print(list_view.to_ansi(line))
+                else:
+                    for (label, cwd), counts in groups.items():
+                        parts = []
+                        s = counts["sessions"]
+                        if s:
+                            parts.append(f"{s} session{'s' if s > 1 else ''}")
+                        if counts["ide"]:
+                            parts.append("IDE")
+                        print(f"  {dimmed('●')} {muted(label)}   {muted(cwd)}  {dimmed(f'({", ".join(parts)})')}")
         except Exception:
             self._logger.debug("Failed to detect running instances", exc_info=True)
+
+    def _bar_layout(
+        self, indent: int, blocks: list[tuple[UsageEntry, float | None]]
+    ) -> BarLayout | None:
+        """The bar layout for an account view whose rows start ``indent``
+        columns in, fitted to the rows of ``blocks`` (each account's entry and
+        login expiry), or None when stdout is not a terminal (``list_view``).
+        The ticks mark the switch lines poll planning uses."""
+        from claude_swap import printer
+
+        if not printer.stdout_is_terminal():
+            return None
+        from claude_swap import list_view
+
+        try:
+            threshold, weekly_threshold, _models = self._poll_policy_inputs()
+        except Exception:
+            self._logger.debug("Failed to read the switch lines", exc_info=True)
+            threshold, weekly_threshold = None, None
+        labels: list[str] = []
+        tails: list[int] = []
+        for entry, login_expires_at in blocks:
+            block_labels, block_tails = _bar_row_widths(entry, login_expires_at)
+            labels.extend(block_labels)
+            tails.extend(block_tails)
+        return list_view.make_layout(indent, threshold, weekly_threshold).fitted(labels, tails)
+
+    def _bar_header(
+        self,
+        layout: BarLayout,
+        num: int | str,
+        email: str,
+        alias: str | None,
+        tag: str | None,
+        is_active: bool,
+        disabled: bool,
+        plan: dict | None,
+    ) -> str:
+        """An account's header line in the bar layout (``list_view.account_header``)."""
+        from claude_swap import list_view
+
+        plan_age = None
+        if plan and self._usage_store.clock() - plan["fetchedAt"] >= 2 * subscription.PLAN_TTL_S:
+            plan_age = format_age(int(plan["fetchedAt"] * 1000))
+        parts = list_view.HeaderParts(
+            num=num,
+            email=email,
+            alias=alias,
+            tag=tag,
+            active=is_active,
+            disabled=disabled,
+            plan_record=plan,
+            plan_age=plan_age,
+        )
+        return list_view.to_ansi(list_view.account_header(parts, layout.palette))
 
     def _active_account_usage(
         self, account_num: str, current_email: str, org_uuid: str
@@ -7014,7 +7206,8 @@ class ClaudeAccountSwitcher:
             entry, login_expires_at = self._active_account_usage(
                 account_num, current_email, current_org_uuid
             )
-            for line in _usage_entry_lines(entry, login_expires_at, account_num):
+            layout = self._bar_layout(indent=2, blocks=[(entry, login_expires_at)])
+            for line in _usage_entry_lines(entry, login_expires_at, account_num, layout):
                 print(f"  {line}")
         else:
             print(f"{bolded('Status:')} {current_email} {dimmed('(not managed)')}")

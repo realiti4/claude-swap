@@ -1,8 +1,10 @@
 """Console output formatting for Claude Swap.
 
-Provides subtle, modern terminal styling with a single warm accent color,
-dim secondary text, and bold for structure. Inspired by Claude Code's
-restrained aesthetic. Falls back to plain text when colors aren't supported.
+Provides terminal styling with one warm accent colour, dim secondary text,
+and bold for structure, plus yellow and red for warnings and errors. The
+usage bars of ``cswap list`` and ``cswap status`` add the severity colours
+of ``usage_bars`` on top (``list_view``), gated by the same
+``colors_enabled``. Falls back to plain text when colours aren't supported.
 """
 
 from __future__ import annotations
@@ -41,6 +43,11 @@ def set_theme(name: str) -> None:
     """Select the CLI color palette. Unknown names fall back to dark."""
     global _theme
     _theme = name if name in _PALETTES else "dark"
+
+
+def current_theme() -> str:
+    """The CLI palette in use: ``"dark"`` or ``"light"``."""
+    return _theme
 
 
 def _pal(key: str) -> str:
@@ -97,6 +104,21 @@ def _detect_color_support() -> bool:
     if os.environ.get("TERM", "") == "dumb":
         return False
     return True
+
+
+def stdout_is_terminal() -> bool:
+    """Whether stdout is a terminal: the condition for the bar layout of
+    ``cswap list`` and ``cswap status`` (``list_view``).
+
+    Not ``colors_enabled()``: ``FORCE_COLOR`` and ``force_color`` turn colour
+    on for output that is piped or captured, and that output keeps the plain
+    layout.
+    """
+    isatty = getattr(sys.stdout, "isatty", None)
+    try:
+        return bool(isatty and isatty())
+    except (ValueError, OSError):
+        return False
 
 
 def colors_enabled() -> bool:

@@ -94,6 +94,7 @@ class Palette:
 
     DARK: ClassVar[Palette]
     LIGHT: ClassVar[Palette]
+    BASIC: ClassVar[Palette]
 
     def severity(self, pct: float | None) -> str:
         if pct is None:
@@ -149,6 +150,22 @@ Palette.LIGHT = Palette(
     background=BACKGROUND_LIGHT,
     info=INFO_LIGHT,
     violet=VIOLET_LIGHT,
+)
+# For terminals with only the 16 standard colours. Rich maps a hex colour to
+# the nearest of those, and the desaturated severity colours above all land
+# on white, so this palette names the ANSI colours instead and keeps the
+# severity readable.
+Palette.BASIC = Palette(
+    accent="magenta",
+    foreground="default",
+    muted="default",
+    sev_ok="green",
+    sev_warn="yellow",
+    sev_crit="red",
+    track="bright_black",
+    background="black",
+    info="cyan",
+    violet="blue",
 )
 
 
