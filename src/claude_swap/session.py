@@ -136,10 +136,10 @@ SHARE_MANIFEST = ".cswap-shared.json"
 # session, not a duplicate.
 QUARANTINE_DIRNAME = "history-conflicts"
 
-# Deferred-invalidation marker: backup credentials changed while a session was
-# live (we never pull credentials out from under a running claude), so the
-# profile must be re-bootstrapped on the next non-live `cswap run` even if it
-# still passes the local reuse check.
+# Deferred-invalidation marker: the backup moved to a login the profile does
+# not hold while a session was live (we never pull credentials out from under
+# a running claude), so the profile must be re-bootstrapped on the next
+# non-live `cswap run` even if it still passes the local reuse check.
 STALE_MARKER = ".cswap-stale-credentials"
 
 # The user-scope MCP key mirrored from the default profile's .claude.json.
