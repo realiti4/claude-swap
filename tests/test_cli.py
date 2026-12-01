@@ -2491,7 +2491,8 @@ _RC_VERBS = ["rc", "remote-control"]
 
 class TestRcCommand:
     """`cswap rc` / `cswap remote-control`: `cswap run` with `remote-control`
-    in front of the forwarded arguments."""
+    in front of the forwarded arguments, the session name as a second
+    argument, and claude's own options without `--`."""
 
     _dispatch = TestRunCommand._dispatch
 
@@ -2558,22 +2559,140 @@ class TestRcCommand:
             cli.main()
         switcher_cls.assert_called_once_with(debug=True)
 
-    def test_option_prefix_is_accepted_as_for_run(self):
-        """The parser is `run`'s, argparse prefix matching included."""
-        with patch("claude_swap.session.SessionManager", MagicMock()), \
+    def _launched(self, argv):
+        """Run cli.main() and return the switcher class and the claude argv."""
+        manager_cls = MagicMock()
+        with patch("claude_swap.session.SessionManager", manager_cls), \
              patch("claude_swap.cli.ClaudeAccountSwitcher") as switcher_cls, \
              patch("os.geteuid", return_value=1000, create=True), \
-             patch.object(sys, "argv", ["claude-swap", "rc", "2", "--deb"]):
+             patch.object(sys, "argv", ["claude-swap", *argv]):
             cli.main()
-        switcher_cls.assert_called_once_with(debug=True)
+        return switcher_cls, manager_cls.return_value.run.call_args.args[1]
 
-    @pytest.mark.parametrize("verb", _RC_VERBS)
-    def test_unknown_flag_errors(self, verb, capsys):
-        with patch.object(sys, "argv", ["claude-swap", verb, "2", "--bogus"]):
+    def test_an_abbreviated_option_is_not_ours(self):
+        """Unlike `run`: with claude's options forwarded, a prefix of one of
+        ours could be an option of claude's."""
+        switcher_cls, claude_args = self._launched(["rc", "2", "--deb"])
+        switcher_cls.assert_called_once_with(debug=False)
+        assert claude_args == ["remote-control", "--deb"]
+
+    def test_debug_stays_ours_behind_a_claude_option(self):
+        switcher_cls, claude_args = self._launched(
+            ["rc", "2", "--spawn", "worktree", "--debug"]
+        )
+        switcher_cls.assert_called_once_with(debug=True)
+        assert claude_args == ["remote-control", "--spawn", "worktree"]
+
+    def test_short_debug_is_claudes(self):
+        switcher_cls, claude_args = self._launched(["rc", "2", "-d"])
+        switcher_cls.assert_called_once_with(debug=False)
+        assert claude_args == ["remote-control", "-d"]
+
+    def test_debug_with_a_filter_is_refused(self, capsys):
+        """`--debug` is ours and takes no value. Claude's goes after `--`."""
+        with patch.object(sys, "argv", ["claude-swap", "rc", "2", "--debug=api"]):
             with pytest.raises(SystemExit) as excinfo:
                 cli.main()
         assert excinfo.value.code == 2
-        assert "unrecognized arguments: --bogus" in capsys.readouterr().err
+        assert "--debug" in capsys.readouterr().err
+
+    @pytest.mark.parametrize("verb", _RC_VERBS)
+    def test_claude_option_needs_no_separator(self, verb):
+        calls = self._dispatch([verb, "2", "--bogus"])
+        assert (
+            "run", "2", ["remote-control", "--bogus"], True, None, False,
+        ) in calls
+
+    @pytest.mark.parametrize("verb", _RC_VERBS)
+    def test_second_argument_is_the_name(self, verb):
+        calls = self._dispatch([verb, "2", "laptop"])
+        assert (
+            "run", "2", ["remote-control", "--name", "laptop"],
+            True, None, False,
+        ) in calls
+
+    @pytest.mark.parametrize(
+        "option",
+        [["-n", "laptop"], ["--name", "laptop"], ["--name=laptop"]],
+    )
+    def test_name_option(self, option):
+        calls = self._dispatch(["rc", "2", *option])
+        assert (
+            "run", "2", ["remote-control", "--name", "laptop"],
+            True, None, False,
+        ) in calls
+
+    def test_a_single_argument_is_the_account(self):
+        """Never the name: a mistyped account must not name a server that
+        starts as the mapped account."""
+        calls = self._dispatch(["rc", "laptop"])
+        assert ("run", "laptop", ["remote-control"], True, None, False) in calls
+
+    def test_name_given_twice_errors(self, capsys):
+        argv = ["claude-swap", "rc", "2", "laptop", "-n", "desk"]
+        with patch.object(sys, "argv", argv):
+            with pytest.raises(SystemExit) as excinfo:
+                cli.main()
+        assert excinfo.value.code == 2
+        assert "the name is given twice" in capsys.readouterr().err
+
+    def test_third_argument_errors(self, capsys):
+        with patch.object(sys, "argv", ["claude-swap", "rc", "2", "my", "laptop"]):
+            with pytest.raises(SystemExit) as excinfo:
+                cli.main()
+        assert excinfo.value.code == 2
+        assert "unexpected argument: laptop" in capsys.readouterr().err
+
+    @pytest.mark.parametrize(
+        ("option", "expected"),
+        [
+            ("-c", ["--continue"]),
+            ("--continue", ["--continue"]),
+            ("-w", ["--spawn", "worktree"]),
+            ("--worktree", ["--spawn", "worktree"]),
+        ],
+    )
+    def test_shortcut_options(self, option, expected):
+        calls = self._dispatch(["rc", "2", option])
+        assert (
+            "run", "2", ["remote-control", *expected], True, None, False,
+        ) in calls
+
+    def test_shortcuts_come_before_what_is_forwarded(self):
+        calls = self._dispatch(
+            ["rc", "2", "laptop", "--capacity", "4", "-w", "-c", "--", "--verbose"]
+        )
+        assert (
+            "run", "2",
+            [
+                "remote-control", "--name", "laptop", "--continue",
+                "--spawn", "worktree", "--capacity", "4", "--verbose",
+            ],
+            True, None, False,
+        ) in calls
+
+    def test_value_of_a_claude_option_is_not_the_name(self):
+        calls = self._dispatch(["rc", "2", "--spawn", "worktree"])
+        assert (
+            "run", "2", ["remote-control", "--spawn", "worktree"],
+            True, None, False,
+        ) in calls
+
+    def test_run_option_behind_a_claude_option_is_still_ours(self):
+        calls = self._dispatch(
+            ["rc", "2", "--spawn", "worktree", "--require-session"]
+        )
+        assert (
+            "run", "2", ["remote-control", "--spawn", "worktree"],
+            True, None, True,
+        ) in calls
+
+    def test_options_may_come_before_the_account(self):
+        calls = self._dispatch(["rc", "--require-session", "2", "laptop"])
+        assert (
+            "run", "2", ["remote-control", "--name", "laptop"],
+            True, None, True,
+        ) in calls
 
     @pytest.mark.parametrize("verb", _RC_VERBS)
     def test_help(self, verb, capsys):
@@ -2583,8 +2702,14 @@ class TestRcCommand:
         assert excinfo.value.code == 0
         captured = capsys.readouterr()
         assert captured.err == ""
-        assert f"usage: claude-swap {verb} " in captured.out
+        assert (
+            f"usage: claude-swap {verb} [NUM|EMAIL] [NAME] [options] "
+            "[claude options]"
+        ) in captured.out
         assert "Remote Control" in captured.out
+        assert "--name NAME" in captured.out
+        assert "-c, --continue" in captured.out
+        assert "-w, --worktree" in captured.out
         assert "--no-share" in captured.out
         assert "--share-history, --no-share-history" in captured.out
         assert "--require-session" in captured.out
@@ -2596,7 +2721,7 @@ class TestRcCommand:
             text=True,
             env=_subprocess_env(),
         )
-        assert "rc <num|email> [-- ...]" in result.stdout
+        assert "rc <num|email> [name]" in result.stdout
 
     def test_session_error_exits_cleanly(self, capsys):
         from claude_swap.exceptions import SessionError
@@ -2665,6 +2790,24 @@ class TestRcAutoResolve:
             ["rc", "--no-share-history", "--", "--name", "foo"], backup, seq, calls
         )
         assert ("run", "2", ["remote-control", "--name", "foo"], True, False) in calls
+
+    def test_mapped_dir_takes_the_name_from_the_option(self, tmp_path, monkeypatch):
+        backup, seq = self._mapped(tmp_path, monkeypatch)
+        calls = []
+        self._main(["rc", "-n", "laptop"], backup, seq, calls)
+        assert (
+            "run", "2", ["remote-control", "--name", "laptop"], True, None,
+        ) in calls
+
+    def test_mapped_dir_value_of_a_claude_option_is_not_the_account(
+        self, tmp_path, monkeypatch
+    ):
+        backup, seq = self._mapped(tmp_path, monkeypatch)
+        calls = []
+        self._main(["rc", "--spawn", "worktree"], backup, seq, calls)
+        assert (
+            "run", "2", ["remote-control", "--spawn", "worktree"], True, None,
+        ) in calls
 
     @pytest.mark.parametrize("verb", _RC_VERBS)
     def test_unmapped_dir_falls_back_to_default(
@@ -2766,6 +2909,15 @@ class TestRcLaunchesClaude:
         assert result.stdout == "remote-control\n--name\nprobe\n"
         assert "No account mapped" in result.stderr
         assert "CLAUDE_CONFIG_DIR=unset" in result.stderr
+
+    def test_claude_receives_the_shortcuts_written_out(self, tmp_path):
+        result = self._launch(
+            tmp_path, ["rc", "-n", "probe", "-w", "--capacity", "4"]
+        )
+        assert result.returncode == 0, result.stderr
+        assert result.stdout == (
+            "remote-control\n--name\nprobe\n--spawn\nworktree\n--capacity\n4\n"
+        )
 
     def test_same_launch_as_run_with_remote_control_forwarded(self, tmp_path):
         rc = self._launch(tmp_path, ["rc", "--", "--name", "probe"])
