@@ -187,10 +187,11 @@ Examples:
         "--require-session",
         action="store_true",
         help=(
-            "Never run plain claude on the default login (which a later "
-            "switch could pull out from under the session): refuse when the "
-            "account is already that login, and when no account is named and "
-            "this directory maps to none"
+            "Refuse to launch when the launch would run plain claude on the "
+            "default login (which a later switch could pull out from under "
+            "the session) instead of in a session profile: the account is "
+            "already the active default login, or no account is given and "
+            "the current directory has no mapped account"
         ),
     )
     parser.add_argument(
@@ -208,6 +209,11 @@ Examples:
 
 def _run_launch(args: argparse.Namespace, tail: list[str]) -> None:
     """Resolve the account for `cswap run` and hand the terminal to claude.
+
+    With no account given, the current directory's mapping names it. When
+    that resolves to no account, what is left to launch is plain claude on
+    the default login, which ``--require-session`` refuses here, as
+    ``SessionManager.run`` refuses its same-account fast path.
 
     Runs with stdout redirected to stderr. Stdout belongs to claude, and a
     caller may be reading it as data (`cswap run 2 -- -p ... --output-format
@@ -251,17 +257,17 @@ def _run_launch(args: argparse.Namespace, tail: list[str]) -> None:
                 require_session=args.require_session,
             )
             return  # only reachable in tests
-        # BOTH FALLBACKS BELOW REACH `exec_default`, which runs plain claude
-        # on the default login with no session profile and no auth-override
-        # scrubbing -- the outcome --require-session exists to refuse. Here
-        # rather than in `run`, which is never called: no account resolved.
         if args.require_session:
+            reason = (
+                f"Mapped account {email} no longer exists"
+                if email is not None
+                else f"No account is mapped for {os.getcwd()}"
+            )
             raise SessionError(
-                f"--require-session was given but {os.getcwd()} maps to no "
-                "usable account, so this launch would run plain claude on the "
-                "default login rather than in a session profile. Name an "
-                "account (`cswap run <n>`) or map this directory "
-                "(`cswap map <n>`)."
+                f"{reason}, so this launch would run plain claude on the "
+                "default login rather than in a session profile, which "
+                "--require-session refuses. Pass an account (number or "
+                "email), or map this directory with `cswap map <NUM|EMAIL>`."
             )
         if email is not None:
             warning(

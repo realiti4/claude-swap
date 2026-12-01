@@ -303,6 +303,17 @@ class TestHelpers:
         assert "CLAUDE_CODE_OAUTH_TOKEN" not in env
         assert env["CLAUDE_CONFIG_DIR"] == str(tmp_path)
 
+    @pytest.mark.parametrize("value", ["/another/store", ""])
+    def test_probe_env_drops_the_credential_store_override(
+        self, monkeypatch, tmp_path, value
+    ):
+        # Defined is what counts: an empty value selects the default login's
+        # store.
+        monkeypatch.setenv("CLAUDE_SECURESTORAGE_CONFIG_DIR", value)
+        env = _probe_env(tmp_path)
+        assert "CLAUDE_SECURESTORAGE_CONFIG_DIR" not in env
+        assert env["CLAUDE_CONFIG_DIR"] == str(tmp_path)
+
     def test_scan_live_sessions_missing_dir(self, tmp_path):
         assert scan_live_sessions(tmp_path / "nope") == ([], 0)
 
@@ -1824,6 +1835,72 @@ class TestRun:
         assert "ANTHROPIC_API_KEY" not in exc.value.env
         assert "ANTHROPIC_AUTH_TOKEN" not in exc.value.env
         assert exc.value.env["UNRELATED_VAR"] == "kept"
+
+    @pytest.mark.parametrize("empty", [False, True])
+    @pytest.mark.parametrize("require_session", [False, True])
+    def test_credential_store_override_dropped_from_session_env(
+        self,
+        manager,
+        capture_exec,
+        monkeypatch,
+        tmp_path,
+        auth_status_tracks_seed,
+        refresh_rotates,
+        capsys,
+        empty,
+        require_session,
+    ):
+        # Defined is what counts: an empty value selects the default login's
+        # store, a path names another one.
+        value = "" if empty else str(tmp_path / "another-store")
+        monkeypatch.setenv("CLAUDE_SECURESTORAGE_CONFIG_DIR", value)
+        with pytest.raises(_ExecCalled) as exc:
+            manager.run("2", [], require_session=require_session)
+
+        # `cswap run 2` means account 2's own store, for the launch and for
+        # every probe that validated the profile before it.
+        session_dir = session_dir_for(
+            manager.switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
+        )
+        assert exc.value.env["CLAUDE_CONFIG_DIR"] == str(session_dir)
+        assert "CLAUDE_SECURESTORAGE_CONFIG_DIR" not in exc.value.env
+        assert auth_status_tracks_seed
+        assert not [
+            env
+            for env in auth_status_tracks_seed
+            if "CLAUDE_SECURESTORAGE_CONFIG_DIR" in env
+        ]
+        assert "Ignoring CLAUDE_SECURESTORAGE_CONFIG_DIR" in capsys.readouterr().out
+        # Only the child's environment changes: cswap's own reads of the
+        # default login still follow the variable.
+        assert os.environ["CLAUDE_SECURESTORAGE_CONFIG_DIR"] == value
+
+    def test_no_credential_store_warning_without_the_override(
+        self, manager, capture_exec, auth_status_tracks_seed, refresh_rotates, capsys
+    ):
+        with pytest.raises(_ExecCalled):
+            manager.run("2", [])
+
+        assert "CLAUDE_SECURESTORAGE_CONFIG_DIR" not in capsys.readouterr().out
+
+    @pytest.mark.parametrize("empty", [False, True])
+    def test_fast_path_keeps_the_credential_store_override(
+        self, manager, capture_exec, monkeypatch, tmp_path, capsys, empty
+    ):
+        """Plain claude on the default login resolves its store as the
+        caller's shell does, so the variable passes through unannounced."""
+        value = "" if empty else str(tmp_path / "another-store")
+        monkeypatch.setenv("CLAUDE_SECURESTORAGE_CONFIG_DIR", value)
+        monkeypatch.setattr(
+            manager.switcher,
+            "_get_current_account",
+            lambda: (ACCOUNT_EMAIL, ORG_UUID),
+        )
+        with pytest.raises(_ExecCalled) as exc:
+            manager.run("2", [])
+
+        assert exc.value.env["CLAUDE_SECURESTORAGE_CONFIG_DIR"] == value
+        assert "CLAUDE_SECURESTORAGE_CONFIG_DIR" not in capsys.readouterr().out
 
     def test_fast_path_keeps_env_untouched(
         self, manager, capture_exec, monkeypatch
