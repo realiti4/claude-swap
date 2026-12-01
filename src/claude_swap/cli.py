@@ -10,7 +10,7 @@ import os
 import sys
 
 from claude_swap import __version__, paths, printer
-from claude_swap.exceptions import ClaudeSwitchError
+from claude_swap.exceptions import ClaudeSwitchError, SessionError
 from claude_swap.json_output import error_envelope
 from claude_swap.models import (
     ACCOUNT_PRIORITY_MAX,
@@ -64,6 +64,7 @@ _SUBCOMMAND_FLAGS = {
     "ls": "--list",
     "status": "--status",
     "add": "--add-account",
+    "login": "--login",
     "add-token": "--add-token",
     "remove": "--remove-account",
     "rm": "--remove-account",
@@ -184,9 +185,11 @@ Examples:
         "--require-session",
         action="store_true",
         help=(
-            "Refuse to launch when the account is already the active default "
-            "login, instead of running plain claude on that login (which a "
-            "later switch could pull out from under the session)"
+            "Refuse to launch when the launch would run plain claude on the "
+            "default login (which a later switch could pull out from under "
+            "the session) instead of in a session profile: the account is "
+            "already the active default login, or no account is given and "
+            "the current directory has no mapped account"
         ),
     )
     parser.add_argument(
@@ -204,6 +207,11 @@ Examples:
 
 def _run_launch(args: argparse.Namespace, tail: list[str]) -> None:
     """Resolve the account for `cswap run` and hand the terminal to claude.
+
+    With no account given, the current directory's mapping names it. When
+    that resolves to no account, what is left to launch is plain claude on
+    the default login, which ``--require-session`` refuses here, as
+    ``SessionManager.run`` refuses its same-account fast path.
 
     Runs with stdout redirected to stderr. Stdout belongs to claude, and a
     caller may be reading it as data (`cswap run 2 -- -p ... --output-format
@@ -247,6 +255,18 @@ def _run_launch(args: argparse.Namespace, tail: list[str]) -> None:
                 require_session=args.require_session,
             )
             return  # only reachable in tests
+        if args.require_session:
+            reason = (
+                f"Mapped account {email} no longer exists"
+                if email is not None
+                else f"No account is mapped for {os.getcwd()}"
+            )
+            raise SessionError(
+                f"{reason}, so this launch would run plain claude on the "
+                "default login rather than in a session profile, which "
+                "--require-session refuses. Pass an account (number or "
+                "email), or map this directory with `cswap map <NUM|EMAIL>`."
+            )
         if email is not None:
             warning(
                 f"Mapped account {email} no longer exists — "
@@ -417,7 +437,7 @@ def _unclaimed_command(argv: list[str]) -> None:
         prog=f"{_prog_name()} unclaimed",
         description=(
             "List stashed credential entries, or purge one by id. "
-            "Purging deletes the bytes — recovery is /login + `cswap add`."
+            "Purging deletes the bytes — recovery is `cswap login`."
         ),
     )
     parser.add_argument(
@@ -841,7 +861,7 @@ Defaults live in settings.json in the backup root; flags override them.
         metavar="PCT",
         help=(
             "Switch when the active account's 5h window (or any window, "
-            "without a weekly line) reaches this utilization (50-99.9; "
+            "without a weekly line) reaches this utilization (40-99.9; "
             "default 90)"
         ),
     )
@@ -976,7 +996,8 @@ def _config_command(argv: list[str]) -> None:
 
     Pre-dispatched before the main parser is built, like `run` and `auto`
     (same limitation: `config` must be the first argument). Edits
-    settings.json in the backup root with strict validation — unlike loading,
+    settings.json in the backup root (or settings.local.json once someone has
+    created it) with strict validation — unlike loading,
     which forgivingly clamps — so a typo'd key or out-of-range value errors
     loudly here instead of silently degrading at `cswap auto` time. `list`
     also names the keys a hand edit left in the file that nothing reads.
@@ -988,7 +1009,7 @@ def _config_command(argv: list[str]) -> None:
         load_usage_settings,
         set_setting,
         setting_spec,
-        settings_path,
+        settings_write_path,
         unrecognized_keys,
         unset_setting,
     )
@@ -1014,7 +1035,7 @@ Examples:
   cswap config set autoswitch.threshold 80
   cswap config set autoswitch.weeklyThreshold 97  # own line for the 7d/per-model windows
   cswap config unset autoswitch.threshold   # back to the default
-  cswap config path                         # where settings.json lives
+  cswap config path                         # the file `set` writes
         """,
     )
     parser.add_argument(
@@ -1046,7 +1067,11 @@ Examples:
     p_set.add_argument("value", metavar="VALUE")
     p_unset = sub.add_parser("unset", help="Remove one setting (revert to the default)")
     p_unset.add_argument("key", metavar="KEY")
-    sub.add_parser("path", help="Print the settings.json location")
+    sub.add_parser(
+        "path",
+        help="Print the file `set` writes (settings.json, or "
+        "settings.local.json once it exists)",
+    )
 
     args = parser.parse_args(argv)
     json_mode = bool(getattr(args, "json", False))
@@ -1063,14 +1088,14 @@ Examples:
         root = switcher.backup_dir
 
         if action == "path":
-            print(settings_path(root))
+            print(settings_write_path(root))
         elif action == "list":
             rows = effective_settings(root)
             ignored = unrecognized_keys(root)
             if json_mode:
                 payload = {
                     "schemaVersion": 1,
-                    "path": str(settings_path(root)),
+                    "path": str(settings_write_path(root)),
                     "settings": [
                         {"key": spec.dotted, "value": value, "isSet": is_set}
                         for spec, value, is_set in rows
@@ -1126,10 +1151,26 @@ Examples:
                 )
         elif action == "unset":
             if unset_setting(root, args.key):
-                default = setting_spec(args.key).default
-                print(f"{args.key} unset (default: {format_setting_value(default)})")
+                spec = setting_spec(args.key)
+                value, is_set = next(
+                    (v, s) for sp, v, s in effective_settings(root) if sp is spec
+                )
+                # With settings.local.json in play, settings.json may still set it.
+                now = (
+                    f"now {format_setting_value(value)}, from settings.json"
+                    if is_set
+                    else f"default: {format_setting_value(spec.default)}"
+                )
+                print(f"{args.key} unset ({now})")
             else:
-                print(muted(f"{args.key} is not set; nothing to do"), file=sys.stderr)
+                spec = setting_spec(args.key)
+                from_base = any(s for sp, _, s in effective_settings(root) if sp is spec)
+                why = (
+                    "is set in settings.json, which this command does not write"
+                    if from_base
+                    else "is not set"
+                )
+                print(muted(f"{args.key} {why}; nothing to do"), file=sys.stderr)
     except ClaudeSwitchError as e:
         if json_mode:
             print(json.dumps(error_envelope(e), indent=2))
@@ -1507,7 +1548,9 @@ Commands:
   %(prog)s status                     show current account
   %(prog)s switch                     rotate to the next account
   %(prog)s switch <num|email>         switch to a specific account
-  %(prog)s add                        add the current account
+  %(prog)s add                        add the account Claude Code is signed in as
+  %(prog)s login                      sign in to another account and add it; the active one stays
+  %(prog)s login <num|email>          sign in again as a stored account
   %(prog)s add-token [TOKEN|-]        register a setup-token or API key
   %(prog)s remove <num|email>         remove an account
   %(prog)s disable <num|email>        hold an account out of auto-rotation
@@ -1550,6 +1593,8 @@ Aliases: ls=list  rm=remove  update=upgrade""",
   %(prog)s list --json
   %(prog)s import-usage usage.json --hold 600  # adopt another machine's list --json
   %(prog)s add --slot 3                      # add to a specific slot
+  %(prog)s login --email me@example.com      # pre-fill the address on the sign-in page
+  %(prog)s login 2 --browser                 # the default browser already holds account 2
   %(prog)s add-token sk-ant-oat01-... --email me@example.com
   %(prog)s run 2 -- --resume                 # forward args after '--' to claude
   %(prog)s auto --once                       # single auto-switch tick (cron-friendly)
@@ -1615,7 +1660,22 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
             "Email address for the account. Optional with 'add-token'; "
             "defaults to setup-token-{slot}@token.local (or "
             "api-key-{slot}@token.local for API keys) since these tokens "
-            "carry no real email metadata."
+            "carry no real email metadata. With 'login', the address to "
+            "pre-fill on the sign-in page."
+        ),
+    )
+    parser.add_argument(
+        "--sso",
+        action="store_true",
+        help="Ask Claude Code for an SSO sign-in (use with 'login')",
+    )
+    parser.add_argument(
+        "--browser",
+        action="store_true",
+        help=(
+            "Let Claude Code open the sign-in in your default browser, which "
+            "signs in the account that browser already holds, instead of "
+            "printing a link to open yourself (use with 'login')"
         ),
     )
     parser.add_argument(
@@ -1626,7 +1686,7 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
     parser.add_argument(
         "--alias",
         metavar="NAME",
-        help="Set a short display alias for the account (use with 'add')",
+        help="Set a short display alias for the account (use with 'add' or 'login')",
     )
     parser.add_argument(
         "--force",
@@ -1800,13 +1860,20 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
         const="",
         help=argparse.SUPPRESS,
     )
+    group.add_argument(
+        "--login",
+        metavar="NUM|EMAIL",
+        nargs="?",
+        const="",
+        help=argparse.SUPPRESS,
+    )
 
     args = parser.parse_args(argv)
 
     # No action selected: emit a clean, subcommand-oriented message rather than
     # the raw argparse "one of the arguments ... is required" (which would list
     # the now-hidden legacy flags). Value actions can be falsy-but-set
-    # (--add-token uses const=""), so test those with `is not None`.
+    # (--add-token and --login use const=""), so test those with `is not None`.
     if not (
         args.add_account
         or args.list
@@ -1825,6 +1892,7 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
         or args.import_ is not None
         or args.import_usage is not None
         or args.add_token is not None
+        or args.login is not None
     ):
         parser.error("no command given — try '%(prog)s help'" % {"prog": _prog_name()})
 
@@ -1872,14 +1940,20 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
     if args.slot is not None and not (args.add_account or args.add_token is not None):
         parser.error("--slot can only be used with 'add' or 'add-token'")
 
-    if args.email is not None and args.add_token is None:
-        parser.error("--email can only be used with 'add-token'")
+    if args.email is not None and args.add_token is None and args.login is None:
+        parser.error("--email can only be used with 'add-token' or 'login'")
+
+    if args.sso and args.login is None:
+        parser.error("--sso can only be used with 'login'")
+
+    if args.browser and args.login is None:
+        parser.error("--browser can only be used with 'login'")
 
     if args.account is not None and not args.export:
         parser.error("--account can only be used with 'export'")
 
-    if args.alias is not None and not args.add_account:
-        parser.error("--alias can only be used with 'add'")
+    if args.alias is not None and not (args.add_account or args.login is not None):
+        parser.error("--alias can only be used with 'add' or 'login'")
 
     if args.force and not (args.import_ or args.switch_to):
         parser.error("--force can only be used with 'import' or 'switch <num|email>'")
@@ -1951,6 +2025,15 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
                 token=args.add_token,
                 email=args.email,
                 slot=args.slot,
+            )
+        elif args.login is not None:
+            # A bare `login` carries const="": sign in to another account.
+            switcher.login_account(
+                args.login or None,
+                email=args.email,
+                sso=args.sso,
+                alias=args.alias,
+                open_browser=args.browser,
             )
         elif args.remove_account:
             switcher.remove_account(args.remove_account)

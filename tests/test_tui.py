@@ -193,6 +193,10 @@ class FakeSwitcher:
         self.calls.append(("add_token", token, email, slot, assume_yes))
         print(f"Added Account {slot or 9}")
 
+    def login_account(self) -> None:
+        self.calls.append(("login",))
+        print("Added Account 9: signed-in@example.com")
+
     def set_poll_policy_inputs(
         self, threshold: float, weekly_threshold: float | None, models: tuple[str, ...]
     ) -> None:
@@ -385,6 +389,24 @@ class TestFormatting:
         elapsed = {"resets_at": _iso_in(-60)}
         assert tui_data.reset_clock(elapsed, now) is None
         assert tui_data.reset_text(elapsed, now) == "resets now"
+
+    def test_window_past_its_reset_is_a_row_drawn_as_unknown(self):
+        # Issue #376: the stored figure describes the window that ended, so
+        # the row has none and no at-limit or pace marker, and says how long
+        # ago it ended and when.
+        from claude_swap.tui.widgets import mini_account_text, usage_rows
+
+        entry = make_entry(pct5=19.0, pct7=22.0, scoped=[("Fable", 100.0)])
+        entry.last_good["five_hour"]["resets_at"] = _iso_in(-(3 * 3600 + 330))
+        entry.last_good["scoped"][0]["resets_at"] = _iso_in(-(3 * 3600 + 330))
+        now = time.time()
+        five, seven, fable = usage_rows(entry.last_good, now, entry.fetched_at)
+        assert five[:3] == ("5h", None, "reset 3h 5m ago")
+        assert five[3].startswith("reset 3h 5m ago · ")
+        assert seven[:2] == ("7d", 22.0) and seven[2].startswith("resets ")
+        assert fable[:3] == ("Fable", None, "reset 3h 5m ago")
+        mini = mini_account_text(make_account(2, entry=entry), now).plain
+        assert "5h ? · 7d 22%" in mini and "Fable" not in mini
 
 
 class TestSnapshotSource:
@@ -901,7 +923,7 @@ class TestDashboard:
             await pilot.press("down", "down", "down", "enter")
             await pilot.pause()
             ids = [item.action_id for item in menu.query(MenuItem)]
-            assert ids == ["add-login", "add-token", "back"]
+            assert ids == ["add-signin", "add-login", "add-token", "back"]
             await pilot.press("escape")
             await pilot.pause()
             ids = [item.action_id for item in menu.query(MenuItem)]
@@ -1066,6 +1088,62 @@ class TestDashboard:
             await pilot.pause()
             assert isinstance(app.screen, DashboardScreen)
             assert not any(call[0] == "switch_to" for call in fake.calls)
+
+    async def test_sign_in_via_menu_hands_over_the_terminal_and_shows_the_result(
+        self, tmp_path, monkeypatch
+    ):
+        """The headless test driver cannot suspend, so ``suspend`` is replaced
+        by a marker that records the sign-in ran inside it."""
+        import contextlib
+
+        fake = FakeSwitcher([make_account(1, active=True)], tmp_path)
+        app = make_app(fake)
+        suspended: list[int] = []
+
+        @contextlib.contextmanager
+        def suspend():
+            yield
+            suspended.append(len(fake.calls))
+
+        monkeypatch.setattr(app, "suspend", suspend)
+        async with app.run_test(size=(100, 32)) as pilot:
+            await settle(pilot)
+            await menu_select(pilot, "add-menu")
+            await menu_select(pilot, "add-signin")
+            from claude_swap.tui.modals import ConfirmModal, OutputModal
+
+            assert isinstance(app.screen, ConfirmModal)
+            assert not fake.calls
+            await pilot.press("y")
+            await settle(pilot)
+            assert fake.calls == [("login",)]
+            assert suspended == [1]
+            assert isinstance(app.screen, OutputModal)
+            assert app.busy is False
+
+    async def test_sign_in_via_menu_cancel_is_safe(self, tmp_path):
+        fake = FakeSwitcher([make_account(1, active=True)], tmp_path)
+        app = make_app(fake)
+        async with app.run_test(size=(100, 32)) as pilot:
+            await settle(pilot)
+            await menu_select(pilot, "add-menu")
+            await menu_select(pilot, "add-signin")
+            await pilot.press("n")
+            await settle(pilot)
+            assert not fake.calls
+
+    async def test_sign_in_where_the_terminal_cannot_be_handed_over(self, tmp_path):
+        """No sign-in is started; the notice names the command to run."""
+        fake = FakeSwitcher([make_account(1, active=True)], tmp_path)
+        app = make_app(fake)
+        async with app.run_test(size=(100, 32)) as pilot:
+            await settle(pilot)
+            app._on_signin_confirm(True)
+            await settle(pilot)
+            from claude_swap.tui.dashboard import DashboardScreen
+
+            assert not fake.calls
+            assert isinstance(app.screen, DashboardScreen)
 
     async def test_remove_via_menu_confirms_then_removes(self, tmp_path):
         fake = FakeSwitcher(
@@ -1612,7 +1690,7 @@ class TestAutoScreen:
             assert "threshold 99.9% (session)" in summary.render().plain
             screen.action_threshold_step(-60.0)
             await pilot.pause()
-            assert screen._settings.threshold == 50.0  # spec's lower bound
+            assert screen._settings.threshold == 40.0  # spec's lower bound
 
     async def test_candidates_ranked_by_headroom(self, tmp_path, fake_engine):
         fake = FakeSwitcher(
