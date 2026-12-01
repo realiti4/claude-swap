@@ -57,8 +57,7 @@ def _prog_name() -> str:
 # users type `cswap list`, `cswap status`, `cswap add`, etc. instead of `--list`
 # / `--status` / `--add-account`, which all still work. `switch` is special-cased
 # below (a bare `switch` rotates; `switch <target>` jumps to one account) and
-# `run`/`rc`/`remote-control`/`auto` keep their own pre-dispatch parsers, so none
-# of those are listed here.
+# `run`/`rc`/`auto` keep their own pre-dispatch parsers, so none of those are listed here.
 _SUBCOMMAND_FLAGS = {
     "help": "--help",
     "list": "--list",
@@ -111,61 +110,62 @@ def _translate_subcommand(argv: list[str]) -> list[str]:
     return argv
 
 
-# What `cswap rc` puts in front of the forwarded arguments. `claude rc` is the
-# shortcut of this subcommand: `claude rc --help` prints the page whose usage
-# line reads `claude remote-control [options]` (Claude Code 2.1.333).
-_REMOTE_CONTROL_ARGV = ("remote-control",)
+def _run_command(argv: list[str]) -> None:
+    """Handle `cswap run NUM|EMAIL [--no-share] [-- <claude args>]`.
 
-# The two spellings of the Remote Control command, the long one first.
-_REMOTE_CONTROL_VERBS = ("remote-control", "rc")
+    Pre-dispatched before the main parser is built: a positional subcommand
+    can't coexist with main()'s mutually-exclusive flag group, and this keeps
+    the existing parser untouched. Limitation: `run` must be the
+    first argument (`cswap --debug run 2` is not supported; use
+    `cswap run 2 --debug`).
 
-
-def _split_tail(argv: list[str]) -> tuple[list[str], list[str]]:
-    """Split a launch command's argv at the first `--`.
-
-    The head is parsed by cswap. The tail is forwarded to claude verbatim, so
-    a token in it is never read as a cswap option, even one that looks like
-    ours.
+    On POSIX this execs claude and never returns; on Windows it exits with
+    claude's return code. Either way the post-dispatch update check in
+    main() is unreachable, which is intended.
     """
+    # Everything after the first `--` is forwarded to claude verbatim.
     if "--" in argv:
         split = argv.index("--")
-        return argv[:split], argv[split + 1 :]
-    return argv, []
+        head, tail = argv[:split], argv[split + 1 :]
+    else:
+        head, tail = argv, []
 
-
-def _session_parser(
-    prog: str,
-    description: str,
-    epilog: str,
-    account_help: str | None,
-    *,
-    usage: str | None = None,
-    allow_abbrev: bool = True,
-) -> argparse.ArgumentParser:
-    """Build the parser `cswap run` and `cswap rc` share.
-
-    Both launch claude through ``_run_launch``, so they take the same options
-    with the same meaning. Only the wording around them differs.
-
-    ``account_help`` of ``None`` leaves the account positional out, for
-    `cswap rc`, which reads its positionals itself and passes its own
-    ``usage`` line and ``allow_abbrev=False`` (see ``_rc_parser``).
-    """
     parser = argparse.ArgumentParser(
-        prog=prog,
-        usage=usage,
-        description=description,
+        prog=f"{_prog_name()} run",
+        description=(
+            "[EXPERIMENTAL] Launch Claude Code as a stored account in this "
+            "terminal only (the default login and other terminals are "
+            "unaffected)."
+        ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog=epilog,
-        allow_abbrev=allow_abbrev,
+        epilog="""
+Examples:
+  cswap run 2
+  cswap run user@example.com
+  cswap run 2 --no-share
+  cswap run 2 --no-share-history
+  cswap run 2 --require-session
+  cswap run 2 -- --resume
+        """,
     )
-    if account_help is not None:
-        parser.add_argument(
-            "account",
-            nargs="?",
-            metavar="NUM|EMAIL",
-            help=account_help,
-        )
+    parser.add_argument(
+        "account",
+        nargs="?",
+        metavar="NUM|EMAIL",
+        help="Account to run (number or email). Omit to use the current "
+        "directory's mapping (see `cswap map`).",
+    )
+    _add_session_options(parser)
+    args = parser.parse_args(head)
+
+    # The parser's --help belongs on stdout. Nothing printed after it does:
+    # see _run_launch.
+    with contextlib.redirect_stdout(sys.stderr):
+        _run_launch(args, tail)
+
+
+def _add_session_options(parser: argparse.ArgumentParser) -> None:
+    """Add the options `cswap run` and `cswap rc` share."""
     parser.add_argument(
         "--no-share",
         action="store_true",
@@ -206,218 +206,95 @@ def _session_parser(
         action="store_true",
         help="Enable debug logging",
     )
-    return parser
 
-
-def _run_command(argv: list[str]) -> None:
-    """Handle `cswap run NUM|EMAIL [--no-share] [-- <claude args>]`.
-
-    Pre-dispatched before the main parser is built: a positional subcommand
-    can't coexist with main()'s mutually-exclusive flag group, and this keeps
-    the existing parser untouched. Limitation: `run` must be the
-    first argument (`cswap --debug run 2` is not supported; use
-    `cswap run 2 --debug`).
-
-    On POSIX this execs claude and never returns; on Windows it exits with
-    claude's return code. Either way the post-dispatch update check in
-    main() is unreachable, which is intended.
-    """
-    head, tail = _split_tail(argv)
-    parser = _session_parser(
-        prog=f"{_prog_name()} run",
-        description=(
-            "[EXPERIMENTAL] Launch Claude Code as a stored account in this "
-            "terminal only (the default login and other terminals are "
-            "unaffected)."
-        ),
-        epilog="""
-Examples:
-  cswap run 2
-  cswap run user@example.com
-  cswap run 2 --no-share
-  cswap run 2 --no-share-history
-  cswap run 2 --require-session
-  cswap run 2 -- --resume
-        """,
-        account_help=(
-            "Account to run (number or email). Omit to use the current "
-            "directory's mapping (see `cswap map`)."
-        ),
-    )
-    args = parser.parse_args(head)
-
-    # The parser's --help belongs on stdout. Nothing printed after it does:
-    # see _run_launch.
-    with contextlib.redirect_stdout(sys.stderr):
-        _run_launch(args, tail)
-
-
-# The usage line of `cswap rc`. argparse's own cannot say that an option cswap
-# does not know is forwarded.
-_RC_USAGE = "%(prog)s [NUM|EMAIL] [NAME] [options] [claude options] [-- claude args]"
 
 _RC_DESCRIPTION = """\
-[EXPERIMENTAL] Start Claude Code Remote Control as a stored account:
-`cswap run NUM|EMAIL -- remote-control`, with shortcuts for what is typed
-most. Every launch rule is that of `cswap run`, which decides whether claude
-starts in the account's session profile or on the default login. `rc` and
-`remote-control` are one command.
+[EXPERIMENTAL] Start Claude Code Remote Control as a stored account: short
+for `cswap run NUM|EMAIL -- remote-control`, with the launch rules of
+`cswap run`. `rc` and `remote-control` are one command.
 
-arguments:
-  NUM|EMAIL   Account to start Remote Control as (number or email). Omit to
-              use the current directory's mapping (see `cswap map`).
-  NAME        Name for the session, as claude.ai/code shows it. It follows
-              the account: a single argument is always the account. With
-              the account left to the mapping, use -n.
+  NUM|EMAIL   Account (number or email). Omit to use the current directory's
+              mapping (see `cswap map`).
+  NAME        Session name, as claude.ai/code shows it. A single argument is
+              always the account: with the mapping, use -n.
 
-An option that is not listed below goes to `claude remote-control` as typed,
-and so does every argument after it that is not one of the options below.
-The account and the name therefore come before the first such option.
-`--debug` is cswap's own. For claude's, type `-d` or put it after `--`.
-"""
+An option not listed below goes to `claude remote-control` as typed, with the
+arguments after it, so the account and the name come first. `--debug` is
+cswap's own: claude's is `-d`, or goes after `--`.
 
-_RC_EPILOG = """
 Examples:
-  cswap rc 2
   cswap rc 2 laptop
-  cswap rc -n laptop                  # the account from `cswap map`
-  cswap rc 2 laptop -w -c
-  cswap rc 2 --require-session --capacity 4
-  cswap rc 2 -- --help                # the help of claude remote-control
+  cswap rc -n laptop -w -c
+  cswap rc 2 --capacity 4
 """
 
 
-def _rc_parser(verb: str) -> argparse.ArgumentParser:
-    """Build the parser of `cswap rc`: the options of `cswap run` and the shortcuts.
+def _rc_command(verb: str, argv: list[str]) -> None:
+    """Handle `cswap rc [NUM|EMAIL] [NAME] [options] [-- <claude args>]`.
 
-    The shortcuts stand for options that `claude remote-control --help` lists
-    (Claude Code 2.1.333): ``--name <name>``, ``-c, --continue`` and
-    ``--spawn <mode>`` with the mode ``worktree``.
+    `cswap run` with ``remote-control`` in front of the forwarded arguments,
+    under either spelling (``verb``). `claude rc` is the short form of that
+    subcommand, and the shortcuts stand for options its help lists (Claude
+    Code 2.1.333).
 
-    The parser has no positional and no option abbreviation, both on purpose.
-    ``_rc_command`` parses with ``parse_known_args`` and forwards what is left
-    over, so a positional would take the value of a claude option
-    (``--spawn worktree``) for the account or the name, and an abbreviation
-    would take a claude option whose name starts one of ours.
+    The parser has no positional and no abbreviation, on purpose. What it
+    does not know is forwarded, so a positional would take the value of a
+    claude option (``--spawn worktree``) for the account or the name, and an
+    abbreviation would take a claude option that starts like one of ours. An
+    option claude does not know is claude's to refuse: it prints ``Error:
+    Unknown argument`` and exits 1.
     """
-    parser = _session_parser(
+    split = argv.index("--") if "--" in argv else len(argv)
+    parser = argparse.ArgumentParser(
         prog=f"{_prog_name()} {verb}",
+        usage="%(prog)s [NUM|EMAIL] [NAME] [options] [claude options] [-- claude args]",
         description=_RC_DESCRIPTION,
-        epilog=_RC_EPILOG,
-        account_help=None,
-        usage=_RC_USAGE,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
         allow_abbrev=False,
     )
-    parser.add_argument(
-        "-n",
-        "--name",
-        metavar="NAME",
-        help=(
-            "Name for the session, as the NAME argument. Forwarded as "
-            "`--name NAME`"
-        ),
-    )
+    parser.add_argument("-n", "--name", metavar="NAME", help="Same as NAME")
     parser.add_argument(
         "-c",
         "--continue",
         dest="continue_last",
         action="store_true",
-        help=(
-            "Reattach to the Remote Control session last recorded for this "
-            "directory. Forwarded as `--continue`"
-        ),
+        help="Reattach to the session last recorded for this directory",
     )
     parser.add_argument(
         "-w",
         "--worktree",
         action="store_true",
-        help=(
-            "Give each session that is started on demand its own git "
-            "worktree. Forwarded as `--spawn worktree`"
-        ),
+        help="A git worktree per session started on demand (`--spawn worktree`)",
     )
-    return parser
+    _add_session_options(parser)
+    args, rest = parser.parse_known_args(argv[:split])
 
-
-def _leading_positionals(rest: list[str]) -> tuple[list[str], list[str]]:
-    """Split what the `cswap rc` parser left over into ours and claude's.
-
-    The arguments in front of the first option are the account and the name.
-    From that option on everything is claude's: cswap does not know which
-    claude options take a value, so nothing behind one is read as ours.
-    """
-    split = next(
-        (index for index, token in enumerate(rest) if token.startswith("-")),
-        len(rest),
+    # In front of the first forwarded option: the account, then the name.
+    first_option = next(
+        (index for index, arg in enumerate(rest) if arg.startswith("-")), len(rest)
     )
-    return rest[:split], rest[split:]
-
-
-def _remote_control_argv(
-    args: argparse.Namespace,
-    name: str | None,
-    forwarded: list[str],
-    tail: list[str],
-) -> list[str]:
-    """The claude argv of `cswap rc`: the shortcuts written out, then the rest.
-
-    ``forwarded`` are the claude options typed without `--`, ``tail`` what
-    followed `--`. Both go last and in the order typed, so claude sees them
-    after what the shortcuts stand for.
-    """
-    argv = [*_REMOTE_CONTROL_ARGV]
-    if name is not None:
-        argv += ["--name", name]
-    if args.continue_last:
-        argv.append("--continue")
-    if args.worktree:
-        argv += ["--spawn", "worktree"]
-    return [*argv, *forwarded, *tail]
-
-
-def _rc_command(verb: str, argv: list[str]) -> None:
-    """Handle `cswap rc [NUM|EMAIL] [NAME] [options] [-- <remote-control args>]`.
-
-    ``verb`` is the spelling typed, `rc` or `remote-control`, and only names
-    the command in its help. The command is `cswap run` with
-    ``remote-control`` placed in front of the forwarded arguments: the same
-    options, the same account resolution and the same launch, so every rule
-    of `cswap run` holds here too, the plain launch on the default login
-    included. Pre-dispatched like `run`, and like `run` it must be the first
-    argument.
-
-    On top of that it takes the session name as a second argument or with
-    ``-n``, two shortcut options, and claude's own options without `--`. An
-    option claude does not know is claude's to refuse:
-    `claude remote-control --bogus-flag` prints ``Error: Unknown argument``
-    and exits 1 (Claude Code 2.1.333).
-    """
-    head, tail = _split_tail(argv)
-    parser = _rc_parser(verb)
-    args, rest = parser.parse_known_args(head)
-    positionals, forwarded = _leading_positionals(rest)
+    positionals, forwarded = rest[:first_option], rest[first_option:]
     if len(positionals) > 2:
-        parser.error(
-            f"unexpected argument: {positionals[2]} (the account and the "
-            "name are the only arguments in front of the options)"
-        )
+        parser.error(f"unexpected argument: {positionals[2]}")
+    if len(positionals) == 2 and args.name is not None:
+        parser.error("the name is given twice: as NAME and with -n/--name")
     args.account = positionals[0] if positionals else None
-    name = args.name
-    if len(positionals) == 2:
-        if name is not None:
-            parser.error("the name is given twice: as NAME and with -n/--name")
-        name = positionals[1]
+    name = positionals[1] if len(positionals) == 2 else args.name
 
+    claude_args = ["remote-control"]
+    if name is not None:
+        claude_args += ["--name", name]
+    if args.continue_last:
+        claude_args.append("--continue")
+    if args.worktree:
+        claude_args += ["--spawn", "worktree"]
     # Stdout is claude's here as well: see _run_launch.
     with contextlib.redirect_stdout(sys.stderr):
-        _run_launch(args, _remote_control_argv(args, name, forwarded, tail))
+        _run_launch(args, [*claude_args, *forwarded, *argv[split + 1 :]])
 
 
 def _run_launch(args: argparse.Namespace, tail: list[str]) -> None:
     """Resolve the account for `cswap run` or `cswap rc` and hand the terminal to claude.
-
-    ``tail`` is the complete claude argv: for `cswap rc` it already starts
-    with ``remote-control``.
 
     Runs with stdout redirected to stderr. Stdout belongs to claude, and a
     caller may be reading it as data (`cswap run 2 -- -p ... --output-format
@@ -1676,9 +1553,9 @@ def main() -> None:
     argv = sys.argv[1:]
     try:
         from claude_swap.appearance import cli_should_probe, cli_theme
-        # `run` and `rc` exec a child that takes over the terminal, and
-        # `--json` must stay machine-readable — never probe (and emit the
-        # OSC query) in either case.
+        # `run` execs a child that takes over the terminal, and `--json`
+        # must stay machine-readable — never probe (and emit the OSC query)
+        # in either case.
         probe = cli_should_probe(argv, colors_enabled=printer.colors_enabled())
         name = cli_theme(load_ui_settings(paths.get_backup_root()).theme, colors=probe)
         printer.set_theme(name)
@@ -1689,7 +1566,7 @@ def main() -> None:
     if argv and argv[0] == "run":
         _run_command(argv[1:])
         return  # only reachable in tests where exec/exit is mocked
-    if argv and argv[0] in _REMOTE_CONTROL_VERBS:
+    if argv and argv[0] in ("rc", "remote-control"):
         _rc_command(argv[0], argv[1:])
         return  # only reachable in tests where exec/exit is mocked
     if argv and argv[0] == "auto":

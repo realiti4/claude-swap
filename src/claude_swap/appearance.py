@@ -168,22 +168,18 @@ def resolve_theme(setting: str, detect=detect_terminal_background) -> str:
     return detect() or "dark"
 
 
-# The commands that hand the terminal to claude: `cswap run`, and the two
-# spellings of the Remote Control command.
-LAUNCH_VERBS = ("run", "rc", "remote-control")
-
-
 def cli_should_probe(argv: list[str], *, colors_enabled: bool) -> bool:
     """Whether the CLI should probe the terminal background before dispatch.
 
     False when colors are off (nothing will render the theme anyway), when
-    the first token is a launch command (``LAUNCH_VERBS``: it execs a child
-    that takes over the terminal), or when ``--json`` is present (the OSC
-    query must never precede machine-readable output on stdout).
+    the first token is ``run``, ``rc`` or ``remote-control`` (each execs a
+    child that takes over the terminal),
+    or when ``--json`` is present (the OSC query must never precede
+    machine-readable output on stdout).
     """
     if not colors_enabled:
         return False
-    if argv and argv[0] in LAUNCH_VERBS:
+    if argv and argv[0] in ("run", "rc", "remote-control"):
         return False
     if "--json" in argv:
         return False
