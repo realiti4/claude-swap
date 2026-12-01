@@ -10181,6 +10181,7 @@ class TestRemoveAccountPrunesMappings:
 
         assert store.get(temp_home) is not None
         assert switcher.slot_for_directory(str(temp_home)) == ("5", "a@x.com")
+        assert switcher.account_for_directory(str(temp_home)) == ("5", "a@x.com", "")
 
 
 class TestSwitchRemoveGatesAcceptAlias:
