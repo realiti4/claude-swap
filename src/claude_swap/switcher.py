@@ -1341,6 +1341,12 @@ class ClaudeAccountSwitcher:
         Nothing has moved yet at the call sites, so an unreadable verdict
         aborts here rather than committing a swap/move that silently drops
         the slot's live refresh token in favor of an empty destination.
+
+        A login that an earlier refresh got and could not save is adopted
+        into the backup first (``_adopt_stashed_successor``). It is set aside
+        under the slot number, which the caller is about to change, and the
+        backup it replaces holds a refresh token that is already spent. When
+        the set-aside logins cannot be read, that aborts as well.
         """
         creds, unreadable = self._read_account_credentials_ex(account_num, email)
         if unreadable:
@@ -1349,7 +1355,55 @@ class ClaudeAccountSwitcher:
                 "read (keychain unavailable?); nothing was changed. Retry "
                 "once it is readable again."
             )
-        return creds
+        try:
+            adopted = self._adopt_stashed_successor(account_num, email, creds)
+        except CredentialReadError as e:
+            raise ConfigError(
+                "The logins set aside by earlier refreshes could not be read, "
+                f"so whether Account-{account_num} has a newer login waiting "
+                "cannot be told. Nothing was changed. Retry once they are "
+                "readable again, or see `cswap unclaimed`."
+            ) from e
+        return adopted or creds
+
+    def _ensure_no_refresh_in_flight(self, account_num: str, action: str) -> None:
+        """Refuse a swap or move while the slot's stored login is being
+        refreshed. The caller holds ``self.lock_file``.
+
+        A refresh saves the login it gets back under the slot number it
+        started with, and only while that slot still stores the login it
+        sent (``consume_backup_grant``). After a swap or move in between,
+        the slot is empty or stores another account's login. The new login
+        is then set aside for the old number, where no later pass adopts
+        it, and the account's new slot keeps a refresh token that is
+        already spent.
+
+        A refresh holds the slot's consume lock from before it reads the
+        stored login until it has dealt with the reply, and it reads under
+        ``self.lock_file``. With ``self.lock_file`` held here, a free consume
+        lock therefore means no refresh has read the login it will send: one
+        that starts now reads the slot only after the relocation. The lock
+        is tried once and released, never waited for, because a refresh that
+        holds it needs ``self.lock_file`` to finish.
+
+        A lock file that cannot be opened refuses too: it says nothing about
+        whether a refresh holds the lock.
+        """
+        consume_lock = FileLock(self.credentials_dir / f".consume-{account_num}.lock")
+        try:
+            free = consume_lock.acquire(timeout=0)
+        except OSError as e:
+            raise ConfigError(
+                f"Account-{account_num}'s refresh lock could not be opened "
+                f"({e.strerror or e}), so whether its stored login is being "
+                "refreshed cannot be told. Nothing was changed."
+            ) from e
+        if not free:
+            raise LockError(
+                f"Account-{account_num}'s stored login is being refreshed "
+                f"right now. Nothing was changed; retry {action} in a moment."
+            )
+        consume_lock.release()
 
     def _swap_accounts_locked(self, first: str, second: str) -> tuple[str, str]:
         """Body of :meth:`swap_accounts`; the caller holds ``self.lock_file``.
@@ -1386,6 +1440,8 @@ class ClaudeAccountSwitcher:
         # under a running process.
         self._ensure_no_live_session(num_a, email_a, "--swap-accounts")
         self._ensure_no_live_session(num_b, email_b, "--swap-accounts")
+        self._ensure_no_refresh_in_flight(num_a, "--swap-accounts")
+        self._ensure_no_refresh_in_flight(num_b, "--swap-accounts")
 
         # A profile that rotated past its backup advances the backup first:
         # the backup is what moves, and the profile's Keychain item is deleted
@@ -1845,6 +1901,7 @@ class ClaudeAccountSwitcher:
         # Relocating backups/session under a live session-mode claude would
         # pull state out from under a running process.
         self._ensure_no_live_session(num_src, email, "--move-account")
+        self._ensure_no_refresh_in_flight(num_src, "--move-account")
 
         # Same as swap: the backup is what moves, and the profile's Keychain
         # item is deleted with the old slot key, so a profile that rotated
