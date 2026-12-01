@@ -3093,6 +3093,7 @@ class ClaudeAccountSwitcher:
                     .get("organizationUuid", "")
                     or ""
                 )
+                spent_profile = None
                 if not self._live_session_pids(account_num, email):
                     sdir = session_dir_for(self.backup_dir, account_num, email)
                     profile = read_session_credentials(sdir)
@@ -3214,18 +3215,17 @@ class ClaudeAccountSwitcher:
                             self._write_account_credentials(
                                 account_num, email, profile
                             )
-                            # The write made the profile level with the backup,
-                            # so it keeps it; this gate spends that grant next.
-                            if not mark_session_stale(sdir):
-                                self._logger.error(
-                                    "Account %s's session profile could not "
-                                    "be marked stale before its grant was "
-                                    "consumed; it may stay reusable on a "
-                                    "spent grant if the persist fails.",
-                                    account_num,
-                                )
                             refresh_input = profile
                             input_oauth = prof_oauth
+                    # The profile holds the grant about to be POSTed, whether
+                    # it was resynced above or was level with the backup.
+                    if (
+                        prof_oauth
+                        and prof_oauth.get("refreshToken")
+                        and oauth.credential_fingerprint(profile)
+                        == oauth.credential_fingerprint(refresh_input)
+                    ):
+                        spent_profile = sdir
                 consumed_fp = oauth.credential_fingerprint(refresh_input)
 
                 # Ownership attribution for `refresh_input` — the ONE POST
@@ -3429,6 +3429,18 @@ class ClaudeAccountSwitcher:
             # shape: the server just rejected these exact bytes), this
             # never fires and the POST proceeds.
             return oauth.RefreshOutcome(refresh_input, None, None, consumed_fp)
+
+        # Marked only here, past every deferral above: a mark makes the next
+        # `cswap run` re-bootstrap through this gate, so one without a POST adds
+        # one. Every exit below leaves the profile on the spent grant until the
+        # persist invalidates it, and `setup_session` checks reuse before the
+        # gate that would adopt a stash.
+        if spent_profile is not None and not mark_session_stale(spent_profile):
+            self._logger.error(
+                "Account %s's session profile could not be marked stale "
+                "before its grant was consumed; it may stay reusable on a "
+                "spent grant if the persist fails.", account_num,
+            )
 
         # Every POST is bracketed in the log: this line, then one line for how
         # it ended (saved, stashed, or no successor). A start with no line

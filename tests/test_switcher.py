@@ -17001,32 +17001,40 @@ class TestConsumeGate:
 
         assert posted["creds"] == profile_newer
 
-    @pytest.mark.parametrize("persist_fails", [True, False],
-                             ids=["persist-fails", "persist-lands"])
-    def test_a_resynced_profile_is_not_left_reusable_on_the_spent_grant(
-        self, temp_home: Path, sample_sequence_data: dict, monkeypatch,
-        persist_fails: bool,
-    ):
-        """The resync makes the backup hold the profile's own grant, then the
-        gate POSTs it. #638's catch-up arm keeps a profile the write made level
-        with the backup, so only the gate can say that grant is about to be
-        spent: when the persist after the POST fails, a profile left unmarked
-        passes `setup_session`'s reuse check (checked before the gate that
-        would adopt the stash) and launches claude on the spent refresh token.
-        """
-        from claude_swap.session import is_session_stale, session_dir_for
-        s = self._switcher(sample_sequence_data)
-        s._write_account_credentials("1", "test@example.com", self._OLD)
-        profile_newer = json.dumps({
-            "claudeAiOauth": {
-                "accessToken": "sk-prof", "refreshToken": "rt-prof",
-                "expiresAt": 5000,   # newer than the backup's, and expired: POSTs
-            }
-        })
+    # The profile's own login, a newer generation than `_OLD` (the resync arm).
+    _AHEAD = json.dumps({
+        "claudeAiOauth": {
+            "accessToken": "sk-prof", "refreshToken": "rt-prof",
+            "expiresAt": 5000,
+        }
+    })
+
+    def _profile_holding(self, s, creds: str):
+        from claude_swap.session import session_dir_for
         sdir = session_dir_for(s.backup_dir, "1", "test@example.com")
         sdir.mkdir(parents=True, exist_ok=True)
-        profile_file = sdir / ".credentials.json"
-        profile_file.write_text(profile_newer)
+        (sdir / ".credentials.json").write_text(creds)
+        return sdir, sdir / ".credentials.json"
+
+    @pytest.mark.parametrize("persist_fails", [True, False],
+                             ids=["persist-fails", "persist-lands"])
+    @pytest.mark.parametrize("profile", [_AHEAD, _OLD], ids=["resynced", "level"])
+    def test_a_profile_holding_the_spent_grant_is_not_left_reusable(
+        self, temp_home: Path, sample_sequence_data: dict, monkeypatch,
+        profile: str, persist_fails: bool,
+    ):
+        """The gate POSTs the grant a quiescent profile holds when the profile
+        is ahead of the backup (the resync copies it in first) AND when it is
+        level with it already (a plain bootstrap, or an adopt). #638 keeps a
+        profile that a write leaves level with the backup, so only the gate
+        can say that grant is about to be spent: when the persist after the
+        POST fails, a profile left unmarked passes `setup_session`'s reuse
+        check (checked before the gate that would adopt the stash) and
+        launches claude on the spent refresh token."""
+        from claude_swap.session import is_session_stale
+        s = self._switcher(sample_sequence_data)
+        s._write_account_credentials("1", "test@example.com", self._OLD)
+        sdir, profile_file = self._profile_holding(s, profile)
         real_write = ClaudeAccountSwitcher._write_account_credentials
         posted = []
 
@@ -17047,16 +17055,59 @@ class TestConsumeGate:
              patch.object(s, "_live_session_pids", return_value=[]):
             out = s.consume_backup_grant("1", "test@example.com", self._OLD)
 
-        assert posted == [profile_newer]
+        assert posted == [profile]
         if persist_fails:
             assert out.error == "transient" and out.credentials == self._NEW
             assert s.list_unclaimed_credentials(), "successor must be stashed"
+            assert is_session_stale(sdir), (
+                "the profile's refresh token was spent by the POST, and "
+                "nothing keeps `cswap run` from reusing it"
+            )
         else:
             assert out.error is None and not profile_file.exists()
-        assert not (profile_file.exists() and not is_session_stale(sdir)), (
-            "the profile's refresh token was spent by the POST, and nothing "
-            "keeps `cswap run` from reusing it"
-        )
+            assert not is_session_stale(sdir), "the persist clears the marker"
+
+    @pytest.mark.parametrize("profile", [_AHEAD, _OLD], ids=["resynced", "level"])
+    def test_a_grant_the_gate_never_posts_leaves_the_profile_unmarked(
+        self, temp_home: Path, sample_sequence_data: dict, profile: str
+    ):
+        """The mark belongs at the POST, not at the read: a marked profile
+        makes the next `cswap run` re-bootstrap and POST through the gate
+        instead of reusing, so marking on a deferral would add a POST."""
+        from claude_swap.session import is_session_stale
+        s = self._switcher(sample_sequence_data)
+        s._write_account_credentials("1", "test@example.com", self._OLD)
+        sdir, _ = self._profile_holding(s, profile)
+
+        with patch("claude_swap.oauth.try_refresh_oauth_credentials") as post, \
+             patch.object(s, "_live_session_pids", return_value=[]), \
+             patch.object(s, "_read_capture_credentials",
+                          return_value=profile):
+            out = s.consume_backup_grant("1", "test@example.com", self._OLD)
+
+        post.assert_not_called()
+        assert out.error == "live-store-current"
+        assert not is_session_stale(sdir)
+
+    def test_the_gate_never_marks_a_live_sessions_profile(
+        self, temp_home: Path, sample_sequence_data: dict
+    ):
+        """Rule 0: a live claude owns its profile and rotates its own tokens;
+        the gate's mark is for a quiescent one only."""
+        from claude_swap.session import is_session_stale
+        s = self._switcher(sample_sequence_data)
+        s._write_account_credentials("1", "test@example.com", self._OLD)
+        sdir, _ = self._profile_holding(s, self._OLD)
+
+        with patch("claude_swap.oauth.try_refresh_oauth_credentials",
+                   return_value=oauth.RefreshOutcome(self._NEW, None)) as post, \
+             patch.object(s, "_write_account_credentials",
+                          side_effect=OSError(28, "full")), \
+             patch.object(s, "_live_session_pids", return_value=[4242]):
+            s.consume_backup_grant("1", "test@example.com", self._OLD)
+
+        post.assert_called_once()
+        assert not is_session_stale(sdir)
 
     def test_a_lineage_already_condemned_as_foreign_is_never_consumed(
         self, temp_home: Path, sample_sequence_data: dict
