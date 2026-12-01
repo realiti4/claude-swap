@@ -1162,6 +1162,9 @@ class ClaudeAccountSwitcher:
     def _post_backup_write(self, account_num: str, email: str) -> None:
         """Invalidate the slot's session profile after backup credentials change.
 
+        Called only for a write that left the profile behind (see
+        ``_write_account_credentials``).
+
         Backup credentials changed (re-login via --add-account, --add-token,
         import, switch backing up, or a usage-refresh rotation): a session profile
         seeded from the old credentials may now hold a stale or rotated-out token
@@ -1213,7 +1216,31 @@ class ClaudeAccountSwitcher:
         self, account_num: str, email: str, credentials: str,
         *, attributed: bool = False,
     ) -> None:
-        """Write account credentials to backup, then invalidate the slot's session.
+        """Write account credentials to backup, then invalidate the slot's
+        session profile when the write left it behind.
+
+        The profile is behind only when the backup now holds a refresh token
+        the profile does not: a new sign-in was stored, or the stored login
+        was refreshed. Two writes therefore leave the profile's login alone:
+
+        - One that keeps the backup's refresh token: the same bytes again, or
+          a new access token for the same login. The profile is no further
+          behind than it was, and a stale marker it already has stays.
+        - One that gives the backup the refresh token the profile holds. The
+          backup caught up with the profile, so a stale marker an earlier
+          write left is cleared.
+
+        Invalidating on either would discard a profile that is level with the
+        backup or ahead of it. A running claude refreshes inside its profile,
+        so once it has, a profile marked stale by such a write holds the only
+        valid generation of the login, and the next ``cswap run`` would drop
+        it and seed the profile from a spent refresh token.
+
+        Neither case is assumed from a failed read. A previous backup that
+        cannot be read counts as changed. The profile's login is read
+        strictly: with its Keychain item unreadable, the plaintext seed beside
+        it may be older than the login claude holds, so it is no evidence
+        that the profile is level with the backup.
 
         ``attributed`` is a merge seam for feat/pin-package-seam's write-time
         attribution guard (not yet present on this branch alone): pass it only
@@ -1223,8 +1250,8 @@ class ClaudeAccountSwitcher:
         until the two branches merge and the store side starts enforcing it.
 
         The store performs the pure write and raises on failure *before* returning,
-        so ``_post_backup_write`` (the session-invalidation chokepoint) runs exactly
-        once and only after a successful write.
+        so ``_post_backup_write`` (the session-invalidation chokepoint) runs at
+        most once and only after a successful write.
 
         PAST THE STORE WRITE, NOTHING MAY RAISE. The write ADVANCES the slot,
         and every caller reads an exception from this method as "the persist
@@ -1251,8 +1278,34 @@ class ClaudeAccountSwitcher:
         ``Exception`` disarmed exactly that guard for every write routing
         through here.
         """
+        previous, previous_unreadable = self._read_account_credentials_ex(
+            account_num, email
+        )
+        written = oauth.credential_fingerprint(credentials)
+        keeps_refresh_token = (
+            bool(previous)
+            and not previous_unreadable
+            and oauth.credential_fingerprint(previous) == written
+        )
         self._store._write_account_credentials(account_num, email, credentials)
+        if keeps_refresh_token:
+            return
         try:
+            from claude_swap.session import (
+                clear_session_stale,
+                read_config_dir_credentials,
+            )
+
+            session_dir = self._session_dir(account_num, email)
+            try:
+                profile = read_config_dir_credentials(
+                    str(session_dir), strict_keychain=True
+                )
+            except CredentialReadError:
+                profile = None
+            if profile and oauth.credential_fingerprint(profile) == written:
+                clear_session_stale(session_dir)
+                return
             self._post_backup_write(account_num, email)
         except OSError:
             from claude_swap.session import mark_session_stale
