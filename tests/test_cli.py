@@ -63,6 +63,10 @@ def _subprocess_env(**extra: str) -> dict[str, str]:
     for var in ("CLAUDE_CONFIG_DIR", "XDG_DATA_HOME"):
         if var not in extra:
             env.pop(var, None)
+    # PYTHON_COLORS=1 makes Python 3.14's argparse colour the child's help
+    # output even though it is a pipe.
+    if "PYTHON_COLORS" not in extra:
+        env.pop("PYTHON_COLORS", None)
     # A child is outside conftest.py's in-process socket guard, and `cli.main`
     # reaches `check_for_update` -> `urlopen(PYPI_URL)` on most invocations.
     # Route it through a dead loopback proxy that no_proxy can't bypass.
@@ -88,6 +92,11 @@ class TestCLI:
         )
         assert result.returncode == 0
         assert __version__ in result.stdout
+
+    def test_subprocess_env_drops_python_colors(self, monkeypatch):
+        monkeypatch.setenv("PYTHON_COLORS", "1")
+        assert "PYTHON_COLORS" not in _subprocess_env()
+        assert _subprocess_env(PYTHON_COLORS="0")["PYTHON_COLORS"] == "0"
 
     def test_help_flag(self):
         """Test --help flag."""
