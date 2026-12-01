@@ -11,7 +11,7 @@ import os
 import sys
 
 from claude_swap import __version__, paths, printer
-from claude_swap.exceptions import ClaudeSwitchError
+from claude_swap.exceptions import ClaudeSwitchError, SessionError
 from claude_swap.json_output import error_envelope
 from claude_swap.models import (
     ACCOUNT_PRIORITY_MAX,
@@ -412,9 +412,11 @@ Examples:
         "--require-session",
         action="store_true",
         help=(
-            "Refuse to launch when the account is already the active default "
-            "login, instead of running plain claude on that login (which a "
-            "later switch could pull out from under the session)"
+            "Refuse to launch when the launch would run plain claude on the "
+            "default login (which a later switch could pull out from under "
+            "the session) instead of in a session profile: the account is "
+            "already the active default login, or no account is given and "
+            "the current directory has no mapped account"
         ),
     )
     parser.add_argument(
@@ -432,6 +434,11 @@ Examples:
 
 def _run_launch(args: argparse.Namespace, tail: list[str]) -> None:
     """Resolve the account for `cswap run` and hand the terminal to claude.
+
+    With no account given, the current directory's mapping names it. When
+    that resolves to no account, what is left to launch is plain claude on
+    the default login, which ``--require-session`` refuses here, as
+    ``SessionManager.run`` refuses its same-account fast path.
 
     Runs with stdout redirected to stderr. Stdout belongs to claude, and a
     caller may be reading it as data (`cswap run 2 -- -p ... --output-format
@@ -475,6 +482,18 @@ def _run_launch(args: argparse.Namespace, tail: list[str]) -> None:
                 require_session=args.require_session,
             )
             return  # only reachable in tests
+        if args.require_session:
+            reason = (
+                f"Mapped account {email} no longer exists"
+                if email is not None
+                else f"No account is mapped for {os.getcwd()}"
+            )
+            raise SessionError(
+                f"{reason}, so this launch would run plain claude on the "
+                "default login rather than in a session profile, which "
+                "--require-session refuses. Pass an account (number or "
+                "email), or map this directory with `cswap map <NUM|EMAIL>`."
+            )
         if email is not None:
             warning(
                 f"Mapped account {email} no longer exists — "
