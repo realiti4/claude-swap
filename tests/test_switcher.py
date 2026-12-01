@@ -17091,12 +17091,24 @@ class TestConsumeGate:
 
     @staticmethod
     def _lock_the_profile_keychain(monkeypatch, sdir: Path, seed: str):
-        """macOS with every Keychain call raising: the plain profile read
-        answers the plaintext seed, the strict one raises."""
+        """macOS with the profile's Keychain item raising on every call: the
+        plain profile read answers the plaintext seed, the strict one raises.
+        Every other item (the backup's) still goes to the suite's in-memory
+        Keychain, so on a Mac the gate reaches the arms under test."""
         from claude_swap import session
-        locked = MagicMock(side_effect=macos_keychain.KeychainError("locked"))
+        profile_item = session.keychain_service_name(sdir)
+
+        def locked_for_the_profile(real):
+            def call(service, *args, **kwargs):
+                if service == profile_item:
+                    raise macos_keychain.KeychainError("locked")
+                return real(service, *args, **kwargs)
+            return call
+
         for fn in ("get_password", "set_password", "delete_password"):
-            monkeypatch.setattr(macos_keychain, fn, locked)
+            monkeypatch.setattr(
+                macos_keychain, fn, locked_for_the_profile(getattr(macos_keychain, fn))
+            )
         monkeypatch.setattr(session, "_STRICT_KEYCHAIN_RETRY_DELAY", 0)
         monkeypatch.setattr(
             session, "Platform", MagicMock(detect=lambda: Platform.MACOS,
@@ -17117,6 +17129,7 @@ class TestConsumeGate:
         unknown, and unknown is not marked."""
         from claude_swap.session import is_session_stale
         s = self._switcher(sample_sequence_data)
+        s.platform = Platform.MACOS  # the backup goes to the Keychain fake, as on a Mac
         s._write_account_credentials("1", "test@example.com", self._OLD)
         sdir, _ = self._profile_holding(s, self._OLD)
         self._lock_the_profile_keychain(monkeypatch, sdir, self._OLD)
@@ -17140,6 +17153,7 @@ class TestConsumeGate:
         `cswap run` drop it. Same strict read, same rule: unknown is no mark."""
         from claude_swap.session import is_session_stale
         s = self._switcher(sample_sequence_data)
+        s.platform = Platform.MACOS  # the backup goes to the Keychain fake, as on a Mac
         s._write_account_credentials("1", "test@example.com", self._NEW)
         sdir, _ = self._profile_holding(s, self._OLD)
         (sdir / ".claude.json").write_text("not json")
