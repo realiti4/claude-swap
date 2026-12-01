@@ -17091,24 +17091,20 @@ class TestConsumeGate:
 
     @staticmethod
     def _lock_the_profile_keychain(monkeypatch, sdir: Path, seed: str):
-        """macOS with the profile's Keychain item raising on every call: the
-        plain profile read answers the plaintext seed, the strict one raises.
-        Every other item (the backup's) still goes to the suite's in-memory
-        Keychain, so on a Mac the gate reaches the arms under test."""
+        """macOS with the profile's Keychain item unreadable: the plain profile
+        read answers the plaintext seed, the strict one raises. Every other
+        item (the backup's) still goes to the suite's in-memory Keychain, so
+        on a Mac the gate reaches the arms under test."""
         from claude_swap import session
         profile_item = session.keychain_service_name(sdir)
+        store_read = macos_keychain.get_password
 
-        def locked_for_the_profile(real):
-            def call(service, *args, **kwargs):
-                if service == profile_item:
-                    raise macos_keychain.KeychainError("locked")
-                return real(service, *args, **kwargs)
-            return call
+        def locked(service: str, *args, **kwargs):
+            if service == profile_item:
+                raise macos_keychain.KeychainError("locked")
+            return store_read(service, *args, **kwargs)
 
-        for fn in ("get_password", "set_password", "delete_password"):
-            monkeypatch.setattr(
-                macos_keychain, fn, locked_for_the_profile(getattr(macos_keychain, fn))
-            )
+        monkeypatch.setattr(macos_keychain, "get_password", locked)
         monkeypatch.setattr(session, "_STRICT_KEYCHAIN_RETRY_DELAY", 0)
         monkeypatch.setattr(
             session, "Platform", MagicMock(detect=lambda: Platform.MACOS,
