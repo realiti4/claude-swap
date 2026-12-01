@@ -996,11 +996,11 @@ class SessionManager:
     def exec_default(self, claude_args: list[str]) -> NoReturn:
         """Launch plain Claude Code with the current default login.
 
-        Used by `cswap run` (no account) when the cwd has no mapping, or its
-        mapped account no longer exists. Equivalent to typing `claude`
-        directly: the unmodified environment is passed through (no session
-        profile, no auth-override scrubbing), so whatever the default login
-        resolves to is what runs.
+        Used by `cswap run` (no account, no ``--require-session``) when the
+        cwd has no mapping, or its mapped account no longer exists. Equivalent
+        to typing `claude` directly: the unmodified environment is passed
+        through (no session profile, no auth-override scrubbing), so whatever
+        the default login resolves to is what runs.
         """
         claude_bin = shutil.which("claude")
         if not claude_bin:
