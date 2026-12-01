@@ -28,7 +28,7 @@ from claude_swap.exceptions import (
     SwitchError,
     ValidationError,
 )
-from claude_swap import oauth, pace, subscription
+from claude_swap import oauth, subscription
 from claude_swap.claude_locks import claude_config_lock, claude_credentials_lock
 from claude_swap.json_output import (
     SCHEMA_VERSION,
@@ -87,6 +87,7 @@ from claude_swap.printer import (
     warning,
     yellowed,
 )
+from claude_swap.usage_rows import build_usage_rows, row_body
 from claude_swap.paths import (
     get_backup_root,
     get_credentials_path,
@@ -147,78 +148,15 @@ _LOCKSTEP_RESET_TOLERANCE_S = 5.0
 _USAGE_AGE_NOTE_S = poll_policy.SERVE_TTL_S
 
 
-def _pace_marker(window: dict, fetched_at: float | None) -> str:
-    """"  (ahead of pace)" when a weekly window is meaningfully ahead of pace, else ""."""
-    result = pace.compute_pace(window, fetched_at=fetched_at)
-    return "  (ahead of pace)" if result and result.ahead else ""
-
-
-def _passed_reset_body(window: dict) -> str:
-    """Row body for a window whose reset has passed
-    (``oauth.window_reset_passed``): when it ended, with no figure and no
-    marker, since the stored ones describe the window that ended. Laid out
-    like a current row, so the clocks share a column::
-
-        ├ 5h:    ?   reset  Nov 26 03:20
-        └ 7d:  22%   resets Nov 30 22:20  in 2d 23h
-    """
-    _countdown, clock = oauth.fresh_reset_strings(window)
-    return f"   ?   {'reset':<6} {clock}"
-
-
 def _usage_rows(usage: dict, fetched_at: float | None = None) -> list[tuple[str, str]]:
     """(label, body) rows for one usage measurement, unpadded.
 
     Shared by ``_format_usage_lines`` (pads and joins these alone) and
     ``_usage_entry_lines`` (pads them together with the login-expiry row so
-    both share one label column).
+    both share one label column). The walk itself is
+    ``usage_rows.build_usage_rows``.
     """
-    rows: list[tuple[str, str]] = []
-    spend = usage.get("spend")
-    if spend:
-        used = spend["used"]
-        limit = spend["limit"]
-        pct = spend["pct"]
-        cell = oauth.fresh_reset_strings(spend)
-        if cell:
-            rows.append(("$$", f"{pct:>3.0f}%   resets {cell[1]:<12}  ${used:,.2f} / ${limit:,.2f}"))
-        else:
-            rows.append(("$$", f"{pct:>3.0f}%   ${used:,.2f} / ${limit:,.2f}"))
-    for label, w in (("5h", usage.get("five_hour")), ("7d", usage.get("seven_day"))):
-        if w:
-            if oauth.window_reset_passed(w):
-                rows.append((label, _passed_reset_body(w)))
-                continue
-            # Pace only applies to the weekly (7d) window, never 5h (issue #125).
-            marker = _pace_marker(w, fetched_at) if label == "7d" else ""
-            # ``pct`` None (utilization unavailable) renders as ``?``, never 0%.
-            pct = f"{w['pct']:>3.0f}%" if isinstance(w.get("pct"), (int, float)) else "   ?"
-            cell = oauth.fresh_reset_strings(w)
-            if cell:
-                countdown, clock = cell
-                rows.append((label, f"{pct}   resets {clock:<12}  in {countdown}{marker}"))
-            else:
-                rows.append((label, f"{pct}{marker}"))
-    for w in usage.get("scoped") or []:
-        if oauth.window_reset_passed(w):
-            rows.append((w["name"], _passed_reset_body(w)))
-            continue
-        # Per-model weekly limits (e.g. Fable). Flag ones at/over the limit so a
-        # maxed model — the usual reason to switch — stands out.
-        marker = "  (!)" if w["pct"] >= 100 else _pace_marker(w, fetched_at)
-        cell = oauth.fresh_reset_strings(w)
-        if cell:
-            countdown, clock = cell
-            rows.append((w["name"], f"{w['pct']:>3.0f}%   resets {clock:<12}  in {countdown}{marker}"))
-        else:
-            rows.append((w["name"], f"{w['pct']:>3.0f}%{marker}"))
-    rejected = usage.get("rejected")
-    if isinstance(rejected, dict):
-        # A refused header probe (setup-tokens): at its limit until it ends.
-        cell = oauth.fresh_reset_strings(rejected)
-        body = f"rejected   until {cell[1]:<12}  in {cell[0]}" if cell else "rejected"
-        rows.append(("probe", body))
-    return rows
+    return [(row.label, row_body(row)) for row in build_usage_rows(usage, fetched_at)]
 
 
 def _pad_row(label: str, body: str, width: int) -> str:
