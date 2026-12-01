@@ -241,6 +241,53 @@ def refresh_rotates(monkeypatch):
     return calls
 
 
+class _TokenEndpoint:
+    """A token endpoint that accepts only the newest refresh token of each
+    login it knows, and records every refresh token posted to it."""
+
+    def __init__(self, *refresh_tokens: str) -> None:
+        self.valid = set(refresh_tokens)
+        self.posted: list[str] = []
+        self._issued = 0
+
+    def refresh(self, credentials: str, timeout_s: float = 10.0):
+        from claude_swap import oauth as oauth_mod
+
+        data = json.loads(credentials)
+        login = data["claudeAiOauth"]
+        self.posted.append(login["refreshToken"])
+        if login["refreshToken"] not in self.valid:
+            return oauth_mod.RefreshOutcome(None, "invalid_grant")
+        self.valid.discard(login["refreshToken"])
+        self._issued += 1
+        login["refreshToken"] = f"refresh-{self._issued}"
+        login["accessToken"] = f"access-{self._issued}"
+        login["expiresAt"] = 2_000_000_000_000 + self._issued
+        self.valid.add(login["refreshToken"])
+        return oauth_mod.RefreshOutcome(json.dumps(data), None)
+
+    def refresh_in_profile(self, session_dir: Path) -> None:
+        """What a running claude does: refresh its profile's own copy."""
+        path = session_dir / ".credentials.json"
+        outcome = self.refresh(path.read_text())
+        assert outcome.error is None
+        path.write_text(outcome.credentials)
+
+    def accepts(self, credentials: str) -> bool:
+        return json.loads(credentials)["claudeAiOauth"]["refreshToken"] in self.valid
+
+
+@pytest.fixture
+def token_endpoint(monkeypatch):
+    """Route the consume gate's refresh to a :class:`_TokenEndpoint` that
+    knows the seeded account's stored login."""
+    from claude_swap import oauth as oauth_mod
+
+    endpoint = _TokenEndpoint("stored-refresh")
+    monkeypatch.setattr(oauth_mod, "try_refresh_oauth_credentials", endpoint.refresh)
+    return endpoint
+
+
 def make_live(session_dir: Path, pid: int | None = None) -> None:
     """Simulate a live claude instance in a profile (own PID is always alive)."""
     pid = pid or os.getpid()
@@ -706,6 +753,66 @@ class TestBootstrap:
 
         assert (session_dir / ".credentials.json").read_text() == "live lineage"
         assert session_mod.is_session_stale(session_dir)
+
+    def test_profile_that_refreshed_after_a_same_login_backup_write_is_kept(
+        self, manager, seeded_switcher, auth_status_tracks_seed, token_endpoint
+    ):
+        """#630: a backup write that keeps the refresh token does not mark a
+        live profile stale, so once that session has refreshed and exited,
+        the next run keeps the profile's login and submits no refresh token.
+        Marked, the run dropped the profile and seeded it from the backup,
+        whose refresh token the session's refresh had already spent."""
+        session_dir, _, _ = manager.setup_session("2", share=False)
+        make_live(session_dir)
+        seeded_switcher._write_account_credentials(
+            ACCOUNT_NUM,
+            ACCOUNT_EMAIL,
+            seeded_switcher.read_account_credentials(ACCOUNT_NUM, ACCOUNT_EMAIL),
+        )
+        token_endpoint.refresh_in_profile(session_dir)
+        shutil.rmtree(session_dir / "sessions")  # the session exits
+        token_endpoint.posted.clear()
+
+        manager.setup_session("2", share=False)
+
+        assert token_endpoint.accepts((session_dir / ".credentials.json").read_text())
+        assert token_endpoint.posted == []
+
+    def test_new_login_stored_while_a_session_ran_replaces_its_later_refresh(
+        self, manager, seeded_switcher, auth_status_tracks_seed, token_endpoint
+    ):
+        """A sign-in stored while a session runs still wins after that
+        session refreshed its own, older login and exited."""
+        session_dir, _, _ = manager.setup_session("2", share=False)
+        make_live(session_dir)
+        token_endpoint.valid.add("new-login-refresh")
+        seeded_switcher._write_account_credentials(
+            ACCOUNT_NUM,
+            ACCOUNT_EMAIL,
+            json.dumps(
+                {
+                    "claudeAiOauth": {
+                        "accessToken": "new-login-access",
+                        "refreshToken": "new-login-refresh",
+                        "expiresAt": 1,
+                    }
+                }
+            ),
+        )
+        assert session_mod.is_session_stale(session_dir)
+        token_endpoint.refresh_in_profile(session_dir)
+        shutil.rmtree(session_dir / "sessions")  # the session exits
+        token_endpoint.posted.clear()
+
+        manager.setup_session("2", share=False)
+
+        assert token_endpoint.posted == ["new-login-refresh"]
+        seeded = (session_dir / ".credentials.json").read_text()
+        assert token_endpoint.accepts(seeded)
+        assert seeded == seeded_switcher.read_account_credentials(
+            ACCOUNT_NUM, ACCOUNT_EMAIL
+        )
+        assert not session_mod.is_session_stale(session_dir)
 
     def test_rebootstrap_preserves_profile_history(
         self, manager, seeded_switcher, auth_status_tracks_seed, refresh_rotates
@@ -2164,6 +2271,52 @@ class TestGuards:
         assert not (session_dir / ".credentials.json").exists()
         assert (session_dir / ".claude.json").exists()  # history preserved
         assert block_real_keychain.get_password(service, account) is None
+
+    @pytest.mark.parametrize("live", [False, True], ids=["exited", "live"])
+    def test_backup_write_that_keeps_the_refresh_token_leaves_the_profile(
+        self, seeded_switcher, live
+    ):
+        """A new access token for the stored login, or the same bytes again,
+        puts the profile no further behind: its login stays, and a live one
+        is not marked stale."""
+        session_dir = session_dir_for(
+            seeded_switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
+        )
+        session_dir.mkdir(parents=True)
+        (session_dir / ".credentials.json").write_text(ROTATED_CREDS)
+        if live:
+            make_live(session_dir)
+        same_login = json.loads(CREDS)
+        same_login["claudeAiOauth"]["accessToken"] = "newer-access"
+
+        seeded_switcher._write_account_credentials(
+            ACCOUNT_NUM, ACCOUNT_EMAIL, json.dumps(same_login)
+        )
+
+        assert (session_dir / ".credentials.json").read_text() == ROTATED_CREDS
+        assert not session_mod.is_session_stale(session_dir)
+
+    @pytest.mark.parametrize("live", [False, True], ids=["exited", "live"])
+    def test_backup_write_of_the_profiles_own_login_clears_its_stale_marker(
+        self, seeded_switcher, live
+    ):
+        """Once the backup holds the refresh token the profile holds, the
+        profile is not behind it, whatever an earlier write marked."""
+        session_dir = session_dir_for(
+            seeded_switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
+        )
+        session_dir.mkdir(parents=True)
+        (session_dir / ".credentials.json").write_text(ROTATED_CREDS)
+        if live:
+            make_live(session_dir)
+        session_mod.mark_session_stale(session_dir)
+
+        seeded_switcher._write_account_credentials(
+            ACCOUNT_NUM, ACCOUNT_EMAIL, ROTATED_CREDS
+        )
+
+        assert (session_dir / ".credentials.json").read_text() == ROTATED_CREDS
+        assert not session_mod.is_session_stale(session_dir)
 
     @pytest.mark.parametrize(
         "dir_still_there", [True, False],
