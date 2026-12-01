@@ -1710,7 +1710,15 @@ class TestMcpMirror:
 
 
 class _ExecCalled(Exception):
+    """Raised in place of the handoff to claude.
+
+    The environment stays out of the message. A test that fails on this
+    exception prints the message, and the environment a test inherits holds
+    whatever tokens the shell exports.
+    """
+
     def __init__(self, binary, argv, env):
+        super().__init__(binary, argv)
         self.binary, self.argv, self.env = binary, argv, env
 
 
