@@ -202,11 +202,14 @@ def auth_status_tracks_seed(monkeypatch):
     Reads CLAUDE_CONFIG_DIR from the probe env, so it also exercises that the
     probe points at the right profile.
 
-    It does NOT keep the envs it was handed. It did, for assertions nothing
-    ever wrote -- and a kept env dict is what a failing case prints.
+    It keeps the NAMES in each env it was handed, never the values: a kept env
+    dict is what a failing case prints, and its values can carry a proxy
+    password.
     """
+    probe_env_names: list[frozenset[str]] = []
 
     def fake_run(cmd, env=None, **kwargs):
+        probe_env_names.append(frozenset(env))
         config_dir = Path(env["CLAUDE_CONFIG_DIR"])
         if (config_dir / ".credentials.json").exists():
             payload = {
@@ -220,6 +223,7 @@ def auth_status_tracks_seed(monkeypatch):
         return SimpleNamespace(returncode=0, stdout=json.dumps(payload), stderr="")
 
     monkeypatch.setattr(session_mod.subprocess, "run", fake_run)
+    return probe_env_names
 
 
 @pytest.fixture
@@ -301,6 +305,17 @@ class TestHelpers:
         env = _probe_env(tmp_path)
         assert "ANTHROPIC_API_KEY" not in env
         assert "CLAUDE_CODE_OAUTH_TOKEN" not in env
+        assert env["CLAUDE_CONFIG_DIR"] == str(tmp_path)
+
+    @pytest.mark.parametrize("value", ["/another/store", ""])
+    def test_probe_env_drops_the_credential_store_override(
+        self, monkeypatch, tmp_path, value
+    ):
+        # Defined is what counts: an empty value selects the default login's
+        # store.
+        monkeypatch.setenv("CLAUDE_SECURESTORAGE_CONFIG_DIR", value)
+        env = _probe_env(tmp_path)
+        assert "CLAUDE_SECURESTORAGE_CONFIG_DIR" not in env
         assert env["CLAUDE_CONFIG_DIR"] == str(tmp_path)
 
     def test_scan_live_sessions_missing_dir(self, tmp_path):
@@ -2760,11 +2775,24 @@ class TestRun:
                 [],
             ),
             ({"CLAUDE_CONFIG_DIR": "/x"}, ["overriding it for this launch"], []),
-            # The control: with neither var set, both rows above would pass
+            (
+                {"CLAUDE_SECURESTORAGE_CONFIG_DIR": "/x"},
+                ["Ignoring CLAUDE_SECURESTORAGE_CONFIG_DIR"],
+                [],
+            ),
+            # The control: with no var set, the rows above would pass
             # against a logger that warned unconditionally.
-            ({}, [], ["overriding it for this launch", "ANTHROPIC_API_KEY"]),
+            (
+                {},
+                [],
+                [
+                    "overriding it for this launch",
+                    "ANTHROPIC_API_KEY",
+                    "CLAUDE_SECURESTORAGE_CONFIG_DIR",
+                ],
+            ),
         ],
-        ids=["scrub", "config_dir", "control"],
+        ids=["scrub", "config_dir", "credential_store", "control"],
     )
     def test_the_launch_warnings_outlive_the_terminal(
         self,
@@ -2780,7 +2808,12 @@ class TestRun:
     ):
         """The account is still carried by the status line after the exec;
         "the value you set was overridden" is carried by nothing."""
-        for var in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CONFIG_DIR"):
+        for var in (
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_AUTH_TOKEN",
+            "CLAUDE_CONFIG_DIR",
+            "CLAUDE_SECURESTORAGE_CONFIG_DIR",
+        ):
             monkeypatch.delenv(var, raising=False)
         for var, value in env.items():
             monkeypatch.setenv(var, value)
@@ -2933,6 +2966,72 @@ class TestRun:
         logged = "\n".join(r.getMessage() for r in caplog.records)
         assert MCP_DISPLACED_STASH in logged
         assert "projects" in logged
+
+    @pytest.mark.parametrize("empty", [False, True])
+    @pytest.mark.parametrize("require_session", [False, True])
+    def test_credential_store_override_dropped_from_session_env(
+        self,
+        manager,
+        capture_exec,
+        monkeypatch,
+        tmp_path,
+        auth_status_tracks_seed,
+        refresh_rotates,
+        capsys,
+        empty,
+        require_session,
+    ):
+        # Defined is what counts: an empty value selects the default login's
+        # store, a path names another one.
+        value = "" if empty else str(tmp_path / "another-store")
+        monkeypatch.setenv("CLAUDE_SECURESTORAGE_CONFIG_DIR", value)
+        with pytest.raises(_ExecCalled) as exc:
+            manager.run("2", [], require_session=require_session)
+
+        # `cswap run 2` means account 2's own store, for the launch and for
+        # every probe that validated the profile before it.
+        session_dir = session_dir_for(
+            manager.switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
+        )
+        assert exc.value.env["CLAUDE_CONFIG_DIR"] == str(session_dir)
+        assert "CLAUDE_SECURESTORAGE_CONFIG_DIR" not in exc.value.env
+        assert auth_status_tracks_seed
+        assert not [
+            env
+            for env in auth_status_tracks_seed
+            if "CLAUDE_SECURESTORAGE_CONFIG_DIR" in env
+        ]
+        assert "Ignoring CLAUDE_SECURESTORAGE_CONFIG_DIR" in capsys.readouterr().out
+        # Only the child's environment changes: cswap's own reads of the
+        # default login still follow the variable.
+        assert os.environ["CLAUDE_SECURESTORAGE_CONFIG_DIR"] == value
+
+    def test_no_credential_store_warning_without_the_override(
+        self, manager, capture_exec, auth_status_tracks_seed, refresh_rotates, capsys
+    ):
+        with pytest.raises(_ExecCalled):
+            manager.run("2", [])
+
+        assert "CLAUDE_SECURESTORAGE_CONFIG_DIR" not in capsys.readouterr().out
+
+    @pytest.mark.parametrize("empty", [False, True])
+    def test_fast_path_keeps_the_credential_store_override(
+        self, manager, capture_exec, monkeypatch, tmp_path, capsys, empty
+    ):
+        """Plain claude on the default login resolves its store as the
+        caller's shell does, so the variable passes through unannounced."""
+        value = "" if empty else str(tmp_path / "another-store")
+        monkeypatch.setenv("CLAUDE_SECURESTORAGE_CONFIG_DIR", value)
+        monkeypatch.setattr(
+            manager.switcher,
+            "_get_current_account",
+            lambda: (ACCOUNT_EMAIL, ORG_UUID),
+        )
+        with pytest.raises(_ExecCalled) as exc:
+            manager.run("2", [])
+
+        assert exc.value.env["CLAUDE_SECURESTORAGE_CONFIG_DIR"] == value
+        assert "CLAUDE_SECURESTORAGE_CONFIG_DIR" not in capsys.readouterr().out
 
     def test_fast_path_keeps_env_untouched(
         self, manager, capture_exec, monkeypatch

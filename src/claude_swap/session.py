@@ -4,9 +4,11 @@
 pointing at a persistent per-account profile under
 ``<backup_dir>/sessions/<num>-<email-slug>/``, leaving the default
 ``~/.claude/`` login (and every other terminal, plus the VS Code extension)
-untouched. ``CLAUDE_CONFIG_DIR`` fully isolates Claude Code's config and
-credential lookup; on macOS, Claude hashes the (NFC-normalized) env var value
-into its keychain service name, so each profile gets its own keychain entry.
+untouched. ``CLAUDE_CONFIG_DIR`` isolates Claude Code's config and, with
+``CLAUDE_SECURESTORAGE_CONFIG_DIR`` kept out of the session's environment
+(see ``CREDENTIAL_STORE_ENV_VAR``), its credential lookup. On macOS, Claude
+hashes the (NFC-normalized) env var value into its keychain service name, so
+each profile gets its own keychain entry.
 
 Profiles are seeded with a plaintext ``.credentials.json`` — deliberate,
 including on macOS: the plaintext fallback is Claude's only credential
@@ -263,6 +265,20 @@ AUTH_OVERRIDE_ENV_VARS = (
     "CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR",
 )
 
+# Moves Claude Code's credential store, and only that, away from the config
+# home: while this variable is defined, the ``.credentials.json`` file and the
+# Keychain item are resolved from it and not from ``CLAUDE_CONFIG_DIR``, and
+# an empty value selects the default login's store (see
+# ``paths.get_credentials_path``). Claude Code exports it to the shells it
+# starts (see the ``signin`` module docstring), so a `cswap run N` typed
+# inside a running claude inherits it. A claude started in a session profile
+# with it defined would read that other store's login, not the one the
+# profile was seeded with, so it is removed from the probe and launch
+# environment whenever it is defined, with a warning. The same-account fast
+# path keeps it: plain claude on the default login resolves its store the way
+# the caller's shell does.
+CREDENTIAL_STORE_ENV_VAR = "CLAUDE_SECURESTORAGE_CONFIG_DIR"
+
 # `claude auth status` is a local check (no API call) but spawns the full CLI.
 _AUTH_STATUS_TIMEOUT = 10.0
 
@@ -322,21 +338,25 @@ def _keychain_account_name() -> str:
     return macos_keychain.keychain_account_name()
 
 
-def delete_macos_keychain_entry(session_dir: Path) -> None:
+def delete_macos_keychain_entry(session_dir: Path) -> bool:
     """Best-effort delete of a session profile's hashed keychain entry.
 
     No-op off macOS. Needed before seeding (Claude reads the keychain before
     the plaintext file, so a stale entry would shadow a fresh seed) and on
     profile removal (once the dir is gone the hashed name is unrecoverable).
+
+    Returns ``False`` when the delete failed, so the entry may still be
+    there; ``True`` when it is gone, was absent, or this is not macOS.
     """
     if Platform.detect() != Platform.MACOS:
-        return
+        return True
     try:
         macos_keychain.delete_password(
             keychain_service_name(session_dir), _keychain_account_name()
         )
     except macos_keychain.KEYCHAIN_ERRORS:
-        pass  # best-effort; absent entry is already success (rc 44)
+        return False  # best-effort; absent entry is already success (rc 44)
+    return True
 
 
 def read_session_credentials(session_dir: Path) -> str | None:
@@ -737,8 +757,14 @@ def _adds_nothing(target: Path, candidate: Path) -> bool:
 
 
 def _probe_env(session_dir: Path) -> dict[str, str]:
-    """Env for the auth-status probe: session config dir, auth overrides dropped."""
-    env = {k: v for k, v in os.environ.items() if k not in AUTH_OVERRIDE_ENV_VARS}
+    """Env for a claude that runs in a session profile.
+
+    Session config dir, with the auth overrides and the credential-store
+    override dropped. The auth-status probe and the launch both use it, so
+    the launch reads the store the probe validated: the profile's own.
+    """
+    dropped = {*AUTH_OVERRIDE_ENV_VARS, CREDENTIAL_STORE_ENV_VAR}
+    env = {k: v for k, v in os.environ.items() if k not in dropped}
     env["CLAUDE_CONFIG_DIR"] = str(session_dir)
     return env
 
@@ -903,6 +929,14 @@ class SessionManager:
                 f"Ignoring {', '.join(scrubbed)} for this session — it would "
                 f"override the selected account inside Claude Code."
             )
+        # Defined, not truthy: an empty value selects the default login's
+        # store.
+        if CREDENTIAL_STORE_ENV_VAR in os.environ:
+            self._warn(
+                f"Ignoring {CREDENTIAL_STORE_ENV_VAR} for this session: it "
+                "would make Claude Code read its login from another "
+                "credential store than the selected account's profile."
+            )
 
         session_dir, account_num, email = self.setup_session(
             identifier, share, requested_history
@@ -916,11 +950,7 @@ class SessionManager:
             f"{muted('[session mode]')}",
             dim=False,
         )
-        env = {
-            k: v for k, v in os.environ.items() if k not in AUTH_OVERRIDE_ENV_VARS
-        }
-        env["CLAUDE_CONFIG_DIR"] = str(session_dir)
-        self._exec(claude_bin, claude_args, env=env)
+        self._exec(claude_bin, claude_args, env=_probe_env(session_dir))
 
     def _history_on_the_fast_path(
         self, session_dir: Path, share_history: bool
@@ -1004,9 +1034,7 @@ class SessionManager:
         A non-empty ``CLAUDE_SECURESTORAGE_CONFIG_DIR`` answers False too.
         Claude Code (2.1.322) then resolves its credential store from that
         value, and the plaintext half of this read does not follow it, so
-        an empty result would say nothing about the login claude uses. A
-        session launched instead would inherit the override and read that
-        same store, not its own profile.
+        an empty result would say nothing about the login claude uses.
         """
         from claude_swap import oauth as _oauth
         from claude_swap.credentials import looks_like_api_key
@@ -1043,11 +1071,11 @@ class SessionManager:
     def exec_default(self, claude_args: list[str]) -> NoReturn:
         """Launch plain Claude Code with the current default login.
 
-        Used by `cswap run` (no account) when the cwd has no mapping, or its
-        mapped account no longer exists. Equivalent to typing `claude`
-        directly: the unmodified environment is passed through (no session
-        profile, no auth-override scrubbing), so whatever the default login
-        resolves to is what runs.
+        Used by `cswap run` (no account, no ``--require-session``) when the
+        cwd has no mapping, or its mapped account no longer exists. Equivalent
+        to typing `claude` directly: the unmodified environment is passed
+        through (no session profile, no auth-override scrubbing), so whatever
+        the default login resolves to is what runs.
         """
         claude_bin = shutil.which("claude")
         if not claude_bin:
