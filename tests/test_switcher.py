@@ -20636,6 +20636,10 @@ class TestGateUltraReviewFixes:
             sw = ClaudeAccountSwitcher.__new__(ClaudeAccountSwitcher)
             wrote = {}
             sw._store = type("S", (), {
+                # "No previous backup": matching bytes would return before
+                # `_post_backup_write` and pass this test without reaching it.
+                "_read_account_credentials_ex":
+                    lambda self, n, e, **_kw: ("", False),
                 "_write_account_credentials":
                     lambda self, n, e, c, **_kw: wrote.__setitem__("creds", c),
             })()
