@@ -2998,6 +2998,7 @@ class ClaudeAccountSwitcher:
         from claude_swap.session import (
             is_session_stale,
             mark_session_stale,
+            read_config_dir_credentials,
             read_session_credentials,
             session_dir_for,
             session_identity_drifted,
@@ -3218,14 +3219,28 @@ class ClaudeAccountSwitcher:
                             refresh_input = profile
                             input_oauth = prof_oauth
                     # The profile holds the grant about to be POSTed, whether
-                    # it was resynced above or was level with the backup.
+                    # it was resynced above or was level with the backup. The
+                    # mark is destructive (the next `cswap run` drops the
+                    # profile), so it is decided from the strict read: with
+                    # the profile's Keychain item unreadable the plain read
+                    # answers the plaintext seed, which may be level with a
+                    # backup claude has rotated past. Unreadable is no mark.
                     if (
                         prof_oauth
                         and prof_oauth.get("refreshToken")
                         and oauth.credential_fingerprint(profile)
                         == oauth.credential_fingerprint(refresh_input)
                     ):
-                        spent_profile = sdir
+                        try:
+                            strict = read_config_dir_credentials(
+                                str(sdir), strict_keychain=True
+                            )
+                        except CredentialReadError:
+                            strict = None
+                        if strict and oauth.credential_fingerprint(
+                            strict
+                        ) == oauth.credential_fingerprint(refresh_input):
+                            spent_profile = sdir
                 consumed_fp = oauth.credential_fingerprint(refresh_input)
 
                 # Ownership attribution for `refresh_input` — the ONE POST

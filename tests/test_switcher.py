@@ -17089,6 +17089,41 @@ class TestConsumeGate:
         assert out.error == "live-store-current"
         assert not is_session_stale(sdir)
 
+    def test_an_unreadable_profile_keychain_never_marks_the_level_profile(
+        self, temp_home: Path, sample_sequence_data: dict, monkeypatch
+    ):
+        """On macOS an unreadable profile Keychain item makes the plain read
+        fall back to the plaintext seed, which is the bootstrap generation and
+        can sit level with a backup claude already rotated past inside that
+        item. Marking on it and POSTing the spent seed ends invalid_grant with
+        the mark kept, and the next `cswap run` then deletes the item holding
+        the only valid generation. The mark is decided from the strict read
+        (as `_write_account_credentials` reads the profile): unreadable is
+        unknown, and unknown is not marked."""
+        from claude_swap import session
+        from claude_swap.session import is_session_stale
+        s = self._switcher(sample_sequence_data)
+        s._write_account_credentials("1", "test@example.com", self._OLD)
+        sdir, _ = self._profile_holding(s, self._OLD)
+        locked = MagicMock(side_effect=macos_keychain.KeychainError("locked"))
+        for fn in ("get_password", "set_password", "delete_password"):
+            monkeypatch.setattr(macos_keychain, fn, locked)
+        monkeypatch.setattr(session, "_STRICT_KEYCHAIN_RETRY_DELAY", 0)
+        monkeypatch.setattr(
+            session, "Platform", MagicMock(detect=lambda: Platform.MACOS,
+                                           MACOS=Platform.MACOS),
+        )
+        assert session.read_session_credentials(sdir) == self._OLD
+
+        with patch("claude_swap.oauth.try_refresh_oauth_credentials",
+                   return_value=oauth.RefreshOutcome(None, "invalid_grant")) \
+                as post, \
+             patch.object(s, "_live_session_pids", return_value=[]):
+            s.consume_backup_grant("1", "test@example.com", self._OLD)
+
+        post.assert_called_once()
+        assert not is_session_stale(sdir)
+
     def test_the_gate_never_marks_a_live_sessions_profile(
         self, temp_home: Path, sample_sequence_data: dict
     ):
