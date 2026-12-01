@@ -2318,17 +2318,13 @@ class TestRunLaunchesTheAccountItResolved:
     ):
         """Both profiles exist, so the launch takes the path without the
         lock. The swap moves the organisation's profile to the path the
-        launch is about to reuse.
-
-        A swap also empties the login of a profile it moves, which sends the
-        launch to the locked path. That step is best effort
-        (``_write_account_credentials``), and here it does nothing, so the
-        moved profile still logs in."""
+        launch is about to reuse, and the profile still logs in: a swap
+        leaves the login of a profile that is level with its backup alone
+        (``_write_account_credentials``)."""
         switcher = one_email_two_accounts
         manager = SessionManager(switcher)
         manager.setup_session("1", share=False)
         manager.setup_session("2", share=False)
-        monkeypatch.setattr(switcher, "_post_backup_write", lambda num, email: None)
 
         probe = manager._session_validity
         probed: list[Path] = []
