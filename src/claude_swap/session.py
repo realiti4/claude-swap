@@ -1175,12 +1175,11 @@ class SessionManager:
         if not stale and self._is_session_valid(session_dir, email, org_uuid):
             # The probe compares the organisation only when both sides have
             # one, so it passes a profile of the same email's other account,
-            # which is what a swap of the two leaves at this path. The swap
-            # empties the login of a profile it moves, but only as a best
-            # effort (``_write_account_credentials``), so the slot is read
-            # again. Without the lock: this sees a swap that has committed,
-            # not one that has moved the profiles and not yet written
-            # sequence.json.
+            # which is what a swap of the two leaves at this path: a moved
+            # profile that is level with its backup stays signed in
+            # (``_write_account_credentials``). So the slot is read again.
+            # Without the lock: this sees a swap that has committed, not one
+            # that has moved the profiles and not yet written sequence.json.
             self._resolve_expecting(account_num, identity)
             self._sync_sharing(session_dir, share, share_history)
             return session_dir, account_num, email
