@@ -1197,17 +1197,21 @@ class ClaudeAccountSwitcher:
         than an interactive prompt: session mode ends in an exec, so callers
         need a deterministic resolution.
 
+        The slot number and the record come from one read of the account
+        list. Read separately, a swap or move in another process between the
+        two reads would pair one account's slot number with another
+        account's email and organisation.
+
         Raises:
             AccountNotFoundError: identifier doesn't match any account.
             ConfigError: email matches multiple accounts.
         """
-        self._get_sequence_data_migrated()
-        account_num = self._resolve_account_identifier(identifier)
+        data = self._get_sequence_data_migrated() or {}
+        account_num = self._resolve_account_identifier(identifier, data)
         if not account_num:
             raise AccountNotFoundError(
                 f"No account found with identifier: {identifier}"
             )
-        data = self._get_sequence_data() or {}
         record = data.get("accounts", {}).get(account_num)
         if not record:
             raise AccountNotFoundError(f"Account-{account_num} does not exist")
@@ -4157,16 +4161,22 @@ class ClaudeAccountSwitcher:
             return ""
         return f" {muted(f'[{self._get_display_tag(email, org_name, org_uuid)}]')}"
 
-    def _find_account_by_alias(self, alias: str) -> str | None:
+    def _find_account_by_alias(
+        self, alias: str, data: dict | None = None
+    ) -> str | None:
         """Return the account number whose alias matches (case-insensitive), if any.
 
         An empty ``alias`` never matches: accounts without one store no
         ``alias`` key, and comparing against an empty string would otherwise
         match the first aliasless account.
+
+        ``data`` is the account list to look in. It is read here when the
+        caller does not hand one over.
         """
         if not alias:
             return None
-        data = self._get_sequence_data()
+        if data is None:
+            data = self._get_sequence_data()
         if not data:
             return None
         alias_key = alias.lower()
@@ -4182,10 +4192,17 @@ class ClaudeAccountSwitcher:
             return None
         return num
 
-    def _resolve_account_identifier(self, identifier: str) -> str | None:
+    def _resolve_account_identifier(
+        self, identifier: str, data: dict | None = None
+    ) -> str | None:
         """Resolve account identifier (number, alias, or email) to account number.
 
         Resolution precedence: number -> alias -> email.
+
+        ``data`` is the account list to resolve against. It is read here when
+        the caller does not hand one over. A caller that goes on to use the
+        slot's record passes the list it will take that record from, so both
+        answers describe the same moment.
 
         Raises:
             ConfigError: if the email matches multiple accounts (ambiguous).
@@ -4193,11 +4210,12 @@ class ClaudeAccountSwitcher:
         if identifier.isdigit():
             return identifier
 
-        data = self._get_sequence_data()
+        if data is None:
+            data = self._get_sequence_data()
         if not data:
             return None
 
-        alias_match = self._find_account_by_alias(identifier)
+        alias_match = self._find_account_by_alias(identifier, data)
         if alias_match is not None:
             return alias_match
 
