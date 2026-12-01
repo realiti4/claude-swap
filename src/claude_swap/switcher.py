@@ -1025,8 +1025,13 @@ class ClaudeAccountSwitcher:
         backup or ahead of it. A running claude refreshes inside its profile,
         so once it has, a profile marked stale by such a write holds the only
         valid generation of the login, and the next ``cswap run`` would drop
-        it and seed the profile from a spent refresh token. A previous backup
-        that cannot be read counts as changed.
+        it and seed the profile from a spent refresh token.
+
+        Neither case is assumed from a failed read. A previous backup that
+        cannot be read counts as changed. The profile's login is read
+        strictly: with its Keychain item unreadable, the plaintext seed beside
+        it may be older than the login claude holds, so it is no evidence
+        that the profile is level with the backup.
 
         The store performs the pure write and raises on failure *before* returning,
         so ``_post_backup_write`` (the session-invalidation chokepoint) runs at
@@ -1072,11 +1077,16 @@ class ClaudeAccountSwitcher:
         try:
             from claude_swap.session import (
                 clear_session_stale,
-                read_session_credentials,
+                read_config_dir_credentials,
             )
 
             session_dir = self._session_dir(account_num, email)
-            profile = read_session_credentials(session_dir)
+            try:
+                profile = read_config_dir_credentials(
+                    str(session_dir), strict_keychain=True
+                )
+            except CredentialReadError:
+                profile = None
             if profile and oauth.credential_fingerprint(profile) == written:
                 clear_session_stale(session_dir)
                 return

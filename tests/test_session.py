@@ -2318,6 +2318,36 @@ class TestGuards:
         assert (session_dir / ".credentials.json").read_text() == ROTATED_CREDS
         assert not session_mod.is_session_stale(session_dir)
 
+    def test_backup_write_does_not_take_the_seed_of_an_unreadable_profile_as_its_login(
+        self, seeded_switcher, monkeypatch
+    ):
+        """With the profile's Keychain item unreadable, the plaintext seed
+        may be older than the login claude holds. A seed that matches the
+        written login is then no evidence that the profile is level with the
+        backup, so the stale marker stays."""
+        session_dir = session_dir_for(
+            seeded_switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
+        )
+        make_live(session_dir)
+        (session_dir / ".credentials.json").write_text(ROTATED_CREDS)
+        session_mod.mark_session_stale(session_dir)
+        monkeypatch.setattr(session_mod, "_STRICT_KEYCHAIN_RETRY_DELAY", 0)
+        store_read = macos_keychain.get_password
+        profile_item = keychain_service_name(session_dir)
+
+        def locked(service: str, account: str) -> str | None:
+            if service == profile_item:
+                raise macos_keychain.KeychainError("keychain is locked")
+            return store_read(service, account)
+
+        monkeypatch.setattr(macos_keychain, "get_password", locked)
+
+        seeded_switcher._write_account_credentials(
+            ACCOUNT_NUM, ACCOUNT_EMAIL, ROTATED_CREDS
+        )
+
+        assert session_mod.is_session_stale(session_dir)
+
     @pytest.mark.parametrize(
         "dir_still_there", [True, False],
         ids=["profile_dir_present", "profile_dir_already_gone"],
