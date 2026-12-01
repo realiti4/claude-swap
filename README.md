@@ -1,41 +1,40 @@
 <!-- README rule: say what the user can do, give a minimal example, and mention only caveats that change their decision.
      Mechanics go in docs/, rationale in the PR. When behavior changes, edit the existing text instead of appending. -->
 
-# claude-swap
+<p align="center">
+  <img src="https://raw.githubusercontent.com/realiti4/claude-swap/main/assets/banner.png" alt="claude-swap" width="760">
+</p>
 
-Multi-account switcher for Claude Code. Easily switch between multiple Claude accounts without logging out, or let it switch for you before you hit a rate limit. Track usage for every account in a live dashboard, and run accounts in parallel. Works with both the Claude Code CLI and the VS Code extension.
+<p align="center">
+  <b>claude-swap is a multi-account switcher for Claude Code.</b>
+</p>
+
+<p align="center">
+  <a href="#installation">Install</a> ·
+  <a href="#usage">Usage</a> ·
+  <a href="#automatic-switching">Auto-switch</a> ·
+  <a href="#interactive-dashboard-tui">Dashboard</a> ·
+  <a href="#menu-bar-macos">Menu bar</a> ·
+  <a href="#documentation">Docs</a>
+</p>
+
+---
+
+Easily switch between multiple Claude accounts without logging out, or let it switch for you before you hit a rate limit. Track usage for every account in a live dashboard, and run accounts in parallel. Works with both the Claude Code CLI and the VS Code extension.
 
 ## Installation
 
-### Using uv (recommended)
-
 ```bash
-uv tool install claude-swap
-```
-
-### Using pipx
-
-```bash
-pipx install claude-swap
-```
-
-### From source
-
-```bash
-git clone https://github.com/realiti4/claude-swap.git
-cd claude-swap
-uv sync
-uv run cswap help
+uv tool install claude-swap     # or: pipx install claude-swap
 ```
 
 ### Updating
 
 ```bash
-cswap upgrade          # uv/pipx installs on macOS/Linux: auto-detects and upgrades
-# or run your installer directly:
-uv tool upgrade claude-swap
-pipx upgrade claude-swap
+cswap upgrade
 ```
+
+It finds your uv or pipx install and upgrades it. On Windows it prints the command to run instead.
 
 ## Usage
 
@@ -73,10 +72,11 @@ cswap switch user@example.com
 cswap switch dev                # or by alias, once set with `cswap alias 2 dev`
 ```
 
-Not sure which one? `cswap list` is the dashboard — every account's plan, 5-hour and 7-day usage and reset times at a glance:
+Not sure which one? `cswap list` shows every account's plan, 5-hour and 7-day usage and reset times at a glance, and `cswap watch` keeps that view live in the [dashboard](#interactive-dashboard-tui):
 
 ```bash
-cswap list
+cswap list     # one-off snapshot
+cswap watch    # live view, stays open
 ```
 
 Or let claude-swap auto-pick by remaining quota — `cswap switch --strategy best` (most quota left) or `--strategy next-available` (skip rate-limited accounts).
@@ -155,18 +155,18 @@ cswap run 2 --no-share-history  # keep this account's chat history to itself
 Sessions use your normal `~/.claude` setup (settings, CLAUDE.md, skills, MCP servers, etc.) and share its chat history, so a conversation started under one account shows up in `--resume` under the others.
 
 <details>
-<summary>How it behaves — chat history, MCP servers, tokens</summary>
+<summary>Good to know — chat history, MCP servers, your default account</summary>
 
-- **Chat history.** Shared by default: every account reads and writes the history in `~/.claude`. History an account kept on its own before is merged in on its next launch, and nothing already saved is lost (a file that differs on both sides is kept aside in `history-conflicts/` in the backup directory). `cswap config set run.shareHistory false` gives each account its own history; `--no-share-history` does it for one launch.
-- **On Windows**, conversations are shared through a directory junction, which needs no special rights; the prompt-history file (`history.jsonl`) is shared only when Windows lets cswap create a symlink (Developer Mode, or an elevated terminal) and otherwise stays per-account.
-- **MCP servers.** User-scope MCP servers (`claude mcp add -s user`) are mirrored from your default profile on every launch — manage them there; changes made inside a session don't persist. Definitions are copied as-is (including inline `env`/`headers` values), but MCP OAuth logins are not — HTTP servers may ask you to authenticate once per profile via `/mcp`.
-- `--no-share` stops sharing your `~/.claude` setup (settings, skills, etc.) and removes the mirrored MCP config (profiles that never mirrored are left alone). Chat history is separate: it stays shared unless you also pass `--no-share-history`.
-- **Your default account.** Running the account that is already your default login launches plain `claude` on that login instead of a session (a second copy of the active credential would go stale). Scripts that need the isolation guaranteed can pass `--require-session`, which refuses instead — both there and when no account is named and the directory maps to none, the other way `cswap run` reaches the default login. When that login holds no usable token any more (missing, or emptied by Claude Code after a failed refresh), the account launches in its session profile from its stored login instead, since plain `claude` would only stop at "Not logged in".
-- **Tokens.** A session refreshes its own copy of the account's token; once it exits, the credential it rotated is captured back into the account's stored backup before a switch, swap, move, or usage check uses it. While the session is still running, `cswap switch` refuses to move the default login onto its account if the stored backup has already fallen behind (activating it could only fail) — exit the session first, or pick another account.
-- **Usage.** While a session runs, its account's usage is read with the session's own credential, which cswap never refreshes. A read the server refuses shows as token expired, and isn't retried, until the session renews the credential on its next call.
-- **Scripting.** cswap writes its own launch notices to stderr, so stdout carries only what claude prints: `cswap run 2 -- -p "…" --output-format json | jq` works.
+- **Chat history** is shared by default. `--no-share-history` keeps an account's history to itself for one launch, `cswap config set run.shareHistory false` for every launch.
+- **MCP servers.** User-scope servers (`claude mcp add -s user`) are copied from your default profile on every launch, so manage them there. HTTP servers may ask you to authenticate once per account via `/mcp`.
+- `--no-share` launches without your `~/.claude` setup (settings, skills, MCP servers). Chat history is a separate choice.
+- **Your default account.** Running the account that is already your default login starts plain `claude` on that login instead of a session. `--require-session` refuses instead, for scripts that need the isolation.
+- **Scripting.** cswap's own notices go to stderr, so `cswap run 2 -- -p "…" --output-format json | jq` works.
+- API-key accounts can't be run in session mode.
 
 </details>
+
+The exact rules (what is shared and how, Windows, tokens, what waits for a running session) are in [docs/session-mode.md](https://github.com/realiti4/claude-swap/blob/main/docs/session-mode.md).
 
 <details>
 <summary>Map accounts to directories — auto-pick per repo</summary>
@@ -183,7 +183,7 @@ cd ~/work/client-app/src
 cswap run                       # → account 2, session mode
 ```
 
-Subfolders inherit the nearest mapped ancestor. In an unmapped directory, `cswap run` just launches plain `claude` with your default login. Mappings are per-machine (not part of `cswap export`) and are cleaned up when their account is removed.
+Subfolders inherit the nearest mapped ancestor. In an unmapped directory, `cswap run` just launches plain `claude` with your default login (with `--require-session` it refuses instead). Mappings are per-machine (not part of `cswap export`) and are cleaned up when their account is removed.
 
 </details>
 
@@ -245,7 +245,7 @@ The original flag spellings (`cswap --switch`, `cswap --list`, ...) keep working
 ## Tips
 
 - **Do you need to restart after switching?** Usually not. On **Linux and Windows**, credentials are stored in a file and Claude Code re-reads them whenever that file changes, so the new account takes effect on your next message — no restart needed. On **macOS**, credentials live in the Keychain, which Claude Code caches for about 30 seconds; a running session picks up the switch once that cache expires. Restart Claude Code (or close and reopen the VS Code extension tab) only if you want the change to apply instantly.
-- **Continuing sessions after switching:** You can keep using the same Claude Code session after switching — run `cswap switch` in any terminal and carry on. If you'd prefer a clean start, close and reopen Claude Code (or the VS Code extension tab) and use `--resume` to pick your previous session. Either way, the first message on the new account may use extra usage as its conversation cache rebuilds.
+- **Continuing sessions after switching:** You can keep using the same Claude Code session after switching — run `cswap switch` in any terminal and carry on. If you'd prefer a clean start, close and reopen Claude Code (or the VS Code extension tab) and use `--resume` to pick your previous session. Either way, the first message on the new account may use more tokens as the conversation cache rebuilds. Your conversation stays available when you switch accounts. If the accounts belong to different organizations, [some models](https://platform.claude.com/docs/en/build-with-claude/preserved-thinking#account-bound-thinking) may need to work through earlier steps again because they can't reuse the original account's thinking. This applies between separate personal plans too, since each is its own organization.
 
 ## How it works
 
@@ -432,6 +432,7 @@ cswap add-token --email user@example.com     # optional label override
 ## Documentation
 
 - [docs/auto-switch.md](https://github.com/realiti4/claude-swap/blob/main/docs/auto-switch.md) — the exact auto-switch rules: hysteresis margins, landing rules, per-account thresholds and tiers, polling cadence. Read it to find out why it did or didn't switch.
+- [docs/session-mode.md](https://github.com/realiti4/claude-swap/blob/main/docs/session-mode.md) — how `cswap run` works: session profiles, what is shared from `~/.claude`, chat history, MCP servers, tokens, and what waits for a running session. Read it when a session behaves differently from your normal Claude Code.
 - [docs/json-output.md](https://github.com/realiti4/claude-swap/blob/main/docs/json-output.md) — every field in `--json` output, including the optional ones. Read it before writing a script against `cswap list --json` or `cswap auto --json`.
 - [docs/menubar.md](https://github.com/realiti4/claude-swap/blob/main/docs/menubar.md) — how the macOS menu bar runs under launchd: start at login, the wrapper app in `/Applications`, file locations, upgrades, the Login Items switch. Read it when the icon is missing or the service misbehaves.
 
@@ -457,6 +458,10 @@ pipx uninstall claude-swap
 
 - Python 3.12+
 - Claude Code installed and logged in
+
+## Contributing
+
+[CONTRIBUTING.md](https://github.com/realiti4/claude-swap/blob/main/CONTRIBUTING.md) covers running from source, debugging, the tests and what a pull request should look like.
 
 ## License
 

@@ -63,6 +63,10 @@ def _subprocess_env(**extra: str) -> dict[str, str]:
     for var in ("CLAUDE_CONFIG_DIR", "XDG_DATA_HOME"):
         if var not in extra:
             env.pop(var, None)
+    # PYTHON_COLORS=1 makes Python 3.14's argparse colour the child's help
+    # output even though it is a pipe.
+    if "PYTHON_COLORS" not in extra:
+        env.pop("PYTHON_COLORS", None)
     # A child is outside conftest.py's in-process socket guard, and `cli.main`
     # reaches `check_for_update` -> `urlopen(PYPI_URL)` on most invocations.
     # Route it through a dead loopback proxy that no_proxy can't bypass.
@@ -88,6 +92,11 @@ class TestCLI:
         )
         assert result.returncode == 0
         assert __version__ in result.stdout
+
+    def test_subprocess_env_drops_python_colors(self, monkeypatch):
+        monkeypatch.setenv("PYTHON_COLORS", "1")
+        assert "PYTHON_COLORS" not in _subprocess_env()
+        assert _subprocess_env(PYTHON_COLORS="0")["PYTHON_COLORS"] == "0"
 
     def test_help_flag(self):
         """Test --help flag."""
@@ -2673,41 +2682,6 @@ class TestRunAutoResolve:
         assert captured.out == ""
         assert "No account mapped" in captured.err
 
-    @pytest.mark.parametrize("mapping", [None, "ghost@co.com"])
-    def test_require_session_refuses_the_default_login_fallback(
-        self, tmp_path, monkeypatch, capsys, mapping
-    ):
-        """`exec_default` runs plain claude on the default login with no
-        session profile and no auth-override scrubbing -- the one outcome
-        `--require-session` exists to refuse. Both fallbacks reach it: an
-        unmapped directory, and a mapping whose account is gone.
-
-        A script passing the flag cannot see either coming, so falling
-        through returned exit 0 having launched exactly what was forbidden.
-        """
-        repo = tmp_path / "repo"
-        repo.mkdir()
-        backup = tmp_path / "backup"
-        backup.mkdir()
-        if mapping is not None:
-            from claude_swap.mappings import MappingStore
-
-            MappingStore(backup).set(repo, mapping, "")
-        calls = []
-        monkeypatch.chdir(repo)
-        with patch("claude_swap.session.SessionManager", self._fake_manager(calls)), \
-             patch("claude_swap.cli.ClaudeAccountSwitcher",
-                   return_value=self._fake_switcher(
-                       backup, {"accounts": {}, "sequence": []})), \
-             patch("os.geteuid", return_value=1000, create=True), \
-             patch.object(sys, "argv",
-                          ["claude-swap", "run", "--require-session"]):
-            with pytest.raises(SystemExit) as exc:
-                cli.main()
-        assert exc.value.code == 1
-        assert calls == [], calls
-        assert "--require-session" in capsys.readouterr().err
-
     def test_removed_account_falls_back_with_warning(self, tmp_path, monkeypatch, capsys):
         from claude_swap.mappings import MappingStore
 
@@ -2728,6 +2702,83 @@ class TestRunAutoResolve:
         captured = capsys.readouterr()
         assert captured.out == ""
         assert "no longer exists" in captured.err
+
+    def test_require_session_refuses_unmapped_dir(self, tmp_path, monkeypatch, capsys):
+        """Plain claude on the default login is what --require-session refuses."""
+        backup = tmp_path / "backup"
+        backup.mkdir()
+        scratch = tmp_path / "scratch"
+        scratch.mkdir()
+        calls = []
+        monkeypatch.chdir(scratch)
+        with patch("claude_swap.session.SessionManager", self._fake_manager(calls)), \
+             patch("claude_swap.cli.ClaudeAccountSwitcher",
+                   return_value=self._fake_switcher(backup, {"accounts": {}, "sequence": []})), \
+             patch("os.geteuid", return_value=1000, create=True), \
+             patch.object(sys, "argv", ["claude-swap", "run", "--require-session"]):
+            with pytest.raises(SystemExit) as exc:
+                cli.main()
+        assert exc.value.code == 1
+        assert calls == []
+        captured = capsys.readouterr()
+        assert captured.out == ""
+        assert "Error: No account is mapped" in captured.err
+        assert "--require-session" in captured.err
+        assert "Pass an account" in captured.err
+        assert "cswap map" in captured.err
+        assert "launching the default account" not in captured.err
+
+    def test_require_session_refuses_removed_account(self, tmp_path, monkeypatch, capsys):
+        from claude_swap.mappings import MappingStore
+
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        backup = tmp_path / "backup"
+        backup.mkdir()
+        MappingStore(backup).set(repo, "ghost@co.com", "")
+        calls = []
+        monkeypatch.chdir(repo)
+        with patch("claude_swap.session.SessionManager", self._fake_manager(calls)), \
+             patch("claude_swap.cli.ClaudeAccountSwitcher",
+                   return_value=self._fake_switcher(backup, {"accounts": {}, "sequence": []})), \
+             patch("os.geteuid", return_value=1000, create=True), \
+             patch.object(sys, "argv", ["claude-swap", "run", "--require-session"]):
+            with pytest.raises(SystemExit) as exc:
+                cli.main()
+        assert exc.value.code == 1
+        assert calls == []
+        captured = capsys.readouterr()
+        assert captured.out == ""
+        assert "Error: Mapped account ghost@co.com no longer exists" in captured.err
+        assert "--require-session" in captured.err
+        assert "Pass an account" in captured.err
+        assert "cswap map" in captured.err
+        assert "launching the default account" not in captured.err
+
+    def test_require_session_still_runs_a_mapped_dir(self, tmp_path, monkeypatch):
+        """A directory that resolves leaves the flag to SessionManager.run."""
+        from claude_swap.mappings import MappingStore
+
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        backup = tmp_path / "backup"
+        backup.mkdir()
+        MappingStore(backup).set(repo, "work@co.com", "")
+        seq = {
+            "accounts": {"2": {"email": "work@co.com", "organizationUuid": "",
+                                "organizationName": ""}},
+            "sequence": [2],
+        }
+        calls = []
+        monkeypatch.chdir(repo)
+        with patch("claude_swap.session.SessionManager", self._fake_manager(calls)), \
+             patch("claude_swap.cli.ClaudeAccountSwitcher",
+                   return_value=self._fake_switcher(backup, seq)), \
+             patch("os.geteuid", return_value=1000, create=True), \
+             patch.object(sys, "argv", ["claude-swap", "run", "--require-session"]):
+            cli.main()
+        assert ("run", "2", [], True, None) in calls
+        assert not any(call[0] == "exec_default" for call in calls)
 
     def test_explicit_account_still_runs(self, tmp_path, monkeypatch):
         """An explicit account argument bypasses mapping resolution."""
