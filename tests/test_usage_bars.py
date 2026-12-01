@@ -18,15 +18,16 @@ from claude_swap.usage_bars import (
 )
 
 
-def test_named_palettes_match_the_textual_themes():
+def test_light_palette_matches_the_light_theme():
+    light = Palette.from_theme(CSWAP_LIGHT)
+    assert (light.accent, light.sev_ok, light.sev_warn, light.sev_crit, light.track) == (
+        Palette.LIGHT.accent,
+        Palette.LIGHT.sev_ok,
+        Palette.LIGHT.sev_warn,
+        Palette.LIGHT.sev_crit,
+        Palette.LIGHT.track,
+    )
     assert Palette.from_theme(CSWAP_DARK) == Palette.DARK
-    assert Palette.from_theme(CSWAP_LIGHT) == Palette.LIGHT
-
-
-def test_for_theme_name_falls_back_to_dark():
-    assert Palette.for_theme_name("light") is Palette.LIGHT
-    assert Palette.for_theme_name("dark") is Palette.DARK
-    assert Palette.for_theme_name("auto") is Palette.DARK
 
 
 def test_bar_fill_half_cell_and_track():

@@ -16,7 +16,6 @@ from the console's features on Windows.
 
 from __future__ import annotations
 
-import dataclasses
 import io
 import shutil
 from collections.abc import Iterable
@@ -37,10 +36,6 @@ from claude_swap.usage_bars import (
     switch_line,
 )
 from claude_swap.usage_rows import UsageRow, pct_text
-
-# Columns after the bar of a usual row, for a layout not fitted to its rows:
-# " 38%   resets Dec 17 03:59  in 6d 23h".
-_DEFAULT_TAIL = 4 + 3 + 7 + 12 + 2 + 3 + 7
 
 # How close a reset must be before its countdown reads as relief in sight
 # (``countdown_style``): an hour for the 5h window, a day for the others.
@@ -69,17 +64,16 @@ _COLOR_SYSTEM = "auto"
 class BarLayout:
     """What the bar rows of one view need: the palette, the terminal width,
     the columns before each row's tree glyph, the auto-switch lines, and the
-    widest label and widest tail (everything after the bar) of the rows the
-    view shows (``fitted``), so every account's bars share one column and
-    one width."""
+    widest label and widest tail (everything after the bar) of all the rows
+    the view shows, so every account's bars share one column and one width."""
 
     palette: Palette
     columns: int
     indent: int
     threshold: float | None
     weekly_threshold: float | None
-    label_width: int = 5
-    tail_width: int = _DEFAULT_TAIL
+    label_width: int
+    tail_width: int
 
     @property
     def bar_width(self) -> int:
@@ -89,31 +83,31 @@ class BarLayout:
         room = self.columns - self.indent - 2 - (self.label_width + 1) - 1 - 1 - self.tail_width
         return max(BAR_MIN, min(BAR_MAX, room))
 
-    def fitted(self, labels: Iterable[str], tails: Iterable[int]) -> BarLayout:
-        """This layout fitted to the rows a view shows: their labels and the
-        widths of their tails (``tail_width``)."""
-        return dataclasses.replace(
-            self,
-            label_width=max((len(label) for label in labels), default=self.label_width),
-            tail_width=max(tails, default=self.tail_width),
-        )
-
 
 def make_layout(
-    indent: int, threshold: float | None, weekly_threshold: float | None
+    indent: int,
+    threshold: float | None,
+    weekly_threshold: float | None,
+    labels: Iterable[str],
+    tails: Iterable[int],
 ) -> BarLayout:
-    """A ``BarLayout`` for the current terminal and CLI theme, with
-    ``Palette.BASIC`` on a terminal of 16 colours."""
+    """A ``BarLayout`` for the current terminal and CLI theme, fitted to the
+    labels and tail widths (``tail_width``) of the rows the view shows.
+    A terminal of 16 colours gets ``Palette.BASIC``."""
     if _get_console().color_system == "standard":
         palette = Palette.BASIC
+    elif printer.current_theme() == "light":
+        palette = Palette.LIGHT
     else:
-        palette = Palette.for_theme_name(printer.current_theme())
+        palette = Palette.DARK
     return BarLayout(
         palette=palette,
         columns=shutil.get_terminal_size((100, 24)).columns,
         indent=indent,
         threshold=threshold,
         weekly_threshold=weekly_threshold,
+        label_width=max((len(label) for label in labels), default=0),
+        tail_width=max(tails, default=0),
     )
 
 
@@ -256,34 +250,31 @@ def plan_style(plan: dict, palette: Palette) -> str:
     return palette.muted
 
 
-@dataclass(frozen=True)
-class HeaderParts:
-    """The facts an account header shows."""
-
-    num: int | str
-    email: str
-    alias: str | None
-    tag: str | None
-    active: bool
-    disabled: bool
-    plan_record: dict | None
-    plan_age: str | None
-
-
-def account_header(parts: HeaderParts, palette: Palette) -> Text:
+def account_header(
+    palette: Palette,
+    num: int | str,
+    email: str,
+    *,
+    alias: str | None,
+    tag: str | None,
+    active: bool,
+    disabled: bool,
+    plan: dict | None,
+    plan_age: str | None,
+) -> Text:
     """`` 1  mujo  mujo@example.com  [Org]   ACTIVE   · Ultra``: the number
     dim, the alias bold in the accent, the email muted (bold when there is
     no alias), the ACTIVE badge on the accent (``[ACTIVE]`` without colour)."""
     text = Text()
-    text.append(f"{parts.num:>3}  ", style="dim")
-    if parts.alias:
-        text.append(parts.alias, style=f"bold {palette.accent}")
-        text.append(f"  {parts.email}", style=palette.muted)
+    text.append(f"{num:>3}  ", style="dim")
+    if alias:
+        text.append(alias, style=f"bold {palette.accent}")
+        text.append(f"  {email}", style=palette.muted)
     else:
-        text.append(parts.email, style="bold")
-    if parts.tag:
-        text.append(f"  [{parts.tag}]", style="dim")
-    if parts.active:
+        text.append(email, style="bold")
+    if tag:
+        text.append(f"  [{tag}]", style="dim")
+    if active:
         text.append("  ")
         if printer.colors_enabled():
             text.append(
@@ -291,16 +282,13 @@ def account_header(parts: HeaderParts, palette: Palette) -> Text:
             )
         else:
             text.append("[ACTIVE]")
-    if parts.disabled:
+    if disabled:
         text.append("  (disabled)", style=palette.muted)
-    if parts.plan_record:
-        plan = parts.plan_record["plan"]
+    if plan:
         text.append("  · ", style=palette.muted)
-        text.append(
-            subscription.plan_label(plan) or "", style=plan_style(plan, palette)
-        )
-        if parts.plan_age:
-            text.append(f" ({parts.plan_age})", style="dim")
+        text.append(subscription.plan_label(plan) or "", style=plan_style(plan, palette))
+        if plan_age:
+            text.append(f" ({plan_age})", style="dim")
     return text
 
 

@@ -483,7 +483,7 @@ def _bar_row_widths(
     entry: UsageEntry, login_expires_at: float | None
 ) -> tuple[list[str], list[int]]:
     """Labels and tail widths of the bar rows ``_bar_entry_lines`` draws for
-    one entry, for ``BarLayout.fitted``. A sentinel or a missing measurement
+    one entry, for ``list_view.make_layout``. A sentinel or a missing measurement
     draws no bar row."""
     from claude_swap import list_view
 
@@ -6962,8 +6962,23 @@ class ClaudeAccountSwitcher:
             disabled = self._disabled_from_data(seq_data, str(num))
             plan = plans.get(str(num))
             if layout is not None:
-                tag_text = self._tag_text(tag_mode, emails, email, org_name, org_uuid)
-                print(self._bar_header(layout, num, email, alias, tag_text, is_active, disabled, plan))
+                from claude_swap import list_view
+
+                plan_age = None
+                if plan and self._usage_store.clock() - plan["fetchedAt"] >= 2 * subscription.PLAN_TTL_S:
+                    plan_age = format_age(int(plan["fetchedAt"] * 1000))
+                header = list_view.account_header(
+                    layout.palette,
+                    num,
+                    email,
+                    alias=alias,
+                    tag=self._tag_text(tag_mode, emails, email, org_name, org_uuid),
+                    active=is_active,
+                    disabled=disabled,
+                    plan=plan["plan"] if plan else None,
+                    plan_age=plan_age,
+                )
+                print(list_view.to_ansi(header))
             else:
                 tag = self._tag_suffix(tag_mode, emails, email, org_name, org_uuid)
                 label = f"{accent(alias)} ({email})" if alias else email
@@ -7060,36 +7075,7 @@ class ClaudeAccountSwitcher:
             block_labels, block_tails = _bar_row_widths(entry, login_expires_at)
             labels.extend(block_labels)
             tails.extend(block_tails)
-        return list_view.make_layout(indent, threshold, weekly_threshold).fitted(labels, tails)
-
-    def _bar_header(
-        self,
-        layout: BarLayout,
-        num: int | str,
-        email: str,
-        alias: str | None,
-        tag: str | None,
-        is_active: bool,
-        disabled: bool,
-        plan: dict | None,
-    ) -> str:
-        """An account's header line in the bar layout (``list_view.account_header``)."""
-        from claude_swap import list_view
-
-        plan_age = None
-        if plan and self._usage_store.clock() - plan["fetchedAt"] >= 2 * subscription.PLAN_TTL_S:
-            plan_age = format_age(int(plan["fetchedAt"] * 1000))
-        parts = list_view.HeaderParts(
-            num=num,
-            email=email,
-            alias=alias,
-            tag=tag,
-            active=is_active,
-            disabled=disabled,
-            plan_record=plan,
-            plan_age=plan_age,
-        )
-        return list_view.to_ansi(list_view.account_header(parts, layout.palette))
+        return list_view.make_layout(indent, threshold, weekly_threshold, labels, tails)
 
     def _active_account_usage(
         self, account_num: str, current_email: str, org_uuid: str

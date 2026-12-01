@@ -1,10 +1,8 @@
 """Console output formatting for Claude Swap.
 
-Provides terminal styling with one warm accent colour, dim secondary text,
-and bold for structure, plus yellow and red for warnings and errors. The
-usage bars of ``cswap list`` and ``cswap status`` add the severity colours
-of ``usage_bars`` on top (``list_view``), gated by the same
-``colors_enabled``. Falls back to plain text when colours aren't supported.
+Provides subtle, modern terminal styling with a single warm accent color,
+dim secondary text, and bold for structure. Inspired by Claude Code's
+restrained aesthetic. Falls back to plain text when colors aren't supported.
 """
 
 from __future__ import annotations

@@ -88,6 +88,7 @@ class Palette:
     sev_warn: str
     sev_crit: str
     track: str
+    # Only the CLI bar layout (``list_view``) paints these.
     background: str = BACKGROUND
     info: str = INFO
     violet: str = VIOLET
@@ -106,13 +107,7 @@ class Palette:
         return self.sev_ok
 
     @classmethod
-    def for_theme_name(cls, name: str) -> Palette:
-        """``Palette.LIGHT`` for ``"light"``, else ``Palette.DARK``."""
-        return cls.LIGHT if name == "light" else cls.DARK
-
-    @classmethod
     def from_theme(cls, theme: Theme) -> Palette:
-        base = cls.DARK if theme.dark else cls.LIGHT
         return cls(
             accent=theme.primary,
             foreground=theme.foreground,
@@ -121,9 +116,6 @@ class Palette:
             sev_warn=theme.warning,
             sev_crit=theme.error,
             track=theme.variables.get("track", TRACK),
-            background=theme.background or base.background,
-            info=base.info,
-            violet=base.violet,
         )
 
 

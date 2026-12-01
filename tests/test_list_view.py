@@ -60,6 +60,8 @@ def _layout(**kwargs) -> list_view.BarLayout:
         "indent": 5,
         "threshold": 90.0,
         "weekly_threshold": None,
+        "label_width": 5,
+        "tail_width": 38,
     }
     base.update(kwargs)
     return list_view.BarLayout(**base)
@@ -85,18 +87,14 @@ class TestBarWidth:
         assert _layout(columns=50).bar_width == BAR_MIN
 
     def test_bar_shrinks_before_the_tail_wraps(self):
-        layout = _layout(columns=80).fitted(["Fable"], [44])
+        layout = _layout(columns=80, tail_width=44)
         line = 5 + 2 + len("Fable:") + 1 + layout.bar_width + 1 + 44
         assert BAR_MIN < layout.bar_width < BAR_MAX
         assert line == 80
 
-    def test_fitted_takes_the_widest_label_and_tail(self):
-        layout = _layout().fitted(["5h", "Fable", "7d"], [30, 52, 41])
+    def test_layout_takes_the_widest_label_and_tail(self):
+        layout = list_view.make_layout(5, 90.0, None, ["5h", "Fable", "7d"], [30, 52, 41])
         assert (layout.label_width, layout.tail_width) == (5, 52)
-
-    def test_fitted_without_rows_keeps_the_defaults(self):
-        base = _layout()
-        assert base.fitted([], []) == base
 
     def test_row_widths_count_the_age_suffix_and_login_row(self):
         now = time.time()
@@ -118,7 +116,7 @@ class TestBarWidth:
 class TestRows:
     def test_all_rows_of_a_view_share_the_bar_column(self):
         printer._colors_enabled = False
-        layout = _layout().fitted(["5h", "7d", "Fable"], [40, 40, 40])
+        layout = _layout(tail_width=40)
         short = _usage_entry_lines(
             UsageEntry(last_good=_measured(), fetched_at=time.time()), None, 1, layout
         )
@@ -223,19 +221,16 @@ class TestCountdownStyle:
 
 def _header(**kwargs) -> str:
     parts = {
-        "num": 1,
-        "email": "alice@example.com",
         "alias": "work",
         "tag": "Example Corp",
         "active": True,
         "disabled": False,
-        "plan_record": None,
+        "plan": None,
         "plan_age": None,
     }
     parts.update(kwargs)
-    return list_view.to_ansi(
-        list_view.account_header(list_view.HeaderParts(**parts), Palette.DARK)
-    )
+    header = list_view.account_header(Palette.DARK, 1, "alice@example.com", **parts)
+    return list_view.to_ansi(header)
 
 
 class TestHeader:
@@ -317,7 +312,7 @@ class TestTerminal:
     def test_light_theme_uses_the_light_palette(self):
         printer.set_theme("light")
         try:
-            layout = list_view.make_layout(5, 90.0, None)
+            layout = list_view.make_layout(5, 90.0, None, ["5h", "7d"], [38])
         finally:
             printer.set_theme("dark")
         assert layout.palette == Palette.LIGHT
@@ -333,7 +328,7 @@ class TestTerminal:
 
     def test_sixteen_colour_terminal_gets_named_colours(self, monkeypatch):
         monkeypatch.setattr(list_view, "_COLOR_SYSTEM", "standard")
-        layout = list_view.make_layout(5, 90.0, None)
+        layout = list_view.make_layout(5, 90.0, None, ["5h", "7d"], [38])
         assert layout.palette == Palette.BASIC
         printer._colors_enabled = True
         (five, _seven) = _usage_entry_lines(
