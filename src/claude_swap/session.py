@@ -45,6 +45,16 @@ Junctions are not symlinks to the stdlib: ``is_symlink()`` is False for one,
 link cswap made" is therefore ``fsutil.is_link``, and the merge walks a
 profile's history with its own eyes (``_history_tree``).
 
+One launch, one account: a slot number names whichever account holds the
+slot when it is read, and ``cswap swap`` and ``cswap move`` renumber slots.
+``run`` therefore settles on one ``(email, organizationUuid)`` pair, its
+caller's or its own first resolution, and every later read of the slot is
+compared with it: ``setup_session``'s resolution, the slot before a profile
+is reused, and the slot under the bootstrap lock before a profile is seeded.
+Another account under the identifier, or none, stops the launch with a
+message to retry. The lock is released before the exec, so a renumbering
+that starts after the last comparison is not seen.
+
 This module must not import ``switcher`` (switcher imports us for the
 session-aware guards); it receives a ``ClaudeAccountSwitcher`` instance.
 """
@@ -67,6 +77,7 @@ from typing import TYPE_CHECKING, NoReturn
 from claude_swap import macos_keychain, spawn
 from claude_swap.claude_locks import proper_lockfile
 from claude_swap.exceptions import (
+    AccountNotFoundError,
     ClaudeCodeLockTimeout,
     CredentialReadError,
     LockError,
@@ -138,10 +149,10 @@ SHARE_MANIFEST = ".cswap-shared.json"
 # session, not a duplicate.
 QUARANTINE_DIRNAME = "history-conflicts"
 
-# Deferred-invalidation marker: backup credentials changed while a session was
-# live (we never pull credentials out from under a running claude), so the
-# profile must be re-bootstrapped on the next non-live `cswap run` even if it
-# still passes the local reuse check.
+# Deferred-invalidation marker: the backup moved to a login the profile does
+# not hold while a session was live (we never pull credentials out from under
+# a running claude), so the profile must be re-bootstrapped on the next
+# non-live `cswap run` even if it still passes the local reuse check.
 STALE_MARKER = ".cswap-stale-credentials"
 
 # The user-scope MCP key mirrored from the default profile's .claude.json.
@@ -828,6 +839,7 @@ class SessionManager:
         share: bool = True,
         share_history: bool | None = None,
         require_session: bool = False,
+        expected_identity: tuple[str, str] | None = None,
     ) -> NoReturn:
         """Launch Claude Code as the given account in the current terminal.
 
@@ -840,6 +852,13 @@ class SessionManager:
         terminal to one account per session needs the isolation guaranteed,
         and a session on the default login is the one thing an account
         switch can later pull out from under it.
+
+        ``expected_identity`` is the ``(email, organizationUuid)`` a caller
+        already settled on before it turned the account into ``identifier``,
+        as the directory mapping does. The launch is for that account, or
+        without it for the account ``identifier`` resolves to first. When a
+        later read finds another account under ``identifier``, or none,
+        nothing is launched and a ``SessionError`` says to retry.
 
         Notices on the way are printed plainly. `cswap run` sends them to
         stderr, because stdout is claude's (``cli._run_launch``).
@@ -857,7 +876,12 @@ class SessionManager:
         requested_history = share_history
         share_history = self._resolve_share_history(requested_history)
 
-        account_num, email, org_uuid = self.switcher.resolve_account(identifier)
+        account_num, email, org_uuid = self._resolve_expecting(
+            identifier, expected_identity
+        )
+        # The guards and the fast path below judge this account, so it is the
+        # one setup_session has to find under ``identifier`` as well.
+        identity = (email, org_uuid)
         # Guard before the same-account direct-launch fast path below (which
         # _exec's claude and never returns) — and before setup_session.
         self._ensure_not_api_key(account_num, email)
@@ -939,7 +963,7 @@ class SessionManager:
             )
 
         session_dir, account_num, email = self.setup_session(
-            identifier, share, requested_history
+            identifier, share, requested_history, expected_identity=identity
         )
 
         # RECORDED, not just printed. The blank erases this line too, and the
@@ -1116,18 +1140,77 @@ class SessionManager:
                 "Use 'cswap --switch-to' to make it your default login instead."
             )
 
+    @staticmethod
+    def _account_changed_error(identifier: str, email: str) -> SessionError:
+        """The refusal to launch another account than the launch settled on."""
+        where = f"slot {identifier}" if identifier.isdigit() else f"'{identifier}'"
+        return SessionError(
+            f"The account this launch settled on ({email}) is not what "
+            f"{where} names now. The accounts changed while the launch was "
+            "being prepared, for example by `cswap swap` or `cswap move` in "
+            "another terminal. Nothing was launched. Check `cswap list`, "
+            "then run the command again."
+        )
+
+    def _resolve_expecting(
+        self, identifier: str, expected_identity: tuple[str, str] | None
+    ) -> tuple[str, str, str]:
+        """Resolve ``identifier`` and hold the answer against the account the
+        launch settled on. Returns what ``switcher.resolve_account`` does.
+
+        With no ``expected_identity`` this is ``switcher.resolve_account``,
+        errors included: nothing is settled yet, and an identifier that names
+        no account is the user's to correct.
+
+        With one, ``identifier`` named that account a moment ago. Another
+        account under it, or none, means the slots changed in between, and
+        the ``SessionError`` says to retry. ``expected_identity`` is
+        ``(email, organizationUuid)``, and both are compared exactly: an
+        empty organisation is the personal account, which can share its
+        email with an organisation account of the same person.
+
+        Takes no lock itself. `cswap swap` and `cswap move` renumber slots
+        under ``switcher.lock_file``, so for a caller that holds that lock
+        neither of them changes the answer before the release.
+        """
+        try:
+            account_num, email, org_uuid = self.switcher.resolve_account(identifier)
+        except AccountNotFoundError:
+            if expected_identity is None:
+                raise
+            raise self._account_changed_error(
+                identifier, expected_identity[0]
+            ) from None
+        if expected_identity is not None and (email, org_uuid) != expected_identity:
+            raise self._account_changed_error(account_num, expected_identity[0])
+        return account_num, email, org_uuid
+
     # -- bootstrap -------------------------------------------------------
 
     def setup_session(
-        self, identifier: str, share: bool, share_history: bool | None = None
+        self,
+        identifier: str,
+        share: bool,
+        share_history: bool | None = None,
+        expected_identity: tuple[str, str] | None = None,
     ) -> tuple[Path, str, str]:
         """Ensure a valid session profile exists; returns (dir, num, email).
 
         ``share_history`` is read like ``run``'s: ``None`` means
         ``run.shareHistory`` decides.
+
+        ``expected_identity`` is the ``(email, organizationUuid)`` the caller
+        resolved ``identifier`` to. When ``identifier`` names another account
+        by now, or none, nothing is set up and a ``SessionError`` says to
+        retry. With or without it, the slot is read again before a profile
+        is reused and, under the lock, before one is seeded, because the
+        profile path and the backup are both keyed by the slot number.
         """
         share_history = self._resolve_share_history(share_history)
-        account_num, email, org_uuid = self.switcher.resolve_account(identifier)
+        account_num, email, org_uuid = self._resolve_expecting(
+            identifier, expected_identity
+        )
+        identity = (email, org_uuid)
         # Defense-in-depth: also guard here (run() guards before its fast path).
         self._ensure_not_api_key(account_num, email)
         session_dir = session_dir_for(self.switcher.backup_dir, account_num, email)
@@ -1156,6 +1239,14 @@ class SessionManager:
 
         # Cheap reuse check without the lock: most launches hit this.
         if not stale and self._is_session_valid(session_dir, email, org_uuid):
+            # The probe compares the organisation only when both sides have
+            # one, so it passes a profile of the same email's other account,
+            # which is what a swap of the two leaves at this path: a moved
+            # profile that is level with its backup stays signed in
+            # (``_write_account_credentials``). So the slot is read again.
+            # Without the lock: this sees a swap that has committed, not one
+            # that has moved the profiles and not yet written sequence.json.
+            self._resolve_expecting(account_num, identity)
             self._sync_sharing(session_dir, share, share_history)
             return session_dir, account_num, email
 
@@ -1239,6 +1330,12 @@ class SessionManager:
                 )
 
         with FileLock(self.switcher.lock_file, timeout=_BOOTSTRAP_LOCK_TIMEOUT):
+            # Swap and move renumber slots under this lock, and the backup
+            # _bootstrap reads is keyed by slot and email. Once the slot is
+            # seen to hold the resolved account here, neither of them can
+            # put another account's credential under that key before the
+            # release.
+            self._resolve_expecting(account_num, identity)
             # Re-evaluate the marker under the lock, then re-check validity:
             # another `cswap run` may have bootstrapped while we waited.
             if is_session_stale(session_dir) and profile_is_quiescent(session_dir):

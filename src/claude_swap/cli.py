@@ -245,14 +245,18 @@ def _run_launch(args: argparse.Namespace, tail: list[str]) -> None:
             return  # only reachable in tests where exec/exit is mocked
 
         # No account given: resolve from the current directory's mapping.
-        slot, email = switcher.slot_for_directory(os.getcwd())
-        if slot is not None:
+        # The mapping names an account and the slot is only where that
+        # account sat a moment ago, so the identity goes along: run refuses
+        # to launch when the slot holds another account by then.
+        slot, email, org_uuid = switcher.account_for_directory(os.getcwd())
+        if slot is not None and email is not None:
             manager.run(
                 slot,
                 tail,
                 share=not args.no_share,
                 share_history=args.share_history,
                 require_session=args.require_session,
+                expected_identity=(email, org_uuid),
             )
             return  # only reachable in tests
         if args.require_session:
