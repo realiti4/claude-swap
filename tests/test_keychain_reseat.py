@@ -21,7 +21,7 @@ from tests.test_autoswitch import EngineHarness
 
 EMAIL = "a@example.com"
 KEY = (credentials.CLAUDE_CODE_KEYCHAIN_SERVICE, macos_keychain.keychain_account_name())
-IDS = {"accountUuid": "11111111-aaaa", "organizationUuid": "22222222-bbbb"}
+IDS = {"accountUuid": "uuid-1", "organizationUuid": "22222222-bbbb"}
 FUTURE_MS = 99999999999000
 
 

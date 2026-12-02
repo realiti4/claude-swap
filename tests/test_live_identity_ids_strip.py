@@ -17,7 +17,7 @@ from claude_swap.models import Platform
 from claude_swap.switcher import ClaudeAccountSwitcher
 
 EMAIL = "a@example.com"
-IDS = {"accountUuid": "11111111-aaaa", "organizationUuid": "22222222-bbbb"}
+IDS = {"accountUuid": "uuid-1", "organizationUuid": "22222222-bbbb"}
 
 
 def _login(access="sk-a", **extra):
@@ -56,6 +56,20 @@ def test_a_pass_that_reads_stamped_ids_drops_them_from_the_live_store(temp_home:
     assert json.loads(live.read_text(encoding="utf-8")) == want
     assert json.loads(row[5]) == want, "the rest of the pass must run on the stripped bytes"
     assert not (temp_home / ".claude" / ".storage-write.lock").exists()
+
+
+def test_a_login_whose_ids_no_slot_records_has_no_active_slot_and_keeps_its_ids(temp_home: Path):
+    # An unmanaged login is "no active slot": nothing is stripped, nothing is backed up.
+    foreign = _login(accountUuid="99999999-zzzz", organizationUuid="22222222-bbbb")
+    s, live = _active_switcher(temp_home, foreign)
+    before = live.read_text(encoding="utf-8")
+
+    rows = s._build_accounts_info()
+
+    assert s._active_slot(s._get_sequence_data(), (EMAIL, ""), cached=False)[0] is None
+    assert [row[4] for row in rows] == [False]
+    assert live.read_text(encoding="utf-8") == before, "ids no slot records must stay in the live store"
+    assert not s._read_account_credentials("1", EMAIL, cached=False), "a slot backup was written"
 
 
 def test_a_pass_that_reads_no_ids_takes_no_lock_and_writes_nothing(temp_home: Path, monkeypatch):
