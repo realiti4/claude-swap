@@ -3956,6 +3956,35 @@ class TestActiveAccountRefresh:
         ]
         assert len(registered) == 1, [r.getMessage() for r in caplog.records]
 
+    def test_login_whose_ids_name_no_slot_is_not_registered(
+        self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict
+    ):
+        """Since #642 ids outrank the config label: an unmanaged login is left alone."""
+        switcher = self._switcher(sample_sequence_data)
+        switcher.platform = Platform.LINUX
+        for num, email in (("1", "test@example.com"), ("2", "account2@example.com")):
+            switcher._write_account_credentials(num, email, self._REFRESHED)
+        switcher._write_credentials(json.dumps({"claudeAiOauth": {
+            "accessToken": "sk-x", "refreshToken": "rt-foreign",
+            "expiresAt": 9999999999000,
+            "accountUuid": "uuid-foreign", "organizationUuid": "org-foreign",
+        }}))
+        roster = switcher._get_sequence_data_migrated()
+        foreign = {
+            "uuid": "uuid-foreign", "email": "other@example.com",
+            "organizationUuid": "org-foreign",
+        }
+
+        with patch("claude_swap.oauth.fetch_oauth_profile", return_value=foreign), \
+             patch("claude_swap.oauth.try_fetch_usage_for_account",
+                   return_value=oauth.UsageOutcome({"five_hour": {"pct": 3}})):
+            info = switcher._build_accounts_info()
+            switcher._collect_usage_entries(info)
+
+        assert not any(row[4] for row in info), "a row is marked active"
+        assert switcher._get_sequence_data() == roster
+        assert not switcher._read_account_credentials("3", "other@example.com")
+
     def test_fresh_probe_failure_skips_resync_and_retries_next_pass(
         self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict
     ):
