@@ -149,6 +149,18 @@ class TestRows:
         assert BAR_FILLED not in line
         assert "   ?   reset " in line
 
+    @pytest.mark.parametrize("rolling", [False, True], ids=["idle", "rolling"])
+    def test_not_running_5h_window_draws_no_row(self, rolling):
+        printer._colors_enabled = False
+        usage = {
+            "five_hour": {"pct": 0.0, "resets_at": _iso_in(3600) if rolling else None},
+            "seven_day": {"pct": 62.0, "resets_at": _iso_in(4 * DAY)},
+        }
+        entry = UsageEntry(last_good=usage, fetched_at=time.time())
+        (line,) = _usage_entry_lines(entry, None, 1, _layout())
+        assert line.lstrip("└├ ").startswith("7d:")
+        assert _bar_row_widths(entry, None)[0] == ["7d"]
+
     def test_stale_reading_is_headed_in_the_warn_colour(self):
         printer._colors_enabled = True
         old = time.time() - 2 * DAY
