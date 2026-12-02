@@ -44,6 +44,14 @@ from claude_swap.switcher import (
 )
 
 
+def _usage_refused() -> urllib.error.HTTPError:
+    """The usage endpoint's answer to an expired access token."""
+    return urllib.error.HTTPError(
+        "https://api.anthropic.com/api/oauth/usage", 401, "Unauthorized",
+        hdrs=None, fp=None,
+    )
+
+
 def _raise_locked(*args, **kwargs):
     """Stand-in for a locked/unavailable Keychain operation."""
     raise KeychainError("locked")
@@ -3036,6 +3044,27 @@ class TestActiveAccountRefresh:
         write_live.assert_called_once_with(self._REFRESHED)
         write_backup.assert_called_once_with("1", "test@example.com", self._REFRESHED)
 
+    def test_the_active_refresh_keeps_its_short_wait(
+        self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict
+    ):
+        """This POST runs under the locks a `cswap switch` waits 10 s for, so
+        it does not take the gate's longer wait."""
+        switcher = self._switcher(sample_sequence_data)
+
+        with patch.object(switcher, "_read_credentials", return_value=self._EXPIRED), \
+             patch.object(
+                 switcher, "_read_account_credentials", return_value=self._EXPIRED
+             ), \
+             patch.object(switcher, "_write_credentials"), \
+             patch.object(switcher, "_write_account_credentials"), \
+             patch("claude_swap.oauth.try_refresh_oauth_credentials",
+                   return_value=oauth.RefreshOutcome(self._REFRESHED, None)) as post, \
+             patch("claude_swap.oauth.try_fetch_usage_for_account",
+                   return_value=oauth.UsageOutcome({"five_hour": {"pct": 10}})):
+            switcher._fetch_active_usage("1", "test@example.com", self._EXPIRED)
+
+        assert post.call_args.kwargs == {"timeout_s": 6.0}
+
     @pytest.mark.parametrize(
         "outcome, ending",
         [
@@ -4631,19 +4660,25 @@ class TestPerformSwitchPostDisplay:
             },
         })
 
+        def usage_after_refresh(access_token, **_kw):
+            if access_token == "sk-live-1":
+                raise _usage_refused()
+            return {
+                "five_hour": {"utilization": 12.0, "resets_at": None},
+                "seven_day": {"utilization": 34.0, "resets_at": None},
+            }
+
         try:
             with patch(
                 # Patch the classifying base (refresh_oauth_credentials delegates
-                # to it), so both the proactive and 401-retry paths see the
-                # rotation regardless of which wrapper they call.
+                # to it), so the refresh after the 401 sees the rotation
+                # regardless of which wrapper it calls.
                 "claude_swap.oauth.try_refresh_oauth_credentials",
                 return_value=oauth.RefreshOutcome(rotated_creds, None),
             ), patch(
+                # The expired token is refused first; the refresh follows.
                 "claude_swap.oauth.request_usage_data",
-                return_value={
-                    "five_hour": {"utilization": 12.0, "resets_at": None},
-                    "seven_day": {"utilization": 34.0, "resets_at": None},
-                },
+                side_effect=usage_after_refresh,
             ), patch(
                 # Account 1 has no stored backup, so the provenance guard
                 # (issue #117) resolves the live credential's owner before
@@ -13176,6 +13211,23 @@ class TestConsumeGate:
         ]
         assert "rt-old" not in caplog.text and "rt-new" not in caplog.text
 
+    def test_the_gate_waits_as_long_as_claude_code_does(
+        self, temp_home: Path, sample_sequence_data: dict
+    ):
+        """Once the request is out, giving up on a slow reply loses the
+        successor (issue #596: a reply that outlasted a 10 s wait)."""
+        s = self._switcher(sample_sequence_data)
+        s._write_account_credentials("1", "test@example.com", self._OLD)
+
+        with patch("claude_swap.oauth.try_refresh_oauth_credentials",
+                   return_value=oauth.RefreshOutcome(self._NEW, None)) as post:
+            s.consume_backup_grant("1", "test@example.com", self._OLD)
+
+        assert oauth.GATE_REFRESH_TIMEOUT_S == 30.0
+        assert post.call_args.kwargs == {
+            "timeout_s": oauth.GATE_REFRESH_TIMEOUT_S
+        }
+
     def test_a_refresh_without_a_successor_says_how_it_ended(
         self, temp_home: Path, sample_sequence_data: dict, caplog
     ):
@@ -13811,25 +13863,34 @@ class TestInactiveRefreshRoutesThroughGate:
             direct["called"] = True
             return oauth.RefreshOutcome(None, "transient")
 
+        asked = []
+
+        def usage(access_token, **_kw):
+            asked.append(access_token)
+            if access_token == "sk-old":
+                raise _usage_refused()
+            return {"five_hour": {"utilization": 5}}
+
         with patch("claude_swap.oauth.try_refresh_oauth_credentials",
                    side_effect=direct_post), \
              patch.object(s, "_live_session_pids", return_value=[]), \
-             patch("claude_swap.oauth.request_usage_data",
-                   return_value={"five_hour": {"utilization": 5}}):
+             patch("claude_swap.oauth.request_usage_data", side_effect=usage):
             info = (2, "b@example.com", "", "", False, expired, "")
             record = s._fetch_account_usage(info)
 
         assert gate["args"] == ("2", "b@example.com")
         assert "called" not in direct
         assert record.error is None
+        # Asked with the stored token first; the gate ran after its 401.
+        assert asked == ["sk-old", "sk-new"]
 
     def test_idle_slot_holding_the_live_grant_is_not_refreshed(
         self, temp_home: Path, sample_sequence_data: dict
     ):
         """#590: the config names another account while the live login is this
-        slot's, so the slot is polled as idle. Its expired token must not be
-        refreshed from the backup, and the known-expired token must not be
-        sent to the usage endpoint either."""
+        slot's, so the slot is polled as idle. After the usage endpoint
+        refuses its expired token, the gate must still not refresh it from
+        the backup, and the request is not repeated."""
         sample_sequence_data["accounts"]["2"] = {
             "email": "b@example.com", "uuid": "u2",
             "organizationUuid": "", "organizationName": "",
@@ -13848,12 +13909,13 @@ class TestInactiveRefreshRoutesThroughGate:
 
         with patch("claude_swap.oauth.try_refresh_oauth_credentials") as post, \
              patch.object(s, "_live_session_pids", return_value=[]), \
-             patch("claude_swap.oauth.request_usage_data") as usage:
+             patch("claude_swap.oauth.request_usage_data",
+                   side_effect=_usage_refused()) as usage:
             info = (2, "b@example.com", "", "", False, expired, "")
             record = s._fetch_account_usage(info)
 
         post.assert_not_called()
-        usage.assert_not_called()
+        usage.assert_called_once()
         assert record.error == "live-login"
         assert record.struck_fp is None
         assert s._read_account_credentials("2", "b@example.com") == expired
@@ -16994,7 +17056,23 @@ class TestSessionProfileQuarantineRecovery:
         monkeypatch.setattr(oauth, "try_refresh_oauth_credentials", net.refresh)
         after_backoff = s._usage_store.clock() + 600
         s._usage_store.clock = lambda: after_backoff
+        # Every pass looks at the profile, as a one-shot command does. The
+        # tests of the reuse set the window themselves.
+        monkeypatch.setattr("claude_swap.switcher._SESSION_LOGIN_RECHECK_S", 0.0)
         return s, net
+
+    @staticmethod
+    def _count_looks(s: ClaudeAccountSwitcher, monkeypatch) -> list[str]:
+        """Record the slot of every look at a profile for a renewed login."""
+        looks: list[str] = []
+        look = s._session_login_waiting
+
+        def counting(entry, slot, email, org_uuid):
+            looks.append(slot)
+            return look(entry, slot, email, org_uuid)
+
+        monkeypatch.setattr(s, "_session_login_waiting", counting)
+        return looks
 
     @staticmethod
     def _seed_session(
@@ -17161,6 +17239,63 @@ class TestSessionProfileQuarantineRecovery:
         assert s._read_account_credentials("2", self.EMAIL) == old
         assert s._usage_store.entries(self._ident())["2"].token_dead()
         assert net.mock_calls == []
+
+    def test_the_look_for_a_renewed_login_is_reused_between_passes(
+        self, temp_home: Path, monkeypatch
+    ):
+        """The scan asks on every pass whether a renewed login waits in the
+        profile, and looking reads the Keychain on macOS. One look serves
+        every pass inside the recheck window, and the next one after it."""
+        old = self._cred("old", -3600)
+        s, net = self._quarantined_idle_slot(temp_home, monkeypatch, old)
+        monkeypatch.setattr("claude_swap.switcher._SESSION_LOGIN_RECHECK_S", 60.0)
+        self._seed_session(s, old)  # a profile with nothing newer in it
+        looks = self._count_looks(s, monkeypatch)
+
+        for _ in range(3):
+            s._collect_usage_entries(s._build_accounts_info(), fetch={"2"})
+        assert looks == ["2"]
+
+        checked_at, found = s._session_login_checks[("2", self.EMAIL)]
+        assert found is False
+        s._session_login_checks[("2", self.EMAIL)] = (checked_at - 61.0, found)
+        s._collect_usage_entries(s._build_accounts_info(), fetch={"2"})
+        assert looks == ["2", "2"]
+        assert net.mock_calls == []
+
+    def test_a_renewed_login_found_once_is_saved_without_a_second_look(
+        self, temp_home: Path, monkeypatch
+    ):
+        """A slot nominated while another collector held its row stays
+        nominated from the remembered answer. The worker that then wins the
+        lease reads the profile itself, and its attempt ends the reuse."""
+        from claude_swap.json_output import USAGE_RELOGIN_REQUIRED
+
+        old = self._cred("old", -3600)
+        s, net = self._quarantined_idle_slot(temp_home, monkeypatch, old)
+        monkeypatch.setattr("claude_swap.switcher._SESSION_LOGIN_RECHECK_S", 60.0)
+        held_claim = s._usage_store.reserve(
+            ["2"], self._ident(), respect_plans=False, struck_ok={"2"}
+        )
+        new = self._cred("new", 7200)
+        self._seed_session(s, new)
+        looks = self._count_looks(s, monkeypatch)
+
+        entries = s._collect_usage_entries(s._build_accounts_info(), fetch={"2"})
+        assert entries["2"].sentinel == USAGE_RELOGIN_REQUIRED
+        assert s._session_login_checks[("2", self.EMAIL)][1] is True
+        # The other collector finishes and gives the row back.
+        s._usage_store.record(
+            {"2": FetchRecord(sentinel=USAGE_RELOGIN_REQUIRED)},
+            self._ident(),
+            held_claim,
+        )
+
+        healed = s._collect_usage_entries(s._build_accounts_info(), fetch={"2"})
+        assert healed["2"].sentinel is None
+        assert s._read_account_credentials("2", self.EMAIL) == new
+        assert looks == ["2"]
+        assert ("2", self.EMAIL) not in s._session_login_checks
 
     @pytest.mark.parametrize(
         "payload",
