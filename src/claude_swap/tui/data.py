@@ -277,12 +277,16 @@ def rank_switch_candidates(
         policy = policies.get(num)
         return weekly_capped(policy.weekly_cap if policy else None, usage.get(num))
 
-    # Capped peers drop before the split by kind, as `_tick_inner` does, and so do
-    # those at or over their own threshold (`over_own_threshold`, the engine's veto).
+    # Capped and quarantined peers drop before the split by kind, as `_tick_inner`
+    # does, and so do those at or over their own threshold (`over_own_threshold`,
+    # the engine's veto). `quarantine` is keyed by slot number, as `acc.number` is.
+    quarantined = (state or {}).get("quarantine")
+    quarantined = quarantined if isinstance(quarantined, dict) else {}
     eligible = [
         acc
         for acc in snap.accounts
         if acc.number != active_number
+        and acc.number not in quarantined
         and acc.switchable
         and not acc.disabled
         and _capped(acc.number) is None

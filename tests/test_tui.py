@@ -2611,6 +2611,26 @@ class TestPanelOrderIsTheEnginesOrder:
         row = next(ln for ln in text.splitlines() if "user2@example.com" in ln)
         assert "capped" in row and "not a candidate" not in row, row
 
+    def test_a_quarantined_peer_is_no_candidate_though_its_usage_reads_clean(self):
+        """The tick drops every slot in `state["quarantine"]` (`_peers_on`), the
+        identity-conflict kind carrying no `USAGE_RELOGIN_REQUIRED` sentinel: #2
+        has headroom and reads clean, yet the panel offers no top row for it."""
+        settings = AutoSwitchSettings(strategy="best", threshold=90.0)
+        snap = AccountsSnapshot(
+            accounts=[
+                make_account(1, active=True, entry=make_entry(96.0, 10.0)),
+                make_account(2, entry=make_entry(5.0, 10.0)),
+            ],
+            active_number="1", taken_at=0.0,
+        )
+        state = {"quarantine": {"2": {"email": "user2@example.com"}}}
+        ordered, *_ = tui_data.rank_switch_candidates(
+            snap, settings, time.time(), "1", state=state
+        )
+        assert ordered == [], ordered
+        text = _autoview_text(snap, "1", settings, state=state)
+        assert "no candidate qualifies" in text and "Next best (" not in text, text
+
     def test_a_capped_peer_takes_the_same_place_on_both_screens(self):
         """#2 is capped and its 7d window resets in 1h; #3 is refused (95%
         against the 90 line) and its 7d resets in 3 days. Neither is a target,
