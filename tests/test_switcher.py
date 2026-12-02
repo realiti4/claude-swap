@@ -13651,6 +13651,36 @@ class TestProvenanceGuard:
         assert switcher._read_account_credentials("3", email) == backup
         assert self._strikes_on_slot_three(switcher) == AUTH_DEAD_STRIKES
 
+    def test_adopt_door_refuses_a_struck_live_login_dated_later(
+        self, temp_home, mock_claude_config, sample_sequence_data,
+    ):
+        """A later login that is the struck generation still heals nothing:
+        the backup is kept and the strike that describes the bytes stays."""
+        switcher, _, _, live, backup = self._struck_live_login(
+            temp_home, sample_sequence_data, 4_100_000_000_000)
+        email = "account3@example.com"
+        switcher._write_account_credentials("3", email, backup)
+        assert not switcher._adopt_into_dead_slot(
+            "3", live, sample_sequence_data)
+        assert switcher._read_account_credentials("3", email) == backup
+        assert self._strikes_on_slot_three(switcher) == AUTH_DEAD_STRIKES
+
+    def test_live_login_adopt_refuses_a_struck_live_login_dated_later(
+        self, temp_home, mock_claude_config, sample_sequence_data,
+    ):
+        """The same refusal at the resync adopt, which reports the owner
+        undecided so a later pass looks again."""
+        switcher, _, _, live, backup = self._struck_live_login(
+            temp_home, sample_sequence_data, 4_100_000_000_000)
+        email = "account3@example.com"
+        switcher._write_account_credentials("3", email, backup)
+        assert switcher._adopt_login_into_slot(
+            "1", live,
+            {"uuid": "uuid-3", "email": email, "organizationUuid": ""},
+        ) is False
+        assert switcher._read_account_credentials("3", email) == backup
+        assert self._strikes_on_slot_three(switcher) == AUTH_DEAD_STRIKES
+
     @pytest.mark.parametrize(
         "backup_expiry", [4_200_000_000_000, 4_300_000_000_000],
         ids=["backup-equal", "backup-later"],

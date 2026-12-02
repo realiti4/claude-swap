@@ -5047,6 +5047,14 @@ class ClaudeAccountSwitcher:
                     email=owner_email, uuid=resolved.get("uuid"),
                 )
                 return True
+            if self._login_is_struck(
+                owner, owner_email, acc.get("organizationUuid") or "", creds
+            ):
+                self._store._log_detected_login(
+                    creds, slot=owner, outcome="refused: struck generation",
+                    email=owner_email, uuid=resolved.get("uuid"),
+                )
+                return False
             # attributed=True: `owner` came from `_slot_owning_resolved_identity`
             # (a uuid-verified oracle resolution) above, and the newer-login
             # ordering check just above this line already refused an older
@@ -9335,6 +9343,11 @@ class ClaudeAccountSwitcher:
             # live one, and on the dead-slot door it would also clear an
             # accurate quarantine.
             return False
+        if self._login_is_struck(
+            str(foreign_slot), email, record.get("organizationUuid") or "",
+            credentials,
+        ):
+            return False
         # CONTAINED. The stash above already preserved the live bytes and is
         # the license to proceed, so the switch is safe to complete whether or
         # not this heal lands. A raise here would abort a switch that has
@@ -9439,6 +9452,18 @@ class ClaudeAccountSwitcher:
             [slot], {slot: (email, org_uuid or "")}, claims={slot: claim_id}
         )
         return slot in cleared
+
+    def _login_is_struck(
+        self, num: str, email: str, org: str, creds: str
+    ) -> bool:
+        """Whether ``creds`` is the generation this slot's strike condemned.
+
+        Adopting it heals nothing and would clear the very strike that
+        describes it. An unbound strike (no fingerprint) matches nothing.
+        """
+        entry = self._usage_store.entries({num: (email, org)}).get(num)
+        fp = oauth.credential_fingerprint(creds)
+        return fp is not None and fp == getattr(entry, "struck_fingerprint", None)
 
     def _slot_token_dead(
         self, num: str, email: str, *, is_active: bool | None = None
