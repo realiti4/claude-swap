@@ -5917,7 +5917,8 @@ class TestNeedsLoginIsReported:
 
 class TestWeeklyTick:
     def test_the_weekly_rows_tick_at_the_weekly_line(self):
-        from claude_swap.tui.widgets import _BAR_TICK, account_card_text
+        from claude_swap.tui.widgets import account_card_text
+        from claude_swap.usage_bars import BAR_TICK
 
         acc = make_account(
             1, active=True, entry=make_entry(50.0, 50.0, scoped=[("Fable", 50.0)])
@@ -5930,7 +5931,7 @@ class TestWeeklyTick:
                 for ln in plain.splitlines()
                 if ln.strip().startswith(("5h", "7d", "Fable"))
             }
-            return {label: ln.index(_BAR_TICK) for label, ln in rows.items()}
+            return {label: ln.index(BAR_TICK) for label, ln in rows.items()}
 
         with_weekly = ticks(threshold=85.0, weekly_threshold=97.0)
         assert with_weekly["7d"] > with_weekly["5h"]
