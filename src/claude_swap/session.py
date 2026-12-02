@@ -859,7 +859,7 @@ class SessionManager:
         # pinned account, so asking for the pinned account while another one
         # serves took this fast path and exec'd claude with the SERVING
         # account's environment.
-        current = self._default_live_login()
+        current = self._default_login_account(self._default_live_login())
         # A default login with no usable token cannot run claude, and holds no
         # refresh token a session could spend twice, so the account's session
         # profile is the launch that works.
@@ -997,6 +997,28 @@ class SessionManager:
             return self.switcher._live_login_identity()
         except Exception:  # noqa: BLE001 -- a launch must not die on this read
             return None
+        finally:
+            if preset is not None:
+                os.environ["CLAUDE_CONFIG_DIR"] = preset
+
+    def _default_login_account(
+        self, labelled: tuple[str, str] | None
+    ) -> tuple[str, str] | None:
+        """``(email, org_uuid)`` of the managed account whose login the
+        default profile holds, or None.
+
+        ``labelled`` is the account the default profile's config names. The
+        two differ when another host signed in to a different account
+        rewrote that config (``switcher._active_slot``). Plain claude would
+        then run as the login's account, not the named one, and a session
+        for the login's account would be a second copy of the default login.
+
+        The login is read from the default profile, whatever
+        ``CLAUDE_CONFIG_DIR`` says, like ``_default_login_signed_out``.
+        """
+        preset = os.environ.pop("CLAUDE_CONFIG_DIR", None)
+        try:
+            return self.switcher.live_login_account(labelled)
         finally:
             if preset is not None:
                 os.environ["CLAUDE_CONFIG_DIR"] = preset

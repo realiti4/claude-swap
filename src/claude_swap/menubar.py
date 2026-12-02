@@ -831,7 +831,13 @@ def run(switcher) -> int:
                 try:
                     if probe:  # Keychain reads under a pin: here, not on the UI thread
                         current = self.switcher._live_login_identity()
-                        email = current[0] if current else None
+                        # The slot the login is (#642), which is what the
+                        # snapshot's active_email names; an unmanaged one keeps its label.
+                        num = self.switcher._active_slot(
+                            self.switcher._get_sequence_data() or {}, current
+                        )[0] if current else None
+                        email = self.switcher.account_email(num) if num else (
+                            current[0] if current else None)
                         if not email or email == self.snapshot.get("active_email"):
                             return
                     snap, store_only = _take_worker_snapshot(

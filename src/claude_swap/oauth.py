@@ -112,6 +112,27 @@ def access_token_fingerprint(credentials: str) -> str | None:
     return "sha256-at:" + hashlib.sha256(token.encode()).hexdigest()
 
 
+def login_account_ids(credentials: str) -> tuple[str, str] | None:
+    """``(accountUuid, organizationUuid)`` a stored login carries, or ``None``
+    when it carries no account uuid.
+
+    Claude Code (read in 2.1.329 to 2.1.333) writes both into
+    ``claudeAiOauth`` at sign-in, from the profile of the account that signed
+    in, and a refresh copies them from the login it renews. So they say whose
+    login this is without asking the network, and they still say it once the
+    access token has expired. Seen on a login made under 2.1.333; the copy on
+    refresh is read, not seen. A login from before those versions has neither
+    until its next sign-in, and a setup token never has them. The
+    organisation is ``""`` when only the account is recorded.
+    """
+    data = extract_oauth_data(credentials)
+    account = data.get("accountUuid") if data else None
+    if not isinstance(account, str) or not account.strip():
+        return None
+    org = data.get("organizationUuid")
+    return account.strip(), org.strip() if isinstance(org, str) else ""
+
+
 def _refresh_token_expires_at_ms(credentials: str) -> float | None:
     """Raw ``refreshTokenExpiresAt`` (epoch milliseconds), or ``None`` when
     absent/unreadable. Shared parse behind :func:`login_expires_at_iso` and

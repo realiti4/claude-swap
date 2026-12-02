@@ -79,6 +79,8 @@ cswap list     # one-off snapshot
 cswap watch    # live view, stays open
 ```
 
+<img src="https://raw.githubusercontent.com/realiti4/claude-swap/main/assets/cswap-list.png" width="760" alt="cswap list on a terminal: a usage bar per window, coloured by severity, with reset times and the active account marked">
+
 Or let claude-swap auto-pick by remaining quota — `cswap switch --strategy best` (most quota left) or `--strategy next-available` (skip rate-limited accounts).
 
 **Note:** You usually don't need to restart — on Linux/Windows the new account is picked up automatically, and on macOS after the Keychain cache expires. To apply it instantly, restart Claude Code or reopen the VS Code extension tab. See [Tips](#tips) for the per-platform details.

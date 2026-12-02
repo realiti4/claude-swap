@@ -20,7 +20,7 @@ from claude_swap.exceptions import (
     CredentialReadError,
     TransferError,
 )
-from claude_swap.fsutil import atomic_write_text
+from claude_swap.fsutil import atomic_write_text, read_text_with_retry
 from claude_swap.json_output import SCHEMA_VERSION as JSON_SCHEMA_VERSION
 from claude_swap.json_output import usage_from_json
 from claude_swap.models import Platform, get_timestamp, normalize_alias
@@ -55,6 +55,27 @@ def _parse_payload(text: str, label: str) -> dict:
     if not isinstance(parsed, dict):
         raise TransferError(f"{label} must be a JSON object")
     return parsed
+
+
+def _read_live_config(
+    switcher: ClaudeAccountSwitcher,
+) -> tuple[str | None, tuple[str, str] | None]:
+    """The live ``.claude.json`` text and the ``(email, organization_uuid)``
+    it names, from one read, so the text an export carries is the text that
+    was judged. ``(None, None)`` when the file is absent, unreadable or names
+    no account.
+    """
+    try:
+        text = read_text_with_retry(switcher._get_claude_config_path())
+        parsed = json.loads(text)
+    except (OSError, ValueError):
+        return None, None
+    triple = switcher._identity_triple_of(
+        parsed if isinstance(parsed, dict) else None
+    )
+    if triple is None:
+        return None, None
+    return text, triple[:2]
 
 
 def _validate_imported_account(switcher: ClaudeAccountSwitcher, account: dict) -> tuple[str, str]:
@@ -194,11 +215,22 @@ def export_accounts(
     else:
         target_nums = sorted(accounts_map.keys(), key=int)
 
-    # Identify the live active account (live vault has fresher tokens than
-    # backup). THE LOGIN, NOT THE IDENTITY FILE: under a pin that file names
-    # the pinned account, so this marked the wrong slot active and exported
-    # the serving account's live credential into the pinned account's record.
+    # The slot whose login is live is exported from the live store, which
+    # holds fresher tokens than its backup. Which slot that is, the login
+    # says (switcher._active_slot); the config only names an account. The
+    # live login and the live config are each read once, here, so a switch
+    # landing while the slots are read cannot put another account's login or
+    # config into this slot's entry.
+    # THE LOGIN, NOT THE IDENTITY FILE: under a pin the file names the
+    # pinned account, and the label must be the un-spliced one.
+    live_config_text = _read_live_config(switcher)[0]
     current_identity = switcher._live_login_identity()
+    active_num: str | None = None
+    live_login = None
+    if current_identity is not None:
+        active_num, live_login = switcher._active_slot(
+            sequence_data, current_identity, cached=False
+        )
 
     accounts_payload: list[dict[str, Any]] = []
     for num in target_nums:
@@ -206,29 +238,31 @@ def export_accounts(
         email = record.get("email", "")
         org_uuid = record.get("organizationUuid", "") or ""
 
-        is_active = (
-            current_identity is not None
-            and current_identity[0] == email
-            and current_identity[1] == org_uuid
+        is_active = num == active_num
+        # The live config goes with the live login only while it names the
+        # same account. Relabelled by another host, it describes that host's
+        # account, and this slot's own config is the one in its backup.
+        live_config = (
+            is_active and live_config_text is not None
+            and current_identity == (email, org_uuid)
         )
 
         if is_active:
-            creds_text = switcher._read_credentials()
+            creds_text = (
+                live_login.value if live_login is not None
+                else switcher._read_credentials()
+            )
             if not creds_text:
                 raise CredentialReadError(
                     f"failed to read live credentials for active account {email}"
                 )
-            config_path = switcher._get_claude_config_path()
-            if not config_path.exists():
-                raise ConfigError("Claude config file not found")
-            config_text = config_path.read_text(encoding="utf-8")
-            # UN-SPLICE IT. `_slim_config` keeps `oauthAccount` and drops the
-            # rest, so under a pin the export records the PIN as this slot's
-            # identity — and `import` writes that as the destination machine's
-            # backup for the slot, on a machine that may have no pin at all.
-            config_text = switcher._config_naming_slot(config_text, num, email)
         else:
             creds_text = switcher._read_account_credentials(num, email)
+        if live_config:
+            # UN-SPLICE IT. `_slim_config` keeps `oauthAccount`, so under a pin
+            # the export would record the PIN as this slot's identity.
+            config_text = switcher._config_naming_slot(live_config_text, num, email)
+        else:
             config_text = switcher._read_account_config(num, email)
             if not creds_text or not config_text:
                 if explicit_account:
@@ -671,10 +705,11 @@ def import_accounts(
     # identity here would record the wrong slot as active.
     identity = switcher._live_login_identity()
     if identity is not None and final is not None:
-        live_slot = switcher._find_account_slot(final, identity[0], identity[1])
+        live_slot = switcher._active_slot(final, identity)[0]
         if live_slot is not None and live_slot in written_slots:
+            live_email = final["accounts"][live_slot].get("email") or identity[0]
             _eprint(
-                f"Note: {identity[0]} is your current live login — activate the "
+                f"Note: {live_email} is your current live login — activate the "
                 f"imported credentials with: cswap --switch-to {live_slot} --force"
             )
 

@@ -118,7 +118,10 @@ class EngineHarness:
             **kwargs,
         )
 
-    def seed(self, num: int, email: str, *, expires_at: int | None = None) -> None:
+    def seed(
+        self, num: int, email: str, *, expires_at: int | None = None,
+        attributed: bool = False,
+    ) -> None:
         oauth_blob: dict = {
             "accessToken": f"sk-{num}",
             "refreshToken": f"rt-{num}",
@@ -126,7 +129,8 @@ class EngineHarness:
         if expires_at is not None:
             oauth_blob["expiresAt"] = expires_at
         self.switcher._write_account_credentials(
-            str(num), email, json.dumps({"claudeAiOauth": oauth_blob})
+            str(num), email, json.dumps({"claudeAiOauth": oauth_blob}),
+            attributed=attributed,
         )
         self.switcher._write_account_config(
             str(num),
@@ -151,8 +155,13 @@ class EngineHarness:
         self.switcher._write_json(self.switcher.sequence_file, data)
 
     def make_live(self, email: str, num: int) -> None:
+        # The login carries the account's uuid, as one stored by a Claude
+        # Code sign-in does: which slot is active is read from the login.
         (self.temp_home / ".claude" / ".credentials.json").write_text(json.dumps({
-            "claudeAiOauth": {"accessToken": "sk-live", "refreshToken": "rt-live"},
+            "claudeAiOauth": {
+                "accessToken": "sk-live", "refreshToken": "rt-live",
+                "accountUuid": f"uuid-{num}",
+            },
         }))
         (self.temp_home / ".claude.json").write_text(json.dumps({
             "oauthAccount": {"emailAddress": email, "accountUuid": f"uuid-{num}"},
@@ -669,6 +678,46 @@ class TestDecisionTable:
         h.seed(2, "b@example.com")
         # The user logged in with an account cswap doesn't manage.
         h.make_live("stranger@example.com", 9)
+        live_before = (temp_home / ".claude" / ".credentials.json").read_text()
+        outcome = h.tick_with_usage({"1": _usage(95), "2": _usage(10)})
+        assert outcome is TickOutcome.NO_ACTION
+        reasons = [e.reason for e in h.events if isinstance(e, NoSwitchEvent)]
+        assert reasons == ["unmanaged-active-account"]
+        assert (temp_home / ".claude" / ".credentials.json").read_text() == live_before
+
+    def test_relabelled_config_does_not_change_which_account_is_judged(
+        self, temp_home
+    ):
+        """#489: another host rewrote the config to name account 1 while the
+        login is still account 2's. Account 2 is the one being used up, so it
+        is the one judged and left, for the account the config names."""
+        h = EngineHarness(temp_home)
+        h.seed(1, "a@example.com")
+        h.seed(2, "b@example.com")
+        h.seed(3, "c@example.com")
+        h.make_live("b@example.com", 2)
+        (temp_home / ".claude.json").write_text(json.dumps({
+            "oauthAccount": {"emailAddress": "a@example.com", "accountUuid": "uuid-1"},
+        }))
+        assert h.switcher.current_account_number() == "2"
+        outcome = h.tick_with_usage(
+            {"1": _usage(10), "2": _usage(95), "3": _usage(50)}
+        )
+        assert outcome is TickOutcome.SWITCHED
+        assert h.active_number() == 1
+        assert h.state()["lastSwitchFrom"] == 2
+        assert h.switcher.current_account_number() == "1"
+
+    def test_login_of_no_managed_account_is_never_touched_under_a_managed_name(
+        self, temp_home
+    ):
+        """The config names account 1, but the login's own ids are no
+        managed account's: it is left alone like any login cswap does not
+        manage."""
+        h = EngineHarness(temp_home)
+        h.seed(1, "a@example.com")
+        h.seed(2, "b@example.com")
+        h.make_live("a@example.com", 9)
         live_before = (temp_home / ".claude" / ".credentials.json").read_text()
         outcome = h.tick_with_usage({"1": _usage(95), "2": _usage(10)})
         assert outcome is TickOutcome.NO_ACTION
@@ -3167,14 +3216,13 @@ class TestTokenIdentity:
         q = harness.state().get("quarantine", {})
         assert q.get("2", {}).get("reason") == "invalid_grant"
         # The safety copy was not consumed, and the switch landed elsewhere.
-        # (The switch itself also stashes its own outgoing slot 1, whose
-        # divergence the oracle can't resolve in this harness -- no longer
-        # a fail-open backup, so it adds its own unclaimed entry rather
-        # than reusing or displacing the pre-seeded one.)
+        # The outgoing login carries slot 1's own ids, so the switch backs it
+        # up into slot 1 (own-rotated) and stashes nothing of its own.
         entries = harness.switcher.list_unclaimed_credentials()
-        assert len(entries) == 2
-        reasons = {e.get("reason") for e in entries.values()}
-        assert reasons == {None, "unresolved"}, reasons
+        assert len(entries) == 1
+        assert "rt-live" in harness.switcher._read_account_credentials(
+            "1", "a@example.com"
+        )
         assert outcome is TickOutcome.SWITCHED
         assert harness.active_number() == 3
 
@@ -6537,7 +6585,8 @@ class TestAllAboveHeadroomDoesNotFlap:
         ]
         for label, active_row, expected_outcome, expected_active in cases:
             h = EngineHarness(temp_home)
-            h.seed(1, "a@example.com")
+            # attributed: a prior case's switch backed its live login into slot 1.
+            h.seed(1, "a@example.com", attributed=True)
             h.seed(2, "b@example.com")
             # Each case shares `temp_home`'s sequence.json with the ones
             # before it in this loop, so a prior case's switch can leave
@@ -6627,7 +6676,8 @@ class TestAllAboveHeadroomDoesNotFlap:
         ]
         for label, active_row, peer_reset, expected_outcome, expected_active in cases:
             h = EngineHarness(temp_home)
-            h.seed(1, "a@example.com")
+            # attributed: a prior case's switch backed its live login into slot 1.
+            h.seed(1, "a@example.com", attributed=True)
             h.seed(2, "b@example.com")
             # Each case shares `temp_home`'s sequence.json with the ones
             # before it in this loop, so a prior case's switch can leave
