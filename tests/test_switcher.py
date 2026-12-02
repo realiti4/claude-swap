@@ -10713,10 +10713,11 @@ class TestProvenanceGuard:
         assert len(switcher.list_unclaimed_credentials()) == 1
         assert any("Account-3" in w for w in op["warnings"])
 
-
-    def test_t3628_ids_named_later_login_is_adopted_on_the_real_store(
+    def test_ids_named_later_login_is_adopted_on_the_real_store(
         self, temp_home, mock_claude_config, sample_sequence_data,
     ):
+        """A login whose own ids name slot 3 is foreign, and the real store
+        takes it into the slot when it is newer than the slot's backup."""
         self._add_third_slot(sample_sequence_data)
         switcher, _, _ = self._setup_two_accounts(temp_home, sample_sequence_data)
         switcher.platform = Platform.LINUX
@@ -10734,6 +10735,7 @@ class TestProvenanceGuard:
         ) == ("foreign", "3")
         assert switcher._adopt_into_dead_slot("3", live, sample_sequence_data)
         assert switcher._read_account_credentials("3", email) == live
+
     def test_alien_credential_preserved_and_skipped(
         self, temp_home, mock_claude_config, sample_sequence_data,
     ):
