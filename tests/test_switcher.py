@@ -9269,7 +9269,8 @@ class TestProvenanceGuard:
         assert any("Account-3" in w for w in op["warnings"])
 
 
-    # -- T3628 probes
+    # -- Attribution order: the account ids in a login, and a known-foreign
+    # verdict, rank above the stamp rescue
 
     @staticmethod
     def _stamped(access, refresh, expires_at, stamp_ms, account_uuid=None):
@@ -9295,7 +9296,7 @@ class TestProvenanceGuard:
         )
         return switcher
 
-    def test_t3628_ids_named_rescue_is_attested_on_the_real_store(
+    def test_ids_named_rescue_is_attested_on_the_real_store(
         self, temp_home, mock_claude_config, sample_sequence_data,
     ):
         self._add_third_slot(sample_sequence_data)
@@ -9314,7 +9315,7 @@ class TestProvenanceGuard:
         )
         assert switcher._read_account_credentials("3", email) == live
 
-    def test_t3628_ids_naming_another_slot_outrank_the_stamp_rescue(
+    def test_ids_naming_another_slot_outrank_the_stamp_rescue(
         self, temp_home, mock_claude_config, sample_sequence_data,
     ):
         switcher = self._real_store_with_own_lineage(temp_home, sample_sequence_data)
@@ -9325,7 +9326,7 @@ class TestProvenanceGuard:
             "1", "test@example.com", live, {}, sample_sequence_data,
         ) == ("foreign", "3")
 
-    def test_t3628_known_foreign_outranks_the_stamp_rescue(
+    def test_known_foreign_outranks_the_stamp_rescue(
         self, temp_home, mock_claude_config, sample_sequence_data,
     ):
         switcher = self._real_store_with_own_lineage(temp_home, sample_sequence_data)
@@ -9337,7 +9338,7 @@ class TestProvenanceGuard:
             "1", "test@example.com", live, {}, sample_sequence_data,
         ) == ("known-foreign", None)
 
-    def test_t3628_ids_ruling_the_slot_out_outrank_the_stamp_rescue(
+    def test_ids_ruling_the_slot_out_outrank_the_stamp_rescue(
         self, temp_home, mock_claude_config, sample_sequence_data,
     ):
         switcher = self._real_store_with_own_lineage(temp_home, sample_sequence_data)
@@ -9348,7 +9349,7 @@ class TestProvenanceGuard:
             "1", "test@example.com", live, {}, sample_sequence_data,
         ) == ("alien", None)
 
-    def test_t3628_stamp_rescue_answers_a_login_without_ids(
+    def test_stamp_rescue_answers_a_login_without_ids(
         self, temp_home, mock_claude_config, sample_sequence_data,
     ):
         switcher = self._real_store_with_own_lineage(temp_home, sample_sequence_data)
@@ -9356,6 +9357,7 @@ class TestProvenanceGuard:
         assert switcher._attribute_live_credential(
             "1", "test@example.com", live, {}, sample_sequence_data,
         ) == ("own-rotated", None)
+
     def test_alien_credential_preserved_and_skipped(
         self, temp_home, mock_claude_config, sample_sequence_data,
     ):
