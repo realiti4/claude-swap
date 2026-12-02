@@ -9073,7 +9073,9 @@ class ClaudeAccountSwitcher:
                 return False
         except OSError:
             pass                # reported by the listing below
-        if not self._slot_token_dead(num, email):
+        # The adopt overwrites the BACKUP, so judge it, not the live bytes of
+        # whatever slot the live ids name (as `_adopt_into_dead_slot` does).
+        if not self._slot_token_dead(num, email, is_active=False):
             return False
         lock = FileLock(self.lock_file)
         try:
@@ -9098,7 +9100,7 @@ class ClaudeAccountSwitcher:
             record = (data.get("accounts") or {}).get(str(num)) or {}
             if (record.get("email") or "").strip() != email.strip():
                 return False
-            if not self._slot_token_dead(num, email):
+            if not self._slot_token_dead(num, email, is_active=False):
                 return False
             uuid = (record.get("uuid") or "").strip()
             want_email = email.strip().lower()

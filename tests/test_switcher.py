@@ -12418,7 +12418,8 @@ class TestProvenanceGuard:
             slot1 = creds_store[("1", "test@example.com")]
             (entry_id, row), = switcher.list_unclaimed_credentials().items()
             with patch.object(
-                switcher, "_slot_token_dead", side_effect=lambda n, e: str(n) == "1",
+                switcher, "_slot_token_dead",
+                side_effect=lambda n, e, **_: str(n) == "1",
             ):
                 assert switcher._adopt_stashed_login_for_slot(
                     "1", "test@example.com") is False

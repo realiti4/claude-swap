@@ -153,6 +153,29 @@ class TestAdoptStashedLoginForSlot:
             "2", "owner@example.com") is False
         assert entry_id in switcher._store._list_unclaimed_credentials()
 
+    def test_a_struck_live_login_does_not_condemn_a_healthy_backup(
+            self, switcher, temp_home):
+        """The live ids name slot 2 and its live login is the struck
+        generation, but the adopt writes the slot's BACKUP. Judged on the
+        live bytes the slot reads dead and a healthy backup is overwritten;
+        judged on the backup it is healthy and the stash row stays."""
+        live = json.loads(_creds("rt-live-struck"))
+        live["claudeAiOauth"]["accountUuid"] = "uuid-owner"
+        live = json.dumps(live)
+        (temp_home / ".claude" / ".credentials.json").write_text(live)
+        healthy = _creds("rt-backup-healthy")
+        switcher._write_account_credentials("2", "owner@example.com", healthy)
+        entry_id = self._stash(switcher)
+        _strike(switcher, creds=live)
+        assert switcher.current_account_number() == "2", "premise: slot 2 active"
+
+        assert switcher._adopt_stashed_login_for_slot(
+            "2", "owner@example.com") is False
+        stored, _ = switcher._read_account_credentials_ex(
+            "2", "owner@example.com")
+        assert stored == healthy
+        assert entry_id in switcher._store._list_unclaimed_credentials()
+
     def test_bytes_the_slot_already_holds_are_not_written_back(self, switcher):
         """`_adopt_login_into_slot` refuses this for its own reason — rewriting
         the identical credential only shifts `.prev`. Here it is worse: an
@@ -560,7 +583,7 @@ class TestTheAdoptIsASlotMutation:
         """
         calls = []
 
-        def dead(num, email):
+        def dead(num, email, **_):
             calls.append(num)
             return len(calls) == 1        # true for the pre-check, false under the lock
 
