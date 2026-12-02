@@ -17,6 +17,7 @@ import time
 from collections.abc import Iterable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from claude_swap import macos_keychain
 
@@ -34,7 +35,7 @@ from claude_swap.exceptions import (
     TargetCredentialUnconfirmed,
     ValidationError,
 )
-from claude_swap import oauth, pace, subscription
+from claude_swap import oauth, subscription
 from claude_swap.claude_locks import claude_config_lock, claude_credentials_lock
 from claude_swap.json_output import (
     SCHEMA_VERSION,
@@ -94,6 +95,7 @@ from claude_swap.printer import (
     warning,
     yellowed,
 )
+from claude_swap.usage_rows import build_usage_rows, row_body
 from claude_swap.paths import (
     get_backup_root,
     get_credentials_path,
@@ -113,7 +115,11 @@ from claude_swap.settings import (
     parse_model_names,
     settings_stamp,
 )
+if TYPE_CHECKING:
+    from claude_swap.list_view import BarLayout
+
 from claude_swap.usage_store import (
+    STALE_OK_S,
     FetchRecord,
     PERMANENT_AUTH_ERRORS,
     UsageEntry,
@@ -193,79 +199,15 @@ class LoginRestoreOutcome(enum.Enum):
     NONE = "none"
 
 
-def _pace_marker(window: dict, fetched_at: float | None) -> str:
-    """"  (ahead of pace)" when a weekly window is meaningfully ahead of pace, else ""."""
-    result = pace.compute_pace(window, fetched_at=fetched_at)
-    return "  (ahead of pace)" if result and result.ahead else ""
-
-
-def _passed_reset_body(window: dict) -> str:
-    """Row body for a window whose reset has passed
-    (``oauth.window_reset_passed``): when it ended, with no figure and no
-    marker, since the stored ones describe the window that ended. Laid out
-    like a current row, so the clocks share a column::
-
-        ├ 5h:    ?   reset  Nov 26 03:20
-        └ 7d:  22%   resets Nov 30 22:20  in 2d 23h
-    """
-    _countdown, clock = oauth.fresh_reset_strings(window)
-    return f"   ?   {'reset':<6} {clock}"
-
-
 def _usage_rows(usage: dict, fetched_at: float | None = None) -> list[tuple[str, str]]:
     """(label, body) rows for one usage measurement, unpadded.
 
     Shared by ``_format_usage_lines`` (pads and joins these alone) and
     ``_usage_entry_lines`` (pads them together with the login-expiry row so
-    both share one label column).
+    both share one label column). The walk itself is
+    ``usage_rows.build_usage_rows``.
     """
-    usage = oauth.display_usage(usage)  # no 5h row without a running 5h window
-    rows: list[tuple[str, str]] = []
-    spend = usage.get("spend")
-    if spend:
-        used = spend["used"]
-        limit = spend["limit"]
-        pct = spend["pct"]
-        cell = oauth.fresh_reset_strings(spend)
-        if cell:
-            rows.append(("$$", f"{pct:>3.0f}%   resets {cell[1]:<12}  ${used:,.2f} / ${limit:,.2f}"))
-        else:
-            rows.append(("$$", f"{pct:>3.0f}%   ${used:,.2f} / ${limit:,.2f}"))
-    for label, w in (("5h", usage.get("five_hour")), ("7d", usage.get("seven_day"))):
-        if w:
-            if oauth.window_reset_passed(w):
-                rows.append((label, _passed_reset_body(w)))
-                continue
-            # Pace only applies to the weekly (7d) window, never 5h (issue #125).
-            marker = _pace_marker(w, fetched_at) if label == "7d" else ""
-            # ``pct`` None (utilization unavailable) renders as ``?``, never 0%.
-            pct = f"{w['pct']:>3.0f}%" if isinstance(w.get("pct"), (int, float)) else "   ?"
-            cell = oauth.fresh_reset_strings(w)
-            if cell:
-                countdown, clock = cell
-                rows.append((label, f"{pct}   resets {clock:<12}  in {countdown}{marker}"))
-            else:
-                rows.append((label, f"{pct}{marker}"))
-    for w in usage.get("scoped") or []:
-        if oauth.window_reset_passed(w):
-            rows.append((w["name"], _passed_reset_body(w)))
-            continue
-        # Per-model weekly limits (e.g. Fable). Flag ones at/over the limit so a
-        # maxed model — the usual reason to switch — stands out.
-        marker = "  (!)" if w["pct"] >= 100 else _pace_marker(w, fetched_at)
-        cell = oauth.fresh_reset_strings(w)
-        if cell:
-            countdown, clock = cell
-            rows.append((w["name"], f"{w['pct']:>3.0f}%   resets {clock:<12}  in {countdown}{marker}"))
-        else:
-            rows.append((w["name"], f"{w['pct']:>3.0f}%{marker}"))
-    rejected = usage.get("rejected")
-    if isinstance(rejected, dict):
-        # A refused header probe (setup-tokens): at its limit until it ends.
-        cell = oauth.fresh_reset_strings(rejected)
-        body = f"rejected   until {cell[1]:<12}  in {cell[0]}" if cell else "rejected"
-        rows.append(("probe", body))
-    return rows
+    return [(row.label, row_body(row)) for row in build_usage_rows(usage, fetched_at)]
 
 
 def _pad_row(label: str, body: str, width: int) -> str:
@@ -466,6 +408,7 @@ def _usage_entry_lines(
     entry: UsageEntry,
     login_expires_at: float | None = None,
     account_num: str | int | None = None,
+    layout: BarLayout | None = None,
 ) -> list[str]:
     """Styled usage lines (sans indent) for one account's entry.
 
@@ -488,7 +431,12 @@ def _usage_entry_lines(
     blank. A "login" row (``_login_row``) ends the block while the slot's
     stored login is due for renewal, whichever branch, so it shows under a
     sentinel or a missing measurement too.
+
+    With a ``layout`` (stdout is a terminal) the same block is drawn with
+    usage bars by ``_bar_entry_lines``.
     """
+    if layout is not None:
+        return _bar_entry_lines(entry, login_expires_at, account_num, layout)
     login_row = _login_row(login_expires_at, entry.sentinel == USAGE_RELOGIN_REQUIRED)
     login_line = muted(_pad_row(*login_row, len(login_row[0]) + 1)) if login_row else None
     if entry.sentinel is not None:
@@ -508,21 +456,10 @@ def _usage_entry_lines(
         extra = (login_row,) if login_row is not None else ()
         lines = _format_usage_lines(entry.last_good, entry.fetched_at, extra_rows=extra)
         usage_count = len(lines) - len(extra)
-        out = []
-        if (
-            usage_count
-            and entry.age_s is not None
-            and entry.age_s > _USAGE_AGE_NOTE_S
-            and entry.fetched_at is not None
-        ):
-            age = format_age(int(entry.fetched_at * 1000))
-            if entry.last_error:
-                note = ERROR_NOTES.get(entry.last_error, entry.last_error)
-                out.append(dimmed(f"last read {age} ({note})"))
-            elif entry.decision_value() is None:
-                out.append(dimmed(f"last read {age}"))
-            else:
-                lines[usage_count - 1] += f" · {age}"
+        head, suffix = _usage_age_head(entry, bool(usage_count))
+        out = [dimmed(head)] if head else []
+        if suffix is not None:
+            lines[usage_count - 1] += suffix
         out.extend(
             f"{dimmed('└' if j == len(lines) - 1 else '├')} {muted(line)}"
             for j, line in enumerate(lines)
@@ -535,6 +472,117 @@ def _usage_entry_lines(
     if login_line is not None:
         out.append(f"{dimmed('└')} {login_line}")
     return out
+
+
+def _usage_age_head(entry: UsageEntry, has_rows: bool) -> tuple[str | None, str | None]:
+    """``(head, suffix)`` for a measurement old enough to show its age
+    (``_usage_entry_lines``): a "last read" head when the reading failed or
+    is too old to drive a decision, else an age suffix for the last row.
+    Both None while the reading is current."""
+    if (
+        not has_rows
+        or entry.age_s is None
+        or entry.age_s <= _USAGE_AGE_NOTE_S
+        or entry.fetched_at is None
+    ):
+        return None, None
+    age = format_age(int(entry.fetched_at * 1000))
+    if entry.last_error:
+        note = ERROR_NOTES.get(entry.last_error, entry.last_error)
+        return f"last read {age} ({note})", None
+    if entry.decision_value() is None:
+        return f"last read {age}", None
+    return None, f" · {age}"
+
+
+def _bar_entry_lines(
+    entry: UsageEntry,
+    login_expires_at: float | None,
+    account_num: str | int | None,
+    layout: BarLayout,
+) -> list[str]:
+    """``_usage_entry_lines`` in the bar layout (``list_view``): the same
+    branches and wording, with a bar per window and the states coloured:
+    re-login and an expired login critical, an unavailable or old reading
+    in the warn colour, an API key neutral, a stale reading's bars dimmed.
+
+    Rich and ``list_view`` load here, on the terminal path only, so every
+    other command keeps its import time."""
+    from rich.text import Text
+
+    from claude_swap import list_view
+
+    pal = layout.palette
+    quarantined = entry.sentinel == USAGE_RELOGIN_REQUIRED
+    login_row = _login_row(login_expires_at, quarantined)
+    left = oauth.login_time_left(login_expires_at, quarantined)
+    login_expired = left is not None and left <= 0
+    login_style = pal.sev_crit if login_expired else pal.muted
+    compact_login = (
+        Text(_pad_row(*login_row, len(login_row[0]) + 1), style=login_style)
+        if login_row
+        else None
+    )
+
+    if entry.sentinel is not None:
+        if quarantined:
+            style = pal.sev_crit
+        elif entry.sentinel == USAGE_API_KEY:
+            style = pal.muted
+        else:
+            style = pal.sev_warn
+        head = Text(sentinel_note(entry.sentinel, account_num), style=style)
+        children = []
+        last_seen = last_seen_note(entry)
+        if last_seen is not None and entry.sentinel != USAGE_API_KEY:
+            children.append(Text(last_seen, style=pal.muted))
+        if compact_login is not None:
+            children.append(compact_login)
+        return [list_view.to_ansi(t) for t in (head, *list_view.tree(children))]
+
+    if entry.last_good is not None:
+        rows = build_usage_rows(entry.last_good, entry.fetched_at)
+        stale = entry.age_s is not None and entry.age_s > STALE_OK_S
+        lines = [list_view.usage_row_text(r, layout, stale=stale) for r in rows]
+        head, suffix = _usage_age_head(entry, bool(rows))
+        if suffix is not None:
+            lines[-1].append(suffix, style="dim")
+        if login_row is not None:
+            lines.append(list_view.login_row_text(*login_row, login_expired, layout))
+        out = [Text(head, style=pal.sev_warn)] if head else []
+        out.extend(list_view.tree(lines))
+        return [list_view.to_ansi(t) for t in out]
+
+    detail = "usage unavailable"
+    if entry.last_error:
+        detail += f" ({ERROR_NOTES.get(entry.last_error, entry.last_error)})"
+    out = [Text(detail, style=pal.sev_warn)]
+    if compact_login is not None:
+        out.extend(list_view.tree([compact_login]))
+    return [list_view.to_ansi(t) for t in out]
+
+
+def _bar_row_widths(
+    entry: UsageEntry, login_expires_at: float | None
+) -> tuple[list[str], list[int]]:
+    """Labels and tail widths of the bar rows ``_bar_entry_lines`` draws for
+    one entry, for ``list_view.make_layout``. A sentinel or a missing measurement
+    draws no bar row."""
+    from claude_swap import list_view
+
+    if entry.sentinel is not None or entry.last_good is None:
+        return [], []
+    rows = build_usage_rows(entry.last_good, entry.fetched_at)
+    labels = [row.label for row in rows]
+    tails = [list_view.tail_width(row) for row in rows]
+    _head, suffix = _usage_age_head(entry, bool(rows))
+    if suffix is not None:
+        tails[-1] += len(suffix)
+    login_row = _login_row(login_expires_at, False)
+    if login_row is not None:
+        labels.append(login_row[0])
+        tails.append(len(login_row[1]))
+    return labels, tails
 
 
 def _label_token_status(source: str, credentials: str) -> str | None:
@@ -1419,17 +1467,21 @@ class ClaudeAccountSwitcher:
         than an interactive prompt: session mode ends in an exec, so callers
         need a deterministic resolution.
 
+        The slot number and the record come from one read of the account
+        list. Read separately, a swap or move in another process between the
+        two reads would pair one account's slot number with another
+        account's email and organisation.
+
         Raises:
             AccountNotFoundError: identifier doesn't match any account.
             ConfigError: email matches multiple accounts.
         """
-        self._get_sequence_data_migrated()
-        account_num = self._resolve_account_identifier(identifier)
+        data = self._get_sequence_data_migrated() or {}
+        account_num = self._resolve_account_identifier(identifier, data)
         if not account_num:
             raise AccountNotFoundError(
                 f"No account found with identifier: {identifier}"
             )
-        data = self._get_sequence_data() or {}
         record = data.get("accounts", {}).get(account_num)
         if not record:
             raise AccountNotFoundError(f"Account-{account_num} does not exist")
@@ -1559,6 +1611,12 @@ class ClaudeAccountSwitcher:
         Nothing has moved yet at the call sites, so an unreadable verdict
         aborts here rather than committing a swap/move that silently drops
         the slot's live refresh token in favor of an empty destination.
+
+        A login that an earlier refresh got and could not save is adopted
+        into the backup first (``_adopt_stashed_successor``). It is set aside
+        under the slot number, which the caller is about to change, and the
+        backup it replaces holds a refresh token that is already spent. When
+        the set-aside logins cannot be read, that aborts as well.
         """
         creds, unreadable = self._read_account_credentials_ex(account_num, email)
         if unreadable:
@@ -1567,7 +1625,55 @@ class ClaudeAccountSwitcher:
                 "read (keychain unavailable?); nothing was changed. Retry "
                 "once it is readable again."
             )
-        return creds
+        try:
+            adopted = self._adopt_stashed_successor(account_num, email, creds)
+        except CredentialReadError as e:
+            raise ConfigError(
+                "The logins set aside by earlier refreshes could not be read, "
+                f"so whether Account-{account_num} has a newer login waiting "
+                "cannot be told. Nothing was changed. Retry once they are "
+                "readable again, or see `cswap unclaimed`."
+            ) from e
+        return adopted or creds
+
+    def _ensure_no_refresh_in_flight(self, account_num: str, action: str) -> None:
+        """Refuse a swap or move while the slot's stored login is being
+        refreshed. The caller holds ``self.lock_file``.
+
+        A refresh saves the login it gets back under the slot number it
+        started with, and only while that slot still stores the login it
+        sent (``consume_backup_grant``). After a swap or move in between,
+        the slot is empty or stores another account's login. The new login
+        is then set aside for the old number, where no later pass adopts
+        it, and the account's new slot keeps a refresh token that is
+        already spent.
+
+        A refresh holds the slot's consume lock from before it reads the
+        stored login until it has dealt with the reply, and it reads under
+        ``self.lock_file``. With ``self.lock_file`` held here, a free consume
+        lock therefore means no refresh has read the login it will send: one
+        that starts now reads the slot only after the relocation. The lock
+        is tried once and released, never waited for, because a refresh that
+        holds it needs ``self.lock_file`` to finish.
+
+        A lock file that cannot be opened refuses too: it says nothing about
+        whether a refresh holds the lock.
+        """
+        consume_lock = FileLock(self.credentials_dir / f".consume-{account_num}.lock")
+        try:
+            free = consume_lock.acquire(timeout=0)
+        except OSError as e:
+            raise ConfigError(
+                f"Account-{account_num}'s refresh lock could not be opened "
+                f"({e.strerror or e}), so whether its stored login is being "
+                "refreshed cannot be told. Nothing was changed."
+            ) from e
+        if not free:
+            raise LockError(
+                f"Account-{account_num}'s stored login is being refreshed "
+                f"right now. Nothing was changed; retry {action} in a moment."
+            )
+        consume_lock.release()
 
     def _swap_accounts_locked(self, first: str, second: str) -> tuple[str, str]:
         """Body of :meth:`swap_accounts`; the caller holds ``self.lock_file``.
@@ -1604,6 +1710,8 @@ class ClaudeAccountSwitcher:
         # under a running process.
         self._ensure_no_live_session(num_a, email_a, "--swap-accounts")
         self._ensure_no_live_session(num_b, email_b, "--swap-accounts")
+        self._ensure_no_refresh_in_flight(num_a, "--swap-accounts")
+        self._ensure_no_refresh_in_flight(num_b, "--swap-accounts")
 
         # A profile that rotated past its backup advances the backup first:
         # the backup is what moves, and the profile's Keychain item is deleted
@@ -2063,6 +2171,7 @@ class ClaudeAccountSwitcher:
         # Relocating backups/session under a live session-mode claude would
         # pull state out from under a running process.
         self._ensure_no_live_session(num_src, email, "--move-account")
+        self._ensure_no_refresh_in_flight(num_src, "--move-account")
 
         # Same as swap: the backup is what moves, and the profile's Keychain
         # item is deleted with the old slot key, so a profile that rotated
@@ -2157,24 +2266,41 @@ class ClaudeAccountSwitcher:
         self._logger.info(f"Moved slot: {num_src} ({email}) -> {target}")
 
     def slot_for_directory(self, directory: str | Path) -> tuple[str | None, str | None]:
-        """Resolve a directory to its mapped account slot, for `cswap run`.
+        """Resolve a directory to its mapped account slot.
 
         Returns (slot, email): (None, None) when no mapping covers the
         directory, (None, email) when a mapping exists but its account was
         removed, and (slot, email) when the mapping resolves.
         """
+        slot, email, _ = self.account_for_directory(directory)
+        return slot, email
+
+    def account_for_directory(
+        self, directory: str | Path
+    ) -> tuple[str | None, str | None, str]:
+        """Resolve a directory to its mapped account, for `cswap run`.
+
+        Returns (slot, email, organizationUuid): (None, None, "") when no
+        mapping covers the directory, (None, email, organizationUuid) when a
+        mapping exists but its account was removed, and all three when the
+        mapping resolves.
+
+        The email and organisation UUID are what the mapping names. The slot
+        is only where that account sat when this was read: a later swap or
+        move renumbers it, so a caller that acts on the slot hands the
+        identity along with it.
+        """
         from claude_swap.mappings import MappingStore
 
         match = MappingStore(self.backup_dir).resolve(directory)
         if match is None:
-            return None, None
+            return None, None, ""
         _, entry = match
         email = entry.get("email", "")
+        org_uuid = entry.get("organizationUuid", "") or ""
         seq = self._get_sequence_data_migrated() or {}
-        slot = self._find_account_slot(
-            seq, email, entry.get("organizationUuid", "") or ""
-        )
-        return slot, email
+        slot = self._find_account_slot(seq, email, org_uuid)
+        return slot, email, org_uuid
 
     def list_mappings(self) -> None:
         """Print all directory → account mappings (for `cswap map`)."""
@@ -5204,20 +5330,33 @@ class ClaudeAccountSwitcher:
     ) -> str:
         """`` [org]`` for a per-account listing row, or ``""`` when ``ui.orgTag``
         (``mode``) hides it; ``emails`` lists every managed account's email."""
-        if not org_tag_shown(mode, email, emails):
-            return ""
-        return f" {muted(f'[{self._get_display_tag(email, org_name, org_uuid)}]')}"
+        tag = self._tag_text(mode, emails, email, org_name, org_uuid)
+        return "" if tag is None else f" {muted(f'[{tag}]')}"
 
-    def _find_account_by_alias(self, alias: str) -> str | None:
+    def _tag_text(
+        self, mode: str, emails: list[str], email: str, org_name: str, org_uuid: str
+    ) -> str | None:
+        """The org tag itself, unstyled, or None when ``ui.orgTag`` hides it."""
+        if not org_tag_shown(mode, email, emails):
+            return None
+        return self._get_display_tag(email, org_name, org_uuid)
+
+    def _find_account_by_alias(
+        self, alias: str, data: dict | None = None
+    ) -> str | None:
         """Return the account number whose alias matches (case-insensitive), if any.
 
         An empty ``alias`` never matches: accounts without one store no
         ``alias`` key, and comparing against an empty string would otherwise
         match the first aliasless account.
+
+        ``data`` is the account list to look in. It is read here when the
+        caller does not hand one over.
         """
         if not alias:
             return None
-        data = self._get_sequence_data()
+        if data is None:
+            data = self._get_sequence_data()
         if not data:
             return None
         alias_key = alias.lower()
@@ -5233,10 +5372,17 @@ class ClaudeAccountSwitcher:
             return None
         return num
 
-    def _resolve_account_identifier(self, identifier: str) -> str | None:
+    def _resolve_account_identifier(
+        self, identifier: str, data: dict | None = None
+    ) -> str | None:
         """Resolve account identifier (number, alias, or email) to account number.
 
         Resolution precedence: number -> alias -> email.
+
+        ``data`` is the account list to resolve against. It is read here when
+        the caller does not hand one over. A caller that goes on to use the
+        slot's record passes the list it will take that record from, so both
+        answers describe the same moment.
 
         Raises:
             ConfigError: if the email matches multiple accounts (ambiguous).
@@ -5244,11 +5390,12 @@ class ClaudeAccountSwitcher:
         if identifier.isdigit():
             return identifier
 
-        data = self._get_sequence_data()
+        if data is None:
+            data = self._get_sequence_data()
         if not data:
             return None
 
-        alias_match = self._find_account_by_alias(identifier)
+        alias_match = self._find_account_by_alias(identifier, data)
         if alias_match is not None:
             return alias_match
 
@@ -9814,19 +9961,47 @@ class ClaudeAccountSwitcher:
         seq_data = self._get_sequence_data() or {}
         tag_mode = load_ui_settings(self.backup_dir).org_tag
         emails = [info[1] for info in accounts_info]
+        layout = self._bar_layout(
+            indent=5,
+            blocks=[
+                (entries[str(info[0])], oauth.login_expires_at_epoch(info[5]))
+                for info in accounts_info
+            ],
+        )
         print(bolded("Accounts:"))
         for i, (num, email, org_name, org_uuid, is_active, creds, alias) in enumerate(accounts_info):
-            tag = self._tag_suffix(tag_mode, emails, email, org_name, org_uuid)
-            label = f"{accent(alias)} ({email})" if alias else email
-            markers = ""
-            if is_active:
-                markers += f" {bold_accent('(active)')}"
-            if self._disabled_from_data(seq_data, str(num)):
-                markers += f" {muted('(disabled)')}"
-            markers += _plan_marker(plans.get(str(num)), self._usage_store.clock())
-            print(f"  {num}: {label}{tag}{markers}")
+            disabled = self._disabled_from_data(seq_data, str(num))
+            plan = plans.get(str(num))
+            if layout is not None:
+                from claude_swap import list_view
+
+                plan_age = None
+                if plan and self._usage_store.clock() - plan["fetchedAt"] >= 2 * subscription.PLAN_TTL_S:
+                    plan_age = format_age(int(plan["fetchedAt"] * 1000))
+                header = list_view.account_header(
+                    layout.palette,
+                    num,
+                    email,
+                    alias=alias,
+                    tag=self._tag_text(tag_mode, emails, email, org_name, org_uuid),
+                    active=is_active,
+                    disabled=disabled,
+                    plan=plan["plan"] if plan else None,
+                    plan_age=plan_age,
+                )
+                print(list_view.to_ansi(header))
+            else:
+                tag = self._tag_suffix(tag_mode, emails, email, org_name, org_uuid)
+                label = f"{accent(alias)} ({email})" if alias else email
+                markers = ""
+                if is_active:
+                    markers += f" {bold_accent('(active)')}"
+                if disabled:
+                    markers += f" {muted('(disabled)')}"
+                markers += _plan_marker(plan, self._usage_store.clock())
+                print(f"  {num}: {label}{tag}{markers}")
             login_expires_at = oauth.login_expires_at_epoch(creds)
-            for line in _usage_entry_lines(entries[str(num)], login_expires_at, num):
+            for line in _usage_entry_lines(entries[str(num)], login_expires_at, num, layout):
                 print(f"     {line}")
 
             if show_token_status:
@@ -9870,16 +10045,53 @@ class ClaudeAccountSwitcher:
 
                 print()
                 print(bolded("Running instances:"))
-                for (label, cwd), counts in groups.items():
-                    parts = []
-                    s = counts["sessions"]
-                    if s:
-                        parts.append(f"{s} session{'s' if s > 1 else ''}")
-                    if counts["ide"]:
-                        parts.append("IDE")
-                    print(f"  {dimmed('●')} {muted(label)}   {muted(cwd)}  {dimmed(f'({", ".join(parts)})')}")
+                if layout is not None:
+                    from claude_swap import list_view
+
+                    for line in list_view.instance_lines(
+                        groups.items(), layout.palette, layout.columns
+                    ):
+                        print(list_view.to_ansi(line))
+                else:
+                    for (label, cwd), counts in groups.items():
+                        parts = []
+                        s = counts["sessions"]
+                        if s:
+                            parts.append(f"{s} session{'s' if s > 1 else ''}")
+                        if counts["ide"]:
+                            parts.append("IDE")
+                        print(f"  {dimmed('●')} {muted(label)}   {muted(cwd)}  {dimmed(f'({", ".join(parts)})')}")
         except Exception:
             self._logger.debug("Failed to detect running instances", exc_info=True)
+
+    def _bar_layout(
+        self, indent: int, blocks: list[tuple[UsageEntry, float | None]]
+    ) -> BarLayout | None:
+        """The bar layout for an account view whose rows start ``indent``
+        columns in, fitted to the rows of ``blocks`` (each account's entry and
+        login expiry). None, for the plain layout, when stdout is not a
+        terminal (``list_view``) or when the widest row would not fit the
+        window even with the shortest bar. The ticks mark the switch lines
+        poll planning uses."""
+        from claude_swap import printer
+
+        if not printer.stdout_is_terminal():
+            return None
+        from claude_swap import list_view
+
+        try:
+            threshold, weekly_threshold, _models = self._poll_policy_inputs()
+        except Exception:
+            self._logger.debug("Failed to read the switch lines", exc_info=True)
+            threshold, weekly_threshold = None, None
+        labels: list[str] = []
+        tails: list[int] = []
+        for entry, login_expires_at in blocks:
+            block_labels, block_tails = _bar_row_widths(entry, login_expires_at)
+            labels.extend(block_labels)
+            tails.extend(block_tails)
+        layout = list_view.make_layout(indent, threshold, weekly_threshold, labels, tails)
+        return layout if layout.fits else None
 
     def _active_account_usage(
         self,
@@ -10011,7 +10223,8 @@ class ClaudeAccountSwitcher:
             entry, login_expires_at = self._active_account_usage(
                 account_num, current_email, current_org_uuid, read_only=read_only
             )
-            for line in _usage_entry_lines(entry, login_expires_at, account_num):
+            layout = self._bar_layout(indent=2, blocks=[(entry, login_expires_at)])
+            for line in _usage_entry_lines(entry, login_expires_at, account_num, layout):
                 print(f"  {line}")
         else:
             print(f"{bolded('Status:')} {current_email} {dimmed('(not managed)')}")

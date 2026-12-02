@@ -5,15 +5,17 @@ import json
 import os
 import sys
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
-from claude_swap import macos_keychain
+from claude_swap import macos_keychain, oauth
 from claude_swap.credentials import CredentialStore
 from claude_swap.exceptions import (
     AccountNotFoundError,
     ConfigError,
     CredentialError,
+    LockError,
     SessionError,
     ValidationError,
 )
@@ -511,10 +513,12 @@ class TestSwapAccounts:
     def test_swap_holds_account_lock(
         self, temp_home: Path, sample_sequence_data: dict, monkeypatch
     ):
-        """The whole mutation runs under the same lock switch/persist take."""
+        """The whole mutation runs under the same lock switch/persist take.
+        Each slot's refresh lock is only tried, never held."""
         switcher = ClaudeAccountSwitcher()
         self._write(switcher, sample_sequence_data)
         entered: list[object] = []
+        tried: list[object] = []
 
         class SpyLock:
             def __init__(self, path):
@@ -527,10 +531,18 @@ class TestSwapAccounts:
             def __exit__(self, *exc):
                 return False
 
+            def acquire(self, timeout=None):
+                tried.append((self.path.name, timeout))
+                return True
+
+            def release(self):
+                pass
+
         monkeypatch.setattr("claude_swap.switcher.FileLock", SpyLock)
         switcher.swap_accounts("1", "2")
 
         assert entered == [switcher.lock_file]
+        assert tried == [(".consume-1.lock", 0), (".consume-2.lock", 0)]
 
     def test_swap_moves_session_profiles(
         self, temp_home: Path, sample_sequence_data: dict
@@ -873,3 +885,80 @@ class TestSwapAdoptsSessionCredentials:
             "1", "account1@example.com"
         ) == _creds("stored-1", 1)
         assert switcher._session_dir("1", "account1@example.com").exists()
+
+
+class TestSwapKeepsARefreshedLoginWithItsAccount:
+    """Same reasoning as the move counterpart, for both slots: a refreshed
+    login is saved under the slot number its refresh started with, and
+    ``swap`` changes both numbers."""
+
+    SLOTS = {"1": "account1@example.com", "2": "account2@example.com"}
+
+    def _switcher(self, sample_sequence_data: dict) -> ClaudeAccountSwitcher:
+        switcher = ClaudeAccountSwitcher()
+        switcher._setup_directories()
+        switcher._write_json(switcher.sequence_file, sample_sequence_data)
+        for num, email in self.SLOTS.items():
+            switcher._store._write_account_credentials(
+                num, email, _creds(f"stored-{num}", 1)
+            )
+        return switcher
+
+    @pytest.mark.parametrize("refreshing", ["1", "2"])
+    def test_swap_refuses_while_either_login_is_being_refreshed(
+        self, temp_home: Path, sample_sequence_data: dict, refreshing: str
+    ):
+        """`cswap swap 1 2` in another terminal while a refresh of one of the
+        two accounts waits for the server's reply."""
+        switcher = self._switcher(sample_sequence_data)
+        email = self.SLOTS[refreshing]
+        fresh = _creds(f"fresh-{refreshing}", 9999999999999)
+        refused: list[str] = []
+
+        def reply_during_a_swap(credentials, **kwargs):
+            try:
+                switcher.swap_accounts("1", "2")
+            except LockError as e:
+                refused.append(str(e))
+            return oauth.RefreshOutcome(fresh, None)
+
+        with patch(
+            "claude_swap.oauth.try_refresh_oauth_credentials",
+            side_effect=reply_during_a_swap,
+        ):
+            outcome = switcher.consume_backup_grant(
+                refreshing, email, _creds(f"stored-{refreshing}", 1)
+            )
+
+        assert len(refused) == 1 and f"Account-{refreshing}" in refused[0]
+        assert outcome.error is None
+        assert switcher.read_account_credentials(refreshing, email) == fresh
+        assert switcher.list_unclaimed_credentials() == {}
+        data = switcher._get_sequence_data()
+        assert data["accounts"]["1"]["email"] == self.SLOTS["1"]
+        assert data["accounts"]["2"]["email"] == self.SLOTS["2"]
+
+    def test_swap_takes_along_a_refreshed_login_that_was_set_aside(
+        self, temp_home: Path, sample_sequence_data: dict
+    ):
+        """An earlier refresh of account 1 got a new login and could not save
+        it: slot 1 still stores the spent login, the new one waits for slot 1."""
+        switcher = self._switcher(sample_sequence_data)
+        stored, fresh = _creds("stored-1", 1), _creds("fresh-1", 9999999999999)
+        switcher._store._write_unclaimed_credential(
+            fresh,
+            {
+                "reason": "consume-gate-store-unreadable",
+                "configSlot": "1",
+                "consumedFp": oauth.credential_fingerprint(stored),
+                "fingerprint": oauth.credential_fingerprint(fresh),
+            },
+        )
+
+        switcher.swap_accounts("1", "2")
+
+        assert switcher.read_account_credentials("2", self.SLOTS["1"]) == fresh
+        assert switcher.read_account_credentials(
+            "1", self.SLOTS["2"]
+        ) == _creds("stored-2", 1)
+        assert switcher.list_unclaimed_credentials() == {}

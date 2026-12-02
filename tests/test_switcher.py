@@ -402,6 +402,42 @@ class TestResolveByAlias:
         assert num == "2"
         assert email == "account2@example.com"
 
+    @pytest.mark.parametrize("identifier", ["account2@example.com", "dev"])
+    @pytest.mark.parametrize("reads_before_swap", [1, 2, 3])
+    def test_resolve_account_answers_from_one_read(
+        self,
+        temp_home: Path,
+        sample_sequence_data: dict,
+        monkeypatch,
+        identifier: str,
+        reads_before_swap: int,
+    ):
+        """`cswap swap 1 2` in another terminal lands right after one read of
+        the account list. Whichever read that is, the email and organisation
+        returned are those of the account that was asked for, never the ones
+        of the account the swap put in its old slot."""
+        sample_sequence_data["accounts"]["1"]["organizationUuid"] = "org-1"
+        sample_sequence_data["accounts"]["2"]["organizationUuid"] = "org-2"
+        sample_sequence_data["accounts"]["2"]["alias"] = "dev"
+        switcher = ClaudeAccountSwitcher()
+        self._write(switcher, sample_sequence_data)
+
+        read = switcher._get_sequence_data
+        reads: list[int] = []
+
+        def read_then_swap():
+            data = read()
+            reads.append(1)
+            if len(reads) == reads_before_swap:
+                switcher.swap_accounts("1", "2")
+            return data
+
+        monkeypatch.setattr(switcher, "_get_sequence_data", read_then_swap)
+
+        _, email, org_uuid = switcher.resolve_account(identifier)
+
+        assert (email, org_uuid) == ("account2@example.com", "org-2")
+
 
 class TestAliasCommand:
     """Test ClaudeAccountSwitcher.set_alias()/unset_alias()/list_aliases()."""
@@ -15498,6 +15534,7 @@ class TestRemoveAccountPrunesMappings:
 
         assert store.get(temp_home) is not None
         assert switcher.slot_for_directory(str(temp_home)) == ("5", "a@x.com")
+        assert switcher.account_for_directory(str(temp_home)) == ("5", "a@x.com", "")
 
 
 class TestSwitchRemoveGatesAcceptAlias:
