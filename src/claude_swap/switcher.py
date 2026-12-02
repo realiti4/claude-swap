@@ -145,14 +145,14 @@ SETUP_TOKEN_SCOPES = oauth.SETUP_TOKEN_SCOPES
 # instant (request hygiene; see issue #85).
 _FETCH_STAGGER_S = 0.25
 
-# POST bound for the collector's inactive-slot refresh. A timeout after the
-# request left spends the grant and loses its successor; one before costs a
-# retry, so this is longer than the 10 s default. The longer hold is on
+# POST bound for the collector's inactive-slot refresh: the gate's own default
+# since the gate waits as long as Claude Code does, kept named so the
+# collector's bound stays explicit and tests can scale it. The hold is on
 # `.consume-N.lock` only: contenders give up at 10 s with consume-busy.
 # shortcut: urlopen's timeout is per socket operation, so the pre-send phase
 # also gets 30 s; split connect and read bounds only if fleet logs show
 # pre-send stalls holding the consume lock.
-_COLLECTOR_REFRESH_TIMEOUT_S = 30.0
+_COLLECTOR_REFRESH_TIMEOUT_S = oauth.GATE_REFRESH_TIMEOUT_S
 
 # How long the answer to "is a renewed login waiting in this quarantined
 # slot's session profile" is reused (``_session_login_replaced``). Finding it
@@ -3064,7 +3064,7 @@ class ClaudeAccountSwitcher:
         outcome carries ``consumed_fp`` — strike binding must follow the bytes
         the gate actually POSTed, which may differ from the caller's snapshot.
 
-        ``timeout_s`` bounds the POST; None leaves the refresh's own default.
+        ``timeout_s`` bounds the POST; None uses ``oauth.GATE_REFRESH_TIMEOUT_S``.
 
         The caller must NOT hold ``self.lock_file`` (non-reentrant).
         """
@@ -3097,9 +3097,10 @@ class ClaudeAccountSwitcher:
         # window where a second gate re-read the unchanged backup and POSTed
         # the same one-time-use grant (freshen vs collector). This dedicated
         # lock is contended ONLY by other gates — waiting on it is exactly
-        # the serialization wanted, and the POST is bounded (10 s; the
-        # collector passes `_COLLECTOR_REFRESH_TIMEOUT_S`), so a loser waits
-        # up to this lock's own timeout, then defers.
+        # the serialization wanted. The POST is bounded
+        # (``oauth.GATE_REFRESH_TIMEOUT_S`` per step) and can outlast a
+        # loser's acquire; that loser defers (``consume-busy``) instead of
+        # POSTing a grant that is still on the wire.
         consume_lock = FileLock(
             self.credentials_dir / f".consume-{account_num}.lock"
         )
@@ -3644,7 +3645,9 @@ class ClaudeAccountSwitcher:
         )
         result = oauth.try_refresh_oauth_credentials(
             refresh_input, slot=account_num,
-            **({} if timeout_s is None else {"timeout_s": timeout_s}),
+            timeout_s=(
+                oauth.GATE_REFRESH_TIMEOUT_S if timeout_s is None else timeout_s
+            ),
         )
         if result.error is not None or not result.credentials:
             self._logger.info(

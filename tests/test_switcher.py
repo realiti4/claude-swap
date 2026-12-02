@@ -57,6 +57,14 @@ from claude_swap.usage_store import REFUSAL_BAR_S, SERVE_TTL_S, _row_eligible
 from claude_swap.json_output import USAGE_RELOGIN_REQUIRED
 
 
+def _usage_refused() -> urllib.error.HTTPError:
+    """The usage endpoint's answer to an expired access token."""
+    return urllib.error.HTTPError(
+        "https://api.anthropic.com/api/oauth/usage", 401, "Unauthorized",
+        hdrs=None, fp=None,
+    )
+
+
 def _raise_locked(*args, **kwargs):
     """Stand-in for a locked/unavailable Keychain operation."""
     raise KeychainError("locked")
@@ -3160,6 +3168,27 @@ class TestActiveAccountRefresh:
         }
         write_live.assert_called_once_with(self._REFRESHED)
         write_backup.assert_called_once_with("1", "test@example.com", self._REFRESHED)
+
+    def test_the_active_refresh_keeps_its_short_wait(
+        self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict
+    ):
+        """This POST runs under the locks a `cswap switch` waits 10 s for, so
+        it does not take the gate's longer wait."""
+        switcher = self._switcher(sample_sequence_data)
+
+        with patch.object(switcher, "_read_credentials", return_value=self._EXPIRED), \
+             patch.object(
+                 switcher, "_read_account_credentials", return_value=self._EXPIRED
+             ), \
+             patch.object(switcher, "_write_credentials"), \
+             patch.object(switcher, "_write_account_credentials"), \
+             patch("claude_swap.oauth.try_refresh_oauth_credentials",
+                   return_value=oauth.RefreshOutcome(self._REFRESHED, None)) as post, \
+             patch("claude_swap.oauth.try_fetch_usage_for_account",
+                   return_value=oauth.UsageOutcome({"five_hour": {"pct": 10}})):
+            switcher._fetch_active_usage("1", "test@example.com", self._EXPIRED)
+
+        assert post.call_args.kwargs["timeout_s"] == 6.0
 
     @pytest.mark.parametrize(
         "outcome, ending",
@@ -6360,19 +6389,25 @@ class TestPerformSwitchPostDisplay:
             },
         })
 
+        def usage_after_refresh(access_token, **_kw):
+            if access_token == "sk-live-1":
+                raise _usage_refused()
+            return {
+                "five_hour": {"utilization": 12.0, "resets_at": None},
+                "seven_day": {"utilization": 34.0, "resets_at": None},
+            }
+
         try:
             with patch(
                 # Patch the classifying base (refresh_oauth_credentials delegates
-                # to it), so both the proactive and 401-retry paths see the
-                # rotation regardless of which wrapper they call.
+                # to it), so the refresh after the 401 sees the rotation
+                # regardless of which wrapper it calls.
                 "claude_swap.oauth.try_refresh_oauth_credentials",
                 return_value=oauth.RefreshOutcome(rotated_creds, None),
             ), patch(
+                # The expired token is refused first; the refresh follows.
                 "claude_swap.oauth.request_usage_data",
-                return_value={
-                    "five_hour": {"utilization": 12.0, "resets_at": None},
-                    "seven_day": {"utilization": 34.0, "resets_at": None},
-                },
+                side_effect=usage_after_refresh,
             ), patch(
                 # Account 1 has no stored backup, so the provenance guard
                 # (issue #117) resolves the live credential's owner before
@@ -17911,6 +17946,21 @@ class TestConsumeGate:
         ]
         assert "rt-old" not in caplog.text and "rt-new" not in caplog.text
 
+    def test_the_gate_waits_as_long_as_claude_code_does(
+        self, temp_home: Path, sample_sequence_data: dict
+    ):
+        """Once the request is out, giving up on a slow reply loses the
+        successor (issue #596: a reply that outlasted a 10 s wait)."""
+        s = self._switcher(sample_sequence_data)
+        s._write_account_credentials("1", "test@example.com", self._OLD)
+
+        with patch("claude_swap.oauth.try_refresh_oauth_credentials",
+                   return_value=oauth.RefreshOutcome(self._NEW, None)) as post:
+            s.consume_backup_grant("1", "test@example.com", self._OLD)
+
+        assert oauth.GATE_REFRESH_TIMEOUT_S == 30.0
+        assert post.call_args.kwargs["timeout_s"] == oauth.GATE_REFRESH_TIMEOUT_S
+
     def test_a_refresh_without_a_successor_says_how_it_ended(
         self, temp_home: Path, sample_sequence_data: dict, caplog
     ):
@@ -19144,11 +19194,18 @@ class TestInactiveRefreshRoutesThroughGate:
             direct["called"] = True
             return oauth.RefreshOutcome(None, "transient")
 
+        asked = []
+
+        def usage(access_token, **_kw):
+            asked.append(access_token)
+            if access_token == "sk-old":
+                raise _usage_refused()
+            return {"five_hour": {"utilization": 5}}
+
         with patch("claude_swap.oauth.try_refresh_oauth_credentials",
                    side_effect=direct_post), \
              patch.object(s, "_live_session_pids", return_value=[]), \
-             patch("claude_swap.oauth.request_usage_data",
-                   return_value={"five_hour": {"utilization": 5}}):
+             patch("claude_swap.oauth.request_usage_data", side_effect=usage):
             info = (2, "b@example.com", "", "", False, expired, "")
             record = s._fetch_account_usage(info)
 
@@ -19156,15 +19213,17 @@ class TestInactiveRefreshRoutesThroughGate:
         assert gate["kw"] == {"timeout_s": switcher_module._COLLECTOR_REFRESH_TIMEOUT_S}
         assert "called" not in direct
         assert record.error is None
+        # Asked with the stored token first; the gate ran after its 401.
+        assert asked == ["sk-old", "sk-new"]
 
     def test_a_slow_token_response_still_lands_its_successor(
         self, temp_home: Path, sample_sequence_data: dict, monkeypatch
     ):
         """The server rotates the grant and answers after the gate's default
         bound. Read as transient, the successor is lost and the slot keeps
-        the spent token; the collector's longer bound lands it. The bounds
-        are scaled down from 10 s and 30 s; the endpoint is a real loopback
-        server, so the timeout is the stdlib's own."""
+        the spent token; the collector's own bound lands it. The bounds are
+        scaled down from 30 s; the endpoint is a real loopback server, so the
+        timeout is the stdlib's own."""
         import urllib.request
 
         sample_sequence_data["accounts"]["2"] = {
@@ -19206,9 +19265,13 @@ class TestInactiveRefreshRoutesThroughGate:
 
             monkeypatch.setattr(oauth, "OAUTH_TOKEN_URL", url)
             monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+            def usage(access_token, **_kw):
+                if access_token == "sk-old":
+                    raise _usage_refused()
+                return {"five_hour": {"utilization": 5}}
+
             with patch.object(s, "_live_session_pids", return_value=[]), \
-                 patch("claude_swap.oauth.request_usage_data",
-                       return_value={"five_hour": {"utilization": 5}}):
+                 patch("claude_swap.oauth.request_usage_data", side_effect=usage):
                 s._fetch_account_usage((2, "b@example.com", "", "", False, expired, ""))
 
         assert len(hits) == 1
@@ -19301,9 +19364,9 @@ class TestRefusedAdoptionStaysReadOnly:
         self, temp_home: Path, sample_sequence_data: dict
     ):
         """#590: the config names another account while the live login is this
-        slot's, so the slot is polled as idle. Its expired token must not be
-        refreshed from the backup, and the known-expired token must not be
-        sent to the usage endpoint either."""
+        slot's, so the slot is polled as idle. After the usage endpoint
+        refuses its expired token, the gate must still not refresh it from
+        the backup, and the request is not repeated."""
         sample_sequence_data["accounts"]["2"] = {
             "email": "b@example.com", "uuid": "u2",
             "organizationUuid": "", "organizationName": "",
@@ -19322,12 +19385,13 @@ class TestRefusedAdoptionStaysReadOnly:
 
         with patch("claude_swap.oauth.try_refresh_oauth_credentials") as post, \
              patch.object(s, "_live_session_pids", return_value=[]), \
-             patch("claude_swap.oauth.request_usage_data") as usage:
+             patch("claude_swap.oauth.request_usage_data",
+                   side_effect=_usage_refused()) as usage:
             info = (2, "b@example.com", "", "", False, expired, "")
             record = s._fetch_account_usage(info)
 
         post.assert_not_called()
-        usage.assert_not_called()
+        usage.assert_called_once()
         assert record.error == "live-login"
         assert record.struck_fp is None
         assert s._read_account_credentials("2", "b@example.com") == expired
