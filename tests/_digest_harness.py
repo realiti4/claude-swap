@@ -120,8 +120,13 @@ class EngineHarness:
         self.switcher._write_json(self.switcher.sequence_file, data)
 
     def make_live(self, email: str, num: int) -> None:
+        # The login carries the account's uuid, as one stored by a Claude
+        # Code sign-in does: which slot is active is read from the login.
         (self.temp_home / ".claude" / ".credentials.json").write_text(json.dumps({
-            "claudeAiOauth": {"accessToken": "sk-live", "refreshToken": "rt-live"},
+            "claudeAiOauth": {
+                "accessToken": "sk-live", "refreshToken": "rt-live",
+                "accountUuid": f"uuid-{num}",
+            },
         }))
         (self.temp_home / ".claude.json").write_text(json.dumps({
             "oauthAccount": {"emailAddress": email, "accountUuid": f"uuid-{num}"},
