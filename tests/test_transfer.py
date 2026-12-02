@@ -1352,6 +1352,41 @@ class TestSlimVsFullCredentials:
 # ---------------------------------------------------------------------------
 
 
+class TestExportUnderARelabelledConfig:
+    """#489: the config names account 1 while the live login is account 2's,
+    which is what another host's relabel leaves behind."""
+
+    def test_live_login_is_exported_with_the_slot_it_belongs_to(
+        self, temp_home: Path
+    ):
+        """Account 2 gets the live login and its own stored config. Account 1
+        gets its own stored login, not the live one, and the live config that
+        names it is not paired with account 2's login."""
+        s = _linux_switcher(temp_home)
+        for num, email in ((1, "a@example.com"), (2, "b@example.com")):
+            _seed_account(s, num, email, creds={"claudeAiOauth": {
+                "accessToken": f"at-{num}", "refreshToken": f"rt-{num}",
+            }})
+        s._store._write_active_credentials_file(json.dumps({"claudeAiOauth": {
+            "accessToken": "at-2-live", "refreshToken": "rt-2-live",
+            "accountUuid": "acct-2",
+        }}))
+        s._write_json(s._get_claude_config_path(), {"oauthAccount": {
+            "emailAddress": "a@example.com", "accountUuid": "acct-1",
+            "organizationUuid": "", "organizationName": "",
+        }})
+
+        out_file = temp_home / "backup.cswap"
+        export_accounts(s, str(out_file))
+        accounts = {
+            a["number"]: a for a in json.loads(out_file.read_text())["accounts"]
+        }
+        assert accounts[2]["credentials"]["claudeAiOauth"]["refreshToken"] == "rt-2-live"
+        assert accounts[2]["config"]["oauthAccount"]["emailAddress"] == "b@example.com"
+        assert accounts[1]["credentials"]["claudeAiOauth"]["refreshToken"] == "rt-1"
+        assert accounts[1]["config"]["oauthAccount"]["emailAddress"] == "a@example.com"
+
+
 class TestExportSkipsBrokenSlots:
     """Issue #41: --export (all accounts) should warn-and-skip slots whose
     backup credentials or config are missing, instead of aborting. --export

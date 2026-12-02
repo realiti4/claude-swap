@@ -194,8 +194,15 @@ def export_accounts(
     else:
         target_nums = sorted(accounts_map.keys(), key=int)
 
-    # Identify the live active account (live vault has fresher tokens than backup)
+    # The slot whose login is live is exported from the live store, which
+    # holds fresher tokens than its backup. Which slot that is, the login
+    # says (switcher._active_slot); the config only names an account.
     current_identity = switcher._get_current_account()
+    active_num = None
+    if current_identity is not None:
+        active_num = switcher._active_slot(
+            sequence_data, current_identity, cached=False
+        )[0]
 
     accounts_payload: list[dict[str, Any]] = []
     for num in target_nums:
@@ -203,11 +210,11 @@ def export_accounts(
         email = record.get("email", "")
         org_uuid = record.get("organizationUuid", "") or ""
 
-        is_active = (
-            current_identity is not None
-            and current_identity[0] == email
-            and current_identity[1] == org_uuid
-        )
+        is_active = num == active_num
+        # The live config goes with the live login only while it names the
+        # same account. Relabelled by another host, it describes that host's
+        # account, and this slot's own config is the one in its backup.
+        live_config = is_active and current_identity == (email, org_uuid)
 
         if is_active:
             creds_text = switcher._read_credentials()
@@ -215,12 +222,14 @@ def export_accounts(
                 raise CredentialReadError(
                     f"failed to read live credentials for active account {email}"
                 )
+        else:
+            creds_text = switcher._read_account_credentials(num, email)
+        if live_config:
             config_path = switcher._get_claude_config_path()
             if not config_path.exists():
                 raise ConfigError("Claude config file not found")
             config_text = config_path.read_text(encoding="utf-8")
         else:
-            creds_text = switcher._read_account_credentials(num, email)
             config_text = switcher._read_account_config(num, email)
             if not creds_text or not config_text:
                 if explicit_account:
@@ -657,10 +666,11 @@ def import_accounts(
     # path instead.
     identity = switcher._get_current_account()
     if identity is not None and final is not None:
-        live_slot = switcher._find_account_slot(final, identity[0], identity[1])
+        live_slot = switcher._active_slot(final, identity)[0]
         if live_slot is not None and live_slot in written_slots:
+            live_email = final["accounts"][live_slot].get("email") or identity[0]
             _eprint(
-                f"Note: {identity[0]} is your current live login — activate the "
+                f"Note: {live_email} is your current live login — activate the "
                 f"imported credentials with: cswap --switch-to {live_slot} --force"
             )
 

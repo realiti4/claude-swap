@@ -1794,6 +1794,81 @@ class TestRun:
         )
         assert exc.value.env["CLAUDE_CONFIG_DIR"] == str(session_dir)
 
+    @staticmethod
+    def _default_login_of(manager, account_uuid: str, org_uuid: str) -> None:
+        """Put a login in the default profile that carries these account ids,
+        as one stored by a Claude Code sign-in does."""
+        manager.switcher._store._write_active_credentials_file(json.dumps({
+            "claudeAiOauth": {
+                "accessToken": "live-access",
+                "refreshToken": "live-refresh",
+                "expiresAt": 9999999999999,
+                "accountUuid": account_uuid,
+                "organizationUuid": org_uuid,
+            }
+        }))
+
+    def test_fast_path_follows_the_login_under_a_relabelled_config(
+        self, manager, capture_exec, monkeypatch, capsys
+    ):
+        # #489: the config names account 1, the default login is account 2's.
+        # Plain claude already runs as account 2, and a session for it would
+        # be a second copy of that login.
+        monkeypatch.setattr(
+            manager.switcher,
+            "_get_current_account",
+            lambda: ("account1@example.com", "org-uuid-1"),
+        )
+        self._default_login_of(manager, "uuid-2", ORG_UUID)
+        with pytest.raises(_ExecCalled) as exc:
+            manager.run("2", [])
+
+        assert "CLAUDE_CONFIG_DIR" not in exc.value.env
+        assert "already the active default login" in capsys.readouterr().out
+
+    def test_config_naming_the_account_is_no_fast_path_for_another_login(
+        self,
+        manager,
+        capture_exec,
+        monkeypatch,
+        auth_status_tracks_seed,
+        refresh_rotates,
+    ):
+        # The other way round: the config names account 2, but plain claude
+        # would run as account 1, whose login the default profile holds.
+        monkeypatch.setattr(
+            manager.switcher,
+            "_get_current_account",
+            lambda: (ACCOUNT_EMAIL, ORG_UUID),
+        )
+        self._default_login_of(manager, "uuid-1", "org-uuid-1")
+        with pytest.raises(_ExecCalled) as exc:
+            manager.run("2", [])
+
+        session_dir = session_dir_for(
+            manager.switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
+        )
+        assert exc.value.env["CLAUDE_CONFIG_DIR"] == str(session_dir)
+
+    def test_preset_config_dir_reads_the_default_profiles_login(
+        self, manager, capture_exec, monkeypatch, capsys
+    ):
+        # Written before the variable is set: this is the default profile's
+        # login, which is the one the fast path would run on.
+        self._default_login_of(manager, "uuid-2", ORG_UUID)
+        monkeypatch.setenv("CLAUDE_CONFIG_DIR", "/somewhere/else")
+        monkeypatch.setattr(
+            session_mod.SessionManager,
+            "_default_login_identity",
+            staticmethod(lambda: ("account1@example.com", "org-uuid-1")),
+        )
+        with pytest.raises(_ExecCalled) as exc:
+            manager.run("2", [])
+
+        assert "CLAUDE_CONFIG_DIR" not in exc.value.env
+        assert "already the active default login" in capsys.readouterr().out
+        assert os.environ["CLAUDE_CONFIG_DIR"] == "/somewhere/else"
+
     def test_preset_config_dir_still_uses_session_for_other_account(
         self,
         manager,

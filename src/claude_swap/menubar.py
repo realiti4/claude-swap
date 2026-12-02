@@ -790,6 +790,7 @@ def run(switcher) -> int:
             self._refreshing = False
             self._config_path = switcher._get_claude_config_path()
             self._config_mtime = 0.0
+            self._config_email: str | None = None  # the account the config last named
             self._last_usage_log: dict = {}  # account num -> last-logged (5h, 7d) key
             # Auto-switch engine (the same one `cswap auto` runs), hosted in a
             # background thread while enabled.
@@ -904,12 +905,16 @@ def run(switcher) -> int:
 
         def _detect_active_change(self):
             # Reflect account switches from any source (menu, CLI, auto engine)
-            # within ~1s. Detecting *which* account is active is a cheap local
-            # read of ~/.claude.json -- no Keychain or usage API -- so we can do
-            # it on every tick. We gate the read on the file's mtime (a cheap
+            # within ~1s. A switch rewrites the account ~/.claude.json names,
+            # and reading that is cheap -- no Keychain or usage API -- so we can
+            # do it on every tick. We gate the read on the file's mtime (a cheap
             # stat) so a large config isn't parsed each second, and only kick a
-            # refresh when the active email actually changed (Claude Code rewrites
-            # this file often for unrelated reasons).
+            # refresh when the named email actually changed (Claude Code rewrites
+            # this file often for unrelated reasons). The refresh then reads
+            # which account is active from the login. The name is compared
+            # with the last name seen, not with the active account: the two
+            # can differ for as long as another host's relabel stands, and
+            # every rewrite of the file would start a refresh.
             if self._refreshing:
                 return  # a worker is already in-flight; it refreshes the marker
             try:
@@ -921,7 +926,8 @@ def run(switcher) -> int:
             self._config_mtime = mtime
             current = self.switcher._get_current_account()
             email = current[0] if current else None
-            if email and email != self.snapshot.get("active_email"):
+            if email and email != self._config_email:
+                self._config_email = email
                 self.refresh_async()
 
         # ---- auto-switch engine ----------------------------------------------
