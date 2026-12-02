@@ -21,6 +21,7 @@ from claude_swap.exceptions import (
 from claude_swap.models import Platform
 from claude_swap.session import keychain_service_name
 from claude_swap.switcher import ClaudeAccountSwitcher
+from tests.conftest import _write_slot_backup
 
 
 class TestMoveAccount:
@@ -528,7 +529,7 @@ class TestMoveAccount:
         and never delete the old one."""
         switcher = ClaudeAccountSwitcher()
         self._write(switcher, sample_sequence_data)
-        switcher._write_account_credentials("2", "account2@example.com", "creds-two")
+        _write_slot_backup(switcher, "2", "account2@example.com", "creds-two")
 
         data = switcher._get_sequence_data()
         data["accounts"]["5"] = data["accounts"].pop("2")

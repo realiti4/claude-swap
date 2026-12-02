@@ -42,6 +42,7 @@ from claude_swap.switcher import (
     _format_usage_lines,
     _usage_entry_lines,
 )
+from tests.conftest import _write_slot_backup
 
 
 def _usage_refused() -> urllib.error.HTTPError:
@@ -10269,7 +10270,7 @@ class TestStashAndRetentionStore:
         store._write_account_credentials("1", email, "live-material")
         # A genuinely stale leftover under a slot the roster no longer
         # lists — e.g. left behind by an earlier bare renumber.
-        store._write_account_credentials("2", email, "stale-leftover")
+        _write_slot_backup(switcher, "2", email, "stale-leftover")
 
         store.delete_account_credentials_strict("1", email)
 
@@ -10349,7 +10350,7 @@ class TestStashAndRetentionStore:
                 },
             },
         )
-        store._write_account_credentials("3", email_c, "creds-c")
+        _write_slot_backup(switcher, "3", email_c, "creds-c")
 
         # One edit: remove slot 1 (2->1, 3->2) and add a new account, which
         # takes the freed number "3".
@@ -10401,7 +10402,7 @@ class TestStashAndRetentionStore:
         store._write_account_credentials("1", email, "slot-1-lineage")
         # A leaked orphan at a freed number, keyed to the shared email —
         # e.g. left behind by an earlier renumber of slot 1's own history.
-        store._write_account_credentials("3", email, "slot-1-lineage")
+        _write_slot_backup(switcher, "3", email, "slot-1-lineage")
 
         assert store._read_account_credentials("2", email) == "", (
             "DEFECT: the leaked orphan was mirrored into slot 2, "
@@ -10413,6 +10414,59 @@ class TestStashAndRetentionStore:
         # Never touch the source items.
         assert store._read_account_credentials_direct("1", email) == "slot-1-lineage"
         assert store._read_account_credentials_direct("3", email) == "slot-1-lineage"
+
+    @pytest.mark.parametrize("mac", [False, True], ids=["enc", "keychain"])
+    def test_a_removed_accounts_leftover_is_never_lent_to_a_same_email_slot(
+        self, temp_home, monkeypatch, mac,
+    ):
+        """CRITICAL: ``remove_account``'s credential delete is best effort (a
+        failed ``.enc`` unlink or Keychain delete is logged and the roster
+        row is dropped anyway), so the removed account's backup can survive
+        its removal. The sweep must not mirror that leftover into the next
+        same-email slot: it is a different account, and its refresh token
+        (and seat tier) would be lent to it. Removal unlinks the config
+        record, a bare renumber keeps it, and that is what tells them apart.
+        """
+        switcher = self._switcher(temp_home)
+        if mac:
+            switcher.platform = Platform.MACOS
+        store = switcher._store
+        email = "shared@example.com"
+        switcher._write_json(
+            switcher.sequence_file,
+            {
+                "activeAccountNumber": 2,
+                "lastUpdated": "2024-01-01T00:00:00Z",
+                "sequence": [1, 2],
+                "accounts": {
+                    "1": {"email": email, "uuid": "uuid-1", "organizationUuid": "org-1"},
+                    "2": {"email": email, "uuid": "uuid-2", "organizationUuid": "org-2"},
+                },
+            },
+        )
+        _write_slot_backup(switcher, "1", email, "removed-lineage")
+
+        with monkeypatch.context() as m:
+            if mac:
+                m.setattr(macos_keychain, "delete_password", _raise_locked)
+            else:
+                real_unlink = Path.unlink
+
+                def unlink(self, *a, **k):
+                    if self.name == f".creds-1-{email}.enc":
+                        raise PermissionError("injected")
+                    return real_unlink(self, *a, **k)
+
+                m.setattr(Path, "unlink", unlink)
+            switcher.remove_account("1", assume_yes=True)
+        store._keychain_disabled_until = 0.0  # the failed delete's back-off
+        assert "1" not in switcher._get_sequence_data()["accounts"]
+        assert store._read_account_credentials_direct("1", email) == "removed-lineage"
+
+        assert store._read_account_credentials("2", email) == ""
+        assert store._read_account_credentials_direct("2", email) == "", (
+            "the sweep wrote the removed account's leftover under slot 2"
+        )
 
     def test_renumber_fallback_finds_a_stale_backup_after_two_removals_in_one_edit(
         self, temp_home,
@@ -10441,7 +10495,7 @@ class TestStashAndRetentionStore:
                 },
             },
         )
-        store._write_account_credentials("5", emails[5], "creds-five")
+        _write_slot_backup(switcher, "5", emails[5], "creds-five")
 
         # One wholesale edit removes slots 1 and 2; 3,4,5 shift to 1,2,3.
         switcher._write_json(
@@ -10483,7 +10537,7 @@ class TestStashAndRetentionStore:
                 },
             },
         )
-        store._write_account_credentials("5", emails[5], "creds-five")
+        _write_slot_backup(switcher, "5", emails[5], "creds-five")
 
         switcher._write_json(
             switcher.sequence_file,
@@ -10525,7 +10579,7 @@ class TestStashAndRetentionStore:
                 },
             },
         )
-        store._write_account_credentials("11", emails[11], "creds-eleven")
+        _write_slot_backup(switcher, "11", emails[11], "creds-eleven")
 
         # One wholesale edit drops 8 of 12 accounts; account 11 survives,
         # renumbered to slot 4.
@@ -10645,7 +10699,7 @@ class TestStashAndRetentionStore:
         # store's point of view, indistinguishable from a genuine renumber
         # leftover, but here it is a foreign leftover: slot 2 has always
         # been email_b's, never email_c's.
-        store._write_account_credentials("2", email_c, "foreign-leftover")
+        _write_slot_backup(switcher, "2", email_c, "foreign-leftover")
         switcher._write_json(
             switcher.sequence_file,
             {
@@ -10711,9 +10765,9 @@ class TestStashAndRetentionStore:
         # slot order by the sweep: 2, 3, 5. Newest sits at 3 — neither the
         # first nor the last candidate the sweep appends, and neither the
         # lowest nor the highest slot number.
-        store._write_account_credentials("2", email, oldest)
-        store._write_account_credentials("3", email, newest)
-        store._write_account_credentials("5", email, middle_gen)
+        _write_slot_backup(switcher, "2", email, oldest)
+        _write_slot_backup(switcher, "3", email, newest)
+        _write_slot_backup(switcher, "5", email, middle_gen)
 
         assert store._read_account_credentials("6", email) == newest, (
             "DEFECT: the sweep did not converge on the newest generation "
@@ -10757,7 +10811,7 @@ class TestStashAndRetentionStore:
                 "accounts": {"3": {"email": email, "uuid": "uuid-e"}},
             },
         )
-        store._write_account_credentials("3", email, b1)
+        _write_slot_backup(switcher, "3", email, b1)
         switcher._write_json(
             switcher.sequence_file,
             {
@@ -10768,7 +10822,7 @@ class TestStashAndRetentionStore:
             },
         )
         store._read_account_credentials("2", email)
-        store._write_account_credentials("2", email, b2)
+        _write_slot_backup(switcher, "2", email, b2)
         switcher._write_json(
             switcher.sequence_file,
             {
@@ -10828,7 +10882,7 @@ class TestStashAndRetentionStore:
                 "accounts": {"3": {"email": email, "uuid": "uuid-e"}},
             },
         )
-        store._write_account_credentials("3", email, b1)
+        _write_slot_backup(switcher, "3", email, b1)
         switcher._write_json(
             switcher.sequence_file,
             {
@@ -10899,7 +10953,7 @@ class TestStashAndRetentionStore:
         # Slot "2" is off-roster (a renumber's leftover) but still holds
         # this email's real backup; slot "4" — what the roster claims — is
         # genuinely empty.
-        store._write_account_credentials("2", email, leftover)
+        _write_slot_backup(switcher, "2", email, leftover)
 
         caplog.clear()
         with caplog.at_level(logging.WARNING, logger="claude-swap"):
@@ -11017,7 +11071,7 @@ class TestStashAndRetentionStore:
             },
         )
         # A stale leftover the sweep will find at slot 2 (freed, off-roster).
-        store._write_account_credentials("2", email, stale)
+        _write_slot_backup(switcher, "2", email, stale)
 
         orig_direct = store._read_account_credentials_direct
 
@@ -11068,7 +11122,7 @@ class TestStashAndRetentionStore:
             },
         )
         # A stale leftover the sweep will find at slot 2 (freed, off-roster).
-        store._write_account_credentials("2", email, stale)
+        _write_slot_backup(switcher, "2", email, stale)
 
         orig_direct = store._read_account_credentials_direct
         calls_to_target = [0]
@@ -11129,7 +11183,7 @@ class TestStashAndRetentionStore:
                 "accounts": {"1": {"email": email, "uuid": "uuid-1"}},
             },
         )
-        store._write_account_credentials("2", email, stale_swept)
+        _write_slot_backup(switcher, "2", email, stale_swept)
 
         orig_direct = store._read_account_credentials_direct
 

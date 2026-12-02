@@ -385,6 +385,7 @@ class _StoreHost(Protocol):
 
     platform: Platform
     credentials_dir: Path
+    configs_dir: Path
     # The account registry (``sequence.json``): its stat is the "did the
     # account set change?" signal the backup read cache is keyed on.
     sequence_file: Path
@@ -1507,6 +1508,9 @@ class CredentialStore:
         merely unreadable — see ``_read_account_credentials_ex``), retry the
         same email under every OTHER slot number up to a bound — exact
         lookups only, never a wildcard scan (neither backend supports one).
+        Only a number whose config record survives is probed: removal unlinks
+        it (its best-effort credential delete may leave a leftover), a bare
+        renumber does not.
         Never-delete means several hits can legitimately exist; the NEWEST
         generation (by ``expiresAt`` — see ``_credential_generation``) is the
         one mirrored under ``account_num`` — the source slot is never
@@ -1638,6 +1642,8 @@ class CredentialStore:
                 continue  # sibling with its own backup, not ours to borrow
             if other_email is not None and not probe_reassigned_slots:
                 continue  # occupied by a different identity; see docstring
+            if not (self._host.configs_dir / f".claude-config-{other_num}-{email}.json").exists():
+                continue  # removal unlinks the config record, a bare renumber keeps it
             sub_failed: list = []
             candidate = self._read_account_credentials_direct(other_num, email, sub_failed)
             if sub_failed:

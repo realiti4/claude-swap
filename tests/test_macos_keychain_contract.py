@@ -140,6 +140,9 @@ class TestBackupCredentialsSecurity:
         data["sequence"] = [1, 2, 3]
         macos_switcher._setup_directories()
         macos_switcher._write_json(macos_switcher.sequence_file, data)
+        # The sweep probes only keys with a config record, like a renumbered slot's old key.
+        for old_num in ("4", "5"):
+            macos_switcher._write_account_config(old_num, "account3@example.com", "{}")
 
         with patch("claude_swap.credentials.macos_keychain") as mock_kc:
             mock_kc.get_password.return_value = None
