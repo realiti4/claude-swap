@@ -5023,7 +5023,11 @@ class ClaudeAccountSwitcher:
             # switch, so a healthy slot then keeps its own. A dead slot
             # refuses only a live credential that is the OLDER login.
             stored_at, live_at = _refresh_expiry(stored), _refresh_expiry(creds)
-            if stored and not self._slot_token_dead(owner, owner_email):
+            # `stored` is the owner's backup and `creds` the incoming live
+            # login, so judge the backup whatever slot the live ids name.
+            if stored and not self._slot_token_dead(
+                owner, owner_email, is_active=False
+            ):
                 if not newer_login(live_at, stored_at):
                     self._store._log_detected_login(
                         creds, slot=owner, outcome="refused: healthy slot kept",
@@ -9307,7 +9311,9 @@ class ClaudeAccountSwitcher:
         email = record.get("email") or ""
         if not email:
             return False
-        if not self._slot_token_dead(str(foreign_slot), email):
+        # The incoming login is the live one, so the slot's own stored source
+        # is its backup, whatever slot the live ids name.
+        if not self._slot_token_dead(str(foreign_slot), email, is_active=False):
             # A LATER LOGIN DOES NOT WAIT FOR THE SLOT TO DIE. `_refresh_expiry`
             # orders LOGINS -- its docstring carries the property and what
             # breaks without it -- so a value above the slot's is a later
@@ -9434,7 +9440,9 @@ class ClaudeAccountSwitcher:
         )
         return slot in cleared
 
-    def _slot_token_dead(self, num: str, email: str) -> bool:
+    def _slot_token_dead(
+        self, num: str, email: str, *, is_active: bool | None = None
+    ) -> bool:
         """Is this slot quarantined as refresh-token-dead, right now?
 
         The same question :meth:`_entry_token_dead` answers for the collectors,
@@ -9477,7 +9485,8 @@ class ClaudeAccountSwitcher:
             # credential reads below (a Keychain call per slot on macOS)
             # unconditionally reached otherwise.
             return False
-        is_active = num == self.current_account_number()
+        if is_active is None:
+            is_active = num == self.current_account_number()
         # The backup is a stored source on BOTH paths — directly when idle,
         # and as _entry_token_dead's second source when active — and each
         # turns an unreadable one into "dead" by a different route: an empty
