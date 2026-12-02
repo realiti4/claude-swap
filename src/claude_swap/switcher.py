@@ -7037,7 +7037,9 @@ class ClaudeAccountSwitcher:
                 if layout is not None:
                     from claude_swap import list_view
 
-                    for line in list_view.instance_lines(groups.items(), layout.palette):
+                    for line in list_view.instance_lines(
+                        groups.items(), layout.palette, layout.columns
+                    ):
                         print(list_view.to_ansi(line))
                 else:
                     for (label, cwd), counts in groups.items():
@@ -7056,8 +7058,10 @@ class ClaudeAccountSwitcher:
     ) -> BarLayout | None:
         """The bar layout for an account view whose rows start ``indent``
         columns in, fitted to the rows of ``blocks`` (each account's entry and
-        login expiry), or None when stdout is not a terminal (``list_view``).
-        The ticks mark the switch lines poll planning uses."""
+        login expiry). None, for the plain layout, when stdout is not a
+        terminal (``list_view``) or when the widest row would not fit the
+        window even with the shortest bar. The ticks mark the switch lines
+        poll planning uses."""
         from claude_swap import printer
 
         if not printer.stdout_is_terminal():
@@ -7075,7 +7079,8 @@ class ClaudeAccountSwitcher:
             block_labels, block_tails = _bar_row_widths(entry, login_expires_at)
             labels.extend(block_labels)
             tails.extend(block_tails)
-        return list_view.make_layout(indent, threshold, weekly_threshold, labels, tails)
+        layout = list_view.make_layout(indent, threshold, weekly_threshold, labels, tails)
+        return layout if layout.fits else None
 
     def _active_account_usage(
         self, account_num: str, current_email: str, org_uuid: str

@@ -281,7 +281,7 @@ class TestInstances:
         }
         lines = [
             list_view.to_ansi(t)
-            for t in list_view.instance_lines(groups.items(), Palette.DARK)
+            for t in list_view.instance_lines(groups.items(), Palette.DARK, 110)
         ]
         assert lines == [
             "  ● Desktop  ~/b            (3 sessions)",
@@ -297,7 +297,7 @@ class TestInstances:
         }
         cli, ide = (
             list_view.to_ansi(t)
-            for t in list_view.instance_lines(groups.items(), Palette.DARK)
+            for t in list_view.instance_lines(groups.items(), Palette.DARK, 110)
         )
         assert "38;2;215;135;95" in cli  # accent
         assert "38;2;175;135;215" in ide  # violet
@@ -435,3 +435,118 @@ class TestStatus:
             line.startswith("  ├ 5h:") and BAR_FILLED in line
             for line in out.splitlines()
         )
+
+
+# ---------------------------------------------------------------------------
+# Narrow windows: the plain layout instead of rows that wrap
+# ---------------------------------------------------------------------------
+
+
+def _ahead_of_pace() -> dict:
+    """The widest usual block: a long countdown and "(ahead of pace)" on the
+    7d and Fable rows, which needs 81 columns with the shortest bar."""
+    week = 5 * DAY + 23 * 3600
+    return {
+        "five_hour": {"pct": 34.0, "resets_at": _iso_in(7200)},
+        "seven_day": {"pct": 60.0, "resets_at": _iso_in(week)},
+        "scoped": [{"name": "Fable", "pct": 60.0, "resets_at": _iso_in(week)}],
+    }
+
+
+def _list_output(switcher, entries, monkeypatch, capsys, *, terminal: bool) -> str:
+    monkeypatch.setattr(printer, "stdout_is_terminal", lambda: terminal)
+    creds = json.dumps({"claudeAiOauth": {"accessToken": "sk-test"}})
+    with patch.object(switcher, "_read_credentials", return_value=creds), \
+         patch.object(switcher, "_read_account_credentials", return_value=creds), \
+         patch.object(switcher, "_collect_usage_entries", return_value=entries), \
+         patch("claude_swap.switcher.get_running_instances", return_value=([], [])):
+        switcher.list_accounts()
+    return capsys.readouterr().out
+
+
+class TestNarrowWindow:
+    def test_the_widest_block_needs_81_columns(self, monkeypatch):
+        entry = UsageEntry(last_good=_ahead_of_pace(), fetched_at=time.time(), age_s=0)
+        labels, tails = _bar_row_widths(entry, None)
+        monkeypatch.setenv("COLUMNS", "81")
+        assert list_view.make_layout(5, 90.0, None, labels, tails).fits
+        monkeypatch.setenv("COLUMNS", "80")
+        assert not list_view.make_layout(5, 90.0, None, labels, tails).fits
+
+    @pytest.mark.parametrize("columns", [80, 60])
+    def test_list_prints_the_plain_layout_when_a_row_would_wrap(
+        self, seeded, capsys, monkeypatch, columns
+    ):
+        printer._colors_enabled = False
+        entries = {
+            "1": UsageEntry(last_good=_ahead_of_pace(), fetched_at=time.time(), age_s=0),
+            "2": UsageEntry(last_good=_measured(), fetched_at=time.time(), age_s=0),
+        }
+        plain = _list_output(seeded, entries, monkeypatch, capsys, terminal=False)
+        monkeypatch.setenv("COLUMNS", str(columns))
+        narrow = _list_output(seeded, entries, monkeypatch, capsys, terminal=True)
+        assert "(ahead of pace)" in plain
+        assert narrow == plain
+
+    def test_list_keeps_the_bars_at_80_columns_when_every_row_fits(
+        self, seeded, capsys, monkeypatch
+    ):
+        printer._colors_enabled = False
+        monkeypatch.setenv("COLUMNS", "80")
+        entries = {
+            "1": UsageEntry(last_good=_measured(), fetched_at=time.time(), age_s=0),
+            "2": UsageEntry(last_good=_measured(80.0, 20.0), fetched_at=time.time(), age_s=0),
+        }
+        out = _list_output(seeded, entries, monkeypatch, capsys, terminal=True)
+        assert BAR_FILLED in out
+        assert [line for line in out.splitlines() if len(line) > 80] == []
+
+    def _status(self, seeded, capsys, monkeypatch, columns: int, terminal: bool) -> str:
+        monkeypatch.setattr(printer, "stdout_is_terminal", lambda: terminal)
+        monkeypatch.setenv("COLUMNS", str(columns))
+        entry = UsageEntry(last_good=_ahead_of_pace(), fetched_at=time.time(), age_s=0)
+        with patch.object(seeded, "_active_account_usage", return_value=(entry, None)):
+            seeded.status()
+        return capsys.readouterr().out
+
+    def test_status_prints_the_plain_layout_at_60_columns(self, seeded, capsys, monkeypatch):
+        printer._colors_enabled = False
+        plain = self._status(seeded, capsys, monkeypatch, 60, terminal=False)
+        assert self._status(seeded, capsys, monkeypatch, 60, terminal=True) == plain
+
+    def test_status_keeps_the_bars_at_80_columns(self, seeded, capsys, monkeypatch):
+        # Its rows start two columns in, three fewer than in cswap list, so
+        # the widest block still fits.
+        printer._colors_enabled = False
+        out = self._status(seeded, capsys, monkeypatch, 80, terminal=True)
+        rows = [line for line in out.splitlines() if BAR_TICK in line]
+        assert len(rows) == 3
+        assert all(len(line) <= 80 for line in rows)
+
+
+class TestInstanceAlignment:
+    _GROUPS = {
+        ("CLI", "~/a"): {"sessions": 2, "ide": 0},
+        ("Desktop", "~/workspace/a-rather-long-project-name/with/a/deep/sub/dir"): {"sessions": 1, "ide": 0},
+    }
+
+    def _lines(self, groups, columns: int) -> list[str]:
+        printer._colors_enabled = False
+        return [
+            list_view.to_ansi(t)
+            for t in list_view.instance_lines(groups.items(), Palette.DARK, columns)
+        ]
+
+    @pytest.mark.parametrize("columns", [80, 60])
+    def test_a_long_path_does_not_pad_every_row(self, columns):
+        short, long = self._lines(self._GROUPS, columns)
+        assert short == "  ● CLI      ~/a  (2 sessions)"
+        assert long.endswith("/sub/dir  (1 session)")
+
+    @pytest.mark.parametrize("columns", [80, 60])
+    def test_counts_line_up_while_every_row_fits(self, columns):
+        groups = {("CLI", "~/a"): {"sessions": 2, "ide": 0}, ("Desktop", "~/bcd"): {"sessions": 1, "ide": 0}}
+        assert self._lines(groups, columns) == [
+            "  ● CLI      ~/a    (2 sessions)",
+            "  ● Desktop  ~/bcd  (1 session)",
+        ]

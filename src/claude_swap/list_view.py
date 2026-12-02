@@ -4,7 +4,9 @@ When stdout is a terminal (``printer.stdout_is_terminal``), the account views dr
 each usage window as a bar in the style of ``cswap watch``, colour the
 figures by severity, and set the account header and the running instances
 in columns. Output that is piped or captured keeps the plain text layout,
-byte for byte, because scripts and the TUI's captured actions read it.
+byte for byte, because scripts and the TUI's captured actions read it. So
+does a window too narrow for the widest row with the shortest bar
+(``BarLayout.fits``), which would otherwise wrap.
 
 The pieces here are built as Rich ``Text`` and turned into a string by
 ``to_ansi``, which goes through ``printer.colors_enabled`` like every other
@@ -79,9 +81,20 @@ class BarLayout:
     def bar_width(self) -> int:
         """Bar cells: as many as the terminal leaves beside the widest label
         and tail, within ``BAR_MIN``..``BAR_MAX``."""
+        return max(BAR_MIN, min(BAR_MAX, self._room))
+
+    @property
+    def fits(self) -> bool:
+        """Whether the widest row fits the terminal with a bar of at least
+        ``BAR_MIN`` cells. When it doesn't, the view prints its plain layout
+        instead of rows that wrap."""
+        return self._room >= BAR_MIN
+
+    @property
+    def _room(self) -> int:
+        """Columns left for the bar beside the widest label and tail."""
         # tree glyph and space, "label:", space, bar, space, tail
-        room = self.columns - self.indent - 2 - (self.label_width + 1) - 1 - 1 - self.tail_width
-        return max(BAR_MIN, min(BAR_MAX, room))
+        return self.columns - self.indent - 2 - (self.label_width + 1) - 1 - 1 - self.tail_width
 
 
 def make_layout(
@@ -311,15 +324,33 @@ def _count_text(counts: dict[str, int], palette: Palette) -> Text:
 
 
 def instance_lines(
-    groups: Iterable[tuple[tuple[str, str], dict[str, int]]], palette: Palette
+    groups: Iterable[tuple[tuple[str, str], dict[str, int]]],
+    palette: Palette,
+    columns: int,
 ) -> list[Text]:
-    """The running-instances rows in columns, busiest first, each label in
-    its entrypoint's tint: ``  ● CLI      ~/workspace/x   (2 sessions)``."""
+    """The running-instances rows, busiest first, each label in its
+    entrypoint's tint: ``  ● CLI      ~/workspace/x   (2 sessions)``. The
+    counts line up after the longest path while every row fits ``columns``,
+    and follow their own path otherwise, so one long path doesn't make every
+    row wrap."""
     items = sorted(groups, key=lambda item: -(item[1]["sessions"] + item[1]["ide"]))
     if not items:
         return []
     label_w = max(cell_len(label) for (label, _cwd), _c in items)
-    path_w = max(cell_len(cwd) for (_label, cwd), _c in items)
+    aligned = _instance_rows(items, palette, label_w, max(cell_len(cwd) for (_l, cwd), _c in items))
+    if all(cell_len(row.plain) <= columns for row in aligned):
+        return aligned
+    return _instance_rows(items, palette, label_w, 0)
+
+
+def _instance_rows(
+    items: list[tuple[tuple[str, str], dict[str, int]]],
+    palette: Palette,
+    label_w: int,
+    path_w: int,
+) -> list[Text]:
+    """One row per instance group, labels padded to ``label_w`` and paths to
+    ``path_w`` (0: no padding)."""
     out = []
     for (label, cwd), counts in items:
         tint = _instance_tint(label, palette)
@@ -328,7 +359,7 @@ def instance_lines(
         text.append(" ")
         text.append(label + " " * (label_w - cell_len(label)), style=tint)
         text.append("  ")
-        text.append(cwd + " " * (path_w - cell_len(cwd)))
+        text.append(cwd + " " * max(0, path_w - cell_len(cwd)))
         text.append("  ")
         text.append(_count_text(counts, palette))
         out.append(text)
