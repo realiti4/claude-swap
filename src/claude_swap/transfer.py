@@ -601,7 +601,8 @@ def import_accounts(
         # overwritten only under explicit `--force` or the identity-guarded
         # dead-token auto-heal — never a different account's slot.
         switcher._write_account_credentials(
-            target_num, entry["email"], entry["creds_text"], attributed=True
+            target_num, entry["email"], entry["creds_text"], attributed=True,
+            keep_tier=False,
         )
         switcher._write_account_config(
             target_num, entry["email"], entry["config_text"]

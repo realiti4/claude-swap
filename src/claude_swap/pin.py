@@ -1300,6 +1300,8 @@ def _pinned_tier(switcher) -> dict:
     plan = record.get("plan") or {}
     kind = _TYPE_BY_ORG_TYPE.get(plan.get("organizationType"))
     if not kind:
+        _logger.warning("Pin tier unknown (not in its backup or the plan cache); "
+                        "a team or enterprise tier goes live unchanged")
         return {}
     tier = {"subscriptionType": kind}
     if isinstance(plan.get("tier"), str):
@@ -1343,7 +1345,7 @@ def keep_slot_tier(previous: str, credentials: str) -> str:
             return credentials
         return _with_tier(credentials, stored)
     except Exception as e:  # noqa: BLE001 (an optional feature cannot block a write)
-        _logger.warning("Pin tier carry-back skipped: %r", e)
+        _logger.warning("Slot tier keep skipped: %r", e)
         return credentials
 
 

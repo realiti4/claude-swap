@@ -13067,14 +13067,15 @@ class TestAPinKeepsTheTierItsAccountHas:
                 "claude_swap.pin._pinned_email_now", lambda sw: (B[0], B[1]))
         return s
 
-    @pytest.mark.parametrize("pin_tier, pinned, live_tier", [
-        pytest.param(MAX, True, MAX, id="pin account is max"),
-        pytest.param(MAX, False, ENT, id="no pin"),
-        pytest.param(ENT, True, ENT, id="pin account is enterprise"),
-        pytest.param({}, True, ENT, id="pin tier unknown"),
+    @pytest.mark.parametrize("pin_tier, pinned, live_tier, warned", [
+        pytest.param(MAX, True, MAX, False, id="pin account is max"),
+        pytest.param(MAX, False, ENT, False, id="no pin"),
+        pytest.param(ENT, True, ENT, False, id="pin account is enterprise"),
+        pytest.param({}, True, ENT, True, id="pin tier unknown"),
     ])
     def test_a_switch_to_an_enterprise_slot_and_back(
-        self, temp_home: pathlib.Path, monkeypatch, pin_tier, pinned, live_tier,
+        self, temp_home: pathlib.Path, monkeypatch, caplog, pin_tier, pinned,
+        live_tier, warned,
     ):
         from unittest.mock import patch
 
@@ -13083,12 +13084,15 @@ class TestAPinKeepsTheTierItsAccountHas:
         s = self._host(temp_home, monkeypatch, pin_tier, pinned)
         with patch.object(s, "list_accounts"), patch(
             "claude_swap.oauth.fetch_oauth_profile", return_value=None,
-        ):
+        ), caplog.at_level("WARNING", logger="claude-swap"):
             s._perform_switch("3", emit_output=False)
             on_enterprise = self._tier(s._read_active_credentials().value)
             s._perform_switch("1", emit_output=False)
 
         assert s._get_sequence_data()["activeAccountNumber"] == 1
+        assert any("Pin tier unknown" in r.message for r in caplog.records) is warned, (
+            "an enterprise blob that goes live because the pin's tier is "
+            "unknown leaves one warning line; no pin or a known tier leaves none")
         assert on_enterprise == live_tier, (
             "DEFECT: the live credential after a switch to an Enterprise slot "
             "must carry the pin account's tier (and none of the slot's own "
@@ -13129,17 +13133,58 @@ class TestAPinKeepsTheTierItsAccountHas:
             "DEFECT: the pin's tier spliced onto the live store reached the "
             "Enterprise slot's backup after the pin was cleared")
 
-    @pytest.mark.parametrize("slot, incoming, kept", [
-        pytest.param("3", MAX, ENT, id="a non-seat tier does not replace a seat tier"),
-        pytest.param("3", TEAM, TEAM, id="a seat tier does"),
-        pytest.param("2", PRO, PRO, id="a non-seat tier replaces another one"),
+    @pytest.mark.parametrize("slot, incoming, keep, kept", [
+        pytest.param("3", MAX, True, ENT,
+                     id="a non-seat tier does not replace a seat tier"),
+        pytest.param("3", TEAM, True, TEAM, id="a seat tier does"),
+        pytest.param("2", PRO, True, PRO,
+                     id="a non-seat tier replaces another one"),
+        pytest.param("3", MAX, False, MAX,
+                     id="a credential that is not the slot's own login keeps its own"),
     ])
     def test_the_backup_funnel_keeps_a_seat_tier_whatever_the_pin(
-        self, temp_home: pathlib.Path, monkeypatch, slot, incoming, kept,
+        self, temp_home: pathlib.Path, monkeypatch, slot, incoming, keep, kept,
     ):
         from tests.test_login_account import B, C
 
         s = self._host(temp_home, monkeypatch, self.MAX, pinned=False)
         email = {"2": B, "3": C}[slot][0]
-        s._write_account_credentials(slot, email, self._blob(f"old{slot}", incoming))
+        s._write_account_credentials(
+            slot, email, self._blob(f"old{slot}", incoming), keep_tier=keep)
         assert self._tier(s._read_account_credentials(slot, email)) == kept
+
+    @pytest.mark.parametrize("commit_fails", [
+        pytest.param(False, id="swap"), pytest.param(True, id="rollback"),
+    ])
+    def test_a_same_email_swap_leaves_each_account_its_own_tier(
+        self, temp_home: pathlib.Path, sample_sequence_data_with_org: dict,
+        commit_fails,
+    ):
+        """Slots 1 (an org seat) and 2 (personal) share an address, so a swap
+        writes each credential into the key still holding the other one's. No
+        pin is set: the seat tier must not be stamped onto the max account."""
+        from claude_swap.switcher import ClaudeAccountSwitcher
+
+        s = ClaudeAccountSwitcher()
+        s._setup_directories()
+        s._write_json(s.sequence_file, sample_sequence_data_with_org)
+        email = "user@example.com"
+        seat, personal = self._blob("org", self.ENT), self._blob("me", self.MAX)
+        s._write_account_credentials("1", email, seat)
+        s._write_account_credentials("2", email, personal)
+
+        def failing_write_json(self, path, data):
+            raise OSError("disk full (injected)")
+
+        with pytest.MonkeyPatch.context() as mp:
+            if commit_fails:
+                mp.setattr(ClaudeAccountSwitcher, "_write_json", failing_write_json)
+            try:
+                s.swap_accounts("1", "2")
+            except OSError:
+                assert commit_fails
+
+        assert s._read_account_credentials("1", email) == (
+            seat if commit_fails else personal), "DEFECT: slot 1 lost its own login"
+        assert s._read_account_credentials("2", email) == (
+            personal if commit_fails else seat), "DEFECT: slot 2 lost its own login"

@@ -1340,7 +1340,7 @@ class ClaudeAccountSwitcher:
 
     def _write_account_credentials(
         self, account_num: str, email: str, credentials: str,
-        *, attributed: bool = False,
+        *, attributed: bool = False, keep_tier: bool = True,
     ) -> None:
         """Write account credentials to backup, then invalidate the slot's
         session profile when the write left it behind.
@@ -1376,6 +1376,12 @@ class ClaudeAccountSwitcher:
         account's own record) — never as a blanket default. See the store
         method's docstring for what the guard refuses without it.
 
+        ``keep_tier`` lets the key's stored team/enterprise tier stand against a
+        non-seat one. Pass False when ``credentials`` is not that key's own login
+        read back (a swap, a move, a swap's rollback, a fresh sign-in, an import):
+        the key may hold another account's backup (two slots can share an email),
+        whose tier says nothing about it.
+
         The store performs the pure write and raises on failure *before* returning,
         so ``_post_backup_write`` (the session-invalidation chokepoint) runs at
         most once and only after a successful write.
@@ -1409,10 +1415,10 @@ class ClaudeAccountSwitcher:
         previous, previous_unreadable = self._read_account_credentials_ex(
             account_num, email
         )
-        # A slot's team/enterprise tier is not replaced by a non-seat one (a pin's).
-        from claude_swap import pin as _pin
+        if keep_tier:
+            from claude_swap import pin as _pin
 
-        credentials = _pin.keep_slot_tier(previous, credentials)
+            credentials = _pin.keep_slot_tier(previous, credentials)
         written = oauth.credential_fingerprint(credentials)
         keeps_refresh_token = (
             bool(previous)
@@ -1936,7 +1942,7 @@ class ClaudeAccountSwitcher:
             # account's bytes.
             if creds_a:
                 self._write_account_credentials(
-                    num_b, email_a, creds_a, attributed=True
+                    num_b, email_a, creds_a, attributed=True, keep_tier=False
                 )
             else:
                 self._delete_account_credentials_strict(num_b, email_a)
@@ -1946,7 +1952,7 @@ class ClaudeAccountSwitcher:
                 self._delete_config_backup(num_b, email_a)
             if creds_b:
                 self._write_account_credentials(
-                    num_a, email_b, creds_b, attributed=True
+                    num_a, email_b, creds_b, attributed=True, keep_tier=False
                 )
             else:
                 self._delete_account_credentials_strict(num_a, email_b)
@@ -2201,7 +2207,7 @@ class ClaudeAccountSwitcher:
                         # earlier under this same lock — a restore, not a
                         # cross-account write.
                         self._write_account_credentials(
-                            num, email, original, attributed=True
+                            num, email, original, attributed=True, keep_tier=False
                         )
                     else:
                         self._write_account_config(num, email, original)
@@ -2401,7 +2407,7 @@ class ClaudeAccountSwitcher:
                 # a few lines up under this same lock, moving to its new
                 # (empty, just-checked) slot number — not another account's.
                 self._write_account_credentials(
-                    target, email, creds, attributed=True
+                    target, email, creds, attributed=True, keep_tier=False
                 )
             else:
                 self._delete_account_credentials_strict(target, email)
@@ -6394,7 +6400,8 @@ class ClaudeAccountSwitcher:
         # guard would refuse every re-login of a stored account.
         if slot is None:
             self._write_account_credentials(
-                account_num, result.email, credentials, attributed=True
+                account_num, result.email, credentials, attributed=True,
+                keep_tier=False,
             )
             accounts[account_num] = {
                 "email": result.email,
@@ -6415,7 +6422,8 @@ class ClaudeAccountSwitcher:
         self._write_json(self.sequence_file, data)
         if slot is not None:
             self._write_account_credentials(
-                account_num, result.email, credentials, attributed=True
+                account_num, result.email, credentials, attributed=True,
+                keep_tier=False,
             )
         return ("added" if slot is None else "updated"), account_num, is_live
 
