@@ -28,7 +28,9 @@ from claude_swap.exceptions import (
     SwitchError,
     ValidationError,
 )
-from claude_swap.usage_store import FetchRecord, UsageEntry, UsageStore
+from claude_swap.usage_store import (
+    AUTH_DEAD_STRIKES, FetchRecord, UsageEntry, UsageStore,
+)
 from claude_swap.macos_keychain import KeychainError
 from claude_swap.models import Platform, normalize_alias
 from claude_swap.paths import get_backup_root, get_credentials_path
@@ -11262,6 +11264,109 @@ class TestProvenanceGuard:
         ) == ("foreign", "3")
         assert switcher._adopt_into_dead_slot("3", live, sample_sequence_data)
         assert switcher._read_account_credentials("3", email) == live
+
+    def _struck_live_login(self, temp_home, sample_sequence_data, backup_expiry):
+        """Slot 3 holds a backup; the live login names slot 3 by its ids and
+        carries the strike. Returns the switcher, both stores, the live login
+        and the backup."""
+        self._add_third_slot(sample_sequence_data)
+        switcher, creds_store, configs_store = self._setup_two_accounts(
+            temp_home, sample_sequence_data)
+        switcher.platform = Platform.LINUX
+
+        def login(refresh, refresh_expiry):
+            return json.dumps({"claudeAiOauth": {
+                "accessToken": "sk-" + refresh, "refreshToken": refresh,
+                "expiresAt": 9_999_999_999_000,
+                "refreshTokenExpiresAt": refresh_expiry,
+                "accountUuid": "uuid-3"}})
+
+        live = login("rt-3-live", 4_200_000_000_000)
+        backup = login("rt-3-backup", backup_expiry)
+        (temp_home / ".claude" / ".credentials.json").write_text(live)
+        path = switcher._usage_store.path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"schemaVersion": 2, "accounts": {"3": {
+            "email": "account3@example.com", "organizationUuid": "",
+            "authDeadStrikes": AUTH_DEAD_STRIKES,
+            "struckFingerprint": oauth.credential_fingerprint(live),
+            "consecutiveFailures": 2, "lastError": "invalid_grant",
+            "lastGood": {"five_hour": {"pct": 10.0}},
+        }}}))
+        return switcher, creds_store, configs_store, live, backup
+
+    @staticmethod
+    def _strikes_on_slot_three(switcher):
+        return json.loads(switcher._usage_store.path.read_text())[
+            "accounts"]["3"]["authDeadStrikes"]
+
+    @pytest.mark.parametrize(
+        "backup_expiry", [4_200_000_000_000, 4_300_000_000_000],
+        ids=["backup-equal", "backup-later"],
+    )
+    def test_adopt_door_leaves_a_not_older_backup_to_a_struck_live_login(
+        self, temp_home, mock_claude_config, sample_sequence_data,
+        backup_expiry,
+    ):
+        """The incoming login is the one that carries the strike, so the door
+        judges slot 3 by its backup: not dead, not older, nothing written."""
+        switcher, _, _, live, backup = self._struck_live_login(
+            temp_home, sample_sequence_data, backup_expiry)
+        email = "account3@example.com"
+        switcher._write_account_credentials("3", email, backup)
+        assert not switcher._adopt_into_dead_slot(
+            "3", live, sample_sequence_data)
+        assert switcher._read_account_credentials("3", email) == backup
+        assert self._strikes_on_slot_three(switcher) == AUTH_DEAD_STRIKES
+
+    @pytest.mark.parametrize(
+        "backup_expiry", [4_200_000_000_000, 4_300_000_000_000],
+        ids=["backup-equal", "backup-later"],
+    )
+    def test_live_login_adopt_leaves_a_not_older_backup_to_a_struck_live_login(
+        self, temp_home, mock_claude_config, sample_sequence_data,
+        backup_expiry,
+    ):
+        """The resync adopt stores the live login in the slot the server says
+        owns it. That slot's own credential is its backup, even when the live
+        ids name it: a healthy, not-older backup is kept, False reports the
+        owner undecided, and the strike on the live bytes stays."""
+        switcher, _, _, live, backup = self._struck_live_login(
+            temp_home, sample_sequence_data, backup_expiry)
+        email = "account3@example.com"
+        switcher._write_account_credentials("3", email, backup)
+        assert switcher.current_account_number() == "3"
+        assert switcher._adopt_login_into_slot(
+            "1", live,
+            {"uuid": "uuid-3", "email": email, "organizationUuid": ""},
+        ) is False
+        assert switcher._read_account_credentials("3", email) == backup
+        assert self._strikes_on_slot_three(switcher) == AUTH_DEAD_STRIKES
+
+    @pytest.mark.parametrize(
+        "backup_expiry", [4_200_000_000_000, 4_300_000_000_000],
+        ids=["backup-equal", "backup-later"],
+    )
+    def test_switch_leaves_a_not_older_backup_to_a_struck_live_login(
+        self, temp_home, mock_claude_config, sample_sequence_data,
+        backup_expiry,
+    ):
+        """The same property through a whole switch, where the ids on the
+        live login name slot 3 while the config names slot 1."""
+        switcher, creds_store, configs_store, live, backup = (
+            self._struck_live_login(
+                temp_home, sample_sequence_data, backup_expiry))
+        creds_store[("1", "test@example.com")] = self._A1_BACKUP
+        creds_store[("3", "account3@example.com")] = backup
+        patches = self._install_store_patches(
+            switcher, creds_store, configs_store, {"creds": live})
+        try:
+            self._switch_to_two(switcher)
+        finally:
+            for p in patches:
+                p.stop()
+        assert creds_store[("3", "account3@example.com")] == backup
+        assert self._strikes_on_slot_three(switcher) == AUTH_DEAD_STRIKES
 
     def test_alien_credential_preserved_and_skipped(
         self, temp_home, mock_claude_config, sample_sequence_data,
