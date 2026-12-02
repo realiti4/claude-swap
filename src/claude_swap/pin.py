@@ -1328,18 +1328,18 @@ def splice_live_tier(switcher, credentials: str) -> str:
         return credentials
 
 
-def keep_slot_tier(switcher, previous: str, credentials: str) -> str:
-    """``credentials`` for a slot's backup, keeping the slot's own team or
-    enterprise tier (from ``previous``, its stored backup) when the incoming
-    one is the pinned account's: live bytes carry the splice, and the slot is
-    not that account.
+def keep_slot_tier(previous: str, credentials: str) -> str:
+    """``credentials`` for a slot's backup, keeping the team or enterprise tier
+    of ``previous`` (its stored backup) against an incoming non-seat one.
+
+    Live bytes may carry a pin's tier, and a slot is not the pinned account.
+    Claude Code's profile writer refuses the same downgrade, so no pin is read.
     """
     try:
         stored = _tier_of(previous)
         incoming = _tier_of(credentials).get("subscriptionType")
         if stored.get("subscriptionType") not in _SEAT_TIERS \
-                or incoming in (None, stored["subscriptionType"]) \
-                or incoming != _pinned_tier(switcher).get("subscriptionType"):
+                or incoming in (None, *_SEAT_TIERS):
             return credentials
         return _with_tier(credentials, stored)
     except Exception as e:  # noqa: BLE001 (an optional feature cannot block a write)

@@ -13028,8 +13028,8 @@ class TestAPinKeepsTheTierItsAccountHas:
     """Claude Code seats a built-in plugin for a process's lifetime when the live
     credential reads `team` or `enterprise`. A pin splices `oauthAccount` only, so
     switching to an Enterprise slot under a pin seated every live session. The
-    live write carries the PIN account's tier instead, and the Enterprise slot's
-    backup keeps its own after the splice has been live."""
+    live write carries the PIN account's tier instead, and a slot's backup keeps
+    its own team or enterprise tier whatever the pin does (set, moved, cleared)."""
 
     MAX = {"subscriptionType": "max", "rateLimitTier": "default_claude_max_20x",
            "subscriptionTypeSource": "sign_in"}
@@ -13037,6 +13037,7 @@ class TestAPinKeepsTheTierItsAccountHas:
            "subscriptionTypeSource": "profile",
            "subscriptionTypeVerifiedAt": 1700000000000}
     PRO = {"subscriptionType": "pro", "rateLimitTier": "default_claude_ai"}
+    TEAM = {"subscriptionType": "team", "rateLimitTier": "default_claude_max_5x"}
     TIER_KEYS = ("subscriptionType", "rateLimitTier", "subscriptionTypeSource",
                  "subscriptionTypeVerifiedAt")
 
@@ -13110,16 +13111,35 @@ class TestAPinKeepsTheTierItsAccountHas:
         assert self._tier(s._read_active_credentials().value) == {
             "subscriptionType": "max", "rateLimitTier": "default_claude_max_20x"}
 
-    @pytest.mark.parametrize("incoming, pinned, kept", [
-        pytest.param(MAX, True, ENT, id="the pin's tier is not the slot's"),
-        pytest.param(PRO, True, PRO, id="a tier that is not the pin's"),
-        pytest.param(MAX, False, MAX, id="no pin"),
-    ])
-    def test_the_backup_funnel_keeps_a_seat_tier_against_the_pins(
-        self, temp_home: pathlib.Path, monkeypatch, incoming, pinned, kept,
+    def test_a_cleared_pin_does_not_let_its_tier_into_the_slot(
+        self, temp_home: pathlib.Path, monkeypatch,
     ):
+        from unittest.mock import patch
+
         from tests.test_login_account import C
 
-        s = self._host(temp_home, monkeypatch, self.MAX, pinned)
-        s._write_account_credentials("3", C[0], self._blob("old3", incoming))
-        assert self._tier(s._read_account_credentials("3", C[0])) == kept
+        s = self._host(temp_home, monkeypatch, self.MAX)
+        with patch.object(s, "list_accounts"), patch(
+            "claude_swap.oauth.fetch_oauth_profile", return_value=None,
+        ):
+            s._perform_switch("3", emit_output=False)
+            monkeypatch.setattr("claude_swap.pin._pinned_email_now", lambda sw: None)
+            s._perform_switch("1", emit_output=False)
+        assert self._tier(s._read_account_credentials("3", C[0])) == self.ENT, (
+            "DEFECT: the pin's tier spliced onto the live store reached the "
+            "Enterprise slot's backup after the pin was cleared")
+
+    @pytest.mark.parametrize("slot, incoming, kept", [
+        pytest.param("3", MAX, ENT, id="a non-seat tier does not replace a seat tier"),
+        pytest.param("3", TEAM, TEAM, id="a seat tier does"),
+        pytest.param("2", PRO, PRO, id="a non-seat tier replaces another one"),
+    ])
+    def test_the_backup_funnel_keeps_a_seat_tier_whatever_the_pin(
+        self, temp_home: pathlib.Path, monkeypatch, slot, incoming, kept,
+    ):
+        from tests.test_login_account import B, C
+
+        s = self._host(temp_home, monkeypatch, self.MAX, pinned=False)
+        email = {"2": B, "3": C}[slot][0]
+        s._write_account_credentials(slot, email, self._blob(f"old{slot}", incoming))
+        assert self._tier(s._read_account_credentials(slot, email)) == kept

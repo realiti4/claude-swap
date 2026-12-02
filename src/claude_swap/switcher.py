@@ -1409,10 +1409,10 @@ class ClaudeAccountSwitcher:
         previous, previous_unreadable = self._read_account_credentials_ex(
             account_num, email
         )
-        # Live bytes carry the pin's tier; the slot keeps its own.
+        # A slot's team/enterprise tier is not replaced by a non-seat one (a pin's).
         from claude_swap import pin as _pin
 
-        credentials = _pin.keep_slot_tier(self, previous, credentials)
+        credentials = _pin.keep_slot_tier(previous, credentials)
         written = oauth.credential_fingerprint(credentials)
         keeps_refresh_token = (
             bool(previous)
