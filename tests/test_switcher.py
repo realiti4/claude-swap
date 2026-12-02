@@ -10468,6 +10468,42 @@ class TestStashAndRetentionStore:
             "the sweep wrote the removed account's leftover under slot 2"
         )
 
+    def test_a_slot_the_sweep_fills_keeps_the_candidates_config_record(
+        self, temp_home,
+    ):
+        """IMPORTANT: the sweep skips a key with no config record, so the slot
+        it fills must get one too, or the next bare renumber skips that slot
+        and picks an older, already-rotated copy over the newest one.
+        """
+        switcher = self._switcher(temp_home)
+        store = switcher._store
+        email = "user@example.com"
+        old, newest = self._oauth_creds(1000), self._oauth_creds(3000)
+
+        def roster(num):
+            switcher._write_json(
+                switcher.sequence_file,
+                {
+                    "activeAccountNumber": 1,
+                    "lastUpdated": "2024-01-01T00:00:00Z",
+                    "sequence": [int(num)],
+                    "accounts": {num: {"email": email, "uuid": "uuid-1"}},
+                },
+            )
+
+        roster("1")
+        _write_slot_backup(switcher, "1", email, old)
+        roster("2")  # a bare renumber 1 -> 2
+        assert store._read_account_credentials("2", email) == old
+        # An inactive-slot refresh rotates the credential under its new number.
+        store._write_account_credentials("2", email, newest)
+        roster("3")  # a second bare renumber 2 -> 3
+
+        assert store._read_account_credentials("3", email) == newest, (
+            "the sweep skipped slot 2 (no config record) and mirrored slot 1's "
+            "older copy"
+        )
+
     def test_renumber_fallback_finds_a_stale_backup_after_two_removals_in_one_edit(
         self, temp_home,
     ):

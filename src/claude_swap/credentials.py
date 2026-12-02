@@ -1509,7 +1509,7 @@ class CredentialStore:
         same email under every OTHER slot number up to a bound — exact
         lookups only, never a wildcard scan (neither backend supports one).
         A number with no config record is skipped: removal unlinks it, a bare
-        renumber keeps it.
+        renumber keeps it; the mirror copies the source's record too.
         Never-delete means several hits can legitimately exist; the NEWEST
         generation (by ``expiresAt`` — see ``_credential_generation``) is the
         one mirrored under ``account_num`` — the source slot is never
@@ -1595,8 +1595,9 @@ class CredentialStore:
         cache_key = (account_num, email, probe_reassigned_slots)
         if self._sweep_negative_cache.get(cache_key) == accounts:
             # ponytail: the sweep already ran once against this exact roster
-            # and found nothing; the roster is unchanged so the candidate
-            # set and every candidate read would come back the same. Skips
+            # and found nothing; the roster and the config records (off-roster
+            # ones are only ever unlinked) fix the candidate set, so every
+            # candidate read would come back the same. Skips
             # the per-slot backend reads (a `security` spawn each, on
             # macOS) that would otherwise repeat on every read of a slot
             # that is simply unbacked. Ceiling: a backup written to another
@@ -1641,7 +1642,9 @@ class CredentialStore:
                 continue  # sibling with its own backup, not ours to borrow
             if other_email is not None and not probe_reassigned_slots:
                 continue  # occupied by a different identity; see docstring
-            if not (self._host.configs_dir / f".claude-config-{other_num}-{email}.json").exists():
+            # `os.path`, not `Path.exists`: the latter raises EACCES/EIO before
+            # 3.14, and an unreadable record is read as absent (fail closed).
+            if not os.path.exists(self._config_record(other_num, email)):
                 continue  # removal unlinks the config record, a bare renumber keeps it
             sub_failed: list = []
             candidate = self._read_account_credentials_direct(other_num, email, sub_failed)
@@ -1690,12 +1693,23 @@ class CredentialStore:
             # backend calls) so this write retains the generation it
             # displaces, same as every other writer in this file.
             self._write_account_credentials(account_num, email, value)
+            # The sweep skips a key with no config record, so the slot it
+            # filled gets the source's, or a second bare renumber would skip it.
+            dest = self._config_record(account_num, email)
+            if not os.path.exists(dest):
+                atomic_write_text(
+                    dest,
+                    self._config_record(other_num, email).read_text(encoding="utf-8"),
+                )
         except Exception as e:
             self._host._logger.warning(
                 f"Found account {account_num}'s backup relocated under "
                 f"{other_num}, but could not mirror it back: {e}"
             )
         return value
+
+    def _config_record(self, account_num: str, email: str) -> Path:
+        return self._host.configs_dir / f".claude-config-{account_num}-{email}.json"
 
     def _read_account_credentials_direct(
         self,
