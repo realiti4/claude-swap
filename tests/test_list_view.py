@@ -23,7 +23,6 @@ from claude_swap.switcher import (
 from claude_swap.usage_bars import (
     BAR_FILLED,
     BAR_MAX,
-    BAR_MIN,
     BAR_TICK,
     SEV_OK_LIGHT,
     Palette,
@@ -84,12 +83,12 @@ class TestBarWidth:
         assert _layout(columns=200).bar_width == BAR_MAX
 
     def test_narrow_terminal_floors_the_bar(self):
-        assert _layout(columns=50).bar_width == BAR_MIN
+        assert _layout(columns=50).bar_width == list_view.ROW_BAR_MIN
 
     def test_bar_shrinks_before_the_tail_wraps(self):
         layout = _layout(columns=80, tail_width=44)
         line = 5 + 2 + len("Fable:") + 1 + layout.bar_width + 1 + 44
-        assert BAR_MIN < layout.bar_width < BAR_MAX
+        assert list_view.ROW_BAR_MIN < layout.bar_width < BAR_MAX
         assert line == 80
 
     def test_layout_takes_the_widest_label_and_tail(self):
@@ -444,7 +443,7 @@ class TestStatus:
 
 def _ahead_of_pace() -> dict:
     """The widest usual block: a long countdown and "(ahead of pace)" on the
-    7d and Fable rows, which needs 81 columns with the shortest bar."""
+    7d and Fable rows, which needs 79 columns with the shortest bar."""
     week = 5 * DAY + 23 * 3600
     return {
         "five_hour": {"pct": 34.0, "resets_at": _iso_in(7200)},
@@ -465,15 +464,15 @@ def _list_output(switcher, entries, monkeypatch, capsys, *, terminal: bool) -> s
 
 
 class TestNarrowWindow:
-    def test_the_widest_block_needs_81_columns(self, monkeypatch):
+    def test_the_widest_block_needs_79_columns(self, monkeypatch):
         entry = UsageEntry(last_good=_ahead_of_pace(), fetched_at=time.time(), age_s=0)
         labels, tails = _bar_row_widths(entry, None)
-        monkeypatch.setenv("COLUMNS", "81")
+        monkeypatch.setenv("COLUMNS", "79")
         assert list_view.make_layout(5, 90.0, None, labels, tails).fits
-        monkeypatch.setenv("COLUMNS", "80")
+        monkeypatch.setenv("COLUMNS", "78")
         assert not list_view.make_layout(5, 90.0, None, labels, tails).fits
 
-    @pytest.mark.parametrize("columns", [80, 60])
+    @pytest.mark.parametrize("columns", [78, 60])
     def test_list_prints_the_plain_layout_when_a_row_would_wrap(
         self, seeded, capsys, monkeypatch, columns
     ):
@@ -488,17 +487,18 @@ class TestNarrowWindow:
         assert "(ahead of pace)" in plain
         assert narrow == plain
 
-    def test_list_keeps_the_bars_at_80_columns_when_every_row_fits(
+    def test_list_keeps_the_bars_at_80_columns_with_the_widest_block(
         self, seeded, capsys, monkeypatch
     ):
         printer._colors_enabled = False
         monkeypatch.setenv("COLUMNS", "80")
         entries = {
-            "1": UsageEntry(last_good=_measured(), fetched_at=time.time(), age_s=0),
+            "1": UsageEntry(last_good=_ahead_of_pace(), fetched_at=time.time(), age_s=0),
             "2": UsageEntry(last_good=_measured(80.0, 20.0), fetched_at=time.time(), age_s=0),
         }
         out = _list_output(seeded, entries, monkeypatch, capsys, terminal=True)
         assert BAR_FILLED in out
+        assert "(ahead of pace)" in out
         assert [line for line in out.splitlines() if len(line) > 80] == []
 
     def _status(self, seeded, capsys, monkeypatch, columns: int, terminal: bool) -> str:

@@ -31,7 +31,6 @@ from claude_swap import printer, subscription
 from claude_swap.oauth import FIVE_HOUR_LABEL
 from claude_swap.usage_bars import (
     BAR_MAX,
-    BAR_MIN,
     WARN_PCT,
     Palette,
     bar_cells,
@@ -54,6 +53,12 @@ _ENTRYPOINT_TINTS = {
     "Agent": "muted",
     "Remote": "muted",
 }
+
+# The shortest bar of this layout. Two cells under ``usage_bars.BAR_MIN``,
+# the floor of the TUI card, so that the widest usual block (a five-letter
+# label, a countdown in days and "(ahead of pace)") needs 79 columns and
+# keeps its bars on a window of 80.
+ROW_BAR_MIN = 10
 
 _console: Console | None = None
 
@@ -80,15 +85,15 @@ class BarLayout:
     @property
     def bar_width(self) -> int:
         """Bar cells: as many as the terminal leaves beside the widest label
-        and tail, within ``BAR_MIN``..``BAR_MAX``."""
-        return max(BAR_MIN, min(BAR_MAX, self._room))
+        and tail, within ``ROW_BAR_MIN``..``BAR_MAX``."""
+        return max(ROW_BAR_MIN, min(BAR_MAX, self._room))
 
     @property
     def fits(self) -> bool:
         """Whether the widest row fits the terminal with a bar of at least
-        ``BAR_MIN`` cells. When it doesn't, the view prints its plain layout
+        ``ROW_BAR_MIN`` cells. When it doesn't, the view prints its plain layout
         instead of rows that wrap."""
-        return self._room >= BAR_MIN
+        return self._room >= ROW_BAR_MIN
 
     @property
     def _room(self) -> int:
