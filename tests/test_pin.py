@@ -13158,6 +13158,22 @@ class TestAPinKeepsTheTierItsAccountHas:
             attributed=True)
         assert self._tier(s._read_account_credentials(slot, email)) == kept
 
+    def test_an_unreadable_roster_does_not_cost_the_backup_write(
+        self, temp_home: pathlib.Path, monkeypatch,
+    ):
+        """The roster lookup in the funnel never raises: a refresh successor
+        is written after its grant is spent, so a torn sequence.json must not
+        lose it. The carry stays on (the conservative side) when it cannot ask."""
+        from tests.test_login_account import C
+
+        s = self._host(temp_home, monkeypatch, self.MAX, pinned=False)
+        s.sequence_file.write_text("{torn")
+        incoming = self._blob("new3", self.MAX)
+        s._write_account_credentials("3", C[0], incoming, attributed=True)
+        stored = s._read_account_credentials("3", C[0])
+        assert json.loads(stored)["claudeAiOauth"]["refreshToken"] == "rt-new3"
+        assert self._tier(stored) == self.ENT
+
     @pytest.mark.parametrize("commit_fails", [
         pytest.param(False, id="swap"), pytest.param(True, id="rollback"),
     ])

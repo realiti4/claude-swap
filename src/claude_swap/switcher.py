@@ -1415,10 +1415,16 @@ class ClaudeAccountSwitcher:
         previous, previous_unreadable = self._read_account_credentials_ex(
             account_num, email
         )
-        # A slot the roster lacks is fresh: bytes at its key are an orphan's.
-        if keep_tier and str(account_num) in (
-            (self._get_sequence_data() or {}).get("accounts") or {}
-        ):
+        if keep_tier:
+            # A slot the roster lacks is fresh: bytes at its key are an orphan's.
+            # A roster that cannot be read keeps the carry: the write must land.
+            try:
+                keep_tier = str(account_num) in (
+                    (self._get_sequence_data() or {}).get("accounts") or {}
+                )
+            except ConfigError:
+                pass
+        if keep_tier:
             from claude_swap import pin as _pin
 
             credentials = _pin.keep_slot_tier(previous, credentials)
