@@ -15865,7 +15865,23 @@ class TestSessionProfileQuarantineRecovery:
         monkeypatch.setattr(oauth, "try_refresh_oauth_credentials", net.refresh)
         after_backoff = s._usage_store.clock() + 600
         s._usage_store.clock = lambda: after_backoff
+        # Every pass looks at the profile, as a one-shot command does. The
+        # tests of the reuse set the window themselves.
+        monkeypatch.setattr("claude_swap.switcher._SESSION_LOGIN_RECHECK_S", 0.0)
         return s, net
+
+    @staticmethod
+    def _count_looks(s: ClaudeAccountSwitcher, monkeypatch) -> list[str]:
+        """Record the slot of every look at a profile for a renewed login."""
+        looks: list[str] = []
+        look = s._session_login_waiting
+
+        def counting(entry, slot, email, org_uuid):
+            looks.append(slot)
+            return look(entry, slot, email, org_uuid)
+
+        monkeypatch.setattr(s, "_session_login_waiting", counting)
+        return looks
 
     @staticmethod
     def _seed_session(
@@ -16032,6 +16048,63 @@ class TestSessionProfileQuarantineRecovery:
         assert s._read_account_credentials("2", self.EMAIL) == old
         assert s._usage_store.entries(self._ident())["2"].token_dead()
         assert net.mock_calls == []
+
+    def test_the_look_for_a_renewed_login_is_reused_between_passes(
+        self, temp_home: Path, monkeypatch
+    ):
+        """The scan asks on every pass whether a renewed login waits in the
+        profile, and looking reads the Keychain on macOS. One look serves
+        every pass inside the recheck window, and the next one after it."""
+        old = self._cred("old", -3600)
+        s, net = self._quarantined_idle_slot(temp_home, monkeypatch, old)
+        monkeypatch.setattr("claude_swap.switcher._SESSION_LOGIN_RECHECK_S", 60.0)
+        self._seed_session(s, old)  # a profile with nothing newer in it
+        looks = self._count_looks(s, monkeypatch)
+
+        for _ in range(3):
+            s._collect_usage_entries(s._build_accounts_info(), fetch={"2"})
+        assert looks == ["2"]
+
+        checked_at, found = s._session_login_checks[("2", self.EMAIL)]
+        assert found is False
+        s._session_login_checks[("2", self.EMAIL)] = (checked_at - 61.0, found)
+        s._collect_usage_entries(s._build_accounts_info(), fetch={"2"})
+        assert looks == ["2", "2"]
+        assert net.mock_calls == []
+
+    def test_a_renewed_login_found_once_is_saved_without_a_second_look(
+        self, temp_home: Path, monkeypatch
+    ):
+        """A slot nominated while another collector held its row stays
+        nominated from the remembered answer. The worker that then wins the
+        lease reads the profile itself, and its attempt ends the reuse."""
+        from claude_swap.json_output import USAGE_RELOGIN_REQUIRED
+
+        old = self._cred("old", -3600)
+        s, net = self._quarantined_idle_slot(temp_home, monkeypatch, old)
+        monkeypatch.setattr("claude_swap.switcher._SESSION_LOGIN_RECHECK_S", 60.0)
+        held_claim = s._usage_store.reserve(
+            ["2"], self._ident(), respect_plans=False, struck_ok={"2"}
+        )
+        new = self._cred("new", 7200)
+        self._seed_session(s, new)
+        looks = self._count_looks(s, monkeypatch)
+
+        entries = s._collect_usage_entries(s._build_accounts_info(), fetch={"2"})
+        assert entries["2"].sentinel == USAGE_RELOGIN_REQUIRED
+        assert s._session_login_checks[("2", self.EMAIL)][1] is True
+        # The other collector finishes and gives the row back.
+        s._usage_store.record(
+            {"2": FetchRecord(sentinel=USAGE_RELOGIN_REQUIRED)},
+            self._ident(),
+            held_claim,
+        )
+
+        healed = s._collect_usage_entries(s._build_accounts_info(), fetch={"2"})
+        assert healed["2"].sentinel is None
+        assert s._read_account_credentials("2", self.EMAIL) == new
+        assert looks == ["2"]
+        assert ("2", self.EMAIL) not in s._session_login_checks
 
     @pytest.mark.parametrize(
         "payload",
