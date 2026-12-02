@@ -1885,16 +1885,16 @@ class TestRun:
         self._default_login_of(manager, "uuid-2", ORG_UUID)
         monkeypatch.setenv("CLAUDE_CONFIG_DIR", "/somewhere/else")
         monkeypatch.setattr(
-            session_mod.SessionManager,
-            "_default_login_identity",
-            staticmethod(lambda: ("account1@example.com", "org-uuid-1")),
+            manager.switcher,
+            "_get_current_account",
+            lambda: ("account1@example.com", "org-uuid-1"),
         )
         with pytest.raises(_ExecCalled) as exc:
             manager.run("2", [])
 
         assert "CLAUDE_CONFIG_DIR" not in exc.value.env
         assert "already the active default login" in capsys.readouterr().out
-        assert os.environ["CLAUDE_CONFIG_DIR"] == "/somewhere/else"
+        assert "CLAUDE_CONFIG_DIR" not in os.environ
 
     def test_preset_config_dir_still_uses_session_for_other_account(
         self,

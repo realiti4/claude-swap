@@ -18311,7 +18311,7 @@ class TestAWitnessGapWithARealMarkerStillAttributesTheBackup:
         matching = json.dumps({"claudeAiOauth": {
             "accessToken": "sk-slot2", "refreshToken": "rt-slot2"}})
         monkeypatch.setattr(switcher, "_read_account_credentials",
-                             lambda num, email: matching)
+                             lambda num, email, **_kw: matching)
         monkeypatch.setattr(switcher, "_read_active_credentials",
                              lambda: ActiveCredentials(matching, False))
         monkeypatch.setattr(switcher, "_read_capture_credentials",

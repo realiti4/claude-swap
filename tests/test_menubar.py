@@ -701,11 +701,14 @@ def test_run_without_rumps_raises_clean_error(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "identity, takes",
-    [(("a@x.com", "org"), False), (("b@x.com", "org"), True), (None, False)],
+    "identity, login, takes",
+    [
+        (("a@x.com", "org"), None, False), (("b@x.com", "org"), None, True),
+        (None, None, False), (("b@x.com", "org"), "1", False),
+    ],
 )
 def test_active_change_reads_the_login_on_the_worker_not_the_ui_thread(
-    monkeypatch, tmp_path: Path, identity, takes
+    monkeypatch, tmp_path: Path, identity, login, takes
 ):
     """`_live_login_identity` does Keychain reads under a pin: never on the 1 s tick."""
     import threading
@@ -744,6 +747,10 @@ def test_active_change_reads_the_login_on_the_worker_not_the_ui_thread(
     switcher = mock.MagicMock(backup_dir=tmp_path)
     switcher._get_claude_config_path.return_value = config
     switcher._live_login_identity.return_value = identity
+    slots = {"a@x.com": "1", "b@x.com": "2"}
+    switcher._active_slot.side_effect = (
+        lambda data, ident: (login or slots.get(ident[0]), None))
+    switcher.account_email.side_effect = {"1": "a@x.com", "2": "b@x.com"}.get
     assert menubar.run(switcher) == 0
     app = apps[0]
     app.snapshot = {"active_email": "a@x.com"}

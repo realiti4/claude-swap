@@ -8815,6 +8815,9 @@ class TestTheSpliceMustNotCostTheEngineItsActiveAccount:
         from claude_swap import switcher as _sw
 
         sw = _sw.ClaudeAccountSwitcher.__new__(_sw.ClaudeAccountSwitcher)
+        monkeypatch.setattr(
+            _sw.ClaudeAccountSwitcher, "_read_active_credentials",
+            lambda self: _sw.ActiveCredentials("", False), raising=False)
         cfg = tmp_path / "claude.json"
         cfg.write_text(json.dumps({"oauthAccount": {
             "emailAddress": config_email, "organizationUuid": "org-1"}}))
@@ -9326,6 +9329,9 @@ class TestNothingReDerivesTheActiveSlotFromTheIdentityFile:
             "5": {"email": "serving@example.com", "organizationUuid": "org-1"},
         }}
         sw = _sw.ClaudeAccountSwitcher.__new__(_sw.ClaudeAccountSwitcher)
+        monkeypatch.setattr(
+            _sw.ClaudeAccountSwitcher, "_read_active_credentials",
+            lambda self: _sw.ActiveCredentials("", False), raising=False)
         monkeypatch.setattr(
             _sw.ClaudeAccountSwitcher, "_get_current_account",
             lambda self: ("pinned@example.com", "org-1"), raising=False)
