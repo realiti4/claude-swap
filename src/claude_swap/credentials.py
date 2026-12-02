@@ -1508,9 +1508,8 @@ class CredentialStore:
         merely unreadable — see ``_read_account_credentials_ex``), retry the
         same email under every OTHER slot number up to a bound — exact
         lookups only, never a wildcard scan (neither backend supports one).
-        Only a number whose config record survives is probed: removal unlinks
-        it (its best-effort credential delete may leave a leftover), a bare
-        renumber does not.
+        A number with no config record is skipped: removal unlinks it, a bare
+        renumber keeps it.
         Never-delete means several hits can legitimately exist; the NEWEST
         generation (by ``expiresAt`` — see ``_credential_generation``) is the
         one mirrored under ``account_num`` — the source slot is never
