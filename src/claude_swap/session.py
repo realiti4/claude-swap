@@ -849,9 +849,12 @@ class SessionManager:
         # session for this account would copy, so it is read from the
         # default profile rather than from the preset directory.
         if config_dir_preset:
-            current = self._default_login_identity()
+            labelled = self._default_login_identity()
         else:
-            current = self.switcher._get_current_account()
+            labelled = self.switcher._get_current_account()
+        # The config only names an account. Which account the default login
+        # is, the login itself says.
+        current = self._default_login_account(labelled)
         # A default login with no usable token cannot run claude, and holds no
         # refresh token a session could spend twice, so the account's session
         # profile is the launch that works.
@@ -985,6 +988,28 @@ class SessionManager:
         if not isinstance(oauth, dict) or not oauth.get("emailAddress"):
             return None
         return oauth["emailAddress"], oauth.get("organizationUuid", "") or ""
+
+    def _default_login_account(
+        self, labelled: tuple[str, str] | None
+    ) -> tuple[str, str] | None:
+        """``(email, org_uuid)`` of the managed account whose login the
+        default profile holds, or None.
+
+        ``labelled`` is the account the default profile's config names. The
+        two differ when another host signed in to a different account
+        rewrote that config (``switcher._active_slot``). Plain claude would
+        then run as the login's account, not the named one, and a session
+        for the login's account would be a second copy of the default login.
+
+        The login is read from the default profile, whatever
+        ``CLAUDE_CONFIG_DIR`` says, like ``_default_login_signed_out``.
+        """
+        preset = os.environ.pop("CLAUDE_CONFIG_DIR", None)
+        try:
+            return self.switcher.live_login_account(labelled)
+        finally:
+            if preset is not None:
+                os.environ["CLAUDE_CONFIG_DIR"] = preset
 
     def _default_login_signed_out(self) -> bool:
         """True only when the default login certainly holds no usable token.
