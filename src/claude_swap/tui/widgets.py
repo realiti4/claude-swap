@@ -1,9 +1,7 @@
-"""Shared render widgets: usage bars, account cards, and the accounts panel.
+"""Shared render widgets: usage bar rows, account cards, and the accounts panel.
 
-``bar_cells``/``usage_bar`` are custom renderers rather than Textual's
-``ProgressBar`` because the design needs three things the stock widget
-doesn't do: a severity color ramp, an optional threshold tick mark (the
-auto-switch trigger line), and stale-measurement dimming.
+The bar glyphs themselves come from ``claude_swap.usage_bars``, which the
+plain CLI draws its bars with too.
 """
 
 from __future__ import annotations
@@ -24,50 +22,10 @@ from claude_swap.printer import format_age
 from claude_swap.switcher import ERROR_NOTES
 from claude_swap.usage_store import STALE_OK_S
 from claude_swap.tui import data
-from claude_swap.tui.theme import Palette
+from claude_swap.usage_bars import BAR_MAX, BAR_MIN, Palette, bar_cells, switch_line
 
 if TYPE_CHECKING:
     from claude_swap.tui.app import CswapApp
-
-_BAR_FILLED = "━"
-_BAR_HALF = "╸"
-_BAR_EMPTY = "─"
-_BAR_TICK = "┃"
-
-
-def bar_cells(
-    pct: float | None,
-    width: int,
-    *,
-    stale: bool = False,
-    threshold: float | None = None,
-    palette: Palette = Palette.DARK,
-) -> Text:
-    """Just the bar glyphs: severity-colored fill, track, optional tick."""
-    text = Text()
-    if pct is None:
-        text.append(_BAR_EMPTY * width, style=palette.track)
-        return text
-    frac = min(max(pct, 0.0), 100.0) / 100.0
-    cells = frac * width
-    full = int(cells)
-    half = (cells - full) >= 0.5 and full < width
-    tick_at: int | None = None
-    if threshold is not None:
-        tick_at = min(width - 1, max(0, round(threshold / 100.0 * width)))
-    color = palette.severity(pct)
-    fill_style = f"{color} dim" if stale else color
-    for i in range(width):
-        if tick_at is not None and i == tick_at:
-            text.append(_BAR_TICK, style=palette.sev_warn)
-        elif i < full:
-            text.append(_BAR_FILLED, style=fill_style)
-        elif i == full and half:
-            text.append(_BAR_HALF, style=fill_style)
-        else:
-            text.append(_BAR_EMPTY, style=palette.track)
-    return text
-
 
 def usage_bar(
     label: str,
@@ -341,7 +299,7 @@ def account_card_text(
 
     stale = acc.usage.age_s is not None and acc.usage.age_s > STALE_OK_S
     label_width = max(len(label) for label, _pct, _suffix, _full in rows)
-    bar_width = max(12, min(30, width - 42 - label_width))
+    bar_width = max(BAR_MIN, min(BAR_MAX, width - 42 - label_width))
     for label, pct, suffix, suffix_full in rows:
         # everything on a row except the suffix: indent, label, bar, " NNN%"
         # (or "  usage unknown" on a row without a figure), gap
@@ -350,11 +308,7 @@ def account_card_text(
         # spend row degrading doesn't cost the 5h/7d rows their clocks
         if suffix_full != suffix and row_overhead + len(suffix_full) <= width:
             suffix = suffix_full
-        row_line = (
-            weekly_threshold
-            if weekly_threshold is not None and label not in ("$$", FIVE_HOUR_LABEL)
-            else threshold
-        )
+        row_line = switch_line(label, threshold, weekly_threshold)
         text.append("\n    ")
         text.append(
             usage_bar(

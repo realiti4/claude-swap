@@ -43,6 +43,11 @@ def set_theme(name: str) -> None:
     _theme = name if name in _PALETTES else "dark"
 
 
+def current_theme() -> str:
+    """The CLI palette in use: ``"dark"`` or ``"light"``."""
+    return _theme
+
+
 def _pal(key: str) -> str:
     return _PALETTES[_theme][key]
 
@@ -97,6 +102,21 @@ def _detect_color_support() -> bool:
     if os.environ.get("TERM", "") == "dumb":
         return False
     return True
+
+
+def stdout_is_terminal() -> bool:
+    """Whether stdout is a terminal: the condition for the bar layout of
+    ``cswap list`` and ``cswap status`` (``list_view``).
+
+    Not ``colors_enabled()``: ``FORCE_COLOR`` and ``force_color`` turn colour
+    on for output that is piped or captured, and that output keeps the plain
+    layout.
+    """
+    isatty = getattr(sys.stdout, "isatty", None)
+    try:
+        return bool(isatty and isatty())
+    except (ValueError, OSError):
+        return False
 
 
 def colors_enabled() -> bool:

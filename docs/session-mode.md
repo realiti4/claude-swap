@@ -94,6 +94,8 @@ While a session runs, its account's usage is read with the session's own credent
 
 These commands refuse on an account with a running session, and name its process id: `cswap remove`, `cswap swap`, `cswap move`, and adding a different account into its slot. `cswap purge` refuses while any session is running. Exit the session and retry.
 
+A `cswap run` that is still starting is not a running session yet. When it notices that `cswap swap`, `cswap move` or `cswap remove` changed which account its slot holds, it starts nothing and says to check `cswap list` and run the command again. A change that lands after its last check goes unnoticed.
+
 Inside a session's own terminal, the commands that change accounts or the default login refuse as well: `switch`, `add`, `add-token`, `login`, `remove`, `swap`, `move`, `alias` and `purge`. Run them from a normal terminal.
 
 If several machines share one home directory, see [Shared home directories](../README.md#data-locations): running sessions are found by local process id.
