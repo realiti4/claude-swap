@@ -1141,7 +1141,10 @@ class ClaudeAccountSwitcher:
         return key if isinstance(key, str) else ""
 
     def _write_credentials(self, credentials: str) -> None:
-        self._store._write_credentials(credentials)
+        # The one live writer: a team/enterprise tier would seat every session.
+        from claude_swap import pin as _pin
+
+        self._store._write_credentials(_pin.splice_live_tier(self, credentials))
 
     def _prepare_credentials_for_activation(
         self, target_credentials: str, live_credentials: str | None
@@ -1406,6 +1409,10 @@ class ClaudeAccountSwitcher:
         previous, previous_unreadable = self._read_account_credentials_ex(
             account_num, email
         )
+        # Live bytes carry the pin's tier; the slot keeps its own.
+        from claude_swap import pin as _pin
+
+        credentials = _pin.keep_slot_tier(self, previous, credentials)
         written = oauth.credential_fingerprint(credentials)
         keeps_refresh_token = (
             bool(previous)
