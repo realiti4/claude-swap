@@ -13141,6 +13141,8 @@ class TestAPinKeepsTheTierItsAccountHas:
                      id="a non-seat tier replaces another one"),
         pytest.param("3", MAX, False, MAX,
                      id="a credential that is not the slot's own login keeps its own"),
+        pytest.param("4", MAX, True, MAX,
+                     id="an orphan backup at a slot the roster lacks lends no tier"),
     ])
     def test_the_backup_funnel_keeps_a_seat_tier_whatever_the_pin(
         self, temp_home: pathlib.Path, monkeypatch, slot, incoming, keep, kept,
@@ -13148,9 +13150,12 @@ class TestAPinKeepsTheTierItsAccountHas:
         from tests.test_login_account import B, C
 
         s = self._host(temp_home, monkeypatch, self.MAX, pinned=False)
-        email = {"2": B, "3": C}[slot][0]
+        email = {"2": B, "3": C, "4": C}[slot][0]
+        if slot == "4":
+            s._write_account_credentials(slot, email, self._blob("orphan4", self.ENT))
         s._write_account_credentials(
-            slot, email, self._blob(f"old{slot}", incoming), keep_tier=keep)
+            slot, email, self._blob(f"old{slot}", incoming), keep_tier=keep,
+            attributed=True)
         assert self._tier(s._read_account_credentials(slot, email)) == kept
 
     @pytest.mark.parametrize("commit_fails", [
