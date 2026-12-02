@@ -11265,6 +11265,30 @@ class TestProvenanceGuard:
         "backup_expiry", [4_200_000_000_000, 4_300_000_000_000],
         ids=["backup-equal", "backup-later"],
     )
+    def test_live_login_adopt_leaves_a_not_older_backup_to_a_struck_live_login(
+        self, temp_home, mock_claude_config, sample_sequence_data,
+        backup_expiry,
+    ):
+        """The resync adopt stores the live login in the slot the server says
+        owns it. That slot's own credential is its backup, even when the live
+        ids name it: a healthy, not-older backup is kept, False reports the
+        owner undecided, and the strike on the live bytes stays."""
+        switcher, _, _, live, backup = self._struck_live_login(
+            temp_home, sample_sequence_data, backup_expiry)
+        email = "account3@example.com"
+        switcher._write_account_credentials("3", email, backup)
+        assert switcher.current_account_number() == "3"
+        assert switcher._adopt_login_into_slot(
+            "1", live,
+            {"uuid": "uuid-3", "email": email, "organizationUuid": ""},
+        ) is False
+        assert switcher._read_account_credentials("3", email) == backup
+        assert self._strikes_on_slot_three(switcher) == AUTH_DEAD_STRIKES
+
+    @pytest.mark.parametrize(
+        "backup_expiry", [4_200_000_000_000, 4_300_000_000_000],
+        ids=["backup-equal", "backup-later"],
+    )
     def test_switch_leaves_a_not_older_backup_to_a_struck_live_login(
         self, temp_home, mock_claude_config, sample_sequence_data,
         backup_expiry,

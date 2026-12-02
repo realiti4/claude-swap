@@ -4290,7 +4290,11 @@ class ClaudeAccountSwitcher:
             # switch, so a healthy slot then keeps its own. A dead slot
             # refuses only a live credential that is the OLDER login.
             stored_at, live_at = _refresh_expiry(stored), _refresh_expiry(creds)
-            if stored and not self._slot_token_dead(owner, owner_email):
+            # `stored` is the owner's backup and `creds` the incoming live
+            # login, so judge the backup whatever slot the live ids name.
+            if stored and not self._slot_token_dead(
+                owner, owner_email, is_active=False
+            ):
                 if not newer_login(live_at, stored_at):
                     return False  # its own credential may yet be condemned
             elif newer_login(stored_at, live_at):
