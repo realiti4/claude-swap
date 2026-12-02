@@ -2213,6 +2213,50 @@ class TestCredentialFingerprint:
         assert oauth.credential_fingerprint("") is None
 
 
+class TestLoginAccountIds:
+    """The account ids Claude Code stores inside a login at sign-in."""
+
+    @staticmethod
+    def _login(**fields) -> str:
+        return json.dumps({"claudeAiOauth": {
+            "accessToken": "sk-a", "refreshToken": "rt-a", **fields,
+        }})
+
+    def test_both_ids(self):
+        login = self._login(accountUuid="acct-1", organizationUuid="org-1")
+        assert oauth.login_account_ids(login) == ("acct-1", "org-1")
+
+    def test_account_without_an_organisation(self):
+        assert oauth.login_account_ids(self._login(accountUuid="acct-1")) == (
+            "acct-1", "",
+        )
+        login = self._login(accountUuid="acct-1", organizationUuid=None)
+        assert oauth.login_account_ids(login) == ("acct-1", "")
+
+    @pytest.mark.parametrize(
+        "fields",
+        [
+            {},
+            {"organizationUuid": "org-1"},
+            {"accountUuid": ""},
+            {"accountUuid": "   "},
+            {"accountUuid": None},
+            {"accountUuid": 7},
+        ],
+        ids=["none", "organisation-only", "empty", "blank", "null", "number"],
+    )
+    def test_no_account_uuid_is_none(self, fields):
+        assert oauth.login_account_ids(self._login(**fields)) is None
+
+    @pytest.mark.parametrize(
+        "credentials",
+        ["", "sk-ant-api03-xyz", "[]", json.dumps({"mcpOAuth": {}})],
+        ids=["empty", "api-key", "not-an-object", "no-login"],
+    )
+    def test_not_a_login_is_none(self, credentials):
+        assert oauth.login_account_ids(credentials) is None
+
+
 class TestTokenAccountParsing:
     """The token endpoint's optional account identity must not be discarded."""
 

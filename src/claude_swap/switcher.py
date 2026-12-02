@@ -3986,6 +3986,52 @@ class ClaudeAccountSwitcher:
                 return num
         return None
 
+    @staticmethod
+    def _login_ids_fit_slot(
+        account: dict, account_uuid: str, organization_uuid: str
+    ) -> bool | None:
+        """Whether a login carrying these ids (``oauth.login_account_ids``)
+        is this slot's account.
+
+        True when the slot's recorded uuid is the login's and the
+        organisations agree, or one side records none. False when the uuid
+        differs, or is the same under another organisation: one person's
+        accounts in two organisations share a uuid. None when the slot
+        records no uuid, which neither confirms it nor rules it out.
+        """
+        own_uuid = (account.get("uuid") or "").strip()
+        if not own_uuid:
+            return None
+        if own_uuid != account_uuid:
+            return False
+        own_org = account.get("organizationUuid", "") or ""
+        return (
+            not organization_uuid or not own_org or organization_uuid == own_org
+        )
+
+    @classmethod
+    def _slot_for_login_ids(
+        cls, data: dict, account_uuid: str, organization_uuid: str
+    ) -> str | None:
+        """The one slot a login carrying these ids belongs to, else None.
+
+        When the uuid fits several slots, only a slot that records the
+        login's own organisation is named.
+        """
+        accounts = data.get("accounts", {})
+        fits = [
+            num for num, account in accounts.items()
+            if cls._login_ids_fit_slot(account, account_uuid, organization_uuid)
+        ]
+        if len(fits) > 1:
+            fits = [
+                num for num in fits
+                if organization_uuid
+                and (accounts[num].get("organizationUuid", "") or "")
+                == organization_uuid
+            ]
+        return fits[0] if len(fits) == 1 else None
+
     def _account_exists(self, email: str, organization_uuid: str) -> bool:
         """Check if account exists by (email, organizationUuid) composite key."""
         data = self._get_sequence_data()
@@ -8061,14 +8107,18 @@ class ClaudeAccountSwitcher:
         - ``"own-family"``     — same refresh-token lineage (access token
           rotated); back up normally.
         - ``"own-rotated"``    — full rotation, but the profile endpoint
-          resolved the live token to this slot's identity; back up normally
-          (the live→backup re-sync that keeps slots alive across Claude
-          Code's routine refresh-token rotations).
-        - ``"foreign"``        — uuid-positively resolved to *another* managed
-          slot (``foreign_slot``) holding a different lineage; backing it up
-          here would destroy this slot's only refresh token (issue #117's
-          poisoning). Preserved in a safety copy, never written into any
-          slot: identity proves ownership, not generation freshness.
+          resolved the live token to this slot's identity, or it gave no
+          answer and the account ids the login carries are this slot's
+          (:meth:`_verdict_without_lookup`); back up normally (the
+          live→backup re-sync that keeps slots alive across Claude Code's
+          routine refresh-token rotations).
+        - ``"foreign"``        — uuid-positively *another* managed slot's
+          (``foreign_slot``), which holds a different lineage: resolved by
+          the profile endpoint, or named by the login's own account ids when
+          the endpoint gave no answer. Backing it up here would destroy this
+          slot's only refresh token (issue #117's poisoning). Preserved in a
+          safety copy, never written into any slot: identity proves
+          ownership, not generation freshness.
         - ``"foreign-synced"`` — another slot's stored backup already holds
           this exact lineage: either the identity resolved to that slot, or
           it could not be resolved and the backups were compared instead
@@ -8103,7 +8153,9 @@ class ClaudeAccountSwitcher:
         - ``"alien"``          — a *structurally complete* identity (uuid +
           email + organization) that matches no managed slot (unmanaged
           login, recycled email wearing a managed address, or an email+org
-          match without uuid confirmation). Preserved in a safety copy.
+          match without uuid confirmation). Also, when the endpoint gave no
+          answer, a login whose own account ids rule this slot out and name
+          no other. Preserved in a safety copy.
         - ``"known-foreign"``  — the switch-time oracle failed, but a
           collect-pass probe in this process already condemned this exact
           lineage (a cached definitive verdict, revalidated against the
@@ -8119,7 +8171,8 @@ class ClaudeAccountSwitcher:
           organization matching nothing is indistinguishable from schema
           drift, and preserve-and-skip on drift would silently recreate the
           fail-closed behavior this design forbids. Returned only when no
-          other slot's stored backup holds the lineage either. The caller
+          other slot's stored backup holds the lineage either, and the
+          login carries no account ids that say otherwise. The caller
           falls back to the exact pre-fix backup: the identity oracle is
           advisory, and endpoint state must never change switch behavior
           beyond skipping the extra safety.
@@ -8167,15 +8220,8 @@ class ClaudeAccountSwitcher:
             return ("oauth-absent", None)
         resolved = provenance.get("resolved")
         if resolved is None or provenance.get("live") != original_creds:
-            if self._probe_verdicts.get(
-                self._lineage_key(
-                    current_account, current_email,
-                    oauth.credential_fingerprint(original_creds) or "",
-                )
-            ) is False:
-                return ("known-foreign", None)
-            return self._verdict_without_identity(
-                current_account, original_creds, data
+            return self._verdict_without_lookup(
+                current_account, current_email, original_creds, data
             )
         r_email = resolved.get("email") or ""
         r_org = resolved.get("organizationUuid") or ""
@@ -8233,15 +8279,74 @@ class ClaudeAccountSwitcher:
         ).strip()
         if not r_uuid or stored_uuid != r_uuid:
             return ("alien", None)
-        foreign_email = data.get("accounts", {}).get(slot, {}).get("email", "")
-        foreign_backup = self._read_account_credentials(slot, foreign_email)
-        if foreign_backup and (
-            foreign_backup == original_creds
-            or oauth.credential_fingerprint(foreign_backup)
+        return self._foreign_verdict(slot, original_creds, data)
+
+    def _foreign_verdict(
+        self, slot: str, original_creds: str, data: dict
+    ) -> tuple[str, str | None]:
+        """``"foreign-synced"`` when ``slot``, the owner of the live
+        credential, already stores this lineage in its backup, else
+        ``"foreign"``."""
+        email = data.get("accounts", {}).get(slot, {}).get("email", "")
+        backup = self._read_account_credentials(slot, email)
+        if backup and (
+            backup == original_creds
+            or oauth.credential_fingerprint(backup)
             == oauth.credential_fingerprint(original_creds)
         ):
             return ("foreign-synced", slot)
         return ("foreign", slot)
+
+    def _verdict_without_lookup(
+        self,
+        current_account: str,
+        current_email: str,
+        original_creds: str,
+        data: dict,
+    ) -> tuple[str, str | None]:
+        """The verdict when the identity lookup gave no answer for these
+        bytes: it failed, or the live store changed after it ran.
+
+        The account ids the login itself carries
+        (``oauth.login_account_ids``) are asked first. They are stored with
+        the tokens, so they still answer once the access token has expired,
+        which is when the lookup cannot (a 401, as reported in #565):
+
+        - another slot's ids: ``"foreign"`` or ``"foreign-synced"``, as when
+          the lookup names that slot;
+        - this slot's ids: ``"own-rotated"``;
+        - ids that rule this slot out and name no other, while no slot
+          stores the login: ``"alien"``.
+
+        A lineage that a collect pass in this process already found not to
+        be this slot's stays ``"known-foreign"``, unless the ids name its
+        owner. A login without ids, or one whose ids settle nothing because
+        this slot records no uuid, gets :meth:`_verdict_without_identity`.
+        """
+        ids = oauth.login_account_ids(original_creds)
+        owner = self._slot_for_login_ids(data, *ids) if ids else None
+        if owner is not None and owner != current_account:
+            return self._foreign_verdict(owner, original_creds, data)
+        if self._probe_verdicts.get(
+            self._lineage_key(
+                current_account, current_email,
+                oauth.credential_fingerprint(original_creds) or "",
+            )
+        ) is False:
+            return ("known-foreign", None)
+        if owner is not None:
+            return ("own-rotated", None)
+        kind, slot = self._verdict_without_identity(
+            current_account, original_creds, data
+        )
+        own = data.get("accounts", {}).get(current_account, {})
+        if (
+            kind == "unresolved"
+            and ids
+            and self._login_ids_fit_slot(own, *ids) is False
+        ):
+            return ("alien", None)
+        return (kind, slot)
 
     def _verdict_without_identity(
         self, current_account: str, original_creds: str, data: dict
