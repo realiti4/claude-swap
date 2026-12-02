@@ -1623,15 +1623,7 @@ class CredentialStore:
         # one. The heuristic below is only the floor for a roster that has
         # never carried the field (a fresh install, or one written before
         # this defense existed).
-        heuristic_bound = (
-            max([int(account_num)] + [int(n) for n in accounts if n.isdigit()])
-            + len(accounts)
-        )
-        try:
-            ever_used = int((sequence_data or {}).get("highestAccountNumber", 0))
-        except (TypeError, ValueError):
-            ever_used = 0
-        bound = max(heuristic_bound, ever_used)
+        bound = self._sweep_bound(account_num, accounts, sequence_data)
         candidates: list[tuple[str, str]] = []
         for n in range(1, bound + 1):
             other_num = str(n)
@@ -1732,6 +1724,47 @@ class CredentialStore:
 
     def _config_record(self, account_num: str, email: str) -> Path:
         return self._host.configs_dir / f".claude-config-{account_num}-{email}.json"
+
+    @staticmethod
+    def _sweep_bound(account_num: str, accounts: dict, sequence_data: dict | None) -> int:
+        """The highest slot number the renumber sweep probes (see its comment)."""
+        heuristic_bound = (
+            max([int(account_num)] + [int(n) for n in accounts if n.isdigit()])
+            + len(accounts)
+        )
+        try:
+            ever_used = int((sequence_data or {}).get("highestAccountNumber", 0))
+        except (TypeError, ValueError):
+            ever_used = 0
+        return max(heuristic_bound, ever_used)
+
+    def retire_off_roster_config_records(
+        self, email: str, removed_num: str, sequence_data: dict
+    ) -> None:
+        """After removing ``removed_num``, unlink every config record of its email.
+
+        ``sequence_data`` is the roster WITHOUT the removed slot. The sweep
+        borrows only from a key that has a record, and removal unlinks just its
+        own slot's, so a bare renumber's source would stay one and lend the
+        removed account's credential to a later same-email slot. Every number up
+        to the sweep's bound goes (the sweep probes the removed one and one
+        rostered under another email too), unless a rostered sibling holds this
+        email and may be recovering from one. Credentials stay; best effort.
+        """
+        accounts = {
+            num: account.get("email", "")
+            for num, account in sequence_data.get("accounts", {}).items()
+        }
+        if email in accounts.values():
+            return
+        for n in range(1, self._sweep_bound(removed_num, accounts, sequence_data) + 1):
+            try:
+                self._config_record(str(n), email).unlink(missing_ok=True)
+            except OSError as e:
+                self._host._logger.warning(
+                    f"Removed account {removed_num}, but could not retire its "
+                    f"config record under slot {n}: {e}"
+                )
 
     def _read_account_credentials_direct(
         self,

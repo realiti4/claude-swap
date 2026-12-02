@@ -10468,6 +10468,134 @@ class TestStashAndRetentionStore:
             "the sweep wrote the removed account's leftover under slot 2"
         )
 
+    @staticmethod
+    def _write_roster(switcher, accounts):
+        """A wholesale ``sequence.json`` edit (a bare renumber): ``{num: email}``."""
+        switcher._write_json(
+            switcher.sequence_file,
+            {
+                "activeAccountNumber": int(next(iter(accounts))),
+                "lastUpdated": "2024-01-01T00:00:00Z",
+                "sequence": sorted(int(n) for n in accounts),
+                "accounts": {n: {"email": e, "uuid": f"uuid-{n}"} for n, e in accounts.items()},
+            },
+        )
+
+    @pytest.mark.parametrize("read_first", [True, False], ids=["read-then-remove", "remove-unread"])
+    @pytest.mark.parametrize(
+        "extra_home", [None, "2", "4"], ids=["one-source", "two-sources", "reassigned-slot-source"],
+    )
+    def test_a_removed_accounts_renumber_sources_are_not_lent_to_a_later_slot(
+        self, temp_home, extra_home, read_first,
+    ):
+        """IMPORTANT: a bare renumber N -> M leaves N's credential AND config
+        record (the sweep's licence to borrow from N). Removing M unlinks only
+        M's record, so N would stay a renumber source and a later unbacked
+        same-email slot would borrow the removed account's credential from it.
+        Removal retires the config record of every off-roster key of that
+        email (credentials stay, never-delete), whether or not M was ever read
+        (``read_first``), however many homes the account had (``extra_home``),
+        and even when one is a number the roster gave another email ("4").
+        """
+        switcher = self._switcher(temp_home)
+        store = switcher._store
+        email, other = "user@example.com", "other@example.com"
+        old, newest = self._oauth_creds(1000), self._oauth_creds(3000)
+
+        self._write_roster(switcher, {"4": other, "1": email})
+        _write_slot_backup(switcher, "1", email, old)
+        if extra_home:  # a second home of the account, newer than slot 1's
+            _write_slot_backup(switcher, extra_home, email, newest)
+        home = "3" if extra_home else "2"
+        self._write_roster(switcher, {"4": other, home: email})  # a bare renumber
+        if read_first:
+            assert store._read_account_credentials(home, email) == (
+                newest if extra_home else old
+            )
+        switcher.remove_account(home, assume_yes=True)
+        self._write_roster(switcher, {"4": other, "5": email})  # a new unbacked slot
+
+        assert store._read_account_credentials("5", email) == "", (
+            "a removed account's stale source was lent to a later slot"
+        )
+        assert store._read_account_credentials_direct("5", email) == "", (
+            "the sweep wrote a stale source under slot 5"
+        )
+        assert store._read_account_credentials_direct("1", email) == old
+
+    def test_a_record_that_cannot_be_unlinked_does_not_abort_the_removal(
+        self, temp_home, monkeypatch, caplog,
+    ):
+        """IMPORTANT: the retirement is best effort per key: one record that
+        refuses to go is logged and the rest still go, after the roster write.
+        """
+        import logging
+
+        switcher = self._switcher(temp_home)
+        email, other = "user@example.com", "other@example.com"
+        self._write_roster(switcher, {"4": other, "3": email})
+        for num in ("1", "2"):
+            _write_slot_backup(switcher, num, email, f"lineage-{num}")
+        stuck = f".claude-config-1-{email}.json"
+        real_unlink = Path.unlink
+
+        def unlink(self, *a, **k):
+            if self.name == stuck:
+                raise PermissionError("injected")
+            return real_unlink(self, *a, **k)
+
+        monkeypatch.setattr(Path, "unlink", unlink)
+        with caplog.at_level(logging.WARNING, logger="claude-swap"):
+            switcher.remove_account("3", assume_yes=True)
+
+        assert "3" not in switcher._get_sequence_data()["accounts"]
+        assert switcher._read_account_config("1", email) == "{}"
+        assert switcher._read_account_config("2", email) == ""
+        assert "could not retire its config record under slot 1" in caplog.text
+
+    def test_removing_a_slot_keeps_the_records_a_rostered_sibling_may_recover_from(
+        self, temp_home,
+    ):
+        """IMPORTANT: two slots can share one email. An off-roster key of that
+        email may be the sibling's own renumber source, so removing one slot
+        retires nothing while the other is rostered.
+        """
+        switcher = self._switcher(temp_home)
+        store = switcher._store
+        email = "shared@example.com"
+        self._write_roster(switcher, {"1": email})
+        _write_slot_backup(switcher, "1", email, "sibling-lineage")
+        self._write_roster(switcher, {"2": email, "3": email})  # slot 2 is the sibling's renumber
+        _write_slot_backup(switcher, "3", email, "own-lineage")
+
+        switcher.remove_account("3", assume_yes=True)
+
+        assert switcher._read_account_config("1", email) == "{}"
+        assert store._read_account_credentials_direct("1", email) == "sibling-lineage"
+
+    def test_a_removal_leaves_another_accounts_renumber_source_readable_after_a_renumber_back(
+        self, temp_home,
+    ):
+        """IMPORTANT: retiring records is per email. Account A renumbers 1 -> 2
+        and is read there; removing the unrelated account B must not touch A's
+        key 1, so a renumber back 2 -> 1 still reads A directly and the slot
+        stays switchable.
+        """
+        switcher = self._switcher(temp_home)
+        store = switcher._store
+        email, other = "user@example.com", "other@example.com"
+        self._write_roster(switcher, {"1": email, "3": other})
+        _write_slot_backup(switcher, "1", email, "a-lineage")
+        _write_slot_backup(switcher, "3", other, "b-lineage")
+        self._write_roster(switcher, {"2": email, "3": other})
+        assert store._read_account_credentials("2", email) == "a-lineage"
+
+        switcher.remove_account("3", assume_yes=True)
+        self._write_roster(switcher, {"1": email})
+
+        assert store._read_account_credentials_direct("1", email) == "a-lineage"
+        assert switcher._account_is_switchable("1")
+
     def test_a_slot_the_sweep_fills_keeps_the_candidates_config_record(
         self, temp_home,
     ):
