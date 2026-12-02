@@ -1338,6 +1338,16 @@ class ClaudeAccountSwitcher:
     ) -> str:
         return self._store._read_account_credentials(account_num, email, cached=cached)
 
+    def _roster_lists(self, account_num: str | int) -> bool:
+        """Whether the roster lists the slot. A slot it lacks is fresh: bytes at
+        its key are an orphan's. True when it cannot be read: the write must land."""
+        try:
+            data = self._get_sequence_data()
+        except (ConfigError, OSError):
+            return True
+        accounts = (data or {}).get("accounts", {})
+        return not isinstance(accounts, dict) or str(account_num) in accounts
+
     def _write_account_credentials(
         self, account_num: str, email: str, credentials: str,
         *, attributed: bool = False, keep_tier: bool = True,
@@ -1416,18 +1426,11 @@ class ClaudeAccountSwitcher:
             account_num, email
         )
         if keep_tier:
-            # A slot the roster lacks is fresh: bytes at its key are an orphan's.
-            # A roster that cannot be read keeps the carry: the write must land.
-            try:
-                keep_tier = str(account_num) in (
-                    (self._get_sequence_data() or {}).get("accounts") or {}
-                )
-            except ConfigError:
-                pass
-        if keep_tier:
             from claude_swap import pin as _pin
 
-            credentials = _pin.keep_slot_tier(previous, credentials)
+            carried = _pin.keep_slot_tier(previous, credentials)
+            if carried != credentials and self._roster_lists(account_num):
+                credentials = carried
         written = oauth.credential_fingerprint(credentials)
         keeps_refresh_token = (
             bool(previous)

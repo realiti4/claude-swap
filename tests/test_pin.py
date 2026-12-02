@@ -13158,8 +13158,14 @@ class TestAPinKeepsTheTierItsAccountHas:
             attributed=True)
         assert self._tier(s._read_account_credentials(slot, email)) == kept
 
+    @pytest.mark.parametrize("roster", [
+        pytest.param("{torn", id="torn file"),
+        pytest.param('{"accounts": null}', id="accounts is null"),
+        pytest.param('{"accounts": []}', id="accounts is not a mapping"),
+        pytest.param(OSError, id="read fails"),
+    ])
     def test_an_unreadable_roster_does_not_cost_the_backup_write(
-        self, temp_home: pathlib.Path, monkeypatch,
+        self, temp_home: pathlib.Path, monkeypatch, roster,
     ):
         """The roster lookup in the funnel never raises: a refresh successor
         is written after its grant is spent, so a torn sequence.json must not
@@ -13167,12 +13173,36 @@ class TestAPinKeepsTheTierItsAccountHas:
         from tests.test_login_account import C
 
         s = self._host(temp_home, monkeypatch, self.MAX, pinned=False)
-        s.sequence_file.write_text("{torn")
+        if roster is OSError:
+            def _fails():
+                raise PermissionError(13, "Permission denied")
+            monkeypatch.setattr(s, "_get_sequence_data", _fails)
+        else:
+            s.sequence_file.write_text(roster)
         incoming = self._blob("new3", self.MAX)
         s._write_account_credentials("3", C[0], incoming, attributed=True)
         stored = s._read_account_credentials("3", C[0])
         assert json.loads(stored)["claudeAiOauth"]["refreshToken"] == "rt-new3"
         assert self._tier(stored) == self.ENT
+
+    @pytest.mark.parametrize("slot, incoming", [
+        pytest.param("2", PRO, id="the stored tier is not a seat tier"),
+        pytest.param("3", TEAM, id="the incoming tier is a seat tier"),
+    ])
+    def test_the_roster_is_read_only_when_the_carry_would_change_the_bytes(
+        self, temp_home: pathlib.Path, monkeypatch, slot, incoming,
+    ):
+        from tests.test_login_account import B, C
+
+        s = self._host(temp_home, monkeypatch, self.MAX, pinned=False)
+
+        def _unasked():
+            raise AssertionError("the roster was read for a carry that is a no-op")
+        monkeypatch.setattr(s, "_get_sequence_data", _unasked)
+        email = {"2": B, "3": C}[slot][0]
+        s._write_account_credentials(
+            slot, email, self._blob(f"new{slot}", incoming), attributed=True)
+        assert self._tier(s._read_account_credentials(slot, email)) == incoming
 
     @pytest.mark.parametrize("commit_fails", [
         pytest.param(False, id="swap"), pytest.param(True, id="rollback"),
