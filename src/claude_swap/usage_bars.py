@@ -66,7 +66,8 @@ BAR_HALF = "╸"
 BAR_EMPTY = "─"
 BAR_TICK = "┃"
 
-# Bar width bounds, shared by the TUI card and the CLI rows.
+# Bar width bounds of the TUI card. The CLI rows share the upper one and
+# have a floor of their own (``list_view.ROW_BAR_MIN``).
 BAR_MIN = 12
 BAR_MAX = 30
 
