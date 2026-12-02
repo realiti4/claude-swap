@@ -92,12 +92,13 @@ def _post_call_sites(path: Path) -> list[tuple[str | None, int, bool]]:
 #   this layer to build a `condemned` check from; left unguarded and named
 #   here rather than chased.
 #
-#   oauth.py::try_fetch_usage_for_account -- two calls (the pre-fetch and the
-#   401-retry), both reached only when `not is_active and refresh_via is
-#   None`; no in-tree caller passes that pair today (`switcher.py`'s sole
-#   `is_active=False` caller passes `refresh_via=self.consume_backup_grant`,
-#   which routes through the guarded chokepoint instead). Genuinely
-#   unreachable residue, named rather than chased.
+#   oauth.py::try_fetch_usage_for_account -- one call (the 401-retry; the
+#   usage GET goes first and there is no pre-fetch refresh), reached only
+#   when `not is_active and refresh_via is None`; no in-tree caller passes
+#   that pair today (`switcher.py`'s sole `is_active=False` caller passes
+#   `refresh_via=self.consume_backup_grant`, which routes through the
+#   guarded chokepoint instead). Genuinely unreachable residue, named
+#   rather than chased.
 #
 #   switcher.py::_consume_backup_grant_locked -- the consume gate's own POST.
 #   Guarded: `condemned=` checks this slot's `_probe_verdicts` for the exact
@@ -109,7 +110,7 @@ def _post_call_sites(path: Path) -> list[tuple[str | None, int, bool]]:
 EXPECTED_POST_SITE_ROSTER: dict[tuple[str, str | None], tuple[int, int]] = {
     # (file, enclosing function) -> (calls without condemned=, calls with)
     ("oauth.py", "refresh_oauth_credentials"): (1, 0),
-    ("oauth.py", "try_fetch_usage_for_account"): (2, 0),
+    ("oauth.py", "try_fetch_usage_for_account"): (1, 0),
     ("switcher.py", "_consume_backup_grant_locked"): (0, 1),
     ("switcher.py", "_fetch_active_usage"): (0, 1),
 }
