@@ -136,6 +136,14 @@ SETUP_TOKEN_SCOPES = oauth.SETUP_TOKEN_SCOPES
 # instant (request hygiene; see issue #85).
 _FETCH_STAGGER_S = 0.25
 
+# How long the answer to "is a renewed login waiting in this quarantined
+# slot's session profile" is reused (``_session_login_replaced``). Finding it
+# out reads the profile's Keychain item and the slot's backup on macOS, and
+# the scan that asks runs on every collect pass, which a dashboard repeats
+# every few seconds. A one-shot command starts with nothing remembered, so
+# it always looks.
+_SESSION_LOGIN_RECHECK_S = 60.0
+
 # Slack allowed between two slots' reset instants before the lockstep
 # heuristic stops calling them the same window. The two slots are read by two
 # separate usage requests (see _FETCH_STAGGER_S), and the endpoint serialises
@@ -622,6 +630,11 @@ class ClaudeAccountSwitcher:
         self._probe_verdicts: dict[
             tuple[str, str, str, str, str, str], bool
         ] = {}
+
+        # When each quarantined slot's session profile was last looked at for
+        # a renewed login, and what was found, keyed by (slot, email). See
+        # _SESSION_LOGIN_RECHECK_S. In-memory only.
+        self._session_login_checks: dict[tuple[str, str], tuple[float, bool]] = {}
 
         # Run any pending one-time data migrations (e.g. relocating Windows
         # backup credentials out of Credential Manager into files). Imported
@@ -6883,17 +6896,36 @@ class ClaudeAccountSwitcher:
         profile carrying a complete, non-struck credential newer than its
         backup. Nomination only — the worker that wins the usage lease
         validates and saves it under the lock (:meth:`_save_session_login`).
-        """
-        from claude_swap.session import profile_is_quiescent, read_session_identity
 
+        The answer is reused for ``_SESSION_LOGIN_RECHECK_S``, whichever way
+        it went: the scan asks on every collect pass, and looking costs
+        Keychain reads. A long-running process therefore notices a login
+        renewed in the profile within that time, and a slot once nominated
+        stays nominated without another look until its worker has run.
+        """
         num, email, _org_name, org_uuid, is_active, _creds, _alias = account_info
         if is_active:
             return False
         slot = str(num)
+        now = time.monotonic()
+        checked = self._session_login_checks.get((slot, email))
+        if checked is not None and now - checked[0] < _SESSION_LOGIN_RECHECK_S:
+            return checked[1]
+        waiting = self._session_login_waiting(entry, slot, email, org_uuid or "")
+        self._session_login_checks[(slot, email)] = (now, waiting)
+        return waiting
+
+    def _session_login_waiting(
+        self, entry: UsageEntry, slot: str, email: str, org_uuid: str
+    ) -> bool:
+        """The look behind :meth:`_session_login_replaced`: reads the session
+        profile and the slot's backup."""
+        from claude_swap.session import profile_is_quiescent, read_session_identity
+
         session_dir = self._session_dir(slot, email)
         if not profile_is_quiescent(session_dir):
             return False
-        profile = self._session_profile_ahead(slot, email, org_uuid or "")
+        profile = self._session_profile_ahead(slot, email, org_uuid)
         if not profile or not self._has_oauth_token_pair(profile):
             return False
         if read_session_identity(session_dir) is None:
@@ -6915,6 +6947,9 @@ class ClaudeAccountSwitcher:
         if is_active:
             return None
         slot = str(acc_num)
+        # Whatever this attempt finds, the next scan looks at the profile
+        # again instead of reusing the answer that led here.
+        self._session_login_checks.pop((slot, email), None)
         try:
             with FileLock(self.lock_file):
                 adopted = self._adopt_session_credential_locked(
