@@ -1509,10 +1509,11 @@ class CredentialStore:
         same email under every OTHER slot number up to a bound — exact
         lookups only, never a wildcard scan (neither backend supports one).
         A number with no config record is skipped: removal unlinks it, a bare
-        renumber keeps it; the mirror copies the source's record too.
+        renumber keeps it; the mirror moves the source's record to
+        ``account_num``, so the source stops being a renumber source.
         Never-delete means several hits can legitimately exist; the NEWEST
         generation (by ``expiresAt`` — see ``_credential_generation``) is the
-        one mirrored under ``account_num`` — the source slot is never
+        one mirrored under ``account_num`` — the source's credential is never
         touched — so the next read is direct.
 
         Guarding on "is account_num this email's current slot" matters: a
@@ -1696,11 +1697,13 @@ class CredentialStore:
             # The sweep skips a key with no config record, so the slot it
             # filled gets the source's, or a second bare renumber would skip it.
             dest = self._config_record(account_num, email)
+            source = self._config_record(other_num, email)
             if not os.path.exists(dest):
-                atomic_write_text(
-                    dest,
-                    self._config_record(other_num, email).read_text(encoding="utf-8"),
-                )
+                atomic_write_text(dest, source.read_text(encoding="utf-8"))
+            # The account lives at `account_num` now: without its record the
+            # source is no longer a renumber source, so removing `account_num`
+            # cannot leave the source's rotated credential to lend again.
+            source.unlink(missing_ok=True)
         except Exception as e:
             self._host._logger.warning(
                 f"Found account {account_num}'s backup relocated under "

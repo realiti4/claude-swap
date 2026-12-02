@@ -10504,6 +10504,48 @@ class TestStashAndRetentionStore:
             "older copy"
         )
 
+    def test_a_removed_accounts_converged_source_is_not_lent_to_a_later_slot(
+        self, temp_home,
+    ):
+        """IMPORTANT: the converge write moves the account to its new slot, so
+        the source must stop being a renumber source (its credential stays,
+        its config record goes). Otherwise removing the account at the new
+        slot leaves the source's stale credential and record behind, and a
+        later unbacked same-email slot borrows them.
+        """
+        switcher = self._switcher(temp_home)
+        store = switcher._store
+        email, other = "user@example.com", "other@example.com"
+
+        def roster(num):
+            switcher._write_json(
+                switcher.sequence_file,
+                {
+                    "activeAccountNumber": 4,
+                    "lastUpdated": "2024-01-01T00:00:00Z",
+                    "sequence": [int(num), 4],
+                    "accounts": {
+                        num: {"email": email, "uuid": "uuid-1"},
+                        "4": {"email": other, "uuid": "uuid-4"},
+                    },
+                },
+            )
+
+        roster("1")
+        _write_slot_backup(switcher, "1", email, "old-lineage")
+        roster("2")  # a bare renumber 1 -> 2
+        assert store._read_account_credentials("2", email) == "old-lineage"
+        switcher.remove_account("2", assume_yes=True)
+        roster("3")  # the same email, in a new unbacked slot
+
+        assert store._read_account_credentials("3", email) == "", (
+            "the removed account's stale source was lent to a later slot"
+        )
+        assert store._read_account_credentials_direct("3", email) == "", (
+            "the sweep wrote the stale source under slot 3"
+        )
+        assert store._read_account_credentials_direct("1", email) == "old-lineage"
+
     def test_renumber_fallback_finds_a_stale_backup_after_two_removals_in_one_edit(
         self, temp_home,
     ):
