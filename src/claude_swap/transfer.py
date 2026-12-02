@@ -20,7 +20,7 @@ from claude_swap.exceptions import (
     CredentialReadError,
     TransferError,
 )
-from claude_swap.fsutil import atomic_write_text
+from claude_swap.fsutil import atomic_write_text, read_text_with_retry
 from claude_swap.json_output import SCHEMA_VERSION as JSON_SCHEMA_VERSION
 from claude_swap.json_output import usage_from_json
 from claude_swap.models import Platform, get_timestamp, normalize_alias
@@ -55,6 +55,27 @@ def _parse_payload(text: str, label: str) -> dict:
     if not isinstance(parsed, dict):
         raise TransferError(f"{label} must be a JSON object")
     return parsed
+
+
+def _read_live_config(
+    switcher: ClaudeAccountSwitcher,
+) -> tuple[str | None, tuple[str, str] | None]:
+    """The live ``.claude.json`` text and the ``(email, organization_uuid)``
+    it names, from one read, so the text an export carries is the text that
+    was judged. ``(None, None)`` when the file is absent, unreadable or names
+    no account.
+    """
+    try:
+        text = read_text_with_retry(switcher._get_claude_config_path())
+        parsed = json.loads(text)
+    except (OSError, ValueError):
+        return None, None
+    triple = switcher._identity_triple_of(
+        parsed if isinstance(parsed, dict) else None
+    )
+    if triple is None:
+        return None, None
+    return text, triple[:2]
 
 
 def _validate_imported_account(switcher: ClaudeAccountSwitcher, account: dict) -> tuple[str, str]:
@@ -196,13 +217,17 @@ def export_accounts(
 
     # The slot whose login is live is exported from the live store, which
     # holds fresher tokens than its backup. Which slot that is, the login
-    # says (switcher._active_slot); the config only names an account.
-    current_identity = switcher._get_current_account()
-    active_num = None
+    # says (switcher._active_slot); the config only names an account. The
+    # live login and the live config are each read once, here, so a switch
+    # landing while the slots are read cannot put another account's login or
+    # config into this slot's entry.
+    live_config_text, current_identity = _read_live_config(switcher)
+    active_num: str | None = None
+    live_login = None
     if current_identity is not None:
-        active_num = switcher._active_slot(
+        active_num, live_login = switcher._active_slot(
             sequence_data, current_identity, cached=False
-        )[0]
+        )
 
     accounts_payload: list[dict[str, Any]] = []
     for num in target_nums:
@@ -217,7 +242,10 @@ def export_accounts(
         live_config = is_active and current_identity == (email, org_uuid)
 
         if is_active:
-            creds_text = switcher._read_credentials()
+            creds_text = (
+                live_login.value if live_login is not None
+                else switcher._read_credentials()
+            )
             if not creds_text:
                 raise CredentialReadError(
                     f"failed to read live credentials for active account {email}"
@@ -225,10 +253,7 @@ def export_accounts(
         else:
             creds_text = switcher._read_account_credentials(num, email)
         if live_config:
-            config_path = switcher._get_claude_config_path()
-            if not config_path.exists():
-                raise ConfigError("Claude config file not found")
-            config_text = config_path.read_text(encoding="utf-8")
+            config_text = live_config_text
         else:
             config_text = switcher._read_account_config(num, email)
             if not creds_text or not config_text:

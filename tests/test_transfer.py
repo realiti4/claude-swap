@@ -1386,6 +1386,52 @@ class TestExportUnderARelabelledConfig:
         assert accounts[1]["credentials"]["claudeAiOauth"]["refreshToken"] == "rt-1"
         assert accounts[1]["config"]["oauthAccount"]["emailAddress"] == "a@example.com"
 
+    def test_switch_landing_during_the_export_does_not_mix_accounts(
+        self, temp_home: Path
+    ):
+        """Account 2 is live when the export starts and a switch to account 1
+        lands while it runs. Account 2's entry keeps the login and the config
+        that were read as account 2's, not what the live store holds later."""
+        s = _linux_switcher(temp_home)
+        for num, email in ((1, "a@example.com"), (2, "b@example.com")):
+            _seed_account(s, num, email, creds={"claudeAiOauth": {
+                "accessToken": f"at-{num}", "refreshToken": f"rt-{num}",
+            }})
+        s._store._write_active_credentials_file(json.dumps({"claudeAiOauth": {
+            "accessToken": "at-2-live", "refreshToken": "rt-2-live",
+            "accountUuid": "acct-2",
+        }}))
+        s._write_json(s._get_claude_config_path(), {"oauthAccount": {
+            "emailAddress": "b@example.com", "accountUuid": "acct-2",
+            "organizationUuid": "", "organizationName": "",
+        }})
+
+        read_backup = s._read_account_credentials
+        switched: list[dict] = []
+
+        def read_backup_then_switch(*args, **kwargs):
+            """Runs the switch at the export's first backup read, which comes
+            after it has read the live login."""
+            if not switched:
+                switched.append({})
+                switched[0] = s.switch_to("1", json_output=True)
+            return read_backup(*args, **kwargs)
+
+        out_file = temp_home / "backup.cswap"
+        with patch.object(
+            s, "_read_account_credentials", side_effect=read_backup_then_switch
+        ):
+            export_accounts(s, str(out_file))
+
+        assert switched[0]["switched"] is True
+        accounts = {
+            a["number"]: a for a in json.loads(out_file.read_text())["accounts"]
+        }
+        assert accounts[2]["credentials"]["claudeAiOauth"]["refreshToken"] == "rt-2-live"
+        assert accounts[2]["config"]["oauthAccount"]["emailAddress"] == "b@example.com"
+        assert accounts[1]["credentials"]["claudeAiOauth"]["refreshToken"] == "rt-1"
+        assert accounts[1]["config"]["oauthAccount"]["emailAddress"] == "a@example.com"
+
 
 class TestExportSkipsBrokenSlots:
     """Issue #41: --export (all accounts) should warn-and-skip slots whose

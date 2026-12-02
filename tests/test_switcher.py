@@ -574,6 +574,23 @@ class TestActiveSlotFromLogin:
         assert (result["from"]["number"], result["to"]["number"]) == (2, 1)
         assert self._backup(s, "1") == stored["1"]
 
+    @pytest.mark.parametrize("recorded", [1, 2])
+    def test_plain_switch_rotates_from_the_logins_slot(
+        self, temp_home, sample_sequence_data, recorded
+    ):
+        """The rotation starts at slot 2, whose login is live, whichever slot
+        sequence.json recorded as active."""
+        sample_sequence_data["activeAccountNumber"] = recorded
+        stored = {num: self._login(f"rt-{num}") for num in ("1", "2", "3")}
+        s = self._switcher(
+            sample_sequence_data, self._login("rt-2", access="at-newer"),
+            backups=stored, slots=("1", "2", "3"),
+        )
+        result = s.switch(json_output=True)
+        assert result["switched"] is True
+        assert (result["from"]["number"], result["to"]["number"]) == (2, 3)
+        assert self._backup(s, "1") == stored["1"]
+
     def test_empty_data_is_no_match(self):
         assert ClaudeAccountSwitcher._find_account_slot({}, "user@example.com", "") is None
 
@@ -7413,6 +7430,26 @@ class TestUsageAwareSwitch:
             s.switch(strategy="next-available")
 
         # Anchored on the live account (2) → next is 3, not 2 (a no-op).
+        assert s._get_sequence_data()["activeAccountNumber"] == 3
+
+    def test_plain_rotation_anchors_on_live_account_under_drift(
+        self, temp_home: Path
+    ):
+        """A plain switch rotates from the live account too. Anchored on a
+        stale activeAccountNumber it would pick the account already in use
+        and answer "Already on"."""
+        s = self._setup(temp_home)
+        self._seed(s, 1, "a@example.com")
+        self._seed(s, 2, "b@example.com")
+        self._seed(s, 3, "c@example.com")
+        data = s._get_sequence_data()
+        data["activeAccountNumber"] = 1
+        s._write_json(s.sequence_file, data)
+        self._make_live(temp_home, "b@example.com", 2)
+
+        with patch.object(s, "list_accounts"):
+            s.switch()
+
         assert s._get_sequence_data()["activeAccountNumber"] == 3
 
 

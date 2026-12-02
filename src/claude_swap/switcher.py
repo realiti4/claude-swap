@@ -3872,7 +3872,12 @@ class ClaudeAccountSwitcher:
         config_path = self._get_claude_config_path()
         if not config_path.exists():
             return None
-        data = self._read_json(config_path)
+        return self._identity_triple_of(self._read_json(config_path))
+
+    @staticmethod
+    def _identity_triple_of(data: dict | None) -> tuple[str, str, str] | None:
+        """``(email, org_uuid, account_uuid)`` a parsed ``.claude.json`` names,
+        for a caller that also needs the text it read."""
         if not data:
             return None
         oauth_account = data.get("oauthAccount", {})
@@ -7865,13 +7870,11 @@ class ClaudeAccountSwitcher:
         # live state into a fresh backup before swapping, so the active
         # slot's stored backup may be stale or absent without blocking us.
         #
-        # Usage-aware rotation anchors on the live account (current_num) so it
-        # never lands a no-op on the slot you're already on when the live login
-        # has drifted from the recorded activeAccountNumber. Plain rotation keeps
-        # anchoring on active_account for byte-for-byte unchanged behavior.
-        anchor = current_num if strategy == "next-available" else active_account
+        # The rotation starts from the live account (current_num), so it never
+        # lands a no-op on the slot you're already on when the live login has
+        # drifted from the recorded activeAccountNumber.
         try:
-            current_index = sequence.index(int(anchor))
+            current_index = sequence.index(int(current_num))
         except (TypeError, ValueError):
             try:
                 current_index = sequence.index(active_account)
@@ -7967,9 +7970,9 @@ class ClaudeAccountSwitcher:
             ))
             return None
 
-        # Rotation anchored on a drifted activeAccountNumber can land on the
-        # slot the user is already on — a self-switch would pointlessly rewrite
-        # the live credentials (issue #79's hazard, on the strategy path).
+        # A rotation does not pick the slot it starts from, so this guards only
+        # a sequence that lists that slot twice — a self-switch would pointlessly
+        # rewrite the live credentials (issue #79's hazard, on the strategy path).
         # Provenance-aware: only a no-op when the live credential matches the
         # slot's backup (or the divergence can't be classified — pre-fix
         # behavior, silent); a resolved divergence falls through so
