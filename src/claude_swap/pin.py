@@ -1323,7 +1323,7 @@ def splice_live_tier(switcher, credentials: str) -> str:
         if not tier.get("subscriptionType") or tier["subscriptionType"] in _SEAT_TIERS:
             return credentials
         return _with_tier(credentials, tier)
-    except Exception as e:  # noqa: BLE001 — an optional feature cannot block a write
+    except Exception as e:  # noqa: BLE001 (an optional feature cannot block a write)
         _logger.warning("Pin tier splice skipped: %r", e)
         return credentials
 
@@ -1342,7 +1342,7 @@ def keep_slot_tier(switcher, previous: str, credentials: str) -> str:
                 or incoming != _pinned_tier(switcher).get("subscriptionType"):
             return credentials
         return _with_tier(credentials, stored)
-    except Exception as e:  # noqa: BLE001 — an optional feature cannot block a write
+    except Exception as e:  # noqa: BLE001 (an optional feature cannot block a write)
         _logger.warning("Pin tier carry-back skipped: %r", e)
         return credentials
 
