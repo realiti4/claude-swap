@@ -260,8 +260,15 @@ class TestActiveSlotFromLogin:
         cfg = s._get_claude_config_path()
         cfg.parent.mkdir(parents=True, exist_ok=True)
         s._write_json(cfg, label if isinstance(label, dict) else self._config(label))
-        # Claude Code's own write: cswap's writer drops the stamped ids.
-        get_credentials_path().write_text(live)
+        # Claude Code's own write, into the store this backend reads first:
+        # cswap's writer drops the stamped ids, and the strip never writes
+        # file-sourced bytes into an item that does not hold them.
+        if s._store._use_keychain():
+            macos_keychain.set_password(
+                CLAUDE_CODE_KEYCHAIN_SERVICE, macos_keychain.keychain_account_name(), live,
+            )
+        else:
+            get_credentials_path().write_text(live)
         return s
 
     def _backup(self, s: ClaudeAccountSwitcher, num: str) -> str:
