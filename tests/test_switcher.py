@@ -12985,20 +12985,29 @@ class TestProvenanceGuard:
         assert len(switcher.list_unclaimed_credentials()) == 1
         assert any("Account-3" in w for w in op["warnings"])
 
-
     def test_ids_named_older_login_heals_a_dead_slot_on_the_real_store(
         self, temp_home, mock_claude_config, sample_sequence_data,
     ):
         """A login its own ids name, older than the slot's backup, is adopted
-        into a quarantined slot: bounded, the slot was already quarantined."""
+        into a quarantined slot and lifts the quarantine: bounded, the slot was
+        already quarantined."""
         self._add_third_slot(sample_sequence_data)
         switcher, _, _ = self._setup_two_accounts(temp_home, sample_sequence_data)
         switcher.platform = Platform.LINUX
         email = "account3@example.com"
-        switcher._write_account_credentials("3", email, json.dumps({
+        stored = json.dumps({
             "claudeAiOauth": {"accessToken": "sk-3-stored", "refreshToken": "rt-3-stored",
                               "expiresAt": 2_000,
-                              "refreshTokenExpiresAt": 4_200_000_000_000}}))
+                              "refreshTokenExpiresAt": 4_200_000_000_000}})
+        switcher._write_account_credentials("3", email, stored)
+        switcher._usage_store.record(
+            {"3": FetchRecord(
+                error="invalid_grant",
+                struck_fp=oauth.credential_fingerprint(stored),
+            )},
+            {"3": (email, "")},
+        )
+        assert switcher._slot_token_dead("3", email), "premise: slot 3 is quarantined"
         live = json.dumps({"claudeAiOauth": {
             "accessToken": "sk-3-older", "refreshToken": "rt-3-older",
             "expiresAt": 1_000, "refreshTokenExpiresAt": 4_100_000_000_000,
@@ -13006,15 +13015,16 @@ class TestProvenanceGuard:
         assert switcher._attribute_live_credential(
             "1", "test@example.com", live, {}, sample_sequence_data,
         ) == ("foreign", "3")
-        with patch.object(switcher, "_slot_token_dead", return_value=True):
-            assert switcher._adopt_into_dead_slot("3", live, sample_sequence_data)
+        assert switcher._adopt_into_dead_slot("3", live, sample_sequence_data)
         assert switcher._read_account_credentials("3", email) == live
+        assert switcher._usage_store._read_rows()["3"]["authDeadStrikes"] == 0
 
     def test_ids_named_later_login_is_adopted_on_the_real_store(
         self, temp_home, mock_claude_config, sample_sequence_data,
     ):
-        """A later login its own ids name is adopted through the real store's
-        attribution guard, with no lookup answer."""
+        """A later login its own ids name is adopted on the real store, with no
+        lookup answer. ``attributed`` is inert on this branch, so the store's
+        attribution guard only bites once it is merged with the guard PRs."""
         self._add_third_slot(sample_sequence_data)
         switcher, _, _ = self._setup_two_accounts(temp_home, sample_sequence_data)
         switcher.platform = Platform.LINUX
@@ -13032,6 +13042,7 @@ class TestProvenanceGuard:
         ) == ("foreign", "3")
         assert switcher._adopt_into_dead_slot("3", live, sample_sequence_data)
         assert switcher._read_account_credentials("3", email) == live
+
     def test_alien_credential_preserved_and_skipped(
         self, temp_home, mock_claude_config, sample_sequence_data,
     ):

@@ -8849,9 +8849,8 @@ class ClaudeAccountSwitcher:
 
         Same trade-off as that method, evaluated at the moment the condition
         becomes true instead of only once: a slot whose token can mint nothing
-        has no freshness left to protect, so bytes the lookup, or the login's
-        own ids (:meth:`_verdict_without_lookup`), resolved to it are strictly
-        better than what it holds.
+        has no freshness left to protect, so bytes the oracle resolved to it
+        are strictly better than what it holds.
 
         Returns whether a credential was adopted.
         """
