@@ -11304,9 +11304,10 @@ class ClaudeAccountSwitcher:
             )
         except TargetCredentialDead as exc:
             if identity is not None:
+                cur_num = self._find_account_slot(data, identity[0], identity[1])
                 cur_ref = (
-                    account_ref(int(cur_slot), identity[0])
-                    if cur_slot else account_ref(None, identity[0])
+                    account_ref(int(cur_num), identity[0])
+                    if cur_num else account_ref(None, identity[0])
                 )
             else:
                 cur_ref = None
