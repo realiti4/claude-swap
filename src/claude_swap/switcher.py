@@ -8714,9 +8714,8 @@ class ClaudeAccountSwitcher:
         be this slot's stays ``"known-foreign"``, unless the ids name its
         owner. Then a login the ids do not rule this slot out for, that
         :meth:`_live_is_own_newer_generation` shows to be this slot's newer
-        generation, is ``"own-rotated"``: it reads bytes only, so it never
-        overrides an answer above. A login without ids, or one whose ids
-        settle nothing because this slot records no uuid, gets
+        generation, is ``"own-rotated"``. A login without ids, or one whose
+        ids settle nothing because this slot records no uuid, gets
         :meth:`_verdict_without_identity`.
         """
         ids = oauth.login_account_ids(original_creds)
