@@ -3397,6 +3397,16 @@ class ClaudeAccountSwitcher:
             f"Invalidated session credentials for account {account_num}"
         )
 
+    @staticmethod
+    def _has_oauth_token_pair(credentials: str) -> bool:
+        """Whether *credentials* carries non-empty access and refresh tokens."""
+        data = oauth.extract_oauth_data(credentials)
+        if not data:
+            return False
+        at = data.get("accessToken")
+        rt = data.get("refreshToken")
+        return isinstance(at, str) and bool(at) and isinstance(rt, str) and bool(rt)
+
     def _session_profile_ahead(
         self, account_num: str, email: str, org_uuid: str
     ) -> str | None:
@@ -3432,7 +3442,11 @@ class ClaudeAccountSwitcher:
         if is_session_stale(session_dir):
             return None
         profile = read_session_credentials(session_dir)
-        if not profile or session_identity_drifted(session_dir, email, org_uuid):
+        if (
+            not profile
+            or not self._has_oauth_token_pair(profile)
+            or session_identity_drifted(session_dir, email, org_uuid)
+        ):
             return None
         backup, unreadable = self._read_account_credentials_ex(account_num, email)
         if unreadable:
@@ -3495,7 +3509,12 @@ class ClaudeAccountSwitcher:
             return self._adopt_session_credential_locked(account_num, email, org_uuid)
 
     def _adopt_session_credential_locked(
-        self, account_num: str, email: str, org_uuid: str
+        self,
+        account_num: str,
+        email: str,
+        org_uuid: str,
+        *,
+        entry: UsageEntry | None = None,
     ) -> bool | None:
         """Body of :meth:`_adopt_session_credential`; the caller holds
         ``self.lock_file``.
@@ -3510,7 +3529,11 @@ class ClaudeAccountSwitcher:
         if not profile_is_quiescent(session_dir):
             return None
         profile = self._session_profile_ahead(account_num, email, org_uuid)
-        if profile is None:
+        if profile is None or not self._has_oauth_token_pair(profile):
+            return False
+        if entry is not None and entry.token_dead(
+            stored_fp=oauth.credential_fingerprint(profile)
+        ):
             return False
         if read_session_identity(session_dir) is None:
             return None
@@ -6130,14 +6153,18 @@ class ClaudeAccountSwitcher:
         infos: list[tuple[int, str, str, str, bool, str, str]],
         entries: dict[str, UsageEntry] | None = None,
         relogged: dict[str, str] | None = None,
+        session_relogged: dict[str, str] | None = None,
     ) -> dict[str, FetchRecord]:
         """Fetch the given accounts in parallel, staggering request starts so
         N accounts never hit the endpoint in the same instant. ``entries``
         is the pre-fetch snapshot, for each row's refused-credential stamp
-        and stored reading. A slot in ``relogged`` (slot → the lease this
-        collector holds on its row) is fetched only once its new login is
-        saved as its backup (:meth:`_save_active_login`)."""
+        and stored reading. A slot in ``relogged`` or ``session_relogged``
+        (slot -> the lease this collector holds on its row) is fetched only
+        once its new login is saved as its backup
+        (:meth:`_save_active_login`, :meth:`_save_session_login`)."""
         relogged = relogged or {}
+        session_relogged = session_relogged or {}
+
         def fetch_one(
             idx_info: tuple[int, tuple[int, str, str, str, bool, str, str]]
         ) -> tuple[str, FetchRecord]:
@@ -6159,6 +6186,22 @@ class ClaudeAccountSwitcher:
                     num,
                 )
                 return num, FetchRecord(error="login-unverified")
+            if num in session_relogged:
+                if entry is None:
+                    return num, FetchRecord(error="login-unverified")
+                saved_info = self._save_session_login(
+                    info, session_relogged[num], entry
+                )
+                if saved_info is None:
+                    self._logger.info(
+                        "Account %s's renewed session profile was not taken "
+                        "up this pass (incomplete or struck credential, live "
+                        "session, store busy, or lease lost); the next "
+                        "attempt waits for the backoff.",
+                        num,
+                    )
+                    return num, FetchRecord(error="login-unverified")
+                info = saved_info
             return num, self._fetch_account_usage(
                 info,
                 entry.rejected_fingerprint if entry else None,
@@ -6216,20 +6259,20 @@ class ClaudeAccountSwitcher:
         # same, because a new login is waiting to be saved for them
         # (_active_login_replaced).
         relogged: set[str] = set()
+        session_relogged: set[str] = set()
         for num in info_by_num:
             if num in sentinels:
                 continue
             entry = entries[num]
             _i = info_by_num[num]
-            dead = self._entry_token_dead(entry, num, _i[1], _i[5], _i[4])
-            if dead:
-                updated_info = self._try_adopt_quarantined_session(entry, num, _i)
-                if updated_info is not None:
-                    info_by_num[num] = _i = updated_info
-                    dead = self._entry_token_dead(entry, num, _i[1], _i[5], _i[4])
-            if dead:
+            if self._entry_token_dead(entry, num, _i[1], _i[5], _i[4]):
                 if self._active_login_replaced(entry, _i):
                     relogged.add(num)
+                elif (
+                    (fetch is None or num in fetch)
+                    and self._session_login_replaced(entry, _i)
+                ):
+                    session_relogged.add(num)
                 else:
                     sentinels[num] = USAGE_RELOGIN_REQUIRED
             elif entry.auth_dead_strikes and entry.token_dead():
@@ -6250,6 +6293,7 @@ class ClaudeAccountSwitcher:
             for num in info_by_num
             if num not in sentinels and (fetch is None or num in fetch)
         ]
+        struck_ok = relogged | session_relogged
         if fetch is None:
             # Repair reset-parked plans written by releases that stopped
             # polling exhausted accounts until their advertised reset. The
@@ -6261,7 +6305,7 @@ class ClaudeAccountSwitcher:
                 identities,
                 respect_plans=True,
                 repair_overslept=True,
-                struck_ok=relogged,
+                struck_ok=struck_ok,
             )
         else:
             claims = store.reserve(
@@ -6269,7 +6313,7 @@ class ClaudeAccountSwitcher:
                 identities,
                 respect_plans=False,
                 repair_overslept=scheduled,
-                struck_ok=relogged,
+                struck_ok=struck_ok,
             )
         # An expired ACTIVE credential that cannot reach the fetch path (and
         # its locked refresh) this tick — failure backoff, a concurrent
@@ -6303,6 +6347,7 @@ class ClaudeAccountSwitcher:
                 [info_by_num[num] for num in claims],
                 pre,
                 {num: claims[num] for num in relogged if num in claims},
+                {num: claims[num] for num in session_relogged if num in claims},
             )
             plans = self._plans_after_fetch(records, pre, info_by_num)
             accepted = store.record(records, identities, claims, plans)
@@ -6319,13 +6364,18 @@ class ClaudeAccountSwitcher:
             # slot looking merely refresh-failed until the next refresh notices.
             for num in accepted:
                 _i = info_by_num[num]
+                creds = _i[5]
+                if num in session_relogged:
+                    fresh, unreadable = self._read_account_credentials_ex(num, _i[1])
+                    if not unreadable:
+                        creds = fresh
                 if self._entry_token_dead(
-                    entries[num], num, _i[1], _i[5], _i[4]
+                    entries[num], num, _i[1], creds, _i[4]
                 ):
                     sentinels[num] = USAGE_RELOGIN_REQUIRED
         # A re-logged slot with no recorded attempt this pass (not due, in
         # backoff, another collector's lease) is still quarantined.
-        for num in relogged - accepted:
+        for num in struck_ok - accepted:
             sentinels[num] = USAGE_RELOGIN_REQUIRED
 
         return {
@@ -6463,39 +6513,74 @@ class ClaudeAccountSwitcher:
             stored = backup
         return self._entry_token_dead(entry, num, email, stored, is_active)
 
-    def _try_adopt_quarantined_session(
+    def _session_login_replaced(
         self,
         entry: UsageEntry,
-        num: str,
         account_info: tuple[int, str, str, str, bool, str, str],
-    ) -> tuple[int, str, str, str, bool, str, str] | None:
-        """Adopt a renewed quiescent session-profile login for a quarantined slot.
+    ) -> bool:
+        """Whether a quarantined non-active slot has a quiescent session
+        profile carrying a complete, non-struck credential newer than its
+        backup. Nomination only — the worker that wins the usage lease
+        validates and saves it under the lock (:meth:`_save_session_login`).
+        """
+        from claude_swap.session import profile_is_quiescent, read_session_identity
 
-        Returns the refreshed account_info tuple when adoption updated the backup
-        and it can be re-read cleanly, else None.
+        num, email, _org_name, org_uuid, is_active, _creds, _alias = account_info
+        if is_active:
+            return False
+        slot = str(num)
+        session_dir = self._session_dir(slot, email)
+        if not profile_is_quiescent(session_dir):
+            return False
+        profile = self._session_profile_ahead(slot, email, org_uuid or "")
+        if not profile or not self._has_oauth_token_pair(profile):
+            return False
+        if read_session_identity(session_dir) is None:
+            return False
+        return not entry.token_dead(stored_fp=oauth.credential_fingerprint(profile))
+
+    def _save_session_login(
+        self,
+        account_info: tuple[int, str, str, str, bool, str, str],
+        claim_id: str,
+        entry: UsageEntry,
+    ) -> tuple[int, str, str, str, bool, str, str] | None:
+        """Adopt a quarantined non-active slot's renewed session profile under
+        its usage lease and lift the quarantine. Returns refreshed
+        ``account_info`` once the backup holds the complete non-struck login
+        and the strike is cleared under ``claim_id``, else None.
         """
         acc_num, email, org_name, org_uuid, is_active, _creds, alias = account_info
-        profile = self._session_profile_ahead(num, email, org_uuid or "")
-        if not profile or entry.token_dead(
-            stored_fp=oauth.credential_fingerprint(profile)
-        ):
+        if is_active:
             return None
+        slot = str(acc_num)
         try:
-            adopted = self._adopt_session_credential(num, email, org_uuid or "")
+            with FileLock(self.lock_file):
+                adopted = self._adopt_session_credential_locked(
+                    slot, email, org_uuid or "", entry=entry
+                )
         except LockError:
             adopted = None
         except (ClaudeSwitchError, OSError) as e:
             self._logger.warning(
-                f"Could not adopt account {num}'s session profile "
+                f"Could not adopt account {slot}'s session profile "
                 f"credential into its backup: {e}"
             )
             adopted = None
         if not adopted:
             return None
-        if is_active:
-            return account_info
-        fresh_backup, unreadable = self._read_account_credentials_ex(num, email)
-        if unreadable:
+        fresh_backup, unreadable = self._read_account_credentials_ex(slot, email)
+        if (
+            unreadable
+            or not fresh_backup
+            or not self._has_oauth_token_pair(fresh_backup)
+            or entry.token_dead(stored_fp=oauth.credential_fingerprint(fresh_backup))
+        ):
+            return None
+        cleared = self._usage_store.clear_dead_token(
+            [slot], {slot: (email, org_uuid or "")}, claims={slot: claim_id}
+        )
+        if slot not in cleared:
             return None
         return (acc_num, email, org_name, org_uuid, is_active, fresh_backup, alias)
 

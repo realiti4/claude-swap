@@ -15118,3 +15118,121 @@ class TestSessionProfileQuarantineRecovery:
         assert entries["2"].sentinel == USAGE_RELOGIN_REQUIRED
         assert s._read_account_credentials("2", self.EMAIL) == old
         assert net.mock_calls == []
+
+    @pytest.mark.parametrize("fetch_arg", [set(), {"1"}], ids=["empty-fetch", "other-slot"])
+    def test_unrequested_pass_does_not_adopt_or_rewrite_backup(
+        self, temp_home: Path, monkeypatch, fetch_arg: set[str]
+    ):
+        from claude_swap.json_output import USAGE_RELOGIN_REQUIRED
+
+        old = self._cred("old", -3600)
+        s, net = self._quarantined_idle_slot(temp_home, monkeypatch, old)
+        self._seed_session(s, self._cred("new", 7200))
+
+        entries = s._collect_usage_entries(s._build_accounts_info(), fetch=fetch_arg)
+        assert entries["2"].sentinel == USAGE_RELOGIN_REQUIRED
+        assert s._read_account_credentials("2", self.EMAIL) == old
+        assert s._usage_store.entries(self._ident())["2"].token_dead()
+        if not fetch_arg:
+            assert net.mock_calls == []
+
+    def test_active_slot_quarantined_session_not_adopted(
+        self, temp_home: Path, monkeypatch
+    ):
+        from claude_swap.json_output import USAGE_RELOGIN_REQUIRED
+
+        old = self._cred("old", -3600)
+        s, net = self._quarantined_idle_slot(temp_home, monkeypatch, old)
+        seq = s._get_sequence_data()
+        seq["activeAccountNumber"] = 2
+        s._write_json(s.sequence_file, seq)
+        (temp_home / ".claude.json").write_text(json.dumps({
+            "oauthAccount": {
+                "emailAddress": self.EMAIL,
+                "accountUuid": self.UUID,
+                "organizationUuid": self.ORG,
+            }
+        }))
+        s._write_credentials(old)
+        self._seed_session(s, self._cred("new", 7200))
+
+        entries = s._collect_usage_entries(s._build_accounts_info(), fetch={"2"})
+        assert entries["2"].sentinel == USAGE_RELOGIN_REQUIRED
+        assert s._read_account_credentials("2", self.EMAIL) == old
+        assert net.mock_calls == []
+
+    def test_another_collectors_lease_defers_session_adoption(
+        self, temp_home: Path, monkeypatch
+    ):
+        from claude_swap.json_output import USAGE_RELOGIN_REQUIRED
+
+        old = self._cred("old", -3600)
+        s, net = self._quarantined_idle_slot(temp_home, monkeypatch, old)
+        # Simulate another collector holding a live claim while the slot recovers.
+        held_claim = s._usage_store.reserve(
+            ["2"], self._ident(), respect_plans=False, struck_ok={"2"}
+        )
+        assert "2" in held_claim
+        self._seed_session(s, self._cred("new", 7200))
+
+        entries = s._collect_usage_entries(s._build_accounts_info(), fetch={"2"})
+        assert entries["2"].sentinel == USAGE_RELOGIN_REQUIRED
+        assert s._read_account_credentials("2", self.EMAIL) == old
+        assert s._usage_store.entries(self._ident())["2"].token_dead()
+        assert net.mock_calls == []
+
+    @pytest.mark.parametrize(
+        "payload",
+        [
+            {"expiresAt": int((time.time() + 7200) * 1000)},
+            {"accessToken": "at-only", "expiresAt": int((time.time() + 7200) * 1000)},
+            {"refreshToken": "rt-only", "expiresAt": int((time.time() + 7200) * 1000)},
+        ],
+        ids=["expiry-only", "missing-refresh-token", "missing-access-token"],
+    )
+    def test_tokenless_or_partial_profile_stays_quarantined(
+        self, temp_home: Path, monkeypatch, payload: dict
+    ):
+        from claude_swap.json_output import USAGE_RELOGIN_REQUIRED
+
+        old = self._cred("old", -3600)
+        s, net = self._quarantined_idle_slot(temp_home, monkeypatch, old)
+        self._seed_session(s, json.dumps({"claudeAiOauth": payload}))
+
+        entries = s._collect_usage_entries(s._build_accounts_info(), fetch={"2"})
+        assert entries["2"].sentinel == USAGE_RELOGIN_REQUIRED
+        assert s._read_account_credentials("2", self.EMAIL) == old
+        assert s._usage_store.entries(self._ident())["2"].token_dead()
+        assert net.mock_calls == []
+
+    @pytest.mark.parametrize("bad_kind", ["tokenless", "struck"])
+    def test_under_lock_reread_rejects_tokenless_or_struck_profile(
+        self, temp_home: Path, monkeypatch, bad_kind: str
+    ):
+        from claude_swap.json_output import USAGE_RELOGIN_REQUIRED
+
+        old = self._cred("old", -3600)
+        s, net = self._quarantined_idle_slot(temp_home, monkeypatch, old)
+        session_dir = self._seed_session(s, self._cred("new", 7200))
+
+        orig_locked = s._adopt_session_credential_locked
+
+        def swap_before_lock(account_num, email, org_uuid, **kwargs):
+            if bad_kind == "tokenless":
+                (session_dir / ".credentials.json").write_text(
+                    json.dumps({"claudeAiOauth": {"expiresAt": int((time.time() + 7200) * 1000)}})
+                )
+            else:
+                struck_again = json.loads(old)
+                struck_again["claudeAiOauth"]["expiresAt"] = int((time.time() + 7200) * 1000)
+                (session_dir / ".credentials.json").write_text(json.dumps(struck_again))
+            return orig_locked(account_num, email, org_uuid, **kwargs)
+
+        monkeypatch.setattr(s, "_adopt_session_credential_locked", swap_before_lock)
+
+        entries = s._collect_usage_entries(s._build_accounts_info(), fetch={"2"})
+        assert entries["2"].sentinel == USAGE_RELOGIN_REQUIRED
+        assert s._read_account_credentials("2", self.EMAIL) == old
+        assert s._usage_store.entries(self._ident())["2"].token_dead()
+        net.usage.assert_not_called()
+        net.refresh.assert_not_called()
