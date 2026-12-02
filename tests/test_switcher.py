@@ -12363,6 +12363,80 @@ class TestProvenanceGuard:
         # The switch itself proceeded, onto the stored backup.
         assert json.loads(live_state["creds"])["claudeAiOauth"]["accessToken"] == "sk-stale-2"
 
+    # -- bytes that moved after the lookup: its identity is not their owner
+
+    @contextlib.contextmanager
+    def _stashed_after_the_live_bytes_moved(
+        self, temp_home, sample_sequence_data,
+    ):
+        """The lookup resolved EARLIER bytes to slot 1, then the store moved to
+        slot 3's login (named by its own ids): the switch stashes it as
+        foreign while the lookup's slot-1 identity is still in hand. Yields
+        the switcher and the in-memory backup store, patches still live."""
+        self._add_third_slot(sample_sequence_data)
+        switcher, creds_store, configs_store = self._setup_two_accounts(
+            temp_home, sample_sequence_data,
+        )
+        creds_store[("1", "test@example.com")] = json.dumps({"claudeAiOauth": {
+            "accessToken": "sk-1", "refreshToken": "rt-1",
+            "expiresAt": 400, "refreshTokenExpiresAt": 9_000_000_000_000,
+        }})
+        creds_store[("3", "account3@example.com")] = self._oauth(
+            "sk-3-stored", "rt-3-stored", 1_000)
+        live_state = {"creds": json.dumps({"claudeAiOauth": {
+            "accessToken": "sk-3-live", "refreshToken": "rt-3-live",
+            "expiresAt": 500, "refreshTokenExpiresAt": 4_000_000_000_000,
+            "accountUuid": "uuid-3",
+        }})}
+        patches = self._install_store_patches(
+            switcher, creds_store, configs_store, live_state,
+        )
+        try:
+            with patch.object(switcher, "list_accounts"):
+                switcher._perform_switch("2", emit_output=False, provenance={
+                    "live": self._oauth("sk-1-earlier", "rt-1-earlier", 400),
+                    "resolved": {"uuid": "uuid-1", "email": "test@example.com",
+                                 "organizationUuid": ""},
+                })
+            yield switcher, creds_store
+        finally:
+            for p in patches:
+                p.stop()
+
+    def test_a_login_that_moved_after_the_lookup_is_never_adopted_into_the_looked_up_slot(
+        self, temp_home, mock_claude_config, sample_sequence_data,
+    ):
+        """The stash row is tagged ``resolvedIdentity`` only when the lookup
+        was of these bytes, because `_adopt_stashed_login_for_slot` takes that
+        tag as uuid-positive ownership: once slot 1 is quarantined dead it
+        would write slot 3's login under slot 1's key."""
+        with self._stashed_after_the_live_bytes_moved(
+            temp_home, sample_sequence_data,
+        ) as (switcher, creds_store):
+            slot1 = creds_store[("1", "test@example.com")]
+            (entry_id, row), = switcher.list_unclaimed_credentials().items()
+            with patch.object(
+                switcher, "_slot_token_dead", side_effect=lambda n, e: str(n) == "1",
+            ):
+                assert switcher._adopt_stashed_login_for_slot(
+                    "1", "test@example.com") is False
+            assert creds_store[("1", "test@example.com")] == slot1
+            assert set(switcher.list_unclaimed_credentials()) == {entry_id}
+            assert (row["reason"], row["resolvedIdentity"]) == ("foreign", None)
+
+    def test_the_sweep_keeps_a_login_that_moved_after_the_lookup(
+        self, temp_home, mock_claude_config, sample_sequence_data,
+    ):
+        """Slot 1 holds a later login than the row, so a ``resolvedIdentity``
+        naming slot 1 would let arm C drop the row: the only copy of slot 3's
+        login."""
+        with self._stashed_after_the_live_bytes_moved(
+            temp_home, sample_sequence_data,
+        ) as (switcher, _creds_store):
+            (entry_id,) = switcher.list_unclaimed_credentials()
+            switcher._sweep_unclaimed_stash(live_slots={"1"})
+            assert set(switcher.list_unclaimed_credentials()) == {entry_id}
+
     def test_the_adopt_warning_does_not_claim_a_quarantine_that_never_happened(
         self, temp_home, mock_claude_config, sample_sequence_data,
     ):
@@ -14006,6 +14080,26 @@ class TestProvenanceGuard:
         assert any("instead of Account-1's API key" in w for w in op["warnings"])
         assert json.loads(live_state["creds"])["claudeAiOauth"][
             "accessToken"] == "sk-stale-2"
+
+    def test_api_key_slot_tags_no_identity_on_a_login_that_moved_after_the_lookup(
+        self, temp_home, mock_claude_config, sample_sequence_data,
+    ):
+        """The same stash tag rule on the API-key slot's preserve path."""
+        switcher, _creds_store, _live_state, patches = self._api_key_slot_one(
+            temp_home, sample_sequence_data, self._STALE_LOGIN,
+        )
+        try:
+            with patch.object(switcher, "list_accounts"):
+                switcher._perform_switch("2", emit_output=False, provenance={
+                    "live": self._MCP_ONLY,
+                    "resolved": {"uuid": "uuid-1", "email": "test@example.com",
+                                 "organizationUuid": ""},
+                })
+        finally:
+            for p in patches:
+                p.stop()
+        (row,) = switcher.list_unclaimed_credentials().values()
+        assert (row["reason"], row["resolvedIdentity"]) == ("api-key-mismatch", None)
 
     def test_api_key_slot_keeps_the_ownership_verdict_for_a_resolved_login(
         self, temp_home, mock_claude_config, sample_sequence_data,

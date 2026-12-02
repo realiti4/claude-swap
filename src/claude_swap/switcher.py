@@ -12824,6 +12824,12 @@ class ClaudeAccountSwitcher:
                     current_account, current_email, original_creds,
                     provenance, data,
                 )
+                # The lookup names the owner only of the bytes it looked up, and
+                # the stash reader takes the row's tag as ownership.
+                stash_identity = (
+                    provenance.get("resolved")
+                    if provenance.get("live") == original_creds else None
+                )
                 if foreign_slot is not None:
                     # The login being left is that slot's, whichever account
                     # the config names.
@@ -12837,8 +12843,7 @@ class ClaudeAccountSwitcher:
                     # on failure, aborting before the live store is
                     # overwritten) is the license to proceed.
                     self._stash_live_credential(
-                        original_creds, kind, current_account,
-                        provenance.get("resolved"),
+                        original_creds, kind, current_account, stash_identity,
                     )
                     if kind == "foreign" and self._adopt_into_dead_slot(
                         foreign_slot, original_creds, data,
@@ -12923,7 +12928,7 @@ class ClaudeAccountSwitcher:
                     ):
                         self._stash_live_credential(
                             original_creds, kind, current_account,
-                            provenance.get("resolved"),
+                            stash_identity,
                         )
                         msg = (
                             "The live store holds a Claude login instead of "
