@@ -13573,7 +13573,10 @@ class TestProvenanceGuard:
         assert switcher._adopt_into_dead_slot("3", live, sample_sequence_data)
         assert switcher._read_account_credentials("3", email) == live
 
-    def _struck_live_login(self, temp_home, sample_sequence_data, backup_expiry):
+    def _struck_live_login(
+        self, temp_home, sample_sequence_data, backup_expiry,
+        backup_access_expiry=9_999_999_999_000,
+    ):
         """Slot 3 holds a backup; the live login names slot 3 by its ids and
         carries the strike. Returns the switcher, both stores, the live login
         and the backup."""
@@ -13582,15 +13585,15 @@ class TestProvenanceGuard:
             temp_home, sample_sequence_data)
         switcher.platform = Platform.LINUX
 
-        def login(refresh, refresh_expiry):
+        def login(refresh, refresh_expiry, access_expiry=9_999_999_999_000):
             return json.dumps({"claudeAiOauth": {
                 "accessToken": "sk-" + refresh, "refreshToken": refresh,
-                "expiresAt": 9_999_999_999_000,
+                "expiresAt": access_expiry,
                 "refreshTokenExpiresAt": refresh_expiry,
                 "accountUuid": "uuid-3"}})
 
         live = login("rt-3-live", 4_200_000_000_000)
-        backup = login("rt-3-backup", backup_expiry)
+        backup = login("rt-3-backup", backup_expiry, backup_access_expiry)
         (temp_home / ".claude" / ".credentials.json").write_text(live)
         path = switcher._usage_store.path
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -13694,6 +13697,33 @@ class TestProvenanceGuard:
         switcher, creds_store, configs_store, live, backup = (
             self._struck_live_login(
                 temp_home, sample_sequence_data, backup_expiry))
+        creds_store[("1", "test@example.com")] = self._A1_BACKUP
+        creds_store[("3", "account3@example.com")] = backup
+        patches = self._install_store_patches(
+            switcher, creds_store, configs_store, {"creds": live})
+        try:
+            self._switch_to_two(switcher)
+        finally:
+            for p in patches:
+                p.stop()
+        assert creds_store[("3", "account3@example.com")] == backup
+        assert self._strikes_on_slot_three(switcher) == AUTH_DEAD_STRIKES
+
+    @pytest.mark.parametrize(
+        "backup_expiry", [4_100_000_000_000, 4_200_000_000_000],
+        ids=["backup-older-refresh", "backup-equal-refresh"],
+    )
+    def test_switch_leaves_a_healthy_backup_to_a_struck_live_login_dated_later(
+        self, temp_home, mock_claude_config, sample_sequence_data,
+        backup_expiry,
+    ):
+        """The adopt door refuses the struck bytes, and the backup rescue must
+        too: a live access expiry past the backup's is no licence to write the
+        generation the strike condemned over a healthy backup."""
+        switcher, creds_store, configs_store, live, backup = (
+            self._struck_live_login(
+                temp_home, sample_sequence_data, backup_expiry,
+                backup_access_expiry=1_000))
         creds_store[("1", "test@example.com")] = self._A1_BACKUP
         creds_store[("3", "account3@example.com")] = backup
         patches = self._install_store_patches(

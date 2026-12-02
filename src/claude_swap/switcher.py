@@ -12379,11 +12379,19 @@ class ClaudeAccountSwitcher:
         (``_refresh_expiry``) is re-minted on every refresh with sub-second
         jitter, so only a gap past ``LINEAGE_STAMP_JITTER_MS``
         (``newer_login``) is a different login; equal, jittered or undated
-        stamps order nothing: #489's rotation.
+        stamps order nothing: #489's rotation. The generation the slot's
+        strike condemned is refused for the same reason it is at the adopt
+        door, whatever its access expiry.
         """
         if oauth.refresh_token_spent(original_creds):
             return False
-        email = data.get("accounts", {}).get(foreign_slot, {}).get("email", "")
+        record = data.get("accounts", {}).get(foreign_slot, {})
+        email = record.get("email", "")
+        if self._login_is_struck(
+            foreign_slot, email, record.get("organizationUuid") or "",
+            original_creds,
+        ):
+            return False
         stored, _ = self._read_account_credentials_ex(foreign_slot, email)
         return not newer_login(
             _refresh_expiry(stored), _refresh_expiry(original_creds)
