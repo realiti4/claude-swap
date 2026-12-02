@@ -1693,20 +1693,42 @@ class CredentialStore:
             # backend calls) so this write retains the generation it
             # displaces, same as every other writer in this file.
             self._write_account_credentials(account_num, email, value)
-            # The sweep skips a key with no config record, so the slot it
-            # filled gets the source's, or a second bare renumber would skip it.
-            dest = self._config_record(account_num, email)
-            if not os.path.exists(dest):
-                atomic_write_text(
-                    dest,
-                    self._config_record(other_num, email).read_text(encoding="utf-8"),
-                )
         except Exception as e:
             self._host._logger.warning(
                 f"Found account {account_num}'s backup relocated under "
                 f"{other_num}, but could not mirror it back: {e}"
             )
+            return value
+        try:
+            # The sweep skips a key with no config record, so the slot it
+            # filled gets the source's, or a second bare renumber would skip it.
+            self._copy_config_record_if_absent(other_num, account_num, email)
+        except Exception as e:
+            self._host._logger.warning(
+                f"Mirrored account {account_num}'s backup from {other_num}, "
+                f"but could not copy its config record: {e}"
+            )
         return value
+
+    def _copy_config_record_if_absent(
+        self, src_num: str, dest_num: str, email: str
+    ) -> None:
+        """Copy ``src_num``'s config record to ``dest_num`` unless one exists.
+
+        Create-exclusive: the temp is hard-linked to the target, so a record a
+        concurrent writer landed there is never replaced by the older source's.
+        """
+        dest = self._config_record(dest_num, email)
+        tmp = dest.with_name(f"{dest.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+        try:
+            atomic_write_text(
+                tmp, self._config_record(src_num, email).read_text(encoding="utf-8")
+            )
+            os.link(tmp, dest)
+        except FileExistsError:
+            pass
+        finally:
+            tmp.unlink(missing_ok=True)
 
     def _config_record(self, account_num: str, email: str) -> Path:
         return self._host.configs_dir / f".claude-config-{account_num}-{email}.json"
