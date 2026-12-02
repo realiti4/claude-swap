@@ -9269,6 +9269,93 @@ class TestProvenanceGuard:
         assert any("Account-3" in w for w in op["warnings"])
 
 
+    # -- T3628 probes
+
+    @staticmethod
+    def _stamped(access, refresh, expires_at, stamp_ms, account_uuid=None):
+        blob = {"accessToken": access, "refreshToken": refresh,
+                "expiresAt": expires_at, "refreshTokenExpiresAt": stamp_ms}
+        if account_uuid:
+            blob["accountUuid"] = account_uuid
+        return json.dumps({"claudeAiOauth": blob})
+
+    def _real_store_with_own_lineage(self, temp_home, sample_sequence_data):
+        """Real store; slot 1 holds generation 1 of a lineage, slot 3 an
+        older login of its own with a far stamp."""
+        self._add_third_slot(sample_sequence_data)
+        switcher, _, _ = self._setup_two_accounts(temp_home, sample_sequence_data)
+        switcher.platform = Platform.LINUX
+        switcher._write_account_credentials(
+            "1", "test@example.com",
+            self._stamped("sk-1-g1", "rt-1-g1", 1_000, 1_700_000_000_000),
+        )
+        switcher._write_account_credentials(
+            "3", "account3@example.com",
+            self._stamped("sk-3-old", "rt-3-old", 1_000, 1_600_000_000_000),
+        )
+        return switcher
+
+    def test_t3628_ids_named_rescue_is_attested_on_the_real_store(
+        self, temp_home, mock_claude_config, sample_sequence_data,
+    ):
+        self._add_third_slot(sample_sequence_data)
+        switcher, _, _ = self._setup_two_accounts(temp_home, sample_sequence_data)
+        switcher.platform = Platform.LINUX
+        email = "account3@example.com"
+        switcher._write_account_credentials(
+            "3", email, self._oauth("sk-3-old", "rt-3-old", 1_000),
+        )
+        live = self._login_with_ids("sk-3-new", "rt-3-new", 2_000, "uuid-3")
+        assert switcher._attribute_live_credential(
+            "1", "test@example.com", live, {}, sample_sequence_data,
+        ) == ("foreign", "3")
+        assert switcher._rescue_foreign_successor(
+            "3", sample_sequence_data, live,
+        )
+        assert switcher._read_account_credentials("3", email) == live
+
+    def test_t3628_ids_naming_another_slot_outrank_the_stamp_rescue(
+        self, temp_home, mock_claude_config, sample_sequence_data,
+    ):
+        switcher = self._real_store_with_own_lineage(temp_home, sample_sequence_data)
+        live = self._stamped(
+            "sk-1-g2", "rt-1-g2", 2_000, 1_700_000_000_700, "uuid-3",
+        )
+        assert switcher._attribute_live_credential(
+            "1", "test@example.com", live, {}, sample_sequence_data,
+        ) == ("foreign", "3")
+
+    def test_t3628_known_foreign_outranks_the_stamp_rescue(
+        self, temp_home, mock_claude_config, sample_sequence_data,
+    ):
+        switcher = self._real_store_with_own_lineage(temp_home, sample_sequence_data)
+        live = self._stamped("sk-1-g2", "rt-1-g2", 2_000, 1_700_000_000_700)
+        switcher._probe_verdicts[switcher._lineage_key(
+            "1", "test@example.com", oauth.credential_fingerprint(live),
+        )] = False
+        assert switcher._attribute_live_credential(
+            "1", "test@example.com", live, {}, sample_sequence_data,
+        ) == ("known-foreign", None)
+
+    def test_t3628_ids_ruling_the_slot_out_outrank_the_stamp_rescue(
+        self, temp_home, mock_claude_config, sample_sequence_data,
+    ):
+        switcher = self._real_store_with_own_lineage(temp_home, sample_sequence_data)
+        live = self._stamped(
+            "sk-1-g2", "rt-1-g2", 2_000, 1_700_000_000_700, "uuid-elsewhere",
+        )
+        assert switcher._attribute_live_credential(
+            "1", "test@example.com", live, {}, sample_sequence_data,
+        ) == ("alien", None)
+
+    def test_t3628_stamp_rescue_answers_a_login_without_ids(
+        self, temp_home, mock_claude_config, sample_sequence_data,
+    ):
+        switcher = self._real_store_with_own_lineage(temp_home, sample_sequence_data)
+        live = self._stamped("sk-1-g2", "rt-1-g2", 2_000, 1_700_000_000_700)
+        assert switcher._attribute_live_credential(
+            "1", "test@example.com", live, {}, sample_sequence_data,
+        ) == ("own-rotated", None)
     def test_alien_credential_preserved_and_skipped(
         self, temp_home, mock_claude_config, sample_sequence_data,
     ):
