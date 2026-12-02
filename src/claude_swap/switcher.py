@@ -6097,7 +6097,10 @@ class ClaudeAccountSwitcher:
         data["lastUpdated"] = get_timestamp()
 
         self._write_json(self.sequence_file, data)
-        self._store.retire_off_roster_config_records(email, account_num, data)
+        try:
+            self._store.retire_off_roster_config_records(email, account_num, data)
+        except Exception as e:
+            self._logger.warning(f"Config record retirement skipped: {e}")
         self._prune_usage_rows()
         self._logger.info(f"Removed account {account_num}: {email}")
         print(f"{accent('Removed')} Account-{account_num} ({email})")

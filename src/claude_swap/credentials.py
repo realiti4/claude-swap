@@ -1741,23 +1741,23 @@ class CredentialStore:
     def retire_off_roster_config_records(
         self, email: str, removed_num: str, sequence_data: dict
     ) -> None:
-        """After removing ``removed_num``, unlink every config record of its email.
+        """After removing ``removed_num``, unlink every off-roster config record of its email.
 
         ``sequence_data`` is the roster WITHOUT the removed slot. The sweep
         borrows only from a key that has a record, and removal unlinks just its
-        own slot's, so a bare renumber's source would stay one and lend the
-        removed account's credential to a later same-email slot. Every number up
-        to the sweep's bound goes (the sweep probes the removed one and one
-        rostered under another email too), unless a rostered sibling holds this
-        email and may be recovering from one. Credentials stay; best effort.
+        own slot's, so a bare renumber's source would lend the removed
+        credential to a later same-email slot. Every number up to the sweep's
+        bound goes except a key still on the roster; a same-email sibling's own
+        unconverged source goes too (a re-login, failing closed like the sibling
+        guard). Credentials stay; best effort.
         """
         accounts = {
             num: account.get("email", "")
             for num, account in sequence_data.get("accounts", {}).items()
         }
-        if email in accounts.values():
-            return
         for n in range(1, self._sweep_bound(removed_num, accounts, sequence_data) + 1):
+            if accounts.get(str(n)) == email:
+                continue
             try:
                 self._config_record(str(n), email).unlink(missing_ok=True)
             except OSError as e:

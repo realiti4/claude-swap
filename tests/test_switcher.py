@@ -10553,25 +10553,75 @@ class TestStashAndRetentionStore:
         assert switcher._read_account_config("2", email) == ""
         assert "could not retire its config record under slot 1" in caplog.text
 
-    def test_removing_a_slot_keeps_the_records_a_rostered_sibling_may_recover_from(
+    def test_removing_a_slot_retires_the_records_a_rostered_siblings_read_would_borrow_from(
         self, temp_home,
     ):
-        """IMPORTANT: two slots can share one email. An off-roster key of that
-        email may be the sibling's own renumber source, so removing one slot
-        retires nothing while the other is rostered.
+        """IMPORTANT: roster {2: e, 3: e}, slot 2 a bare renumber of 1, slot 3
+        unbacked. The sweep's sibling guard refuses 3 while 2 is rostered, but
+        once 2 is removed the guard is gone, so 1's record must go with it
+        (the cost, a sibling's own unconverged renumber source, is a re-login,
+        failing closed like the guard) or 3 would borrow the removed account.
         """
         switcher = self._switcher(temp_home)
         store = switcher._store
         email = "shared@example.com"
         self._write_roster(switcher, {"1": email})
-        _write_slot_backup(switcher, "1", email, "sibling-lineage")
-        self._write_roster(switcher, {"2": email, "3": email})  # slot 2 is the sibling's renumber
-        _write_slot_backup(switcher, "3", email, "own-lineage")
+        _write_slot_backup(switcher, "1", email, "removed-lineage")
+        self._write_roster(switcher, {"2": email, "3": email})  # slot 2 renumbered from 1
+        assert store._read_account_credentials("3", email) == ""  # the guard
 
-        switcher.remove_account("3", assume_yes=True)
+        switcher.remove_account("2", assume_yes=True)
+
+        assert store._read_account_credentials("3", email) == "", (
+            "the removed account's credential was lent to its sibling"
+        )
+        assert store._read_account_credentials_direct("3", email) == ""
+        assert store._read_account_credentials_direct("1", email) == "removed-lineage"
+
+    def test_removing_a_slot_keeps_a_rostered_siblings_own_records(self, temp_home):
+        """IMPORTANT: only OFF-roster keys are retired. A rostered sibling of
+        the same email keeps its own config record and credential.
+        """
+        switcher = self._switcher(temp_home)
+        store = switcher._store
+        email = "shared@example.com"
+        self._write_roster(switcher, {"1": email, "2": email})
+        _write_slot_backup(switcher, "1", email, "sibling-lineage")
+        _write_slot_backup(switcher, "2", email, "own-lineage")
+
+        switcher.remove_account("2", assume_yes=True)
 
         assert switcher._read_account_config("1", email) == "{}"
         assert store._read_account_credentials_direct("1", email) == "sibling-lineage"
+
+    def test_a_roster_the_retirement_cannot_read_does_not_abort_the_removal(
+        self, temp_home, capsys,
+    ):
+        """IMPORTANT: the retirement runs after the roster write, so nothing it
+        raises may skip the rest of the removal. An entry that is not a dict
+        but still reaches it (a str naming "organizationUuid" passes the
+        earlier shape reads) raises from the roster read.
+        """
+        switcher = self._switcher(temp_home)
+        email = "user@example.com"
+        switcher._write_json(
+            switcher.sequence_file,
+            {
+                "activeAccountNumber": 1,
+                "lastUpdated": "2024-01-01T00:00:00Z",
+                "sequence": [1, 2],
+                "accounts": {
+                    "1": {"email": email, "uuid": "uuid-1", "organizationUuid": ""},
+                    "2": "organizationUuid",
+                },
+            },
+        )
+        _write_slot_backup(switcher, "1", email, "lineage")
+
+        switcher.remove_account("1", assume_yes=True)
+
+        assert "Removed" in capsys.readouterr().out
+        assert "1" not in switcher._get_sequence_data()["accounts"]
 
     def test_a_removal_leaves_another_accounts_renumber_source_readable_after_a_renumber_back(
         self, temp_home,
