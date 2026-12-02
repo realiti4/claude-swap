@@ -17809,14 +17809,17 @@ class TestConsumeGate:
 
     @pytest.mark.parametrize(
         "given,expected",
-        [(None, {"slot": "1"}), (7.0, {"slot": "1", "timeout_s": 7.0})],
+        [
+            (None, {"slot": "1", "timeout_s": oauth.GATE_REFRESH_TIMEOUT_S}),
+            (7.0, {"slot": "1", "timeout_s": 7.0}),
+        ],
     )
-    def test_gate_hands_the_refresh_a_bound_only_when_given_one(
+    def test_gate_hands_the_refresh_the_callers_bound_or_its_own(
         self, temp_home: Path, sample_sequence_data: dict, given, expected
     ):
-        """No ``timeout_s`` leaves the refresh on its own default, so the pin,
-        the switch-time probe and freshen keep the bound they were written
-        against."""
+        """No ``timeout_s`` gives the refresh the gate's own bound, so the
+        pin, the switch-time probe and freshen wait as long as Claude Code
+        does; a caller's bound passes through unchanged."""
         s = self._switcher(sample_sequence_data)
         s._write_account_credentials("1", "test@example.com", self._OLD)
         extra = {} if given is None else {"timeout_s": given}
@@ -19221,9 +19224,9 @@ class TestInactiveRefreshRoutesThroughGate:
     ):
         """The server rotates the grant and answers after the gate's default
         bound. Read as transient, the successor is lost and the slot keeps
-        the spent token; the collector's own bound lands it. The bounds are
-        scaled down from 30 s; the endpoint is a real loopback server, so the
-        timeout is the stdlib's own."""
+        the spent token; the collector's own bound lands it. The gate's bound
+        is scaled down from 30 s; the endpoint is a real loopback server, so
+        the timeout is the stdlib's own."""
         import urllib.request
 
         sample_sequence_data["accounts"]["2"] = {
@@ -19240,14 +19243,7 @@ class TestInactiveRefreshRoutesThroughGate:
             }
         })
         s._write_account_credentials("2", "b@example.com", expired)
-        real_refresh = oauth.try_refresh_oauth_credentials
-
-        def refresh_with_short_default(credentials, timeout_s=0.2, slot=None):
-            return real_refresh(credentials, timeout_s=timeout_s, slot=slot)
-
-        monkeypatch.setattr(
-            oauth, "try_refresh_oauth_credentials", refresh_with_short_default
-        )
+        monkeypatch.setattr(oauth, "GATE_REFRESH_TIMEOUT_S", 0.2)
         monkeypatch.setattr(
             "claude_swap.switcher._COLLECTOR_REFRESH_TIMEOUT_S", 5.0,
             raising=False,
