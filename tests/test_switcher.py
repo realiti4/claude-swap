@@ -238,9 +238,11 @@ class TestActiveSlotFromLogin:
         s._setup_directories()
         s._write_json(s.sequence_file, sample_sequence_data)
         for num in slots:
+            # attributed: models a store written before the peer-grant guard existed.
             s._write_account_credentials(
                 num, self._EMAILS[num],
                 (backups or {}).get(num) or self._login(f"rt-stored-{num}"),
+                attributed=True,
             )
             s._write_account_config(
                 num, self._EMAILS[num], json.dumps(self._config(num))

@@ -118,7 +118,10 @@ class EngineHarness:
             **kwargs,
         )
 
-    def seed(self, num: int, email: str, *, expires_at: int | None = None) -> None:
+    def seed(
+        self, num: int, email: str, *, expires_at: int | None = None,
+        attributed: bool = False,
+    ) -> None:
         oauth_blob: dict = {
             "accessToken": f"sk-{num}",
             "refreshToken": f"rt-{num}",
@@ -126,7 +129,8 @@ class EngineHarness:
         if expires_at is not None:
             oauth_blob["expiresAt"] = expires_at
         self.switcher._write_account_credentials(
-            str(num), email, json.dumps({"claudeAiOauth": oauth_blob})
+            str(num), email, json.dumps({"claudeAiOauth": oauth_blob}),
+            attributed=attributed,
         )
         self.switcher._write_account_config(
             str(num),
@@ -3212,14 +3216,13 @@ class TestTokenIdentity:
         q = harness.state().get("quarantine", {})
         assert q.get("2", {}).get("reason") == "invalid_grant"
         # The safety copy was not consumed, and the switch landed elsewhere.
-        # (The switch itself also stashes its own outgoing slot 1, whose
-        # divergence the oracle can't resolve in this harness -- no longer
-        # a fail-open backup, so it adds its own unclaimed entry rather
-        # than reusing or displacing the pre-seeded one.)
+        # The outgoing login carries slot 1's own ids, so the switch backs it
+        # up into slot 1 (own-rotated) and stashes nothing of its own.
         entries = harness.switcher.list_unclaimed_credentials()
-        assert len(entries) == 2
-        reasons = {e.get("reason") for e in entries.values()}
-        assert reasons == {None, "unresolved"}, reasons
+        assert len(entries) == 1
+        assert "rt-live" in harness.switcher._read_account_credentials(
+            "1", "a@example.com"
+        )
         assert outcome is TickOutcome.SWITCHED
         assert harness.active_number() == 3
 
@@ -6582,7 +6585,8 @@ class TestAllAboveHeadroomDoesNotFlap:
         ]
         for label, active_row, expected_outcome, expected_active in cases:
             h = EngineHarness(temp_home)
-            h.seed(1, "a@example.com")
+            # attributed: a prior case's switch backed its live login into slot 1.
+            h.seed(1, "a@example.com", attributed=True)
             h.seed(2, "b@example.com")
             h.make_live("a@example.com", 1)
             # Each case shares `temp_home`'s sequence.json with the ones
@@ -6672,7 +6676,8 @@ class TestAllAboveHeadroomDoesNotFlap:
         ]
         for label, active_row, peer_reset, expected_outcome, expected_active in cases:
             h = EngineHarness(temp_home)
-            h.seed(1, "a@example.com")
+            # attributed: a prior case's switch backed its live login into slot 1.
+            h.seed(1, "a@example.com", attributed=True)
             h.seed(2, "b@example.com")
             h.make_live("a@example.com", 1)
             # Each case shares `temp_home`'s sequence.json with the ones
