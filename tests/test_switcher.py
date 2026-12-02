@@ -11262,6 +11262,31 @@ class TestProvenanceGuard:
         assert switcher._read_account_credentials("3", email) == backup
         assert self._strikes_on_slot_three(switcher) == AUTH_DEAD_STRIKES
 
+    def test_stash_adopt_leaves_a_healthy_backup_to_a_struck_live_login(
+        self, temp_home, mock_claude_config, sample_sequence_data,
+    ):
+        """The stash adopt writes slot 3's BACKUP, so it judges the backup
+        even when the live ids name slot 3. The strike is on the live bytes,
+        the backup is healthy: an older stashed login must not replace it."""
+        switcher, _, _, live, backup = self._struck_live_login(
+            temp_home, sample_sequence_data, 4_300_000_000_000)
+        email = "account3@example.com"
+        switcher._write_account_credentials("3", email, backup)
+        stashed = json.dumps({"claudeAiOauth": {
+            "accessToken": "sk-rt-3-stash", "refreshToken": "rt-3-stash",
+            "expiresAt": 9_999_999_999_000,
+            "refreshTokenExpiresAt": 4_100_000_000_000}})
+        switcher._store._write_unclaimed_credential(stashed, {
+            "reason": "foreign", "configSlot": "1",
+            "fingerprint": oauth.credential_fingerprint(stashed),
+            "resolvedIdentity": {"uuid": "uuid-3", "email": email,
+                                 "organizationUuid": None},
+        })
+        assert switcher.current_account_number() == "3"
+        assert switcher._adopt_stashed_login_for_slot("3", email) is False
+        assert switcher._read_account_credentials("3", email) == backup
+        assert self._strikes_on_slot_three(switcher) == AUTH_DEAD_STRIKES
+
     @pytest.mark.parametrize(
         "backup_expiry", [4_200_000_000_000, 4_300_000_000_000],
         ids=["backup-equal", "backup-later"],

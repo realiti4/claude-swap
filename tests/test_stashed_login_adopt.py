@@ -394,7 +394,7 @@ class TestTheAdoptIsASlotMutation:
         """
         calls = []
 
-        def dead(num, email):
+        def dead(num, email, **_):
             calls.append(num)
             return len(calls) == 1        # true for the pre-check, false under the lock
 
