@@ -96,7 +96,7 @@ Read next: the module docstring of `claude_locks.py`, and the docstring of `_cla
 
 ### Token refresh
 
-A refresh token works once: after it is used, only its successor is valid. Refreshing a stored credential therefore goes through one gate, `consume_backup_grant`, which serializes refreshes per slot, re-reads the freshest copy before it posts, and always persists or stashes the successor. The auto engine uses it before activating a target, and session mode before seeding a profile.
+A refresh token works once: after it is used, only its successor is valid. Refreshing a stored credential therefore goes through one gate, `consume_backup_grant`, which serializes refreshes per slot, re-reads the freshest copy before it posts, and always persists or stashes the successor. The auto engine uses it before activating a target, and session mode before seeding a profile. The usage poll uses it for an idle account only after the usage endpoint has answered 401 to the stored token, so a refresh token is not sent over a network that has just failed a cheaper request.
 
 The active account is the one exception. Its expired token is refreshed in `_fetch_active_usage`, inside Claude Code's own credential lock, so a running Claude Code adopts the new token instead of colliding with it.
 
