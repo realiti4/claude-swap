@@ -10504,21 +10504,18 @@ class TestStashAndRetentionStore:
             "older copy"
         )
 
-    @pytest.mark.parametrize("second_source", [False, True], ids=["one-source", "two-sources"])
-    def test_a_removed_accounts_converged_sources_are_not_lent_to_a_later_slot(
-        self, temp_home, second_source,
+    def test_a_removed_accounts_converged_source_is_not_lent_to_a_later_slot(
+        self, temp_home,
     ):
         """IMPORTANT: the converge write moves the account to its new slot, so
-        EVERY source it chose among must stop being a renumber source (its
-        credential stays, its config record goes). Otherwise removing the
-        account at the new slot leaves a stale credential and record behind,
-        and a later unbacked same-email slot borrows them. ``second_source`` adds
-        an older source beside the newest one the converge picks.
+        the source must stop being a renumber source (its credential stays,
+        its config record goes). Otherwise removing the account at the new
+        slot leaves the source's stale credential and record behind, and a
+        later unbacked same-email slot borrows them.
         """
         switcher = self._switcher(temp_home)
         store = switcher._store
         email, other = "user@example.com", "other@example.com"
-        old, newest = self._oauth_creds(1000), self._oauth_creds(3000)
 
         def roster(num):
             switcher._write_json(
@@ -10535,22 +10532,19 @@ class TestStashAndRetentionStore:
             )
 
         roster("1")
-        _write_slot_backup(switcher, "1", email, old)
-        if second_source:  # slot 2 was a home of the account too, never rostered here
-            _write_slot_backup(switcher, "2", email, newest)
-        home = "3" if second_source else "2"
-        roster(home)  # a bare renumber
-        assert store._read_account_credentials(home, email) == (newest if second_source else old)
-        switcher.remove_account(home, assume_yes=True)
-        roster("5")  # the same email, in a new unbacked slot
+        _write_slot_backup(switcher, "1", email, "old-lineage")
+        roster("2")  # a bare renumber 1 -> 2
+        assert store._read_account_credentials("2", email) == "old-lineage"
+        switcher.remove_account("2", assume_yes=True)
+        roster("3")  # the same email, in a new unbacked slot
 
-        assert store._read_account_credentials("5", email) == "", (
-            "a removed account's stale source was lent to a later slot"
+        assert store._read_account_credentials("3", email) == "", (
+            "the removed account's stale source was lent to a later slot"
         )
-        assert store._read_account_credentials_direct("5", email) == "", (
-            "the sweep wrote a stale source under slot 5"
+        assert store._read_account_credentials_direct("3", email) == "", (
+            "the sweep wrote the stale source under slot 3"
         )
-        assert store._read_account_credentials_direct("1", email) == old
+        assert store._read_account_credentials_direct("1", email) == "old-lineage"
 
     def test_renumber_fallback_finds_a_stale_backup_after_two_removals_in_one_edit(
         self, temp_home,

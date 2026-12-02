@@ -1510,8 +1510,7 @@ class CredentialStore:
         lookups only, never a wildcard scan (neither backend supports one).
         A number with no config record is skipped: removal unlinks it, a bare
         renumber keeps it; the mirror moves the source's record to
-        ``account_num`` and retires every candidate's, so none is a renumber
-        source again.
+        ``account_num``, so the source stops being a renumber source.
         Never-delete means several hits can legitimately exist; the NEWEST
         generation (by ``expiresAt`` — see ``_credential_generation``) is the
         one mirrored under ``account_num`` — the source's credential is never
@@ -1698,16 +1697,13 @@ class CredentialStore:
             # The sweep skips a key with no config record, so the slot it
             # filled gets the source's, or a second bare renumber would skip it.
             dest = self._config_record(account_num, email)
+            source = self._config_record(other_num, email)
             if not os.path.exists(dest):
-                atomic_write_text(
-                    dest,
-                    self._config_record(other_num, email).read_text(encoding="utf-8"),
-                )
-            # The account lives at `account_num` now: without their records
-            # the sources (the older ones too) stop being renumber sources, so
-            # removing `account_num` leaves no stale credential to lend again.
-            for num, _ in candidates:
-                self._config_record(num, email).unlink(missing_ok=True)
+                atomic_write_text(dest, source.read_text(encoding="utf-8"))
+            # The account lives at `account_num` now: without its record the
+            # source is no longer a renumber source, so removing `account_num`
+            # cannot leave the source's rotated credential to lend again.
+            source.unlink(missing_ok=True)
         except Exception as e:
             self._host._logger.warning(
                 f"Found account {account_num}'s backup relocated under "
