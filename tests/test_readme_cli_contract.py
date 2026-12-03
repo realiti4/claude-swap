@@ -98,4 +98,3 @@ def test_readme_verb_is_a_real_command(verb, capsys):
     assert verb not in _unrecognized(capsys, verb), (
         f"README documents `cswap {verb}`, which this build's CLI rejects"
     )
-
