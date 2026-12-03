@@ -10500,7 +10500,7 @@ class TestStashAndRetentionStore:
         switcher = self._switcher(temp_home)
         store = switcher._store
         email, other = "user@example.com", "other@example.com"
-        old, newest = self._oauth_creds(1000), self._oauth_creds(3000)
+        old, newest = self._oauth_creds(1000, "rt-old"), self._oauth_creds(3000, "rt-new")
 
         self._write_roster(switcher, {"4": other, "1": email})
         _write_slot_backup(switcher, "1", email, old)
@@ -10937,10 +10937,12 @@ class TestStashAndRetentionStore:
         assert store._read_account_credentials("1", email_c) == "foreign-leftover"
 
     @staticmethod
-    def _oauth_creds(expires_at):
+    def _oauth_creds(expires_at, refresh="rt-x"):
+        # Two homes of one lineage never share a refresh token (each consume
+        # rotates it) and the duplicate-grant guard refuses a shared one.
         return json.dumps({
             "claudeAiOauth": {
-                "accessToken": "sk-x", "refreshToken": "rt-x",
+                "accessToken": "sk-x", "refreshToken": refresh,
                 "expiresAt": expires_at,
             }
         })
@@ -10962,9 +10964,9 @@ class TestStashAndRetentionStore:
         switcher = self._switcher(temp_home)
         store = switcher._store
         email = "user@example.com"
-        oldest = self._oauth_creds(1000)   # slot 2 — oldest, lowest slot
-        newest = self._oauth_creds(3000)   # slot 3 — newest, MIDDLE slot
-        middle_gen = self._oauth_creds(2000)  # slot 5 — middle gen, highest slot
+        oldest = self._oauth_creds(1000, "rt-2")   # slot 2 — oldest, lowest slot
+        newest = self._oauth_creds(3000, "rt-3")   # slot 3 — newest, MIDDLE slot
+        middle_gen = self._oauth_creds(2000, "rt-5")  # slot 5 — middle gen, highest slot
 
         switcher._write_json(
             switcher.sequence_file,
@@ -11013,8 +11015,8 @@ class TestStashAndRetentionStore:
         switcher = self._switcher(temp_home)
         store = switcher._store
         email = "user@example.com"
-        b1 = self._oauth_creds(1000)
-        b2 = self._oauth_creds(2000)
+        b1 = self._oauth_creds(1000, "rt-b1")
+        b2 = self._oauth_creds(2000, "rt-b2")
 
         switcher._write_json(
             switcher.sequence_file,
