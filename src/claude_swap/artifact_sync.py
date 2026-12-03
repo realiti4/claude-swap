@@ -365,7 +365,11 @@ def load_artifact_accounts(backup_root: Path) -> list[ArtifactAccount]:
                 0.0,
             )
             email = str(f_entry.get("email") or s_entry.get("email") or "").strip()
-            org_uuid = str(last_org or s_entry.get("organizationUuid") or "").strip().lower()
+            # The slot's own org comes first: ``lastActiveOrg`` is only the
+            # browser's last-viewed org, and a stale host-only copy of it can
+            # name an org this account does not belong to, which makes every
+            # frame call answer 403 permission_denied.
+            org_uuid = str(s_entry.get("organizationUuid") or last_org or "").strip().lower()
             account_uuid = str(f_entry.get("accountUuid") or s_entry.get("accountUuid") or "").strip()
             captured_at = int(f_entry.get("capturedAt", 0) or 0)
 

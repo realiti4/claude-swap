@@ -128,6 +128,30 @@ def test_load_artifact_accounts_reads_legacy_web_vault_fallback(tmp_path: Path):
     assert 9.0 < (accounts[0].days_until_expiry() or 0) <= 10.1
 
 
+def test_load_artifact_accounts_prefers_slot_org_over_stale_last_active_org(tmp_path: Path):
+    slot_org = "11111111-1111-1111-1111-111111111111"
+    other_org = "99999999-9999-9999-9999-999999999999"
+    (tmp_path / "sequence.json").write_text(
+        json.dumps({"accounts": {"1": {"email": "a@example.com", "organizationUuid": slot_org}}}),
+        encoding="utf-8",
+    )
+    (tmp_path / art.LEGACY_WEB_VAULT_FILENAME).write_text(
+        json.dumps({
+            "1": {
+                "email": "a@example.com",
+                "cookies": [
+                    {"name": "lastActiveOrg", "value": other_org, "url": "https://claude.ai/"},
+                    {"name": "sessionKey", "value": "sk-from-web", "domain": ".claude.ai"},
+                    {"name": "lastActiveOrg", "value": slot_org, "domain": ".claude.ai"},
+                ],
+            }
+        }),
+        encoding="utf-8",
+    )
+    accounts = art.load_artifact_accounts(tmp_path)
+    assert accounts[0].org_uuid == slot_org
+
+
 def test_add_session_key_verifies_and_matches_slot(tmp_path: Path):
     (tmp_path / "sequence.json").write_text(
         json.dumps({"accounts": {"2": {"email": "b@example.com", "organizationUuid": "22222222-2222-2222-2222-222222222222"}}}),
