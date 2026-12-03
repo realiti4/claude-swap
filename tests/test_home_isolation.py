@@ -1,9 +1,5 @@
-"""The per-test isolation dirs must not come from a numbered ``mktemp``.
-
-``tmp_path_factory.mktemp`` lists the whole worker basetemp on every call, so
-an autouse fixture that calls it makes each test's setup grow with how many
-tests its worker already ran. The dirs live under one fixed root instead.
-"""
+"""The per-test isolation dirs come from one fixed root, not a numbered ``mktemp``
+(which lists the whole worker basetemp per call, so its cost grows with test position)."""
 
 from __future__ import annotations
 

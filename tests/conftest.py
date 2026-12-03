@@ -467,7 +467,7 @@ class _KeychainStore:
 
 
 def _iso_dir(factory, name):
-    # A numbered mktemp lists the whole basetemp each call, so its cost grows with the worker's test count.
+    # A numbered mktemp lists all of basetemp per call (cost grows per test); mkdtemp does not.
     root = factory.getbasetemp() / "iso"
     root.mkdir(exist_ok=True)
     return Path(tempfile.mkdtemp(prefix=name, dir=root))
