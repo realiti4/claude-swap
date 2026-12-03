@@ -3151,6 +3151,17 @@ class ClaudeAccountSwitcher:
             )
         return creds
 
+    def _fill_login_tier(self, account_num: str, email: str, creds: str) -> None:
+        """``_fill_slot_tier`` for a login's bytes, when Claude Code wrote the tier.
+
+        Its source is ``profile`` and, under the pin, that profile is the
+        PINNED account's. Past every lock, as ``_fill_slot_tier`` says.
+        """
+        if (oauth.extract_oauth_data(creds) or {}).get(
+            "subscriptionTypeSource"
+        ) == "profile":
+            self._fill_slot_tier(account_num, email, creds)
+
     @staticmethod
     def _profile_strictly_holds(session_dir: Path, creds: str) -> bool:
         """Whether the session profile's strict read holds ``creds``' login.
@@ -5133,9 +5144,7 @@ class ClaudeAccountSwitcher:
                 creds, slot=owner, outcome=f"adopted into slot {owner}",
                 email=owner_email, uuid=resolved.get("uuid"),
             )
-        # Past the lock: the fill is a network request. CC saved the pinned
-        # account's tier into a login it completed under a pin.
-        self._fill_slot_tier(owner, owner_email, creds)
+        self._fill_login_tier(owner, owner_email, creds)
         self._logger.info(
             "Adopted a login into Account-%s (%s): the live credential "
             "resolves to that account, so it was stored there rather than "
@@ -8043,9 +8052,7 @@ class ClaudeAccountSwitcher:
                     outcome=f"adopted into slot {account_num}",
                     email=email, uuid=own_uuid,
                 )
-            # Every refusal above returned: this is the write's own tail, past
-            # both locks, as the adopt's fill is.
-            self._fill_slot_tier(account_num, email, live)
+            self._fill_login_tier(account_num, email, live)
         except LockError:
             # T1312: pre-probe (not `established`), attribution is a guess --
             # `slot`/`email`/`uuid` stay unknown, same as every other
@@ -13332,10 +13339,8 @@ class ClaudeAccountSwitcher:
                         )
                 raise
 
-        # The backup copied the live login's tier, which Claude Code may have
-        # saved from a profile the pin answered for another account.
         if kind in ("own-family", "own-rotated", "unresolved"):
-            self._fill_slot_tier(current_account, current_email, original_creds)
+            self._fill_login_tier(current_account, current_email, original_creds)
 
         # Lock released. Safe to do network I/O and let persist callbacks
         # re-acquire the lock from inside list_accounts(). All of this is display
