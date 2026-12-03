@@ -151,6 +151,7 @@ cswap run 2                     # launch Claude Code as account 2, here only
 cswap run user@example.com      # by email
 cswap run 2 -- --resume         # everything after '--' is forwarded to claude
 cswap run 2 --no-share-history  # keep this account's chat history to itself
+cswap rc 2                      # Remote Control: short for `cswap run 2 -- remote-control`
 ```
 
 Sessions use your normal `~/.claude` setup (settings, CLAUDE.md, skills, MCP servers, etc.) and share its chat history, so a conversation started under one account shows up in `--resume` under the others.
@@ -208,6 +209,7 @@ This replaces the stored login without creating a duplicate, whether or not it i
 
 ```bash
 cswap run 2                     # Run an account in this terminal only (session mode)
+cswap rc 2 laptop -w            # Remote Control named laptop, each new session in its own git worktree
 cswap auto                      # Auto-switch when nearing rate limits (see above)
 cswap config                    # Show or edit settings (see Configuration below)
 cswap list                      # Show all accounts with 5h/7d usage and reset times
