@@ -729,6 +729,19 @@ class TestTryRefreshOAuthCredentials:
             blob = json.loads(result)["claudeAiOauth"]
             assert {k: blob[k] for k in keys if k in blob} == carried
 
+    def test_equal_but_tier_ignores_only_the_tier_keys(self):
+        def blob(**kw):
+            return json.dumps({"claudeAiOauth": {"accessToken": "a", "refreshToken": "r", **kw}})
+
+        assert oauth.equal_but_tier(blob(), blob())
+        assert oauth.equal_but_tier(blob(), blob(**dict.fromkeys(oauth.TIER_KEYS, "x")))
+        for other in (blob(accessToken="b"), blob(expiresAt=1), blob(scopes=["s"])):
+            assert not oauth.equal_but_tier(blob(subscriptionType="max"), other)
+        assert not oauth.equal_but_tier(blob(), json.dumps({"claudeAiOauth": {}, "other": 1}))
+        assert oauth.equal_but_tier("not json", "not json")
+        assert not oauth.equal_but_tier("not json", '{"apiKey": "k"}')
+        assert not oauth.equal_but_tier('{"apiKey": "k"}', '{"apiKey": "j"}')
+
     def test_invalid_grant_body_on_400_is_permanent(self, caplog):
         err = self._http_error(400, b'{"error": "invalid_grant"}')
         with patch("claude_swap.oauth.urllib.request.urlopen", side_effect=err), \

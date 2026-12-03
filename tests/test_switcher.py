@@ -14952,6 +14952,32 @@ class TestStashAndRetentionStore:
         store._write_account_credentials("1", "a@b.c", "gen-2")
         assert store._read_previous_backup("1", "a@b.c") == "gen-1"
 
+    def test_prev_retention_skips_only_a_tier_only_rewrite(self, temp_home):
+        """One refresh token across generations: a rewrite that changes only the
+        tier keys keeps `.prev`; a new access token (or any other field) is a
+        new generation and retains the replaced bytes (T3674)."""
+        store = self._switcher(temp_home)._store
+
+        def blob(access="at-1", **extra):
+            return json.dumps({"claudeAiOauth": {
+                "accessToken": access, "refreshToken": "rt-1", **extra}})
+
+        tiered = blob(subscriptionType="max", rateLimitTier="t",
+                      subscriptionTypeSource="profile")
+        refilled = blob(subscriptionType="team", rateLimitTier="t2",
+                        subscriptionTypeSource="sign_in",
+                        subscriptionTypeVerifiedAt=5)
+        store._write_account_credentials("1", "a@b.c", blob())
+        store._write_account_credentials("1", "a@b.c", tiered)
+        store._write_account_credentials("1", "a@b.c", refilled)
+        assert store._read_previous_backup("1", "a@b.c") == ""
+
+        newer = blob("at-2", subscriptionType="team", rateLimitTier="t2",
+                     subscriptionTypeSource="sign_in",
+                     subscriptionTypeVerifiedAt=5)
+        store._write_account_credentials("1", "a@b.c", newer)
+        assert store._read_previous_backup("1", "a@b.c") == refilled
+
     def test_prev_removed_with_account(self, temp_home):
         switcher = self._switcher(temp_home)
         store = switcher._store

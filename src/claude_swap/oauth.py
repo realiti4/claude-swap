@@ -575,6 +575,25 @@ def _parse_token_account(resp_data: dict) -> dict | None:
     }
 
 
+TIER_KEYS = ("subscriptionType", "rateLimitTier", "subscriptionTypeSource", "subscriptionTypeVerifiedAt")
+
+
+def equal_but_tier(a: str, b: str) -> bool:
+    """Whether two blobs are byte-equal or differ only in the tier keys under ``claudeAiOauth``.
+
+    Unparseable content (or no ``claudeAiOauth`` object) is equal only byte for byte.
+    """
+    if a == b:
+        return True
+    try:
+        pair = [json.loads(x) for x in (a, b)]
+        for data in pair:
+            data["claudeAiOauth"] = {k: v for k, v in data["claudeAiOauth"].items() if k not in TIER_KEYS}
+        return pair[0] == pair[1]
+    except Exception:
+        return False
+
+
 def carry_tier(credentials: str, *donors: str) -> str:
     """Give a blob with no ``subscriptionType`` the tier of the first donor blob that has one.
 
@@ -589,8 +608,7 @@ def carry_tier(credentials: str, *donors: str) -> str:
             for donor in donors:
                 tier = extract_oauth_data(donor) or {}
                 if tier.get("subscriptionType") is not None:
-                    keys = ("subscriptionType", "rateLimitTier", "subscriptionTypeSource", "subscriptionTypeVerifiedAt")
-                    blob.update({k: tier[k] for k in keys if k in tier})
+                    blob.update({k: tier[k] for k in TIER_KEYS if k in tier})
                     return json.dumps(data)
     except Exception as e:
         _logger.debug("Tier carry skipped: %r", e)
