@@ -4193,8 +4193,9 @@ class ClaudeAccountSwitcher:
           the backup is the slot's credential truth and safe to refresh.
         - None: undecidable, and nothing was written. A claude is live
           against the profile, a session record could not be read (that
-          family may still be rotating), or the profile's identity could
-          not be read. ``session_identity_drifted`` reads an unreadable
+          family may still be rotating), the profile's identity could
+          not be read, or the backup could not be read for the tier it
+          keeps. ``session_identity_drifted`` reads an unreadable
           ``.claude.json`` as "not drift" -- the right degradation for a
           read-only fetch and for the switch guard, where refusing is the
           safe side -- but this is a WRITE: a profile that an in-session
@@ -4237,9 +4238,11 @@ class ClaudeAccountSwitcher:
             return None
         # The profile's claude may hold another account's tier (a pin answers
         # its profile fetch with the pinned account's): the slot keeps its own.
-        profile = self._keep_slot_tier(
-            account_num, self._read_account_credentials(account_num, email), profile
-        )
+        # An unreadable backup has no tier to keep: nothing is adopted.
+        backup, unreadable = self._read_account_credentials_ex(account_num, email)
+        if unreadable:
+            return None
+        profile = self._keep_slot_tier(account_num, backup, profile)
         # attributed=True: `profile` came from THIS slot's own session
         # directory (`_session_dir(account_num, email)`), never another
         # slot's — a rotation of this account's own lineage, not a

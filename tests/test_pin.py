@@ -13079,17 +13079,31 @@ class TestAPinKeepsTheTierItsAccountHas:
     ):
         from unittest.mock import patch
 
+        from claude_swap import oauth
         from tests.test_login_account import C
 
         s = self._host(temp_home, monkeypatch, pin_tier, pinned)
+        successor = self._blob("new3", self.MAX)
         with patch.object(s, "list_accounts"), patch(
             "claude_swap.oauth.fetch_oauth_profile", return_value=None,
+        ), patch(
+            "claude_swap.oauth.try_refresh_oauth_credentials",
+            return_value=oauth.RefreshOutcome(successor, None),
         ), caplog.at_level("WARNING", logger="claude-swap"):
             s._perform_switch("3", emit_output=False)
             on_enterprise = self._tier(s._read_active_credentials().value)
             s._perform_switch("1", emit_output=False)
+            refreshed = s.consume_backup_grant(
+                "3", C[0], s._read_account_credentials("3", C[0]))
 
         assert s._get_sequence_data()["activeAccountNumber"] == 1
+        assert refreshed.error is None
+        stored = s._read_account_credentials("3", C[0])
+        assert json.loads(stored)["claudeAiOauth"]["refreshToken"] == "rt-new3", (
+            "the refresh must have saved its successor into the backup")
+        assert self._tier(stored) == self.ENT, (
+            "DEFECT: a refresh successor carrying another account's tier "
+            "replaced the Enterprise slot's own tier")
         assert any("Pin tier unknown" in r.message for r in caplog.records) is warned, (
             "an enterprise blob that goes live because the pin's tier is "
             "unknown leaves one warning line; no pin or a known tier leaves none")
@@ -13240,6 +13254,18 @@ class TestAPinKeepsTheTierItsAccountHas:
         assert s._read_account_credentials("2", email) == (
             personal if commit_fails else seat), "DEFECT: slot 2 lost its own login"
 
+    def _seed_session_profile(self, s):
+        """Slot 3's session profile: a newer generation carrying the max tier."""
+        from tests.test_login_account import C
+
+        profile = json.loads(self._blob("session3", self.MAX))
+        profile["claudeAiOauth"]["expiresAt"] += 1000
+        session_dir = s._session_dir("3", C[0])
+        session_dir.mkdir(parents=True)
+        (session_dir / ".credentials.json").write_text(json.dumps(profile))
+        (session_dir / ".claude.json").write_text(json.dumps(
+            {"oauthAccount": {"emailAddress": C[0], "organizationUuid": C[1]}}))
+
     def test_an_adopted_session_credential_keeps_the_slots_seat_tier(
         self, temp_home: pathlib.Path, monkeypatch,
     ):
@@ -13249,13 +13275,7 @@ class TestAPinKeepsTheTierItsAccountHas:
         from tests.test_login_account import C
 
         s = self._host(temp_home, monkeypatch, self.MAX, pinned=False)
-        profile = json.loads(self._blob("session3", self.MAX))
-        profile["claudeAiOauth"]["expiresAt"] += 1000
-        session_dir = s._session_dir("3", C[0])
-        session_dir.mkdir(parents=True)
-        (session_dir / ".credentials.json").write_text(json.dumps(profile))
-        (session_dir / ".claude.json").write_text(json.dumps(
-            {"oauthAccount": {"emailAddress": C[0], "organizationUuid": C[1]}}))
+        self._seed_session_profile(s)
 
         assert s._adopt_session_credential("3", C[0], C[1]) is True
         stored = s._read_account_credentials("3", C[0])
@@ -13263,3 +13283,35 @@ class TestAPinKeepsTheTierItsAccountHas:
         assert self._tier(stored) == self.ENT, (
             "DEFECT: adopting a session profile wrote its tier over the slot's "
             "own team or enterprise tier")
+
+    def test_an_adoption_whose_backup_read_fails_writes_nothing(
+        self, temp_home: pathlib.Path, monkeypatch,
+    ):
+        """The adoption reads the backup twice (is the profile ahead, then the
+        tier to keep). A read that fails the second time must not skip the keep
+        and write the profile's tier: nothing is adopted."""
+        from unittest.mock import patch
+
+        from tests.test_login_account import C
+
+        s = self._host(temp_home, monkeypatch, self.MAX, pinned=False)
+        self._seed_session_profile(s)
+
+        real, reads = s._store._read_account_credentials, []
+
+        def flaky(num, email, failed=None, *, cached=False):
+            reads.append(num)
+            if len(reads) == 1:
+                return real(num, email, failed, cached=cached)
+            if failed is not None:
+                failed.append(OSError("transient"))
+            return ""
+
+        with patch.object(s._store, "_read_account_credentials", flaky):
+            adopted = s._adopt_session_credential("3", C[0], C[1])
+
+        stored = s._read_account_credentials("3", C[0])
+        assert adopted is None
+        assert json.loads(stored)["claudeAiOauth"]["refreshToken"] == "rt-old3", (
+            "DEFECT: an adoption whose tier-keep read failed wrote the profile")
+        assert self._tier(stored) == self.ENT
