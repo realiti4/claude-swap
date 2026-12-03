@@ -10,6 +10,7 @@ from unittest.mock import patch
 import pytest
 
 from claude_swap import cli
+from claude_swap.switcher import ClaudeAccountSwitcher
 
 
 def _run(argv: list[str], capsys) -> tuple[int, str, str]:
@@ -41,6 +42,7 @@ class TestConfigList:
         assert code == 0
         for key in (
             "autoswitch.threshold",
+            "autoswitch.weeklyThreshold",
             "autoswitch.intervalSeconds",
             "autoswitch.cooldownSeconds",
             "autoswitch.hysteresisPct",
@@ -50,9 +52,15 @@ class TestConfigList:
             "autoswitch.model",
             "autoswitch.warmupFiveHour",
             "ui.theme",
+            "ui.orgTag",
+            "run.shareHistory",
+            "updates.check",
+            "usage.headerProbe",
+            "usage.fableProbe",
+            "usage.requestLog",
         ):
             assert key in out
-        assert out.count("(default)") == 10
+        assert out.count("(default)") == 17
 
     def test_set_key_not_marked_default(self, temp_home, capsys):
         _run(["set", "autoswitch.cooldownSeconds", "600"], capsys)
@@ -79,11 +87,74 @@ class TestConfigList:
         assert payload["schemaVersion"] == 1
         assert payload["path"].endswith("settings.json")
         by_key = {entry["key"]: entry for entry in payload["settings"]}
-        assert len(by_key) == 10
+        assert len(by_key) == 17
         assert by_key["autoswitch.threshold"]["value"] == 90.0
         assert by_key["autoswitch.threshold"]["isSet"] is False
+        # An unset weekly line reports null, not the threshold it falls back
+        # to: a JSON consumer must be able to see that the user never set one.
+        assert by_key["autoswitch.weeklyThreshold"]["value"] is None
+        assert by_key["autoswitch.weeklyThreshold"]["isSet"] is False
         assert by_key["autoswitch.includeApiKeyAccounts"]["value"] is False
         assert by_key["autoswitch.warmupFiveHour"]["value"] is False
+        assert by_key["updates.check"]["value"] is True
+        assert payload["unrecognized"] == []
+
+    def test_list_warns_about_keys_nothing_reads(self, temp_home, capsys):
+        path = _settings_file(capsys)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({
+            "schemaVersion": 1,
+            "autoswitch": {"threshold": 98.0, "hysteresisPCT": 5, "futureKnob": True},
+        }))
+        code, out, err = _run([], capsys)
+        assert code == 0
+        # The table is unchanged: the setting the typo was meant for still
+        # shows its default, and the warning is what explains why.
+        hysteresis_line = next(
+            ln for ln in out.splitlines() if "hysteresisPct" in ln
+        )
+        assert "(default)" in hysteresis_line
+        assert "hysteresisPCT" not in out
+        assert (
+            "settings.json: 'autoswitch.hysteresisPCT' is not a key this version "
+            "reads, so it has no effect; did you mean autoswitch.hysteresisPct?"
+        ) in err
+        assert (
+            "settings.json: 'autoswitch.futureKnob' is not a key this version "
+            "reads, so it has no effect"
+        ) in err
+        assert "did you mean autoswitch.futureKnob" not in err
+
+    def test_list_is_quiet_when_every_key_is_read(self, temp_home, capsys):
+        _run(["set", "autoswitch.threshold", "80"], capsys)
+        code, _, err = _run([], capsys)
+        assert code == 0
+        assert "settings.json" not in err
+
+    def test_json_list_names_keys_nothing_reads(self, temp_home, capsys):
+        path = _settings_file(capsys)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({
+            "autoSwitch": {"threshold": 70},
+            "autoswitch": {"cooldownSecond": 600, "futureKnob": True},
+        }))
+        code, out, err = _run(["--json"], capsys)
+        assert code == 0
+        # The payload carries them; a second copy on stderr would be noise.
+        assert "settings.json" not in err
+        payload = json.loads(out)
+        assert payload["unrecognized"] == [
+            {"key": "autoSwitch", "suggestion": "autoswitch"},
+            {
+                "key": "autoswitch.cooldownSecond",
+                "suggestion": "autoswitch.cooldownSeconds",
+            },
+            {"key": "autoswitch.futureKnob", "suggestion": None},
+        ]
+        # Reported beside the settings, never as one of them.
+        assert "autoswitch.cooldownSecond" not in {
+            entry["key"] for entry in payload["settings"]
+        }
 
 
 class TestConfigSetGet:
@@ -121,6 +192,17 @@ class TestConfigSetGet:
         raw = json.loads(_settings_file(capsys).read_text())
         assert raw["autoswitch"]["warmupFiveHour"] is True
 
+    def test_fable_probe_alone_says_it_needs_the_header_probe(
+        self, temp_home, capsys
+    ):
+        code, out, err = _run(["set", "usage.fableProbe", "true"], capsys)
+        assert code == 0
+        assert "usage.fableProbe = true" in out
+        assert "does nothing until usage.headerProbe is true" in err
+        code, _, err = _run(["set", "usage.headerProbe", "true"], capsys)
+        assert code == 0
+        assert err == ""
+
     def test_set_preserves_unknown_keys(self, temp_home, capsys):
         path = _settings_file(capsys)
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -157,7 +239,14 @@ class TestConfigValidation:
     def test_out_of_range_exits_1(self, temp_home, capsys):
         code, _, err = _run(["set", "autoswitch.threshold", "30"], capsys)
         assert code == 1
-        assert "between 50 and 99.9" in err
+        assert "between 40 and 99.9" in err
+        code, _, err = _run(["set", "autoswitch.threshold", "39.9"], capsys)
+        assert code == 1
+        assert "between 40 and 99.9" in err
+
+    def test_lower_bound_is_accepted(self, temp_home, capsys):
+        code, _, _ = _run(["set", "autoswitch.threshold", "40"], capsys)
+        assert code == 0
 
     def test_unknown_key_exits_1_and_lists_valid_keys(self, temp_home, capsys):
         code, _, err = _run(["set", "autoswitch.bogus", "1"], capsys)
@@ -232,6 +321,22 @@ class TestConfigUnset:
         raw = json.loads(_settings_file(capsys).read_text())
         assert "autoswitch" not in raw
 
+    def test_unset_with_an_overlay_reports_the_base_value(self, temp_home, capsys):
+        path = _settings_file(capsys)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"autoswitch": {"threshold": 80}}))
+        path.with_name("settings.local.json").write_text(
+            json.dumps({"autoswitch": {"threshold": 70}})
+        )
+        code, out, _ = _run(["unset", "autoswitch.threshold"], capsys)
+        assert code == 0
+        assert "80" in out and "default" not in out
+        assert _run(["get", "autoswitch.threshold"], capsys)[1].strip() == "80"
+        # Now only settings.json sets it: say so, not "not set".
+        code, _, err = _run(["unset", "autoswitch.threshold"], capsys)
+        assert code == 0
+        assert "set in settings.json" in err and "does not write" in err
+
     def test_unset_when_not_set_is_a_noop(self, temp_home, capsys):
         code, _, err = _run(["unset", "autoswitch.threshold"], capsys)
         assert code == 0
@@ -243,6 +348,23 @@ class TestConfigMisc:
         code, out, _ = _run(["path"], capsys)
         assert code == 0
         assert out.strip().endswith("settings.json")
+
+    def test_path_names_the_file_a_write_lands_in(self, temp_home, capsys):
+        path = _settings_file(capsys)
+        assert path.name == "settings.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.with_name("settings.local.json").write_text("{}")
+        assert _settings_file(capsys).name == "settings.local.json"
+        _, out, _ = _run(["--json"], capsys)
+        assert json.loads(out)["path"].endswith("settings.local.json")
+
+    def test_set_false_over_a_base_zero_reads_false(self, temp_home, capsys):
+        path = _settings_file(capsys)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"updates": {"check": 0}}))
+        path.with_name("settings.local.json").write_text("{}")
+        assert _run(["set", "updates.check", "false"], capsys)[0] == 0
+        assert _run(["get", "updates.check"], capsys)[1].strip() == "false"
 
     def test_config_help(self, temp_home, capsys):
         code, out, _ = _run(["--help"], capsys)
@@ -279,3 +401,72 @@ class TestConfigMisc:
             with pytest.raises(SystemExit):
                 cli.main()
         assert captured["settings"].threshold == 77.0
+
+
+class TestWeeklyThresholdConfig:
+    """`autoswitch.weeklyThreshold`: an optional float with the threshold's
+    bounds — loud on `set`, clearable with `unset`, null in JSON."""
+
+    def test_out_of_range_and_garbage_exit_1(self, temp_home, capsys):
+        code, _, err = _run(["set", "autoswitch.weeklyThreshold", "970"], capsys)
+        assert code == 1
+        assert "between 50 and 99.9" in err
+        code, _, err = _run(["set", "autoswitch.weeklyThreshold", "banana"], capsys)
+        assert code == 1
+        assert "expects a number" in err
+        # No number spells "unset"; the error names the command that does.
+        assert "cswap config unset autoswitch.weeklyThreshold" in err
+        assert not _settings_file(capsys).exists()
+
+    def test_set_get_unset_round_trip(self, temp_home, capsys):
+        code, _, _ = _run(["set", "autoswitch.weeklyThreshold", "97"], capsys)
+        assert code == 0
+        code, out, _ = _run(["get", "autoswitch.weeklyThreshold"], capsys)
+        assert code == 0 and "97" in out
+        code, out, _ = _run(["get", "--json", "autoswitch.weeklyThreshold"], capsys)
+        assert json.loads(out)["value"] == 97.0
+        code, out, _ = _run(["unset", "autoswitch.weeklyThreshold"], capsys)
+        assert code == 0
+        assert "(none)" in out
+        code, out, _ = _run(["get", "--json", "autoswitch.weeklyThreshold"], capsys)
+        assert json.loads(out)["value"] is None
+
+    def test_auto_picks_up_configured_weekly_threshold(self, temp_home, capsys):
+        """End-to-end: the configured weekly line reaches the engine's settings
+        object, alongside the threshold."""
+        _run(["set", "autoswitch.threshold", "85"], capsys)
+        _run(["set", "autoswitch.weeklyThreshold", "97"], capsys)
+
+        captured = {}
+
+        class FakeEngine:
+            def __init__(self, switcher, settings, on_event, *, dry_run=False,
+                         state_path=None, clock=None):
+                captured["settings"] = settings
+
+            def tick(self):
+                from claude_swap.autoswitch import TickOutcome
+
+                return TickOutcome.NO_ACTION
+
+        with patch("claude_swap.autoswitch.AutoSwitchEngine", FakeEngine), \
+             patch("os.geteuid", return_value=1000, create=True), \
+             patch.object(sys, "argv", ["claude-swap", "auto", "--once"]):
+            with pytest.raises(SystemExit):
+                cli.main()
+        assert captured["settings"].threshold == 85.0
+        assert captured["settings"].weekly_threshold == 97.0
+
+
+class TestSettingsCache:
+    def test_cached_policy_sees_an_overlay_created_later(self, temp_home):
+        """The cached poll policy and usage settings key on both files."""
+        sw = ClaudeAccountSwitcher()
+        sw._setup_directories()
+        assert sw._poll_policy_inputs()[0] == 90.0
+        assert sw._usage_settings().header_probe is False
+        sw.backup_dir.joinpath("settings.local.json").write_text(
+            json.dumps({"autoswitch": {"threshold": 70}, "usage": {"headerProbe": True}})
+        )
+        assert sw._poll_policy_inputs()[0] == 70.0
+        assert sw._usage_settings().header_probe is True

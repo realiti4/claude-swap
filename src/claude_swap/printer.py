@@ -43,6 +43,11 @@ def set_theme(name: str) -> None:
     _theme = name if name in _PALETTES else "dark"
 
 
+def current_theme() -> str:
+    """The CLI palette in use: ``"dark"`` or ``"light"``."""
+    return _theme
+
+
 def _pal(key: str) -> str:
     return _PALETTES[_theme][key]
 
@@ -97,6 +102,21 @@ def _detect_color_support() -> bool:
     if os.environ.get("TERM", "") == "dumb":
         return False
     return True
+
+
+def stdout_is_terminal() -> bool:
+    """Whether stdout is a terminal: the condition for the bar layout of
+    ``cswap list`` and ``cswap status`` (``list_view``).
+
+    Not ``colors_enabled()``: ``FORCE_COLOR`` and ``force_color`` turn colour
+    on for output that is piped or captured, and that output keeps the plain
+    layout.
+    """
+    isatty = getattr(sys.stdout, "isatty", None)
+    try:
+        return bool(isatty and isatty())
+    except (ValueError, OSError):
+        return False
 
 
 def colors_enabled() -> bool:
@@ -173,9 +193,14 @@ def error(msg: str) -> None:
     print(_style(msg, _pal("red")), file=sys.stderr)
 
 
-def warning(msg: str) -> None:
-    """Print a warning message (yellow)."""
-    print(_style(msg, _pal("yellow")))
+def warning(msg: str, *, file=None) -> None:
+    """Print a warning message (yellow).
+
+    ``file`` routes it elsewhere than stdout — stderr for anything a
+    long-running process emits, since stderr stays line-buffered when it is
+    redirected to a file and stdout does not.
+    """
+    print(_style(msg, _pal("yellow")), file=file)
 
 
 # --- Display helpers for process detection ---

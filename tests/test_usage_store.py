@@ -1103,6 +1103,20 @@ class TestSentinels:
         assert entry.sentinel is None  # never persisted
         assert entry.last_good == USAGE
 
+    def test_refused_credential_stamp_rides_a_sentinel(self, store):
+        """The one thing a sentinel persists: which access token a live
+        session's fetch was refused with. Kept across plain sentinels,
+        cleared by a success."""
+        store.record(
+            {"1": FetchRecord(sentinel="token expired", rejected_fp="sha256-at:abc")},
+            IDENT,
+        )
+        assert store.entries(IDENT)["1"].rejected_fingerprint == "sha256-at:abc"
+        store.record({"1": FetchRecord(sentinel="token expired")}, IDENT)
+        assert store.entries(IDENT)["1"].rejected_fingerprint == "sha256-at:abc"
+        store.record({"1": FetchRecord(usage=USAGE)}, IDENT)
+        assert store.entries(IDENT)["1"].rejected_fingerprint is None
+
     def test_overlay_wins_decisions_but_not_display(self, store):
         store.record({"1": FetchRecord(usage=USAGE)}, IDENT)
         entry = with_sentinel(store.entries(IDENT)["1"], "token expired")
@@ -1141,7 +1155,7 @@ class TestPollPlan:
 
 
 class TestDueCandidate:
-    """Candidate selection shared by the auto engine and the TUI watch view."""
+    """The auto engine's one-alternate-per-tick candidate pick."""
 
     NOW = 1_000_000.0
 
@@ -1224,6 +1238,32 @@ class TestDueCandidate:
         # the impossible deadline shape rather than stale policy semantics.
         assert due_candidate(["2"], entries, self.NOW) == "2"
 
+    def test_attempted_but_unmeasured_slot_yields_to_an_older_due_row(self):
+        """A fetch-path sentinel (a live session's expired or refused
+        credential) records no measurement, plan or backoff. Keyed on
+        fetchedAt alone it stayed the stalest due row every tick and the
+        other alternates were never polled; the pick keys on the attempt
+        stamp reserve() writes, so a no-op pick rotates to the back."""
+        entries = {
+            "2": UsageEntry(fetched_at=self.NOW - 400, last_attempt_at=self.NOW - 400),
+            "3": UsageEntry(last_attempt_at=self.NOW - 60),  # picked last tick, no data
+        }
+        assert due_candidate(["2", "3"], entries, self.NOW) == "2"
+        # ...and comes back around once nothing was touched more recently,
+        # so a rotated credential is noticed on the next idle tick.
+        entries["2"] = UsageEntry(fetched_at=self.NOW - 30, last_attempt_at=self.NOW - 30)
+        assert due_candidate(["2", "3"], entries, self.NOW) == "3"
+
+    def test_adopted_reading_counts_as_a_touch(self):
+        """``UsageStore.adopt`` moves fetchedAt without an attempt: the later
+        of the two stamps is the touch, so a freshly adopted row is not the
+        least recent."""
+        entries = {
+            "2": UsageEntry(fetched_at=self.NOW - 30, last_attempt_at=self.NOW - 900),
+            "3": UsageEntry(fetched_at=self.NOW - 600, last_attempt_at=self.NOW - 600),
+        }
+        assert due_candidate(["2", "3"], entries, self.NOW) == "3"
+
     def test_none_when_no_candidates(self):
         assert due_candidate([], {}, self.NOW) is None
 
@@ -1279,6 +1319,62 @@ class TestDeadTokenQuarantine:
         assert not entry.token_dead()
         assert entry.last_error is None
         assert entry.backoff_until is None
+
+    OUTCOME = {"1": FetchRecord(error="http-429", retry_after_s=900.0)}
+
+    def _struck_and_leased(self, store, clock) -> dict[str, str]:
+        store.record({"1": FetchRecord(error="invalid_grant")}, IDENT)
+        clock.advance(TRUST_MAX_AGE_S)
+        return store.reserve(["1"], IDENT, respect_plans=False, struck_ok={"1"})
+
+    def test_a_lease_holders_clear_keeps_its_lease(self, store, clock):
+        claims = self._struck_and_leased(store, clock)
+        assert store.clear_dead_token(["1"], IDENT, claims=claims) == {"1"}
+        assert not store.entries(IDENT)["1"].token_dead()
+        # Its outcome lands, and the backoff is the row's own.
+        assert store.record(self.OUTCOME, IDENT, claims) == {"1"}
+        entry = store.entries(IDENT)["1"]
+        assert entry.last_error == "http-429"
+        assert entry.consecutive_failures == 1
+        assert entry.backoff_until >= clock.now + 900
+
+    def test_a_collector_without_the_lease_leaves_a_leased_row_alone(
+        self, store, clock
+    ):
+        claims = self._struck_and_leased(store, clock)
+        assert store.clear_dead_token(["1"], IDENT, claims={}) == set()
+        assert store.clear_dead_token(["1"], IDENT, claims={"1": "not-mine"}) == set()
+        assert store.entries(IDENT)["1"].token_dead()
+        assert store.record(self.OUTCOME, IDENT, claims) == {"1"}
+        # The lease ended with that record: now the stale strike may go.
+        assert store.clear_dead_token(["1"], IDENT, claims={}) == {"1"}
+        assert not store.entries(IDENT)["1"].token_dead()
+
+    def test_a_collector_arriving_after_the_strike_is_gone_clears_nothing(
+        self, store, clock
+    ):
+        claims = self._struck_and_leased(store, clock)
+        store.clear_dead_token(["1"], IDENT, claims=claims)
+        store.record(self.OUTCOME, IDENT, claims)
+        deadline = store.entries(IDENT)["1"].backoff_until
+        # A collector that saw the strike before all of that takes the lock
+        # only now: the lease has ended, and the 429's deadline is on the row.
+        assert store.clear_dead_token(["1"], IDENT, claims={}) == set()
+        entry = store.entries(IDENT)["1"]
+        assert entry.last_error == "http-429"
+        assert entry.backoff_until == deadline
+
+    def test_a_lease_nobody_finished_stops_holding_the_row_when_it_expires(
+        self, store, clock
+    ):
+        self._struck_and_leased(store, clock)
+        clock.advance(CLAIM_TTL_S + 1)
+        assert store.clear_dead_token(["1"], IDENT, claims={}) == {"1"}
+
+    def test_a_clear_without_claims_takes_the_lease_with_it(self, store, clock):
+        claims = self._struck_and_leased(store, clock)
+        assert store.clear_dead_token(["1"], IDENT) == {"1"}
+        assert store.record(self.OUTCOME, IDENT, claims) == set()
 
 
 class TestReserve:
@@ -1357,6 +1453,33 @@ class TestReserve:
         clock.advance(TRUST_MAX_AGE_S)  # backoff long gone; quarantine stays
         assert store.reserve(["1"], IDENT, respect_plans=True) == {}
         assert store.reserve(["1"], IDENT, respect_plans=False) == {}
+
+    def test_struck_ok_lifts_the_dead_token_gate_for_the_named_slot_only(
+        self, store, clock
+    ):
+        store.record(
+            {
+                "1": FetchRecord(error="invalid_grant"),
+                "2": FetchRecord(error="invalid_grant"),
+            },
+            IDENT,
+        )
+        clock.advance(TRUST_MAX_AGE_S)
+        won = store.reserve(["1", "2"], IDENT, respect_plans=True, struck_ok={"1"})
+        assert set(won) == {"1"}
+        # Winning the claim clears nothing: the outcome decides the strike.
+        assert store.entries(IDENT)["1"].token_dead()
+
+    def test_struck_ok_still_waits_out_backoff_and_a_live_claim(self, store, clock):
+        store.record({"1": FetchRecord(error="invalid_grant")}, IDENT)
+        clock.advance(BACKOFF_BASE_S - 1)
+        assert store.reserve(["1"], IDENT, respect_plans=False, struck_ok={"1"}) == {}
+        clock.advance(2)
+        assert set(
+            store.reserve(["1"], IDENT, respect_plans=False, struck_ok={"1"})
+        ) == {"1"}
+        # A second collector meets the first one's lease.
+        assert store.reserve(["1"], IDENT, respect_plans=False, struck_ok={"1"}) == {}
 
     def test_unknown_row_and_identity_mismatch_win(self, store, clock):
         assert set(store.reserve(["1"], IDENT, respect_plans=True)) == {"1"}
@@ -1682,3 +1805,225 @@ class TestStruckFingerprintHygiene:
         )
         store.clear_dead_token(["1"], ident)
         assert store.entries(ident)["1"].struck_fingerprint is None
+
+
+class TestAdopt:
+    """Readings another machine took for the same account (``import-usage``)."""
+
+    def test_reading_is_backdated_by_its_age(self, store, clock):
+        assert store.adopt({"1": (USAGE, 40.0)}, IDENT) == {"1"}
+        entry = store.entries(IDENT)["1"]
+        assert entry.last_good == USAGE
+        assert entry.fetched_at == clock.now - 40.0
+        assert entry.age_s == 40.0
+
+    def test_never_downgrades_a_newer_local_reading(self, store, clock):
+        local = {"five_hour": {"pct": 60.0}}
+        store.record({"1": FetchRecord(usage=local)}, IDENT)
+        clock.advance(10)
+        # Measured 30s ago elsewhere: older than this machine's own fetch.
+        assert store.adopt({"1": (USAGE, 30.0)}, IDENT) == set()
+        assert store.entries(IDENT)["1"].last_good == local
+
+    def test_fetch_state_is_left_alone(self, store, clock):
+        # Failures, backoff and the 429 marker describe this machine's own
+        # requests; a reading from elsewhere is no evidence about them.
+        store.record(
+            {"1": FetchRecord(error="http-429", retry_after_s=0.0)}, IDENT
+        )
+        before = store.entries(IDENT)["1"]
+        store.adopt({"1": (USAGE, 0.0)}, IDENT)
+        after = store.entries(IDENT)["1"]
+        assert after.last_good == USAGE
+        assert after.consecutive_failures == before.consecutive_failures == 1
+        assert after.last_error == "http-429"
+        assert after.backoff_until == before.backoff_until
+        assert after.last_429_at == before.last_429_at
+
+    def test_hold_keeps_every_mode_off_until_it_lapses(self, store, clock):
+        store.adopt({"1": (USAGE, 0.0)}, IDENT, hold_s=600.0)
+        clock.advance(SERVE_TTL_S + 1)  # stale: every mode would fetch now
+        assert store.reserve(["1"], IDENT, respect_plans=True) == {}
+        assert store.reserve(["1"], IDENT, respect_plans=False) == {}
+        assert store.reserve(
+            ["1"], IDENT, respect_plans=False, repair_overslept=True
+        ) == {}
+        clock.advance(600.0)  # nobody renewed it
+        assert set(store.reserve(["1"], IDENT, respect_plans=True)) == {"1"}
+
+    def test_held_reading_stays_decision_trusted(self, store, clock):
+        store.adopt({"1": (USAGE, 0.0)}, IDENT, hold_s=900.0)
+        clock.advance(STALE_OK_S + 1)
+        entry = store.entries(IDENT)["1"]
+        assert entry.held(clock.now)
+        assert entry.decision_value() == USAGE
+        clock.advance(900.0)
+        assert store.entries(IDENT)["1"].decision_value() is None
+
+    def test_hold_never_outlives_the_trust_ceiling(self, store, clock):
+        # A reading already 3000s old may be trusted for 600s more, so a 3600s
+        # hold is cut to that: a slot never sits unfetched on data too old to
+        # act on.
+        store.adopt({"1": (USAGE, 3000.0)}, IDENT, hold_s=3600.0)
+        entry = store.entries(IDENT)["1"]
+        assert entry.held_until == pytest.approx(entry.fetched_at + TRUST_MAX_AGE_S)
+        clock.advance(TRUST_MAX_AGE_S - 3000.0)
+        assert set(store.reserve(["1"], IDENT, respect_plans=True)) == {"1"}
+
+    def test_latest_hold_wins(self, store, clock):
+        store.adopt({"1": (USAGE, 0.0)}, IDENT, hold_s=900.0)
+        store.adopt({"1": (USAGE, 0.0)}, IDENT, hold_s=60.0)
+        assert store.entries(IDENT)["1"].held_until == clock.now + 60.0
+
+    @staticmethod
+    def _rejected_reading(
+        clock, deadline_in: float, retry_after_s: float | None = 3600.0
+    ) -> dict:
+        """A setup-token header-probe reading refused for quota (see
+        ``oauth.request_usage_via_probe``), its ``resets_at`` stamp
+        ``deadline_in`` seconds from this clock's now. With a Retry-After
+        that stamp is the server's deadline; without one it is the quota
+        reset copied from the unified headers."""
+        from datetime import datetime, timezone
+
+        resets_at = datetime.fromtimestamp(
+            clock.now + deadline_in, tz=timezone.utc
+        ).isoformat()
+        return {
+            **USAGE,
+            "rejected": {"retry_after_s": retry_after_s, "resets_at": resets_at},
+            "source": oauth.USAGE_SOURCE_HEADERS,
+        }
+
+    def test_rejection_deadline_carries_over_as_backoff(self, store, clock):
+        """A refused probe's deadline binds every machine: an adopted
+        reading's absolute ``resets_at`` becomes this store's backoff, so no
+        collector probes before it ends. The Retry-After (3600s) was
+        relative to the other machine's fetch, so it is not re-added."""
+        reading = self._rejected_reading(clock, 1800.0)
+        assert store.adopt({"1": (reading, 1800.0)}, IDENT) == {"1"}
+        entry = store.entries(IDENT)["1"]
+        assert entry.backoff_until == pytest.approx(clock.now + 1800.0)
+        assert entry.last_error is None and entry.consecutive_failures == 0
+        clock.advance(SERVE_TTL_S + 1)  # stale: every mode would fetch now
+        assert store.reserve(["1"], IDENT, respect_plans=False) == {}
+        assert store.reserve(["1"], IDENT, respect_plans=True) == {}
+        clock.advance(1800.0)
+        assert set(store.reserve(["1"], IDENT, respect_plans=False)) == {"1"}
+
+    def test_rejection_without_retry_after_installs_no_backoff(self, store, clock):
+        """No Retry-After means ``resets_at`` is the quota reset, not a
+        deadline: like the local path (``record``), adoption leaves the row
+        on bounded polling so an early quota grant is still observed."""
+        reading = self._rejected_reading(clock, 1800.0, retry_after_s=None)
+        assert store.adopt({"1": (reading, 0.0)}, IDENT) == {"1"}
+        assert store.entries(IDENT)["1"].backoff_until is None
+        # The same reading recorded locally installs none either.
+        store.record({"2": FetchRecord(usage=reading)}, IDENT)
+        assert store.entries(IDENT)["2"].backoff_until is None
+
+    def test_past_or_unadopted_rejection_leaves_backoff_alone(self, store, clock):
+        # A deadline already behind us is no reason to wait.
+        store.adopt({"1": (self._rejected_reading(clock, -10.0), 0.0)}, IDENT)
+        assert store.entries(IDENT)["1"].backoff_until is None
+        # A reading older than this machine's own is not adopted, deadline
+        # included.
+        store.record({"2": FetchRecord(usage=USAGE)}, IDENT)
+        clock.advance(10)
+        assert store.adopt({"2": (self._rejected_reading(clock, 1800.0), 30.0)}, IDENT) == set()
+        assert store.entries(IDENT)["2"].backoff_until is None
+
+    def test_rejection_deadline_never_shortens_and_is_capped(self, store, clock):
+        # This machine's own 429 already parks the row past the deadline.
+        store.record(
+            {"1": FetchRecord(error="http-429", retry_after_s=4000.0)}, IDENT
+        )
+        parked = store.entries(IDENT)["1"].backoff_until
+        assert parked > clock.now + 1800.0
+        store.adopt({"1": (self._rejected_reading(clock, 1800.0), 0.0)}, IDENT)
+        assert store.entries(IDENT)["1"].backoff_until == parked
+        # An absurd deadline is bounded like a 429's ask.
+        store.adopt({"2": (self._rejected_reading(clock, 10 * 86400.0), 0.0)}, IDENT)
+        assert store.entries(IDENT)["2"].backoff_until == pytest.approx(
+            clock.now + usage_store.RETRY_AFTER_FLOOR_CAP_S
+        )
+
+    def _usage_resetting_in(self, clock, five_hour_s, scoped_s=None):
+        from datetime import datetime, timezone
+
+        def iso(ahead):
+            return (
+                datetime.fromtimestamp(clock.now + ahead, tz=timezone.utc)
+                .isoformat()
+                .replace("+00:00", "Z")
+            )
+
+        usage = {
+            "five_hour": {"pct": 25.0, "resets_at": iso(five_hour_s)},
+            "seven_day": {"pct": 10.0, "resets_at": iso(86_400.0)},
+        }
+        if scoped_s is not None:
+            usage["scoped"] = [{"name": "Fable", "pct": 5.0, "resets_at": iso(scoped_s)}]
+        return usage
+
+    def test_hold_stops_at_the_readings_earliest_reset(self, store, clock):
+        # Once a window rolls over, the held reading no longer describes it:
+        # the hold must not keep this machine from reading the new window.
+        usage = self._usage_resetting_in(clock, 300.0)
+        store.adopt({"1": (usage, 0.0)}, IDENT, hold_s=900.0)
+        assert store.entries(IDENT)["1"].held_until == pytest.approx(clock.now + 300.0)
+        clock.advance(300.0)
+        assert set(store.reserve(["1"], IDENT, respect_plans=True)) == {"1"}
+
+    def test_a_scoped_windows_reset_caps_the_hold_too(self, store, clock):
+        # A scoped window counts whichever models this machine watches.
+        usage = self._usage_resetting_in(clock, 3000.0, scoped_s=120.0)
+        store.adopt({"1": (usage, 0.0)}, IDENT, hold_s=900.0)
+        assert store.entries(IDENT)["1"].held_until == pytest.approx(clock.now + 120.0)
+
+    def test_the_cap_comes_from_the_reading_kept(self, store, clock):
+        # This machine's own reading is newer, so it is the one kept, and its
+        # reset is the one the hold must not outrun.
+        store.record({"1": FetchRecord(usage=self._usage_resetting_in(clock, 120.0))}, IDENT)
+        imported = self._usage_resetting_in(clock, 3000.0)
+        assert store.adopt({"1": (imported, 30.0)}, IDENT, hold_s=900.0) == set()
+        assert store.entries(IDENT)["1"].held_until == pytest.approx(clock.now + 120.0)
+
+    def test_a_reading_from_before_a_reset_is_not_held(self, store, clock):
+        usage = self._usage_resetting_in(clock, -60.0)
+        assert store.adopt({"1": (usage, 600.0)}, IDENT, hold_s=900.0) == {"1"}
+        assert store.entries(IDENT)["1"].held_until is None
+
+    def test_zero_hold_lifts_an_existing_hold(self, store, clock):
+        store.adopt({"1": (USAGE, 0.0)}, IDENT, hold_s=900.0)
+        store.adopt({"1": (USAGE, 0.0)}, IDENT, hold_s=0.0)
+        assert store.entries(IDENT)["1"].held_until is None
+        clock.advance(SERVE_TTL_S + 1)
+        assert set(store.reserve(["1"], IDENT, respect_plans=True)) == {"1"}
+
+    def test_no_hold_leaves_an_existing_hold_alone(self, store, clock):
+        store.adopt({"1": (USAGE, 0.0)}, IDENT, hold_s=900.0)
+        store.adopt({"1": (USAGE, 0.0)}, IDENT)
+        assert store.entries(IDENT)["1"].held_until == clock.now + 900.0
+
+    def test_due_candidate_skips_a_held_slot(self, store, clock):
+        store.adopt({"1": (USAGE, 0.0), "2": (USAGE, 0.0)}, IDENT, hold_s=600.0)
+        plan = (clock.now + 60.0, 60.0)
+        store.set_poll_plan({"1": plan, "2": plan}, IDENT)
+        clock.advance(61)  # both plans due
+        assert due_candidate(["1", "2"], store.entries(IDENT), clock.now) is None
+
+    def test_a_claimed_fetch_still_records(self, store, clock):
+        # A local collector already won the fetch when the reading arrives:
+        # its lease is untouched, and its own newer result lands normally.
+        claims = store.reserve(["1"], IDENT, respect_plans=True)
+        store.adopt({"1": (USAGE, 5.0)}, IDENT, hold_s=600.0)
+        local = {"five_hour": {"pct": 61.0}}
+        assert store.record({"1": FetchRecord(usage=local)}, IDENT, claims) == {"1"}
+        assert store.entries(IDENT)["1"].last_good == local
+
+    def test_row_of_another_account_is_replaced(self, store):
+        store.record({"2": FetchRecord(usage=USAGE)}, {"2": ("old@x.com", "")})
+        store.adopt({"2": (USAGE, 0.0)}, IDENT)
+        row = json.loads(store.path.read_text(encoding="utf-8"))["accounts"]["2"]
+        assert (row["email"], row["organizationUuid"]) == IDENT["2"]

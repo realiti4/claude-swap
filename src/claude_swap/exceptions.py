@@ -55,6 +55,12 @@ class WarmupError(ClaudeSwitchError):
     pass
 
 
+class SignInError(ClaudeSwitchError):
+    """A sign-in run through Claude Code did not produce a usable login."""
+
+    pass
+
+
 class LockError(ClaudeSwitchError):
     """Error acquiring lock."""
 
