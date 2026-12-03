@@ -621,6 +621,7 @@ def fill_missing_tier(credentials: str) -> str:
         profile = fetch_oauth_profile(blob["accessToken"]) or {}
         if "subscriptionType" not in profile:
             return credentials
+        blob.pop("rateLimitTier", None)  # the old tier is not this profile's
         blob.update({k: profile[k] for k in ("subscriptionType", "rateLimitTier") if k in profile})
         # No verifiedAt: CC's own sign_in writer stores none and its save helpers drop it.
         blob["subscriptionTypeSource"] = "sign_in"

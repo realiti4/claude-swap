@@ -668,8 +668,15 @@ class TestTryRefreshOAuthCredentials:
              "organization_type": "claude_enterprise", "rate_limit_tier": "default_claude_zero"}},
          {"subscriptionType": "enterprise", "rateLimitTier": "default_claude_zero",
           "subscriptionTypeSource": "sign_in"}),
+        # A profile that names the type and no tier must not leave the pinned
+        # account's tier under the slot's own stamp.
+        ({"subscriptionType": "max", "rateLimitTier": "default_claude_max_20x",
+          "subscriptionTypeSource": "profile"},
+         {"account": {"uuid": "u"}, "organization": {"organization_type": "claude_enterprise"}},
+         {"subscriptionType": "enterprise", "rateLimitTier": None,
+          "subscriptionTypeSource": "sign_in"}),
     ], ids=["max", "unmapped-type", "network", "unsourced-pro", "pro-without-tier",
-            "profile-written-max"])
+            "profile-written-max", "profile-without-tier"])
     def test_fill_missing_tier_from_the_profile(self, extra, profile, filled):
         resp = MagicMock()
         resp.read.return_value = json.dumps(profile).encode() if isinstance(profile, dict) else b""
@@ -688,7 +695,7 @@ class TestTryRefreshOAuthCredentials:
         assert blob["refreshToken"] == "old-refresh"
         keys = ("subscriptionType", "rateLimitTier", "subscriptionTypeSource")
         if filled:
-            assert {k: blob[k] for k in keys} == filled
+            assert {k: blob.get(k) for k in keys} == filled
             # CC's own sign_in writer stores no verifiedAt, and its save helpers drop it
             # from a sign_in blob: a written one would be ignored and then stripped.
             assert "subscriptionTypeVerifiedAt" not in blob

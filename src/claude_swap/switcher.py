@@ -7647,6 +7647,9 @@ class ClaudeAccountSwitcher:
                     )
             raise
 
+        # Past the locks and the persist: a successor, a restore and an adopted
+        # rotation all copy the tier Claude Code saved under a pin.
+        self._fill_login_tier(account_num, email, working)
         outcome = oauth.try_fetch_usage_for_account(
             account_num, email, working, is_active=True,
             **self._probe_options(last_usage),
@@ -13339,7 +13342,7 @@ class ClaudeAccountSwitcher:
                         )
                 raise
 
-        if kind in ("own-family", "own-rotated", "unresolved"):
+        if kind in ("own-family", "own-rotated", "own-bytes", "unresolved"):
             self._fill_login_tier(current_account, current_email, original_creds)
 
         # Lock released. Safe to do network I/O and let persist callbacks

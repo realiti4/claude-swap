@@ -12342,6 +12342,102 @@ class TestProvenanceGuard:
                 blob["rateLimitTier"], blob["subscriptionTypeSource"]) == (
             "sk-fresh-1", "enterprise", "default_claude_zero", "sign_in")
 
+    def test_backup_the_slot_already_holds_of_a_tier_claude_code_wrote_is_filled(
+        self, temp_home, mock_claude_config, sample_sequence_data,
+    ):
+        """The slot's backup and the live login are the same bytes, both
+        carrying the tier Claude Code saved under a pin (source "profile"):
+        the switch-away skips the write, and still fills the slot's own tier."""
+        switcher, creds_store, configs_store = self._setup_two_accounts(
+            temp_home, sample_sequence_data,
+        )
+        same = json.dumps({"claudeAiOauth": {
+            "accessToken": "sk-1", "refreshToken": "rt-1",
+            "subscriptionType": "max", "rateLimitTier": "default_claude_max_20x",
+            "subscriptionTypeSource": "profile",
+        }})
+        creds_store[("1", "test@example.com")] = same
+        patches = self._install_store_patches(
+            switcher, creds_store, configs_store, {"creds": same},
+        )
+        own = {"uuid": "uuid-1", "subscriptionType": "enterprise",
+               "rateLimitTier": "default_claude_zero"}
+        try:
+            with patch("claude_swap.oauth.fetch_oauth_profile", return_value=own):
+                with patch.object(switcher, "list_accounts"):
+                    switcher._perform_switch("2")
+        finally:
+            for p in patches:
+                p.stop()
+        blob = json.loads(creds_store[("1", "test@example.com")])["claudeAiOauth"]
+        assert (blob["accessToken"], blob["subscriptionType"],
+                blob["rateLimitTier"], blob["subscriptionTypeSource"]) == (
+            "sk-1", "enterprise", "default_claude_zero", "sign_in")
+
+    def test_a_seat_tier_survives_switch_to_active_refresh_and_switch_away(
+        self, temp_home, mock_claude_config, sample_sequence_data,
+    ):
+        """Switch to slot 2, whose backup carries its seat tier; Claude Code's
+        login under a pin then holds the pinned account's tier (source
+        "profile"); the active refresh carries it forward. The backup is the
+        slot's own tier right after the refresh and after the switch-away."""
+        switcher, creds_store, configs_store = self._setup_two_accounts(
+            temp_home, sample_sequence_data,
+        )
+        creds_store[("1", "test@example.com")] = self._A1_BACKUP
+        seat = {"subscriptionType": "enterprise",
+                "rateLimitTier": "default_claude_zero"}
+        creds_store[("2", "account2@example.com")] = json.dumps({"claudeAiOauth": {
+            "accessToken": "sk-2", "refreshToken": "rt-2",
+            "expiresAt": 9_999_999_999_000, **seat,
+            "subscriptionTypeSource": "sign_in",
+        }})
+        live_state = {"creds": self._A1_BACKUP}
+        patches = self._install_store_patches(
+            switcher, creds_store, configs_store, live_state,
+        )
+        own = {"uuid": "uuid-2", "email": "account2@example.com",
+               "organizationUuid": None, **seat}
+
+        def refresh(credentials, **_kw):
+            # oauth.try_refresh_oauth_credentials keeps every field it does not rotate.
+            data = json.loads(credentials)
+            data["claudeAiOauth"].update(
+                accessToken="sk-2-new", refreshToken="rt-2-new",
+                expiresAt=9_999_999_999_000)
+            return oauth.RefreshOutcome(json.dumps(data), None)
+
+        def slot_2_blob():
+            return json.loads(
+                creds_store[("2", "account2@example.com")])["claudeAiOauth"]
+
+        try:
+            with patch("claude_swap.oauth.fetch_oauth_profile", return_value=own), \
+                 patch.object(switcher, "list_accounts"), \
+                 patch("claude_swap.oauth.try_refresh_oauth_credentials",
+                       side_effect=refresh), \
+                 patch("claude_swap.oauth.try_fetch_usage_for_account",
+                       return_value=oauth.UsageOutcome({"five_hour": {"pct": 1}})):
+                switcher._perform_switch("2")
+                live_state["creds"] = json.dumps({"claudeAiOauth": {
+                    "accessToken": "sk-cc", "refreshToken": "rt-2", "expiresAt": 1000,
+                    "subscriptionType": "max",
+                    "rateLimitTier": "default_claude_max_20x",
+                    "subscriptionTypeSource": "profile",
+                }})
+                switcher._fetch_active_usage(
+                    "2", "account2@example.com", live_state["creds"])
+                refreshed = slot_2_blob()
+                switcher._perform_switch("1")
+        finally:
+            for p in patches:
+                p.stop()
+        keys = ("refreshToken", "subscriptionType", "rateLimitTier",
+                "subscriptionTypeSource")
+        want = ("rt-2-new", "enterprise", "default_claude_zero", "sign_in")
+        assert tuple(refreshed[k] for k in keys) == want
+        assert tuple(slot_2_blob()[k] for k in keys) == want
+
     def test_full_rotation_resolved_to_outgoing_slot_backs_up(
         self, temp_home, mock_claude_config, sample_sequence_data,
     ):
@@ -27864,3 +27960,7 @@ def test_login_adopt_rederives_the_tier_claude_code_wrote_under_a_pin(
     assert (blob["refreshToken"], blob["subscriptionType"],
             blob["rateLimitTier"], blob["subscriptionTypeSource"]) == (
         "rt-new", "enterprise", "default_claude_zero", "sign_in")
+    # The fill rewrites the tier of the same refresh token: not a new
+    # generation, so `.prev` still holds the one the adopt replaced.
+    prev = json.loads(s._store._read_previous_backup("1", "owner@example.com"))
+    assert prev["claudeAiOauth"]["refreshToken"] == "rt-old"

@@ -2501,7 +2501,10 @@ class CredentialStore:
                 "will exist for this write"
             )
             return
-        if not current or current == new_credentials:
+        # Same refresh token: a tier-only rewrite is not a new generation.
+        if not current or oauth.credential_fingerprint(
+            current
+        ) == oauth.credential_fingerprint(new_credentials):
             return
         try:
             if self._use_keychain():
