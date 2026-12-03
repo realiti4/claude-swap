@@ -11015,8 +11015,8 @@ class TestStashAndRetentionStore:
         switcher = self._switcher(temp_home)
         store = switcher._store
         email = "user@example.com"
-        b1 = self._oauth_creds(1000, "rt-b1")
-        b2 = self._oauth_creds(2000, "rt-b2")
+        b1 = self._oauth_creds(1000)
+        b2 = self._oauth_creds(2000)  # one lineage: b2 resyncs the slot b1 is mirrored into
 
         switcher._write_json(
             switcher.sequence_file,
