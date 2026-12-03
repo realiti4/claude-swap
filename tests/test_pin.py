@@ -13239,3 +13239,27 @@ class TestAPinKeepsTheTierItsAccountHas:
             seat if commit_fails else personal), "DEFECT: slot 1 lost its own login"
         assert s._read_account_credentials("2", email) == (
             personal if commit_fails else seat), "DEFECT: slot 2 lost its own login"
+
+    def test_an_adopted_session_credential_keeps_the_slots_seat_tier(
+        self, temp_home: pathlib.Path, monkeypatch,
+    ):
+        """A session's claude may hold another account's tier in its profile (a
+        pin answers its profile fetch with the pinned account's). Adopting the
+        profile's newer generation into the backup keeps the slot's own tier."""
+        from tests.test_login_account import C
+
+        s = self._host(temp_home, monkeypatch, self.MAX, pinned=False)
+        profile = json.loads(self._blob("session3", self.MAX))
+        profile["claudeAiOauth"]["expiresAt"] += 1000
+        session_dir = s._session_dir("3", C[0])
+        session_dir.mkdir(parents=True)
+        (session_dir / ".credentials.json").write_text(json.dumps(profile))
+        (session_dir / ".claude.json").write_text(json.dumps(
+            {"oauthAccount": {"emailAddress": C[0], "organizationUuid": C[1]}}))
+
+        assert s._adopt_session_credential("3", C[0], C[1]) is True
+        stored = s._read_account_credentials("3", C[0])
+        assert json.loads(stored)["claudeAiOauth"]["refreshToken"] == "rt-session3"
+        assert self._tier(stored) == self.ENT, (
+            "DEFECT: adopting a session profile wrote its tier over the slot's "
+            "own team or enterprise tier")

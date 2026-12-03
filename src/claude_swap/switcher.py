@@ -1348,6 +1348,19 @@ class ClaudeAccountSwitcher:
         accounts = (data or {}).get("accounts", {})
         return not isinstance(accounts, dict) or str(account_num) in accounts
 
+    def _keep_slot_tier(
+        self, account_num: str, previous: str, credentials: str
+    ) -> str:
+        """``credentials`` keeping the team or enterprise tier of ``previous``,
+        the slot's stored backup. The roster is asked only when that changes the
+        bytes, and a slot it does not list keeps nothing."""
+        from claude_swap import pin as _pin
+
+        carried = _pin.keep_slot_tier(previous, credentials)
+        if carried != credentials and self._roster_lists(account_num):
+            return carried
+        return credentials
+
     def _write_account_credentials(
         self, account_num: str, email: str, credentials: str,
         *, attributed: bool = False, keep_tier: bool = True,
@@ -1426,11 +1439,7 @@ class ClaudeAccountSwitcher:
             account_num, email
         )
         if keep_tier:
-            from claude_swap import pin as _pin
-
-            carried = _pin.keep_slot_tier(previous, credentials)
-            if carried != credentials and self._roster_lists(account_num):
-                credentials = carried
+            credentials = self._keep_slot_tier(account_num, previous, credentials)
         written = oauth.credential_fingerprint(credentials)
         keeps_refresh_token = (
             bool(previous)
@@ -4226,6 +4235,11 @@ class ClaudeAccountSwitcher:
             return False
         if read_session_identity(session_dir) is None:
             return None
+        # The profile's claude may hold another account's tier (a pin answers
+        # its profile fetch with the pinned account's): the slot keeps its own.
+        profile = self._keep_slot_tier(
+            account_num, self._read_account_credentials(account_num, email), profile
+        )
         # attributed=True: `profile` came from THIS slot's own session
         # directory (`_session_dir(account_num, email)`), never another
         # slot's — a rotation of this account's own lineage, not a
