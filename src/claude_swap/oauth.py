@@ -47,6 +47,13 @@ USAGE_PROBE_SYSTEM = "You are Claude Code, Anthropic's official CLI for Claude."
 # name and claim in ``_UNIFIED_SCOPED_WINDOWS``.
 USAGE_PROBE_SCOPED_MODELS = {"claude-fable-5-1": "7d_oi"}
 
+# How long the consume gate lets each step of a refresh request take. A grant
+# is single-use: once the request is out, giving up on a slow reply loses the
+# successor while the server retires the token cswap still holds. 30 s is what
+# Claude Code gives the same request (`30000` around the token POST, read in
+# the 2.1.333 binary).
+GATE_REFRESH_TIMEOUT_S = 30.0
+
 _logger = logging.getLogger("claude-swap")
 
 # Refresh failures that happen before any byte of the request is written: the
@@ -110,6 +117,27 @@ def access_token_fingerprint(credentials: str) -> str | None:
     if not isinstance(token, str) or not token:
         return None
     return "sha256-at:" + hashlib.sha256(token.encode()).hexdigest()
+
+
+def login_account_ids(credentials: str) -> tuple[str, str] | None:
+    """``(accountUuid, organizationUuid)`` a stored login carries, or ``None``
+    when it carries no account uuid.
+
+    Claude Code (read in 2.1.329 to 2.1.333) writes both into
+    ``claudeAiOauth`` at sign-in, from the profile of the account that signed
+    in, and a refresh copies them from the login it renews. So they say whose
+    login this is without asking the network, and they still say it once the
+    access token has expired. Seen on a login made under 2.1.333; the copy on
+    refresh is read, not seen. A login from before those versions has neither
+    until its next sign-in, and a setup token never has them. The
+    organisation is ``""`` when only the account is recorded.
+    """
+    data = extract_oauth_data(credentials)
+    account = data.get("accountUuid") if data else None
+    if not isinstance(account, str) or not account.strip():
+        return None
+    org = data.get("organizationUuid")
+    return account.strip(), org.strip() if isinstance(org, str) else ""
 
 
 def _refresh_token_expires_at_ms(credentials: str) -> float | None:
@@ -1430,13 +1458,10 @@ def fetch_usage(access_token: str) -> dict | None:
         return None
 
 
-# Refresh failures that will not resolve by retrying THIS pass, so the caller
-# must not fall through to the usage endpoint with the known-expired token.
-# `consume-busy` belongs here for a reason the other two make obvious only in
-# hindsight: the retry re-enters the same gate, finds it still held, and the
-# distinct kind arrives as generic "refresh-failed" — hiding it, and spending a
-# guaranteed 401 per pass to learn nothing. `live-login` is the gate declining
-# a grant the live login also holds; the retry would be declined the same way.
+# Refresh refusals that keep their own kind in the outcome instead of the
+# generic "refresh-failed": each has its own note (``ERROR_NOTES``) and none
+# is a verdict on the token. `consume-busy` is another gate holding the slot;
+# `live-login` is the gate declining a grant the live login also holds.
 _DETERMINISTIC_REFRESH_ERRORS = (
     "store-unmirrored", "invalid_client", "consume-busy", "stash-unreadable",
     "live-login",
@@ -1455,7 +1480,16 @@ def try_fetch_usage_for_account(
     last_usage: dict | None = None,
     request_log: bool = False,
 ) -> UsageOutcome:
-    """Fetch usage for an account, refreshing expired tokens for inactive accounts only.
+    """Fetch usage for an account, refreshing an inactive account's token
+    when the usage endpoint answers 401.
+
+    The usage request goes first even when the stored expiry has passed. A
+    refresh token is spent once it is sent, so it is not sent on a connection
+    that has just failed a cheaper request: a timeout or a network error here
+    ends the call with nothing spent, and the store's backoff paces the next
+    try. The endpoint answers 401 to an expired access token (issue #596's
+    log on cswap 1.1.0: ``Usage fetch failed for account 2: http-401`` for a
+    token past its expiry). One refresh attempt per call.
 
     Active accounts are never refreshed — Claude Code owns those credentials.
     ``refresh_via(account_num, email, snapshot)`` supersedes the direct POST
@@ -1489,47 +1523,6 @@ def try_fetch_usage_for_account(
 
     working_credentials = credentials
 
-    if (
-        not is_active
-        and oauth.get("refreshToken")
-        and is_oauth_token_expired(oauth.get("expiresAt"))
-    ):
-        if refresh_via is not None:
-            refresh = refresh_via(account_num, email, working_credentials)
-        else:
-            refresh = try_refresh_oauth_credentials(working_credentials)
-        if refresh.credentials:
-            working_credentials = refresh.credentials
-            if refresh_via is None:
-                _persist(persist_credentials, account_num, email, working_credentials)
-            oauth = extract_oauth_data(working_credentials) or oauth
-            access_token = oauth.get("accessToken") or access_token
-        elif refresh.error in ("invalid_grant", "no_refresh_token"):
-            # The refresh-token lineage is server-rejected (or structurally
-            # absent) — permanently dead. Don't hit the usage endpoint with
-            # a token we know is expired (that just adds a 401/429 to a lost
-            # cause): report the permanent failure distinctly so the store
-            # can quarantine the account. The strike binds to the bytes the
-            # gate actually POSTed (it may have substituted a fresher
-            # re-read for our snapshot) — fall back to the snapshot's
-            # fingerprint only for the direct-POST path.
-            return UsageOutcome(
-                None, error=refresh.error,
-                struck_fp=(
-                    refresh.consumed_fp
-                    or credential_fingerprint(working_credentials)
-                ),
-            )
-        elif refresh.error in _DETERMINISTIC_REFRESH_ERRORS:
-            # Deterministic refusals (M4 parity guard; a systemic client_id
-            # rejection; another process holding the consume gate): hitting the
-            # usage endpoint with the known-expired token would 401 every pass.
-            # Surface the distinct kind instead — ERROR_NOTES renders the
-            # remedy for each.
-            return UsageOutcome(None, error=refresh.error)
-        # A transient refresh failure falls through to try the (expired) token;
-        # the 401 path below retries the refresh.
-
     try:
         data = request_usage_data(access_token, request_log=request_log, slot=account_num)
         return UsageOutcome(build_usage_result(data))
@@ -1544,11 +1537,12 @@ def try_fetch_usage_for_account(
             _log_usage_failure(context, e, kind, retry_after)
             return UsageOutcome(None, error=kind, retry_after_s=retry_after)
 
-        # Retry once after refreshing on 401 (inactive accounts only). A
-        # server-rejected grant (invalid_grant) means this refresh-token lineage
-        # is permanently dead — surface it distinctly (not the generic
-        # "refresh-failed") so the store can quarantine instead of retrying a
-        # dead token forever.
+        # The server refused the access token and the request came back, so
+        # the network works: refresh once and ask again (inactive accounts
+        # only). A server-rejected grant (invalid_grant) means this
+        # refresh-token lineage is permanently dead — surface it distinctly
+        # (not the generic "refresh-failed") so the store can quarantine
+        # instead of retrying a dead token forever.
         if refresh_via is not None:
             refresh = refresh_via(account_num, email, working_credentials)
         else:
