@@ -12306,6 +12306,42 @@ class TestProvenanceGuard:
         assert creds_store[("1", "test@example.com")] == rotated
         assert op["warnings"] == []
 
+    def test_backup_of_a_tier_claude_code_wrote_keeps_the_slots_own_tier(
+        self, temp_home, mock_claude_config, sample_sequence_data,
+    ):
+        """The live login still holds the tier Claude Code saved under a pin
+        (source "profile"), on the slot's own lineage. The switch-away copies
+        those bytes into the slot, then fills the slot's own tier (T3674)."""
+        switcher, creds_store, configs_store = self._setup_two_accounts(
+            temp_home, sample_sequence_data,
+        )
+        creds_store[("1", "test@example.com")] = json.dumps({"claudeAiOauth": {
+            "accessToken": "sk-stored-1", "refreshToken": "rt-1",
+            "subscriptionType": "enterprise", "rateLimitTier": "default_claude_zero",
+            "subscriptionTypeSource": "sign_in",
+        }})
+        live_state = {"creds": json.dumps({"claudeAiOauth": {
+            "accessToken": "sk-fresh-1", "refreshToken": "rt-1",
+            "subscriptionType": "max", "rateLimitTier": "default_claude_max_20x",
+            "subscriptionTypeSource": "profile",
+        }})}
+        patches = self._install_store_patches(
+            switcher, creds_store, configs_store, live_state,
+        )
+        own = {"uuid": "uuid-1", "subscriptionType": "enterprise",
+               "rateLimitTier": "default_claude_zero"}
+        try:
+            with patch("claude_swap.oauth.fetch_oauth_profile", return_value=own):
+                with patch.object(switcher, "list_accounts"):
+                    switcher._perform_switch("2")
+        finally:
+            for p in patches:
+                p.stop()
+        blob = json.loads(creds_store[("1", "test@example.com")])["claudeAiOauth"]
+        assert (blob["accessToken"], blob["subscriptionType"],
+                blob["rateLimitTier"], blob["subscriptionTypeSource"]) == (
+            "sk-fresh-1", "enterprise", "default_claude_zero", "sign_in")
+
     def test_full_rotation_resolved_to_outgoing_slot_backs_up(
         self, temp_home, mock_claude_config, sample_sequence_data,
     ):
@@ -17918,6 +17954,58 @@ class TestConsumeGate:
 
         assert fetch.call_count == 1  # the race happened
         assert s._read_account_credentials("1", "test@example.com") == racer
+
+    @staticmethod
+    def _with_tier(creds: str, source: str) -> str:
+        """``creds`` carrying the pin account's tier as Claude Code's /login saved it."""
+        data = json.loads(creds)
+        data["claudeAiOauth"].update(
+            subscriptionType="max", rateLimitTier="default_claude_max_20x",
+            subscriptionTypeSource=source,
+        )
+        return json.dumps(data)
+
+    def test_gate_rederives_a_tier_claude_code_wrote_from_its_profile_fetch(
+        self, temp_home: Path, sample_sequence_data: dict
+    ):
+        """Under a pin Claude Code's /login saves the PINNED account's tier
+        (source "profile"). The refresh carries it forward, so the gate asks
+        the slot's own profile and the backup ends at its own tier (T3674)."""
+        s = self._switcher(sample_sequence_data)
+        s._write_account_credentials(
+            "1", "test@example.com", self._with_tier(self._OLD, "profile"))
+        own = {"uuid": "u", "subscriptionType": "enterprise",
+               "rateLimitTier": "default_claude_zero"}
+
+        with patch("claude_swap.oauth.try_refresh_oauth_credentials",
+                   return_value=oauth.RefreshOutcome(
+                       self._with_tier(self._NEW, "profile"), None)), \
+             patch("claude_swap.oauth.fetch_oauth_profile", return_value=own) as fetch:
+            s.consume_backup_grant("1", "test@example.com", self._OLD)
+
+        fetch.assert_called_once_with("sk-new")
+        blob = json.loads(
+            s._read_account_credentials("1", "test@example.com"))["claudeAiOauth"]
+        assert (blob["subscriptionType"], blob["rateLimitTier"],
+                blob["subscriptionTypeSource"]) == (
+            "enterprise", "default_claude_zero", "sign_in")
+        assert blob["refreshToken"] == "rt-new"
+
+    def test_gate_asks_no_profile_for_a_tier_cswap_stamped_itself(
+        self, temp_home: Path, sample_sequence_data: dict
+    ):
+        s = self._switcher(sample_sequence_data)
+        s._write_account_credentials(
+            "1", "test@example.com", self._with_tier(self._OLD, "sign_in"))
+        stamped = self._with_tier(self._NEW, "sign_in")
+
+        with patch("claude_swap.oauth.try_refresh_oauth_credentials",
+                   return_value=oauth.RefreshOutcome(stamped, None)), \
+             patch("claude_swap.oauth.fetch_oauth_profile") as fetch:
+            s.consume_backup_grant("1", "test@example.com", self._OLD)
+
+        fetch.assert_not_called()
+        assert s._read_account_credentials("1", "test@example.com") == stamped
 
     @staticmethod
     def _refresh_lines(caplog):
@@ -24169,6 +24257,47 @@ class TestALoginLandsInItsOwnSlot:
             "the roster's active pointer there"
         )
 
+    def test_a_resynced_login_takes_the_slots_own_tier_not_the_one_claude_code_saved(
+        self, temp_home: Path, mock_claude_config: Path,
+        sample_sequence_data: dict,
+    ):
+        """The slot's own newer login, saved by Claude Code under a pin with
+        the pinned account's tier (source "profile"): the resync stores it and
+        fills the slot's own tier past both locks (T3674)."""
+        accs = sample_sequence_data["accounts"]
+        accs["2"].update(email="b@example.com", uuid="u-2",
+                         organizationUuid="o-2")
+        sample_sequence_data["activeAccountNumber"] = 1
+        s = ClaudeAccountSwitcher()
+        s._setup_directories()
+        s._write_json(s.sequence_file, sample_sequence_data)
+        (temp_home / ".claude.json").write_text(json.dumps({
+            "oauthAccount": {
+                "emailAddress": "b@example.com", "accountUuid": "u-2",
+                "organizationUuid": "o-2",
+            },
+        }))
+        s._write_account_credentials("2", "b@example.com", json.dumps(
+            {"claudeAiOauth": {"accessToken": "sk-old", "refreshToken": "rt-old",
+                               "expiresAt": 99_999_999_999_999}}))
+        rotated = json.dumps({"claudeAiOauth": {
+            "accessToken": "sk-new", "refreshToken": "rt-new",
+            "expiresAt": 99_999_999_999_999,
+            "subscriptionType": "max", "rateLimitTier": "default_claude_max_20x",
+            "subscriptionTypeSource": "profile"}})
+        s._write_credentials(rotated)
+        with patch("claude_swap.oauth.fetch_oauth_profile",
+                   return_value={"uuid": "u-2", "email": "b@example.com",
+                                 "organizationUuid": "o-2",
+                                 "subscriptionType": "enterprise",
+                                 "rateLimitTier": "default_claude_zero"}):
+            s._resync_rotated_backup("2", "b@example.com", "o-2", rotated)
+        blob = json.loads(s._read_account_credentials(
+            "2", "b@example.com"))["claudeAiOauth"]
+        assert (blob["refreshToken"], blob["subscriptionType"],
+                blob["rateLimitTier"], blob["subscriptionTypeSource"]) == (
+            "rt-new", "enterprise", "default_claude_zero", "sign_in")
+
     def test_a_newer_generation_of_this_slot_also_leaves_the_active_pointer_alone(
         self, temp_home: Path, mock_claude_config: Path,
         sample_sequence_data: dict,
@@ -27692,3 +27821,46 @@ class TestSessionProfileQuarantineRecovery:
         assert entries["2"].sentinel is None
         assert s._read_account_credentials("2", self.EMAIL) == own
         assert not s._usage_store.entries(self._ident())["2"].token_dead()
+
+
+def test_login_adopt_rederives_the_tier_claude_code_wrote_under_a_pin(
+    temp_home: Path, sample_sequence_data: dict
+):
+    """The /login's bytes carry the PINNED account's tier (source "profile").
+    The adopt stores them in the owner's slot, then fills that slot's own tier
+    from its own profile with no lock held (T3674)."""
+    from claude_swap.locking import FileLock
+
+    sample_sequence_data["accounts"]["1"].update(
+        email="owner@example.com", uuid="u-1", organizationUuid="o-1")
+    sample_sequence_data["activeAccountNumber"] = None
+    s = ClaudeAccountSwitcher()
+    s._setup_directories()
+    s._write_json(s.sequence_file, sample_sequence_data)
+    s._write_account_credentials("1", "owner@example.com", json.dumps({"claudeAiOauth": {
+        "accessToken": "sk-old", "refreshToken": "rt-old",
+        "expiresAt": 1, "refreshTokenExpiresAt": 1_000}}))
+    login = json.dumps({"claudeAiOauth": {
+        "accessToken": "sk-new", "refreshToken": "rt-new",
+        "expiresAt": 1, "refreshTokenExpiresAt": 1_000_000,
+        "subscriptionType": "max", "rateLimitTier": "default_claude_max_20x",
+        "subscriptionTypeSource": "profile"}})
+    seen = {}
+
+    def own_profile(token):
+        probe = FileLock(s.lock_file)
+        seen["lock_free"] = probe.acquire(timeout=0)
+        probe.release()
+        return {"uuid": "u-1", "subscriptionType": "enterprise",
+                "rateLimitTier": "default_claude_zero"}
+
+    with patch("claude_swap.oauth.fetch_oauth_profile", side_effect=own_profile):
+        assert s._adopt_login_into_slot("2", login, {
+            "uuid": "u-1", "email": "owner@example.com", "organizationUuid": "o-1"})
+
+    assert seen == {"lock_free": True}
+    blob = json.loads(
+        s._read_account_credentials("1", "owner@example.com"))["claudeAiOauth"]
+    assert (blob["refreshToken"], blob["subscriptionType"],
+            blob["rateLimitTier"], blob["subscriptionTypeSource"]) == (
+        "rt-new", "enterprise", "default_claude_zero", "sign_in")

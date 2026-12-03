@@ -660,7 +660,16 @@ class TestTryRefreshOAuthCredentials:
              "organization_type": "claude_max", "rate_limit_tier": "default_claude_max_20x"}},
          {"subscriptionType": "max", "rateLimitTier": "default_claude_max_20x",
           "subscriptionTypeSource": "sign_in"}),
-    ], ids=["max", "unmapped-type", "network", "unsourced-pro", "pro-without-tier"])
+        # CC's own profile writer under a pin saves the PINNED account's tier
+        # (T3674): "profile" is never trusted as the slot's own, tier or not.
+        ({"subscriptionType": "max", "rateLimitTier": "default_claude_max_20x",
+          "subscriptionTypeSource": "profile"},
+         {"account": {"uuid": "u"}, "organization": {
+             "organization_type": "claude_enterprise", "rate_limit_tier": "default_claude_zero"}},
+         {"subscriptionType": "enterprise", "rateLimitTier": "default_claude_zero",
+          "subscriptionTypeSource": "sign_in"}),
+    ], ids=["max", "unmapped-type", "network", "unsourced-pro", "pro-without-tier",
+            "profile-written-max"])
     def test_fill_missing_tier_from_the_profile(self, extra, profile, filled):
         resp = MagicMock()
         resp.read.return_value = json.dumps(profile).encode() if isinstance(profile, dict) else b""
@@ -691,8 +700,6 @@ class TestTryRefreshOAuthCredentials:
     @pytest.mark.no_oauth_profile_fake
     @pytest.mark.parametrize("credentials", [
         "not json",
-        '{"claudeAiOauth": {"accessToken": "t", "subscriptionType": "pro",'
-        ' "subscriptionTypeSource": "profile", "rateLimitTier": "default_claude_ai"}}',
         '{"claudeAiOauth": {"accessToken": "t", "subscriptionType": "pro",'
         ' "subscriptionTypeSource": "sign_in", "rateLimitTier": "default_claude_ai"}}',
     ])

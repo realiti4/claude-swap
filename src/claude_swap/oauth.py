@@ -604,8 +604,10 @@ def fill_missing_tier(credentials: str) -> str:
     own token refresh, which cswap's refreshes pre-empt; without it it shows
     "Claude API" and can hide /remote-control. It also fetches that profile for
     a blob with a ``subscriptionType`` and no source, and through the pin the
-    profile is the PINNED account's: the stamp keeps that tier off the slot. A
-    blob with a source and a ``rateLimitTier`` is returned as is, with no
+    profile is the PINNED account's: the stamp keeps that tier off the slot.
+    So does source ``profile``, CC's own writer (cswap never writes it): a login
+    CC completed under a pin saved the pinned account's tier. A blob with any
+    other source and a ``rateLimitTier`` is returned as is, with no
     request, and so is any failure or an organization type with no
     ``subscriptionType`` mapping. One network request: never call it between
     a grant POST and the successor's persist, or under a lock.
@@ -613,7 +615,8 @@ def fill_missing_tier(credentials: str) -> str:
     try:
         data = json.loads(credentials)
         blob = data["claudeAiOauth"]
-        if blob.get("subscriptionTypeSource") and blob.get("rateLimitTier") is not None:
+        source = blob.get("subscriptionTypeSource")
+        if source and source != "profile" and blob.get("rateLimitTier") is not None:
             return credentials
         profile = fetch_oauth_profile(blob["accessToken"]) or {}
         if "subscriptionType" not in profile:
