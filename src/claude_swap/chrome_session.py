@@ -682,14 +682,17 @@ _WEB_IDENTITY_JS = r"""
                           {credentials: 'include', signal: AbortSignal.timeout(4000)});
     if (!r.ok) return JSON.stringify({status: r.status});
     const j = await r.json();
-    return JSON.stringify({status: r.status, uuid: j.uuid || '', email: j.email_address || ''});
+    const orgs = (j.memberships || []).map(m => (m.organization || {}).uuid).filter(Boolean);
+    return JSON.stringify({status: r.status, uuid: j.uuid || '', email: j.email_address || '', orgs});
   } catch (e) { return JSON.stringify({status: 0}); }
 })()
 """
 
 
 def read_web_identity_cdp(port: int) -> dict | None:
-    """Whose claude.ai web login the browser holds: ``{"uuid", "email"}``.
+    """Whose claude.ai web login the browser holds: ``{"uuid", "email", "orgs"}``.
+
+    ``orgs`` lists the uuids of the organizations the account is a member of.
 
     Fetched by the extension's SW, which sends the browser's claude.ai
     cookies (``<all_urls>`` host permission). None when signed out or
@@ -702,7 +705,8 @@ def read_web_identity_cdp(port: int) -> dict | None:
         except (TypeError, json.JSONDecodeError):
             data = None
         if isinstance(data, dict) and data.get("status") == 200 and data.get("uuid"):
-            return {"uuid": data["uuid"], "email": data.get("email", "")}
+            orgs = [str(o).lower() for o in data.get("orgs") or [] if isinstance(o, str)]
+            return {"uuid": data["uuid"], "email": data.get("email", ""), "orgs": orgs}
         if isinstance(data, dict) and data.get("status"):
             return None  # answered: not signed in
     return None
@@ -758,12 +762,26 @@ def capture_web_cookies_cdp(port: int) -> tuple[str, list[dict]] | None:
     return (got[0], got[2]) if got else None
 
 
+def _foreign_org_cookie(c: dict, orgs: set[str]) -> bool:
+    """A ``lastActiveOrg`` naming an org the login is not a member of.
+
+    The browser can hold more than one ``lastActiveOrg`` (a host-only one
+    beside the ``.claude.ai`` one), and one left over from another account
+    would follow this login into its stored cookies and be put back on every
+    switch to it, so claude.ai and the extension would see an org the account
+    cannot use. With no membership list, nothing is dropped.
+    """
+    return bool(orgs) and c["name"] == "lastActiveOrg" and c.get("value", "").lower() not in orgs
+
+
 def capture_web_login_cdp(port: int) -> tuple[str, str, list[dict]] | None:
     """``(account uuid, email, identity cookies)`` of the browser's claude.ai login."""
     ident = read_web_identity_cdp(port)
     if not ident:
         return None
-    cookies = [_cookie_param(c) for c in _claude_cookies(port) if c["name"] in WEB_IDENTITY_COOKIES]
+    orgs = set(ident.get("orgs") or ())
+    cookies = [_cookie_param(c) for c in _claude_cookies(port)
+               if c["name"] in WEB_IDENTITY_COOKIES and not _foreign_org_cookie(c, orgs)]
     if not any(c["name"] == "sessionKey" for c in cookies):
         return None
     return ident["uuid"], ident.get("email", ""), cookies

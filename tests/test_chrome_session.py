@@ -575,6 +575,23 @@ def test_capture_web_cookies_takes_only_identity_cookies(monkeypatch):
     assert sorted(c["name"] for c in cookies) == ["lastActiveOrg", "routingHint", "sessionKey"]
 
 
+def test_capture_web_cookies_drops_a_last_active_org_the_account_is_not_in(monkeypatch):
+    monkeypatch.setattr(cs, "read_web_identity_cdp",
+                        lambda *a, **k: {"uuid": "acc", "email": "a@x", "orgs": ["org-own"]})
+    monkeypatch.setattr(cs, "_claude_cookies", lambda *a, **k: [
+        _cdp_cookie("sessionKey"),
+        _cdp_cookie("lastActiveOrg", "org-other", domain="claude.ai"),
+        _cdp_cookie("lastActiveOrg", "ORG-OWN")])
+    _, cookies = cs.capture_web_cookies_cdp(1)
+    assert [(c["name"], c["value"]) for c in cookies] == [("sessionKey", "v"), ("lastActiveOrg", "ORG-OWN")]
+
+
+def test_read_web_identity_reports_member_orgs(monkeypatch):
+    monkeypatch.setattr(cs, "_eval_in_sw", lambda *a, **k: json.dumps(
+        {"status": 200, "uuid": "acc", "email": "a@x", "orgs": ["ORG-1", "org-2"]}))
+    assert cs.read_web_identity_cdp(1) == {"uuid": "acc", "email": "a@x", "orgs": ["org-1", "org-2"]}
+
+
 def test_capture_web_cookies_needs_a_session_key(monkeypatch):
     monkeypatch.setattr(cs, "read_web_identity_cdp", lambda *a, **k: {"uuid": "acc", "email": ""})
     monkeypatch.setattr(cs, "_claude_cookies", lambda *a, **k: [_cdp_cookie("lastActiveOrg")])
