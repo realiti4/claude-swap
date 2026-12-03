@@ -63,6 +63,8 @@ An account whose refresh token has died is quarantined and reported until you ei
 
 Runs safely alongside Claude Code: switches take the same credential locks Claude Code uses, so a swap never collides with a token refresh.
 
+On some accounts, Claude Code 2.1.333 and 2.1.334 stop an already-open interactive session when the login changes under it, with "This session belongs to another account", and wait for you to choose "Copy to … and continue". Work in that session stops until you answer, so it does not carry on unattended across an automatic switch. New sessions and `claude -p` runs are not asked. Claude Code has no setting for this.
+
 ## Cron and systemd timers
 
 For cron/systemd timers, `--once` reports the outcome in its exit code (`0` switched, `1` error, `2` nothing to do, `3` blocked — no viable target), and `--json` emits one JSON event per line:
