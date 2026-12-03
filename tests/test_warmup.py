@@ -954,7 +954,7 @@ def test_setup_prompt_session_rejects_changed_identity_before_credentials(tmp_pa
     switcher = _session_switcher(tmp_path, active=False)
     manager = SessionManager(switcher)
 
-    with pytest.raises(SessionError, match="refusing to touch"):
+    with pytest.raises(SessionError, match="not what slot 2 names now"):
         manager.setup_session(
             "2",
             share=False,
@@ -972,8 +972,9 @@ def test_run_prompt_rejects_nested_config_profile(tmp_path, monkeypatch):
     manager = SessionManager(switcher)
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "already-isolated"))
 
-    with pytest.raises(Exception, match="outside a Claude session"):
-        manager.run_prompt("2", ["--print", "hi"], timeout=30)
+    with patch("claude_swap.session.shutil.which", return_value="claude"):
+        with pytest.raises(Exception, match="outside a Claude session"):
+            manager.run_prompt("2", ["--print", "hi"], timeout=30)
 
 
 def test_main_dispatches_warmup_subcommand(monkeypatch):
