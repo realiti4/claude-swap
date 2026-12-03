@@ -13299,10 +13299,10 @@ class TestAPinKeepsTheTierItsAccountHas:
 
         real, reads = s._store._read_account_credentials, []
 
-        def flaky(num, email, failed=None, *, cached=False):
+        def flaky(num, email, failed=None, **kw):
             reads.append(num)
             if len(reads) == 1:
-                return real(num, email, failed, cached=cached)
+                return real(num, email, failed, **kw)
             if failed is not None:
                 failed.append(OSError("transient"))
             return ""
