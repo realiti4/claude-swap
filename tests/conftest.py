@@ -466,6 +466,13 @@ class _KeychainStore:
         self.data.pop((service, account), None)  # absent = no-op (rc 44)
 
 
+def _iso_dir(factory, name):
+    # A numbered mktemp lists all of basetemp per call (cost grows per test); mkdtemp does not.
+    root = factory.getbasetemp() / "iso"
+    root.mkdir(exist_ok=True)
+    return Path(tempfile.mkdtemp(prefix=name, dir=root))
+
+
 @pytest.fixture(autouse=True)
 def _isolate_real_home(request, tmp_path_factory, monkeypatch):
     """Safety net: no test may read or write the developer's real ``$HOME``.
@@ -498,18 +505,18 @@ def _isolate_real_home(request, tmp_path_factory, monkeypatch):
     # may be the very app drawing the menu bar while the suite runs.
     monkeypatch.setattr(
         "claude_swap.app_bundle.APPLICATIONS_DIR",
-        tmp_path_factory.mktemp("isolated_applications"),
+        _iso_dir(tmp_path_factory, "isolated_applications"),
     )
     # Frozen at import from the real backup root, so no $HOME redirect reaches it.
     monkeypatch.setattr(
         "claude_swap.update_check.CACHE_PATH",
-        tmp_path_factory.mktemp("isolated_update_check") / "update_check.json",
+        _iso_dir(tmp_path_factory, "isolated_update_check") / "update_check.json",
     )
     if "temp_home" in request.fixturenames:
         return  # temp_home provides its own isolated home
     if "tmp_keychain" in request.fixturenames:
         return  # real-keychain integration tests need the real $HOME
-    safe_home = tmp_path_factory.mktemp("isolated_home")
+    safe_home = _iso_dir(tmp_path_factory, "isolated_home")
     (safe_home / ".claude").mkdir(parents=True, exist_ok=True)
     monkeypatch.setenv("HOME", str(safe_home))
     monkeypatch.setenv("USERPROFILE", str(safe_home))
