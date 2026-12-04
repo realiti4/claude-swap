@@ -1,5 +1,7 @@
 import importlib.util
+import itertools
 import json
+import os
 import re
 from pathlib import Path
 
@@ -18,11 +20,14 @@ _REAL_SEQUENCE = follow_active.sequence_email
 def creds(tmp_path, monkeypatch):
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path))
     follow_active._CACHE.update(mtime=None, token=None)
+    counter = itertools.count(1_000_000_000, 1_000_000_000)
 
     def write(token="active-tok", expires_at=9_999_999_999_999):
-        (tmp_path / ".credentials.json").write_text(
-            json.dumps({"claudeAiOauth": {"accessToken": token, "expiresAt": expires_at}})
-        )
+        path = tmp_path / ".credentials.json"
+        path.write_text(json.dumps({"claudeAiOauth": {"accessToken": token, "expiresAt": expires_at}}))
+        # The addon re-reads on a changed mtime; two writes in one clock tick would look unchanged.
+        stamp = path.stat().st_mtime_ns + next(counter)
+        os.utime(path, ns=(stamp, stamp))
 
     return write
 
