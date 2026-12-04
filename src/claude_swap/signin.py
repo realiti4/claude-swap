@@ -1,0 +1,238 @@
+"""Sign in to an account through Claude Code, in a scratch profile.
+
+``cswap login`` adds or renews an account without touching the login Claude
+Code is using. cswap does not speak OAuth for this: it runs the installed
+``claude auth login`` with ``CLAUDE_CONFIG_DIR`` pointing at a scratch
+directory, the person finishes the sign-in in Claude Code's own prompt, and
+this module reads back what Claude Code stored there and removes the
+directory. Which slot the login belongs in is the switcher's decision
+(``ClaudeAccountSwitcher.login_account``).
+
+What the scratch directory does and does not isolate, read from the Claude
+Code 2.1.332 binary:
+
+- The config file (``<dir>/.claude.json``), the plaintext credential file
+  (``<dir>/.credentials.json``) and, on macOS, the Keychain item
+  (``Claude Code-credentials-<hash of the directory>``) follow
+  ``CLAUDE_CONFIG_DIR``. Session mode relies on the same thing.
+- ``CLAUDE_SECURESTORAGE_CONFIG_DIR``, when defined, replaces the directory
+  for the credential store alone, and Claude Code exports it to the shells it
+  starts. Left in place it would send the new login to the live store, so it
+  is removed from the child's environment.
+- The sign-in's logout step deletes a credential Claude Code created in the
+  Anthropic profile store (``ANTHROPIC_CONFIG_DIR``, else
+  ``$XDG_CONFIG_HOME/anthropic``, else ``~/.config/anthropic``), which the
+  config directory does not move. That variable is pointed into the scratch
+  directory.
+- ``claude auth login`` does not revoke the login it replaces; ``claude auth
+  logout`` and ``/logout`` do. Cleanup therefore deletes the directory and its
+  Keychain item and never logs out, which would revoke the login just read.
+- With ``CLAUDE_CODE_OAUTH_REFRESH_TOKEN`` set, ``claude auth login`` spends
+  that token instead of opening the browser. It is removed, together with the
+  variables that bypass account sign-in altogether.
+- On Windows, ``CLAUDE_CODE_FORCE_WINDOWS_CREDMAN=1`` stores the login in the
+  Credential Manager instead of ``.credentials.json``, which is where it is
+  read back from. It is removed; the cached feature flag that turns the same
+  storage on lives in the config file, and a new directory has none.
+
+``claude auth login`` prints a link, opens the browser and accepts the code
+pasted back, so the child inherits the terminal. It runs from inside the
+scratch directory so that no project settings apply. Its exit status is not
+proof of a stored login: the credential is read back, and a missing one is an
+error.
+
+The browser is not opened unless the caller asks for it. A browser that
+already holds a claude.ai session completes the sign-in as that account
+without asking, and ``--email`` does not change which account that is
+(observed with Claude Code 2.1.332 and Safari, 2026-11-29), so opening it
+unasked returns the wrong account whenever another one was wanted. The person
+opens the printed link where the right account can sign in, a private window
+for instance, and pastes back the code the page shows. Claude Code 2.1.332
+starts the browser with the ``browser`` setting, else ``$BROWSER``, else
+``open``, and reads ``BROWSER=true`` as there being no browser; that value is
+what keeps it from opening one. Only the macOS build was read for this.
+
+One sign-in runs at a time. The scratch directory has a fixed path, which
+fixes the name of its Keychain item, so a run that died half-way is cleaned
+up by the next one. A sign-in does not start until both are gone: the
+read-back takes the Keychain item before the credential file, so an item
+left by an earlier sign-in could be returned as this one's login.
+
+This module must not import ``switcher``.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+from dataclasses import dataclass
+from pathlib import Path
+
+from claude_swap import oauth
+from claude_swap.exceptions import SignInError
+from claude_swap.locking import FileLock
+from claude_swap.session import (
+    AUTH_OVERRIDE_ENV_VARS,
+    delete_macos_keychain_entry,
+    read_config_dir_credentials,
+)
+
+SCRATCH_DIR_NAME = "signin"
+
+# Removed from the child's environment on top of AUTH_OVERRIDE_ENV_VARS; the
+# module docstring says why for each.
+_SIGN_IN_ENV_DROPPED = (
+    "CLAUDE_SECURESTORAGE_CONFIG_DIR",
+    "CLAUDE_CODE_OAUTH_REFRESH_TOKEN",
+    "CLAUDE_CODE_OAUTH_SCOPES",
+    "CLAUDE_CODE_FORCE_WINDOWS_CREDMAN",
+)
+
+
+@dataclass(frozen=True)
+class SignIn:
+    """What Claude Code stored for one completed sign-in."""
+
+    email: str
+    organization_uuid: str
+    organization_name: str
+    account_uuid: str
+    #: The credential JSON exactly as Claude Code wrote it.
+    credentials: str
+    #: ``{"oauthAccount": ...}`` as JSON: the part of ``.claude.json`` a slot
+    #: keeps and a switch splices back.
+    config: str
+
+
+def scratch_dir(backup_dir: Path) -> Path:
+    """The directory a sign-in runs in. It exists only while one is running."""
+    return backup_dir / SCRATCH_DIR_NAME
+
+
+def sign_in_env(scratch: Path, open_browser: bool = False) -> dict[str, str]:
+    """The environment ``claude auth login`` gets for a scratch sign-in.
+
+    With ``open_browser`` the caller's own ``BROWSER``, if any, is left to
+    choose what opens the link.
+    """
+    dropped = set(AUTH_OVERRIDE_ENV_VARS) | set(_SIGN_IN_ENV_DROPPED)
+    env = {k: v for k, v in os.environ.items() if k not in dropped}
+    env["CLAUDE_CONFIG_DIR"] = str(scratch)
+    env["ANTHROPIC_CONFIG_DIR"] = str(scratch / "anthropic")
+    if not open_browser:
+        env["BROWSER"] = "true"
+    return env
+
+
+def sign_in_command(claude_bin: str, email: str | None, sso: bool) -> list[str]:
+    """``claude auth login`` with the account hint and SSO flag passed on.
+
+    ``--email`` only pre-fills the address on the sign-in page; the account
+    that comes back is whatever the browser signs in.
+    """
+    command = [claude_bin, "auth", "login"]
+    if email:
+        command += ["--email", email]
+    if sso:
+        command.append("--sso")
+    return command
+
+
+def run(
+    backup_dir: Path,
+    *,
+    email: str | None = None,
+    sso: bool = False,
+    open_browser: bool = False,
+) -> SignIn | None:
+    """Run one sign-in and return what it stored; ``None`` when cancelled.
+
+    ``open_browser`` lets Claude Code open the sign-in link itself. Without
+    it the person opens the printed link.
+
+    Raises:
+        SignInError: Claude Code is missing, another sign-in is running, the
+            sign-in failed, or it left no usable login behind.
+    """
+    claude_bin = shutil.which("claude")
+    if not claude_bin:
+        raise SignInError(
+            "'claude' was not found on PATH. Install Claude Code first."
+        )
+    lock = FileLock(backup_dir / ".signin.lock")
+    if not lock.acquire(timeout=0):
+        raise SignInError(
+            "Another cswap login is in progress. Finish or cancel it first."
+        )
+    scratch = scratch_dir(backup_dir)
+    try:
+        if not _remove_scratch(scratch):
+            raise SignInError(
+                "Could not clear what an earlier sign-in left behind: the "
+                f"directory {scratch} or, on macOS, its Keychain item. A "
+                "locked or busy Keychain is the usual cause. Retry, and "
+                "remove the directory if it is still there."
+            )
+        scratch.mkdir(mode=0o700, parents=True)
+        try:
+            returncode = subprocess.run(
+                sign_in_command(claude_bin, email, sso),
+                env=sign_in_env(scratch, open_browser),
+                cwd=scratch,
+            ).returncode
+        except KeyboardInterrupt:
+            return None
+        if returncode != 0:
+            raise SignInError(
+                f"Claude Code's sign-in did not complete (exit {returncode}). "
+                "Nothing was changed."
+            )
+        return _read_sign_in(scratch)
+    finally:
+        _remove_scratch(scratch)
+        lock.release()
+
+
+def _read_sign_in(scratch: Path) -> SignIn:
+    """The identity and credential Claude Code left in the scratch directory."""
+    try:
+        config = json.loads((scratch / ".claude.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        config = None
+    account = config.get("oauthAccount") if isinstance(config, dict) else None
+    email = account.get("emailAddress") if isinstance(account, dict) else None
+    if not email:
+        raise SignInError(
+            "Claude Code finished the sign-in without recording an account. "
+            "Nothing was changed."
+        )
+    # The exact string exported as CLAUDE_CONFIG_DIR: the Keychain item's name
+    # is a hash of it.
+    credentials = read_config_dir_credentials(str(scratch), strict_keychain=True)
+    tokens = oauth.extract_oauth_data(credentials) if credentials else None
+    if not tokens or not tokens.get("accessToken") or not tokens.get("refreshToken"):
+        raise SignInError(
+            f"Claude Code finished the sign-in for {email} but stored no "
+            "subscription login (a Console sign-in stores an API key instead). "
+            "Nothing was changed."
+        )
+    return SignIn(
+        email=email,
+        organization_uuid=account.get("organizationUuid") or "",
+        organization_name=account.get("organizationName") or "",
+        account_uuid=account.get("accountUuid") or "",
+        credentials=credentials,
+        config=json.dumps({"oauthAccount": account}),
+    )
+
+
+def _remove_scratch(scratch: Path) -> bool:
+    """Delete the scratch directory and its Keychain item, if either exists.
+
+    ``False`` when one of them may still be there.
+    """
+    item_gone = delete_macos_keychain_entry(scratch)
+    shutil.rmtree(scratch, ignore_errors=True)
+    return item_gone and not scratch.exists()
