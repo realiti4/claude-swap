@@ -44,6 +44,7 @@ It is one class of about 8,000 lines. The methods sit in roughly this order:
 | Looking for | Search for |
 |---|---|
 | Slot lookup, aliases, reordering | `resolve_account`, `set_alias`, `swap_accounts`, `move_account` |
+| Which slot is active | `_active_slot`, `current_account_number` |
 | Per-account threshold, priority, disable | `set_account_threshold`, `set_account_priority`, `set_account_disabled` |
 | Refreshing a stored token | `consume_backup_grant` |
 | Adding and removing accounts | `add_account`, `add_account_from_token`, `login_account`, `remove_account` |
@@ -95,7 +96,7 @@ Read next: the module docstring of `claude_locks.py`, and the docstring of `_cla
 
 ### Token refresh
 
-A refresh token works once: after it is used, only its successor is valid. Refreshing a stored credential therefore goes through one gate, `consume_backup_grant`, which serializes refreshes per slot, re-reads the freshest copy before it posts, and always persists or stashes the successor. The auto engine uses it before activating a target, and session mode before seeding a profile.
+A refresh token works once: after it is used, only its successor is valid. Refreshing a stored credential therefore goes through one gate, `consume_backup_grant`, which serializes refreshes per slot, re-reads the freshest copy before it posts, and always persists or stashes the successor. The auto engine uses it before activating a target, and session mode before seeding a profile. The usage poll uses it for an idle account only after the usage endpoint has answered 401 to the stored token, so a refresh token is not sent over a network that has just failed a cheaper request.
 
 The active account is the one exception. Its expired token is refreshed in `_fetch_active_usage`, inside Claude Code's own credential lock, so a running Claude Code adopts the new token instead of colliding with it.
 
@@ -129,6 +130,7 @@ Read next: the module docstring of `autoswitch.py`. The rules as users see them 
 - **No network under a lock.** A switch does only local I/O under its locks, and the usage store never holds its lock across a fetch. The single deliberate exception is the token refresh described above.
 - **A used refresh token's successor is never dropped.** Once the refresh is posted, the new credential is persisted or stashed, whatever else fails.
 - **A live credential enters a slot only when it is known to belong there.** Writing another account's credential into a slot destroys that slot's only refresh token.
+- **The active slot is read from the live login.** `_active_slot` decides it. The account `.claude.json` names is only its fallback, because another program signed in to a different account can rewrite that name. Ask `current_account_number` instead of matching the config yourself. The answer is for display and for choosing: it never licenses a credential write.
 - **The usage store persists readings and fetch state only.** Labels such as "token expired" are derived on every pass and never written.
 - **Polling numbers live in `poll_policy.py` only.**
 - **Collection and the engine tick never raise.** A failure becomes a state or an event.

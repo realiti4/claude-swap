@@ -151,8 +151,13 @@ class EngineHarness:
         self.switcher._write_json(self.switcher.sequence_file, data)
 
     def make_live(self, email: str, num: int) -> None:
+        # The login carries the account's uuid, as one stored by a Claude
+        # Code sign-in does: which slot is active is read from the login.
         (self.temp_home / ".claude" / ".credentials.json").write_text(json.dumps({
-            "claudeAiOauth": {"accessToken": "sk-live", "refreshToken": "rt-live"},
+            "claudeAiOauth": {
+                "accessToken": "sk-live", "refreshToken": "rt-live",
+                "accountUuid": f"uuid-{num}",
+            },
         }))
         (self.temp_home / ".claude.json").write_text(json.dumps({
             "oauthAccount": {"emailAddress": email, "accountUuid": f"uuid-{num}"},
@@ -669,6 +674,46 @@ class TestDecisionTable:
         h.seed(2, "b@example.com")
         # The user logged in with an account cswap doesn't manage.
         h.make_live("stranger@example.com", 9)
+        live_before = (temp_home / ".claude" / ".credentials.json").read_text()
+        outcome = h.tick_with_usage({"1": _usage(95), "2": _usage(10)})
+        assert outcome is TickOutcome.NO_ACTION
+        reasons = [e.reason for e in h.events if isinstance(e, NoSwitchEvent)]
+        assert reasons == ["unmanaged-active-account"]
+        assert (temp_home / ".claude" / ".credentials.json").read_text() == live_before
+
+    def test_relabelled_config_does_not_change_which_account_is_judged(
+        self, temp_home
+    ):
+        """#489: another host rewrote the config to name account 1 while the
+        login is still account 2's. Account 2 is the one being used up, so it
+        is the one judged and left, for the account the config names."""
+        h = EngineHarness(temp_home)
+        h.seed(1, "a@example.com")
+        h.seed(2, "b@example.com")
+        h.seed(3, "c@example.com")
+        h.make_live("b@example.com", 2)
+        (temp_home / ".claude.json").write_text(json.dumps({
+            "oauthAccount": {"emailAddress": "a@example.com", "accountUuid": "uuid-1"},
+        }))
+        assert h.switcher.current_account_number() == "2"
+        outcome = h.tick_with_usage(
+            {"1": _usage(10), "2": _usage(95), "3": _usage(50)}
+        )
+        assert outcome is TickOutcome.SWITCHED
+        assert h.active_number() == 1
+        assert h.state()["lastSwitchFrom"] == 2
+        assert h.switcher.current_account_number() == "1"
+
+    def test_login_of_no_managed_account_is_never_touched_under_a_managed_name(
+        self, temp_home
+    ):
+        """The config names account 1, but the login's own ids are no
+        managed account's: it is left alone like any login cswap does not
+        manage."""
+        h = EngineHarness(temp_home)
+        h.seed(1, "a@example.com")
+        h.seed(2, "b@example.com")
+        h.make_live("a@example.com", 9)
         live_before = (temp_home / ".claude" / ".credentials.json").read_text()
         outcome = h.tick_with_usage({"1": _usage(95), "2": _usage(10)})
         assert outcome is TickOutcome.NO_ACTION
@@ -3100,7 +3145,7 @@ class TestTokenIdentity:
             "expiresAt": 99_999_999_999_000,
         }})
 
-        def refresh(creds):
+        def refresh(creds, **_kw):
             data = json.loads(creds)["claudeAiOauth"]
             if data["refreshToken"] == "rt-2":
                 return oauth.RefreshOutcome(
@@ -3148,7 +3193,7 @@ class TestTokenIdentity:
             }}),
         )
 
-        def refresh(creds):
+        def refresh(creds, **_kw):
             data = json.loads(creds)["claudeAiOauth"]
             if data["refreshToken"] == "rt-2-dead":
                 return oauth.RefreshOutcome(None, "invalid_grant")
