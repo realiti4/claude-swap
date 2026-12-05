@@ -6920,21 +6920,23 @@ class ClaudeAccountSwitcher:
                 creds = active.value or ""
                 self._record_active_verdict(active)
                 if not (read_only or self._suppress_login_restore_write):
-                    accounts = data.get("accounts", {})
-                    # The ids alone name this slot while the label names
-                    # another and no backup holds the login: stripped, the
-                    # next pass answers the label's slot.
-                    ids_alone = (
-                        current_identity is not None
-                        and oauth.login_account_ids(creds) is not None
-                        and self._find_account_slot(data, *current_identity)
-                        != str(num)
-                        and not any(
-                            self._backup_holds_login(accounts, n, creds)
-                            for n in accounts
+                    keep_ids = False
+                    if current_identity is not None and oauth.login_account_ids(creds):
+                        # Without the ids `_active_slot` answers the label,
+                        # else the one backup holding the login. Keep them
+                        # unless the label names this slot and that answer
+                        # is it: a renewal Claude Code makes without them
+                        # is answered by the label alone.
+                        accounts = data.get("accounts", {})
+                        label = self._find_account_slot(data, *current_identity)
+                        held = [
+                            n for n in accounts
+                            if self._backup_holds_login(accounts, n, creds)
+                        ]
+                        keep_ids = label != str(num) or (
+                            label not in held and len(held) == 1
                         )
-                    )
-                    if not ids_alone:
+                    if not keep_ids:
                         creds = self._store._strip_stamped_ids_from_live(active)
                     if str(data.get("activeAccountNumber")) == str(num):
                         creds = self._store._reseat_blank_keychain_login(
