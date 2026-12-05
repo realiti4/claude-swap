@@ -328,6 +328,15 @@ def _write_session(sessions_dir: Path, pid: int, **overrides) -> Path:
 
 
 class TestListSessions:
+    def test_other_tools_records_stay_listed_with_their_harness(self, tmp_path):
+        """The running-instances display keeps omp and session-hub records so
+        a user can see them. Only the guards skip them (#507)."""
+        sessions_dir = tmp_path / "sessions"
+        sessions_dir.mkdir()
+        _write_session(sessions_dir, os.getpid(), entrypoint="omp", harness="omp")
+        result = list_sessions(tmp_path)
+        assert [(s.entrypoint, s.harness) for s in result] == [("omp", "omp")]
+
     def test_reads_valid_sessions(self, tmp_path):
         sessions_dir = tmp_path / "sessions"
         sessions_dir.mkdir()

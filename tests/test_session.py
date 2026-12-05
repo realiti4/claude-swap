@@ -374,6 +374,66 @@ class TestHelpers:
         assert [s.pid for s in sessions] == [os.getpid()]
         assert unreadable == 0
 
+    @pytest.mark.parametrize("harness, entrypoint", [
+        ("omp", "omp"),
+        ("lan", "session-hub-lan"),
+    ])
+    def test_scan_live_sessions_skips_records_from_other_tools(
+        self, tmp_path, harness, entrypoint
+    ):
+        """omp and session-hub write records into sessions/ so that peers can
+        reach them. Neither is a Claude Code process, so neither may hold the
+        profile's guards closed (#507)."""
+        pid_dir = tmp_path / "sessions"
+        pid_dir.mkdir(parents=True)
+        (pid_dir / f"{os.getpid()}.json").write_text(json.dumps({
+            "pid": os.getpid(), "entrypoint": entrypoint, "harness": harness,
+        }))
+        assert scan_live_sessions(tmp_path) == ([], 0)
+        assert profile_is_quiescent(tmp_path)
+
+    @pytest.mark.parametrize("harness, entrypoint", [
+        ("omp", "cli"),          # a Claude Code record that names a harness
+        (None, "omp"),           # an omp entrypoint with no harness field
+        ("other", "omp"),        # an unknown pair stays live
+        ("lan", "cli"),
+        ("omp", "session-hub-lan"),  # cross pairs: each half alone is not enough
+        ("lan", "omp"),
+        ("omp", []),             # non-string values: unhashable, must not raise
+        ("omp", {}),
+        ([], "omp"),
+        ({}, "omp"),
+        (1, "omp"),
+    ])
+    def test_scan_live_sessions_keeps_records_outside_the_exact_pairs(
+        self, tmp_path, harness, entrypoint
+    ):
+        """Only the (harness, entrypoint) pairs the two writers set are
+        skipped. Any other record still counts as live, because a guard that
+        misreads a live claude as absent runs underneath it."""
+        pid_dir = tmp_path / "sessions"
+        pid_dir.mkdir(parents=True)
+        record = {"pid": os.getpid(), "entrypoint": entrypoint}
+        if harness is not None:
+            record["harness"] = harness
+        (pid_dir / f"{os.getpid()}.json").write_text(json.dumps(record))
+        sessions, unreadable = scan_live_sessions(tmp_path)
+        assert [s.pid for s in sessions] == [os.getpid()]
+        assert unreadable == 0
+        assert not profile_is_quiescent(tmp_path)
+
+    def test_unreadable_record_still_blocks_beside_a_skipped_omp_record(
+        self, tmp_path
+    ):
+        pid_dir = tmp_path / "sessions"
+        pid_dir.mkdir(parents=True)
+        (pid_dir / f"{os.getpid()}.json").write_text(json.dumps({
+            "pid": os.getpid(), "entrypoint": "omp", "harness": "omp",
+        }))
+        (pid_dir / "9999.json").write_text("not json{{{", encoding="utf-8")
+        assert scan_live_sessions(tmp_path) == ([], 1)
+        assert not profile_is_quiescent(tmp_path)
+
     def test_unreadable_record_is_not_quiescent(self, tmp_path):
         """A dead PID and an unreadable record both yield zero live sessions.
         Only the first is evidence that nothing is running."""
