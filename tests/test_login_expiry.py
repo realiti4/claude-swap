@@ -256,6 +256,13 @@ class TestCardAndMiniRow:
         assert widgets.mini_account_text(acc, now).plain.endswith(" · re-login needed")
 
 
+def _bare(accounts: list[AccountSnapshot]) -> list[AccountSnapshot]:
+    """The same slots without a login stamp. A test comparing two renders derives
+    one from the other: each usage entry stamps its resets from the wall clock and
+    the panel prints them to the minute, so two separate builds can straddle one."""
+    return [_replace_login(acc, None) for acc in accounts]
+
+
 def _seven(expires_at: float | None) -> list[AccountSnapshot]:
     """Seven `developerN@example.com` slots, the active one on a plan."""
     accounts = [
@@ -304,8 +311,9 @@ class TestDashboardFit:
     async def test_fresh_logins_render_exactly_as_without_the_field(self, tmp_path):
         # The mixed case that once wrapped: the rows must be the ones a
         # snapshot without any expiry renders, column for column.
-        fresh, size, shown = await _dashboard(tmp_path, _mixed(time.time() + FAR), (80, 24))
-        bare, _size, bare_shown = await _dashboard(tmp_path, _mixed(None), (80, 24))
+        accounts = _mixed(time.time() + FAR)
+        fresh, size, shown = await _dashboard(tmp_path, accounts, (80, 24))
+        bare, _size, bare_shown = await _dashboard(tmp_path, _bare(accounts), (80, 24))
         assert fresh == bare
         assert size.height == len(fresh)  # nothing wrapped
         assert shown == bare_shown > 0
@@ -324,8 +332,9 @@ class TestDashboardFit:
     async def test_due_note_goes_before_usage_does(self, tmp_path):
         # 80 columns: not even the short note fits, so the rows read as
         # before and keep their usage figures and the menu its rows.
-        lines, size, shown = await _dashboard(tmp_path, _seven(time.time() + DUE), (80, 24))
-        bare, _size, bare_shown = await _dashboard(tmp_path, _seven(None), (80, 24))
+        accounts = _seven(time.time() + DUE)
+        lines, size, shown = await _dashboard(tmp_path, accounts, (80, 24))
+        bare, _size, bare_shown = await _dashboard(tmp_path, _bare(accounts), (80, 24))
         assert lines == bare
         assert size.height == len(lines)
         assert shown == bare_shown > 0
