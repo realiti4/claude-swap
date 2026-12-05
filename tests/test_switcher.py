@@ -3143,22 +3143,6 @@ class TestUsageFetchStamps:
 
 
 @pytest.fixture
-def locked_reads_follow_the_stand_in():
-    """Under its locks the active refresh reads the live store twice, before
-    the request and before the live write, and asks how each read went
-    (``_read_active_credentials``). The tests that use this stand in for the
-    store through ``_read_credentials``; here both reads answer from that
-    stand-in, as reads with nothing wrong. A test about a read that went
-    wrong patches ``_read_active_credentials`` on its own switcher."""
-
-    def read(switcher):
-        return ActiveCredentials(switcher._read_credentials(), False)
-
-    with patch.object(ClaudeAccountSwitcher, "_read_active_credentials", read):
-        yield
-
-
-@pytest.fixture
 def _ex_reads_what_the_plain_reader_returns(monkeypatch):
     """Keep the two backup-read seams agreeing for tests that patch one.
 
@@ -3175,6 +3159,22 @@ def _ex_reads_what_the_plain_reader_returns(monkeypatch):
         "_read_account_credentials_ex",
         lambda self, num, email: (self._read_account_credentials(num, email), False),
     )
+
+
+@pytest.fixture
+def locked_reads_follow_the_stand_in():
+    """Under its locks the active refresh reads the live store twice, before
+    the request and before the live write, and asks how each read went
+    (``_read_active_credentials``). The tests that use this stand in for the
+    store through ``_read_credentials``; here both reads answer from that
+    stand-in, as reads with nothing wrong. A test about a read that went
+    wrong patches ``_read_active_credentials`` on its own switcher."""
+
+    def read(switcher):
+        return ActiveCredentials(switcher._read_credentials(), False)
+
+    with patch.object(ClaudeAccountSwitcher, "_read_active_credentials", read):
+        yield
 
 
 @pytest.mark.usefixtures("locked_reads_follow_the_stand_in")
