@@ -6172,15 +6172,27 @@ class ClaudeAccountSwitcher:
                         with claude_config_lock():
                             current = live
                             if backup_ok:
+                                # The rule of ``_live_login_holds``: a read
+                                # error, an unreadable Keychain, and a
+                                # Keychain failure that the fallback file
+                                # covered all leave what Claude Code holds
+                                # unseen.
                                 try:
-                                    current = self._read_credentials()
+                                    seen = self._read_active_credentials()
                                 except Exception:
-                                    current = None
-                                unseen = current is None
-                                replaced = not unseen and (
-                                    oauth.credential_fingerprint(current)
-                                    != oauth.credential_fingerprint(live)
+                                    seen = None
+                                unseen = (
+                                    seen is None
+                                    or seen.value is None
+                                    or seen.keychain_unavailable
+                                    or seen.degraded
                                 )
+                                if not unseen:
+                                    current = seen.value
+                                    replaced = (
+                                        oauth.credential_fingerprint(current)
+                                        != oauth.credential_fingerprint(live)
+                                    )
                             if not (replaced or unseen):
                                 # The shared fields (mcpOAuth, ...) are the
                                 # live store's, as of the second read: a

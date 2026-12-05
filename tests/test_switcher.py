@@ -3010,6 +3010,23 @@ class TestUsageFetchStamps:
         assert stamps["2"] is None
 
 
+@pytest.fixture
+def second_read_follows_the_stand_in():
+    """Before it writes the live store, the active refresh reads it once more
+    and asks how that read went (``_read_active_credentials``). The tests
+    that use this stand in for the store through ``_read_credentials``; here
+    the second read answers from that stand-in, as a read with nothing wrong.
+    A test about a read that went wrong patches ``_read_active_credentials``
+    on its own switcher."""
+
+    def read(switcher):
+        return ActiveCredentials(switcher._read_credentials(), False)
+
+    with patch.object(ClaudeAccountSwitcher, "_read_active_credentials", read):
+        yield
+
+
+@pytest.mark.usefixtures("second_read_follows_the_stand_in")
 class TestActiveAccountRefresh:
     """`_fetch_active_usage`: an expired active token is refreshed under
     Claude Code's own lock protocol — owner or no owner. CC 2.1.218 adopts an
@@ -3124,24 +3141,28 @@ class TestActiveAccountRefresh:
     })
 
     def _refresh_while_the_store_changes(
-        self, switcher, live_after, *, backup_write=None, reread=None
+        self, switcher, live_after, *, backup_write=None, second_read=None
     ):
         """Run the refresh with a live store that holds ``_EXPIRED`` until
-        the request is out and ``live_after`` from then on (``reread`` stands
-        in for the read made after the request). Returns the result and the
-        two write mocks."""
-        store = {"live": self._EXPIRED, "requested": False}
-
-        def read():
-            if store["requested"] and reread is not None:
-                return reread()
-            return store["live"]
+        the request is out and ``live_after`` from then on. ``second_read``
+        stands in for the read made before the live write and returns an
+        ``ActiveCredentials``. Returns the result and the two write mocks."""
+        store = {"live": self._EXPIRED}
 
         def refresh(credentials, **kw):
-            store["live"], store["requested"] = live_after, True
+            store["live"] = live_after
             return oauth.RefreshOutcome(self._REFRESHED, None)
 
-        with patch.object(switcher, "_read_credentials", side_effect=read), \
+        def clean_read():
+            return ActiveCredentials(store["live"], False)
+
+        with patch.object(
+                 switcher, "_read_credentials", side_effect=lambda: store["live"]
+             ), \
+             patch.object(
+                 switcher, "_read_active_credentials",
+                 side_effect=second_read or clean_read,
+             ), \
              patch.object(
                  switcher, "_read_account_credentials", return_value=self._EXPIRED
              ), \
@@ -3197,12 +3218,12 @@ class TestActiveAccountRefresh:
         switcher = self._switcher(sample_sequence_data)
         held = []
 
-        def reread():
+        def second_read():
             held.append(config_lock_dir().is_dir())
-            return self._EXPIRED
+            return ActiveCredentials(self._EXPIRED, False)
 
         _, write_live, _ = self._refresh_while_the_store_changes(
-            switcher, self._EXPIRED, reread=reread
+            switcher, self._EXPIRED, second_read=second_read
         )
         assert held == [True]
         write_live.assert_called_once_with(self._REFRESHED)
@@ -3218,7 +3239,10 @@ class TestActiveAccountRefresh:
         )
         write_live.assert_called_once_with(self._REFRESHED)
 
-    @pytest.mark.parametrize("failure", ["unreadable", "raises"])
+    @pytest.mark.parametrize(
+        "failure",
+        ["read-error", "raises", "keychain-unreadable", "fallback-file-answered"],
+    )
     def test_store_that_cannot_be_read_again_is_left_alone(
         self, temp_home: Path, mock_claude_config: Path,
         sample_sequence_data: dict, failure: str,
@@ -3226,16 +3250,26 @@ class TestActiveAccountRefresh:
         """The store may hold a login this pass cannot see. The successor is
         in the backup, and the pass reports the live token as still expired;
         the next one restores it
-        (``test_stranded_live_store_is_restored_from_the_backup``)."""
+        (``test_stranded_live_store_is_restored_from_the_backup``).
+
+        In the last case the Keychain read failed and the fallback file
+        answered with the login that was renewed: what the file holds says
+        nothing about what the Keychain holds."""
         switcher = self._switcher(sample_sequence_data)
 
-        def reread():
+        def second_read():
             if failure == "raises":
                 raise OSError("keychain")
-            return None
+            return {
+                "read-error": ActiveCredentials(None, False),
+                "keychain-unreadable": ActiveCredentials("", True, True),
+                "fallback-file-answered": ActiveCredentials(
+                    self._EXPIRED, False, True
+                ),
+            }[failure]
 
         result, write_live, write_backup = self._refresh_while_the_store_changes(
-            switcher, self._SIGNED_IN, reread=reread
+            switcher, self._SIGNED_IN, second_read=second_read
         )
         write_live.assert_not_called()
         write_backup.assert_called_once_with("1", "test@example.com", self._REFRESHED)
@@ -10440,6 +10474,7 @@ class TestStashAndRetentionStore:
         )
 
 
+@pytest.mark.usefixtures("second_read_follows_the_stand_in")
 class TestActiveRefreshProvenance:
     """_fetch_active_usage must not rotate-and-persist an unattributed
     credential — same hazard class as the switch-time blind backup."""
