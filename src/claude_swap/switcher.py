@@ -5655,10 +5655,12 @@ class ClaudeAccountSwitcher:
           slot backup; backup even survives a failing live write). A consumed
           generation left as the live credential is the account-death shape —
           the token endpoint rejects its reuse (verified: invalid_grant on
-          re-presentation, siblings unaffected). One case keeps the active
-          store unwritten: it no longer holds the login that was renewed,
-          because a sign-in was saved while the request was out. The backup
-          then holds the successor and the new login stays.
+          re-presentation, siblings unaffected). The active store is left
+          unwritten when the backup holds the successor and a second read
+          does not show the login that was renewed: a sign-in was saved while
+          the request was out, or the store cannot be read. A new login
+          stays; after a failed read the next pass restores the successor
+          from the backup.
         """
         oauth_data = oauth.extract_oauth_data(creds)
         if not oauth_data or not oauth_data.get("accessToken"):
@@ -6147,48 +6149,50 @@ class ClaudeAccountSwitcher:
                                 "active store.",
                                 account_num,
                             )
-                    # The live store is written only while it still holds the
-                    # login read under these locks. Claude Code saves a
-                    # sign-in under its storage write lock (``.storage-write``
-                    # in the config directory, read in 2.1.337), which this
-                    # path does not take, so one can land while the request
-                    # above is out. That login is newer than anything here
-                    # and stays; the slot's backup then keeps the successor
-                    # alone. Without a backup copy the write goes ahead: a
-                    # consumed grant's successor must exist somewhere. A
-                    # re-read that fails says nothing and changes nothing.
-                    replaced = False
-                    if backup_ok:
-                        try:
-                            live_now = self._read_credentials()
-                        except Exception:
-                            live_now = None
-                        replaced = live_now is not None and (
-                            oauth.credential_fingerprint(live_now)
-                            != oauth.credential_fingerprint(live)
-                        )
-                    if replaced:
-                        self._logger.info(
-                            "The live login changed while account %s's was "
-                            "being renewed; it was left alone and the renewed "
-                            "login is in the slot's backup.",
-                            account_num,
-                        )
+                    # The live store is written only when a second read shows
+                    # it still holds the login read under these locks. Claude
+                    # Code saves a sign-in under its storage write lock
+                    # (``.storage-write`` in the config directory, read in
+                    # 2.1.337), which this path does not take, so one can
+                    # land while the request above is out. That login is
+                    # newer than anything here and stays; the slot's backup
+                    # then keeps the successor alone. A second read that
+                    # fails is treated the same way, since the store may hold
+                    # a login this pass cannot see: the next pass writes the
+                    # backup's copy through the restore branch above. Without
+                    # a backup copy the write goes ahead unseen: a consumed
+                    # grant's successor must exist somewhere.
+                    replaced = unseen = False
                     try:
                         # _write_credentials can touch ~/.claude.json (via
-                        # _clear_managed_key) — the config lock covers just
-                        # this write. A timeout here is a live-write failure
-                        # (the grant is already consumed), not a defer.
-                        # A successor built from the backup (or the
-                        # collector's read) carries that snapshot's shared
-                        # fields (mcpOAuth, ...); the live store's are current.
-                        if not replaced:
-                            live_write = working
-                            if refresh_input != live:
-                                live_write = self._prepare_credentials_for_activation(
-                                    working, live
+                        # _clear_managed_key) — the config lock covers the
+                        # second read and this write, nothing else. A timeout
+                        # here is a live-write failure (the grant is already
+                        # consumed), not a defer.
+                        with claude_config_lock():
+                            current = live
+                            if backup_ok:
+                                try:
+                                    current = self._read_credentials()
+                                except Exception:
+                                    current = None
+                                unseen = current is None
+                                replaced = not unseen and (
+                                    oauth.credential_fingerprint(current)
+                                    != oauth.credential_fingerprint(live)
                                 )
-                            with claude_config_lock():
+                            if not (replaced or unseen):
+                                # The shared fields (mcpOAuth, ...) are the
+                                # live store's, as of the second read: a
+                                # successor built from the backup or the
+                                # collector's read carries that snapshot's,
+                                # and Claude Code can save one while the
+                                # request is out.
+                                live_write = working
+                                if refresh_input != current:
+                                    live_write = self._prepare_credentials_for_activation(
+                                        working, current
+                                    )
                                 self._write_credentials(live_write)  # active store — CC reads this
                     except Exception:
                         live_ok = False
@@ -6201,6 +6205,22 @@ class ClaudeAccountSwitcher:
                             "" if backup_ok
                             else "; the rotated credential was NOT persisted "
                                  "anywhere — re-login may be required",
+                        )
+                    if replaced:
+                        self._logger.info(
+                            "The live login changed while account %s's was "
+                            "being renewed; it was left alone and the renewed "
+                            "login is in the slot's backup.",
+                            account_num,
+                        )
+                    elif unseen:
+                        live_ok = False
+                        self._logger.warning(
+                            "The live store could not be read again before "
+                            "account %s's renewed login was written to it; "
+                            "it was left alone and the renewed login is in "
+                            "the slot's backup.",
+                            account_num,
                         )
                     if posted and (backup_ok or live_ok):
                         # A failed write of either store has its own warning

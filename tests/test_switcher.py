@@ -3172,16 +3172,39 @@ class TestActiveAccountRefresh:
         write_backup.assert_called_once_with("1", "test@example.com", self._REFRESHED)
         assert result.usage == {"five_hour": {"pct": 10}}
 
-    def test_same_login_with_other_keys_changed_is_still_renewed_in_place(
+    def test_mcp_sign_in_saved_during_the_request_is_kept(
         self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict
     ):
         """An MCP sign-in saved during the request changes the stored item,
-        not the login in it."""
+        not the login in it: the login is renewed in place and the MCP entry
+        stays."""
         switcher = self._switcher(sample_sequence_data)
-        with_mcp = json.dumps(
-            {**json.loads(self._EXPIRED), "mcpOAuth": {"server": {"token": "t"}}}
-        )
+        mcp = {"server": {"token": "t"}}
+        with_mcp = json.dumps({**json.loads(self._EXPIRED), "mcpOAuth": mcp})
         _, write_live, _ = self._refresh_while_the_store_changes(switcher, with_mcp)
+        write_live.assert_called_once()
+        assert json.loads(write_live.call_args.args[0]) == {
+            **json.loads(self._REFRESHED), "mcpOAuth": mcp,
+        }
+
+    def test_second_read_and_write_share_one_hold_of_the_config_lock(
+        self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict
+    ):
+        """A wait for the config lock between the two would be time in which
+        a sign-in can land unseen."""
+        from claude_swap.claude_locks import config_lock_dir
+
+        switcher = self._switcher(sample_sequence_data)
+        held = []
+
+        def reread():
+            held.append(config_lock_dir().is_dir())
+            return self._EXPIRED
+
+        _, write_live, _ = self._refresh_while_the_store_changes(
+            switcher, self._EXPIRED, reread=reread
+        )
+        assert held == [True]
         write_live.assert_called_once_with(self._REFRESHED)
 
     def test_successor_without_a_backup_copy_is_written_over_a_new_sign_in(
@@ -3196,10 +3219,14 @@ class TestActiveAccountRefresh:
         write_live.assert_called_once_with(self._REFRESHED)
 
     @pytest.mark.parametrize("failure", ["unreadable", "raises"])
-    def test_a_failed_look_at_the_store_does_not_hold_the_write_back(
+    def test_store_that_cannot_be_read_again_is_left_alone(
         self, temp_home: Path, mock_claude_config: Path,
         sample_sequence_data: dict, failure: str,
     ):
+        """The store may hold a login this pass cannot see. The successor is
+        in the backup, and the pass reports the live token as still expired;
+        the next one restores it
+        (``test_stranded_live_store_is_restored_from_the_backup``)."""
         switcher = self._switcher(sample_sequence_data)
 
         def reread():
@@ -3207,10 +3234,12 @@ class TestActiveAccountRefresh:
                 raise OSError("keychain")
             return None
 
-        _, write_live, _ = self._refresh_while_the_store_changes(
+        result, write_live, write_backup = self._refresh_while_the_store_changes(
             switcher, self._SIGNED_IN, reread=reread
         )
-        write_live.assert_called_once_with(self._REFRESHED)
+        write_live.assert_not_called()
+        write_backup.assert_called_once_with("1", "test@example.com", self._REFRESHED)
+        assert result.sentinel == USAGE_TOKEN_EXPIRED
 
     def test_the_active_refresh_keeps_its_short_wait(
         self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict
