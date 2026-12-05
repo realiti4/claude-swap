@@ -809,13 +809,12 @@ class TestActiveSlotFromLogin:
             )
         assert self._backup(s, "2") == self._login("rt-2-older", expires_at=500)
 
-    @pytest.mark.parametrize("slot_1_expires_at", [9_999_999_999_000, 2_000])
     def test_unowned_login_that_cannot_be_stashed_is_left_alone_and_posts_nothing(
-        self, temp_home, sample_sequence_data, slot_1_expires_at, caplog
+        self, temp_home, sample_sequence_data, caplog
     ):
         """The stash comes before the restore-or-POST decision: when it fails
         no grant is spent, and neither store is written."""
-        s, live = self._idless_renewed_login(sample_sequence_data, slot_1_expires_at)
+        s, live = self._idless_renewed_login(sample_sequence_data, 2_000)
         before = (live, self._backup(s, "1"), self._backup(s, "2"))
         with patch(
             "claude_swap.oauth.try_fetch_usage_for_account",
@@ -834,24 +833,25 @@ class TestActiveSlotFromLogin:
         assert "could not be stashed" in caplog.text
 
     def test_unowned_login_is_stashed_once_while_the_live_write_keeps_failing(
-        self, temp_home, sample_sequence_data
+        self, temp_home, sample_sequence_data, caplog
     ):
+        """The collect pass reads the live login as the labelled slot's, so
+        its sweep must not call the row that slot's duplicate; and a row that
+        is there is not written again."""
         s, live = self._idless_renewed_login(sample_sequence_data, 9_999_999_999_000)
-        # A collect pass's sweep drops the row (it reads the live login as
-        # slot 1's); a single-account read (`sweep_stash=False`) never sweeps.
         with patch(
             "claude_swap.oauth.try_fetch_usage_for_account",
             return_value=oauth.UsageOutcome({"five_hour": {"pct": 1}}),
-        ), patch.object(s, "_write_credentials", side_effect=OSError("denied")), patch.object(
-            s, "_sweep_unclaimed_stash"
-        ):
-            for later in (0, 7_200):
+        ), patch.object(s, "_write_credentials", side_effect=OSError("denied")):
+            for later in (0, 7_200, 14_400):
                 with patch.object(s._usage_store, "clock", lambda: time.time() + later):
                     s.usage_entries_by_account()
         assert [
             s._store._read_unclaimed_credential(i)[0]
             for i in s._store._list_unclaimed_credentials()
         ] == [live]
+        assert caplog.text.count("preserved before it was replaced") == 1
+        assert caplog.text.count("unclaimed credential(s) kept") == 1
 
     def test_login_replaced_before_the_lock_is_not_read_as_the_slots(
         self, temp_home, sample_sequence_data

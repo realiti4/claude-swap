@@ -7542,9 +7542,10 @@ class ClaudeAccountSwitcher:
                         try:
                             live_fp = oauth.credential_fingerprint(live)
                             if not any(
-                                (row or {}).get("fingerprint") == live_fp
-                                for row in
-                                self._store._list_unclaimed_credentials().values()
+                                oauth.credential_fingerprint(
+                                    self._store._read_unclaimed_credential(i)[0]
+                                ) == live_fp
+                                for i in self._store._list_unclaimed_credentials()
                             ):
                                 self._stash_live_credential(
                                     live, "unowned-live-login", account_num, None
@@ -12444,7 +12445,13 @@ class ClaudeAccountSwitcher:
             else:
                 if stored is None:
                     stored, by_uuid = _slot_fingerprints()
-                if fp is not None and fp in stored:
+                if fp is not None and fp in stored and not (
+                    # A collect pass hands the labelled slot the LIVE login as
+                    # its credential, so that slot always "stores" the login
+                    # this row was stashed for: the label's word, not a copy.
+                    row.get("reason") == "unowned-live-login"
+                    and stored[fp] == str(row.get("configSlot"))
+                ):
                     why = f"Account-{stored[fp]} already stores that credential"
                 else:
                     why = None
