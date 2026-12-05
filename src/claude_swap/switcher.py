@@ -5252,7 +5252,8 @@ class ClaudeAccountSwitcher:
             return False
         accounts = (self._get_sequence_data() or {}).get("accounts", {})
         return not any(
-            self._backup_holds_login(accounts, num, login) for num in accounts
+            self._backup_holds_login(accounts, num, login, cached=False)
+            for num in accounts
         )
 
     def _active_slot(
