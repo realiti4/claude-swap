@@ -351,15 +351,21 @@ def _not_on_folder_hint() -> str:
 
 def open_folders(backup_dir: Path) -> set[str] | None:
     """Names of the folders under the desktop root that a window is running
-    on; None when that cannot be told."""
+    on; None when that cannot be told. Raises when the root is there and
+    cannot be listed: that is not "no window"."""
     look = _look()
     if look is None:
         return None
     root = desktop_root(backup_dir)
     try:
         names = [p.name for p in root.iterdir() if p.is_dir()]
-    except OSError:
+    except FileNotFoundError:
         return set()
+    except OSError as e:
+        raise DesktopError(
+            f"Could not list the folders in {root}, so cswap cannot tell "
+            f"whether a Claude Desktop window is using one of them: {e}"
+        ) from e
     found = {name: look(root / name) for name in names}
     if None in found.values():
         return None
@@ -412,6 +418,23 @@ def focus(pid: int) -> bool:
     return proc.returncode == 0 and proc.stdout.strip() == "true"
 
 
+def _env_block(address: int) -> dict[str, str]:
+    """The variables in the Windows environment block at ``address``: one
+    ``NAME=value`` string after another, each ended by a null, and an empty
+    string at the end."""
+    import ctypes
+
+    env: dict[str, str] = {}
+    while entry := ctypes.wstring_at(address):
+        # The block is UTF-16, so a character outside the basic plane is one
+        # character in ``entry`` and two units in the block.
+        address += len(entry.encode("utf-16-le", "surrogatepass")) + 2
+        name, equals, value = entry.partition("=")
+        if name and equals:
+            env[name] = value
+    return env
+
+
 def _login_env() -> dict[str, str]:
     """The variables a new login session of this user gets, on Windows: the
     machine's and the user's, as the registry has them, and none that only
@@ -444,16 +467,7 @@ def _login_env() -> dict[str, str]:
         if not userenv.CreateEnvironmentBlock(ctypes.byref(block), token, False):
             raise ctypes.WinError(ctypes.get_last_error())
         try:
-            # The block is one NAME=value string after another, each ended
-            # by a null, and an empty string at the end.
-            env: dict[str, str] = {}
-            at = block.value
-            while entry := ctypes.wstring_at(at):
-                at += (len(entry) + 1) * ctypes.sizeof(ctypes.c_wchar)
-                name, equals, value = entry.partition("=")
-                if name and equals:
-                    env[name] = value
-            return env
+            return _env_block(block.value)
         finally:
             userenv.DestroyEnvironmentBlock(block)
     finally:

@@ -395,6 +395,26 @@ class TestFolderFacts:
     def test_open_folders_without_a_desktop_root(self, mac: FakeMac, tmp_path: Path):
         assert desktop.open_folders(tmp_path) == set()
 
+    def test_a_desktop_root_that_cannot_be_listed_is_not_no_window(
+        self, mac: FakeMac, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """The purge guard reads this answer, so a failed listing must not
+        pass for an empty one."""
+        root = desktop.desktop_root(tmp_path)
+        root.mkdir()
+        listing = Path.iterdir
+
+        def iterdir(self):
+            if self == root:
+                raise PermissionError("no access")
+            return listing(self)
+
+        monkeypatch.setattr(Path, "iterdir", iterdir)
+        with pytest.raises(desktop.DesktopError, match="no access"):
+            desktop.open_folders(tmp_path)
+        with pytest.raises(desktop.DesktopError, match="Could not list"):
+            desktop.ensure_none_open(tmp_path)
+
 
 class TestRemoveProfile:
     def _used(self, profile: Path) -> Path:
@@ -789,4 +809,20 @@ class TestStartOnWindows:
         monkeypatch.setenv("CSWAP_ONLY_IN_THIS_PROCESS", "1")
         names = {name.upper() for name in desktop._login_env()}
         assert "CSWAP_ONLY_IN_THIS_PROCESS" not in names
-        assert {"SYSTEMROOT", "LOCALAPPDATA", "PATH"} <= names
+        # The machine's variables: the user's depend on the session the
+        # tests run in.
+        assert {"SYSTEMROOT", "PATH"} <= names
+
+    @pytest.mark.skipif(sys.platform != "win32", reason="UTF-16 wide strings")
+    def test_environment_block_with_a_character_outside_the_basic_plane(self):
+        """Such a character takes two units in the block, and the strings
+        after it must still be found."""
+        import ctypes
+
+        text = "FIRST=1\0NOTE=a\U0001F600b\0=C:=C:\\x\0LocalAppData=C:\\y\0\0"
+        block = ctypes.create_string_buffer(text.encode("utf-16-le"))
+        assert desktop._env_block(ctypes.addressof(block)) == {
+            "FIRST": "1",
+            "NOTE": "a\U0001F600b",
+            "LocalAppData": "C:\\y",
+        }
