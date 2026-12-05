@@ -58,8 +58,8 @@ Known limitation: when a running Claude Code adopts a switch
 -------------------------------------------------------------
 Crediting by send time assumes a running Claude Code uses the new login from
 its first request after cswap writes it. Nothing in the transcripts records
-which login a request used, so this cannot be checked from the logs, and it
-has not been tested end to end. What is known:
+which login a request used, so this cannot be checked from the logs. What is
+known:
 
 * cswap's README says that on Linux and Windows Claude Code re-reads the
   credentials file when it changes ("takes effect on your next message"),
@@ -68,6 +68,12 @@ has not been tested end to end. What is known:
   with the last one it saw, and drops its cached login when it changed.
   This supports the README for file-based logins. How often that check
   runs was not traced.
+* It does not always hold. Measured on one machine during a fast
+  auto-switch rotation (reported on issue #612), a running VS Code extension
+  kept the login it started with for hours: requests were credited to an
+  account whose own usage reading showed no open window. Where the server's
+  usage percentage and these figures disagree, the server is right about who
+  paid.
 * The ``session-owner`` records in transcripts carry an account id, but it is
   not per request: Claude Code sets it once and keeps it (in 26 local
   transcripts that ran across a switch it never changed). It is not used.
@@ -83,6 +89,15 @@ that ignored the switch until restarted, would go unnoticed.
 To test it by hand: start a long task, ``cswap switch`` part-way through, and
 watch both accounts' usage (``cswap list``). The account whose usage rises
 in the next minute is the one paying.
+
+Known limitation: slot numbers change
+-------------------------------------
+Switches are logged with slot numbers, and a request is credited to the slot
+number active when it was sent. ``cswap move``, ``cswap swap`` and
+``cswap remove`` renumber slots later, so a request sent before one of them
+is shown under whichever account holds that number today. Crediting by
+account identity instead, replaying the logged renumberings, is planned as a
+follow-up (see issue #612).
 
 Not visible here: usage that never passed through this computer (claude.ai,
 another machine on the same account), and Claude Code processes that run with
