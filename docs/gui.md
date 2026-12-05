@@ -1,6 +1,6 @@
-# Desktop window: what it does
+# Graphical window (GUI): what it does
 
-Reference for `cswap gui`. A one-line introduction is in the [README](../README.md#desktop-window).
+Reference for `cswap gui`. A one-line introduction is in the [README](../README.md#graphical-window-gui).
 
 ## What it shows
 

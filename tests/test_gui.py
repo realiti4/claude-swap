@@ -1,4 +1,4 @@
-"""Tests for the desktop window (``cswap gui``): cards, actions, terminals, CLI."""
+"""Tests for the graphical window (``cswap gui``): cards, actions, terminals, CLI."""
 
 from __future__ import annotations
 

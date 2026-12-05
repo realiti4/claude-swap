@@ -1,4 +1,4 @@
-"""Desktop window for claude-swap (``cswap gui``), built on Python's tkinter.
+"""Graphical window for claude-swap (``cswap gui``), built on Python's tkinter.
 
 tkinter ships with Python, so the window adds no dependency, but some
 Python builds leave it out (Debian and Ubuntu split it into ``python3-tk``,

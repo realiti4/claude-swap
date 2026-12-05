@@ -576,6 +576,26 @@ def block_real_oauth_profile_fetch(request, monkeypatch):
     yield
 
 
+@pytest.fixture(autouse=True)
+def block_real_desktop_start(monkeypatch):
+    """Safety net: no test may start the Claude Desktop app on Windows.
+
+    ``desktop._start`` picks the platform's way to start the app, so a test
+    that reaches it without a stand-in would open a real window on a Windows
+    host. A test of the start itself replaces ``_spawn_detached`` with its
+    own recorder. Yields the real function, for the test of it.
+    """
+    from claude_swap import desktop
+
+    real = desktop._spawn_detached
+
+    def refuse(argv, env):
+        raise AssertionError(f"a test tried to start a real program: {argv[0]}")
+
+    monkeypatch.setattr(desktop, "_spawn_detached", refuse)
+    yield real
+
+
 @pytest.fixture
 def temp_home(tmp_path: Path):
     """Create a temporary home directory for testing."""

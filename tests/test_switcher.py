@@ -185,6 +185,164 @@ class TestSlotForLoginIds:
         assert fit(accounts["1"], "acct-a", "org-team") is True
 
 
+class TestDesktopFolders:
+    """What removing accounts does with the folders ``cswap desktop`` made.
+    The process list is a stand-in."""
+
+    _APP = "/Applications/Claude.app/Contents/MacOS/Claude"
+
+    @pytest.fixture(autouse=True)
+    def _mac(self, temp_home, monkeypatch, sample_sequence_data):
+        from claude_swap import desktop
+
+        self.rows: list | None = []
+        monkeypatch.setattr(desktop, "supported", lambda: True)
+        monkeypatch.setattr(desktop, "_windows", lambda: False)
+        monkeypatch.setattr(desktop, "_process_list", lambda: self.rows)
+        self.s = ClaudeAccountSwitcher()
+        self.s._setup_directories()
+        self.s._write_json(self.s.sequence_file, sample_sequence_data)
+        self.folder = desktop.profile_dir(
+            self.s.backup_dir, "account2@example.com", ""
+        )
+        self.folder.mkdir(parents=True)
+        (self.folder / "Cookies").write_text("x" * 3_000_000)
+
+    def _open_window(self) -> None:
+        self.rows = [(5, f"{self._APP} --user-data-dir={self.folder}")]
+
+    def test_remove_names_the_folder_and_deletes_it(self, capsys):
+        with patch("builtins.input", return_value="y"):
+            self.s.remove_account("2")
+        out = capsys.readouterr().out
+        assert "Its Claude Desktop folder (3 MB) is deleted too" in out
+        assert not self.folder.exists()
+        assert "2" not in self.s._get_sequence_data()["accounts"]
+
+    def test_declined_removal_keeps_the_folder(self):
+        with patch("builtins.input", return_value="n"):
+            self.s.remove_account("2")
+        assert self.folder.exists()
+        assert "2" in self.s._get_sequence_data()["accounts"]
+
+    def test_removal_confirmed_elsewhere_deletes_the_folder(self):
+        """The TUI and the menu bar confirm with ``desktop_removal_note`` and
+        pass ``assume_yes``."""
+        assert "3 MB" in self.s.desktop_removal_note("2")
+        assert self.s.desktop_removal_note("1") is None
+        self.s.remove_account("2", assume_yes=True)
+        assert not self.folder.exists()
+
+    @pytest.mark.parametrize("state", ["open", "unknown"])
+    def test_remove_refuses_unless_the_window_is_known_closed(self, state):
+        from claude_swap.desktop import DesktopError
+
+        if state == "open":
+            self._open_window()
+        else:
+            self.rows = None
+        with patch("builtins.input") as asked, pytest.raises(DesktopError):
+            self.s.remove_account("2")
+        asked.assert_not_called()
+        assert (self.folder / "Cookies").exists()
+        assert "2" in self.s._get_sequence_data()["accounts"]
+
+    def test_window_opened_after_the_question_stops_the_removal(self):
+        from claude_swap.desktop import DesktopError
+
+        def answer(_prompt):
+            self._open_window()
+            return "y"
+
+        with patch("builtins.input", side_effect=answer), \
+             patch.object(self.s, "_delete_account_files") as deleted, \
+             pytest.raises(DesktopError):
+            self.s.remove_account("2")
+        deleted.assert_not_called()
+        assert "2" in self.s._get_sequence_data()["accounts"]
+
+    def test_swap_leaves_the_folder_with_its_account(self):
+        before = self.s.desktop_windows()[0]
+        assert [r["used"] for r in before] == [False, True]
+        self.s.swap_accounts("1", "2")
+        after = {r["email"]: r for r in self.s.desktop_windows()[0]}
+        row = after["account2@example.com"]
+        assert row["number"] == "1"
+        assert row["folder"] == self.folder and row["used"]
+
+    def test_window_opened_while_purge_asks_stops_the_purge(self):
+        from claude_swap.desktop import DesktopError
+
+        def answer(_prompt):
+            self._open_window()
+            return "y"
+
+        with patch("builtins.input", side_effect=answer), \
+             pytest.raises(DesktopError):
+            self.s.purge()
+        assert (self.folder / "Cookies").exists()
+        assert self.s.sequence_file.exists()
+
+    def test_purge_holds_window_starts_until_the_backup_directory_is_gone(self):
+        """A window started between purge's last look and the deletion would
+        have its folder deleted under it."""
+        import shutil
+
+        from claude_swap import desktop
+        from claude_swap.locking import FileLock
+
+        held = {}
+        delete = shutil.rmtree
+
+        def rmtree(path, *args, **kwargs):
+            other = FileLock(desktop.launch_lock_path())
+            held[Path(path)] = not other.acquire(timeout=0)
+            other.release()
+            return delete(path, *args, **kwargs)
+
+        with patch("builtins.input", return_value="y"), \
+             patch("claude_swap.switcher.shutil.rmtree", side_effect=rmtree):
+            self.s.purge()
+
+        assert held[self.s.backup_dir] is True
+        assert not self.s.backup_dir.exists()
+        with FileLock(desktop.launch_lock_path(), timeout=0):
+            pass  # left behind, and free again
+
+    def test_start_that_waited_through_a_purge_starts_nothing(self, monkeypatch):
+        """The start had its account and folder before purge took the lock."""
+        from claude_swap import desktop
+
+        starts = []
+        monkeypatch.setattr(desktop, "_start", starts.append)
+        with patch("builtins.input", return_value="y"):
+            self.s.purge()
+
+        with pytest.raises(desktop.DesktopError, match="Nothing was started"):
+            desktop.open_window(self.folder)
+        assert starts == []
+        assert not self.s.backup_dir.exists()
+
+    def test_purge_names_the_folders_and_removes_them(self, capsys):
+        with patch("builtins.input", return_value="y"):
+            self.s.purge()
+        assert "Claude Desktop folders" in capsys.readouterr().out
+        assert not self.folder.exists()
+
+    @pytest.mark.parametrize("state", ["open", "unknown"])
+    def test_purge_refuses_unless_every_window_is_known_closed(self, state):
+        from claude_swap.desktop import DesktopError
+
+        if state == "open":
+            self._open_window()
+        else:
+            self.rows = None
+        with patch("builtins.input") as asked, pytest.raises(DesktopError):
+            self.s.purge()
+        asked.assert_not_called()
+        assert self.folder.exists()
+
+
 class TestActiveSlotFromLogin:
     """#489: the active slot is the one whose login the live store holds.
 
@@ -501,6 +659,78 @@ class TestActiveSlotFromLogin:
         assert entries["1"].decision_value()["five_hour"]["pct"] == 11
         assert self._backup(s, "1") == stored["1"]
         assert self._backup(s, "2") == stored["2"]
+        assert s._read_credentials() == live
+
+    def test_expired_login_is_renewed_under_a_relabelled_config(
+        self, temp_home, sample_sequence_data
+    ):
+        """The expired login says it is slot 2's while the config names slot
+        1: it is renewed and saved as slot 2's, and slot 1's backup stays."""
+        live = self._login("rt-2", "uuid-2", expires_at=1_000)
+        renewed = self._login("rt-2-renewed", "uuid-2")
+        s = self._switcher(sample_sequence_data, live, backups={"2": live})
+        asked: dict[str, str] = {}
+
+        def fetch(account_num, email, creds, **kwargs):
+            asked[account_num] = creds
+            return oauth.UsageOutcome({"five_hour": {"pct": 22}})
+
+        with patch(
+            "claude_swap.oauth.try_refresh_oauth_credentials",
+            return_value=oauth.RefreshOutcome(renewed, None),
+        ) as refresh, patch(
+            "claude_swap.oauth.try_fetch_usage_for_account", side_effect=fetch
+        ):
+            entries = s.usage_entries_by_account()
+        assert refresh.call_args.args[0] == live
+        assert asked == {"1": self._login("rt-stored-1"), "2": renewed}
+        assert entries["2"].decision_value()["five_hour"]["pct"] == 22
+        assert self._backup(s, "2") == renewed
+        assert s._read_credentials() == renewed
+        assert self._backup(s, "1") == self._login("rt-stored-1")
+
+    def test_login_replaced_before_the_lock_is_not_read_as_the_slots(
+        self, temp_home, sample_sequence_data
+    ):
+        """The usage pass read slot 2's expired login. By the time it holds
+        the lock the store holds slot 1's, and the config still names slot 2:
+        slot 1's login gives no reading for slot 2."""
+        read = self._login("rt-2", "uuid-2", expires_at=1_000)
+        s = self._switcher(
+            sample_sequence_data, self._login("rt-1", "uuid-1"),
+            label="2", backups={"2": read},
+        )
+        with patch(
+            "claude_swap.oauth.try_refresh_oauth_credentials"
+        ) as refresh, patch(
+            "claude_swap.oauth.try_fetch_usage_for_account"
+        ) as fetch:
+            record = s._fetch_active_usage("2", self._EMAILS["2"], read)
+        assert record.sentinel == USAGE_TOKEN_EXPIRED
+        refresh.assert_not_called()
+        fetch.assert_not_called()
+        assert self._backup(s, "2") == read
+
+    @pytest.mark.parametrize("case", ["login-without-ids", "slot-without-uuid"])
+    def test_config_decides_the_refresh_when_the_ids_settle_nothing(
+        self, temp_home, sample_sequence_data, case
+    ):
+        """Slot 2's expired login under a config that names slot 1 is left to
+        Claude Code when the login carries no ids, or slot 2 records no uuid
+        to hold them against."""
+        if case == "slot-without-uuid":
+            del sample_sequence_data["accounts"]["2"]["uuid"]
+        live = self._login(
+            "rt-2", None if case == "login-without-ids" else "uuid-2",
+            expires_at=1_000,
+        )
+        s = self._switcher(sample_sequence_data, live, backups={"2": live})
+        with patch(
+            "claude_swap.oauth.try_refresh_oauth_credentials"
+        ) as refresh:
+            record = s._fetch_active_usage("2", self._EMAILS["2"], live)
+        assert record.sentinel == USAGE_TOKEN_EXPIRED
+        refresh.assert_not_called()
         assert s._read_credentials() == live
 
     def test_no_false_duplicate_warning_under_a_relabelled_config(
@@ -2938,6 +3168,23 @@ class TestUsageFetchStamps:
         assert stamps["2"] is None
 
 
+@pytest.fixture
+def locked_reads_follow_the_stand_in():
+    """Under its locks the active refresh reads the live store twice, before
+    the request and before the live write, and asks how each read went
+    (``_read_active_credentials``). The tests that use this stand in for the
+    store through ``_read_credentials``; here both reads answer from that
+    stand-in, as reads with nothing wrong. A test about a read that went
+    wrong patches ``_read_active_credentials`` on its own switcher."""
+
+    def read(switcher):
+        return ActiveCredentials(switcher._read_credentials(), False)
+
+    with patch.object(ClaudeAccountSwitcher, "_read_active_credentials", read):
+        yield
+
+
+@pytest.mark.usefixtures("locked_reads_follow_the_stand_in")
 class TestActiveAccountRefresh:
     """`_fetch_active_usage`: an expired active token is refreshed under
     Claude Code's own lock protocol — owner or no owner. CC 2.1.218 adopts an
@@ -3042,6 +3289,193 @@ class TestActiveAccountRefresh:
         }
         write_live.assert_called_once_with(self._REFRESHED)
         write_backup.assert_called_once_with("1", "test@example.com", self._REFRESHED)
+
+    _SIGNED_IN = json.dumps({
+        "claudeAiOauth": {
+            "accessToken": "sk-signed-in",
+            "refreshToken": "rt-signed-in",
+            "expiresAt": 9999999999000,
+        }
+    })
+
+    def _refresh_while_the_store_changes(
+        self, switcher, live_after, *, backup_write=None, second_read=None
+    ):
+        """Run the refresh with a live store that holds ``_EXPIRED`` until
+        the request is out and ``live_after`` from then on. ``second_read``
+        stands in for the read made before the live write and returns an
+        ``ActiveCredentials``. Returns the result and the two write mocks."""
+        store = {"live": self._EXPIRED, "requested": False}
+
+        def refresh(credentials, **kw):
+            store["live"], store["requested"] = live_after, True
+            return oauth.RefreshOutcome(self._REFRESHED, None)
+
+        def read():
+            if store["requested"] and second_read is not None:
+                return second_read()
+            return ActiveCredentials(store["live"], False)
+
+        with patch.object(
+                 switcher, "_read_credentials", side_effect=lambda: store["live"]
+             ), \
+             patch.object(
+                 switcher, "_read_active_credentials", side_effect=read
+             ), \
+             patch.object(
+                 switcher, "_read_account_credentials", return_value=self._EXPIRED
+             ), \
+             patch.object(switcher, "_write_credentials") as write_live, \
+             patch.object(
+                 switcher, "_write_account_credentials", side_effect=backup_write
+             ) as write_backup, \
+             patch("claude_swap.oauth.try_refresh_oauth_credentials",
+                   side_effect=refresh), \
+             patch("claude_swap.oauth.try_fetch_usage_for_account",
+                   return_value=oauth.UsageOutcome({"five_hour": {"pct": 10}})):
+            result = switcher._fetch_active_usage(
+                "1", "test@example.com", self._EXPIRED
+            )
+        return result, write_live, write_backup
+
+    def test_sign_in_saved_during_the_request_is_not_overwritten(
+        self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict
+    ):
+        """Claude Code saves a sign-in without these locks. One that lands
+        while the refresh request is out stays in the live store; the
+        renewed login is kept in the slot's backup."""
+        switcher = self._switcher(sample_sequence_data)
+        result, write_live, write_backup = self._refresh_while_the_store_changes(
+            switcher, self._SIGNED_IN
+        )
+        write_live.assert_not_called()
+        write_backup.assert_called_once_with("1", "test@example.com", self._REFRESHED)
+        assert result.usage == {"five_hour": {"pct": 10}}
+
+    def test_mcp_sign_in_saved_during_the_request_is_kept(
+        self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict
+    ):
+        """An MCP sign-in saved during the request changes the stored item,
+        not the login in it: the login is renewed in place and the MCP entry
+        stays."""
+        switcher = self._switcher(sample_sequence_data)
+        mcp = {"server": {"token": "t"}}
+        with_mcp = json.dumps({**json.loads(self._EXPIRED), "mcpOAuth": mcp})
+        _, write_live, _ = self._refresh_while_the_store_changes(switcher, with_mcp)
+        write_live.assert_called_once()
+        assert json.loads(write_live.call_args.args[0]) == {
+            **json.loads(self._REFRESHED), "mcpOAuth": mcp,
+        }
+
+    def test_second_read_and_write_share_one_hold_of_the_config_lock(
+        self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict
+    ):
+        """A wait for the config lock between the two would be time in which
+        a sign-in can land unseen."""
+        from claude_swap.claude_locks import config_lock_dir
+
+        switcher = self._switcher(sample_sequence_data)
+        held = []
+
+        def second_read():
+            held.append(config_lock_dir().is_dir())
+            return ActiveCredentials(self._EXPIRED, False)
+
+        _, write_live, _ = self._refresh_while_the_store_changes(
+            switcher, self._EXPIRED, second_read=second_read
+        )
+        assert held == [True]
+        write_live.assert_called_once_with(self._REFRESHED)
+
+    def test_successor_without_a_backup_copy_is_written_over_a_new_sign_in(
+        self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict
+    ):
+        """The grant is consumed and the backup write failed, so the live
+        store is the only place left for the successor."""
+        switcher = self._switcher(sample_sequence_data)
+        _, write_live, _ = self._refresh_while_the_store_changes(
+            switcher, self._SIGNED_IN, backup_write=OSError("disk full")
+        )
+        write_live.assert_called_once_with(self._REFRESHED)
+
+    @pytest.mark.parametrize(
+        "failure",
+        ["read-error", "raises", "keychain-unreadable", "fallback-file-answered"],
+    )
+    def test_store_that_cannot_be_read_again_is_left_alone(
+        self, temp_home: Path, mock_claude_config: Path,
+        sample_sequence_data: dict, failure: str,
+    ):
+        """The store may hold a login this pass cannot see. The successor is
+        in the backup, and the pass reports the live token as still expired;
+        the next one restores it
+        (``test_stranded_live_store_is_restored_from_the_backup``).
+
+        In the last case the Keychain read failed and the fallback file
+        answered with the login that was renewed: what the file holds says
+        nothing about what the Keychain holds."""
+        switcher = self._switcher(sample_sequence_data)
+
+        def second_read():
+            if failure == "raises":
+                raise OSError("keychain")
+            return {
+                "read-error": ActiveCredentials(None, False),
+                "keychain-unreadable": ActiveCredentials("", True, True),
+                "fallback-file-answered": ActiveCredentials(
+                    self._EXPIRED, False, True
+                ),
+            }[failure]
+
+        result, write_live, write_backup = self._refresh_while_the_store_changes(
+            switcher, self._SIGNED_IN, second_read=second_read
+        )
+        write_live.assert_not_called()
+        write_backup.assert_called_once_with("1", "test@example.com", self._REFRESHED)
+        assert result.sentinel == USAGE_TOKEN_EXPIRED
+
+    @pytest.mark.parametrize(
+        "failure", ["read-error", "keychain-unreadable", "fallback-file-answered"]
+    )
+    def test_first_locked_read_that_did_not_see_the_store_consumes_nothing(
+        self, temp_home: Path, mock_claude_config: Path,
+        sample_sequence_data: dict, failure: str,
+    ):
+        """In the last case the Keychain read failed and the fallback file
+        answered with an expired login that matches the slot's backup. Both
+        can be the predecessor of what the Keychain holds, so its refresh
+        token is not sent."""
+        from claude_swap.json_output import USAGE_KEYCHAIN_UNAVAILABLE
+
+        switcher = self._switcher(sample_sequence_data)
+        first_read, sentinel = {
+            "read-error": (ActiveCredentials(None, False), USAGE_TOKEN_EXPIRED),
+            "keychain-unreadable": (
+                ActiveCredentials("", True, True), USAGE_KEYCHAIN_UNAVAILABLE,
+            ),
+            "fallback-file-answered": (
+                ActiveCredentials(self._EXPIRED, False, True),
+                USAGE_KEYCHAIN_UNAVAILABLE,
+            ),
+        }[failure]
+
+        with patch.object(
+                 switcher, "_read_active_credentials", return_value=first_read
+             ), \
+             patch.object(
+                 switcher, "_read_account_credentials", return_value=self._EXPIRED
+             ), \
+             patch.object(switcher, "_write_credentials") as write_live, \
+             patch.object(switcher, "_write_account_credentials") as write_backup, \
+             patch("claude_swap.oauth.try_refresh_oauth_credentials") as refresh:
+            result = switcher._fetch_active_usage(
+                "1", "test@example.com", self._EXPIRED
+            )
+
+        refresh.assert_not_called()
+        write_live.assert_not_called()
+        write_backup.assert_not_called()
+        assert result.sentinel == sentinel
 
     def test_the_active_refresh_keeps_its_short_wait(
         self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict
@@ -10242,6 +10676,7 @@ class TestStashAndRetentionStore:
         )
 
 
+@pytest.mark.usefixtures("locked_reads_follow_the_stand_in")
 class TestActiveRefreshProvenance:
     """_fetch_active_usage must not rotate-and-persist an unattributed
     credential — same hazard class as the switch-time blind backup."""
