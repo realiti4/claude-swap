@@ -7,6 +7,7 @@ the start and the activation are stand-ins.
 from __future__ import annotations
 
 import json
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -220,7 +221,7 @@ class TestOpenWindow:
         held: list[bool] = []
 
         def probe() -> None:
-            other = FileLock(profile.parent / desktop._LAUNCH_LOCK)
+            other = FileLock(desktop.launch_lock_path())
             got = other.acquire(timeout=0)
             held.append(not got)
             other.release()
@@ -228,18 +229,29 @@ class TestOpenWindow:
         mac.on_start = probe
         desktop.open_window(profile)
         assert held == [True]
-        with FileLock(profile.parent / desktop._LAUNCH_LOCK, timeout=0):
+        with FileLock(desktop.launch_lock_path(), timeout=0):
             pass  # released afterwards
 
     def test_a_second_cswap_waits_and_then_gives_up(
         self, mac: FakeMac, profile: Path, monkeypatch: pytest.MonkeyPatch
     ):
         monkeypatch.setattr(desktop, "_LOCK_TIMEOUT_S", 0.05)
-        profile.parent.mkdir(parents=True)
-        with FileLock(profile.parent / desktop._LAUNCH_LOCK):
+        with FileLock(desktop.launch_lock_path()):
             with pytest.raises(LockError):
                 desktop.open_window(profile)
         assert mac.starts == []
+
+    def test_a_start_that_finds_the_backup_directory_gone_starts_nothing(
+        self, mac: FakeMac, tmp_path: Path
+    ):
+        """``cswap purge`` ran while this start waited for the lock, and the
+        account went with the directory. Nothing is made again."""
+        backup = tmp_path / "purged"
+        profile = desktop.profile_dir(backup, "user@example.com", "")
+        with pytest.raises(desktop.DesktopError, match="Nothing was started"):
+            desktop.open_window(profile)
+        assert mac.starts == []
+        assert not backup.exists()
 
     def test_other_platforms_are_refused(
         self, mac: FakeMac, profile: Path, monkeypatch: pytest.MonkeyPatch
@@ -248,6 +260,41 @@ class TestOpenWindow:
         with pytest.raises(desktop.DesktopError, match="macOS"):
             desktop.open_window(profile)
         assert not profile.exists()
+
+
+class TestStartsHeld:
+    def test_a_start_waits_while_starts_are_held(
+        self, mac: FakeMac, profile: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        monkeypatch.setattr(desktop, "_LOCK_TIMEOUT_S", 0.05)
+        with desktop.starts_held():
+            with pytest.raises(LockError):
+                desktop.open_window(profile)
+        assert mac.starts == []
+        desktop.open_window(profile)
+        assert mac.starts == [profile]
+
+    def test_lock_file_outlives_the_backup_directory(
+        self, mac: FakeMac, tmp_path: Path
+    ):
+        """``cswap purge`` deletes the backup directory while it holds the
+        lock. A lock file inside it would be deleted too, and the next start
+        would take a fresh one."""
+        backup = tmp_path / "backup"
+        desktop.profile_dir(backup, "user@example.com", "").mkdir(parents=True)
+        with desktop.starts_held():
+            assert backup not in desktop.launch_lock_path().parents
+            shutil.rmtree(backup)
+            other = FileLock(desktop.launch_lock_path())
+            assert not other.acquire(timeout=0)
+        assert desktop.launch_lock_path().exists()
+
+    def test_nothing_is_held_where_no_window_can_start(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        monkeypatch.setattr(desktop, "supported", lambda: False)
+        with desktop.starts_held():
+            assert not desktop.launch_lock_path().exists()
 
 
 class TestStart:
@@ -379,7 +426,7 @@ class TestRemoveProfile:
         mac.run(self._used(profile))
         with pytest.raises(desktop.DesktopError):
             desktop.remove_profile(profile)
-        with FileLock(profile.parent / desktop._LAUNCH_LOCK, timeout=0):
+        with FileLock(desktop.launch_lock_path(), timeout=0):
             pass
 
 

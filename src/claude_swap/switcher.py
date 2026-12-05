@@ -11316,9 +11316,10 @@ class ClaudeAccountSwitcher:
         - Any stale legacy ~/.claude-swap-backup directory left around from
           before the XDG migration
 
-        One file is left on purpose: ``session.MIGRATION_LOCK`` in ``~/.claude``,
-        an empty lock file. Deleting a lock another launch may be holding lets
-        a third one take a fresh copy of it at the same time.
+        Two files are left on purpose, both empty lock files in ``~/.claude``:
+        ``session.MIGRATION_LOCK``, and on macOS ``desktop.LAUNCH_LOCK``,
+        which this holds while it deletes. Deleting a lock another launch may
+        be holding lets a third one take a fresh copy of it at the same time.
         """
         self._refuse_session_shell()
         legacy = get_legacy_backup_root()
@@ -11422,151 +11423,154 @@ class ClaudeAccountSwitcher:
             print(dimmed("Cancelled"))
             return
 
-        # Again, before anything is deleted: a window may have been opened
-        # while the question waited.
-        desktop.ensure_none_open(self.backup_dir)
-
         removed_items = []
 
-        # TEAR THE PIN DOWN FIRST — both halves, before the rmtree.
-        #
-        # THE WIRING, because purge deletes backup_dir while `.claude.json`'s
-        # env block is not in there and Claude Code applies it at boot. Left
-        # behind it points every hand-launched `claude` at a port nothing
-        # serves, with nothing left that knows how to remove it.
-        #
-        # AND THE DAEMON, which unwiring does not touch: the proxy is a
-        # SEPARATE PROCESS holding OAuth bearers, and the rmtree takes the
-        # cert dir and `proxy.json` with it, leaving nothing on the machine
-        # that names its port. `clear_pin` does both and already tolerates a
-        # missing or broken package, which is why it needs no guard here.
-        #
-        # RE-READ AROUND IT, DO NOT TRUST A RETURN: neither bool separates
-        # "nothing to remove" from "the lock was contended", so only reading
-        # the configs tells ABSENT from FAILED. A survivor warns and the purge
-        # continues, and the message names the file and the keys because after
-        # this the user is the only one who can remove it.
-        from claude_swap import pin as _pin
+        # Window starts wait from this last look for an open window until
+        # the backup directory is gone: one started in between would have
+        # its folder deleted under it. A window opened while the question
+        # waited stops the purge here, before anything is deleted.
+        with desktop.starts_held():
+            desktop.ensure_none_open(self.backup_dir)
 
-        # CAPTURED BEFORE THE CLEAR, because the receipt is one of the things
-        # the clear removes and it is the only record of WHICH env keys were
-        # cswap's. `wired_config_paths` afterwards returned empty for two
-        # opposite reasons — the wiring went, or the RECEIPT went and left the
-        # wiring behind — and on a sidecar-era wiring with an unwritable
-        # config dir it is always the second: `clear_pin` clears the writable
-        # sidecar, the config then reads as unwired, and this printed
-        # "Removed: Cloud pin wiring" with NO warning while HTTPS_PROXY and
-        # CSWAP_PIN_PORT still named a dead port. Measured, not reasoned.
-        before = _pin.wired_env_keys(self)
-        # GUARDED LIKE EVERY OTHER STEP IN THIS FUNCTION. `clear_pin` is not
-        # documented never-raising and several of its steps are not guarded —
-        # `_pinned_email_now`, `clear_wiring` (whose `_write_json` catches only
-        # OSError and ConfigError), and `_ledger_path`, which calls
-        # `get_backup_root()`. This is the FIRST destructive step and it runs
-        # after the user has already confirmed, so a raise here leaves the
-        # credentials, the session profiles and `backup_dir` in place and exits
-        # with a traceback — the one partial failure in `purge` that does not
-        # `warning()` and continue.
-        try:
-            _pin.clear_pin(self)
-        except Exception as exc:  # noqa: BLE001 — purge continues, always
-            warning(
-                f"Could not clear the cloud pin ({type(exc).__name__}: {exc}). "
-                "Continuing the purge; the wiring check below still reports "
-                "what survived."
-            )
-        # NAME THE FILE THAT ACTUALLY SURVIVED. This printed
-        # `get_global_config_path()` after asking a check that reads BOTH
-        # configs, so when the survivor was the other one the user was sent to
-        # a file that was already clean — while the wiring that strands them
-        # sat in a file they were never told about. By this point the record,
-        # cert dir and daemon state are gone, so hand editing is the only cure
-        # and naming the wrong file is the whole failure.
-        survivors = _pin.env_keys_survive(before)
-        if before and not survivors:
-            removed_items.append("Cloud pin wiring in .claude.json")
-        for path, names in survivors.items():
-            # NAMES THE KEYS, not the marker. The advice used to say to delete
-            # `"_cswapPinWiredKeys"`, which a sidecar-era config never carried
-            # — and the sidecar that lists the real keys is about to be
-            # rmtree'd, so after this nothing can reconstruct them.
-            warning(
-                f"Could not remove the cloud pin wiring; edit {path} by hand "
-                f"and delete these entries from its \"env\" block: "
-                + ", ".join(names)
-            )
+            # TEAR THE PIN DOWN FIRST — both halves, before the rmtree.
+            #
+            # THE WIRING, because purge deletes backup_dir while `.claude.json`'s
+            # env block is not in there and Claude Code applies it at boot. Left
+            # behind it points every hand-launched `claude` at a port nothing
+            # serves, with nothing left that knows how to remove it.
+            #
+            # AND THE DAEMON, which unwiring does not touch: the proxy is a
+            # SEPARATE PROCESS holding OAuth bearers, and the rmtree takes the
+            # cert dir and `proxy.json` with it, leaving nothing on the machine
+            # that names its port. `clear_pin` does both and already tolerates a
+            # missing or broken package, which is why it needs no guard here.
+            #
+            # RE-READ AROUND IT, DO NOT TRUST A RETURN: neither bool separates
+            # "nothing to remove" from "the lock was contended", so only reading
+            # the configs tells ABSENT from FAILED. A survivor warns and the purge
+            # continues, and the message names the file and the keys because after
+            # this the user is the only one who can remove it.
+            from claude_swap import pin as _pin
 
-        # Remove credentials. On macOS backups may be in the Keychain and/or .enc
-        # files (auto-fallback), so clean both; Linux/WSL/Windows are file-only.
-        data = self._get_sequence_data()
-        if data:
-            for account_num, account_info in data.get("accounts", {}).items():
-                email = account_info.get("email", "")
-                nums = [account_num]
-                if str(account_num) != "None":
-                    nums.append("None")
-                usernames = [f"account-{num}-{email}" for num in nums]
+            # CAPTURED BEFORE THE CLEAR, because the receipt is one of the things
+            # the clear removes and it is the only record of WHICH env keys were
+            # cswap's. `wired_config_paths` afterwards returned empty for two
+            # opposite reasons — the wiring went, or the RECEIPT went and left the
+            # wiring behind — and on a sidecar-era wiring with an unwritable
+            # config dir it is always the second: `clear_pin` clears the writable
+            # sidecar, the config then reads as unwired, and this printed
+            # "Removed: Cloud pin wiring" with NO warning while HTTPS_PROXY and
+            # CSWAP_PIN_PORT still named a dead port. Measured, not reasoned.
+            before = _pin.wired_env_keys(self)
+            # GUARDED LIKE EVERY OTHER STEP IN THIS FUNCTION. `clear_pin` is not
+            # documented never-raising and several of its steps are not guarded —
+            # `_pinned_email_now`, `clear_wiring` (whose `_write_json` catches only
+            # OSError and ConfigError), and `_ledger_path`, which calls
+            # `get_backup_root()`. This is the FIRST destructive step and it runs
+            # after the user has already confirmed, so a raise here leaves the
+            # credentials, the session profiles and `backup_dir` in place and exits
+            # with a traceback — the one partial failure in `purge` that does not
+            # `warning()` and continue.
+            try:
+                _pin.clear_pin(self)
+            except Exception as exc:  # noqa: BLE001 — purge continues, always
+                warning(
+                    f"Could not clear the cloud pin ({type(exc).__name__}: {exc}). "
+                    "Continuing the purge; the wiring check below still reports "
+                    "what survived."
+                )
+            # NAME THE FILE THAT ACTUALLY SURVIVED. This printed
+            # `get_global_config_path()` after asking a check that reads BOTH
+            # configs, so when the survivor was the other one the user was sent to
+            # a file that was already clean — while the wiring that strands them
+            # sat in a file they were never told about. By this point the record,
+            # cert dir and daemon state are gone, so hand editing is the only cure
+            # and naming the wrong file is the whole failure.
+            survivors = _pin.env_keys_survive(before)
+            if before and not survivors:
+                removed_items.append("Cloud pin wiring in .claude.json")
+            for path, names in survivors.items():
+                # NAMES THE KEYS, not the marker. The advice used to say to delete
+                # `"_cswapPinWiredKeys"`, which a sidecar-era config never carried
+                # — and the sidecar that lists the real keys is about to be
+                # rmtree'd, so after this nothing can reconstruct them.
+                warning(
+                    f"Could not remove the cloud pin wiring; edit {path} by hand "
+                    f"and delete these entries from its \"env\" block: "
+                    + ", ".join(names)
+                )
 
-                # .enc files (Linux/WSL/Windows always; macOS fallback copies).
-                for num in nums:
-                    cred_file = self.credentials_dir / f".creds-{num}-{email}.enc"
-                    try:
-                        if cred_file.exists():
-                            cred_file.unlink()
-                            removed_items.append(f"Credential file: {cred_file.name}")
-                    except Exception:
-                        pass  # Ignore errors during purge
+            # Remove credentials. On macOS backups may be in the Keychain and/or .enc
+            # files (auto-fallback), so clean both; Linux/WSL/Windows are file-only.
+            data = self._get_sequence_data()
+            if data:
+                for account_num, account_info in data.get("accounts", {}).items():
+                    email = account_info.get("email", "")
+                    nums = [account_num]
+                    if str(account_num) != "None":
+                        nums.append("None")
+                    usernames = [f"account-{num}-{email}" for num in nums]
 
-                # macOS Keychain items via `security` (current macOS backend).
-                if self.platform == Platform.MACOS:
-                    for username in usernames:
+                    # .enc files (Linux/WSL/Windows always; macOS fallback copies).
+                    for num in nums:
+                        cred_file = self.credentials_dir / f".creds-{num}-{email}.enc"
                         try:
-                            macos_keychain.delete_password(SECURITY_SERVICE, username)
-                            removed_items.append(f"Credential: {username}")
+                            if cred_file.exists():
+                                cred_file.unlink()
+                                removed_items.append(f"Credential file: {cred_file.name}")
                         except Exception:
                             pass  # Ignore errors during purge
 
-                # Items the legacy ``keyring`` library stored (service
-                # ``claude-code``) that the keyring → security migration left
-                # behind: its keyring-less fallback in 0.23–0.30 copied without
-                # deleting, a delete can fail, and an ambiguous account-None is
-                # never attributed. Best-effort through ``security`` (deleting
-                # another app's item never prompts). Checked attribute-only first
-                # so the summary lists only items that were there. Windows
-                # Credential Manager entries from before 0.11 are out of reach
-                # without the keyring library; Linux/WSL never used one.
-                if self.platform == Platform.MACOS:
-                    for username in usernames:
-                        try:
-                            if macos_keychain.item_exists(KEYRING_SERVICE, username):
-                                macos_keychain.delete_password(KEYRING_SERVICE, username)
-                                removed_items.append(
-                                    f"Legacy keyring credential: {username}"
-                                )
-                        except Exception:
-                            pass  # Ignore errors during purge
+                    # macOS Keychain items via `security` (current macOS backend).
+                    if self.platform == Platform.MACOS:
+                        for username in usernames:
+                            try:
+                                macos_keychain.delete_password(SECURITY_SERVICE, username)
+                                removed_items.append(f"Credential: {username}")
+                            except Exception:
+                                pass  # Ignore errors during purge
 
-        # Session-profile keychain entries must go BEFORE the backup dir:
-        # the hashed service names are derived from the dir paths and can't
-        # be recomputed once the directories are deleted.
-        if session_dirs:
-            from claude_swap.session import delete_macos_keychain_entry
+                    # Items the legacy ``keyring`` library stored (service
+                    # ``claude-code``) that the keyring → security migration left
+                    # behind: its keyring-less fallback in 0.23–0.30 copied without
+                    # deleting, a delete can fail, and an ambiguous account-None is
+                    # never attributed. Best-effort through ``security`` (deleting
+                    # another app's item never prompts). Checked attribute-only first
+                    # so the summary lists only items that were there. Windows
+                    # Credential Manager entries from before 0.11 are out of reach
+                    # without the keyring library; Linux/WSL never used one.
+                    if self.platform == Platform.MACOS:
+                        for username in usernames:
+                            try:
+                                if macos_keychain.item_exists(KEYRING_SERVICE, username):
+                                    macos_keychain.delete_password(KEYRING_SERVICE, username)
+                                    removed_items.append(
+                                        f"Legacy keyring credential: {username}"
+                                    )
+                            except Exception:
+                                pass  # Ignore errors during purge
 
-            for d in session_dirs:
-                delete_macos_keychain_entry(d)
-            removed_items.append(
-                f"Session profiles: {', '.join(d.name for d in session_dirs)}"
-            )
+            # Session-profile keychain entries must go BEFORE the backup dir:
+            # the hashed service names are derived from the dir paths and can't
+            # be recomputed once the directories are deleted.
+            if session_dirs:
+                from claude_swap.session import delete_macos_keychain_entry
 
-        # Remove backup directory
-        if self.backup_dir.exists():
-            # Close log handlers before deleting (required on Windows)
-            for handler in self._logger.handlers[:]:
-                handler.close()
-                self._logger.removeHandler(handler)
+                for d in session_dirs:
+                    delete_macos_keychain_entry(d)
+                removed_items.append(
+                    f"Session profiles: {', '.join(d.name for d in session_dirs)}"
+                )
 
-            shutil.rmtree(self.backup_dir)
-            removed_items.append(f"Directory: {self.backup_dir}")
+            # Remove backup directory
+            if self.backup_dir.exists():
+                # Close log handlers before deleting (required on Windows)
+                for handler in self._logger.handlers[:]:
+                    handler.close()
+                    self._logger.removeHandler(handler)
+
+                shutil.rmtree(self.backup_dir)
+                removed_items.append(f"Directory: {self.backup_dir}")
 
         # Also clean a stale legacy directory if it somehow still exists
         # (e.g. a partial pre-migration state, or files re-created after init).
