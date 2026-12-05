@@ -3933,8 +3933,9 @@ class ClaudeAccountSwitcher:
     def _live_identity_matches(self, email: str, org_uuid: str) -> bool:
         """Whether the live config identity is (email, org_uuid) right now.
 
-        The under-lock TOCTOU identity re-check shared by the locked refresh
-        and the rotated-backup resync: a switch or /login landing between a
+        The under-lock TOCTOU identity re-check of the rotated-backup resync,
+        and of the locked refresh for a login that does not say whose it is
+        (``_live_login_is_slots``): a switch or /login landing between a
         caller's pre-lock read and its lock acquisition changes this identity,
         and a mismatch means the live store is no longer the caller's account
         — nothing there is its to adopt, consume, or overwrite. Compares the
@@ -3942,6 +3943,36 @@ class ClaudeAccountSwitcher:
         """
         identity = self._get_current_account()
         return identity is not None and identity == (email, org_uuid or "")
+
+    def _live_login_is_slots(
+        self, live: str, account_num: str, email: str, org_uuid: str
+    ) -> bool:
+        """Whether the live store, as just read under the lock, is still slot
+        ``account_num``'s: the locked refresh's check that no switch or
+        sign-in replaced the login since its pre-lock read.
+
+        The account ids the login carries (``oauth.login_account_ids``)
+        decide, as they do in ``_active_slot``: the slot they name is the
+        owner, and a slot they rule out is not, whatever the config names.
+        The config cannot decide for such a login. Another host can relabel
+        it while the login stays (see ``_active_slot``), and going by it
+        would leave an expired login that never moved unrefreshed for as long
+        as the label is wrong.
+
+        The config decides (``_live_identity_matches``) when the ids settle
+        nothing: a login without them, an empty or non-OAuth store, a slot
+        with no recorded uuid.
+        """
+        ids = oauth.login_account_ids(live)
+        if ids:
+            data = self._get_sequence_data() or {}
+            owner = self._slot_for_login_ids(data, *ids)
+            if owner is not None:
+                return owner == str(account_num)
+            account = data.get("accounts", {}).get(str(account_num), {})
+            if self._login_ids_fit_slot(account, *ids) is False:
+                return False
+        return self._live_identity_matches(email, org_uuid)
 
     def _is_default_login_from_another_profile(
         self, email: str, org_uuid: str
@@ -4135,8 +4166,9 @@ class ClaudeAccountSwitcher:
         ``cached`` picks the backup reads: the display cache for views and
         the engine, fresh reads for a caller that acts on the answer. The
         answer itself licenses no write. The checks made under a lock before
-        a credential is written (``_live_identity_matches``,
-        ``_classify_outgoing_credential``) are separate from it.
+        a credential is written (``_live_login_is_slots``,
+        ``_live_identity_matches``, ``_classify_outgoing_credential``) are
+        separate from it.
         """
         label_slot = self._find_account_slot(data, *identity)
         accounts = data.get("accounts", {})
@@ -5623,7 +5655,12 @@ class ClaudeAccountSwitcher:
           slot backup; backup even survives a failing live write). A consumed
           generation left as the live credential is the account-death shape —
           the token endpoint rejects its reuse (verified: invalid_grant on
-          re-presentation, siblings unaffected).
+          re-presentation, siblings unaffected). The active store is left
+          unwritten when the backup holds the successor and a second read
+          does not show the login that was renewed: a sign-in was saved while
+          the request was out, or the store cannot be read. A new login
+          stays; after a failed read the next pass restores the successor
+          from the backup.
         """
         oauth_data = oauth.extract_oauth_data(creds)
         if not oauth_data or not oauth_data.get("accessToken"):
@@ -5796,12 +5833,24 @@ class ClaudeAccountSwitcher:
                 FileLock(self.lock_file),
                 claude_credentials_lock(),
             ):
-                live = self._read_credentials()
+                seen = self._read_active_credentials()
+                if seen.keychain_unavailable or seen.degraded:
+                    # The Keychain read failed, whether or not the fallback
+                    # file answered. That file can hold the consumed
+                    # predecessor and agree with the slot's backup, and the
+                    # account ids in it would pass the identity check below,
+                    # so nothing here may be consumed: the same refusal as
+                    # the one made on the collector's read above.
+                    return _defer(
+                        force_refresh
+                        or FetchRecord(sentinel=USAGE_KEYCHAIN_UNAVAILABLE)
+                    )
+                live = seen.value
                 if live is None:
-                    # Read ERROR (locked keychain, unreadable store) — not
-                    # absence. The store may hold a newer credential we
-                    # cannot see; guessing here could consume a superseded
-                    # grant. Defer to the next pass.
+                    # Read ERROR (unreadable store) — not absence. The store
+                    # may hold a newer credential we cannot see; guessing
+                    # here could consume a superseded grant. Defer to the
+                    # next pass.
                     return _defer(force_refresh)
                 live_oauth = oauth.extract_oauth_data(live) if live else None
                 # Under-lock TOCTOU guards. A `cswap switch` or `/login`
@@ -5809,20 +5858,24 @@ class ClaudeAccountSwitcher:
                 # acquisition replaces the live credential (and the config
                 # identity). Two independent checks, because rotation and
                 # switching move different markers:
-                # - identity (config oauthAccount, email AND organization —
-                #   two managed slots may share an email across orgs): a
-                #   switch/login changes it; a CC token rotation does not.
-                #   Mismatch → the live store now belongs to another account
-                #   — nothing here is ours to adopt, consume, or overwrite.
-                #   Runs even when the live blob is empty or non-OAuth
-                #   (live_oauth None): a switch to an API-key account landing
-                #   in the gap leaves exactly that shape. An empty live WITH
-                #   our identity (CC cleared the credential) still passes —
-                #   that is a recovery case.
+                # - identity (``_live_login_is_slots``): the account ids in
+                #   the login just re-read, else the config's oauthAccount
+                #   (email AND organization — two managed slots may share an
+                #   email across orgs). A switch/login changes it; a CC token
+                #   rotation does not. Mismatch → the live store now belongs
+                #   to another account — nothing here is ours to adopt,
+                #   consume, or overwrite. Runs even when the live blob is
+                #   empty or non-OAuth (live_oauth None): a switch to an
+                #   API-key account landing in the gap leaves exactly that
+                #   shape, and the config decides it. An empty live WITH our
+                #   identity (CC cleared the credential) still passes — that
+                #   is a recovery case.
                 # - lineage (refresh-token fingerprint): decides whether the
                 #   live bytes may be CONSUMED or must be replaced from the
                 #   backup.
-                if not self._live_identity_matches(email, org_uuid):
+                if not self._live_login_is_slots(
+                    live, account_num, email, org_uuid
+                ):
                     return _defer(force_refresh)
                 if (
                     live_oauth
@@ -6108,21 +6161,63 @@ class ClaudeAccountSwitcher:
                                 "active store.",
                                 account_num,
                             )
+                    # The live store is written only when a second read shows
+                    # it still holds the login read under these locks. Claude
+                    # Code saves a sign-in under its storage write lock
+                    # (``.storage-write`` in the config directory, read in
+                    # 2.1.337), which this path does not take, so one can
+                    # land while the request above is out. That login is
+                    # newer than anything here and stays; the slot's backup
+                    # then keeps the successor alone. A second read that
+                    # fails is treated the same way, since the store may hold
+                    # a login this pass cannot see: the next pass writes the
+                    # backup's copy through the restore branch above. Without
+                    # a backup copy the write goes ahead unseen: a consumed
+                    # grant's successor must exist somewhere.
+                    replaced = unseen = False
                     try:
                         # _write_credentials can touch ~/.claude.json (via
-                        # _clear_managed_key) — the config lock covers just
-                        # this write. A timeout here is a live-write failure
-                        # (the grant is already consumed), not a defer.
-                        # A successor built from the backup (or the
-                        # collector's read) carries that snapshot's shared
-                        # fields (mcpOAuth, ...); the live store's are current.
-                        live_write = working
-                        if refresh_input != live:
-                            live_write = self._prepare_credentials_for_activation(
-                                working, live
-                            )
+                        # _clear_managed_key) — the config lock covers the
+                        # second read and this write, nothing else. A timeout
+                        # here is a live-write failure (the grant is already
+                        # consumed), not a defer.
                         with claude_config_lock():
-                            self._write_credentials(live_write)  # active store — CC reads this
+                            current = live
+                            if backup_ok:
+                                # The rule of ``_live_login_holds``: a read
+                                # error, an unreadable Keychain, and a
+                                # Keychain failure that the fallback file
+                                # covered all leave what Claude Code holds
+                                # unseen.
+                                try:
+                                    seen = self._read_active_credentials()
+                                except Exception:
+                                    seen = None
+                                unseen = (
+                                    seen is None
+                                    or seen.value is None
+                                    or seen.keychain_unavailable
+                                    or seen.degraded
+                                )
+                                if not unseen:
+                                    current = seen.value
+                                    replaced = (
+                                        oauth.credential_fingerprint(current)
+                                        != oauth.credential_fingerprint(live)
+                                    )
+                            if not (replaced or unseen):
+                                # The shared fields (mcpOAuth, ...) are the
+                                # live store's, as of the second read: a
+                                # successor built from the backup or the
+                                # collector's read carries that snapshot's,
+                                # and Claude Code can save one while the
+                                # request is out.
+                                live_write = working
+                                if refresh_input != current:
+                                    live_write = self._prepare_credentials_for_activation(
+                                        working, current
+                                    )
+                                self._write_credentials(live_write)  # active store — CC reads this
                     except Exception:
                         live_ok = False
                         self._logger.warning(
@@ -6134,6 +6229,22 @@ class ClaudeAccountSwitcher:
                             "" if backup_ok
                             else "; the rotated credential was NOT persisted "
                                  "anywhere — re-login may be required",
+                        )
+                    if replaced:
+                        self._logger.info(
+                            "The live login changed while account %s's was "
+                            "being renewed; it was left alone and the renewed "
+                            "login is in the slot's backup.",
+                            account_num,
+                        )
+                    elif unseen:
+                        live_ok = False
+                        self._logger.warning(
+                            "The live store could not be read again before "
+                            "account %s's renewed login was written to it; "
+                            "it was left alone and the renewed login is in "
+                            "the slot's backup.",
+                            account_num,
                         )
                     if posted and (backup_ok or live_ok):
                         # A failed write of either store has its own warning
@@ -6283,6 +6394,10 @@ class ClaudeAccountSwitcher:
             ):
                 # Identity re-check under the lock: a switch/login landing in
                 # the gap means the live store is no longer this account's.
+                # By the config alone, also for a login that carries account
+                # ids: a skipped resync only leaves the backup stale, which
+                # the locked refresh allows for, and nothing here can tell
+                # an older live login from a newer stored one.
                 if not self._live_identity_matches(email, org_uuid):
                     return
                 # Verdict re-check under the lock: slot mutations hold this
