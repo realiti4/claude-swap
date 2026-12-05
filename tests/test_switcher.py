@@ -724,10 +724,10 @@ class TestActiveSlotFromLogin:
     def test_stamped_ids_stay_while_they_alone_name_the_slot(
         self, temp_home, sample_sequence_data, slot_2_stores_it
     ):
-        """An expired login no backup holds, under a config naming slot 1: its
-        ids are all that say it is slot 2's. Stripped, the next pass answers
-        slot 1 and restores slot 1's backup over slot 2's only grant. They go
-        once slot 2's backup holds the login."""
+        """An expired login under a config naming slot 1: its ids are all that
+        say it is slot 2's, whether or not slot 2's backup holds it. Stripped,
+        a renewal Claude Code makes without them is answered slot 1, whose
+        backup is then restored over slot 2's only grant."""
         live = self._login("rt-2-renewed", "uuid-2", expires_at=1_000)
         older = self._login("rt-2-older", expires_at=500)
         s = self._switcher(
@@ -748,7 +748,7 @@ class TestActiveSlotFromLogin:
                     s.usage_entries_by_account()
         assert "rt-2-renewed" in s._read_credentials()
         assert s.current_account_number() == "2"
-        assert ("uuid-2" in s._read_credentials()) is not slot_2_stores_it
+        assert "uuid-2" in s._read_credentials()
 
     def test_stamped_ids_stay_when_another_slots_backup_would_outvote_them(
         self, temp_home, sample_sequence_data
