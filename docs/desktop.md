@@ -43,7 +43,7 @@ Conversations started in the VS Code extension can be opened from a window's Cod
 
 The Code tab's own list of conversations is kept per window. A conversation you start in account 1's window is not listed in account 2's window, and continuing one desktop conversation in another account's window is not supported.
 
-The terminal does list them: `claude --resume` in the project's folder shows a conversation that was started in a desktop window (seen with Claude Code 2.1.337). So `cswap run 2 -- --resume` is a way to pick one up under another account. Opening one that way was not tried.
+The terminal does list them: `claude --resume` in the project's folder shows a conversation that was started in a desktop window (seen with Claude Code 2.1.337). To pick one up under another account you can try `cswap run 2 -- --resume`. Opening one that way was not tried.
 
 Read in the app's code, not tried: a copy on its own data folder turns off the local pairing with the Claude in Chrome extension.
 
