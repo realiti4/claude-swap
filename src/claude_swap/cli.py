@@ -581,10 +581,10 @@ def _desktop_command(argv: list[str]) -> None:
     parser = argparse.ArgumentParser(
         prog=f"{_prog_name()} desktop",
         description=(
-            "[EXPERIMENTAL, macOS] Open a Claude Desktop window for a stored "
-            "account, beside the normal app and the other accounts' windows. "
-            "Each window keeps its own sign-in: you sign in there once. With "
-            "no account, lists the windows."
+            "[EXPERIMENTAL, macOS and Windows] Open a Claude Desktop window "
+            "for a stored account, beside the normal app and the other "
+            "accounts' windows. Each window keeps its own sign-in: you sign "
+            "in there once. With no account, lists the windows."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
@@ -617,7 +617,7 @@ Examples:
         from claude_swap import desktop
 
         if not desktop.supported():
-            raise desktop.DesktopError("cswap desktop works on macOS only for now.")
+            raise desktop.DesktopError(desktop.UNSUPPORTED)
         switcher = ClaudeAccountSwitcher(debug=args.debug)
         _guard_root(switcher)
 
@@ -704,6 +704,8 @@ def _desktop_other_account_note(
 
 def _print_desktop_windows(switcher: ClaudeAccountSwitcher) -> None:
     """Print the list `cswap desktop` shows with no account."""
+    from claude_swap import desktop
+
     rows, strays = switcher.desktop_windows()
     if not rows:
         print(dimmed("No accounts are managed yet."))
@@ -726,7 +728,7 @@ def _print_desktop_windows(switcher: ClaudeAccountSwitcher) -> None:
             )
             print(f"     {muted(note)}")
     if any(r["open"] is None for r in rows if r["used"]):
-        warning("Could not read the process list, so open windows are not marked.")
+        warning(f"{desktop.cannot_tell()}, so open windows are not marked.")
     if strays:
         root = rows[0]["folder"].parent
         print(muted(
@@ -1828,7 +1830,7 @@ Commands:
   %(prog)s run <num|email> [-- ...]   run as an account, this terminal only
   %(prog)s run                        run the current dir's mapped account
   %(prog)s rc <num|email> [name]      Remote Control as an account
-  %(prog)s desktop <num|email>        Claude Desktop window for an account (macOS)
+  %(prog)s desktop <num|email>        Claude Desktop window for an account (macOS, Windows)
   %(prog)s desktop                    list the Claude Desktop windows
   %(prog)s map <num|email> [path]     map a directory to an account
   %(prog)s map                        list directory mappings

@@ -197,6 +197,7 @@ class TestDesktopFolders:
 
         self.rows: list | None = []
         monkeypatch.setattr(desktop, "supported", lambda: True)
+        monkeypatch.setattr(desktop, "_windows", lambda: False)
         monkeypatch.setattr(desktop, "_process_list", lambda: self.rows)
         self.s = ClaudeAccountSwitcher()
         self.s._setup_directories()

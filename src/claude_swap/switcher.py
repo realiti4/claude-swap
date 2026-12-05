@@ -9852,9 +9852,10 @@ class ClaudeAccountSwitcher:
           before the XDG migration
 
         Two files are left on purpose, both empty lock files in ``~/.claude``:
-        ``session.MIGRATION_LOCK``, and on macOS ``desktop.LAUNCH_LOCK``,
-        which this holds while it deletes. Deleting a lock another launch may
-        be holding lets a third one take a fresh copy of it at the same time.
+        ``session.MIGRATION_LOCK``, and where ``cswap desktop`` works
+        ``desktop.LAUNCH_LOCK``, which this holds while it deletes. Deleting
+        a lock another launch may be holding lets a third one take a fresh
+        copy of it at the same time.
         """
         self._refuse_session_shell()
         legacy = get_legacy_backup_root()
