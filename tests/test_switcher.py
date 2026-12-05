@@ -716,8 +716,10 @@ class TestActiveSlotFromLogin:
         assert asked == {"1": self._login("rt-stored-1"), "2": renewed}
         assert entries["2"].decision_value()["five_hour"]["pct"] == 22
         assert self._backup(s, "2") == renewed
-        # The live write drops the stamped ids; the backup keeps them.
-        assert s._read_credentials() == self._login("rt-2-renewed")
+        # Only the file write drops the stamped ids; the Keychain write keeps them.
+        assert s._read_credentials() == (
+            renewed if s._store._use_keychain() else self._login("rt-2-renewed")
+        )
         assert self._backup(s, "1") == self._login("rt-stored-1")
 
     def test_login_replaced_before_the_lock_is_not_read_as_the_slots(
