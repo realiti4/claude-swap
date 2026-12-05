@@ -5243,6 +5243,18 @@ class ClaudeAccountSwitcher:
             == oauth.credential_fingerprint(live)
         )
 
+    def _login_owner_unknown(self, login: str) -> bool:
+        """Whether nothing says whose ``login`` is: a grant that carries no
+        account ids and that no slot's backup holds."""
+        if oauth.login_account_ids(login) or not (
+            oauth.extract_oauth_data(login) or {}
+        ).get("refreshToken"):
+            return False
+        accounts = (self._get_sequence_data() or {}).get("accounts", {})
+        return not any(
+            self._backup_holds_login(accounts, num, login) for num in accounts
+        )
+
     def _active_slot(
         self, data: dict, identity: tuple[str, str], *, cached: bool = True
     ) -> tuple[str | None, ActiveCredentials | None]:
@@ -7301,6 +7313,14 @@ class ClaudeAccountSwitcher:
                     # right now — defer rather than fight it.
                     restore_source = None
                     posted = False
+                    # Judged before this pass moves the backup. A login that
+                    # says nothing about whose it is and that no backup holds
+                    # is not overwritten unkept: only the label made this slot
+                    # its owner.
+                    owner_unknown = (
+                        oauth.credential_fingerprint(live) != backup_fp
+                        and self._login_owner_unknown(live)
+                    )
                     # A prior pass may have already POSTed the backup's
                     # refresh token and failed to persist the successor
                     # anywhere durable (the both-fail arm below stashes it
@@ -7477,6 +7497,7 @@ class ClaudeAccountSwitcher:
                                 adopted_live is not None or bool(live_verdict)
                             )
                             if attributed_live:
+                                owner_unknown = False
                                 if adopted_live is not None:
                                     refresh_input = adopted_live
                                     backup = adopted_live
@@ -7743,6 +7764,15 @@ class ClaudeAccountSwitcher:
                                     live_write = self._prepare_credentials_for_activation(
                                         working, current
                                     )
+                                    if owner_unknown:
+                                        self._store._write_unclaimed_credential(
+                                            current,
+                                            {
+                                                "reason": "unowned-live-login",
+                                                "configSlot": account_num,
+                                                "fingerprint": oauth.credential_fingerprint(current),
+                                            },
+                                        )
                                 self._write_credentials(live_write)  # active store — CC reads this
                     except Exception:
                         live_ok = False

@@ -763,6 +763,53 @@ class TestActiveSlotFromLogin:
         assert s.current_account_number() == "1"
         assert "uuid-1" in s._read_credentials()
 
+    @pytest.mark.parametrize(
+        "slot_1_expires_at, refresh_ok",
+        [(9_999_999_999_000, True), (2_000, True), (2_000, False)],
+    )
+    def test_idless_login_no_backup_holds_is_stashed_before_the_labelled_slots_write(
+        self, temp_home, sample_sequence_data, slot_1_expires_at, refresh_ok
+    ):
+        """The end state every route that drops the ids reaches (a strip
+        before a relabel, the file backend's own writes, a login from before
+        2.1.333): slot 2's renewed login says nothing about whose it is and no
+        backup holds it, the config names slot 1, and slot 1's backup has the
+        later expiry. The pass reads the login as slot 1's and writes slot 1's
+        grant over it, restored or renewed. The renewed grant is stashed
+        first, and only when that write happens."""
+        live = self._login("rt-2-renewed", expires_at=1_000)
+        s = self._switcher(
+            sample_sequence_data, live,
+            backups={
+                "1": self._login("rt-1", expires_at=slot_1_expires_at),
+                "2": self._login("rt-2-older", expires_at=500),
+            },
+        )
+
+        def refresh(creds, **kwargs):
+            if refresh_ok and '"rt-1"' in creds:
+                return oauth.RefreshOutcome(self._login("rt-1-renewed"), None)
+            return oauth.RefreshOutcome(None, "http-500")
+
+        with patch(
+            "claude_swap.oauth.try_fetch_usage_for_account",
+            return_value=oauth.UsageOutcome({"five_hour": {"pct": 1}}),
+        ), patch("claude_swap.oauth.try_refresh_oauth_credentials", side_effect=refresh):
+            s.usage_entries_by_account()
+        stash = s._store._list_unclaimed_credentials()
+        stored = [
+            s._read_credentials(), self._backup(s, "1"), self._backup(s, "2"),
+            *(s._store._read_unclaimed_credential(i)[0] for i in stash),
+        ]
+        assert any("rt-2-renewed" in held for held in stored)
+        assert bool(stash) is (s._read_credentials() != live)
+        # No reader adopts the row: it names no account for either slot.
+        with patch.object(s, "_slot_token_dead", return_value=True):
+            assert not any(
+                s._adopt_stashed_login_for_slot(n, self._EMAILS[n]) for n in "12"
+            )
+        assert self._backup(s, "2") == self._login("rt-2-older", expires_at=500)
+
     def test_login_replaced_before_the_lock_is_not_read_as_the_slots(
         self, temp_home, sample_sequence_data
     ):
