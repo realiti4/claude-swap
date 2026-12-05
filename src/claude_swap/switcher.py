@@ -7533,6 +7533,30 @@ class ClaudeAccountSwitcher:
                         # another actor is mutating the store; defer.
                         return _defer(force_refresh)
                     input_oauth = oauth.extract_oauth_data(refresh_input)
+                    if owner_unknown and refresh_input != live:
+                        # The write below replaces this login. Keep it first,
+                        # while no grant is spent: a stash that fails after the
+                        # POST could leave the successor in no durable store.
+                        # One row per login, or a live write that keeps
+                        # failing adds one a pass.
+                        try:
+                            live_fp = oauth.credential_fingerprint(live)
+                            if not any(
+                                (row or {}).get("fingerprint") == live_fp
+                                for row in
+                                self._store._list_unclaimed_credentials().values()
+                            ):
+                                self._stash_live_credential(
+                                    live, "unowned-live-login", account_num, None
+                                )
+                        except Exception:
+                            self._logger.warning(
+                                "Account %s: the live login names no account "
+                                "and no backup holds it, and it could not be "
+                                "stashed; deferring the refresh.",
+                                account_num, exc_info=True,
+                            )
+                            return _defer(force_refresh)
                     if (
                         refresh_input == backup
                         and backup_usable
@@ -7765,15 +7789,6 @@ class ClaudeAccountSwitcher:
                                     live_write = self._prepare_credentials_for_activation(
                                         working, current
                                     )
-                                    if owner_unknown:
-                                        self._store._write_unclaimed_credential(
-                                            current,
-                                            {
-                                                "reason": "unowned-live-login",
-                                                "configSlot": account_num,
-                                                "fingerprint": oauth.credential_fingerprint(current),
-                                            },
-                                        )
                                 self._write_credentials(live_write)  # active store — CC reads this
                     except Exception:
                         live_ok = False

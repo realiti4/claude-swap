@@ -759,6 +759,19 @@ class TestActiveSlotFromLogin:
         assert s.current_account_number() == "1"
         assert "uuid-1" in s._read_credentials()
 
+    def _idless_renewed_login(self, sample_sequence_data, slot_1_expires_at):
+        """Slot 2's renewed login with no ids, held by no backup, under a
+        config naming slot 1 whose backup has the expiry given."""
+        live = self._login("rt-2-renewed", expires_at=1_000)
+        s = self._switcher(
+            sample_sequence_data, live,
+            backups={
+                "1": self._login("rt-1", expires_at=slot_1_expires_at),
+                "2": self._login("rt-2-older", expires_at=500),
+            },
+        )
+        return s, live
+
     @pytest.mark.parametrize(
         "slot_1_expires_at, refresh_ok",
         [(9_999_999_999_000, True), (2_000, True), (2_000, False)],
@@ -771,16 +784,9 @@ class TestActiveSlotFromLogin:
         2.1.333): slot 2's renewed login says nothing about whose it is and no
         backup holds it, the config names slot 1, and slot 1's backup has the
         later expiry. The pass reads the login as slot 1's and writes slot 1's
-        grant over it, restored or renewed. The renewed grant is stashed
-        first, and only when that write happens."""
-        live = self._login("rt-2-renewed", expires_at=1_000)
-        s = self._switcher(
-            sample_sequence_data, live,
-            backups={
-                "1": self._login("rt-1", expires_at=slot_1_expires_at),
-                "2": self._login("rt-2-older", expires_at=500),
-            },
-        )
+        grant over it, restored or renewed. The login is stashed before that
+        decision is made, whatever it turns out to be."""
+        s, live = self._idless_renewed_login(sample_sequence_data, slot_1_expires_at)
 
         def refresh(creds, **kwargs):
             if refresh_ok and '"rt-1"' in creds:
@@ -792,19 +798,60 @@ class TestActiveSlotFromLogin:
             return_value=oauth.UsageOutcome({"five_hour": {"pct": 1}}),
         ), patch("claude_swap.oauth.try_refresh_oauth_credentials", side_effect=refresh):
             s.usage_entries_by_account()
-        stash = s._store._list_unclaimed_credentials()
-        stored = [
-            s._read_credentials(), self._backup(s, "1"), self._backup(s, "2"),
-            *(s._store._read_unclaimed_credential(i)[0] for i in stash),
-        ]
-        assert any("rt-2-renewed" in held for held in stored)
-        assert bool(stash) is (s._read_credentials() != live)
+        assert [
+            s._store._read_unclaimed_credential(i)[0]
+            for i in s._store._list_unclaimed_credentials()
+        ] == [live]
         # No reader adopts the row: it names no account for either slot.
         with patch.object(s, "_slot_token_dead", return_value=True):
             assert not any(
                 s._adopt_stashed_login_for_slot(n, self._EMAILS[n]) for n in "12"
             )
         assert self._backup(s, "2") == self._login("rt-2-older", expires_at=500)
+
+    @pytest.mark.parametrize("slot_1_expires_at", [9_999_999_999_000, 2_000])
+    def test_unowned_login_that_cannot_be_stashed_is_left_alone_and_posts_nothing(
+        self, temp_home, sample_sequence_data, slot_1_expires_at, caplog
+    ):
+        """The stash comes before the restore-or-POST decision: when it fails
+        no grant is spent, and neither store is written."""
+        s, live = self._idless_renewed_login(sample_sequence_data, slot_1_expires_at)
+        before = (live, self._backup(s, "1"), self._backup(s, "2"))
+        with patch(
+            "claude_swap.oauth.try_fetch_usage_for_account",
+            return_value=oauth.UsageOutcome({"five_hour": {"pct": 1}}),
+        ), patch(
+            "claude_swap.oauth.try_refresh_oauth_credentials",
+            return_value=oauth.RefreshOutcome(self._login("rt-1-renewed"), None),
+        ) as post, patch.object(
+            s._store, "_write_unclaimed_credential", side_effect=OSError("disk full")
+        ):
+            s.usage_entries_by_account()
+        post.assert_not_called()
+        assert (
+            s._read_credentials(), self._backup(s, "1"), self._backup(s, "2")
+        ) == before
+        assert "could not be stashed" in caplog.text
+
+    def test_unowned_login_is_stashed_once_while_the_live_write_keeps_failing(
+        self, temp_home, sample_sequence_data
+    ):
+        s, live = self._idless_renewed_login(sample_sequence_data, 9_999_999_999_000)
+        # A collect pass's sweep drops the row (it reads the live login as
+        # slot 1's); a single-account read (`sweep_stash=False`) never sweeps.
+        with patch(
+            "claude_swap.oauth.try_fetch_usage_for_account",
+            return_value=oauth.UsageOutcome({"five_hour": {"pct": 1}}),
+        ), patch.object(s, "_write_credentials", side_effect=OSError("denied")), patch.object(
+            s, "_sweep_unclaimed_stash"
+        ):
+            for later in (0, 7_200):
+                with patch.object(s._usage_store, "clock", lambda: time.time() + later):
+                    s.usage_entries_by_account()
+        assert [
+            s._store._read_unclaimed_credential(i)[0]
+            for i in s._store._list_unclaimed_credentials()
+        ] == [live]
 
     def test_login_replaced_before_the_lock_is_not_read_as_the_slots(
         self, temp_home, sample_sequence_data
