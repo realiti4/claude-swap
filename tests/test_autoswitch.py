@@ -5542,7 +5542,7 @@ class TestTokenIdentity:
             "expiresAt": 99_999_999_999_000,
         }})
 
-        def refresh(creds):
+        def refresh(creds, **_kw):
             data = json.loads(creds)["claudeAiOauth"]
             if data["refreshToken"] == "rt-2":
                 return oauth.RefreshOutcome(
@@ -5590,7 +5590,7 @@ class TestTokenIdentity:
             }}),
         )
 
-        def refresh(creds):
+        def refresh(creds, **_kw):
             data = json.loads(creds)["claudeAiOauth"]
             if data["refreshToken"] == "rt-2-dead":
                 return oauth.RefreshOutcome(None, "invalid_grant")
