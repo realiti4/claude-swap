@@ -3115,6 +3115,103 @@ class TestActiveAccountRefresh:
         write_live.assert_called_once_with(self._REFRESHED)
         write_backup.assert_called_once_with("1", "test@example.com", self._REFRESHED)
 
+    _SIGNED_IN = json.dumps({
+        "claudeAiOauth": {
+            "accessToken": "sk-signed-in",
+            "refreshToken": "rt-signed-in",
+            "expiresAt": 9999999999000,
+        }
+    })
+
+    def _refresh_while_the_store_changes(
+        self, switcher, live_after, *, backup_write=None, reread=None
+    ):
+        """Run the refresh with a live store that holds ``_EXPIRED`` until
+        the request is out and ``live_after`` from then on (``reread`` stands
+        in for the read made after the request). Returns the result and the
+        two write mocks."""
+        store = {"live": self._EXPIRED, "requested": False}
+
+        def read():
+            if store["requested"] and reread is not None:
+                return reread()
+            return store["live"]
+
+        def refresh(credentials, **kw):
+            store["live"], store["requested"] = live_after, True
+            return oauth.RefreshOutcome(self._REFRESHED, None)
+
+        with patch.object(switcher, "_read_credentials", side_effect=read), \
+             patch.object(
+                 switcher, "_read_account_credentials", return_value=self._EXPIRED
+             ), \
+             patch.object(switcher, "_write_credentials") as write_live, \
+             patch.object(
+                 switcher, "_write_account_credentials", side_effect=backup_write
+             ) as write_backup, \
+             patch("claude_swap.oauth.try_refresh_oauth_credentials",
+                   side_effect=refresh), \
+             patch("claude_swap.oauth.try_fetch_usage_for_account",
+                   return_value=oauth.UsageOutcome({"five_hour": {"pct": 10}})):
+            result = switcher._fetch_active_usage(
+                "1", "test@example.com", self._EXPIRED
+            )
+        return result, write_live, write_backup
+
+    def test_sign_in_saved_during_the_request_is_not_overwritten(
+        self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict
+    ):
+        """Claude Code saves a sign-in without these locks. One that lands
+        while the refresh request is out stays in the live store; the
+        renewed login is kept in the slot's backup."""
+        switcher = self._switcher(sample_sequence_data)
+        result, write_live, write_backup = self._refresh_while_the_store_changes(
+            switcher, self._SIGNED_IN
+        )
+        write_live.assert_not_called()
+        write_backup.assert_called_once_with("1", "test@example.com", self._REFRESHED)
+        assert result.usage == {"five_hour": {"pct": 10}}
+
+    def test_same_login_with_other_keys_changed_is_still_renewed_in_place(
+        self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict
+    ):
+        """An MCP sign-in saved during the request changes the stored item,
+        not the login in it."""
+        switcher = self._switcher(sample_sequence_data)
+        with_mcp = json.dumps(
+            {**json.loads(self._EXPIRED), "mcpOAuth": {"server": {"token": "t"}}}
+        )
+        _, write_live, _ = self._refresh_while_the_store_changes(switcher, with_mcp)
+        write_live.assert_called_once_with(self._REFRESHED)
+
+    def test_successor_without_a_backup_copy_is_written_over_a_new_sign_in(
+        self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict
+    ):
+        """The grant is consumed and the backup write failed, so the live
+        store is the only place left for the successor."""
+        switcher = self._switcher(sample_sequence_data)
+        _, write_live, _ = self._refresh_while_the_store_changes(
+            switcher, self._SIGNED_IN, backup_write=OSError("disk full")
+        )
+        write_live.assert_called_once_with(self._REFRESHED)
+
+    @pytest.mark.parametrize("failure", ["unreadable", "raises"])
+    def test_a_failed_look_at_the_store_does_not_hold_the_write_back(
+        self, temp_home: Path, mock_claude_config: Path,
+        sample_sequence_data: dict, failure: str,
+    ):
+        switcher = self._switcher(sample_sequence_data)
+
+        def reread():
+            if failure == "raises":
+                raise OSError("keychain")
+            return None
+
+        _, write_live, _ = self._refresh_while_the_store_changes(
+            switcher, self._SIGNED_IN, reread=reread
+        )
+        write_live.assert_called_once_with(self._REFRESHED)
+
     def test_the_active_refresh_keeps_its_short_wait(
         self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict
     ):
