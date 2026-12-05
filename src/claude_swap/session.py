@@ -4,9 +4,11 @@
 pointing at a persistent per-account profile under
 ``<backup_dir>/sessions/<num>-<email-slug>/``, leaving the default
 ``~/.claude/`` login (and every other terminal, plus the VS Code extension)
-untouched. ``CLAUDE_CONFIG_DIR`` fully isolates Claude Code's config and
-credential lookup; on macOS, Claude hashes the (NFC-normalized) env var value
-into its keychain service name, so each profile gets its own keychain entry.
+untouched. ``CLAUDE_CONFIG_DIR`` isolates Claude Code's config and, with
+``CLAUDE_SECURESTORAGE_CONFIG_DIR`` kept out of the session's environment
+(see ``CREDENTIAL_STORE_ENV_VAR``), its credential lookup. On macOS, Claude
+hashes the (NFC-normalized) env var value into its keychain service name, so
+each profile gets its own keychain entry.
 
 Profiles are seeded with a plaintext ``.credentials.json`` — deliberate,
 including on macOS: the plaintext fallback is Claude's only credential
@@ -17,21 +19,41 @@ mismatch is a hard "logged out" failure instead of a harmless stale entry.
 
 Sharing: by default the user's ``settings.json``, ``keybindings.json``,
 ``CLAUDE.md``, ``skills/``, ``commands/``, ``agents/``, and ``rules/`` follow
-them into the session profile — symlinks on macOS/Linux (Claude's settings writer
-detects symlinks and writes through to the target, so in-session ``/config``
-changes land in ``~/.claude``), copies re-synced on every launch on Windows.
-A manifest records what cswap created so removal never touches user data.
+them into the session profile as links — Claude's settings writer detects
+a symlink and writes through to the target, so in-session ``/config``
+changes land in ``~/.claude``. On macOS and Linux every item is a symlink.
+On Windows a directory is a junction, which any user may create, and a
+file is a symlink when the process may create one (Developer Mode, or an
+elevated terminal) and otherwise a copy re-synced on every launch, as
+before. A manifest records what cswap created so removal never touches
+user data.
 
 History sharing (on by default; ``--no-share-history`` or ``run.shareHistory
 false`` turns it off): additionally links ``projects/`` (conversation
 transcripts — what ``claude --resume`` lists) and ``history.jsonl`` (prompt
 history) from ``~/.claude``, so all accounts see one unified conversation
-history. POSIX-only: Windows shares by re-synced copy, which would fork
-history rather than share it, so there every account keeps its own. If the
-profile already accumulated its own history, it is merged into ``~/.claude``
-first so nothing disappears from ``--resume``. A file that differs on both
-sides is never deleted: the copy not kept is parked under
-``<backup_dir>/history-conflicts/``.
+history. By link only, never by copy, which would fork history rather than
+share it: on Windows without a symlink privilege ``projects/`` is still
+shared (a junction) and ``history.jsonl`` stays the account's own, which
+the launch says once. If the profile already accumulated its own history,
+it is merged into ``~/.claude`` first so nothing disappears from
+``--resume``. A file that differs on both sides is never deleted: the copy
+not kept is parked under ``<backup_dir>/history-conflicts/``.
+
+Junctions are not symlinks to the stdlib: ``is_symlink()`` is False for one,
+``is_dir()`` follows it, ``rglob`` walks into it. Every test for "is this a
+link cswap made" is therefore ``fsutil.is_link``, and the merge walks a
+profile's history with its own eyes (``_history_tree``).
+
+One launch, one account: a slot number names whichever account holds the
+slot when it is read, and ``cswap swap`` and ``cswap move`` renumber slots.
+``run`` therefore settles on one ``(email, organizationUuid)`` pair, its
+caller's or its own first resolution, and every later read of the slot is
+compared with it: ``setup_session``'s resolution, the slot before a profile
+is reused, and the slot under the bootstrap lock before a profile is seeded.
+Another account under the identifier, or none, stops the launch with a
+message to retry. The lock is released before the exec, so a renumbering
+that starts after the last comparison is not seen.
 
 This module must not import ``switcher`` (switcher imports us for the
 session-aware guards); it receives a ``ClaudeAccountSwitcher`` instance.
@@ -54,12 +76,22 @@ from typing import TYPE_CHECKING, NoReturn
 from claude_swap import macos_keychain, spawn
 from claude_swap.claude_locks import proper_lockfile
 from claude_swap.exceptions import (
+    AccountNotFoundError,
     ClaudeCodeLockTimeout,
     CredentialReadError,
     LockError,
     SessionError,
 )
-from claude_swap.fsutil import atomic_write_text
+from claude_swap.fsutil import (
+    atomic_write_text,
+    can_junction,
+    can_symlink,
+    is_link,
+    link_points_at,
+    make_dir_link,
+    remove_link,
+    replace_with_retry,
+)
 from claude_swap.locking import FileLock
 from claude_swap.models import Platform
 from claude_swap.paths import get_default_global_config_path
@@ -92,11 +124,19 @@ SHARED_ITEMS = (
 )
 
 # Conversation-history items, linked unless history sharing is turned off.
-# POSIX symlinks only: Windows copy-mode would fork history, not share it.
+# Always by link, never by copy: a copy would fork history, not share it.
 HISTORY_ITEMS = (
     "projects",
     "history.jsonl",
 )
+
+# The shared names that are directories. Known by name rather than by looking
+# at ``~/.claude`` because a history item may have to be linked before it
+# exists there (``_seed_history_source``), and because the kind decides the
+# link on Windows: a directory gets a junction, which needs no privilege; a
+# file needs a symlink, which does.
+_DIR_ITEMS = frozenset({"skills", "commands", "agents", "rules", "projects"})
+
 
 # Records which entries in a session profile cswap created (so --no-share and
 # re-syncs only ever remove cswap-managed links/copies, never user data).
@@ -107,10 +147,10 @@ SHARE_MANIFEST = ".cswap-shared.json"
 # session, not a duplicate.
 QUARANTINE_DIRNAME = "history-conflicts"
 
-# Deferred-invalidation marker: backup credentials changed while a session was
-# live (we never pull credentials out from under a running claude), so the
-# profile must be re-bootstrapped on the next non-live `cswap run` even if it
-# still passes the local reuse check.
+# Deferred-invalidation marker: the backup moved to a login the profile does
+# not hold while a session was live (we never pull credentials out from under
+# a running claude), so the profile must be re-bootstrapped on the next
+# non-live `cswap run` even if it still passes the local reuse check.
 STALE_MARKER = ".cswap-stale-credentials"
 
 # The user-scope MCP key mirrored from the default profile's .claude.json.
@@ -135,6 +175,18 @@ MCP_DISPLACED_STASH = ".cswap-mcp-displaced.json"
 # inline literal — after a rename, old and new launches would serialize on
 # different files.
 MIGRATION_LOCK = ".cswap-history-migration.lock"
+
+# While a profile's own history is merged into ``~/.claude``, the link that
+# will replace it already stands beside it under this suffix
+# (``<item>.cswap-link-staging``), made before anything moves and renamed
+# into place after. One left behind by an interrupted launch is a link and
+# holds nothing; the next launch removes it.
+_STAGED_LINK_SUFFIX = ".cswap-link-staging"
+
+# How long a launch waits for the migration lock only to clear such a
+# leftover. A busy lock means a migration is under way and the "leftover"
+# may be its live staging link, so the wait is short and giving up is fine.
+_STAGED_CLEANUP_LOCK_TIMEOUT = 5.0
 
 
 def stale_marker_for(session_dir: Path) -> Path:
@@ -222,6 +274,20 @@ AUTH_OVERRIDE_ENV_VARS = (
     "CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR",
 )
 
+# Moves Claude Code's credential store, and only that, away from the config
+# home: while this variable is defined, the ``.credentials.json`` file and the
+# Keychain item are resolved from it and not from ``CLAUDE_CONFIG_DIR``, and
+# an empty value selects the default login's store (see
+# ``paths.get_credentials_path``). Claude Code exports it to the shells it
+# starts (see the ``signin`` module docstring), so a `cswap run N` typed
+# inside a running claude inherits it. A claude started in a session profile
+# with it defined would read that other store's login, not the one the
+# profile was seeded with, so it is removed from the probe and launch
+# environment whenever it is defined, with a warning. The same-account fast
+# path keeps it: plain claude on the default login resolves its store the way
+# the caller's shell does.
+CREDENTIAL_STORE_ENV_VAR = "CLAUDE_SECURESTORAGE_CONFIG_DIR"
+
 # `claude auth status` is a local check (no API call) but spawns the full CLI.
 _AUTH_STATUS_TIMEOUT = 10.0
 
@@ -281,21 +347,25 @@ def _keychain_account_name() -> str:
     return macos_keychain.keychain_account_name()
 
 
-def delete_macos_keychain_entry(session_dir: Path) -> None:
+def delete_macos_keychain_entry(session_dir: Path) -> bool:
     """Best-effort delete of a session profile's hashed keychain entry.
 
     No-op off macOS. Needed before seeding (Claude reads the keychain before
     the plaintext file, so a stale entry would shadow a fresh seed) and on
     profile removal (once the dir is gone the hashed name is unrecoverable).
+
+    Returns ``False`` when the delete failed, so the entry may still be
+    there; ``True`` when it is gone, was absent, or this is not macOS.
     """
     if Platform.detect() != Platform.MACOS:
-        return
+        return True
     try:
         macos_keychain.delete_password(
             keychain_service_name(session_dir), _keychain_account_name()
         )
     except macos_keychain.KEYCHAIN_ERRORS:
-        pass  # best-effort; absent entry is already success (rc 44)
+        return False  # best-effort; absent entry is already success (rc 44)
+    return True
 
 
 def read_session_credentials(session_dir: Path) -> str | None:
@@ -555,6 +625,37 @@ def profile_is_quiescent(session_dir: Path) -> bool:
     return not sessions and unreadable == 0
 
 
+def _history_tree(root: Path) -> list[Path]:
+    """Every path under ``root``, deepest first, without looking through a link.
+
+    ``rglob`` and ``os.walk`` descend into a Windows junction as into a plain
+    directory, and the merge moves what it is shown: through a junction
+    someone placed inside a profile's ``projects/`` it would carry off the
+    contents of whatever that junction leads to. So the walk is spelled out
+    here, and a link met on the way — junction or symlink, to a directory or
+    a file — ends it with an error naming the path, before anything has
+    moved. The merge is of this profile's own files; a link holds none.
+    """
+    found: list[Path] = []
+
+    def visit(directory: Path) -> None:
+        with os.scandir(directory) as entries:
+            children = list(entries)
+        for entry in children:
+            path = Path(entry.path)
+            if entry.is_symlink() or entry.is_junction():
+                raise OSError(
+                    f"{path} is a link, which a history merge never follows; "
+                    "move it out of the profile to share the rest"
+                )
+            found.append(path)
+            if entry.is_dir(follow_symlinks=False):
+                visit(path)
+
+    visit(root)
+    return sorted(found, reverse=True)
+
+
 def _mkdir_private(path: Path) -> None:
     """mkdir -p with 0o700 on every created level.
 
@@ -648,8 +749,14 @@ def _adds_nothing(target: Path, candidate: Path) -> bool:
 
 
 def _probe_env(session_dir: Path) -> dict[str, str]:
-    """Env for the auth-status probe: session config dir, auth overrides dropped."""
-    env = {k: v for k, v in os.environ.items() if k not in AUTH_OVERRIDE_ENV_VARS}
+    """Env for a claude that runs in a session profile.
+
+    Session config dir, with the auth overrides and the credential-store
+    override dropped. The auth-status probe and the launch both use it, so
+    the launch reads the store the probe validated: the profile's own.
+    """
+    dropped = {*AUTH_OVERRIDE_ENV_VARS, CREDENTIAL_STORE_ENV_VAR}
+    env = {k: v for k, v in os.environ.items() if k not in dropped}
     env["CLAUDE_CONFIG_DIR"] = str(session_dir)
     return env
 
@@ -670,6 +777,12 @@ class SessionManager:
         # Whether this launch met history the profile holds on its own (and
         # so tried to merge it), whatever came of the attempt.
         self._own_history_found = False
+        # A history item that cannot be linked on this machine is explained
+        # once per launch (``_report_history_unlinkable``), as loudly as
+        # sharing was asked for: the flag on the command line counts as
+        # asking, ``run.shareHistory`` in the settings file too.
+        self._unlinkable_reported = False
+        self._share_history_asked = False
 
     # -- launch ----------------------------------------------------------
 
@@ -680,6 +793,7 @@ class SessionManager:
         share: bool = True,
         share_history: bool | None = None,
         require_session: bool = False,
+        expected_identity: tuple[str, str] | None = None,
     ) -> NoReturn:
         """Launch Claude Code as the given account in the current terminal.
 
@@ -692,17 +806,36 @@ class SessionManager:
         terminal to one account per session needs the isolation guaranteed,
         and a session on the default login is the one thing an account
         switch can later pull out from under it.
+
+        ``expected_identity`` is the ``(email, organizationUuid)`` a caller
+        already settled on before it turned the account into ``identifier``,
+        as the directory mapping does. The launch is for that account, or
+        without it for the account ``identifier`` resolves to first. When a
+        later read finds another account under ``identifier``, or none,
+        nothing is launched and a ``SessionError`` says to retry.
+
+        Notices on the way are printed plainly. `cswap run` sends them to
+        stderr, because stdout is claude's (``cli._run_launch``).
         """
         claude_bin = shutil.which("claude")
         if not claude_bin:
             raise SessionError(
                 "'claude' was not found on PATH. Install Claude Code first."
             )
-        # Before the fast path below: it never reaches setup_session, and it
-        # has to refuse the same request and handle the same history.
-        share_history = self._resolve_share_history(share_history)
+        # Resolved here for the fast path below, which never reaches
+        # setup_session. setup_session is then handed the request, not the
+        # answer: it resolves it the same way, and only the request says
+        # whether sharing was asked for or defaulted (``_share_history_asked``
+        # — an answer of True would read as asked for).
+        requested_history = share_history
+        share_history = self._resolve_share_history(requested_history)
 
-        account_num, email, org_uuid = self.switcher.resolve_account(identifier)
+        account_num, email, org_uuid = self._resolve_expecting(
+            identifier, expected_identity
+        )
+        # The guards and the fast path below judge this account, so it is the
+        # one setup_session has to find under ``identifier`` as well.
+        identity = (email, org_uuid)
         # Guard before the same-account direct-launch fast path below (which
         # _exec's claude and never returns) — and before setup_session.
         self._ensure_not_api_key(account_num, email)
@@ -716,10 +849,29 @@ class SessionManager:
         # session for this account would copy, so it is read from the
         # default profile rather than from the preset directory.
         if config_dir_preset:
-            current = self._default_login_identity()
+            labelled = self._default_login_identity()
         else:
-            current = self.switcher._get_current_account()
-        if current is not None and current == (email, org_uuid):
+            labelled = self.switcher._get_current_account()
+        # The config only names an account. Which account the default login
+        # is, the login itself says.
+        current = self._default_login_account(labelled)
+        # A default login with no usable token cannot run claude, and holds no
+        # refresh token a session could spend twice, so the account's session
+        # profile is the launch that works.
+        signed_out = (
+            current is not None
+            and current == (email, org_uuid)
+            and self._default_login_signed_out()
+        )
+        if signed_out:
+            print(
+                dimmed(
+                    f"Account-{account_num} ({email}) is the default login, "
+                    "but that login holds no usable token; launching from "
+                    "the stored login in a session profile."
+                )
+            )
+        if current is not None and current == (email, org_uuid) and not signed_out:
             if require_session:
                 raise SessionError(
                     f"Account-{account_num} ({email}) is the active default "
@@ -755,20 +907,24 @@ class SessionManager:
                 f"Ignoring {', '.join(scrubbed)} for this session — it would "
                 f"override the selected account inside Claude Code."
             )
+        # Defined, not truthy: an empty value selects the default login's
+        # store.
+        if CREDENTIAL_STORE_ENV_VAR in os.environ:
+            warning(
+                f"Ignoring {CREDENTIAL_STORE_ENV_VAR} for this session: it "
+                "would make Claude Code read its login from another "
+                "credential store than the selected account's profile."
+            )
 
         session_dir, account_num, email = self.setup_session(
-            identifier, share, share_history
+            identifier, share, requested_history, expected_identity=identity
         )
 
         print(
             f"{accent('Launching')} Account-{account_num} ({email}) "
             f"{muted('[session mode]')}"
         )
-        env = {
-            k: v for k, v in os.environ.items() if k not in AUTH_OVERRIDE_ENV_VARS
-        }
-        env["CLAUDE_CONFIG_DIR"] = str(session_dir)
-        self._exec(claude_bin, claude_args, env=env)
+        self._exec(claude_bin, claude_args, env=_probe_env(session_dir))
 
     def _history_on_the_fast_path(
         self, session_dir: Path, share_history: bool
@@ -788,7 +944,7 @@ class SessionManager:
         history of its own (never used, or already linked) is left alone.
         """
         if not any(
-            (session_dir / name).exists() and not (session_dir / name).is_symlink()
+            (session_dir / name).exists() and not is_link(session_dir / name)
             for name in HISTORY_ITEMS
         ):
             return
@@ -810,28 +966,16 @@ class SessionManager:
         Resolved here rather than by the caller so every launcher gets the
         same answer from the same ``None``.
 
-        History links are POSIX-only (see the module docstring), so on
-        Windows the answer is always no, and what differs is how loudly:
-        asking on the command line is refused, having asked in settings is
-        worth a warning, and the built-in default simply does not apply.
+        Whether each history item can then actually be linked on this
+        machine is decided per item, in ``_sync_items``: Windows without a
+        symlink privilege keeps ``history.jsonl`` apart. The answer here is
+        remembered as asked-for or defaulted, so that report can be as loud
+        as the asking was.
         """
-        windows = self.switcher.platform == Platform.WINDOWS
+        self._share_history_asked = requested is True
         if requested is not None:
-            if requested and windows:
-                raise SessionError(
-                    "--share-history is not supported on Windows yet: sharing "
-                    "uses re-synced copies there, which would fork the history "
-                    "instead of sharing it."
-                )
             return requested
-        if not windows:
-            return load_run_settings(self.switcher.backup_dir).share_history
-        if explicit_share_history(self.switcher.backup_dir):
-            warning(
-                "run.shareHistory is not supported on Windows yet — "
-                "using per-account history."
-            )
-        return False
+        return load_run_settings(self.switcher.backup_dir).share_history
 
     @staticmethod
     def _default_login_identity() -> tuple[str, str] | None:
@@ -845,14 +989,91 @@ class SessionManager:
             return None
         return oauth["emailAddress"], oauth.get("organizationUuid", "") or ""
 
+    def _default_login_account(
+        self, labelled: tuple[str, str] | None
+    ) -> tuple[str, str] | None:
+        """``(email, org_uuid)`` of the managed account whose login the
+        default profile holds, or None.
+
+        ``labelled`` is the account the default profile's config names. The
+        two differ when another host signed in to a different account
+        rewrote that config (``switcher._active_slot``). Plain claude would
+        then run as the login's account, not the named one, and a session
+        for the login's account would be a second copy of the default login.
+
+        The login is read from the default profile, whatever
+        ``CLAUDE_CONFIG_DIR`` says, like ``_default_login_signed_out``.
+        """
+        preset = os.environ.pop("CLAUDE_CONFIG_DIR", None)
+        try:
+            return self.switcher.live_login_account(labelled)
+        finally:
+            if preset is not None:
+                os.environ["CLAUDE_CONFIG_DIR"] = preset
+
+    def _default_login_signed_out(self) -> bool:
+        """True only when the default login certainly holds no usable token.
+
+        The same-account fast path runs plain claude on the default login.
+        When a refresh is rejected with invalid_grant, Claude Code (2.1.322)
+        empties both tokens in the credential store and leaves
+        ``oauthAccount`` in ``.claude.json``. The login then still names the
+        account, and every launch on it stops at "Not logged in" or "Login
+        expired", while the slot's stored login may still be good.
+        ``/logout`` does not lead here: it removes ``oauthAccount``, so the
+        account is no longer the default login.
+
+        Read as the fast path's claude would read it: the default profile,
+        whatever ``CLAUDE_CONFIG_DIR`` says. An unreadable Keychain, a file
+        read error, a managed API key or a blob of unknown shape cannot be
+        told apart from a working login, so they answer False and keep the
+        fast path.
+
+        A non-empty ``CLAUDE_SECURESTORAGE_CONFIG_DIR`` answers False too.
+        Claude Code (2.1.322) then resolves its credential store from that
+        value, and the plaintext half of this read does not follow it, so
+        an empty result would say nothing about the login claude uses.
+        """
+        from claude_swap import oauth as _oauth
+        from claude_swap.credentials import looks_like_api_key
+
+        if os.environ.get("CLAUDE_SECURESTORAGE_CONFIG_DIR"):
+            return False
+        preset = os.environ.pop("CLAUDE_CONFIG_DIR", None)
+        try:
+            active = self.switcher._read_active_credentials()
+        finally:
+            if preset is not None:
+                os.environ["CLAUDE_CONFIG_DIR"] = preset
+        if active.value is None or active.keychain_unavailable or active.degraded:
+            return False
+        if not active.value.strip():
+            return True
+        if looks_like_api_key(active.value):
+            return False
+        data = _oauth.extract_oauth_data(active.value)
+        if data is None:
+            return False
+        if data.get("refreshToken"):
+            return False
+        if not data.get("accessToken"):
+            return True
+        # An access token without a refresh token works until it expires.
+        expires_at = data.get("expiresAt")
+        return (
+            isinstance(expires_at, (int, float))
+            and not isinstance(expires_at, bool)
+            and expires_at <= time.time() * 1000
+        )
+
     def exec_default(self, claude_args: list[str]) -> NoReturn:
         """Launch plain Claude Code with the current default login.
 
-        Used by `cswap run` (no account) when the cwd has no mapping, or its
-        mapped account no longer exists. Equivalent to typing `claude`
-        directly: the unmodified environment is passed through (no session
-        profile, no auth-override scrubbing), so whatever the default login
-        resolves to is what runs.
+        Used by `cswap run` (no account, no ``--require-session``) when the
+        cwd has no mapping, or its mapped account no longer exists. Equivalent
+        to typing `claude` directly: the unmodified environment is passed
+        through (no session profile, no auth-override scrubbing), so whatever
+        the default login resolves to is what runs.
         """
         claude_bin = shutil.which("claude")
         if not claude_bin:
@@ -893,18 +1114,77 @@ class SessionManager:
                 "Use 'cswap --switch-to' to make it your default login instead."
             )
 
+    @staticmethod
+    def _account_changed_error(identifier: str, email: str) -> SessionError:
+        """The refusal to launch another account than the launch settled on."""
+        where = f"slot {identifier}" if identifier.isdigit() else f"'{identifier}'"
+        return SessionError(
+            f"The account this launch settled on ({email}) is not what "
+            f"{where} names now. The accounts changed while the launch was "
+            "being prepared, for example by `cswap swap` or `cswap move` in "
+            "another terminal. Nothing was launched. Check `cswap list`, "
+            "then run the command again."
+        )
+
+    def _resolve_expecting(
+        self, identifier: str, expected_identity: tuple[str, str] | None
+    ) -> tuple[str, str, str]:
+        """Resolve ``identifier`` and hold the answer against the account the
+        launch settled on. Returns what ``switcher.resolve_account`` does.
+
+        With no ``expected_identity`` this is ``switcher.resolve_account``,
+        errors included: nothing is settled yet, and an identifier that names
+        no account is the user's to correct.
+
+        With one, ``identifier`` named that account a moment ago. Another
+        account under it, or none, means the slots changed in between, and
+        the ``SessionError`` says to retry. ``expected_identity`` is
+        ``(email, organizationUuid)``, and both are compared exactly: an
+        empty organisation is the personal account, which can share its
+        email with an organisation account of the same person.
+
+        Takes no lock itself. `cswap swap` and `cswap move` renumber slots
+        under ``switcher.lock_file``, so for a caller that holds that lock
+        neither of them changes the answer before the release.
+        """
+        try:
+            account_num, email, org_uuid = self.switcher.resolve_account(identifier)
+        except AccountNotFoundError:
+            if expected_identity is None:
+                raise
+            raise self._account_changed_error(
+                identifier, expected_identity[0]
+            ) from None
+        if expected_identity is not None and (email, org_uuid) != expected_identity:
+            raise self._account_changed_error(account_num, expected_identity[0])
+        return account_num, email, org_uuid
+
     # -- bootstrap -------------------------------------------------------
 
     def setup_session(
-        self, identifier: str, share: bool, share_history: bool | None = None
+        self,
+        identifier: str,
+        share: bool,
+        share_history: bool | None = None,
+        expected_identity: tuple[str, str] | None = None,
     ) -> tuple[Path, str, str]:
         """Ensure a valid session profile exists; returns (dir, num, email).
 
         ``share_history`` is read like ``run``'s: ``None`` means
         ``run.shareHistory`` decides.
+
+        ``expected_identity`` is the ``(email, organizationUuid)`` the caller
+        resolved ``identifier`` to. When ``identifier`` names another account
+        by now, or none, nothing is set up and a ``SessionError`` says to
+        retry. With or without it, the slot is read again before a profile
+        is reused and, under the lock, before one is seeded, because the
+        profile path and the backup are both keyed by the slot number.
         """
         share_history = self._resolve_share_history(share_history)
-        account_num, email, org_uuid = self.switcher.resolve_account(identifier)
+        account_num, email, org_uuid = self._resolve_expecting(
+            identifier, expected_identity
+        )
+        identity = (email, org_uuid)
         # Defense-in-depth: also guard here (run() guards before its fast path).
         self._ensure_not_api_key(account_num, email)
         session_dir = session_dir_for(self.switcher.backup_dir, account_num, email)
@@ -918,6 +1198,14 @@ class SessionManager:
 
         # Cheap reuse check without the lock: most launches hit this.
         if not stale and self._is_session_valid(session_dir, email, org_uuid):
+            # The probe compares the organisation only when both sides have
+            # one, so it passes a profile of the same email's other account,
+            # which is what a swap of the two leaves at this path: a moved
+            # profile that is level with its backup stays signed in
+            # (``_write_account_credentials``). So the slot is read again.
+            # Without the lock: this sees a swap that has committed, not one
+            # that has moved the profiles and not yet written sequence.json.
+            self._resolve_expecting(account_num, identity)
             self._sync_sharing(session_dir, share, share_history)
             return session_dir, account_num, email
 
@@ -983,6 +1271,12 @@ class SessionManager:
                     f"earns a strike. If the slot strikes, log in again and "
                     f"re-add it: cswap --add-account --slot {account_num}"
                 )
+            if outcome.error == "live-login":
+                # The gate declined because the live login holds this same
+                # grant. ``_bootstrap`` refuses that copy too; raising here
+                # keeps the "continuing with the stored credentials" warning
+                # below from preceding it.
+                raise self._live_login_error(account_num)
             if outcome.error is not None:
                 warning(
                     f"Could not refresh the token for Account-{account_num}; "
@@ -990,6 +1284,12 @@ class SessionManager:
                 )
 
         with FileLock(self.switcher.lock_file, timeout=_BOOTSTRAP_LOCK_TIMEOUT):
+            # Swap and move renumber slots under this lock, and the backup
+            # _bootstrap reads is keyed by slot and email. Once the slot is
+            # seen to hold the resolved account here, neither of them can
+            # put another account's credential under that key before the
+            # release.
+            self._resolve_expecting(account_num, identity)
             # Re-evaluate the marker under the lock, then re-check validity:
             # another `cswap run` may have bootstrapped while we waited.
             if is_session_stale(session_dir) and profile_is_quiescent(session_dir):
@@ -1088,6 +1388,17 @@ class SessionManager:
         self, session_dir: Path, account_num: str, email: str, org_uuid: str
     ) -> None:
         """Seed the session profile from backup storage. Caller holds the lock."""
+        # Checked here, on the login about to be copied, and before anything
+        # of the profile is touched. The consume gate's own check does not
+        # cover every way in: it reports success without reaching it when the
+        # backup moved after the caller's snapshot. Only a certain match
+        # refuses: a live store that cannot be read is no reason to fail a
+        # launch the stored credentials can serve.
+        if self.switcher._live_login_holds(
+            self.switcher.read_account_credentials(account_num, email) or ""
+        ):
+            raise self._live_login_error(account_num)
+
         # Claude reads the keychain before the plaintext file — a stale hashed
         # entry from an earlier profile at this path would shadow the seed.
         delete_macos_keychain_entry(session_dir)
@@ -1151,6 +1462,17 @@ class SessionManager:
 
         self._logger.info(
             f"Bootstrapped session profile for account {account_num} at {session_dir}"
+        )
+
+    @staticmethod
+    def _live_login_error(account_num: str) -> SessionError:
+        """The refusal to copy the live login into a session profile: two
+        Claude Codes on one refresh token invalidate each other."""
+        return SessionError(
+            f"Account-{account_num}'s stored login is the live login right "
+            f"now, so a session would be a second copy of the same login. "
+            f"Run 'cswap --switch-to {account_num}' so cswap treats it as the "
+            f"active account, then start claude normally."
         )
 
     @staticmethod
@@ -1296,11 +1618,6 @@ class SessionManager:
         if not session_dir.is_dir():
             return
         self._sync_mcp_servers(session_dir, share)
-        # History links are POSIX-only. _resolve_share_history already says
-        # no on Windows; repeated here for a caller that skipped it, and it
-        # also drops any links left by a POSIX→Windows profile move.
-        if self.switcher.platform == Platform.WINDOWS:
-            share_history = False
         self._sync_items(
             session_dir,
             (SHARED_ITEMS if share else ())
@@ -1326,10 +1643,12 @@ class SessionManager:
         self._last_merge_counts = (0, 0, None)
         self._deferral_reported = False
         self._own_history_found = False
+        self._unlinkable_reported = False
         source_root = Path.home() / ".claude"
         manifest_path = session_dir / SHARE_MANIFEST
         managed = self._read_manifest(manifest_path)
         out_of_scope = [name for name in managed if name not in scope]
+        self._clear_staged_links(session_dir, source_root, scope)
 
         # A flag turned off since last launch: remove the links we created
         # for it (never plain files/dirs the user accumulated themselves).
@@ -1339,19 +1658,43 @@ class SessionManager:
         for name in managed:
             if name in scope and name not in active_items:
                 dest = session_dir / name
-                if name in HISTORY_ITEMS and dest.exists() and not dest.is_symlink():
+                if name in HISTORY_ITEMS and dest.exists() and not is_link(dest):
                     continue
                 self._remove_managed(dest)
         if not active_items and not out_of_scope:
             manifest_path.unlink(missing_ok=True)
             return
 
-        use_symlinks = self.switcher.platform != Platform.WINDOWS
         new_managed: list[str] = list(out_of_scope)
 
         for name in active_items:
             src = source_root / name
             dest = session_dir / name
+            # Whether a link can be made here: always off Windows; on Windows
+            # a junction for a directory (any user), a symlink for a file
+            # (Developer Mode or an elevated terminal). Decided before the
+            # history merge below, which must never move a profile's history
+            # into a tree the profile then cannot be linked to.
+            linkable = self._can_link(name, session_dir, source_root)
+
+            # Link to the fully resolved target. When ~/.claude/<name> is itself
+            # a symlink (a dotfiles setup), linking to the unresolved path makes
+            # a link-to-a-link, and Claude Code's atomic settings write — which
+            # resolves only one hop — renames its temp file over the intermediate
+            # link, silently replacing it with a regular file
+            # (anthropics/claude-code#78162).
+            link_target = src.resolve() if src.is_symlink() else src
+
+            if name in HISTORY_ITEMS and not linkable:
+                # History is shared by link or not at all. A link already
+                # here keeps working — only making one takes the privilege
+                # — so a profile linked in an elevated terminal, or before
+                # Developer Mode was turned off, stays shared.
+                if is_link(dest) and link_points_at(dest, link_target):
+                    new_managed.append(name)
+                    continue
+                self._report_history_unlinkable(name)
+                continue
 
             if name in HISTORY_ITEMS and not self._prepare_history_share(
                 src, dest, session_dir
@@ -1364,28 +1707,34 @@ class SessionManager:
                     self._remove_managed(dest)
                 continue
 
-            # Link to the fully resolved target. When ~/.claude/<name> is itself
-            # a symlink (a dotfiles setup), linking to the unresolved path makes
-            # a link-to-a-link, and Claude Code's atomic settings write — which
-            # resolves only one hop — renames its temp file over the intermediate
-            # link, silently replacing it with a regular file
-            # (anthropics/claude-code#78162).
-            link_target = src.resolve() if src.is_symlink() else src
-
-            if dest.is_symlink():
-                if name not in managed:
-                    managed = [*managed, name]  # adopt: only cswap links here
-                if use_symlinks:
-                    try:
-                        if dest.readlink() != link_target:
-                            dest.unlink()
-                            dest.symlink_to(link_target)
-                    except OSError:
-                        continue
+            if is_link(dest):
+                in_place = link_points_at(dest, link_target)
+                ours = in_place or name in managed or link_points_at(dest, src)
+                if not ours:
+                    # A link cswap never made, leading somewhere else: the
+                    # user's own redirect, left alone like a directory of
+                    # their own — and what it leads to is never touched.
+                    print(
+                        dimmed(
+                            f"Not sharing {name}: the session profile already "
+                            "has its own link."
+                        )
+                    )
+                    continue
+                if in_place:
+                    # Ours, or made by hand to the same place: adopted. Kept
+                    # even where no link could be made now (Windows without
+                    # the privilege): only making one takes the privilege.
                     new_managed.append(name)
                     continue
-                # Platform moved POSIX → Windows: replace link with a copy.
-                dest.unlink()
+                # Ours, but not pointing where it should: at the intermediate
+                # symlink of a dotfiles setup, or at a ~/.claude that moved.
+                # Remade below — as a link where one can be made, else as a
+                # copy.
+                try:
+                    remove_link(dest)
+                except OSError:
+                    continue
             elif dest.exists() and name not in managed:
                 # Pre-existing user data in the profile — never touch it.
                 print(
@@ -1397,17 +1746,24 @@ class SessionManager:
                 continue
 
             try:
-                if use_symlinks:
-                    if dest.exists():
-                        self._remove_managed(dest)
-                    dest.symlink_to(link_target)
+                if dest.exists():
+                    self._remove_managed(dest)
+                if not linkable:
+                    self._copy_item(src, dest)
                 else:
-                    if dest.exists():
-                        self._remove_managed(dest)
-                    if src.is_dir():
-                        shutil.copytree(src, dest)
-                    else:
-                        shutil.copy2(src, dest)
+                    try:
+                        self._make_link(link_target, dest)
+                    except OSError as e:
+                        if name in HISTORY_ITEMS:
+                            raise  # history is shared by link or not at all
+                        # The probe said yes and this link still failed (a
+                        # target the volume will not link to, say). The copy
+                        # of old, refreshed on every launch, beats nothing.
+                        self._logger.warning(
+                            f"Could not link {name} into the session ({e}); "
+                            "copying it instead."
+                        )
+                        self._copy_item(src, dest)
             except OSError as e:
                 self._logger.warning(f"Failed to share {name} into session: {e}")
                 continue
@@ -1419,6 +1775,125 @@ class SessionManager:
         self._write_manifest(manifest_path, new_managed)
         self._report_quarantine()
         self._report_sharing_is_the_default()
+
+    def _clear_staged_links(
+        self, session_dir: Path, source_root: Path, scope: tuple[str, ...]
+    ) -> None:
+        """Remove a staging link that an interrupted launch left behind.
+
+        ``_migrate_under_lock`` makes the link that will replace a profile's
+        history under a staging name first and renames it into place last.
+        A launch killed in between leaves that link there, and nothing else
+        looks at the staging name: the next launch links ``dest`` afresh and
+        would walk past the leftover forever. It is a link and holds nothing,
+        so removing it costs nothing — except that a peer launch may be in
+        the middle of a migration with its own staging link live. So the
+        lock every migration holds is taken here too, briefly: a busy lock
+        means the "leftover" may be someone's work in progress, and it is
+        left for the next launch. Nothing but a link is ever removed.
+        """
+        leftovers = [
+            session_dir / (name + _STAGED_LINK_SUFFIX)
+            for name in HISTORY_ITEMS
+            if name in scope
+        ]
+        if not any(is_link(staged) for staged in leftovers):
+            return
+        try:
+            _mkdir_private(source_root)
+            with FileLock(
+                source_root / MIGRATION_LOCK, timeout=_STAGED_CLEANUP_LOCK_TIMEOUT
+            ):
+                for staged in leftovers:
+                    if is_link(staged):
+                        remove_link(staged)
+                        self._logger.info(
+                            f"Removed the staging link an interrupted launch "
+                            f"left at {staged}"
+                        )
+        except (LockError, OSError) as e:
+            self._logger.warning(
+                f"Could not clear a staging link in {session_dir}: {e}"
+            )
+
+    def _can_link(self, name: str, session_dir: Path, source_root: Path) -> bool:
+        """Whether ``name`` can be shared into ``session_dir`` by link.
+
+        Always off Windows. On Windows a directory takes a junction, which
+        needs no privilege but a volume with reparse points and a target
+        Windows accepts; a file takes a symlink, which needs Developer Mode
+        or an elevated terminal. Both are probed once per process in the
+        profile directory itself — the junction to ``source_root``, the
+        parent of every target — so the answer holds for the link made a
+        moment later in the same place. A probe is still not the link: the
+        callers keep a copy fallback and a link-before-merge order for the
+        case where the link itself fails.
+        """
+        if self.switcher.platform != Platform.WINDOWS:
+            return True
+        if name in _DIR_ITEMS:
+            return can_junction(session_dir, source_root)
+        return can_symlink(session_dir)
+
+    @staticmethod
+    def _copy_item(src: Path, dest: Path) -> None:
+        """The copy of old: ``dest`` becomes a snapshot of ``src``."""
+        if src.is_dir():
+            shutil.copytree(src, dest)
+        else:
+            shutil.copy2(src, dest)
+
+    def _make_link(self, target: Path, dest: Path) -> None:
+        """Put the link for ``target`` at ``dest``: a symlink, except that a
+        directory on Windows gets a junction (``fsutil.make_dir_link``)."""
+        if self.switcher.platform == Platform.WINDOWS and target.is_dir():
+            make_dir_link(target, dest)
+        else:
+            dest.symlink_to(target)
+
+    def _report_history_unlinkable(self, name: str) -> None:
+        """Say that ``name`` stays the account's own: no link can be made here.
+
+        The common case is Windows without Developer Mode: ``projects/`` is
+        shared through a junction, which needs nothing, but a file can only
+        be linked with a symlink, and a copy of ``history.jsonl`` would fork
+        the prompt history. Printed once per launch, as a warning when
+        sharing was asked for (the flag, or the setting written by hand) and
+        dimmed when only the built-in default could not be applied; the log
+        gets every item.
+        """
+        self._logger.warning(
+            f"share-history: {name} cannot be linked in this profile "
+            "(Windows without a symlink privilege); the account keeps its own."
+        )
+        if self._unlinkable_reported:
+            return
+        self._unlinkable_reported = True
+        asked = (
+            self._share_history_asked
+            or explicit_share_history(self.switcher.backup_dir) is True
+        )
+        line = f"share-history: {name} stays per-account on this Windows machine."
+        if asked:
+            warning(line)
+        else:
+            print(dimmed(line))
+        if name in _DIR_ITEMS:
+            print(
+                dimmed(
+                    "   A directory junction could not be made in the profile "
+                    "folder (not an NTFS volume?) — see the log."
+                )
+            )
+        else:
+            print(
+                dimmed(
+                    "   Windows lets cswap link a file only with Developer Mode "
+                    "on (Settings > System > For developers) or in an elevated "
+                    "terminal. Conversations (projects/) are shared through a "
+                    "junction, which needs neither."
+                )
+            )
 
     def _sync_mcp_servers(self, session_dir: Path, share: bool) -> None:
         """Mirror the default profile's user-scope ``mcpServers`` (issue #139).
@@ -1629,7 +2104,7 @@ class SessionManager:
         ``_migrate_under_lock``). A profile with nothing to merge never
         takes it.
         """
-        if dest.exists() and not dest.is_symlink():
+        if dest.exists() and not is_link(dest):
             # Real per-account history: the profile kept its own while
             # sharing was off (before it became the default, or by choice).
             self._own_history_found = True
@@ -1718,11 +2193,44 @@ class SessionManager:
         The link goes in before the lock is released, so no peer ever finds
         the profile in between — history moved out, nothing linked yet — and
         takes that for a profile with nothing to share.
+
+        And it is made before the merge, under a staging name beside the
+        history — the real kind, to the real target, in the real directory —
+        and only renamed into place once the merge is done. A probe that
+        said yes is not the link itself: a link that cannot be made is found
+        out while the profile's history is still exactly where it was.
         """
-        if not dest.exists() or dest.is_symlink():
+        if not dest.exists() or is_link(dest):
             return True  # a peer finished this item; the generic loop links
         if not profile_is_quiescent(session_dir):
             self._report_deferral(session_dir, dest)
+            return False
+        if not self._seed_history_source(src, dest):
+            print(
+                dimmed(
+                    f"Not sharing {dest.name}: {src} could not be created "
+                    "(see log)."
+                )
+            )
+            return False
+        # The same target the generic loop links to (see its note on a
+        # ~/.claude entry that is itself a symlink).
+        link_target = src.resolve() if src.is_symlink() else src
+        staged = dest.with_name(dest.name + _STAGED_LINK_SUFFIX)
+        try:
+            if is_link(staged):
+                remove_link(staged)  # left by an interrupted launch
+            elif staged.exists():
+                raise OSError(f"{staged} exists and is not a link")
+            self._make_link(link_target, staged)
+        except OSError as e:
+            self._logger.warning(f"Could not link {dest.name} into the session: {e}")
+            print(
+                dimmed(
+                    f"Not sharing {dest.name}: it could not be linked here "
+                    "(see log) — the account keeps its own."
+                )
+            )
             return False
         try:
             self._merge_history_into_source(src, dest)
@@ -1731,6 +2239,7 @@ class SessionManager:
             # file is "nothing readable to merge", and losing a launch to a
             # stray byte in ~/.claude/history.jsonl would strand every
             # account that has not migrated yet.
+            self._discard_staged_link(staged)
             self._logger.warning(f"Could not merge {dest.name} into {src}: {e}")
             print(
                 dimmed(
@@ -1740,21 +2249,32 @@ class SessionManager:
             )
             return False
         try:
-            if not self._seed_history_source(src, dest):
-                raise OSError(f"no {src} to link to")
-            # The same target the generic loop links to (see its note on a
-            # ~/.claude entry that is itself a symlink).
-            dest.symlink_to(src.resolve() if src.is_symlink() else src)
-        except OSError as e:
-            self._logger.warning(f"Failed to share {dest.name} into session: {e}")
-            print(
-                dimmed(
-                    f"Merged the profile's existing {dest.name} into {src}, "
-                    "but linking it back failed (see log) — retrying on the "
-                    "next launch."
+            # The merge has emptied and removed ``dest``; the link slides
+            # into its place by rename, which moves the link, not its target.
+            replace_with_retry(staged, dest)
+        except OSError as rename_error:
+            # The link beside it stands, so making one is possible here; the
+            # rename is what failed (a hold on the directory, say). One more
+            # try, made at ``dest`` directly, before the launch goes on with
+            # the merged history in ~/.claude and the profile unlinked until
+            # the next launch, which links it afresh.
+            try:
+                self._make_link(link_target, dest)
+            except OSError as e:
+                self._discard_staged_link(staged)
+                self._logger.warning(
+                    f"Failed to share {dest.name} into session: {rename_error}; "
+                    f"then {e}"
                 )
-            )
-            return False
+                print(
+                    dimmed(
+                        f"Merged the profile's existing {dest.name} into {src}, "
+                        "but linking it back failed (see log) — retrying on "
+                        "the next launch."
+                    )
+                )
+                return False
+            self._discard_staged_link(staged)
         print(
             dimmed(
                 f"Merged the profile's existing {dest.name} into "
@@ -1762,6 +2282,13 @@ class SessionManager:
             )
         )
         return True
+
+    def _discard_staged_link(self, staged: Path) -> None:
+        """Best effort: a staging link that will not be used must not linger."""
+        try:
+            remove_link(staged)
+        except OSError as e:
+            self._logger.warning(f"Could not remove {staged}: {e}")
 
     def _report_deferral(
         self, session_dir: Path, dest: Path, lock_busy: bool = False
@@ -2036,7 +2563,7 @@ class SessionManager:
         # reaches ``src`` any other way — collides every shared file with
         # itself. The caller already checks under the lock; it is repeated
         # here because being wrong costs the whole shared history.
-        if dest.is_symlink() or (src.exists() and os.path.samefile(src, dest)):
+        if is_link(dest) or (src.exists() and os.path.samefile(src, dest)):
             raise OSError(f"{dest} is the shared history, not the profile's own")
 
         run_dir: Path | None = None
@@ -2061,7 +2588,7 @@ class SessionManager:
         if dest.is_dir():
             _mkdir_private(src)
             try:
-                for path in sorted(dest.rglob("*"), reverse=True):
+                for path in _history_tree(dest):
                     rel = path.relative_to(dest)
                     target = src / rel
                     if path.is_dir():
@@ -2141,7 +2668,13 @@ class SessionManager:
             return []
 
     def _write_manifest(self, manifest_path: Path, items: list[str]) -> None:
-        mode = "symlink" if self.switcher.platform != Platform.WINDOWS else "copy"
+        # ``mode`` is informational — nothing reads it back — and says how
+        # files are shared: by symlink, or (Windows without the privilege)
+        # by copy. Directories are links on every platform.
+        if self.switcher.platform != Platform.WINDOWS:
+            mode = "symlink"
+        else:
+            mode = "symlink" if can_symlink(manifest_path.parent) else "copy"
         payload = json.dumps({"items": items, "mode": mode}, indent=2)
         try:
             atomic_write_text(manifest_path, payload)
@@ -2151,9 +2684,11 @@ class SessionManager:
     @staticmethod
     def _remove_managed(dest: Path) -> None:
         """Remove a cswap-created share entry (link or copy), never user data
-        beyond it — callers guarantee `dest` is manifest-listed or a symlink."""
+        beyond it — callers guarantee `dest` is manifest-listed or a link."""
         try:
-            if dest.is_symlink() or dest.is_file():
+            if is_link(dest):
+                remove_link(dest)  # the link itself, never what it leads to
+            elif dest.is_file():
                 dest.unlink(missing_ok=True)
             elif dest.is_dir():
                 shutil.rmtree(dest, ignore_errors=True)

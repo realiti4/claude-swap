@@ -1,61 +1,60 @@
 <!-- README rule: say what the user can do, give a minimal example, and mention only caveats that change their decision.
      Mechanics go in docs/, rationale in the PR. When behavior changes, edit the existing text instead of appending. -->
 
-# claude-swap
+<p align="center">
+  <img src="https://raw.githubusercontent.com/realiti4/claude-swap/main/assets/banner.png" alt="claude-swap" width="760">
+</p>
 
-Multi-account switcher for Claude Code. Easily switch between multiple Claude accounts without logging out, or let it switch for you before you hit a rate limit. Track usage for every account in a live dashboard, and run accounts in parallel. Works with both the Claude Code CLI and the VS Code extension.
+<p align="center">
+  <b>claude-swap is a multi-account switcher for Claude Code.</b>
+</p>
+
+<p align="center">
+  <a href="#installation">Install</a> ·
+  <a href="#usage">Usage</a> ·
+  <a href="#automatic-switching">Auto-switch</a> ·
+  <a href="#interactive-dashboard-tui">Dashboard</a> ·
+  <a href="#menu-bar-macos">Menu bar</a> ·
+  <a href="#documentation">Docs</a>
+</p>
+
+---
+
+Easily switch between multiple Claude accounts without logging out, or let it switch for you before you hit a rate limit. Track usage for every account in a live dashboard, and run accounts in parallel. Works with both the Claude Code CLI and the VS Code extension.
 
 ## Installation
 
-### Using uv (recommended)
-
 ```bash
-uv tool install claude-swap
-```
-
-### Using pipx
-
-```bash
-pipx install claude-swap
-```
-
-### From source
-
-```bash
-git clone https://github.com/realiti4/claude-swap.git
-cd claude-swap
-uv sync
-uv run cswap help
+uv tool install claude-swap     # or: pipx install claude-swap
 ```
 
 ### Updating
 
 ```bash
-cswap upgrade          # uv/pipx installs on macOS/Linux: auto-detects and upgrades
-# or run your installer directly:
-uv tool upgrade claude-swap
-pipx upgrade claude-swap
+cswap upgrade
 ```
+
+It finds your uv or pipx install and upgrades it. On Windows it prints the command to run instead.
 
 ## Usage
 
-### Add your first account
-
-Log into Claude Code with your first account, then:
+### Add the account you are logged in with
 
 ```bash
 cswap add
 ```
 
-### Add more accounts
+This saves the login Claude Code is using now.
 
-Log in with another account, then:
+### Add other accounts
 
 ```bash
-cswap add
+cswap login
 ```
 
-Do not run `/logout` first: current Claude Code may revoke the refresh token stored for the account you are leaving.
+This prints a sign-in link. Open it in a private window, sign in to the other account and paste the code back. A normal window that is already logged in to claude.ai would sign in that account again. The account you are using stays active.
+
+Logging in with another account inside Claude Code and running `cswap add` works too. Do not run `/logout` first: current Claude Code may revoke the refresh token stored for the account you are leaving.
 
 ### Switch accounts
 
@@ -73,11 +72,14 @@ cswap switch user@example.com
 cswap switch dev                # or by alias, once set with `cswap alias 2 dev`
 ```
 
-Not sure which one? `cswap list` is the dashboard — every account's plan, 5-hour and 7-day usage and reset times at a glance:
+Not sure which one? `cswap list` shows every account's plan, 5-hour and 7-day usage and reset times at a glance, and `cswap watch` keeps that view live in the [dashboard](#interactive-dashboard-tui):
 
 ```bash
-cswap list
+cswap list     # one-off snapshot
+cswap watch    # live view, stays open
 ```
+
+<img src="https://raw.githubusercontent.com/realiti4/claude-swap/main/assets/cswap-list.png" width="760" alt="cswap list on a terminal: a usage bar per window, coloured by severity, with reset times and the active account marked">
 
 Or let claude-swap auto-pick by remaining quota — `cswap switch --strategy best` (most quota left) or `--strategy next-available` (skip rate-limited accounts).
 
@@ -88,13 +90,13 @@ Or let claude-swap auto-pick by remaining quota — `cswap switch --strategy bes
 Let claude-swap watch your usage and switch for you. When the active account's 5-hour or 7-day window reaches the threshold (default 90%), it switches to the account with the most quota left — before you hit the limit, and safe to run while Claude Code is working:
 
 ```bash
-cswap auto                     # foreground loop, polls every 60s
-cswap auto --threshold 80      # switch earlier
-cswap auto --weekly-threshold 97   # let the weekly window run higher before switching
-cswap auto --model Fable       # also switch when the Fable weekly limit is hit
-cswap auto --strategy weekly-first   # spend the soonest-expiring weekly quota first (more strategies below)
-cswap auto --once              # single check-and-switch, for cron/scripts
-cswap auto --dry-run           # log what it would do, never switch
+cswap auto                           # foreground loop, polls every 60s
+cswap auto --threshold 80            # switch earlier
+cswap auto --weekly-threshold 97     # let the weekly window run higher before switching
+cswap auto --model Fable             # also switch when the Fable weekly limit is hit
+cswap auto --strategy weekly-first   # spend the soonest-expiring weekly quota first
+cswap auto --once                    # single check-and-switch, for cron/scripts
+cswap auto --dry-run                 # log what it would do, never switch
 ```
 
 <details>
@@ -114,7 +116,7 @@ The weekly ones exist because weekly quota left unused at its reset is lost.
 **Per-account controls**
 
 - `cswap disable <num|email>` holds an account out of rotation: auto-switch, bare `cswap switch`, and the `best` / `next-available` strategies skip it until `cswap enable` puts it back. It keeps its login and is still a valid explicit `cswap switch <num|email>` target.
-- `cswap threshold <num|email> <pct>` gives one account its own switch-away line (50–99.9) in place of the global one.
+- `cswap threshold <num|email> <pct>` gives one account its own switch-away line (40–99.9) in place of the global one.
 - `cswap priority <num|email> <tier>` ranks accounts for `priority-consume-first`: higher tiers (0–1000, default 0) are used first. The other strategies ignore tiers.
 
 **Good to know**
@@ -149,21 +151,24 @@ cswap run 2                     # launch Claude Code as account 2, here only
 cswap run user@example.com      # by email
 cswap run 2 -- --resume         # everything after '--' is forwarded to claude
 cswap run 2 --no-share-history  # keep this account's chat history to itself
+cswap rc 2                      # Remote Control: short for `cswap run 2 -- remote-control`
 ```
 
 Sessions use your normal `~/.claude` setup (settings, CLAUDE.md, skills, MCP servers, etc.) and share its chat history, so a conversation started under one account shows up in `--resume` under the others.
 
 <details>
-<summary>How it behaves — chat history, MCP servers, tokens</summary>
+<summary>Good to know — chat history, MCP servers, your default account</summary>
 
-- **Chat history.** Shared by default: every account reads and writes the history in `~/.claude`. History an account kept on its own before is merged in on its next launch, and nothing already saved is lost (a file that differs on both sides is kept aside in `history-conflicts/` in the backup directory). `cswap config set run.shareHistory false` gives each account its own history; `--no-share-history` does it for one launch. Not supported on Windows yet, where each account keeps its own.
-- **MCP servers.** User-scope MCP servers (`claude mcp add -s user`) are mirrored from your default profile on every launch — manage them there; changes made inside a session don't persist. Definitions are copied as-is (including inline `env`/`headers` values), but MCP OAuth logins are not — HTTP servers may ask you to authenticate once per profile via `/mcp`.
-- `--no-share` stops sharing your `~/.claude` setup (settings, skills, etc.) and removes the mirrored MCP config (profiles that never mirrored are left alone). Chat history is separate: it stays shared unless you also pass `--no-share-history`.
-- **Your default account.** Running the account that is already your default login launches plain `claude` on that login instead of a session (a second copy of the active credential would go stale). Scripts that need the isolation guaranteed can pass `--require-session`, which refuses instead.
-- **Tokens.** A session refreshes its own copy of the account's token; once it exits, the credential it rotated is captured back into the account's stored backup before a switch or usage check uses it. While the session is still running, `cswap switch` refuses to move the default login onto its account if the stored backup has already fallen behind (activating it could only fail) — exit the session first, or pick another account.
-- **Usage.** While a session runs, its account's usage is read with the session's own credential, which cswap never refreshes. A read the server refuses shows as token expired, and isn't retried, until the session renews the credential on its next call.
+- **Chat history** is shared by default. `--no-share-history` keeps an account's history to itself for one launch, `cswap config set run.shareHistory false` for every launch.
+- **MCP servers.** User-scope servers (`claude mcp add -s user`) are copied from your default profile on every launch, so manage them there. HTTP servers may ask you to authenticate once per account via `/mcp`.
+- `--no-share` launches without your `~/.claude` setup (settings, skills, MCP servers). Chat history is a separate choice.
+- **Your default account.** Running the account that is already your default login starts plain `claude` on that login instead of a session. `--require-session` refuses instead, for scripts that need the isolation.
+- **Scripting.** cswap's own notices go to stderr, so `cswap run 2 -- -p "…" --output-format json | jq` works.
+- API-key accounts can't be run in session mode.
 
 </details>
+
+The exact rules (what is shared and how, Windows, tokens, what waits for a running session) are in [docs/session-mode.md](https://github.com/realiti4/claude-swap/blob/main/docs/session-mode.md).
 
 <details>
 <summary>Map accounts to directories — auto-pick per repo</summary>
@@ -180,9 +185,13 @@ cd ~/work/client-app/src
 cswap run                       # → account 2, session mode
 ```
 
-Subfolders inherit the nearest mapped ancestor. In an unmapped directory, `cswap run` just launches plain `claude` with your default login. Mappings are per-machine (not part of `cswap export`) and are cleaned up when their account is removed.
+Subfolders inherit the nearest mapped ancestor. In an unmapped directory, `cswap run` just launches plain `claude` with your default login (with `--require-session` it refuses instead). Mappings are per-machine (not part of `cswap export`) and are cleaned up when their account is removed.
 
 </details>
+
+### Claude Desktop, a window per account (macOS and Windows, experimental)
+
+`cswap desktop 2` opens a Claude Desktop window for account 2 beside your normal app; each account's window keeps its own sign-in, and you sign in there once. `cswap desktop` lists the windows. Details and limits are in [docs/desktop.md](https://github.com/realiti4/claude-swap/blob/main/docs/desktop.md).
 
 ### Interactive dashboard (TUI)
 
@@ -192,25 +201,25 @@ Run `cswap` on its own (or `cswap tui`) for the full-screen dashboard: live usag
 
 ### Refresh expired tokens
 
-If an account's token expires, log back into Claude Code with that account and re-run:
+If an account's login expires or its refresh token dies (auto-switch quarantines and reports such an account), sign it in again:
 
 ```bash
-cswap add
+cswap login 2
 ```
 
-This will update the stored credentials without creating a duplicate.
-
-If the refresh token itself has died (auto-switch quarantines and reports such an account), log in with it and re-run `cswap add --slot N`, or replace its stored credentials from a known-good export: a plain `cswap import backup.cswap` replaces dead-token slots on its own (a stale export can carry an already-superseded token).
+This replaces the stored login without creating a duplicate, whether or not it is the account you are using. You can also replace its stored credentials from a known-good export: a plain `cswap import backup.cswap` replaces dead-token slots on its own (a stale export can carry an already-superseded token).
 
 ### Other commands
 
 ```bash
 cswap run 2                     # Run an account in this terminal only (session mode)
+cswap rc 2 laptop -w            # Remote Control named laptop, each new session in its own git worktree
 cswap auto                      # Auto-switch when nearing rate limits (see above)
 cswap config                    # Show or edit settings (see Configuration below)
 cswap list                      # Show all accounts with 5h/7d usage and reset times
 cswap list --token-status       # Add source-labelled OAuth token diagnostics
 cswap status                    # Show current account
+cswap login --email me@x.com    # Sign in to another account, pre-filling its address
 cswap add --slot 3              # Add account to a specific slot (prompts before overwrite)
 cswap add --alias dev           # Add account and give it a short alias
 cswap remove 2                  # Remove an account
@@ -226,8 +235,9 @@ cswap alias 2 dev               # Give an account a short alias (usable anywhere
 cswap alias 2 --unset           # Remove an account's alias
 cswap alias                     # List all aliases
 cswap move 2 1                  # Assign an account to a slot (relocates to an empty slot, swaps if taken)
+cswap swap 2 3                  # Exchange two accounts' slot numbers
 cswap unclaimed                 # List stashed credential entries (slot + why they were stashed)
-cswap unclaimed --purge ID      # Drop one (deletes its bytes; recover with /login + `cswap add`)
+cswap unclaimed --purge ID      # Drop one (deletes its bytes; recover with `cswap login`)
 cswap tui                       # Interactive dashboard (also: bare `cswap`)
 cswap watch                     # Dashboard, opened on the live watch page
 cswap upgrade                   # Upgrade claude-swap to the latest version
@@ -239,7 +249,8 @@ The original flag spellings (`cswap --switch`, `cswap --list`, ...) keep working
 ## Tips
 
 - **Do you need to restart after switching?** Usually not. On **Linux and Windows**, credentials are stored in a file and Claude Code re-reads them whenever that file changes, so the new account takes effect on your next message — no restart needed. On **macOS**, credentials live in the Keychain, which Claude Code caches for about 30 seconds; a running session picks up the switch once that cache expires. Restart Claude Code (or close and reopen the VS Code extension tab) only if you want the change to apply instantly.
-- **Continuing sessions after switching:** You can keep using the same Claude Code session after switching — run `cswap switch` in any terminal and carry on. If you'd prefer a clean start, close and reopen Claude Code (or the VS Code extension tab) and use `--resume` to pick your previous session. Either way, the first message on the new account may use extra usage as its conversation cache rebuilds.
+- **Continuing sessions after switching:** You can keep using the same Claude Code session after switching — run `cswap switch` in any terminal and carry on. If you'd prefer a clean start, close and reopen Claude Code (or the VS Code extension tab) and use `--resume` to pick your previous session. Either way, the first message on the new account may use more tokens as the conversation cache rebuilds. Your conversation stays available when you switch accounts. If the accounts belong to different organizations, [some models](https://platform.claude.com/docs/en/build-with-claude/preserved-thinking#account-bound-thinking) may need to work through earlier steps again because they can't reuse the original account's thinking. This applies between separate personal plans too, since each is its own organization.
+- **"This session belongs to another account":** If an open Claude Code session stops with this after a switch, answer the dialog to keep going. On Claude Code 2.1.337 or newer, choose "Continue, and don't ask again for …" to stop being asked for that pair of accounts, or set `CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1` to turn the dialog off; see [Running alongside Claude Code](https://github.com/realiti4/claude-swap/blob/main/docs/auto-switch.md#running-alongside-claude-code).
 
 ## How it works
 
@@ -250,7 +261,7 @@ The original flag spellings (`cswap --switch`, `cswap --list`, ...) keep working
 - Account credentials stored securely using platform-appropriate methods
 - Switches (manual and automatic) hold Claude Code's own credential locks while writing, so a swap never interleaves with a token refresh
 - Auto-switch freshens a target's token before activating it, and quarantines accounts whose refresh token has died until you [re-add them](#refresh-expired-tokens)
-- Usage numbers refresh every few minutes — faster for an account being used or close to switching, slower for idle ones — keeping cswap comfortably inside Anthropic's rate limits however many dashboards you keep open on a machine. An age note like `· 6m ago` just means the next scheduled check hasn't come yet, not that something is stuck.
+- Usage numbers refresh every few minutes — faster for an account being used or close to switching, slower for idle ones — keeping cswap comfortably inside Anthropic's rate limits however many dashboards you keep open on a machine. An age note like `· 6m ago` just means the next scheduled check hasn't come yet, not that something is stuck. A `last read 2h ago (http-429)` line above an account's numbers means its latest check failed, and a row reading `?   reset <time>` (a bare `?` in the menu bar) is a window that has reset since the numbers were read.
 - The plan shown after each slot (`· Ultra`, `· Pro`, `· Team`) comes from your account profile and refreshes every six hours, independently of usage; a subscription that has lapsed shows as a highlighted `Free`.
 
 ## Data locations
@@ -261,9 +272,18 @@ The original flag spellings (`cswap --switch`, `cswap --list`, ...) keep working
 | macOS | macOS Keychain | `~/.claude-swap-backup/` |
 | Linux / WSL | File-based (inside the backup directory, under `credentials/`) | `${XDG_DATA_HOME:-~/.local/share}/claude-swap/` |
 
-Session-mode profiles (`cswap run`) live under the backup directory in `sessions/`. Tool preferences (`settings.json`) and auto-switch state (`autoswitch_state.json` — cooldown and quarantined accounts; delete it to reset) live in the backup directory root.
+Session-mode profiles (`cswap run`) live under the backup directory in `sessions/`. Claude Desktop windows (`cswap desktop`) keep their data in `desktop/`. Tool preferences (`settings.json`) and auto-switch state (`autoswitch_state.json` — cooldown and quarantined accounts; delete it to reset) live in the backup directory root.
 
 On Linux/WSL, set `XDG_DATA_HOME` to override the default location.
+
+The log file, `claude-swap.log`, is in the backup directory too. Add `--debug` to a command (`cswap list --debug`) to record debug detail and print it to the terminal.
+
+<details>
+<summary>Shared home directories (NFS, clusters)</summary>
+
+If several machines share your home directory, run cswap on only one of them at a time, counting a `cswap auto` or dashboard left running and any session started with `cswap run`. cswap finds running sessions by local process id, and on NFS mounts where locks are local to each machine (`nolock`, `local_lock=all` or `local_lock=flock`) two machines can both take its lock and change the account list or refresh the same login at once.
+
+</details>
 
 ## Menu bar (macOS)
 
@@ -277,19 +297,18 @@ uv tool install 'claude-swap[menubar]'   # or: pipx install 'claude-swap[menubar
 cswap menubar
 ```
 
-Shows every account's 5h / 7d / spend usage and switches with a click (specific / rotate / best / next-available), plus the TUI's add / disable-enable / remove / refresh actions. Enable *Settings → Auto-switch accounts* to run the same engine as [`cswap auto`](#automatic-switching) in the background; it shares the `autoswitch.*` settings, so the menu bar and CLI stay in sync. Off until you turn it on.
+Shows every account's 5h / 7d / spend usage and switches with a click (specific / rotate / best / next-available), plus the TUI's add / disable-enable / remove / refresh actions. `cswap menubar` hands it to launchd and returns: it keeps running after you close the terminal, comes back at login, and is restarted if it crashes. *Quit* in the menu stops it until the next login; *Settings → Start at login* turns the login start off.
 
-`cswap menubar` runs from a small wrapper app, `/Applications/claude-swap Menubar.app`, that it builds (and refreshes after upgrades) on every start. The wrapper gives it the bundle identifier `com.claude-swap.menubar`, which menu bar managers (Dimble, Ice, Bartender, SaneBar) need to list, hide and order the icon. If `/Applications` is not writable the bundle lands in the data directory with a one-line warning; there, the first time a manager hides anything the icon goes down with it. Set `CLAUDE_SWAP_NO_BUNDLE=1` to run in the plain interpreter instead.
-
-**Keep it running without a terminal.** `cswap menubar` runs in the foreground, so the status item dies with the terminal that started it and does not come back after a reboot. `--install-service` hands it to launchd instead — starts at login, restarts on crash:
+Auto-switching is off until you turn it on, with *Settings → Auto-switch accounts* or `cswap menubar --auto-switch`. It runs the same engine as [`cswap auto`](#automatic-switching) with the same `autoswitch.*` settings, so the menu bar and CLI stay in sync, and the menu's first row shows whether it is running, off, or stopped (click to restart) and when usage was last refreshed.
 
 ```bash
-cswap menubar --install-service     # start now, and at every login
-cswap menubar --service-status      # installed? loaded? pid?
-cswap menubar --uninstall-service   # stop it and remove the plist
+cswap menubar --service-status      # running? pid? starts at login? auto-switch on?
+cswap menubar --auto-switch         # turn auto-switch on (--no-auto-switch: off)
+cswap menubar --uninstall-service   # stop it and remove the LaunchAgent
+cswap menubar --foreground          # run attached to this terminal, for debugging
 ```
 
-The agent lives at `~/Library/LaunchAgents/com.cswap.menubar.plist` and logs to `~/Library/Logs/com.cswap.menubar.{log,err}`. After `cswap upgrade` the running process keeps the old build until it restarts: re-run `--install-service`, or `launchctl kickstart -k gui/$(id -u)/com.cswap.menubar`.
+`cswap upgrade` restarts a running menu bar when the build changed. The wrapper app in `/Applications`, file locations, environment handling and the Login Items switch are in [docs/menubar.md](https://github.com/realiti4/claude-swap/blob/main/docs/menubar.md).
 
 </details>
 
@@ -297,7 +316,7 @@ The agent lives at `~/Library/LaunchAgents/com.cswap.menubar.plist` and logs to 
 
 ### Configuration
 
-Tool preferences live in `settings.json` in the backup root; `cswap config` reads and edits it with validation, so you never have to find the file or guess valid ranges.
+Tool preferences live in `settings.json` in the backup root; `cswap config` reads and edits it with validation, so you never have to find the file or guess valid ranges. To keep a `settings.json` under version control untouched, create an untracked `settings.local.json` beside it: it overrides `settings.json`, and edits are then written to it alone.
 
 <details>
 <summary>Commands & usage</summary>
@@ -311,11 +330,13 @@ cswap config set autoswitch.model Fable   # per-model switching (see "auto"); Fa
 cswap config set run.shareHistory false   # each account keeps its own chat history (see "run")
 cswap config set updates.check false      # no daily PyPI lookup for the "newer version" hint
 cswap config set usage.headerProbe true   # opt in: setup-token usage via a 1-token request (see "add-token")
+cswap config set usage.fableProbe true    # opt in: also their Fable weekly limit, via a 1-token Fable request
+cswap config set usage.requestLog true    # opt in: log one line per usage request (slot, token tag, request id, cf-ray)
 cswap config unset autoswitch.threshold   # back to the default
 cswap config path                         # where settings.json lives
 ```
 
-`cswap config --help` lists every key with its valid range and default. Hand-editing the file still works — `cswap config` is just a safer front door. `list` and `get` take `--json` for scripting.
+`cswap config --help` lists every key with its valid range and default. Hand-editing the file still works — `cswap config` is just a safer front door, and it points out any key in the file that nothing reads (a typo, say). `list` and `get` take `--json` for scripting.
 
 </details>
 
@@ -403,8 +424,8 @@ cswap add-token --email user@example.com     # optional label override
 <details>
 <summary>Limits — setup-token usage & API-key accounts</summary>
 
-- **Setup-tokens show `usage unavailable` by default**, because the usage endpoint does not answer them (their scope is inference-only). With `cswap config set usage.headerProbe true`, cswap reads their 5h/7d utilization (and Fable's weekly window) from the rate-limit headers of a 1-output-token Haiku request instead, sent at the normal poll cadence. Each probe is a real (tiny) request on that account's subscription, which is why it is off by default.
-- **What the probe can't do.** Other per-model windows and extra-usage spend are not in those headers. A reading missing the 5h or 7d window (or a window `autoswitch.model` names) is shown but not used for auto-switching. An account the server rejects for quota is marked as at its limit, with no further probe, until the refusal's `Retry-After` passes.
+- **Setup-tokens show `usage unavailable` by default**, because the usage endpoint does not answer them (their scope is inference-only). With `cswap config set usage.headerProbe true`, cswap reads their 5h/7d utilization from the rate-limit headers of a 1-output-token Haiku request instead, sent at the normal poll cadence. `cswap config set usage.fableProbe true` adds Fable's weekly window from a second 1-output-token Fable request per poll (the headers report a model's own weekly limit only on that model's responses; an account without Fable access just shows no Fable row). Once that window is used up, cswap keeps the row and sends no Fable request until it resets, so it does not keep asking a model that would refuse or bill usage credits. Each probe is a real (tiny) request on that account's subscription, which is why both are off by default.
+- **What the probe can't do.** Other per-model windows and extra-usage spend are not in those headers. A reading missing the 5h or 7d window (or a window `autoswitch.model` names; Fable's needs `usage.fableProbe`) is shown but not used for auto-switching. An account the server rejects for quota is marked as at its limit, with no further probe, until the refusal's `Retry-After` passes.
 - **API-key accounts.** Any bare `sk-ant-...` value that is not an OAuth token (`sk-ant-oat...`) registers a managed API-key account (the kind Claude Code uses after `/login` with a key). It switches like any other account, but API keys have no subscription quota, so they show no usage and the usage-aware `switch` strategies never skip them as rate-limited. Use keys scoped to a single workspace: a multi-workspace key needs an `anthropic-workspace-id` header on every request, which Claude Code does not add for a stored key.
 
 </details>
@@ -414,7 +435,10 @@ cswap add-token --email user@example.com     # optional label override
 ## Documentation
 
 - [docs/auto-switch.md](https://github.com/realiti4/claude-swap/blob/main/docs/auto-switch.md) — the exact auto-switch rules: hysteresis margins, landing rules, per-account thresholds and tiers, polling cadence. Read it to find out why it did or didn't switch.
+- [docs/session-mode.md](https://github.com/realiti4/claude-swap/blob/main/docs/session-mode.md) — how `cswap run` works: session profiles, what is shared from `~/.claude`, chat history, MCP servers, tokens, and what waits for a running session. Read it when a session behaves differently from your normal Claude Code.
+- [docs/desktop.md](https://github.com/realiti4/claude-swap/blob/main/docs/desktop.md) — how `cswap desktop` opens a Claude Desktop window per account on macOS and Windows: signing in, what the windows share, where the data is. Read it before relying on it; it is experimental.
 - [docs/json-output.md](https://github.com/realiti4/claude-swap/blob/main/docs/json-output.md) — every field in `--json` output, including the optional ones. Read it before writing a script against `cswap list --json` or `cswap auto --json`.
+- [docs/menubar.md](https://github.com/realiti4/claude-swap/blob/main/docs/menubar.md) — how the macOS menu bar runs under launchd: start at login, the wrapper app in `/Applications`, file locations, upgrades, the Login Items switch. Read it when the icon is missing or the service misbehaves.
 
 `cswap --help` and `cswap <command> --help` document every flag.
 
@@ -438,6 +462,10 @@ pipx uninstall claude-swap
 
 - Python 3.12+
 - Claude Code installed and logged in
+
+## Contributing
+
+[CONTRIBUTING.md](https://github.com/realiti4/claude-swap/blob/main/CONTRIBUTING.md) covers running from source, debugging, the tests and what a pull request should look like.
 
 ## License
 

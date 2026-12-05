@@ -17,8 +17,10 @@ from pathlib import Path
 import pytest
 
 from claude_swap import menubar, oauth
+from claude_swap.autoswitch import ErrorEvent
 from claude_swap.exceptions import ClaudeSwitchError
-from claude_swap.switcher import USAGE_API_KEY
+from claude_swap.menubar import ENGINE_ERROR_REPEAT_S, should_surface_engine_error
+from claude_swap.switcher import USAGE_API_KEY, USAGE_RELOGIN_REQUIRED
 
 
 # --- notification identity -----------------------------------------------------
@@ -86,6 +88,19 @@ def test_settings_round_trip(tmp_path: Path):
     original.save(path)
     loaded = menubar.MenuBarSettings.load(path)
     assert loaded == original
+
+
+def test_settings_save_is_atomic(tmp_path: Path, monkeypatch):
+    # The CLI and the running menu bar share this file, and load() reads a
+    # torn write as defaults (auto-switch off), so save() must not truncate
+    # in place.
+    calls = []
+    monkeypatch.setattr(
+        menubar, "atomic_write_text", lambda path, text, **kw: calls.append((path, kw))
+    )
+    path = tmp_path / "menubar_settings.json"
+    menubar.MenuBarSettings(auto_switch_enabled=True).save(path)
+    assert calls == [(path, {"mode": 0o600})]
 
 
 def test_settings_corrupt_file_falls_back_to_defaults(tmp_path: Path):
@@ -218,23 +233,18 @@ def test_usage_summary_no_pace_marker_without_fetched_at():
     assert "ahead" not in out
 
 
-def test_usage_summary_no_pace_marker_on_window_rolled_to_zero():
-    # A weekly window whose resets_at has already passed (stale cache, not
-    # refetched since the actual reset) is rolled to a display pct of 0% —
-    # pace must be computed against that rolled 0%, not the raw stale pct,
-    # or the display would show "7d 0% (ahead)" (a marker paired with a
-    # percentage it doesn't correspond to).
+def test_usage_summary_no_pace_marker_on_a_window_past_its_reset():
+    # The stored 95% describes the week that ended (stale cache, not refetched
+    # since the reset): no figure, so nothing to call ahead of pace.
     usage = {"seven_day": {"pct": 95.0, "resets_at": _iso(-3 * 86400)}}
-    out = menubar.usage_summary(usage, _NOW, fetched_at=_NOW - 4 * 86400)
-    assert "ahead" not in out
-    assert "7d 0%" in out
+    assert menubar.usage_summary(usage, _NOW, fetched_at=_NOW - 4 * 86400) == "7d ?"
 
 
-def test_usage_summary_scoped_no_pace_marker_on_window_rolled_to_zero():
-    usage = {"scoped": [{"name": "Fable", "pct": 95.0, "resets_at": _iso(-3 * 86400)}]}
-    out = menubar.usage_summary(usage, _NOW, fetched_at=_NOW - 4 * 86400)
-    assert "ahead" not in out
-    assert "Fable 0%" in out
+def test_usage_summary_scoped_no_marker_on_a_window_past_its_reset():
+    # Neither "(ahead)" nor the at-limit "(!)" outlives the window it was read in.
+    for pct in (95.0, 100.0):
+        usage = {"scoped": [{"name": "Fable", "pct": pct, "resets_at": _iso(-3 * 86400)}]}
+        assert menubar.usage_summary(usage, _NOW, fetched_at=_NOW - 4 * 86400) == "Fable ?"
 
 
 def test_format_account_label():
@@ -250,6 +260,53 @@ def test_format_account_label_with_alias():
 def test_format_account_label_disabled_marker():
     label = menubar.format_account_label(2, "loc@papaya.asia", _USAGE, disabled=True)
     assert label == "2  loc@papaya.asia  (disabled)  5h 42% · 7d 18% · $ 30%"
+
+
+def test_format_account_label_login_due():
+    now = 1_000_000.0
+    label = menubar.format_account_label(
+        2, "loc@papaya.asia", _USAGE, now=now, login_expires_at=now + 5 * 86400 + 12 * 3600
+    )
+    assert label == "2  loc@papaya.asia  5h 42% · 7d 18% · $ 30% · re-login in 5d 12h"
+
+
+def test_format_account_label_login_not_due_yet_says_nothing():
+    now = 1_000_000.0
+    label = menubar.format_account_label(
+        2, "loc@papaya.asia", _USAGE, now=now, login_expires_at=now + 23 * 86400
+    )
+    assert label == "2  loc@papaya.asia  5h 42% · 7d 18% · $ 30%"
+
+
+def test_format_account_label_login_unknown_says_nothing():
+    label = menubar.format_account_label(2, "loc@papaya.asia", _USAGE, login_expires_at=None)
+    assert label == "2  loc@papaya.asia  5h 42% · 7d 18% · $ 30%"
+
+
+def test_format_account_label_login_past():
+    now = 1_000_000.0
+    label = menubar.format_account_label(
+        2, "loc@papaya.asia", _USAGE, now=now, login_expires_at=now - 60
+    )
+    assert label == "2  loc@papaya.asia  5h 42% · 7d 18% · $ 30% · re-login needed"
+
+
+def test_format_account_label_quarantined_row_already_says_it():
+    # The sentinel text is the row's usage summary; no second "re-login".
+    now = 1_000_000.0
+    label = menubar.format_account_label(
+        2, "loc@papaya.asia", menubar.SENTINEL_NOTES[USAGE_RELOGIN_REQUIRED],
+        now=now, login_expires_at=now - 60, quarantined=True,
+    )
+    assert label == "2  loc@papaya.asia  re-login needed"
+
+
+def test_format_account_label_usage_unavailable_still_carries_the_note():
+    now = 1_000_000.0
+    label = menubar.format_account_label(
+        2, "loc@papaya.asia", None, now=now, login_expires_at=now + 5 * 3600 + 7 * 60
+    )
+    assert label == "2  loc@papaya.asia  usage unavailable · re-login in 5h 7m"
 
 
 # --- usage logging -------------------------------------------------------------
@@ -430,9 +487,8 @@ def test_usage_summary_live_countdown_from_resets_at():
     assert menubar.usage_summary(usage, _NOW) == "5h 42% (2h 33m) · 7d 18% (1d 19h) · $ 30%"
 
 
-def test_usage_summary_omits_countdown_when_passed_or_missing():
-    # 5h reset already passed (stale data) -> omit; 7d has no resets_at -> omit
-    usage = {"five_hour": {"pct": 53.0, "resets_at": _iso(-60)}, "seven_day": {"pct": 8.0}}
+def test_usage_summary_omits_countdown_when_missing():
+    usage = {"five_hour": {"pct": 53.0}, "seven_day": {"pct": 8.0}}
     assert menubar.usage_summary(usage, _NOW) == "5h 53% · 7d 8%"
 
 
@@ -477,13 +533,16 @@ class _FakeEntry:
 
 
 class _FakeAcct:
-    def __init__(self, number, email, is_active, usage, alias="", disabled=False):
+    def __init__(
+        self, number, email, is_active, usage, alias="", disabled=False, login_expires_at=None
+    ):
         self.number = number
         self.email = email
         self.is_active = is_active
         self.usage = usage
         self.alias = alias
         self.disabled = disabled
+        self.login_expires_at = login_expires_at
 
 
 class _FakeSnap:
@@ -505,19 +564,28 @@ def test_adapt_snapshot_shape_and_active_selection():
     # pacing now lives in SnapshotSource, tested separately).
     lg = {"five_hour": {"pct": 10.0}, "seven_day": {"pct": 20.0}}
     accts = [
-        _FakeAcct("1", "a@x.com", True, _FakeEntry(last_good=lg, fetched_at=123.0)),
-        _FakeAcct("2", "b@x.com", False, _FakeEntry(sentinel=USAGE_API_KEY), disabled=True),
+        _FakeAcct(
+            "1", "a@x.com", True, _FakeEntry(last_good=lg, fetched_at=123.0), login_expires_at=456.0
+        ),
+        _FakeAcct(
+            "2", "b@x.com", False, _FakeEntry(sentinel=USAGE_API_KEY), disabled=True
+        ),
+        _FakeAcct(
+            "3", "c@x.com", False, _FakeEntry(sentinel=USAGE_RELOGIN_REQUIRED)
+        ),
     ]
     snap = menubar._adapt_snapshot(_FakeSnap(accts))
     assert snap["active_email"] == "a@x.com"
     assert snap["active_usage"] == lg
     assert snap["active_alias"] == ""
-    # (num, email, is_active, display_usage, last_good, alias, disabled, fetched_at)
-    assert snap["accounts"][0] == ("1", "a@x.com", True, lg, lg, "", False, 123.0)
+    # (num, email, is_active, display_usage, last_good, alias, disabled, fetched_at, login_expires_at, quarantined)
+    assert snap["accounts"][0] == ("1", "a@x.com", True, lg, lg, "", False, 123.0, 456.0, False)
     # sentinel account: display is the human note, last_good/fetched_at are None; disabled carried through
     assert snap["accounts"][1] == (
-        "2", "b@x.com", False, menubar.SENTINEL_NOTES[USAGE_API_KEY], None, "", True, None,
+        "2", "b@x.com", False, menubar.SENTINEL_NOTES[USAGE_API_KEY], None, "", True, None, None, False,
     )
+    # the re-login sentinel is the one that marks the account quarantined
+    assert snap["accounts"][2][9] is True
 
 
 def test_adapt_snapshot_empty():
@@ -552,50 +620,68 @@ def test_take_worker_snapshot_bypasses_store_only_on_explicit_refresh():
     assert calls[-1] == (False, False)
 
 
-# --- weekly reset roll-forward (static 7-day cadence) --------------------------
+# --- a window whose recorded reset has passed (issue #376) ---------------------
 
-def test_rolled_weekly_window_advances_passed_reset():
-    w = {"pct": 95.0, "resets_at": _iso(-3 * 86400), "countdown": "stale", "clock": "old"}
-    rolled = menubar._rolled_weekly_window(w, _NOW)
-    assert rolled["pct"] == 0.0  # the window objectively rolled over
-    assert abs(menubar._resets_at_ts(rolled) - (_NOW + 4 * 86400)) < 1
-    assert "countdown" not in rolled and "clock" not in rolled  # stale strings dropped
-
-
-def test_rolled_weekly_window_advances_multiple_missed_weeks():
-    w = {"pct": 80.0, "resets_at": _iso(-10 * 86400)}  # two boundaries crossed
-    rolled = menubar._rolled_weekly_window(w, _NOW)
-    assert abs(menubar._resets_at_ts(rolled) - (_NOW + 4 * 86400)) < 1
+def test_usage_summary_shows_no_figure_for_a_window_past_its_reset():
+    # The report's reading: the 5h window is over, the weekly one still open.
+    usage = {
+        "five_hour": {"pct": 19.0, "resets_at": _iso(-43 * 3600)},
+        "seven_day": {"pct": 22.0, "resets_at": _iso(3 * 86400)},
+    }
+    assert menubar.usage_summary(usage, _NOW) == "5h ? · 7d 22% (3d 0h)"
 
 
-def test_rolled_weekly_window_leaves_future_or_unknown_untouched():
-    future = {"pct": 42.0, "resets_at": _iso(2 * 86400)}
-    assert menubar._rolled_weekly_window(future, _NOW) is future
-    no_reset = {"pct": 42.0}
-    assert menubar._rolled_weekly_window(no_reset, _NOW) is no_reset
-    assert menubar._rolled_weekly_window(None, _NOW) is None
-
-
-def test_usage_summary_reflects_passed_weekly_reset():
-    # 7d reset a day ago: show it as reset (0%) with the next weekly boundary,
-    # from the static schedule alone. 5h is untouched (dynamic session window).
+def test_usage_summary_does_not_project_a_passed_weekly_reset():
+    # No 0% and no next reset worked out from a 7-day cadence: nothing has
+    # been read since the reset, so nothing is claimed about the new week.
     usage = {
         "five_hour": {"pct": 10.0},
         "seven_day": {"pct": 95.0, "resets_at": _iso(-86400)},
     }
-    assert menubar.usage_summary(usage, _NOW) == "5h 10% · 7d 0% (6d 0h)"
+    assert menubar.usage_summary(usage, _NOW) == "5h 10% · 7d ?"
+    weeks_ago = {"seven_day": {"pct": 80.0, "resets_at": _iso(-10 * 86400)}}
+    assert menubar.usage_summary(weeks_ago, _NOW) == "7d ?"
 
 
-def test_usage_summary_scoped_reflects_passed_weekly_reset():
-    usage = {"scoped": [{"name": "Fable", "pct": 100.0, "resets_at": _iso(-86400)}]}
-    # rolled to 0% → the over-limit "(!)" marker is gone too
-    assert menubar.usage_summary(usage, _NOW) == "Fable 0% (6d 0h)"
+def test_usage_summary_passed_from_the_reset_instant_on():
+    at_reset = {"five_hour": {"pct": 53.0, "resets_at": _iso(0)}}
+    assert menubar.usage_summary(at_reset, _NOW) == "5h ?"
+    a_minute_left = {"five_hour": {"pct": 53.0, "resets_at": _iso(60)}}
+    assert menubar.usage_summary(a_minute_left, _NOW) == "5h 53% (1m)"
 
 
-def test_format_title_reflects_passed_weekly_reset():
-    s = menubar.MenuBarSettings(show_account_name=False, title_pct="7d")
-    usage = {"seven_day": {"pct": 95.0, "resets_at": _iso(-86400)}}
+def test_measured_zero_and_missing_window_are_not_a_passed_reset():
+    # A measured 0% is a figure, and a window the account lacks has no row;
+    # neither is the "?" of a window whose reset has passed.
+    usage = {"seven_day": {"pct": 0.0, "resets_at": _iso(6 * 86400)}}
+    assert menubar.usage_summary(usage, _NOW) == "7d 0% (6d 0h)"
+    s = menubar.MenuBarSettings(show_account_name=False, title_pct="both")
     assert menubar.format_title("a@x.com", usage, s, _NOW) == "⇄ 0%"
+
+
+def test_format_title_keeps_each_figure_in_place_past_a_reset():
+    # The title tells 5h from 7d by position alone, so a window past its
+    # reset leaves a placeholder instead of closing the gap.
+    s = menubar.MenuBarSettings(show_account_name=False, title_pct="both")
+    five_passed = {
+        "five_hour": {"pct": 19.0, "resets_at": _iso(-43 * 3600)},
+        "seven_day": {"pct": 22.0, "resets_at": _iso(3 * 86400)},
+    }
+    assert menubar.format_title("a@x.com", five_passed, s, _NOW) == "⇄ ? · 22%"
+    weekly_passed = {
+        "five_hour": {"pct": 19.0, "resets_at": _iso(3600)},
+        "seven_day": {"pct": 95.0, "resets_at": _iso(-86400)},
+    }
+    assert menubar.format_title("a@x.com", weekly_passed, s, _NOW) == "⇄ 19% · ?"
+
+
+def test_format_title_scoped_past_its_reset():
+    s = menubar.MenuBarSettings(show_account_name=False, title_pct="off", title_scoped=True)
+    usage = {"scoped": [
+        {"name": "Fable", "pct": 100.0, "resets_at": _iso(-86400)},
+        {"name": "Opus", "pct": 7.0, "resets_at": _iso(86400)},
+    ]}
+    assert menubar.format_title("a@x.com", usage, s, _NOW) == "⇄ Fable ? · Opus 7%"
 
 
 # --- run() app glue ------------------------------------------------------------
@@ -673,3 +759,249 @@ class TestFrameworkBuildWarning:
         # The symptom is that everything looks healthy, so say so.
         msg = menubar.framework_build_warning("Python", "uv", "26.6.2")
         assert "logs nothing" in msg
+
+
+# --- engine errors must not vanish -------------------------------------------
+#
+# The hosted auto-switch engine reports a failed tick as an ErrorEvent. The
+# menu bar dropped those: nothing in the log, nothing on screen. Field case —
+# every tick's switch raised "Current account credential is empty" for two
+# days while the icon sat there looking healthy.
+
+
+def test_engine_error_is_surfaced_the_first_time():
+    ev = ErrorEvent(message="Current account credential is empty")
+    assert should_surface_engine_error(ev, {}, now=1000.0) is True
+
+
+def test_engine_error_repeating_every_tick_is_not_a_notification_storm():
+    ev = ErrorEvent(message="Current account credential is empty")
+    seen: dict = {}
+    assert should_surface_engine_error(ev, seen, now=1000.0) is True
+    assert should_surface_engine_error(ev, seen, now=1060.0) is False
+
+
+def test_engine_error_resurfaces_after_the_quiet_period():
+    ev = ErrorEvent(message="Current account credential is empty")
+    seen: dict = {}
+    should_surface_engine_error(ev, seen, now=1000.0)
+    assert should_surface_engine_error(ev, seen, now=1000.0 + ENGINE_ERROR_REPEAT_S) is True
+
+
+def test_two_alternating_engine_errors_are_each_limited():
+    a = ErrorEvent(message="Current account credential is empty")
+    b = ErrorEvent(message="Claude config file not found")
+    seen: dict = {}
+    surfaced = [
+        should_surface_engine_error(ev, seen, now=1000.0 + 60 * i)
+        for i, ev in enumerate([a, b, a, b, a, b])
+    ]
+    assert surfaced == [True, True, False, False, False, False]
+
+
+def test_engine_errors_differing_only_in_numbers_are_one_error():
+    seen: dict = {}
+    first = ErrorEvent(message="LockError: lock held by pid 4242 for 31s")
+    later = ErrorEvent(message="LockError: lock held by pid 4243 for 92s")
+    assert should_surface_engine_error(first, seen, now=1000.0) is True
+    assert should_surface_engine_error(later, seen, now=1060.0) is False
+
+
+def test_engine_error_table_is_pruned():
+    seen: dict = {}
+    for i in range(50):
+        should_surface_engine_error(
+            ErrorEvent(message=f"error kind {chr(65 + i % 26)}{i}"), seen, now=0.0
+        )
+    should_surface_engine_error(ErrorEvent(message="x"), seen, now=ENGINE_ERROR_REPEAT_S)
+    assert list(seen) == ["x"]
+
+
+
+# --- sentinel rows: the state, not the remedy ---------------------------------
+
+
+def test_menu_note_keeps_the_state_and_drops_the_remedy():
+    from claude_swap.switcher import USAGE_RELOGIN_REQUIRED
+
+    note = menubar.SENTINEL_NOTES[USAGE_RELOGIN_REQUIRED]
+    assert "cswap login" in note, "premise: the note carries a remedy"
+    assert menubar.menu_note(note) == "re-login needed"
+
+
+def test_the_relogin_tooltip_names_the_account_to_sign_in_again():
+    from claude_swap.switcher import USAGE_RELOGIN_REQUIRED
+    from claude_swap.usage_store import UsageEntry
+
+    note = menubar._account_display_usage(
+        UsageEntry(sentinel=USAGE_RELOGIN_REQUIRED), 4
+    )
+    assert note.endswith("run: cswap login 4")
+    assert menubar.menu_note(note) == "re-login needed"
+
+
+def test_the_login_command_runs_cswap_login_and_only_that(tmp_path):
+    """The script a terminal opens for the menu bar's sign-in entry: the
+    resolved program, quoted, with ``login``."""
+    path = menubar.write_login_command(
+        tmp_path, ["/Users/some one/.local/bin/cswap"]
+    )
+
+    assert path == tmp_path / "login.command"
+    assert path.read_text(encoding="utf-8") == (
+        "#!/bin/sh\nexec '/Users/some one/.local/bin/cswap' login\n"
+    )
+    if sys.platform != "win32":
+        assert path.stat().st_mode & 0o777 == 0o700
+
+
+def test_every_sentinel_note_fits_a_menu_row():
+    # A menu is as wide as its widest row; one expired account must not
+    # double it (the 614pt row #171 measured against 314pt for the others).
+    for note in menubar.SENTINEL_NOTES.values():
+        short = menubar.menu_note(note)
+        assert " — " not in short
+        assert len(short) <= menubar.MENU_NOTE_LIMIT
+
+
+def test_menu_note_truncates_an_unknown_long_state_with_an_ellipsis():
+    short = menubar.menu_note("x" * 60)
+    assert short.endswith("…")
+    assert len(short) == menubar.MENU_NOTE_LIMIT
+
+
+def test_menu_note_leaves_a_short_note_alone():
+    assert menubar.menu_note("API key (no quota)") == "API key (no quota)"
+    assert menubar.usage_summary("no credentials") == "no credentials"
+
+
+def test_account_row_shows_the_sentinel_state_not_the_remedy():
+    from claude_swap.switcher import USAGE_RELOGIN_REQUIRED
+
+    label = menubar.format_account_label(
+        2, "b@x.com", menubar.SENTINEL_NOTES[USAGE_RELOGIN_REQUIRED]
+    )
+    assert label.endswith("re-login needed")
+    assert "cswap login" not in label
+
+
+def test_set_tooltip_reaches_the_native_item_and_tolerates_its_absence():
+    class _NSMenuItem:
+        tip = None
+
+        def setToolTip_(self, text):
+            self.tip = text
+
+    class _Item:
+        def __init__(self):
+            self._menuitem = _NSMenuItem()
+
+    item = _Item()
+    menubar._set_tooltip(item, "re-login needed — the full remedy")
+    assert item._menuitem.tip == "re-login needed — the full remedy"
+    menubar._set_tooltip(object(), "ignored")  # no native item behind it: no error
+
+
+# --- health row: auto-switch state + refresh age -------------------------------
+
+
+def test_health_label_off():
+    label, attention = menubar.health_label(
+        auto_enabled=False, engine_running=False, usage_age=90, refresh_interval=60
+    )
+    assert label == "Auto-switch off · usage read 1m ago"
+    assert attention is False
+
+
+def test_health_label_running():
+    label, attention = menubar.health_label(
+        auto_enabled=True, engine_running=True, usage_age=30, refresh_interval=60
+    )
+    assert label == "Auto-switch running · usage read just now"
+    assert attention is False
+
+
+def test_health_label_enabled_but_not_running_needs_attention():
+    # The state that used to look healthy: the toggle on, no engine behind it.
+    label, attention = menubar.health_label(
+        auto_enabled=True, engine_running=False, usage_age=30, refresh_interval=60
+    )
+    assert label.startswith("⚠ Auto-switch stopped, click to restart")
+    assert attention is True
+
+
+def test_health_label_dates_a_stale_reading_and_a_missing_one():
+    label, _ = menubar.health_label(
+        auto_enabled=False, engine_running=False, usage_age=2 * 3600, refresh_interval=60
+    )
+    assert "usage stale, read 2h 0m ago" in label
+    label, _ = menubar.health_label(
+        auto_enabled=False, engine_running=False, usage_age=None, refresh_interval=60
+    )
+    assert label.endswith("no usage reading yet")
+
+
+def test_health_label_stale_threshold_has_a_floor():
+    # Three 30 s display intervals is not stale while the engine polls the
+    # active account every few minutes; the floor is fifteen minutes.
+    label, _ = menubar.health_label(
+        auto_enabled=True, engine_running=True, usage_age=600, refresh_interval=30
+    )
+    assert "stale" not in label
+    label, _ = menubar.health_label(
+        auto_enabled=True, engine_running=True, usage_age=16 * 60, refresh_interval=30
+    )
+    assert "stale" in label
+    # With a long interval the multiple wins: 3 x 600 s = 30 min.
+    label, _ = menubar.health_label(
+        auto_enabled=True, engine_running=True, usage_age=20 * 60, refresh_interval=600
+    )
+    assert "stale" not in label
+
+
+def _row(num, is_active, fetched_at):
+    return (num, f"a{num}@x.com", is_active, {}, {}, None, False, fetched_at)
+
+
+def test_active_usage_age_dates_the_active_accounts_reading_not_the_snapshot():
+    # A store-only refresh is new; the reading it serves can be hours old.
+    snapshot = {"accounts": [_row(1, False, 1000.0), _row(2, True, 1000.0 - 2.5 * 3600)]}
+    assert menubar.active_usage_age(snapshot, now=1000.0) == 2.5 * 3600
+
+
+def test_active_usage_age_is_none_without_an_active_reading():
+    assert menubar.active_usage_age({"accounts": [_row(1, False, 10.0)]}, now=20.0) is None
+    assert menubar.active_usage_age({"accounts": [_row(1, True, None)]}, now=20.0) is None
+    assert menubar.active_usage_age(dict(menubar.EMPTY_SNAPSHOT), now=20.0) is None
+
+
+@pytest.mark.parametrize(
+    "seconds, text",
+    [(5, "just now"), (120, "2m ago"), (3900, "1h 5m ago"), (90000, "1d 1h ago")],
+)
+def test_age_text(seconds, text):
+    assert menubar._age_text(seconds) == text
+
+
+def test_engine_exit_applies_only_to_the_hosted_engine():
+    old, new = object(), object()
+    assert menubar.engine_exit_applies(old, old) is True
+    # Restart race: the predecessor's thread finishes after the replacement
+    # started; its exit must not clear the replacement.
+    assert menubar.engine_exit_applies(new, old) is False
+    # Already let go through the app's own stop.
+    assert menubar.engine_exit_applies(None, old) is False
+
+
+def test_engine_stopped_event_names_the_error_or_the_plain_end():
+    engine = object()
+    assert menubar.EngineStoppedEvent(engine, "RuntimeError: boom").human() == "RuntimeError: boom"
+    assert menubar.EngineStoppedEvent(engine).human() == "the engine loop ended on its own"
+    assert menubar.EngineStoppedEvent.kind == "engine-stopped"
+
+
+def test_format_title_attention_prefix():
+    settings = menubar.MenuBarSettings()
+    assert menubar.format_title(None, None, settings, attention=True) == "⚠ ⇄"
+    assert menubar.format_title("loc@papaya.asia", _USAGE, settings, attention=True).startswith("⚠ ⇄ ")
+    assert not menubar.format_title("loc@papaya.asia", _USAGE, settings).startswith("⚠")

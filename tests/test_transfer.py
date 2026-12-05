@@ -641,6 +641,28 @@ class TestValidation:
         with pytest.raises(TransferError, match="not found"):
             import_accounts(s, str(temp_home / "nope.cswap"))
 
+    def test_still_encrypted_file_rejected(self, temp_home: Path):
+        """`cswap export - | gpg -c > backup.gpg` is documented, so importing
+        the result without decrypting it first is the obvious slip. The
+        undecrypted bytes must surface as a TransferError carrying the decrypt
+        hint, not as a bare UnicodeDecodeError."""
+        s = _linux_switcher(temp_home)
+        blob = temp_home / "backup.cswap.gpg"
+        # Head of a real `gpg -c` payload: the OpenPGP packet tag plus the
+        # symmetric-key-encrypted session-key packet, invalid UTF-8 at byte 0.
+        blob.write_bytes(b"\x8c\x0d\x04\x09\x03\x02\xff\xd8\xab\x12\x00\xff\xfe")
+
+        with pytest.raises(TransferError, match="decrypt"):
+            import_accounts(s, str(blob))
+
+    def test_directory_source_rejected(self, temp_home: Path):
+        s = _linux_switcher(temp_home)
+        src = temp_home / "backups"
+        src.mkdir()
+
+        with pytest.raises(TransferError, match="not a directory"):
+            import_accounts(s, str(src))
+
 
 # ---------------------------------------------------------------------------
 # Stdin / stdout pipe support
@@ -689,6 +711,19 @@ class TestPipeMode:
 
         seq = s._get_sequence_data()
         assert seq["accounts"]["1"]["email"] == "alice@example.com"
+
+    def test_import_from_stdin_rejects_binary(self, temp_home: Path):
+        """`cat backup.gpg | cswap import -` is the pipe-mode form of the same
+        slip: a strict-UTF-8 stdin raises while reading, before any JSON is
+        parsed, so the guard has to sit on the read itself."""
+        s = _linux_switcher(temp_home)
+        stdin = io.TextIOWrapper(
+            io.BytesIO(b"\x8c\x0d\x04\x09\x03\x02\xff\xd8\xab\x12\x00\xff\xfe"),
+            encoding="utf-8",
+        )
+        with patch.object(sys, "stdin", stdin):
+            with pytest.raises(TransferError, match="decrypt"):
+                import_accounts(s, "-")
 
 
 # ---------------------------------------------------------------------------
@@ -1315,6 +1350,87 @@ class TestSlimVsFullCredentials:
 # ---------------------------------------------------------------------------
 # Issue #41: tolerate broken slots in export
 # ---------------------------------------------------------------------------
+
+
+class TestExportUnderARelabelledConfig:
+    """#489: the config names account 1 while the live login is account 2's,
+    which is what another host's relabel leaves behind."""
+
+    def test_live_login_is_exported_with_the_slot_it_belongs_to(
+        self, temp_home: Path
+    ):
+        """Account 2 gets the live login and its own stored config. Account 1
+        gets its own stored login, not the live one, and the live config that
+        names it is not paired with account 2's login."""
+        s = _linux_switcher(temp_home)
+        for num, email in ((1, "a@example.com"), (2, "b@example.com")):
+            _seed_account(s, num, email, creds={"claudeAiOauth": {
+                "accessToken": f"at-{num}", "refreshToken": f"rt-{num}",
+            }})
+        s._store._write_active_credentials_file(json.dumps({"claudeAiOauth": {
+            "accessToken": "at-2-live", "refreshToken": "rt-2-live",
+            "accountUuid": "acct-2",
+        }}))
+        s._write_json(s._get_claude_config_path(), {"oauthAccount": {
+            "emailAddress": "a@example.com", "accountUuid": "acct-1",
+            "organizationUuid": "", "organizationName": "",
+        }})
+
+        out_file = temp_home / "backup.cswap"
+        export_accounts(s, str(out_file))
+        accounts = {
+            a["number"]: a for a in json.loads(out_file.read_text())["accounts"]
+        }
+        assert accounts[2]["credentials"]["claudeAiOauth"]["refreshToken"] == "rt-2-live"
+        assert accounts[2]["config"]["oauthAccount"]["emailAddress"] == "b@example.com"
+        assert accounts[1]["credentials"]["claudeAiOauth"]["refreshToken"] == "rt-1"
+        assert accounts[1]["config"]["oauthAccount"]["emailAddress"] == "a@example.com"
+
+    def test_switch_landing_during_the_export_does_not_mix_accounts(
+        self, temp_home: Path
+    ):
+        """Account 2 is live when the export starts and a switch to account 1
+        lands while it runs. Account 2's entry keeps the login and the config
+        that were read as account 2's, not what the live store holds later."""
+        s = _linux_switcher(temp_home)
+        for num, email in ((1, "a@example.com"), (2, "b@example.com")):
+            _seed_account(s, num, email, creds={"claudeAiOauth": {
+                "accessToken": f"at-{num}", "refreshToken": f"rt-{num}",
+            }})
+        s._store._write_active_credentials_file(json.dumps({"claudeAiOauth": {
+            "accessToken": "at-2-live", "refreshToken": "rt-2-live",
+            "accountUuid": "acct-2",
+        }}))
+        s._write_json(s._get_claude_config_path(), {"oauthAccount": {
+            "emailAddress": "b@example.com", "accountUuid": "acct-2",
+            "organizationUuid": "", "organizationName": "",
+        }})
+
+        read_backup = s._read_account_credentials
+        switched: list[dict] = []
+
+        def read_backup_then_switch(*args, **kwargs):
+            """Runs the switch at the export's first backup read, which comes
+            after it has read the live login."""
+            if not switched:
+                switched.append({})
+                switched[0] = s.switch_to("1", json_output=True)
+            return read_backup(*args, **kwargs)
+
+        out_file = temp_home / "backup.cswap"
+        with patch.object(
+            s, "_read_account_credentials", side_effect=read_backup_then_switch
+        ):
+            export_accounts(s, str(out_file))
+
+        assert switched[0]["switched"] is True
+        accounts = {
+            a["number"]: a for a in json.loads(out_file.read_text())["accounts"]
+        }
+        assert accounts[2]["credentials"]["claudeAiOauth"]["refreshToken"] == "rt-2-live"
+        assert accounts[2]["config"]["oauthAccount"]["emailAddress"] == "b@example.com"
+        assert accounts[1]["credentials"]["claudeAiOauth"]["refreshToken"] == "rt-1"
+        assert accounts[1]["config"]["oauthAccount"]["emailAddress"] == "a@example.com"
 
 
 class TestExportSkipsBrokenSlots:

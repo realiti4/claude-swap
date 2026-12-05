@@ -22,7 +22,7 @@ from unittest.mock import patch
 import pytest
 
 from claude_swap.switcher import ClaudeAccountSwitcher
-from claude_swap.exceptions import ConfigError, ValidationError
+from claude_swap.exceptions import ClaudeSwitchError, ConfigError, ValidationError
 
 CREDS = json.dumps({"claudeAiOauth": {
     "accessToken": "sk-ant-oat01-THEIRS", "refreshToken": "rt-theirs",
@@ -331,6 +331,52 @@ def test_org_mismatch_message_names_both_organizations(
     assert "org-A" in msg and "org-B" in msg, (
         f"the org-mismatch refusal must name both organizations, got: {msg!r}"
     )
+
+
+def test_org_mismatch_message_offers_a_way_out_for_either_stale_side(
+    temp_home: Path, mock_claude_config: Path,
+):
+    """Either side of an org mismatch can be the stale one. The credential
+    store can hold another organization's token, or the config can still
+    name the previous organization after a fresh login to the token's one.
+    Telling the user to log in to the config's organization sends the
+    second case back to the login they meant to leave, so the message names
+    both organizations and then gives a way out that picks neither: log in
+    again to the account they want."""
+    s = _switcher(temp_home, mock_claude_config, "ax@example.com", org="org-A")
+
+    with patch.object(s, "_read_capture_credentials", return_value=CREDS), \
+         patch("claude_swap.oauth.fetch_oauth_profile",
+               return_value={"uuid": "u-ax2", "email": "ax@example.com",
+                             "organizationUuid": "org-B"}):
+        with pytest.raises((ConfigError, ValidationError)) as e:
+            s.add_account(slot=7, assume_yes=True)
+
+    msg = str(e.value)
+    named, _, way_out = msg.partition("Nothing was changed.")
+    assert "organization org-A" in named and "organization org-B" in named, msg
+    assert "Log in again" in way_out, msg
+    assert "org-A" not in way_out and "org-B" not in way_out, msg
+    assert "7" not in s._get_sequence_data().get("accounts", {})
+
+
+def test_org_mismatch_message_names_a_personal_account_as_such(
+    temp_home: Path, mock_claude_config: Path,
+):
+    """A personal account has no organization uuid, so the message calls it
+    "your personal account" rather than printing an empty or made-up id."""
+    s = _switcher(temp_home, mock_claude_config, "ax@example.com", org="")
+
+    with patch.object(s, "_read_capture_credentials", return_value=CREDS), \
+         patch("claude_swap.oauth.fetch_oauth_profile",
+               return_value={"uuid": "u-ax2", "email": "ax@example.com",
+                             "organizationUuid": "org-B"}):
+        with pytest.raises((ConfigError, ValidationError)) as e:
+            s.add_account(slot=7, assume_yes=True)
+
+    msg = str(e.value)
+    assert "belongs to organization org-B" in msg, msg
+    assert "the config names your personal account" in msg, msg
 
 
 def test_email_mismatch_message_still_names_both_addresses(
@@ -755,3 +801,32 @@ def test_extract_oauth_data_is_none_for_json_that_is_not_an_object():
     from claude_swap import oauth
     assert oauth.extract_oauth_data("[]") is None
     assert oauth.extract_oauth_data('"x"') is None
+def test_a_config_torn_mid_rewrite_in_that_window_is_refused_not_a_crash(
+    temp_home: Path, mock_claude_config: Path,
+):
+    """The same window, with the config unreadable rather than changed.
+
+    The second read is not guaranteed to produce a config at all: Claude Code
+    rewrites `.claude.json` constantly, and the ownership probe's network
+    round-trip makes the gap between the two reads seconds wide. `_read_json`
+    answers None for a file caught mid-rewrite, and the `.get` on the next
+    line then died with a raw AttributeError -- which `cli.py` does not catch,
+    so `cswap --json add` printed a traceback and no envelope at all, leaving
+    a scripted or menu-bar caller with unparseable output.
+    """
+    s = _switcher(temp_home, mock_claude_config, "ax@example.com")
+    cfg = s._get_claude_config_path()
+
+    def tears_during_lookup(token):
+        # Claude Code is part-way through replacing the file.
+        cfg.write_text('{"oauthAccount": {"emailAddr', encoding="utf-8")
+        return {"uuid": "u-ax", "email": "ax@example.com",
+                "organizationUuid": ""}
+
+    with patch.object(s, "_read_capture_credentials", return_value=CREDS), \
+         patch("claude_swap.oauth.fetch_oauth_profile",
+               side_effect=tears_during_lookup):
+        with pytest.raises(ClaudeSwitchError):
+            s.add_account(slot=7, assume_yes=True)
+
+    assert "7" not in s._get_sequence_data().get("accounts", {})
