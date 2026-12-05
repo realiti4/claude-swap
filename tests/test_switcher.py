@@ -185,6 +185,123 @@ class TestSlotForLoginIds:
         assert fit(accounts["1"], "acct-a", "org-team") is True
 
 
+class TestDesktopFolders:
+    """What removing accounts does with the folders ``cswap desktop`` made.
+    The process list is a stand-in."""
+
+    _APP = "/Applications/Claude.app/Contents/MacOS/Claude"
+
+    @pytest.fixture(autouse=True)
+    def _mac(self, temp_home, monkeypatch, sample_sequence_data):
+        from claude_swap import desktop
+
+        self.rows: list | None = []
+        monkeypatch.setattr(desktop, "supported", lambda: True)
+        monkeypatch.setattr(desktop, "_process_list", lambda: self.rows)
+        self.s = ClaudeAccountSwitcher()
+        self.s._setup_directories()
+        self.s._write_json(self.s.sequence_file, sample_sequence_data)
+        self.folder = desktop.profile_dir(
+            self.s.backup_dir, "account2@example.com", ""
+        )
+        self.folder.mkdir(parents=True)
+        (self.folder / "Cookies").write_text("x" * 3_000_000)
+
+    def _open_window(self) -> None:
+        self.rows = [(5, f"{self._APP} --user-data-dir={self.folder}")]
+
+    def test_remove_names_the_folder_and_deletes_it(self, capsys):
+        with patch("builtins.input", return_value="y"):
+            self.s.remove_account("2")
+        out = capsys.readouterr().out
+        assert "Its Claude Desktop folder (3 MB) is deleted too" in out
+        assert not self.folder.exists()
+        assert "2" not in self.s._get_sequence_data()["accounts"]
+
+    def test_declined_removal_keeps_the_folder(self):
+        with patch("builtins.input", return_value="n"):
+            self.s.remove_account("2")
+        assert self.folder.exists()
+        assert "2" in self.s._get_sequence_data()["accounts"]
+
+    def test_removal_confirmed_elsewhere_deletes_the_folder(self):
+        """The TUI and the menu bar confirm with ``desktop_removal_note`` and
+        pass ``assume_yes``."""
+        assert "3 MB" in self.s.desktop_removal_note("2")
+        assert self.s.desktop_removal_note("1") is None
+        self.s.remove_account("2", assume_yes=True)
+        assert not self.folder.exists()
+
+    @pytest.mark.parametrize("state", ["open", "unknown"])
+    def test_remove_refuses_unless_the_window_is_known_closed(self, state):
+        from claude_swap.desktop import DesktopError
+
+        if state == "open":
+            self._open_window()
+        else:
+            self.rows = None
+        with patch("builtins.input") as asked, pytest.raises(DesktopError):
+            self.s.remove_account("2")
+        asked.assert_not_called()
+        assert (self.folder / "Cookies").exists()
+        assert "2" in self.s._get_sequence_data()["accounts"]
+
+    def test_window_opened_after_the_question_stops_the_removal(self):
+        from claude_swap.desktop import DesktopError
+
+        def answer(_prompt):
+            self._open_window()
+            return "y"
+
+        with patch("builtins.input", side_effect=answer), \
+             patch.object(self.s, "_delete_account_files") as deleted, \
+             pytest.raises(DesktopError):
+            self.s.remove_account("2")
+        deleted.assert_not_called()
+        assert "2" in self.s._get_sequence_data()["accounts"]
+
+    def test_swap_leaves_the_folder_with_its_account(self):
+        before = self.s.desktop_windows()[0]
+        assert [r["used"] for r in before] == [False, True]
+        self.s.swap_accounts("1", "2")
+        after = {r["email"]: r for r in self.s.desktop_windows()[0]}
+        row = after["account2@example.com"]
+        assert row["number"] == "1"
+        assert row["folder"] == self.folder and row["used"]
+
+    def test_window_opened_while_purge_asks_stops_the_purge(self):
+        from claude_swap.desktop import DesktopError
+
+        def answer(_prompt):
+            self._open_window()
+            return "y"
+
+        with patch("builtins.input", side_effect=answer), \
+             pytest.raises(DesktopError):
+            self.s.purge()
+        assert (self.folder / "Cookies").exists()
+        assert self.s.sequence_file.exists()
+
+    def test_purge_names_the_folders_and_removes_them(self, capsys):
+        with patch("builtins.input", return_value="y"):
+            self.s.purge()
+        assert "Claude Desktop folders" in capsys.readouterr().out
+        assert not self.folder.exists()
+
+    @pytest.mark.parametrize("state", ["open", "unknown"])
+    def test_purge_refuses_unless_every_window_is_known_closed(self, state):
+        from claude_swap.desktop import DesktopError
+
+        if state == "open":
+            self._open_window()
+        else:
+            self.rows = None
+        with patch("builtins.input") as asked, pytest.raises(DesktopError):
+            self.s.purge()
+        asked.assert_not_called()
+        assert self.folder.exists()
+
+
 class TestActiveSlotFromLogin:
     """#489: the active slot is the one whose login the live store holds.
 
