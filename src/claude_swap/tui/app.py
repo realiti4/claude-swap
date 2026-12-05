@@ -318,10 +318,12 @@ class CswapApp(App):
         )
 
     def confirm_remove(self, number: str, email: str) -> None:
+        desktop_note = self.switcher.desktop_removal_note(number)
         self.push_screen(
             ConfirmModal(
                 f"Remove account {number} ({email})?\n\n"
-                "Its stored credentials and config backup are deleted.",
+                "Its stored credentials and config backup are deleted."
+                + (f"\n\n{desktop_note}" if desktop_note else ""),
                 title="Remove account",
                 yes_label="Remove",
             ),
