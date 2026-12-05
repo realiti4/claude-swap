@@ -931,15 +931,29 @@ class TestActiveSlotFromLogin:
             for held in (s._read_credentials(), self._backup(s, "1"), self._backup(s, "2"))
         )
 
+    def test_login_sharing_a_lineage_with_another_slots_backup_is_stashed(
+        self, temp_home, sample_sequence_data
+    ):
+        """The live login (4 s past slot 1's backup) is inside the jitter of
+        slot 2's backup (4 s further on), though that backup is 8 s from slot 1's:
+        the live login may be slot 2's later generation, so it is no spent
+        predecessor and is kept before the restore."""
+        live = self._login("rt-2-new", expires_at=1_000, stamp=self._LINE_1 + 4_000)
+        s = self._switcher(sample_sequence_data, live, backups={
+            "1": self._login("rt-1", stamp=self._LINE_1),
+            "2": self._login("rt-2", stamp=self._LINE_1 + 8_000),
+        })
+        with self._usage_ok_posts_fail():
+            s.usage_entries_by_account()
+        assert ("unowned-live-login", "1", live) in self._stash_rows(s)
+
     @pytest.mark.parametrize(
         "live_stamp, live_expires_at, slot_1_stamp, adopted",
         [
             (_LINE_2 + 300, 1_000, _LINE_1, True),
-            (_LINE_2 + 8_000, 1_000, _LINE_1, False),
-            (_LINE_2 + 300, 400, _LINE_1, False),
             (_LINE_2 + 300, 1_000, _LINE_2 + 100, False),
         ],
-        ids=["slots-own-rotation", "other-lineage", "spent-predecessor", "stamp-shared"],
+        ids=["slots-own-rotation", "stamp-shared"],
     )
     def test_unowned_login_row_returns_to_the_slot_its_lineage_names(
         self, temp_home, sample_sequence_data,

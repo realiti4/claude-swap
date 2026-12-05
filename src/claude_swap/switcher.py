@@ -7542,8 +7542,10 @@ class ClaudeAccountSwitcher:
                         # unowned-login row counts (the sweep keeps that one),
                         # and a spent predecessor (the backup is its later
                         # generation) holds no grant to keep.
-                        # shortcut: two different logins minted within the 5 s
-                        # stamp jitter read as one lineage, upgrade if a
+                        # shortcut: a fresh login of an account no backup
+                        # holds, stamped within the 5 s jitter of this slot's
+                        # backup and of no other's, reads as its spent
+                        # predecessor; upgrade if a
                         # recorded consume ledger exists.
                         try:
                             live_fp = oauth.credential_fingerprint(live)
@@ -9498,7 +9500,8 @@ class ClaudeAccountSwitcher:
                     # probe (`_probe_target_credential` ->
                     # `consume_backup_grant`) 401'd without the escalation
                     # ever resolving an identity, so the row carries only
-                    # `liveOauthAccount`, never `resolvedIdentity`. The
+                    # `liveOauthAccount` (for `unowned-live-login`, the config
+                    # label, which names no one), never `resolvedIdentity`. The
                     # lineage stamp against this slot's own stored backup
                     # (checked below, once the credential bytes are read)
                     # stands in for the missing verdict.
@@ -9607,6 +9610,8 @@ class ClaudeAccountSwitcher:
         a DIFFERENT slot, the same check the r_email branch above runs via
         `_slot_owning_resolved_identity` -- needed here too because this
         slot's OWN record can carry no uuid to contradict it with directly.
+        An ``unowned-live-login`` row passes without reading it: its
+        ``liveOauthAccount`` is the config's label, so the lineage checks decide.
         """
         if meta.get("reason") in ("foreign", "alien", "known-foreign"):
             return False
@@ -9653,9 +9658,11 @@ class ClaudeAccountSwitcher:
         every real refresh, so a later one there is what proves "minted
         after", the one thing the lineage stamp cannot.
 
-        (d) No OTHER slot's stored backup may carry that same stamp: two
-        slots sharing a lineage stamp means the row's owner is ambiguous,
-        and this heal refuses rather than guess. UNKNOWN is not a licence
+        (d) No OTHER slot's stored backup may carry that same stamp, the row's
+        or ``stored``'s (the restore skip passes the live login as ``stored``,
+        and it is that login's owner in doubt): two slots sharing a lineage
+        stamp means the owner is ambiguous, and this heal refuses rather than
+        guess. UNKNOWN is not a licence
         here either: a slot this loop cannot read the backup of, or cannot
         even look up an email for, is not proven silent -- it refuses the
         whole lineage arm rather than treat "could not check" as "does not
@@ -9691,10 +9698,9 @@ class ClaudeAccountSwitcher:
             if not other_backup:
                 continue
             other_at = _refresh_expiry(other_backup)
-            if (
-                other_at is not None
-                and not newer_login(row_at, other_at)
-                and not newer_login(other_at, row_at)
+            if other_at is not None and any(
+                not newer_login(at, other_at) and not newer_login(other_at, at)
+                for at in (row_at, stored_at)
             ):
                 return False
         return True
