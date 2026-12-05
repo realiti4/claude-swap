@@ -1,0 +1,62 @@
+# Claude Desktop: how `cswap desktop` works
+
+Reference for `cswap desktop`. It is experimental and works on macOS only.
+
+## What it does
+
+`cswap desktop 2` opens a Claude Desktop window for account 2, beside your normal Claude Desktop app and beside the windows of your other accounts. Each window stays signed in to its own account, so you can use two accounts in the desktop app at the same time and never sign one out to use the other.
+
+```bash
+cswap desktop 2                 # open account 2's window, or bring it forward
+cswap desktop user@example.com  # by email, or by alias
+cswap desktop                   # list the windows: open or closed, size on disk
+cswap desktop 2 --delete        # delete account 2's desktop folder
+```
+
+`cswap switch` and `cswap auto` do not touch the desktop app. They change the login of the command line and the IDE extensions, as before.
+
+## How it works
+
+Each window is a separate copy of the Claude Desktop app, started on a data folder of its own. The app keeps its sign-in in its data folder, so a copy on another folder has another sign-in. Your normal app keeps its usual folder and is not changed.
+
+cswap starts the copy with `--user-data-dir`, a switch of the browser engine the app is built on. Anthropic does not document it for Claude Desktop, so a future version of the app may stop taking it. If the app starts and leaves the folder empty, cswap says so.
+
+Running `cswap desktop 2` again while that window is open brings it forward. The app itself does not stop two copies from using one folder, so cswap checks the running processes before it starts one, and refuses to start anything when it cannot read them.
+
+The app is started with the environment of a login session, not your terminal's. Variables such as `CLAUDE_CONFIG_DIR` or an exported token do not reach it.
+
+Measured on Claude Desktop 18.35363.2.
+
+## Signing in
+
+The first time a window opens it shows the sign-in screen. Sign in there as the account the window is for. cswap does not copy any login into the desktop app, and it does not check which account you signed in with. `cswap desktop` marks a window whose last sign-in, by the app's own record, was a different account.
+
+If you sign in by email and the browser offers to open the app after you click the link, cancel and choose **Log in with code**, then type the code into the window you started from. Every copy of the app answers the same links, and which copy a link reaches was not tested.
+
+A window stays signed in after you quit it.
+
+## What the windows share
+
+Every window uses your normal `~/.claude` and `~/.claude.json`, like the command line does. Settings, MCP servers, skills, `CLAUDE.md` and project memory are the same in all of them.
+
+Conversations started in the VS Code extension can be opened from a window's Code tab with `/resume`, in a Local environment. This was seen with one account.
+
+The Code tab's own list of conversations is kept per window. A conversation you start in account 1's window is not listed in account 2's window, and continuing one desktop conversation in another account's window is not supported.
+
+The terminal does list them: `claude --resume` in the project's folder shows a conversation that was started in a desktop window (seen with Claude Code 2.1.337). To pick one up under another account you can try `cswap run 2 -- --resume`. Opening one that way was not tried.
+
+Read in the app's code, not tried: a copy on its own data folder turns off the local pairing with the Claude in Chrome extension.
+
+## Where the data is
+
+Each account's window has a folder in `desktop/` under the [backup directory](../README.md#data-locations), named after the account's email. It holds that window's sign-in, its list of conversations and the Claude Code the app downloads for its Code tab, which makes it several hundred megabytes.
+
+The folder is deleted with its account by `cswap remove`, which names it before asking, by `cswap desktop N --delete`, and with everything else by `cswap purge`. All three refuse while the window is open: quit that window first. A window you open while `cswap purge` is deleting waits, and is then not started. `cswap swap` and `cswap move` leave the folder with its account.
+
+Opening a window and deleting a folder take turns through one empty lock file, `~/.claude/.cswap-desktop.lock`. `cswap purge` leaves it behind.
+
+## Not covered
+
+- Windows and Linux.
+- How the app's updater behaves while several copies run. All windows are the one installed app.
+- Sign-in with Google or SSO in a window. Only the email sign-in was tried.
