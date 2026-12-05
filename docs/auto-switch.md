@@ -78,3 +78,5 @@ For cron/systemd timers, `--once` reports the outcome in its exit code (`0` swit
 ## Defaults
 
 Defaults like the threshold and cooldown are configurable with `cswap config set autoswitch.threshold 80` — flags override them (see [Configuration](../README.md#configuration)).
+
+A running `cswap auto` follows the settings files, so `cswap config set autoswitch.threshold 80` (or a hand edit) needs no restart. The loop checks the files' modification times between ticks and logs `settings reloaded: …` with each changed key's old and new value. A change applies from the next tick, and an interval change waits out the current sleep. An unreadable file (deleted, empty, not valid JSON, not an object) keeps the running settings and logs a warning. Two writes inside the filesystem's mtime resolution can look like one, so if a change seems missed, save again. Flags given on the command line keep overriding the file. The menu bar's engine and the dashboard's auto view keep the settings they started with.
