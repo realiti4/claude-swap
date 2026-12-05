@@ -434,6 +434,7 @@ cswap add-token --email user@example.com     # optional label override
 - [docs/session-mode.md](https://github.com/realiti4/claude-swap/blob/main/docs/session-mode.md) — how `cswap run` works: session profiles, what is shared from `~/.claude`, chat history, MCP servers, tokens, and what waits for a running session. Read it when a session behaves differently from your normal Claude Code.
 - [docs/json-output.md](https://github.com/realiti4/claude-swap/blob/main/docs/json-output.md) — every field in `--json` output, including the optional ones. Read it before writing a script against `cswap list --json` or `cswap auto --json`.
 - [docs/menubar.md](https://github.com/realiti4/claude-swap/blob/main/docs/menubar.md) — how the macOS menu bar runs under launchd: start at login, the wrapper app in `/Applications`, file locations, upgrades, the Login Items switch. Read it when the icon is missing or the service misbehaves.
+- [docs/windows.md](https://github.com/realiti4/claude-swap/blob/main/docs/windows.md) — why a terminal pane running `cswap` on Windows can show Temp as its folder, and shell wrappers that avoid it.
 
 `cswap --help` and `cswap <command> --help` document every flag.
 
