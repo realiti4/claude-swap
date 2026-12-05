@@ -612,8 +612,9 @@ class TestActiveSlotFromLogin:
         ) as live_read:
             rows = {str(row[0]): row for row in s._build_accounts_info()}
         assert live_read.call_count == 1
-        # #199 (4440246a): the pass strips the stamped ids it read.
-        assert (rows["2"][4], rows["2"][5]) == (True, self._login("rt-renewed"))
+        # No backup holds the login, so its ids stay (see
+        # test_stamped_ids_stay_while_they_alone_name_the_slot).
+        assert (rows["2"][4], rows["2"][5]) == (True, live)
         assert (rows["1"][4], rows["1"][5]) == (False, self._backup(s, "1"))
 
     # -- status and usage --------------------------------------------------
@@ -677,15 +678,12 @@ class TestActiveSlotFromLogin:
             },
         ):
             entries = s.usage_entries_by_account()
-        # #199 (4440246a) strips the stamped ids from the live store before
-        # the pass uses it: the row is the login without them.
-        stripped = self._login("rt-2-older", expires_at=9_999_999_990_000)
-        assert asked == {"1": (stored["1"], False), "2": (stripped, True)}
+        assert asked == {"1": (stored["1"], False), "2": (live, True)}
         assert entries["2"].decision_value()["five_hour"]["pct"] == 22
         assert entries["1"].decision_value()["five_hour"]["pct"] == 11
         assert self._backup(s, "1") == stored["1"]
         assert self._backup(s, "2") == stored["2"]
-        assert s._read_credentials() == stripped
+        assert s._read_credentials() == live
 
     def test_expired_login_is_renewed_under_a_relabelled_config(
         self, temp_home, sample_sequence_data
@@ -721,6 +719,36 @@ class TestActiveSlotFromLogin:
             renewed if s._store._use_keychain() else self._login("rt-2-renewed")
         )
         assert self._backup(s, "1") == self._login("rt-stored-1")
+
+    @pytest.mark.parametrize("slot_2_stores_it", [False, True])
+    def test_stamped_ids_stay_while_they_alone_name_the_slot(
+        self, temp_home, sample_sequence_data, slot_2_stores_it
+    ):
+        """An expired login no backup holds, under a config naming slot 1: its
+        ids are all that say it is slot 2's. Stripped, the next pass answers
+        slot 1 and restores slot 1's backup over slot 2's only grant. They go
+        once slot 2's backup holds the login."""
+        live = self._login("rt-2-renewed", "uuid-2", expires_at=1_000)
+        older = self._login("rt-2-older", expires_at=500)
+        s = self._switcher(
+            sample_sequence_data, live, backups={"2": live if slot_2_stores_it else older},
+        )
+        profile = {"uuid": "uuid-2", "email": self._EMAILS["2"], "organizationUuid": ""}
+        with patch(
+            "claude_swap.oauth.try_fetch_usage_for_account",
+            return_value=oauth.UsageOutcome({"five_hour": {"pct": 1}}),
+        ), patch(
+            "claude_swap.oauth.fetch_oauth_profile", return_value=profile
+        ), patch(
+            "claude_swap.oauth.try_refresh_oauth_credentials",
+            return_value=oauth.RefreshOutcome(None, "http-500"),
+        ):
+            for later in (0, 7_200):
+                with patch.object(s._usage_store, "clock", lambda: time.time() + later):
+                    s.usage_entries_by_account()
+        assert "rt-2-renewed" in s._read_credentials()
+        assert s.current_account_number() == "2"
+        assert ("uuid-2" in s._read_credentials()) is not slot_2_stores_it
 
     def test_login_replaced_before_the_lock_is_not_read_as_the_slots(
         self, temp_home, sample_sequence_data

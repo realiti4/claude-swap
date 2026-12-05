@@ -5230,6 +5230,19 @@ class ClaudeAccountSwitcher:
             ]
         return fits[0] if len(fits) == 1 else None
 
+    def _backup_holds_login(
+        self, accounts: dict, num: str, live: str, cached: bool = True
+    ) -> bool:
+        """Whether slot ``num``'s backup holds ``live``'s lineage."""
+        backup = self._read_account_credentials(
+            num, accounts[num].get("email", ""), cached=cached
+        )
+        return bool(backup) and (
+            backup == live
+            or oauth.credential_fingerprint(backup)
+            == oauth.credential_fingerprint(live)
+        )
+
     def _active_slot(
         self, data: dict, identity: tuple[str, str], *, cached: bool = True
     ) -> tuple[str | None, ActiveCredentials | None]:
@@ -5293,26 +5306,16 @@ class ClaudeAccountSwitcher:
                 num for num, account in accounts.items()
                 if self._login_ids_fit_slot(account, *ids) is False
             }
-        fingerprint = oauth.credential_fingerprint(live)
-
-        def holds(num: str) -> bool:
-            backup = self._read_account_credentials(
-                num, accounts[num].get("email", ""), cached=cached
-            )
-            return bool(backup) and (
-                backup == live
-                or oauth.credential_fingerprint(backup) == fingerprint
-            )
-
         if (
             label_slot is not None
             and label_slot not in ruled_out
-            and holds(label_slot)
+            and self._backup_holds_login(accounts, label_slot, live, cached)
         ):
             return label_slot, active
         holders = [
             num for num in accounts
-            if num != label_slot and num not in ruled_out and holds(num)
+            if num != label_slot and num not in ruled_out
+            and self._backup_holds_login(accounts, num, live, cached)
         ]
         if len(holders) == 1:
             return holders[0], active
@@ -6904,7 +6907,22 @@ class ClaudeAccountSwitcher:
                 creds = active.value or ""
                 self._record_active_verdict(active)
                 if not (read_only or self._suppress_login_restore_write):
-                    creds = self._store._strip_stamped_ids_from_live(active)
+                    accounts = data.get("accounts", {})
+                    # The ids alone name this slot while the label names
+                    # another and no backup holds the login: stripped, the
+                    # next pass answers the label's slot.
+                    ids_alone = (
+                        current_identity is not None
+                        and oauth.login_account_ids(creds) is not None
+                        and self._find_account_slot(data, *current_identity)
+                        != str(num)
+                        and not any(
+                            self._backup_holds_login(accounts, n, creds)
+                            for n in accounts
+                        )
+                    )
+                    if not ids_alone:
+                        creds = self._store._strip_stamped_ids_from_live(active)
                     if str(data.get("activeAccountNumber")) == str(num):
                         creds = self._store._reseat_blank_keychain_login(
                             active, str(num), email, creds,
