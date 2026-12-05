@@ -20,6 +20,7 @@ from claude_swap.paths import (
     get_backup_root,
     get_claude_config_home,
     get_credentials_path,
+    get_data_dir_override,
     get_default_global_config_path,
     get_global_config_path,
     get_legacy_backup_root,
@@ -207,6 +208,71 @@ class TestGetBackupRoot:
         self, isolated_home: Path
     ):
         assert get_legacy_backup_root() == isolated_home / LEGACY_BACKUP_DIRNAME
+
+
+class TestDataDirOverride:
+    """``$CSWAP_DATA_DIR`` names the backup root on every platform."""
+
+    @pytest.mark.parametrize(
+        "platform", [Platform.MACOS, Platform.WINDOWS, Platform.LINUX, Platform.WSL]
+    )
+    def test_override_is_the_backup_root_on_every_platform(
+        self,
+        platform: Platform,
+        isolated_home: Path,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        custom = tmp_path / "second-store"
+        monkeypatch.setenv("CSWAP_DATA_DIR", str(custom))
+        monkeypatch.setattr(Platform, "detect", staticmethod(lambda: platform))
+        assert get_backup_root() == custom
+
+    def test_override_wins_over_xdg_data_home(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        custom = tmp_path / "second-store"
+        monkeypatch.setenv("CSWAP_DATA_DIR", str(custom))
+        monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "xdg"))
+        monkeypatch.setattr(Platform, "detect", staticmethod(lambda: Platform.LINUX))
+        assert get_backup_root() == custom
+
+    def test_expands_a_leading_tilde(
+        self, isolated_home: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        monkeypatch.setenv("CSWAP_DATA_DIR", "~/second-store")
+        assert get_data_dir_override() == isolated_home / "second-store"
+
+    @pytest.mark.parametrize("value", ["", "relative/path"])
+    def test_empty_or_relative_value_is_ignored(
+        self, value: str, isolated_home: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        monkeypatch.setenv("CSWAP_DATA_DIR", value)
+        monkeypatch.setattr(Platform, "detect", staticmethod(lambda: Platform.MACOS))
+        assert get_data_dir_override() is None
+        assert get_backup_root() == isolated_home / LEGACY_BACKUP_DIRNAME
+
+    def test_unset_is_none(self, monkeypatch: pytest.MonkeyPatch):
+        monkeypatch.delenv("CSWAP_DATA_DIR", raising=False)
+        assert get_data_dir_override() is None
+
+    def test_legacy_directory_is_not_migrated_into_the_override(
+        self, isolated_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """On macOS and Windows the legacy directory IS the default store.
+
+        Moving it into a root the user chose for a second set of accounts
+        would empty the default one.
+        """
+        legacy = get_legacy_backup_root()
+        legacy.mkdir()
+        (legacy / "sequence.json").write_text("{}")
+        custom = tmp_path / "second-store"
+        monkeypatch.setenv("CSWAP_DATA_DIR", str(custom))
+
+        assert migrate_legacy_backup_dir(get_backup_root()) is False
+        assert (legacy / "sequence.json").exists()
+        assert not custom.exists()
 
 
 class TestMigrateLegacyBackupDir:

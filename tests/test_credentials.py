@@ -30,7 +30,9 @@ from claude_swap import macos_keychain
 from claude_swap.credentials import (
     CLAUDE_CODE_KEYCHAIN_SERVICE,
     CLAUDE_CODE_MANAGED_KEYCHAIN_SERVICE,
+    SECURITY_SERVICE,
     CredentialStore,
+    backup_keychain_service,
 )
 from claude_swap.models import Platform
 from claude_swap.session import keychain_service_name
@@ -661,3 +663,58 @@ class TestSecureStorageOverride:
         store = CredentialStore(_Host(tmp_path / "backups"))
         assert store._read_active_credentials().value == SECURE_PROFILE_CREDS
         assert seen == [keychain_service_name(str(secure))]
+
+
+class TestBackupKeychainServiceFollowsTheDataDir:
+    """Backup items are keyed by slot number and email only, so each backup
+    root named by ``$CSWAP_DATA_DIR`` needs a Keychain service of its own."""
+
+    def test_default_root_keeps_the_plain_service(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        monkeypatch.delenv("CSWAP_DATA_DIR", raising=False)
+        assert backup_keychain_service() == SECURITY_SERVICE
+
+    def test_an_ignored_override_keeps_the_plain_service(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        monkeypatch.setenv("CSWAP_DATA_DIR", "relative/path")
+        assert backup_keychain_service() == SECURITY_SERVICE
+
+    def test_each_root_gets_its_own_stable_service(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        monkeypatch.setenv("CSWAP_DATA_DIR", str(tmp_path / "one"))
+        one = backup_keychain_service()
+        assert backup_keychain_service() == one
+        monkeypatch.setenv("CSWAP_DATA_DIR", str(tmp_path / "two"))
+        two = backup_keychain_service()
+
+        assert one.startswith(f"{SECURITY_SERVICE}-")
+        assert two.startswith(f"{SECURITY_SERVICE}-")
+        assert len({SECURITY_SERVICE, one, two}) == 3
+
+    def test_two_roots_do_not_share_a_slot_backup(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, block_real_keychain
+    ):
+        """The same slot number and email in two roots are two items: a write
+        or a delete in one leaves the other's refresh token alone."""
+        monkeypatch.delenv("CSWAP_DATA_DIR", raising=False)
+        default_store = CredentialStore(_Host(tmp_path / "default" / "credentials"))
+        default_store._write_account_credentials(
+            "1", "user@example.com", DEFAULT_PROFILE_CREDS
+        )
+
+        monkeypatch.setenv("CSWAP_DATA_DIR", str(tmp_path / "second"))
+        second_store = CredentialStore(_Host(tmp_path / "second" / "credentials"))
+        assert second_store._read_account_credentials("1", "user@example.com") == ""
+        second_store._write_account_credentials(
+            "1", "user@example.com", CUSTOM_PROFILE_CREDS
+        )
+        second_store._kc_delete_backup("1", "user@example.com")
+
+        monkeypatch.delenv("CSWAP_DATA_DIR")
+        assert (
+            default_store._read_account_credentials("1", "user@example.com")
+            == DEFAULT_PROFILE_CREDS
+        )
