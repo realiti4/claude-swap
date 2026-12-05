@@ -724,10 +724,10 @@ class TestActiveSlotFromLogin:
     def test_stamped_ids_stay_while_they_alone_name_the_slot(
         self, temp_home, sample_sequence_data, slot_2_stores_it
     ):
-        """An expired login under a config naming slot 1: its ids are all that
-        say it is slot 2's, whether or not slot 2's backup holds it. Stripped,
-        a renewal Claude Code makes without them is answered slot 1, whose
-        backup is then restored over slot 2's only grant."""
+        """An expired login no backup holds, under a config naming slot 1: its
+        ids are all that say it is slot 2's. Stripped, the next pass answers
+        slot 1 and restores slot 1's backup over slot 2's only grant. They go
+        once slot 2's backup holds the login."""
         live = self._login("rt-2-renewed", "uuid-2", expires_at=1_000)
         older = self._login("rt-2-older", expires_at=500)
         s = self._switcher(
@@ -748,20 +748,7 @@ class TestActiveSlotFromLogin:
                     s.usage_entries_by_account()
         assert "rt-2-renewed" in s._read_credentials()
         assert s.current_account_number() == "2"
-        assert "uuid-2" in s._read_credentials()
-
-    def test_stamped_ids_stay_when_another_slots_backup_would_outvote_them(
-        self, temp_home, sample_sequence_data
-    ):
-        """The ids and the config both name slot 1 while only slot 2's backup
-        holds the login: stripped, the backup would hand the login to slot 2."""
-        s = self._switcher(
-            sample_sequence_data, self._login("rt-2", "uuid-1"),
-            backups={"2": self._login("rt-2")},
-        )
-        s._build_accounts_info()
-        assert s.current_account_number() == "1"
-        assert "uuid-1" in s._read_credentials()
+        assert ("uuid-2" in s._read_credentials()) is not slot_2_stores_it
 
     @pytest.mark.parametrize(
         "slot_1_expires_at, refresh_ok",
