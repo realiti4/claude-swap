@@ -189,7 +189,7 @@ Subfolders inherit the nearest mapped ancestor. In an unmapped directory, `cswap
 
 </details>
 
-### Claude Desktop, a window per account (macOS, experimental)
+### Claude Desktop, a window per account (macOS and Windows, experimental)
 
 `cswap desktop 2` opens a Claude Desktop window for account 2 beside your normal app; each account's window keeps its own sign-in, and you sign in there once. `cswap desktop` lists the windows. Details and limits are in [docs/desktop.md](https://github.com/realiti4/claude-swap/blob/main/docs/desktop.md).
 
@@ -436,7 +436,7 @@ cswap add-token --email user@example.com     # optional label override
 
 - [docs/auto-switch.md](https://github.com/realiti4/claude-swap/blob/main/docs/auto-switch.md) — the exact auto-switch rules: hysteresis margins, landing rules, per-account thresholds and tiers, polling cadence. Read it to find out why it did or didn't switch.
 - [docs/session-mode.md](https://github.com/realiti4/claude-swap/blob/main/docs/session-mode.md) — how `cswap run` works: session profiles, what is shared from `~/.claude`, chat history, MCP servers, tokens, and what waits for a running session. Read it when a session behaves differently from your normal Claude Code.
-- [docs/desktop.md](https://github.com/realiti4/claude-swap/blob/main/docs/desktop.md) — how `cswap desktop` opens a Claude Desktop window per account on macOS: signing in, what the windows share, where the data is. Read it before relying on it; it is experimental.
+- [docs/desktop.md](https://github.com/realiti4/claude-swap/blob/main/docs/desktop.md) — how `cswap desktop` opens a Claude Desktop window per account on macOS and Windows: signing in, what the windows share, where the data is. Read it before relying on it; it is experimental.
 - [docs/json-output.md](https://github.com/realiti4/claude-swap/blob/main/docs/json-output.md) — every field in `--json` output, including the optional ones. Read it before writing a script against `cswap list --json` or `cswap auto --json`.
 - [docs/menubar.md](https://github.com/realiti4/claude-swap/blob/main/docs/menubar.md) — how the macOS menu bar runs under launchd: start at login, the wrapper app in `/Applications`, file locations, upgrades, the Login Items switch. Read it when the icon is missing or the service misbehaves.
 

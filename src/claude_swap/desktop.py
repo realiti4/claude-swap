@@ -1,4 +1,4 @@
-"""Claude Desktop, one window per account (macOS, experimental).
+"""Claude Desktop, one window per account (macOS and Windows, experimental).
 
 ``cswap desktop N`` starts a copy of the Claude Desktop app on a data folder
 of its own, ``<backup root>/desktop/<account>``. The app keeps its sign-in in
@@ -30,10 +30,38 @@ Anthropic does not document for this app. Measured on Claude Desktop
   :func:`last_account_uuid` reads that one key, for display only. The same
   file holds the app's sign-in, which is never read.
 
-Every copy shares ``~/.claude`` and ``~/.claude.json`` with the command line:
-settings, MCP servers, skills and project memory. The Code tab's own list of
-conversations is kept in the data folder per signed-in account, so one
-account's window does not list another's.
+Measured on the same version on Windows 11, installed per user in
+``%LOCALAPPDATA%\\AnthropicClaude``. The MSIX package was not measured, and
+nothing is started where the per-user launcher is missing:
+
+- ``claude.exe`` in the install folder is a launcher. It starts the current
+  version's ``claude.exe`` with its own arguments and environment and was
+  gone 0.3 seconds later. A copy started with the switch keeps what it
+  stores, its logs too, in that folder and runs beside the normal app, which
+  keeps ``%APPDATA%\\Claude``. A folder path with a space and an accented
+  letter worked.
+- The app allows one copy per folder. A start on a folder with a running copy
+  ended by itself within three seconds, and the running copy showed its
+  window, also a minimised or a closed one. So a window is brought forward
+  by starting the app on its folder again (:func:`_bring_forward`).
+- Closing the window leaves the app running. Exit in the File menu of the
+  window ends it.
+- A running copy holds ``lockfile`` in its data folder: opening that file for
+  writing fails with a sharing violation for as long as the copy runs. The
+  file was gone when the copy ended, by Exit or by a forced end, and one
+  left behind with no copy running opened and did not stop a start. That
+  file is how a copy is found (:func:`_lock_held`), and not the process
+  list: the processes of one copy write the folder three ways on their
+  command lines, and reading those took a PowerShell call of 0.27 seconds.
+- A started program inherits the caller's environment, through the launcher
+  too. ``CreateEnvironmentBlock`` gives the variables of a new login session
+  without the caller's own, and the app is started with those
+  (:func:`_login_env`).
+
+Seen on macOS: every copy shares ``~/.claude`` and ``~/.claude.json`` with
+the command line: settings, MCP servers, skills and project memory. The Code
+tab's own list of conversations is kept in the data folder per signed-in
+account, so one account's window does not list another's.
 
 The folder name comes from the account's email and organisation, not its slot
 number, so ``cswap swap`` and ``cswap move`` leave it alone.
@@ -43,11 +71,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import shutil
 import subprocess
 import sys
 import time
+from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -57,13 +87,17 @@ from claude_swap.exceptions import ClaudeSwitchError, LockError
 from claude_swap.locking import FileLock
 from claude_swap.paths import get_default_claude_config_home
 
+_logger = logging.getLogger("claude-swap")
+
 BUNDLE_ID = "com.anthropic.claudefordesktop"
 DESKTOP_DIRNAME = "desktop"
 DOWNLOAD_URL = "https://claude.ai/download"
+UNSUPPORTED = "cswap desktop works on macOS and Windows only for now."
 
 LAUNCH_LOCK = ".cswap-desktop.lock"
-# Measured on 18.35363.2: the main process was in the process list within half
-# a second of the start, and the folder had its first files within one.
+# Measured on 18.35363.2: on macOS the main process was in the process list
+# within half a second of the start, and the folder had its first files within
+# one. On Windows the copy held its lock file within 0.3 seconds.
 _START_TIMEOUT_S = 20.0
 _FIRST_FILES_TIMEOUT_S = 10.0
 _POLL_S = 0.25
@@ -83,6 +117,27 @@ _ACTIVATE_SCRIPT = (
     " : app.activateWithOptions($.NSApplicationActivateAllWindows);"
 )
 
+# Windows. The launcher of the per-user install, under %LOCALAPPDATA%, and the
+# file a running copy holds open in its data folder.
+_WINDOWS_LAUNCHER = ("AnthropicClaude", "claude.exe")
+_WINDOWS_LAUNCHER_HINT = "%LOCALAPPDATA%\\AnthropicClaude\\claude.exe"
+_LOCK_FILE = "lockfile"
+_WINDOWS_QUIT_HINT = (
+    " Closing a window does not quit the app there: choose Exit in the File "
+    "menu of the window. `cswap desktop <account>` shows a closed window "
+    "again."
+)
+_GENERIC_WRITE = 0x40000000
+_FILE_SHARE_ALL = 0x00000007
+_OPEN_EXISTING = 3
+_ERROR_FILE_NOT_FOUND = 2
+_ERROR_PATH_NOT_FOUND = 3
+_ERROR_SHARING_VIOLATION = 32
+_TOKEN_DUPLICATE = 0x0002
+_TOKEN_QUERY = 0x0008
+_DETACHED_PROCESS = 0x00000008
+_CREATE_NEW_PROCESS_GROUP = 0x00000200
+
 
 class DesktopError(ClaudeSwitchError):
     """A Claude Desktop window could not be opened, or its folder removed."""
@@ -95,10 +150,12 @@ class OpenResult:
     ``started`` is False when a running copy was brought forward. ``first_use``
     says the folder held nothing before this start, so nobody has signed in
     there. ``folder_unused`` says the app started and still left the folder
-    empty: that build did not take the switch.
+    empty: that build did not take the switch. ``pid`` is the copy's main
+    process, and None on Windows, where a copy is known by the lock file it
+    holds.
     """
 
-    pid: int
+    pid: int | None
     started: bool
     first_use: bool = False
     folder_unused: bool = False
@@ -106,7 +163,12 @@ class OpenResult:
 
 def supported() -> bool:
     """Whether this platform has ``cswap desktop``."""
-    return sys.platform == "darwin"
+    return sys.platform in ("darwin", "win32")
+
+
+def _windows() -> bool:
+    """Whether a copy is started and found the Windows way."""
+    return sys.platform == "win32"
 
 
 def desktop_root(backup_dir: Path) -> Path:
@@ -192,18 +254,116 @@ def main_pids(profile: Path) -> list[int] | None:
     return None if rows is None else _main_pids_in(rows, profile)
 
 
+def _open_error(path: Path) -> int:
+    """The Windows error code of opening ``path`` for writing, 0 when it
+    opened. Nothing is written, and the handle is closed at once."""
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateFileW.argtypes = [
+        wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+        wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
+    ]
+    kernel32.CreateFileW.restype = wintypes.HANDLE
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    handle = kernel32.CreateFileW(
+        str(path), _GENERIC_WRITE, _FILE_SHARE_ALL, None, _OPEN_EXISTING, 0, None
+    )
+    if handle == wintypes.HANDLE(-1).value:
+        return ctypes.get_last_error() or -1
+    kernel32.CloseHandle(handle)
+    return 0
+
+
+def _lock_held(profile: Path) -> bool | None:
+    """Whether a copy of the app is running on ``profile``, on Windows; None
+    when that cannot be told.
+
+    A running copy holds ``lockfile`` in its data folder and lets nobody else
+    write to it, so the open fails with a sharing violation. No file, no
+    folder, or a file that opens means no copy: the file goes with its
+    holder, and one left behind by a power cut is held by nobody. Any other
+    failure says nothing either way.
+    """
+    try:
+        error = _open_error(profile / _LOCK_FILE)
+    except OSError as e:
+        _logger.debug("desktop: could not ask for the lock file in %s: %s", profile, e)
+        return None
+    if error in (0, _ERROR_FILE_NOT_FOUND, _ERROR_PATH_NOT_FOUND):
+        return False
+    if error == _ERROR_SHARING_VIOLATION:
+        return True
+    _logger.debug("desktop: lock file in %s: Windows error %d", profile, error)
+    return None
+
+
+def _look() -> Callable[[Path], list[int] | bool | None] | None:
+    """One look at what is running, as a function that takes a data folder
+    and gives the copy of the app running on it; None when the look failed.
+
+    The function's answer is falsy when no copy runs on the folder, and None
+    when that cannot be told. macOS knows a copy by its main process and
+    answers with the pids, read from one process list. Windows knows it by
+    the lock file it holds and answers True.
+    """
+    if _windows():
+        return _lock_held
+    rows = _process_list()
+    return None if rows is None else lambda profile: _main_pids_in(rows, profile)
+
+
+def _copy_on(profile: Path) -> list[int] | bool | None:
+    """The copy of the app running on ``profile``, as :func:`_look` gives it;
+    None when that cannot be told, which a caller must not take for "none"."""
+    return _lock_held(profile) if _windows() else main_pids(profile)
+
+
+def _pid(copy: list[int] | bool) -> int | None:
+    """The pid of a copy :func:`_copy_on` found, where it is known by one."""
+    return copy[0] if isinstance(copy, list) else None
+
+
+def cannot_tell() -> str:
+    """Why it could not be told whether a copy is running, as the start of a
+    sentence."""
+    if _windows():
+        return "Could not check the lock file Claude Desktop keeps in its data folder"
+    return "Could not read the process list"
+
+
+def _quit_hint() -> str:
+    """What a refusal adds after telling the person to quit a window."""
+    return _WINDOWS_QUIT_HINT if _windows() else ""
+
+
+def _not_on_folder_hint() -> str:
+    """What the report of a start that did not show up adds on Windows,
+    where a copy shows up by taking the lock file in its folder."""
+    if not _windows():
+        return ""
+    return (
+        " If your normal Claude Desktop window came forward instead, this "
+        "version of the app did not use the folder cswap gave it."
+    )
+
+
 def open_folders(backup_dir: Path) -> set[str] | None:
     """Names of the folders under the desktop root that a window is running
-    on; None when the process list cannot be read."""
-    rows = _process_list()
-    if rows is None:
+    on; None when that cannot be told."""
+    look = _look()
+    if look is None:
         return None
     root = desktop_root(backup_dir)
     try:
         names = [p.name for p in root.iterdir() if p.is_dir()]
     except OSError:
         return set()
-    return {name for name in names if _main_pids_in(rows, root / name)}
+    found = {name: look(root / name) for name in names}
+    if None in found.values():
+        return None
+    return {name for name, copy in found.items() if copy}
 
 
 def _launch_env() -> dict[str, str]:
@@ -212,8 +372,8 @@ def _launch_env() -> dict[str, str]:
     return env
 
 
-def _start(profile: Path) -> None:
-    """Start a new copy of the app on ``profile`` and return at once."""
+def _start_mac(profile: Path) -> None:
+    """Start a new copy of the app on ``profile`` through ``open``."""
     try:
         proc = spawn.run(
             [
@@ -250,6 +410,113 @@ def focus(pid: int) -> bool:
     except (OSError, subprocess.SubprocessError):
         return False
     return proc.returncode == 0 and proc.stdout.strip() == "true"
+
+
+def _login_env() -> dict[str, str]:
+    """The variables a new login session of this user gets, on Windows: the
+    machine's and the user's, as the registry has them, and none that only
+    the calling process holds."""
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    userenv = ctypes.WinDLL("userenv", use_last_error=True)
+    kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    advapi32.OpenProcessToken.argtypes = [
+        wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE),
+    ]
+    userenv.CreateEnvironmentBlock.argtypes = [
+        ctypes.POINTER(ctypes.c_void_p), wintypes.HANDLE, wintypes.BOOL,
+    ]
+    userenv.DestroyEnvironmentBlock.argtypes = [ctypes.c_void_p]
+
+    token = wintypes.HANDLE()
+    if not advapi32.OpenProcessToken(
+        kernel32.GetCurrentProcess(),
+        _TOKEN_QUERY | _TOKEN_DUPLICATE,
+        ctypes.byref(token),
+    ):
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        block = ctypes.c_void_p()
+        if not userenv.CreateEnvironmentBlock(ctypes.byref(block), token, False):
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            # The block is one NAME=value string after another, each ended
+            # by a null, and an empty string at the end.
+            env: dict[str, str] = {}
+            at = block.value
+            while entry := ctypes.wstring_at(at):
+                at += (len(entry) + 1) * ctypes.sizeof(ctypes.c_wchar)
+                name, equals, value = entry.partition("=")
+                if name and equals:
+                    env[name] = value
+            return env
+        finally:
+            userenv.DestroyEnvironmentBlock(block)
+    finally:
+        kernel32.CloseHandle(token)
+
+
+def _spawn_detached(argv: list[str], env: dict[str, str]) -> None:
+    """Start a program that outlives this process and shares nothing with
+    its console."""
+    subprocess.Popen(
+        argv,
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        creationflags=_DETACHED_PROCESS | _CREATE_NEW_PROCESS_GROUP,
+    )
+
+
+def _start_windows(profile: Path) -> None:
+    """Start the app on ``profile`` through the per-user install's launcher,
+    with a login session's variables, and return at once.
+
+    Where a copy already runs on ``profile`` the app hands the start over to
+    it, and that copy shows its window.
+    """
+    try:
+        env = _login_env()
+    except OSError as e:
+        raise DesktopError(
+            f"Could not read the variables to start Claude Desktop with: {e}"
+        ) from e
+    local = next((v for k, v in env.items() if k.upper() == "LOCALAPPDATA"), "")
+    launcher = Path(local, *_WINDOWS_LAUNCHER)
+    if not local or not launcher.is_file():
+        raise DesktopError(
+            "Could not start Claude Desktop: no launcher at "
+            f"{launcher if local else _WINDOWS_LAUNCHER_HINT}. Is the app "
+            f"installed? ({DOWNLOAD_URL}) cswap desktop works with the app "
+            "installed per user. The MSIX package of the app is not "
+            "supported: it was not tried."
+        )
+    try:
+        _spawn_detached([str(launcher), f"--user-data-dir={profile}"], env)
+    except OSError as e:
+        raise DesktopError(f"Could not start Claude Desktop: {e}") from e
+
+
+def _start(profile: Path) -> None:
+    """Start a new copy of the app on ``profile`` and return at once."""
+    if _windows():
+        _start_windows(profile)
+    else:
+        _start_mac(profile)
+
+
+def _bring_forward(profile: Path, copy: list[int] | bool) -> None:
+    """Show the window of ``copy``, which is running on ``profile``. On
+    Windows the app does that itself when it is started on the folder again."""
+    if _windows():
+        _start(profile)
+    else:
+        focus(copy[0])
 
 
 def _wait_for(check, timeout_s: float, *, clock=time.monotonic, sleep=time.sleep):
@@ -306,22 +573,23 @@ def open_window(profile: Path) -> OpenResult:
     """Open the desktop window that runs on ``profile``, or bring it forward
     when it is already open.
 
-    Refuses when the process list cannot be read: starting a second copy on a
-    folder that already has one is the thing this function exists to prevent.
+    Refuses when it cannot be told whether a copy runs on the folder:
+    starting a second copy on a folder that already has one is the thing this
+    function exists to prevent.
     """
     if not supported():
-        raise DesktopError("cswap desktop works on macOS only for now.")
+        raise DesktopError(UNSUPPORTED)
     lock = _launch_lock()
     try:
-        running = main_pids(profile)
+        running = _copy_on(profile)
         if running is None:
             raise DesktopError(
-                "Could not read the process list, so cswap cannot tell "
+                f"{cannot_tell()}, so cswap cannot tell "
                 "whether this window is already open. Nothing was started."
             )
         if running:
-            focus(running[0])
-            return OpenResult(pid=running[0], started=False)
+            _bring_forward(profile, running)
+            return OpenResult(pid=_pid(running), started=False)
 
         # The desktop root is made without its parents: a backup directory
         # that is gone was purged while this start waited for the lock, and
@@ -336,18 +604,18 @@ def open_window(profile: Path) -> OpenResult:
             ) from None
         first_use = not has_profile(profile)
         _start(profile)
-        started = _wait_for(lambda: main_pids(profile), _START_TIMEOUT_S)
+        started = _wait_for(lambda: _copy_on(profile), _START_TIMEOUT_S)
         if not started:
             raise DesktopError(
                 "Claude Desktop was started but did not show up within "
                 f"{_START_TIMEOUT_S:.0f} seconds. Check whether a window "
-                "opened before running this again."
+                "opened before running this again." + _not_on_folder_hint()
             )
         folder_unused = first_use and not _wait_for(
             lambda: has_profile(profile), _FIRST_FILES_TIMEOUT_S
         )
         return OpenResult(
-            pid=started[0], started=True,
+            pid=_pid(started), started=True,
             first_use=first_use, folder_unused=folder_unused,
         )
     finally:
@@ -412,7 +680,7 @@ def ensure_none_open(backup_dir: Path) -> None:
     open_now = open_folders(backup_dir)
     if open_now is None:
         raise DesktopError(
-            "Could not read the process list, so cswap cannot tell whether "
+            f"{cannot_tell()}, so cswap cannot tell whether "
             f"a Claude Desktop window is using a folder in {root}. Nothing "
             "was deleted."
         )
@@ -420,7 +688,7 @@ def ensure_none_open(backup_dir: Path) -> None:
         raise DesktopError(
             "Claude Desktop window(s) opened with `cswap desktop` are "
             f"running: {', '.join(sorted(open_now))}. Quit them first, then "
-            "run this again."
+            "run this again." + _quit_hint()
         )
 
 
@@ -428,14 +696,14 @@ def ensure_closed(profile: Path) -> None:
     """Raise unless it is certain that no window runs on ``profile``."""
     if not supported() or not profile.exists():
         return
-    running = main_pids(profile)
+    running = _copy_on(profile)
     if running is None:
         raise DesktopError(
-            "Could not read the process list, so cswap cannot tell whether "
+            f"{cannot_tell()}, so cswap cannot tell whether "
             f"a Claude Desktop window is using {profile}. Nothing was deleted."
         )
     if running:
         raise DesktopError(
             f"A Claude Desktop window is open on {profile}. Quit that "
-            "window, then run this again."
+            "window, then run this again." + _quit_hint()
         )

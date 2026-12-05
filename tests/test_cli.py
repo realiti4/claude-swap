@@ -2010,6 +2010,7 @@ class TestDesktopCommand:
 
         self.rows: list | None = []
         monkeypatch.setattr(desktop, "supported", lambda: True)
+        monkeypatch.setattr(desktop, "_windows", lambda: False)
         monkeypatch.setattr(desktop, "_process_list", lambda: self.rows)
         monkeypatch.setattr(os, "geteuid", lambda: 1000, raising=False)
 
@@ -2112,7 +2113,7 @@ class TestDesktopCommand:
         with pytest.raises(SystemExit) as exc:
             cli._desktop_command([])
         assert exc.value.code == 1
-        assert "macOS only" in capsys.readouterr().err
+        assert "macOS and Windows only" in capsys.readouterr().err
 
     def test_list_shows_each_accounts_window(self, capsys):
         self._use(self.work, last_account="u-elsewhere")
