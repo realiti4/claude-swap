@@ -51,7 +51,9 @@ Read in the app's code, not tried: a copy on its own data folder turns off the l
 
 Each account's window has a folder in `desktop/` under the [backup directory](../README.md#data-locations), named after the account's email. It holds that window's sign-in, its list of conversations and the Claude Code the app downloads for its Code tab, which makes it several hundred megabytes.
 
-The folder is deleted with its account by `cswap remove`, which names it before asking, by `cswap desktop N --delete`, and with everything else by `cswap purge`. All three refuse while the window is open: quit that window first. `cswap swap` and `cswap move` leave the folder with its account.
+The folder is deleted with its account by `cswap remove`, which names it before asking, by `cswap desktop N --delete`, and with everything else by `cswap purge`. All three refuse while the window is open: quit that window first. A window you open while `cswap purge` is deleting waits, and is then not started. `cswap swap` and `cswap move` leave the folder with its account.
+
+Opening a window and deleting a folder take turns through one empty lock file, `~/.claude/.cswap-desktop.lock`. `cswap purge` leaves it behind.
 
 ## Not covered
 

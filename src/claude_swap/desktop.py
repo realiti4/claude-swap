@@ -16,7 +16,9 @@ Anthropic does not document for this app. Measured on Claude Desktop
 - Nothing in the app stops a second copy on the same folder: two ran on one
   folder side by side. So :func:`open_window` holds a lock from its look at
   the process list until the copy it started is in that list, and brings a
-  running copy forward instead of starting another.
+  running copy forward instead of starting another. Deleting a folder takes
+  the same lock, and ``cswap purge`` holds it from its last look for an open
+  window until the backup directory is gone (:func:`starts_held`).
 - ``open`` hands the app the caller's environment. A terminal's variables
   (``CLAUDE_CONFIG_DIR``, ``CLAUDE_CODE_OAUTH_TOKEN``, a virtualenv) would
   reach the app and the Claude Code it runs, so the app is started with the
@@ -46,18 +48,20 @@ import shutil
 import subprocess
 import sys
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
 from claude_swap import spawn
 from claude_swap.exceptions import ClaudeSwitchError, LockError
 from claude_swap.locking import FileLock
+from claude_swap.paths import get_default_claude_config_home
 
 BUNDLE_ID = "com.anthropic.claudefordesktop"
 DESKTOP_DIRNAME = "desktop"
 DOWNLOAD_URL = "https://claude.ai/download"
 
-_LAUNCH_LOCK = ".launch.lock"
+LAUNCH_LOCK = ".cswap-desktop.lock"
 # Measured on 18.35363.2: the main process was in the process list within half
 # a second of the start, and the folder had its first files within one.
 _START_TIMEOUT_S = 20.0
@@ -258,15 +262,44 @@ def _wait_for(check, timeout_s: float, *, clock=time.monotonic, sleep=time.sleep
         sleep(_POLL_S)
 
 
-def _launch_lock(root: Path) -> FileLock:
-    """The lock that orders starts and removals under one desktop root."""
-    root.mkdir(parents=True, exist_ok=True)
-    lock = FileLock(root / _LAUNCH_LOCK, timeout=_LOCK_TIMEOUT_S)
+def launch_lock_path() -> Path:
+    """The file of the lock that orders window starts and folder deletions.
+
+    It sits in the default ``~/.claude``, beside ``session.MIGRATION_LOCK``,
+    and not in the backup directory: ``cswap purge`` deletes that directory
+    while it holds this lock, and a lock file deleted while held lets the
+    next start take a fresh one. So purge leaves this file behind.
+    """
+    return get_default_claude_config_home() / LAUNCH_LOCK
+
+
+def _launch_lock() -> FileLock:
+    lock = FileLock(launch_lock_path(), timeout=_LOCK_TIMEOUT_S)
     if not lock.acquire():
         raise LockError(
-            "Another cswap is opening a Claude Desktop window; try again."
+            "Another cswap is opening a Claude Desktop window or deleting "
+            "its folder; try again."
         )
     return lock
+
+
+@contextmanager
+def starts_held():
+    """Keep window starts waiting for the length of the block.
+
+    ``cswap purge`` wraps its last look for an open window and the deletion
+    that follows in this. A start that waited then finds the backup directory
+    gone and stops (:func:`open_window`). Does nothing where no window can be
+    started.
+    """
+    if not supported():
+        yield
+        return
+    lock = _launch_lock()
+    try:
+        yield
+    finally:
+        lock.release()
 
 
 def open_window(profile: Path) -> OpenResult:
@@ -278,7 +311,7 @@ def open_window(profile: Path) -> OpenResult:
     """
     if not supported():
         raise DesktopError("cswap desktop works on macOS only for now.")
-    lock = _launch_lock(profile.parent)
+    lock = _launch_lock()
     try:
         running = main_pids(profile)
         if running is None:
@@ -290,7 +323,17 @@ def open_window(profile: Path) -> OpenResult:
             focus(running[0])
             return OpenResult(pid=running[0], started=False)
 
-        profile.mkdir(mode=0o700, exist_ok=True)
+        # The desktop root is made without its parents: a backup directory
+        # that is gone was purged while this start waited for the lock, and
+        # the account went with it.
+        try:
+            profile.parent.mkdir(exist_ok=True)
+            profile.mkdir(mode=0o700, exist_ok=True)
+        except FileNotFoundError:
+            raise DesktopError(
+                "cswap's data was removed while this waited (`cswap purge`?). "
+                "Nothing was started."
+            ) from None
         first_use = not has_profile(profile)
         _start(profile)
         started = _wait_for(lambda: main_pids(profile), _START_TIMEOUT_S)
@@ -351,7 +394,7 @@ def remove_profile(profile: Path) -> bool:
     """
     if not profile.exists():
         return False
-    lock = _launch_lock(profile.parent)
+    lock = _launch_lock()
     try:
         ensure_closed(profile)
         shutil.rmtree(profile)

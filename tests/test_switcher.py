@@ -282,6 +282,46 @@ class TestDesktopFolders:
         assert (self.folder / "Cookies").exists()
         assert self.s.sequence_file.exists()
 
+    def test_purge_holds_window_starts_until_the_backup_directory_is_gone(self):
+        """A window started between purge's last look and the deletion would
+        have its folder deleted under it."""
+        import shutil
+
+        from claude_swap import desktop
+        from claude_swap.locking import FileLock
+
+        held = {}
+        delete = shutil.rmtree
+
+        def rmtree(path, *args, **kwargs):
+            other = FileLock(desktop.launch_lock_path())
+            held[Path(path)] = not other.acquire(timeout=0)
+            other.release()
+            return delete(path, *args, **kwargs)
+
+        with patch("builtins.input", return_value="y"), \
+             patch("claude_swap.switcher.shutil.rmtree", side_effect=rmtree):
+            self.s.purge()
+
+        assert held[self.s.backup_dir] is True
+        assert not self.s.backup_dir.exists()
+        with FileLock(desktop.launch_lock_path(), timeout=0):
+            pass  # left behind, and free again
+
+    def test_start_that_waited_through_a_purge_starts_nothing(self, monkeypatch):
+        """The start had its account and folder before purge took the lock."""
+        from claude_swap import desktop
+
+        starts = []
+        monkeypatch.setattr(desktop, "_start", starts.append)
+        with patch("builtins.input", return_value="y"):
+            self.s.purge()
+
+        with pytest.raises(desktop.DesktopError, match="Nothing was started"):
+            desktop.open_window(self.folder)
+        assert starts == []
+        assert not self.s.backup_dir.exists()
+
     def test_purge_names_the_folders_and_removes_them(self, capsys):
         with patch("builtins.input", return_value="y"):
             self.s.purge()
