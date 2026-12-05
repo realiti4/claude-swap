@@ -4650,8 +4650,9 @@ class ClaudeAccountSwitcher:
     def _live_identity_matches(self, email: str, org_uuid: str) -> bool:
         """Whether the live config identity is (email, org_uuid) right now.
 
-        The under-lock TOCTOU identity re-check shared by the locked refresh
-        and the rotated-backup resync: a switch or /login landing between a
+        The under-lock TOCTOU identity re-check of the rotated-backup resync,
+        and of the locked refresh for a login that does not say whose it is
+        (``_live_login_is_slots``): a switch or /login landing between a
         caller's pre-lock read and its lock acquisition changes this identity,
         and a mismatch means the live store is no longer the caller's account
         — nothing there is its to adopt, consume, or overwrite. Compares the
@@ -4670,6 +4671,36 @@ class ClaudeAccountSwitcher:
         """
         identity = self._live_login_identity(ask_server=False)
         return identity is not None and identity == (email, org_uuid or "")
+
+    def _live_login_is_slots(
+        self, live: str, account_num: str, email: str, org_uuid: str
+    ) -> bool:
+        """Whether the live store, as just read under the lock, is still slot
+        ``account_num``'s: the locked refresh's check that no switch or
+        sign-in replaced the login since its pre-lock read.
+
+        The account ids the login carries (``oauth.login_account_ids``)
+        decide, as they do in ``_active_slot``: the slot they name is the
+        owner, and a slot they rule out is not, whatever the config names.
+        The config cannot decide for such a login. Another host can relabel
+        it while the login stays (see ``_active_slot``), and going by it
+        would leave an expired login that never moved unrefreshed for as long
+        as the label is wrong.
+
+        The config decides (``_live_identity_matches``) when the ids settle
+        nothing: a login without them, an empty or non-OAuth store, a slot
+        with no recorded uuid.
+        """
+        ids = oauth.login_account_ids(live)
+        if ids:
+            data = self._get_sequence_data() or {}
+            owner = self._slot_for_login_ids(data, *ids)
+            if owner is not None:
+                return owner == str(account_num)
+            account = data.get("accounts", {}).get(str(account_num), {})
+            if self._login_ids_fit_slot(account, *ids) is False:
+                return False
+        return self._live_identity_matches(email, org_uuid)
 
     def _is_default_login_from_another_profile(
         self, email: str, org_uuid: str
@@ -4863,8 +4894,9 @@ class ClaudeAccountSwitcher:
         ``cached`` picks the backup reads: the display cache for views and
         the engine, fresh reads for a caller that acts on the answer. The
         answer itself licenses no write. The checks made under a lock before
-        a credential is written (``_live_identity_matches``,
-        ``_classify_outgoing_credential``) are separate from it.
+        a credential is written (``_live_login_is_slots``,
+        ``_live_identity_matches``, ``_classify_outgoing_credential``) are
+        separate from it.
         """
         label_slot = self._find_account_slot(data, *identity)
         accounts = data.get("accounts", {})
@@ -6517,11 +6549,18 @@ class ClaudeAccountSwitcher:
         # Check before the confirmation prompt (better UX); the chokepoint in
         # _delete_account_files re-checks as a safety net for all paths.
         self._ensure_no_live_session(account_num, email, "--remove-account")
+        from claude_swap import desktop
+
+        desktop_dir = self._desktop_dir(account_info)
+        desktop.ensure_closed(desktop_dir)
 
         if str(active_account) == account_num:
             warning(f"Warning: Account-{account_num} ({email}) is currently active")
 
         if not assume_yes:
+            note = self.desktop_removal_note(account_num)
+            if note:
+                print(note)
             confirm = input(
                 f"Are you sure you want to permanently remove "
                 f"Account-{account_num} ({email})? [y/N] "
@@ -6529,6 +6568,16 @@ class ClaudeAccountSwitcher:
             if confirm.lower() != "y":
                 print(dimmed("Cancelled"))
                 return
+
+        # The desktop folder goes first: a window opened since the check
+        # above stops the removal here, before anything else is deleted.
+        try:
+            desktop.remove_profile(desktop_dir)
+        except OSError as e:
+            raise desktop.DesktopError(
+                f"Could not delete {desktop_dir}: {e}. "
+                f"Account-{account_num} was not removed."
+            ) from e
 
         # Remove backup files
         self._delete_account_files(account_num, email)
@@ -6547,6 +6596,102 @@ class ClaudeAccountSwitcher:
         # roster, and clearing first would have it resolve a slot that is still
         # there.
         self._clear_pin_if_removed(email, account_info.get("organizationUuid", ""))
+
+    def _desktop_dir(self, account: dict) -> Path:
+        """The data folder of this account's Claude Desktop window
+        (``desktop.py``), whether or not one was ever opened."""
+        from claude_swap import desktop
+
+        return desktop.profile_dir(
+            self.backup_dir,
+            account.get("email", ""),
+            account.get("organizationUuid", "") or "",
+        )
+
+    def desktop_removal_note(self, account_num: str) -> str | None:
+        """The sentence a confirmation shows before an account is removed,
+        when the account has a Claude Desktop folder that goes with it."""
+        from claude_swap import desktop
+
+        data = self._get_sequence_data() or {}
+        account = data.get("accounts", {}).get(str(account_num))
+        if not account:
+            return None
+        folder = self._desktop_dir(account)
+        if not folder.exists():
+            return None
+        size_mb = desktop.folder_size(folder) / 1_000_000
+        return (
+            f"Its Claude Desktop folder ({size_mb:.0f} MB) is deleted too: "
+            "that window's sign-in and its list of conversations."
+        )
+
+    def desktop_last_account(self, account_num: str) -> str | None:
+        """Who the app's own record says was signed in last in this
+        account's desktop window, when that is someone else: the slot number
+        of another managed account, or ``"other"`` for an account that is no
+        slot's. None when it was this account, or nothing says.
+        """
+        from claude_swap import desktop
+
+        accounts = (self._get_sequence_data() or {}).get("accounts", {})
+        account = accounts.get(str(account_num), {})
+        own_uuid = (account.get("uuid") or "").strip()
+        seen = desktop.last_account_uuid(self._desktop_dir(account))
+        if not seen or not own_uuid or seen == own_uuid:
+            return None
+        return next(
+            (
+                num for num, other in accounts.items()
+                if (other.get("uuid") or "").strip() == seen
+            ),
+            "other",
+        )
+
+    def desktop_windows(self) -> tuple[list[dict], list[str]]:
+        """What ``cswap desktop`` lists: one row per account, in slot order,
+        and the names of folders under the desktop root that are no
+        account's.
+
+        A row holds ``number``, ``email``, ``folder``, ``used`` (a window
+        ever ran on it), ``open`` (None when the process list cannot be
+        read), ``size`` in bytes, and ``last_account``
+        (:meth:`desktop_last_account`).
+        """
+        from claude_swap import desktop
+
+        data = self._get_sequence_data_migrated() or {}
+        accounts = data.get("accounts", {})
+        open_now = (
+            desktop.open_folders(self.backup_dir) if desktop.supported() else set()
+        )
+        rows: list[dict] = []
+        owned: set[str] = set()
+        for num in data.get("sequence", []):
+            account = accounts.get(str(num), {})
+            folder = self._desktop_dir(account)
+            owned.add(folder.name)
+            used = desktop.has_profile(folder)
+            rows.append({
+                "number": str(num),
+                "email": account.get("email", ""),
+                "folder": folder,
+                "used": used,
+                "open": None if open_now is None else folder.name in open_now,
+                "size": desktop.folder_size(folder) if used else 0,
+                "last_account": (
+                    self.desktop_last_account(str(num)) if used else None
+                ),
+            })
+        root = desktop.desktop_root(self.backup_dir)
+        try:
+            strays = sorted(
+                d.name for d in root.iterdir()
+                if d.is_dir() and d.name not in owned
+            )
+        except OSError:
+            strays = []
+        return rows, strays
 
     def _build_accounts_info(self) -> list[tuple[int, str, str, str, bool, str, str]]:
         """Build per-account (num, email, org_name, org_uuid, is_active, creds, alias).
@@ -6665,7 +6810,12 @@ class ClaudeAccountSwitcher:
           slot backup; backup even survives a failing live write). A consumed
           generation left as the live credential is the account-death shape —
           the token endpoint rejects its reuse (verified: invalid_grant on
-          re-presentation, siblings unaffected).
+          re-presentation, siblings unaffected). The active store is left
+          unwritten when the backup holds the successor and a second read
+          does not show the login that was renewed: a sign-in was saved while
+          the request was out, or the store cannot be read. A new login
+          stays; after a failed read the next pass restores the successor
+          from the backup.
         """
         oauth_data = oauth.extract_oauth_data(creds)
         if not oauth_data or not oauth_data.get("accessToken"):
@@ -6854,12 +7004,24 @@ class ClaudeAccountSwitcher:
                 FileLock(self.lock_file),
                 claude_credentials_lock(),
             ):
-                live = self._read_credentials()
+                seen = self._read_active_credentials()
+                if seen.keychain_unavailable or seen.degraded:
+                    # The Keychain read failed, whether or not the fallback
+                    # file answered. That file can hold the consumed
+                    # predecessor and agree with the slot's backup, and the
+                    # account ids in it would pass the identity check below,
+                    # so nothing here may be consumed: the same refusal as
+                    # the one made on the collector's read above.
+                    return _defer(
+                        force_refresh
+                        or FetchRecord(sentinel=USAGE_KEYCHAIN_UNAVAILABLE)
+                    )
+                live = seen.value
                 if live is None:
-                    # Read ERROR (locked keychain, unreadable store) — not
-                    # absence. The store may hold a newer credential we
-                    # cannot see; guessing here could consume a superseded
-                    # grant. Defer to the next pass.
+                    # Read ERROR (unreadable store) — not absence. The store
+                    # may hold a newer credential we cannot see; guessing
+                    # here could consume a superseded grant. Defer to the
+                    # next pass.
                     return _defer(force_refresh)
                 live_oauth = oauth.extract_oauth_data(live) if live else None
                 # Under-lock TOCTOU guards. A `cswap switch` or `/login`
@@ -6867,20 +7029,24 @@ class ClaudeAccountSwitcher:
                 # acquisition replaces the live credential (and the config
                 # identity). Two independent checks, because rotation and
                 # switching move different markers:
-                # - identity (config oauthAccount, email AND organization —
-                #   two managed slots may share an email across orgs): a
-                #   switch/login changes it; a CC token rotation does not.
-                #   Mismatch → the live store now belongs to another account
-                #   — nothing here is ours to adopt, consume, or overwrite.
-                #   Runs even when the live blob is empty or non-OAuth
-                #   (live_oauth None): a switch to an API-key account landing
-                #   in the gap leaves exactly that shape. An empty live WITH
-                #   our identity (CC cleared the credential) still passes —
-                #   that is a recovery case.
+                # - identity (``_live_login_is_slots``): the account ids in
+                #   the login just re-read, else the config's oauthAccount
+                #   (email AND organization — two managed slots may share an
+                #   email across orgs). A switch/login changes it; a CC token
+                #   rotation does not. Mismatch → the live store now belongs
+                #   to another account — nothing here is ours to adopt,
+                #   consume, or overwrite. Runs even when the live blob is
+                #   empty or non-OAuth (live_oauth None): a switch to an
+                #   API-key account landing in the gap leaves exactly that
+                #   shape, and the config decides it. An empty live WITH our
+                #   identity (CC cleared the credential) still passes — that
+                #   is a recovery case.
                 # - lineage (refresh-token fingerprint): decides whether the
                 #   live bytes may be CONSUMED or must be replaced from the
                 #   backup.
-                if not self._live_identity_matches(email, org_uuid):
+                if not self._live_login_is_slots(
+                    live, account_num, email, org_uuid
+                ):
                     return _defer(force_refresh)
                 if (
                     live_oauth
@@ -7202,28 +7368,71 @@ class ClaudeAccountSwitcher:
                                 "active store.",
                                 account_num,
                             )
+                    # The live store is written only when a second read shows
+                    # it still holds the login read under these locks. Claude
+                    # Code saves a sign-in under its storage write lock
+                    # (``.storage-write`` in the config directory, read in
+                    # 2.1.337), which this path does not take, so one can
+                    # land while the request above is out. That login is
+                    # newer than anything here and stays; the slot's backup
+                    # then keeps the successor alone. A second read that
+                    # fails is treated the same way, since the store may hold
+                    # a login this pass cannot see: the next pass writes the
+                    # backup's copy through the restore branch above. Without
+                    # a backup copy the write goes ahead unseen: a consumed
+                    # grant's successor must exist somewhere.
+                    replaced = unseen = False
                     try:
                         # _write_credentials can touch ~/.claude.json (via
-                        # _clear_managed_key) — the config lock covers just
-                        # this write. A timeout here is a live-write failure
-                        # (the grant is already consumed), not a defer.
-                        # A successor built from the backup (or the
-                        # collector's read) carries that snapshot's shared
-                        # fields (mcpOAuth, ...); the live store's are current.
-                        live_write = working
-                        if refresh_input != live:
-                            live_write = self._prepare_credentials_for_activation(
-                                working, live
-                            )
+                        # _clear_managed_key) — the config lock covers the
+                        # second read and this write, nothing else. A timeout
+                        # here is a live-write failure (the grant is already
+                        # consumed), not a defer.
                         with claude_config_lock():
-                            # A REFUSAL IS A DEFERRAL: it leaves the live
-                            # store on bytes this pass judged unusable, which
-                            # is the state the guard below reports.
-                            live_ok = self._recovery_may_write_live(
-                                account_num, refresh_input, live
-                            )
-                            if live_ok:
-                                self._write_credentials(live_write)  # active store — CC reads this
+                            current = live
+                            if backup_ok:
+                                # The rule of ``_live_login_holds``: a read
+                                # error, an unreadable Keychain, and a
+                                # Keychain failure that the fallback file
+                                # covered all leave what Claude Code holds
+                                # unseen.
+                                try:
+                                    seen = self._read_active_credentials()
+                                except Exception:
+                                    seen = None
+                                unseen = (
+                                    seen is None
+                                    or seen.value is None
+                                    or seen.keychain_unavailable
+                                    or seen.degraded
+                                )
+                                if not unseen:
+                                    current = seen.value
+                                    replaced = (
+                                        oauth.credential_fingerprint(current)
+                                        != oauth.credential_fingerprint(live)
+                                    )
+                            if not (replaced or unseen):
+                                # A REFUSAL IS A DEFERRAL: it leaves the
+                                # live store on bytes this pass judged
+                                # unusable, which is the state the guard
+                                # below reports.
+                                live_ok = self._recovery_may_write_live(
+                                    account_num, refresh_input, live
+                                )
+                                if live_ok:
+                                    # The shared fields (mcpOAuth, ...) are
+                                    # the live store's, as of the second
+                                    # read: a successor built from the backup
+                                    # or the collector's read carries that
+                                    # snapshot's, and Claude Code can save
+                                    # one while the request is out.
+                                    live_write = working
+                                    if refresh_input != current:
+                                        live_write = self._prepare_credentials_for_activation(
+                                            working, current
+                                        )
+                                    self._write_credentials(live_write)  # active store — CC reads this
                     except Exception:
                         live_ok = False
                         self._logger.warning(
@@ -7231,6 +7440,22 @@ class ClaudeAccountSwitcher:
                             "account %s.",
                             "backup restore" if restore_source is not None
                             else "consumed refresh",
+                            account_num,
+                        )
+                    if replaced:
+                        self._logger.info(
+                            "The live login changed while account %s's was "
+                            "being renewed; it was left alone and the renewed "
+                            "login is in the slot's backup.",
+                            account_num,
+                        )
+                    elif unseen:
+                        live_ok = False
+                        self._logger.warning(
+                            "The live store could not be read again before "
+                            "account %s's renewed login was written to it; "
+                            "it was left alone and the renewed login is in "
+                            "the slot's backup.",
                             account_num,
                         )
                     if not backup_ok and not live_ok:
@@ -7418,6 +7643,10 @@ class ClaudeAccountSwitcher:
             ):
                 # Identity re-check under the lock: a switch/login landing in
                 # the gap means the live store is no longer this account's.
+                # By the config alone, also for a login that carries account
+                # ids: a skipped resync only leaves the backup stale, which
+                # the locked refresh allows for, and nothing here can tell
+                # an older live login from a newer stored one.
                 if not self._live_identity_matches(email, org_uuid):
                     return
                 # Verdict re-check under the lock: slot mutations hold this
@@ -11133,6 +11362,16 @@ class ClaudeAccountSwitcher:
                 "them, then retry --purge."
             )
 
+        # The same for Claude Desktop windows opened with `cswap desktop`:
+        # their data folders sit in the backup directory.
+        from claude_swap import desktop
+
+        desktop.ensure_none_open(self.backup_dir)
+        desktop_root = desktop.desktop_root(self.backup_dir)
+        desktop_dirs = sorted(
+            d.name for d in desktop_root.iterdir() if d.is_dir()
+        ) if desktop_root.is_dir() else []
+
         warning("This will remove ALL claude-swap data from your system:")
         print(f"  - Backup directory: {self.backup_dir}")
         if legacy_distinct and legacy.exists():
@@ -11143,6 +11382,11 @@ class ClaudeAccountSwitcher:
             print("  - All stored account credential files")
         if session_dirs:
             print("  - All session profiles and their Keychain entries")
+        if desktop_dirs:
+            print(
+                "  - Claude Desktop folders (each window's sign-in and its "
+                f"list of conversations): {', '.join(desktop_dirs)}"
+            )
         # The quarantine tree sits inside the backup dir, so rmtree below takes
         # it with everything else. Every file in it is the losing half of a
         # transcript collision that history migration deliberately refused to
@@ -11177,6 +11421,10 @@ class ClaudeAccountSwitcher:
         if confirm.lower() != "y":
             print(dimmed("Cancelled"))
             return
+
+        # Again, before anything is deleted: a window may have been opened
+        # while the question waited.
+        desktop.ensure_none_open(self.backup_dir)
 
         removed_items = []
 
