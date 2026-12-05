@@ -57,7 +57,7 @@ def _prog_name() -> str:
 # users type `cswap list`, `cswap status`, `cswap add`, etc. instead of `--list`
 # / `--status` / `--add-account`, which all still work. `switch` is special-cased
 # below (a bare `switch` rotates; `switch <target>` jumps to one account) and
-# `run`/`auto` keep their own pre-dispatch parsers, so none of those are listed here.
+# `run`/`rc`/`auto` keep their own pre-dispatch parsers, so none of those are listed here.
 _SUBCOMMAND_FLAGS = {
     "help": "--help",
     "list": "--list",
@@ -155,6 +155,17 @@ Examples:
         help="Account to run (number or email). Omit to use the current "
         "directory's mapping (see `cswap map`).",
     )
+    _add_session_options(parser)
+    args = parser.parse_args(head)
+
+    # The parser's --help belongs on stdout. Nothing printed after it does:
+    # see _run_launch.
+    with contextlib.redirect_stdout(sys.stderr):
+        _run_launch(args, tail)
+
+
+def _add_session_options(parser: argparse.ArgumentParser) -> None:
+    """Add the options `cswap run` and `cswap rc` share."""
     parser.add_argument(
         "--no-share",
         action="store_true",
@@ -197,16 +208,95 @@ Examples:
         action="store_true",
         help="Enable debug logging",
     )
-    args = parser.parse_args(head)
 
-    # The parser's --help belongs on stdout. Nothing printed after it does:
-    # see _run_launch.
+
+_RC_DESCRIPTION = """\
+[EXPERIMENTAL] Start Claude Code Remote Control as a stored account: short
+for `cswap run NUM|EMAIL -- remote-control`, with the launch rules of
+`cswap run`. `rc` and `remote-control` are one command.
+
+  NUM|EMAIL   Account (number or email). Omit to use the current directory's
+              mapping (see `cswap map`).
+  NAME        Session name, as claude.ai/code shows it. A single argument is
+              always the account: with the mapping, use -n.
+
+An option not listed below goes to `claude remote-control` as typed, with the
+arguments after it, so the account and the name come first. `--debug` is
+cswap's own: claude's is `-d`, or goes after `--`.
+
+Examples:
+  cswap rc 2 laptop
+  cswap rc -n laptop -w -c
+  cswap rc 2 --capacity 4
+"""
+
+
+def _rc_command(verb: str, argv: list[str]) -> None:
+    """Handle `cswap rc [NUM|EMAIL] [NAME] [options] [-- <claude args>]`.
+
+    `cswap run` with ``remote-control`` in front of the forwarded arguments,
+    under either spelling (``verb``). `claude rc` is the short form of that
+    subcommand, and the shortcuts stand for options its help lists (Claude
+    Code 2.1.333).
+
+    The parser has no positional and no abbreviation, on purpose. What it
+    does not know is forwarded, so a positional would take the value of a
+    claude option (``--spawn worktree``) for the account or the name, and an
+    abbreviation would take a claude option that starts like one of ours. An
+    option claude does not know is claude's to refuse: it prints ``Error:
+    Unknown argument`` and exits 1.
+    """
+    split = argv.index("--") if "--" in argv else len(argv)
+    parser = argparse.ArgumentParser(
+        prog=f"{_prog_name()} {verb}",
+        usage="%(prog)s [NUM|EMAIL] [NAME] [options] [claude options] [-- claude args]",
+        description=_RC_DESCRIPTION,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        allow_abbrev=False,
+    )
+    parser.add_argument("-n", "--name", metavar="NAME", help="Same as NAME")
+    parser.add_argument(
+        "-c",
+        "--continue",
+        dest="continue_last",
+        action="store_true",
+        help="Reattach to the session last recorded for this directory",
+    )
+    parser.add_argument(
+        "-w",
+        "--worktree",
+        action="store_true",
+        help="A git worktree per session started on demand (`--spawn worktree`)",
+    )
+    _add_session_options(parser)
+    args, rest = parser.parse_known_args(argv[:split])
+
+    # In front of the first forwarded option: the account, then the name.
+    first_option = next(
+        (index for index, arg in enumerate(rest) if arg.startswith("-")), len(rest)
+    )
+    positionals, forwarded = rest[:first_option], rest[first_option:]
+    if len(positionals) > 2:
+        parser.error(f"unexpected argument: {positionals[2]}")
+    if len(positionals) == 2 and args.name is not None:
+        parser.error("the name is given twice: as NAME and with -n/--name")
+    args.account = positionals[0] if positionals else None
+    name = positionals[1] if len(positionals) == 2 else args.name
+
+    claude_args = ["remote-control"]
+    if name is not None:
+        claude_args += ["--name", name]
+    if args.continue_last:
+        claude_args.append("--continue")
+    if args.worktree:
+        claude_args += ["--spawn", "worktree"]
+    # Stdout is claude's here as well: see _run_launch.
     with contextlib.redirect_stdout(sys.stderr):
-        _run_launch(args, tail)
+        _run_launch(args, [*claude_args, *forwarded, *argv[split + 1 :]])
 
 
 def _run_launch(args: argparse.Namespace, tail: list[str]) -> None:
-    """Resolve the account for `cswap run` and hand the terminal to claude.
+    """Resolve the account for `cswap run` or `cswap rc` and hand the terminal to claude.
 
     With no account given, the current directory's mapping names it. When
     that resolves to no account, what is left to launch is plain claude on
@@ -478,6 +568,171 @@ def _unclaimed_command(argv: list[str]) -> None:
     except KeyboardInterrupt:
         print(f"\n{dimmed('Operation cancelled')}")
         sys.exit(130)
+
+
+def _desktop_command(argv: list[str]) -> None:
+    """Handle `cswap desktop [NUM|EMAIL] [--delete]`.
+
+    With an account, opens that account's Claude Desktop window or brings
+    it forward; with ``--delete``, deletes the window's data folder instead.
+    With none, lists the windows. How a window is started and told apart
+    from the others is in ``desktop.py``.
+    """
+    parser = argparse.ArgumentParser(
+        prog=f"{_prog_name()} desktop",
+        description=(
+            "[EXPERIMENTAL, macOS] Open a Claude Desktop window for a stored "
+            "account, beside the normal app and the other accounts' windows. "
+            "Each window keeps its own sign-in: you sign in there once. With "
+            "no account, lists the windows."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""
+Examples:
+  cswap desktop 2                 # open account 2's window, or bring it forward
+  cswap desktop user@example.com
+  cswap desktop                   # list the windows
+  cswap desktop 2 --delete        # delete account 2's desktop folder
+        """,
+    )
+    parser.add_argument(
+        "account",
+        nargs="?",
+        metavar="NUM|EMAIL",
+        help="Account whose window to open (number, email or alias). Omit "
+        "to list the windows.",
+    )
+    parser.add_argument(
+        "--delete",
+        action="store_true",
+        help="Delete the account's desktop folder (that window's sign-in and "
+        "its list of conversations) instead of opening the window",
+    )
+    parser.add_argument("--debug", action="store_true", help="Enable debug logging")
+    args = parser.parse_args(argv)
+    if args.delete and args.account is None:
+        parser.error("--delete needs an account")
+
+    try:
+        from claude_swap import desktop
+
+        if not desktop.supported():
+            raise desktop.DesktopError("cswap desktop works on macOS only for now.")
+        switcher = ClaudeAccountSwitcher(debug=args.debug)
+        _guard_root(switcher)
+
+        if args.account is None:
+            _print_desktop_windows(switcher)
+            return
+
+        account_num, email, org_uuid = switcher.resolve_account(args.account)
+        folder = desktop.profile_dir(switcher.backup_dir, email, org_uuid)
+        label = f"Account-{account_num} ({email})"
+
+        if args.delete:
+            if not folder.exists():
+                print(dimmed(f"{label} has no Claude Desktop folder"))
+                return
+            desktop.ensure_closed(folder)
+            size_mb = desktop.folder_size(folder) / 1_000_000
+            confirm = input(
+                f"Delete the Claude Desktop folder of {label} ({size_mb:.0f} "
+                "MB)? Its window's sign-in and its list of conversations go "
+                "with it. [y/N] "
+            )
+            if confirm.lower() != "y":
+                print(dimmed("Cancelled"))
+                return
+            try:
+                desktop.remove_profile(folder)
+            except OSError as e:
+                raise desktop.DesktopError(f"Could not delete {folder}: {e}") from e
+            print(f"{accent('Deleted')} {folder}")
+            return
+
+        result = desktop.open_window(folder)
+        if not result.started:
+            print(f"The Claude Desktop window of {label} is already open.")
+        elif result.folder_unused:
+            warning(
+                f"Claude Desktop started, but it left {folder} empty: this "
+                "version of the app did not use the folder cswap gave it, so "
+                "the window is not a separate one. `cswap desktop` does not "
+                "work with it."
+            )
+            sys.exit(1)
+        elif result.first_use:
+            print(f"{accent('Opened')} a Claude Desktop window for {label}.")
+            print(
+                f"Sign in there as {email}. cswap does not check which "
+                "account a window is signed in to."
+            )
+            print(muted(
+                "If the browser offers to open the app after the sign-in "
+                "link, cancel and choose \"Log in with code\": the code "
+                "signs in the window you typed your email in."
+            ))
+        else:
+            print(f"{accent('Opened')} the Claude Desktop window of {label}.")
+        if result.started and not result.first_use:
+            last = switcher.desktop_last_account(account_num)
+            if last:
+                warning(_desktop_other_account_note(switcher, email, last))
+    except ClaudeSwitchError as e:
+        error(f"Error: {e}")
+        sys.exit(1)
+    except KeyboardInterrupt:
+        print(f"\n{dimmed('Operation cancelled')}")
+        sys.exit(130)
+
+
+def _desktop_other_account_note(
+    switcher: ClaudeAccountSwitcher, email: str, last_account: str
+) -> str:
+    """The sentence for a window whose last sign-in was another account
+    (``last_account`` as ``desktop_last_account`` gives it)."""
+    who = (
+        "an account cswap does not manage" if last_account == "other"
+        else f"Account-{last_account} "
+        f"({switcher.account_identity(last_account)['email']})"
+    )
+    return (
+        f"Last signed in as {who}, not {email}. Sign out in that window "
+        "and sign in again to change it."
+    )
+
+
+def _print_desktop_windows(switcher: ClaudeAccountSwitcher) -> None:
+    """Print the list `cswap desktop` shows with no account."""
+    rows, strays = switcher.desktop_windows()
+    if not rows:
+        print(dimmed("No accounts are managed yet."))
+        return
+    print(bolded("Claude Desktop windows:"))
+    width = max(len(r["email"]) for r in rows)
+    for row in rows:
+        if not row["used"]:
+            state = muted("never opened")
+        else:
+            state = (
+                "unknown" if row["open"] is None
+                else "open" if row["open"] else "closed"
+            )
+            state = f"{state:<8}{row['size'] / 1_000_000:>6.0f} MB"
+        print(f"  {row['number']}: {row['email']:<{width}}  {state}")
+        if row["last_account"]:
+            note = _desktop_other_account_note(
+                switcher, row["email"], row["last_account"]
+            )
+            print(f"     {muted(note)}")
+    if any(r["open"] is None for r in rows if r["used"]):
+        warning("Could not read the process list, so open windows are not marked.")
+    if strays:
+        root = rows[0]["folder"].parent
+        print(muted(
+            f"Folders in {root} that are no account's: {', '.join(strays)}"
+        ))
+    print(muted("Open one with: cswap desktop <NUM|EMAIL>"))
 
 
 def _swap_command(argv: list[str]) -> None:
@@ -1523,9 +1778,12 @@ def main() -> None:
     except Exception:
         pass  # theme is cosmetic; never block the CLI on it
 
-    # `run` and `auto` keep their dedicated pre-dispatch parsers.
+    # `run`, `rc` and `auto` keep their dedicated pre-dispatch parsers.
     if argv and argv[0] == "run":
         _run_command(argv[1:])
+        return  # only reachable in tests where exec/exit is mocked
+    if argv and argv[0] in ("rc", "remote-control"):
+        _rc_command(argv[0], argv[1:])
         return  # only reachable in tests where exec/exit is mocked
     if argv and argv[0] == "auto":
         _auto_command(argv[1:])
@@ -1541,6 +1799,9 @@ def main() -> None:
         return
     if argv and argv[0] == "unclaimed":
         _unclaimed_command(argv[1:])
+        return
+    if argv and argv[0] == "desktop":
+        _desktop_command(argv[1:])
         return
     if argv and argv[0] == "alias":
         _alias_command(argv[1:])
@@ -1594,6 +1855,9 @@ Commands:
   %(prog)s priority                   list account priorities
   %(prog)s run <num|email> [-- ...]   run as an account, this terminal only
   %(prog)s run                        run the current dir's mapped account
+  %(prog)s rc <num|email> [name]      Remote Control as an account
+  %(prog)s desktop <num|email>        Claude Desktop window for an account (macOS)
+  %(prog)s desktop                    list the Claude Desktop windows
   %(prog)s map <num|email> [path]     map a directory to an account
   %(prog)s map                        list directory mappings
   %(prog)s unmap [path]               remove a directory mapping
