@@ -503,6 +503,78 @@ class TestActiveSlotFromLogin:
         assert self._backup(s, "2") == stored["2"]
         assert s._read_credentials() == live
 
+    def test_expired_login_is_renewed_under_a_relabelled_config(
+        self, temp_home, sample_sequence_data
+    ):
+        """The expired login says it is slot 2's while the config names slot
+        1: it is renewed and saved as slot 2's, and slot 1's backup stays."""
+        live = self._login("rt-2", "uuid-2", expires_at=1_000)
+        renewed = self._login("rt-2-renewed", "uuid-2")
+        s = self._switcher(sample_sequence_data, live, backups={"2": live})
+        asked: dict[str, str] = {}
+
+        def fetch(account_num, email, creds, **kwargs):
+            asked[account_num] = creds
+            return oauth.UsageOutcome({"five_hour": {"pct": 22}})
+
+        with patch(
+            "claude_swap.oauth.try_refresh_oauth_credentials",
+            return_value=oauth.RefreshOutcome(renewed, None),
+        ) as refresh, patch(
+            "claude_swap.oauth.try_fetch_usage_for_account", side_effect=fetch
+        ):
+            entries = s.usage_entries_by_account()
+        assert refresh.call_args.args[0] == live
+        assert asked == {"1": self._login("rt-stored-1"), "2": renewed}
+        assert entries["2"].decision_value()["five_hour"]["pct"] == 22
+        assert self._backup(s, "2") == renewed
+        assert s._read_credentials() == renewed
+        assert self._backup(s, "1") == self._login("rt-stored-1")
+
+    def test_login_replaced_before_the_lock_is_not_read_as_the_slots(
+        self, temp_home, sample_sequence_data
+    ):
+        """The usage pass read slot 2's expired login. By the time it holds
+        the lock the store holds slot 1's, and the config still names slot 2:
+        slot 1's login gives no reading for slot 2."""
+        read = self._login("rt-2", "uuid-2", expires_at=1_000)
+        s = self._switcher(
+            sample_sequence_data, self._login("rt-1", "uuid-1"),
+            label="2", backups={"2": read},
+        )
+        with patch(
+            "claude_swap.oauth.try_refresh_oauth_credentials"
+        ) as refresh, patch(
+            "claude_swap.oauth.try_fetch_usage_for_account"
+        ) as fetch:
+            record = s._fetch_active_usage("2", self._EMAILS["2"], read)
+        assert record.sentinel == USAGE_TOKEN_EXPIRED
+        refresh.assert_not_called()
+        fetch.assert_not_called()
+        assert self._backup(s, "2") == read
+
+    @pytest.mark.parametrize("case", ["login-without-ids", "slot-without-uuid"])
+    def test_config_decides_the_refresh_when_the_ids_settle_nothing(
+        self, temp_home, sample_sequence_data, case
+    ):
+        """Slot 2's expired login under a config that names slot 1 is left to
+        Claude Code when the login carries no ids, or slot 2 records no uuid
+        to hold them against."""
+        if case == "slot-without-uuid":
+            del sample_sequence_data["accounts"]["2"]["uuid"]
+        live = self._login(
+            "rt-2", None if case == "login-without-ids" else "uuid-2",
+            expires_at=1_000,
+        )
+        s = self._switcher(sample_sequence_data, live, backups={"2": live})
+        with patch(
+            "claude_swap.oauth.try_refresh_oauth_credentials"
+        ) as refresh:
+            record = s._fetch_active_usage("2", self._EMAILS["2"], live)
+        assert record.sentinel == USAGE_TOKEN_EXPIRED
+        refresh.assert_not_called()
+        assert s._read_credentials() == live
+
     def test_no_false_duplicate_warning_under_a_relabelled_config(
         self, temp_home, sample_sequence_data
     ):
