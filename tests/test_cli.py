@@ -63,6 +63,10 @@ def _subprocess_env(**extra: str) -> dict[str, str]:
     for var in ("CLAUDE_CONFIG_DIR", "XDG_DATA_HOME"):
         if var not in extra:
             env.pop(var, None)
+    # PYTHON_COLORS=1 makes Python 3.14's argparse colour the child's help
+    # output even though it is a pipe.
+    if "PYTHON_COLORS" not in extra:
+        env.pop("PYTHON_COLORS", None)
     # A child is outside conftest.py's in-process socket guard, and `cli.main`
     # reaches `check_for_update` -> `urlopen(PYPI_URL)` on most invocations.
     # Route it through a dead loopback proxy that no_proxy can't bypass.
@@ -88,6 +92,11 @@ class TestCLI:
         )
         assert result.returncode == 0
         assert __version__ in result.stdout
+
+    def test_subprocess_env_drops_python_colors(self, monkeypatch):
+        monkeypatch.setenv("PYTHON_COLORS", "1")
+        assert "PYTHON_COLORS" not in _subprocess_env()
+        assert _subprocess_env(PYTHON_COLORS="0")["PYTHON_COLORS"] == "0"
 
     def test_help_flag(self):
         """Test --help flag."""
@@ -1260,6 +1269,67 @@ class TestCLICommands:
             token="tok", email="u@example.com", slot=3
         )
 
+    @pytest.mark.parametrize(
+        "argv, expected_args, expected_kwargs",
+        [
+            (
+                ["login"],
+                (None,),
+                {"email": None, "sso": False, "alias": None, "open_browser": False},
+            ),
+            (
+                ["login", "2", "--sso", "--browser"],
+                ("2",),
+                {"email": None, "sso": True, "alias": None, "open_browser": True},
+            ),
+            (
+                ["login", "--email", "b@example.com", "--alias", "work"],
+                (None,),
+                {
+                    "email": "b@example.com", "sso": False, "alias": "work",
+                    "open_browser": False,
+                },
+            ),
+        ],
+        ids=["bare", "account", "email-and-alias"],
+    )
+    def test_login_dispatches_to_switcher(
+        self, temp_home: Path, argv, expected_args, expected_kwargs
+    ):
+        """A bare `login` signs in to another account; `login <num|email>`
+        names a stored one."""
+        from claude_swap.switcher import ClaudeAccountSwitcher
+
+        with patch.object(sys, "argv", ["claude-swap", *argv]), patch.object(
+            ClaudeAccountSwitcher, "login_account"
+        ) as mock_login, patch(
+            "claude_swap.update_check.check_for_update", return_value=None
+        ):
+            cli.main()
+
+        mock_login.assert_called_once_with(*expected_args, **expected_kwargs)
+
+    def test_sso_without_login_errors(self, capsys):
+        with patch.object(sys, "argv", ["claude-swap", "--list", "--sso"]):
+            with pytest.raises(SystemExit) as excinfo:
+                cli.main()
+        assert excinfo.value.code == 2
+        assert "--sso can only be used with 'login'" in capsys.readouterr().err
+
+    def test_browser_without_login_errors(self, capsys):
+        with patch.object(sys, "argv", ["claude-swap", "--list", "--browser"]):
+            with pytest.raises(SystemExit) as excinfo:
+                cli.main()
+        assert excinfo.value.code == 2
+        assert "--browser can only be used with 'login'" in capsys.readouterr().err
+
+    def test_login_does_not_take_json(self, capsys):
+        with patch.object(sys, "argv", ["claude-swap", "login", "--json"]):
+            with pytest.raises(SystemExit) as excinfo:
+                cli.main()
+        assert excinfo.value.code == 2
+        assert "--json can only be used with" in capsys.readouterr().err
+
     def test_add_token_in_help(self):
         """The add-token subcommand and the still-visible --email modifier appear."""
         result = subprocess.run(
@@ -1469,7 +1539,7 @@ class TestRunCommand:
             switcher = SimpleNamespace(
                 backup_dir=Path.cwd(),
                 _logger=None,
-                slot_for_directory=lambda cwd: (None, None),
+                account_for_directory=lambda cwd: (None, None, ""),
                 _is_running_in_container=lambda: True,
             )
             argv = ["cswap", "run", "--", sys.argv[1], "--output-format", "stream-json"]
@@ -1928,6 +1998,185 @@ class TestUnclaimedCommand:
         fn.assert_called_once_with(["--purge", "x"])
 
 
+class TestDesktopCommand:
+    """`cswap desktop`: a Claude Desktop window per account. The process
+    list and the start of the app are stand-ins."""
+
+    @pytest.fixture(autouse=True)
+    def _mac(self, temp_home, monkeypatch):
+        import os
+
+        from claude_swap import desktop
+
+        self.rows: list | None = []
+        monkeypatch.setattr(desktop, "supported", lambda: True)
+        monkeypatch.setattr(desktop, "_process_list", lambda: self.rows)
+        monkeypatch.setattr(os, "geteuid", lambda: 1000, raising=False)
+
+        switcher = ClaudeAccountSwitcher()
+        switcher._setup_directories()
+        switcher._init_sequence_file()
+        data = switcher._get_sequence_data()
+        data["accounts"]["1"] = {
+            "email": "home@x.com", "uuid": "u1",
+            "organizationUuid": "", "organizationName": "",
+            "added": "2024-01-01T00:00:00Z",
+        }
+        data["accounts"]["2"] = {
+            "email": "work@co.com", "uuid": "u2",
+            "organizationUuid": "0rg12345-aaaa", "organizationName": "Co",
+            "added": "2024-01-01T00:00:00Z",
+        }
+        data["sequence"] = [1, 2]
+        switcher._write_json(switcher.sequence_file, data)
+        self.root = switcher.backup_dir / "desktop"
+        self.work = desktop.profile_dir(
+            switcher.backup_dir, "work@co.com", "0rg12345-aaaa"
+        )
+        self.home = desktop.profile_dir(switcher.backup_dir, "home@x.com", "")
+
+    def _opened(self, **kwargs):
+        from claude_swap import desktop
+
+        return patch.object(
+            desktop, "open_window",
+            return_value=desktop.OpenResult(pid=7, **kwargs),
+        )
+
+    def _use(self, folder, last_account=None):
+        folder.mkdir(parents=True)
+        (folder / "Cookies").write_text("x" * 2_000_000)
+        if last_account:
+            (folder / "config.json").write_text(
+                json.dumps({"lastKnownAccountUuid": last_account})
+            )
+
+    def test_first_open_says_to_sign_in(self, capsys):
+        with self._opened(started=True, first_use=True) as opened:
+            cli._desktop_command(["2"])
+        opened.assert_called_once_with(self.work)
+        out = capsys.readouterr().out
+        assert "Opened a Claude Desktop window for Account-2 (work@co.com)" in out
+        assert "Sign in there as work@co.com" in out
+        assert "does not check which account" in out
+
+    def test_later_open_is_one_line(self, capsys):
+        self._use(self.work, last_account="u2")
+        with self._opened(started=True):
+            cli._desktop_command(["work@co.com"])
+        captured = capsys.readouterr()
+        assert captured.out.strip() == (
+            "Opened the Claude Desktop window of Account-2 (work@co.com)."
+        )
+        assert captured.err == ""
+
+    def test_open_window_is_reported_as_open(self, capsys):
+        with self._opened(started=False):
+            cli._desktop_command(["2"])
+        assert "is already open" in capsys.readouterr().out
+
+    def test_window_last_signed_in_as_another_account_is_pointed_out(self, capsys):
+        self._use(self.work, last_account="u1")
+        with self._opened(started=True):
+            cli._desktop_command(["2"])
+        assert (
+            "Last signed in as Account-1 (home@x.com), not work@co.com"
+            in capsys.readouterr().out
+        )
+
+    def test_app_that_ignored_the_folder_is_an_error(self, capsys):
+        with self._opened(started=True, first_use=True, folder_unused=True):
+            with pytest.raises(SystemExit) as exc:
+                cli._desktop_command(["2"])
+        assert exc.value.code == 1
+        assert "did not use the folder" in capsys.readouterr().out
+
+    def test_unknown_account_and_a_failed_start_exit_1(self, capsys):
+        from claude_swap import desktop
+
+        with pytest.raises(SystemExit) as exc:
+            cli._desktop_command(["9"])
+        assert exc.value.code == 1
+        with patch.object(
+            desktop, "open_window", side_effect=desktop.DesktopError("no app")
+        ):
+            with pytest.raises(SystemExit) as exc:
+                cli._desktop_command(["2"])
+        assert exc.value.code == 1
+        assert "Error: no app" in capsys.readouterr().err
+
+    def test_other_platforms_are_told_so(self, monkeypatch, capsys):
+        from claude_swap import desktop
+
+        monkeypatch.setattr(desktop, "supported", lambda: False)
+        with pytest.raises(SystemExit) as exc:
+            cli._desktop_command([])
+        assert exc.value.code == 1
+        assert "macOS only" in capsys.readouterr().err
+
+    def test_list_shows_each_accounts_window(self, capsys):
+        self._use(self.work, last_account="u-elsewhere")
+        (self.root / "gone_x.com").mkdir()
+        self.rows = [(
+            5,
+            "/Applications/Claude.app/Contents/MacOS/Claude "
+            f"--user-data-dir={self.work}",
+        )]
+        cli._desktop_command([])
+        out = capsys.readouterr().out
+        lines = out.splitlines()
+        assert "1: home@x.com   never opened" in lines[1]
+        assert "2: work@co.com  open" in lines[2] and "2 MB" in lines[2]
+        assert "an account cswap does not manage, not work@co.com" in lines[3]
+        assert "no account's: gone_x.com" in out
+
+    def test_list_says_when_open_windows_cannot_be_told(self, capsys):
+        self._use(self.work)
+        self.rows = None
+        cli._desktop_command([])
+        out = capsys.readouterr().out
+        assert "unknown" in out
+        assert "Could not read the process list" in out
+
+    def test_delete_asks_first(self, capsys):
+        self._use(self.work)
+        with patch("builtins.input", return_value="n") as asked:
+            cli._desktop_command(["2", "--delete"])
+        assert "2 MB" in asked.call_args.args[0]
+        assert self.work.exists()
+        with patch("builtins.input", return_value="y"):
+            cli._desktop_command(["2", "--delete"])
+        assert not self.work.exists()
+        assert "Deleted" in capsys.readouterr().out
+
+    def test_delete_refuses_while_the_window_is_open(self, capsys):
+        self._use(self.work)
+        self.rows = [(
+            5,
+            "/Applications/Claude.app/Contents/MacOS/Claude "
+            f"--user-data-dir={self.work}",
+        )]
+        with patch("builtins.input") as asked:
+            with pytest.raises(SystemExit) as exc:
+                cli._desktop_command(["2", "--delete"])
+        assert exc.value.code == 1
+        asked.assert_not_called()
+        assert self.work.exists()
+
+    def test_delete_without_a_folder_or_an_account(self, capsys):
+        cli._desktop_command(["2", "--delete"])
+        assert "has no Claude Desktop folder" in capsys.readouterr().out
+        with pytest.raises(SystemExit) as exc:
+            cli._desktop_command(["--delete"])
+        assert exc.value.code == 2
+
+    def test_main_dispatches_desktop(self):
+        with patch("claude_swap.cli._desktop_command") as fn, \
+             patch.object(sys, "argv", ["claude-swap", "desktop", "2"]):
+            cli.main()
+        fn.assert_called_once_with(["2"])
+
+
 class TestMapCommand:
     """`cswap map` / `cswap unmap` directory-mapping commands."""
 
@@ -2253,8 +2502,10 @@ class TestRunAutoResolve:
                 share=True,
                 share_history=None,
                 require_session=False,
+                expected_identity=None,
             ):
                 calls.append(("run", identifier, claude_args, share, share_history))
+                calls.append(("identity", expected_identity))
 
             def exec_default(self, claude_args):
                 calls.append(("exec_default", claude_args))
@@ -2269,6 +2520,9 @@ class TestRunAutoResolve:
         sw._find_account_slot = ClaudeAccountSwitcher._find_account_slot
         sw.slot_for_directory = (
             lambda d: ClaudeAccountSwitcher.slot_for_directory(sw, d)
+        )
+        sw.account_for_directory = (
+            lambda d: ClaudeAccountSwitcher.account_for_directory(sw, d)
         )
         return sw
 
@@ -2299,6 +2553,58 @@ class TestRunAutoResolve:
              patch.object(sys, "argv", ["claude-swap", "run"]):
             cli.main()
         assert ("run", "2", [], True, None) in calls
+
+    def test_mapped_dir_hands_over_the_mapped_identity(self, tmp_path, monkeypatch):
+        """The slot number alone names whichever account holds it later. The
+        email and organisation UUID of the mapping go with it, so the launch
+        can refuse a slot that was renumbered in between."""
+        from claude_swap.mappings import MappingStore
+
+        repo = tmp_path / "work" / "client-app"
+        repo.mkdir(parents=True)
+        backup = tmp_path / "backup"
+        backup.mkdir()
+        MappingStore(backup).set(repo, "work@co.com", "org-1")
+        seq = {
+            "accounts": {
+                "1": {
+                    "email": "work@co.com",
+                    "organizationUuid": "",
+                    "organizationName": "",
+                },
+                "2": {
+                    "email": "work@co.com",
+                    "organizationUuid": "org-1",
+                    "organizationName": "Co",
+                },
+            },
+            "sequence": [1, 2],
+        }
+        calls = []
+        monkeypatch.chdir(repo)
+        with patch("claude_swap.session.SessionManager", self._fake_manager(calls)), \
+             patch("claude_swap.cli.ClaudeAccountSwitcher",
+                   return_value=self._fake_switcher(backup, seq)), \
+             patch("os.geteuid", return_value=1000, create=True), \
+             patch.object(sys, "argv", ["claude-swap", "run"]):
+            cli.main()
+        assert ("run", "2", [], True, None) in calls
+        assert ("identity", ("work@co.com", "org-1")) in calls
+
+    def test_explicit_account_hands_over_no_identity(self, tmp_path, monkeypatch):
+        """With an account argument the launch settles on what that argument
+        resolves to first, inside ``SessionManager.run``."""
+        backup = tmp_path / "backup"
+        backup.mkdir()
+        calls = []
+        monkeypatch.chdir(tmp_path)
+        with patch("claude_swap.session.SessionManager", self._fake_manager(calls)), \
+             patch("claude_swap.cli.ClaudeAccountSwitcher",
+                   return_value=self._fake_switcher(backup, {"accounts": {}, "sequence": []})), \
+             patch("os.geteuid", return_value=1000, create=True), \
+             patch.object(sys, "argv", ["claude-swap", "run", "3"]):
+            cli.main()
+        assert ("identity", None) in calls
 
     def test_mapped_subdir_inherits(self, tmp_path, monkeypatch):
         from claude_swap.mappings import MappingStore
@@ -2363,6 +2669,83 @@ class TestRunAutoResolve:
         assert captured.out == ""
         assert "no longer exists" in captured.err
 
+    def test_require_session_refuses_unmapped_dir(self, tmp_path, monkeypatch, capsys):
+        """Plain claude on the default login is what --require-session refuses."""
+        backup = tmp_path / "backup"
+        backup.mkdir()
+        scratch = tmp_path / "scratch"
+        scratch.mkdir()
+        calls = []
+        monkeypatch.chdir(scratch)
+        with patch("claude_swap.session.SessionManager", self._fake_manager(calls)), \
+             patch("claude_swap.cli.ClaudeAccountSwitcher",
+                   return_value=self._fake_switcher(backup, {"accounts": {}, "sequence": []})), \
+             patch("os.geteuid", return_value=1000, create=True), \
+             patch.object(sys, "argv", ["claude-swap", "run", "--require-session"]):
+            with pytest.raises(SystemExit) as exc:
+                cli.main()
+        assert exc.value.code == 1
+        assert calls == []
+        captured = capsys.readouterr()
+        assert captured.out == ""
+        assert "Error: No account is mapped" in captured.err
+        assert "--require-session" in captured.err
+        assert "Pass an account" in captured.err
+        assert "cswap map" in captured.err
+        assert "launching the default account" not in captured.err
+
+    def test_require_session_refuses_removed_account(self, tmp_path, monkeypatch, capsys):
+        from claude_swap.mappings import MappingStore
+
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        backup = tmp_path / "backup"
+        backup.mkdir()
+        MappingStore(backup).set(repo, "ghost@co.com", "")
+        calls = []
+        monkeypatch.chdir(repo)
+        with patch("claude_swap.session.SessionManager", self._fake_manager(calls)), \
+             patch("claude_swap.cli.ClaudeAccountSwitcher",
+                   return_value=self._fake_switcher(backup, {"accounts": {}, "sequence": []})), \
+             patch("os.geteuid", return_value=1000, create=True), \
+             patch.object(sys, "argv", ["claude-swap", "run", "--require-session"]):
+            with pytest.raises(SystemExit) as exc:
+                cli.main()
+        assert exc.value.code == 1
+        assert calls == []
+        captured = capsys.readouterr()
+        assert captured.out == ""
+        assert "Error: Mapped account ghost@co.com no longer exists" in captured.err
+        assert "--require-session" in captured.err
+        assert "Pass an account" in captured.err
+        assert "cswap map" in captured.err
+        assert "launching the default account" not in captured.err
+
+    def test_require_session_still_runs_a_mapped_dir(self, tmp_path, monkeypatch):
+        """A directory that resolves leaves the flag to SessionManager.run."""
+        from claude_swap.mappings import MappingStore
+
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        backup = tmp_path / "backup"
+        backup.mkdir()
+        MappingStore(backup).set(repo, "work@co.com", "")
+        seq = {
+            "accounts": {"2": {"email": "work@co.com", "organizationUuid": "",
+                                "organizationName": ""}},
+            "sequence": [2],
+        }
+        calls = []
+        monkeypatch.chdir(repo)
+        with patch("claude_swap.session.SessionManager", self._fake_manager(calls)), \
+             patch("claude_swap.cli.ClaudeAccountSwitcher",
+                   return_value=self._fake_switcher(backup, seq)), \
+             patch("os.geteuid", return_value=1000, create=True), \
+             patch.object(sys, "argv", ["claude-swap", "run", "--require-session"]):
+            cli.main()
+        assert ("run", "2", [], True, None) in calls
+        assert not any(call[0] == "exec_default" for call in calls)
+
     def test_explicit_account_still_runs(self, tmp_path, monkeypatch):
         """An explicit account argument bypasses mapping resolution."""
         backup = tmp_path / "backup"
@@ -2423,6 +2806,252 @@ class TestRunAutoResolve:
              patch.object(sys, "argv", ["claude-swap", "run", "--share-history"]):
             cli.main()
         assert ("run", "2", [], True, True) in calls
+
+
+_RC_VERBS = ["rc", "remote-control"]
+_RC_DEFAULTS = (True, None, False)
+
+# What is typed after `cswap rc`, the account `SessionManager.run` gets, what
+# follows `remote-control` in the claude argv, and (share, share_history,
+# require_session).
+_RC_LAUNCHES = [
+    ("2", "2", "", _RC_DEFAULTS),
+    ("user@example.com", "user@example.com", "", _RC_DEFAULTS),
+    ("2 --no-share", "2", "", (False, None, False)),
+    ("2 --share-history", "2", "", (True, True, False)),
+    ("2 --no-share-history", "2", "", (True, False, False)),
+    ("2 --require-session", "2", "", (True, None, True)),
+    # The name is the second argument or -n. A single argument is the account,
+    # so a mistyped account never names a server that starts as another one.
+    ("2 laptop", "2", "--name laptop", _RC_DEFAULTS),
+    ("2 -n laptop", "2", "--name laptop", _RC_DEFAULTS),
+    ("2 --name=laptop", "2", "--name laptop", _RC_DEFAULTS),
+    ("laptop", "laptop", "", _RC_DEFAULTS),
+    ("--require-session 2 laptop", "2", "--name laptop", (True, None, True)),
+    # The shortcuts are written out in front of what is forwarded.
+    ("2 -c", "2", "--continue", _RC_DEFAULTS),
+    ("2 -w", "2", "--spawn worktree", _RC_DEFAULTS),
+    (
+        "2 laptop --capacity 4 --worktree --continue -- --verbose",
+        "2",
+        "--name laptop --continue --spawn worktree --capacity 4 --verbose",
+        _RC_DEFAULTS,
+    ),
+    # An option that is not ours is claude's, with the arguments after it.
+    # Our own options are still read behind one, and are never abbreviated.
+    ("2 --bogus", "2", "--bogus", _RC_DEFAULTS),
+    ("2 --spawn worktree", "2", "--spawn worktree", _RC_DEFAULTS),
+    ("2 --spawn worktree --require-session", "2", "--spawn worktree", (True, None, True)),
+    ("2 --spawn worktree --debug", "2", "--spawn worktree", _RC_DEFAULTS),
+    ("2 --deb", "2", "--deb", _RC_DEFAULTS),
+    ("2 -d", "2", "-d", _RC_DEFAULTS),
+    # After the first `--` nothing is ours.
+    ("2 -- --name foo --spawn worktree", "2", "--name foo --spawn worktree", _RC_DEFAULTS),
+    ("2 -- --no-share --debug", "2", "--no-share --debug", _RC_DEFAULTS),
+    ("2 -- --name a -- b", "2", "--name a -- b", _RC_DEFAULTS),
+]
+
+
+class TestRcCommand:
+    """`cswap rc` / `cswap remote-control`: `cswap run` with `remote-control`
+    in front of the forwarded arguments, plus the shortcuts."""
+
+    _dispatch = TestRunCommand._dispatch
+
+    @pytest.fixture(autouse=True)
+    def _backup_dir(self, tmp_path):
+        self.backup_dir = tmp_path
+
+    @pytest.mark.parametrize("verb", _RC_VERBS)
+    @pytest.mark.parametrize(("typed", "account", "forwarded", "options"), _RC_LAUNCHES)
+    def test_launch(self, verb, typed, account, forwarded, options):
+        calls = self._dispatch([verb, *typed.split()])
+        assert (
+            "run", account, ["remote-control", *forwarded.split()], *options,
+        ) in calls
+
+    @pytest.mark.parametrize(
+        ("typed", "debug"),
+        [
+            ("2 --debug", True),
+            ("2 --spawn worktree --debug", True),
+            ("2 --deb", False),
+            ("2 -- --debug", False),
+        ],
+    )
+    def test_debug_is_ours_in_front_of_the_separator(self, typed, debug):
+        with patch("claude_swap.session.SessionManager", MagicMock()), \
+             patch("claude_swap.cli.ClaudeAccountSwitcher") as switcher_cls, \
+             patch("os.geteuid", return_value=1000, create=True), \
+             patch.object(sys, "argv", ["claude-swap", "rc", *typed.split()]):
+            cli.main()
+        switcher_cls.assert_called_once_with(debug=debug)
+
+    @pytest.mark.parametrize(
+        ("typed", "message"),
+        [
+            ("2 laptop -n desk", "the name is given twice"),
+            ("2 my laptop", "unexpected argument: laptop"),
+            # `--debug` is ours and takes no value. Claude's goes after `--`.
+            ("2 --debug=api", "--debug"),
+        ],
+    )
+    def test_usage_errors(self, typed, message, capsys):
+        with patch.object(sys, "argv", ["claude-swap", "rc", *typed.split()]):
+            with pytest.raises(SystemExit) as excinfo:
+                cli.main()
+        assert excinfo.value.code == 2
+        assert message in capsys.readouterr().err
+
+    @pytest.mark.parametrize("verb", _RC_VERBS)
+    def test_help(self, verb, capsys):
+        with patch.object(sys, "argv", ["claude-swap", verb, "--help"]):
+            with pytest.raises(SystemExit) as excinfo:
+                cli.main()
+        assert excinfo.value.code == 0
+        captured = capsys.readouterr()
+        assert captured.err == ""
+        assert f"usage: claude-swap {verb} [NUM|EMAIL] [NAME] " in captured.out
+        for option in ("--name NAME", "--continue", "--worktree", "--require-session"):
+            assert option in captured.out
+
+    def test_main_help_mentions_rc(self):
+        result = subprocess.run(
+            [sys.executable, "-m", "claude_swap", "--help"],
+            capture_output=True,
+            text=True,
+            env=_subprocess_env(),
+        )
+        assert "rc <num|email> [name]" in result.stdout
+
+
+class TestRcAutoResolve:
+    """`cswap rc` with no account resolves the cwd's mapping as `run` does."""
+
+    _fake_manager = TestRunAutoResolve._fake_manager
+    _fake_switcher = TestRunAutoResolve._fake_switcher
+    _ACCOUNTS = {
+        "accounts": {"2": {"email": "work@co.com", "organizationUuid": "",
+                            "organizationName": ""}},
+        "sequence": [2],
+    }
+
+    def _main(self, typed, tmp_path, monkeypatch, *, mapped, seq):
+        """Run `cswap rc <typed>` in a directory and return the recorded calls."""
+        from claude_swap.mappings import MappingStore
+
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        backup = tmp_path / "backup"
+        backup.mkdir()
+        if mapped:
+            MappingStore(backup).set(repo, "work@co.com", "")
+        monkeypatch.chdir(repo)
+        calls = []
+        with patch("claude_swap.session.SessionManager", self._fake_manager(calls)), \
+             patch("claude_swap.cli.ClaudeAccountSwitcher",
+                   return_value=self._fake_switcher(backup, seq)), \
+             patch("os.geteuid", return_value=1000, create=True), \
+             patch.object(sys, "argv", ["claude-swap", "rc", *typed.split()]):
+            cli.main()
+        return calls
+
+    @pytest.mark.parametrize(
+        ("typed", "forwarded", "share_history"),
+        [
+            ("", "", None),
+            ("--no-share-history -- --name foo", "--name foo", False),
+            ("-n laptop", "--name laptop", None),
+            # The value of a claude option is not the account.
+            ("--spawn worktree", "--spawn worktree", None),
+        ],
+    )
+    def test_mapped_dir_runs_the_mapped_account(
+        self, typed, forwarded, share_history, tmp_path, monkeypatch
+    ):
+        calls = self._main(
+            typed, tmp_path, monkeypatch, mapped=True, seq=self._ACCOUNTS
+        )
+        assert (
+            "run", "2", ["remote-control", *forwarded.split()], True, share_history,
+        ) in calls
+
+    @pytest.mark.parametrize(
+        ("mapped", "notice"),
+        [(False, "No account mapped"), (True, "no longer exists")],
+    )
+    def test_no_account_falls_back_to_plain_claude(
+        self, mapped, notice, tmp_path, monkeypatch, capsys
+    ):
+        calls = self._main(
+            "-n foo", tmp_path, monkeypatch, mapped=mapped,
+            seq={"accounts": {}, "sequence": []},
+        )
+        assert calls == [("exec_default", ["remote-control", "--name", "foo"])]
+        captured = capsys.readouterr()
+        assert captured.out == ""
+        assert notice in captured.err
+
+
+# Stands in for claude: its argv on stdout, the selected profile on stderr.
+_FAKE_CLAUDE = """#!/bin/sh
+printf '%s\\n' "$@"
+echo "profile=${CLAUDE_CONFIG_DIR-none}" >&2
+"""
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32", reason="the stand-in claude is a shell script"
+)
+class TestRcLaunchesClaude:
+    """The real entry point, in a subprocess, launching a stand-in claude.
+
+    The home is empty, so no account and no mapping exists and the launch
+    takes the unmapped path: plain claude with the inherited environment.
+    """
+
+    @pytest.mark.parametrize(
+        ("typed", "claude_argv"),
+        [
+            ("rc -- --name probe", "remote-control --name probe"),
+            ("remote-control -- --name probe", "remote-control --name probe"),
+            ("run -- remote-control --name probe", "remote-control --name probe"),
+            (
+                "rc -n probe -w --capacity 4",
+                "remote-control --name probe --spawn worktree --capacity 4",
+            ),
+        ],
+    )
+    def test_claude_receives(self, typed, claude_argv, tmp_path):
+        from claude_swap.session import AUTH_OVERRIDE_ENV_VARS
+
+        if os.geteuid() == 0:
+            pytest.skip("cswap refuses to launch as root outside a container")
+        for name in ("bin", "home", "cwd"):
+            (tmp_path / name).mkdir()
+        fake = tmp_path / "bin" / "claude"
+        fake.write_text(_FAKE_CLAUDE)
+        fake.chmod(0o755)
+        env = _subprocess_env(HOME=str(tmp_path / "home"))
+        # Nothing may point cswap, or the claude it launches, at a credential
+        # outside the empty home.
+        for var in (*AUTH_OVERRIDE_ENV_VARS, "CLAUDE_SECURESTORAGE_CONFIG_DIR"):
+            env.pop(var, None)
+        # The stand-in's directory alone: an installed claude is out of reach.
+        env["PATH"] = str(tmp_path / "bin")
+        result = subprocess.run(
+            [sys.executable, "-m", "claude_swap", *typed.split()],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",  # the unmapped-directory notice is not ASCII
+            env=env,
+            cwd=tmp_path / "cwd",
+            timeout=60,
+        )
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.splitlines() == claude_argv.split()
+        assert "No account mapped" in result.stderr
+        assert "profile=none" in result.stderr
 
 
 class TestDisableEnableDispatch:

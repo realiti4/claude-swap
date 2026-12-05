@@ -1,14 +1,13 @@
-"""Shared render widgets: usage bars, account cards, and the accounts panel.
+"""Shared render widgets: usage bar rows, account cards, and the accounts panel.
 
-``bar_cells``/``usage_bar`` are custom renderers rather than Textual's
-``ProgressBar`` because the design needs three things the stock widget
-doesn't do: a severity color ramp, an optional threshold tick mark (the
-auto-switch trigger line), and stale-measurement dimming.
+The bar glyphs themselves come from ``claude_swap.usage_bars``, which the
+plain CLI draws its bars with too.
 """
 
 from __future__ import annotations
 
 import time
+from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Callable
 
 from rich.cells import cell_len
@@ -23,50 +22,10 @@ from claude_swap.printer import format_age
 from claude_swap.switcher import ERROR_NOTES
 from claude_swap.usage_store import STALE_OK_S
 from claude_swap.tui import data
-from claude_swap.tui.theme import Palette
+from claude_swap.usage_bars import BAR_MAX, BAR_MIN, Palette, bar_cells, switch_line
 
 if TYPE_CHECKING:
     from claude_swap.tui.app import CswapApp
-
-_BAR_FILLED = "━"
-_BAR_HALF = "╸"
-_BAR_EMPTY = "─"
-_BAR_TICK = "┃"
-
-
-def bar_cells(
-    pct: float | None,
-    width: int,
-    *,
-    stale: bool = False,
-    threshold: float | None = None,
-    palette: Palette = Palette.DARK,
-) -> Text:
-    """Just the bar glyphs: severity-colored fill, track, optional tick."""
-    text = Text()
-    if pct is None:
-        text.append(_BAR_EMPTY * width, style=palette.track)
-        return text
-    frac = min(max(pct, 0.0), 100.0) / 100.0
-    cells = frac * width
-    full = int(cells)
-    half = (cells - full) >= 0.5 and full < width
-    tick_at: int | None = None
-    if threshold is not None:
-        tick_at = min(width - 1, max(0, round(threshold / 100.0 * width)))
-    color = palette.severity(pct)
-    fill_style = f"{color} dim" if stale else color
-    for i in range(width):
-        if tick_at is not None and i == tick_at:
-            text.append(_BAR_TICK, style=palette.sev_warn)
-        elif i < full:
-            text.append(_BAR_FILLED, style=fill_style)
-        elif i == full and half:
-            text.append(_BAR_HALF, style=fill_style)
-        else:
-            text.append(_BAR_EMPTY, style=palette.track)
-    return text
-
 
 def usage_bar(
     label: str,
@@ -105,6 +64,20 @@ def _reset_parts(window: dict, now: float) -> tuple[str | None, str | None]:
     return reset, f"{reset} · {clock}" if clock else reset
 
 
+def _passed_reset_parts(window: dict, now: float) -> tuple[str, str]:
+    """``_reset_parts`` for a window whose reset has passed
+    (``oauth.window_reset_passed``): how long ago, then when.
+
+    ``("reset 3h 5m ago", "reset 3h 5m ago · Nov 26 03:42")``.
+    """
+    reset_utc = datetime.fromisoformat(window["resets_at"])
+    ago = f"reset {data.format_duration(now - reset_utc.timestamp())} ago"
+    clock = oauth.reset_clock_string(
+        reset_utc, datetime.fromtimestamp(now, tz=timezone.utc)
+    )
+    return ago, f"{ago} · {clock}"
+
+
 def _pace_suffix(window: dict, fetched_at: float | None) -> str:
     """"(ahead of pace)" when a weekly window is meaningfully ahead, else ""."""
     result = pace.compute_pace(window, fetched_at=fetched_at)
@@ -116,7 +89,10 @@ def usage_rows(
 ) -> list[tuple[str, float | None, str, str]]:
     """(label, pct, suffix, suffix_full) rows mirroring the CLI's
     ``_format_usage_lines``. ``pct`` is None for a 5h/7d window reported
-    without a figure; ``usage_bar`` draws that row as ``usage unknown``.
+    without a figure and for a 5h, 7d or per-model window whose reset has
+    passed (``oauth.window_reset_passed``), which then carries no marker and
+    says when it ended instead; ``usage_bar`` draws that row as ``usage
+    unknown``.
 
     ``suffix_full`` extends the reset countdown with the absolute clock time
     (``resets 2h 13m · 20:39``) for rows that have room; otherwise it equals
@@ -140,6 +116,9 @@ def usage_rows(
     for key, label in (("five_hour", FIVE_HOUR_LABEL), ("seven_day", "7d")):
         window = last_good.get(key)
         if window:
+            if oauth.window_reset_passed(window, now):
+                rows.append((label, None, *_passed_reset_parts(window, now)))
+                continue
             reset, reset_full = _reset_parts(window, now)
             suffix, suffix_full = reset or "", reset_full or ""
             if key == "seven_day":
@@ -155,6 +134,9 @@ def usage_rows(
                 suffix_full,
             ))
     for window in last_good.get("scoped") or []:
+        if oauth.window_reset_passed(window, now):
+            rows.append((window["name"], None, *_passed_reset_parts(window, now)))
+            continue
         pct = float(window["pct"])
         suffix, suffix_full = _reset_parts(window, now)
         suffix, suffix_full = suffix or "", suffix_full or ""
@@ -290,7 +272,9 @@ def account_card_text(
         text.append("\n    ")
         style = palette.muted if sentinel == USAGE_API_KEY else palette.sev_warn
         marker = "·" if sentinel == USAGE_API_KEY else "⚠"
-        text.append(f"{marker} {data.sentinel_label(sentinel)}", style=style)
+        text.append(
+            f"{marker} {data.sentinel_label(sentinel, acc.number)}", style=style
+        )
         # Same supplementary line `cswap list` prints: the last good
         # measurement behind the sentinel (API-key accounts have no quota to
         # have "seen").
@@ -315,7 +299,7 @@ def account_card_text(
 
     stale = acc.usage.age_s is not None and acc.usage.age_s > STALE_OK_S
     label_width = max(len(label) for label, _pct, _suffix, _full in rows)
-    bar_width = max(12, min(30, width - 42 - label_width))
+    bar_width = max(BAR_MIN, min(BAR_MAX, width - 42 - label_width))
     for label, pct, suffix, suffix_full in rows:
         # everything on a row except the suffix: indent, label, bar, " NNN%"
         # (or "  usage unknown" on a row without a figure), gap
@@ -324,11 +308,7 @@ def account_card_text(
         # spend row degrading doesn't cost the 5h/7d rows their clocks
         if suffix_full != suffix and row_overhead + len(suffix_full) <= width:
             suffix = suffix_full
-        row_line = (
-            weekly_threshold
-            if weekly_threshold is not None and label not in ("$$", FIVE_HOUR_LABEL)
-            else threshold
-        )
+        row_line = switch_line(label, threshold, weekly_threshold)
         text.append("\n    ")
         text.append(
             usage_bar(
@@ -396,7 +376,7 @@ def mini_account_text(
     sentinel = acc.usage.sentinel
     if sentinel is not None:
         style = palette.muted if sentinel == USAGE_API_KEY else palette.sev_warn
-        text.append(data.sentinel_label(sentinel), style=style)
+        text.append(data.sentinel_label(sentinel, acc.number), style=style)
         return _end_mini(text, acc, login, now, palette)
 
     last_good = acc.usage.last_good
@@ -409,8 +389,10 @@ def mini_account_text(
             continue
         if parts:
             text.append(" · ", style=palette.track)
-        if not isinstance(window.get("pct"), (int, float)):
-            # No figure: unknown, not 0%.
+        if not isinstance(
+            window.get("pct"), (int, float)
+        ) or oauth.window_reset_passed(window, now):
+            # No figure, or one for a window that has ended: unknown, not 0%.
             text.append(f"{label} ", style=palette.muted)
             text.append("?", style=palette.muted)
             parts += 1
@@ -431,7 +413,7 @@ def mini_account_text(
     maxed = [
         w["name"]
         for w in (last_good.get("scoped") or [] if isinstance(last_good, dict) else [])
-        if float(w["pct"]) >= 100
+        if float(w["pct"]) >= 100 and not oauth.window_reset_passed(w, now)
     ]
     if isinstance(last_good, dict) and isinstance(last_good.get("rejected"), dict):
         maxed.append("rejected")  # a refused setup-token probe
@@ -467,8 +449,8 @@ class AccountsPanel(Static):
         if not snap.accounts:
             return Text(
                 "No managed accounts yet.\n"
-                "Use the menu below: Add account — from your current "
-                "Claude Code login, or from a setup-token / API key.",
+                "Use the menu below: Add account — sign in to one, save your "
+                "current Claude Code login, or use a setup-token / API key.",
                 style=palette.muted,
             )
         now = time.time()
