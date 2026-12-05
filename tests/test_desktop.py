@@ -9,9 +9,11 @@ whatever the host is.
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 import sys
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
@@ -402,18 +404,50 @@ class TestFolderFacts:
         pass for an empty one."""
         root = desktop.desktop_root(tmp_path)
         root.mkdir()
-        listing = Path.iterdir
+        scan, is_dir = os.scandir, Path.is_dir
 
-        def iterdir(self):
-            if self == root:
+        def scandir(path):
+            if Path(path) == root:
                 raise PermissionError("no access")
-            return listing(self)
+            return scan(path)
 
-        monkeypatch.setattr(Path, "iterdir", iterdir)
+        # What Path.is_dir answers on an error in Python 3.14.
+        monkeypatch.setattr(
+            Path, "is_dir", lambda self, **kw: self != root and is_dir(self, **kw)
+        )
+        monkeypatch.setattr(desktop.os, "scandir", scandir)
         with pytest.raises(desktop.DesktopError, match="no access"):
             desktop.open_folders(tmp_path)
         with pytest.raises(desktop.DesktopError, match="Could not list"):
             desktop.ensure_none_open(tmp_path)
+
+    def test_a_folder_whose_kind_cannot_be_read_is_not_passed_over(
+        self, mac: FakeMac, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        class Entry:
+            name = "one_x.co-0a1b2c3d"
+
+            def is_dir(self):
+                raise PermissionError("no access")
+
+        @contextmanager
+        def scandir(path):
+            yield [Entry()]
+
+        monkeypatch.setattr(desktop.os, "scandir", scandir)
+        with pytest.raises(desktop.DesktopError, match="no access"):
+            desktop.open_folders(tmp_path)
+
+    def test_no_folders_means_no_window_without_a_look_at_what_runs(
+        self, mac: FakeMac, tmp_path: Path
+    ):
+        """A purge with no desktop folder does not need the process list."""
+        mac.rows = None
+        desktop.ensure_none_open(tmp_path)
+        desktop.desktop_root(tmp_path).mkdir()
+        (desktop.desktop_root(tmp_path) / ".DS_Store").write_text("")
+        assert desktop.open_folders(tmp_path) == set()
+        desktop.ensure_none_open(tmp_path)
 
 
 class TestRemoveProfile:

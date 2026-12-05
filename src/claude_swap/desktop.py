@@ -352,20 +352,28 @@ def _not_on_folder_hint() -> str:
 def open_folders(backup_dir: Path) -> set[str] | None:
     """Names of the folders under the desktop root that a window is running
     on; None when that cannot be told. Raises when the root is there and
-    cannot be listed: that is not "no window"."""
-    look = _look()
-    if look is None:
-        return None
+    cannot be read: that is not "no window".
+
+    The folders are read with ``os.scandir``, whose entries raise on an
+    error. ``Path.is_dir`` answers False on one (read in Python 3.14.3),
+    which would pass a folder over.
+    """
     root = desktop_root(backup_dir)
     try:
-        names = [p.name for p in root.iterdir() if p.is_dir()]
-    except FileNotFoundError:
+        with os.scandir(root) as entries:
+            names = [entry.name for entry in entries if entry.is_dir()]
+    except (FileNotFoundError, NotADirectoryError):
         return set()
     except OSError as e:
         raise DesktopError(
             f"Could not list the folders in {root}, so cswap cannot tell "
             f"whether a Claude Desktop window is using one of them: {e}"
         ) from e
+    if not names:
+        return set()
+    look = _look()
+    if look is None:
+        return None
     found = {name: look(root / name) for name in names}
     if None in found.values():
         return None
@@ -688,9 +696,9 @@ def remove_profile(profile: Path) -> bool:
 def ensure_none_open(backup_dir: Path) -> None:
     """Raise unless it is certain that no window runs on any folder under
     the desktop root."""
-    root = desktop_root(backup_dir)
-    if not supported() or not root.is_dir():
+    if not supported():
         return
+    root = desktop_root(backup_dir)
     open_now = open_folders(backup_dir)
     if open_now is None:
         raise DesktopError(
