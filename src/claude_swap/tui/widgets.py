@@ -107,7 +107,7 @@ def usage_rows(
         return []
     rows: list[tuple[str, float | None, str, str]] = []
     spend = last_good.get("spend")
-    if spend:
+    if spend and spend.get("limit") is not None:
         amounts = f"${spend['used']:,.2f} / ${spend['limit']:,.2f}"
         reset, reset_full = _reset_parts(spend, now)
         suffix = f"{reset}  {amounts}" if reset else amounts

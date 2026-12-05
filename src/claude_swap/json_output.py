@@ -130,6 +130,8 @@ def usage_to_json(usage: dict, fetched_at: float | None = None) -> dict:
             "limit": spend["limit"],
             "pct": spend["pct"],
             "currency": spend["currency"],
+            "enabled": spend.get("enabled", True),
+            "disabledReason": spend.get("disabled_reason"),
         }
         if "resets_at" in spend:
             spend_out["resetsAt"] = spend["resets_at"]
@@ -216,11 +218,29 @@ def usage_from_json(usage: object) -> dict:
         )
     if "spend" in usage:
         spend = usage["spend"]
-        out_spend = _window_from_json(spend, "spend")
-        for key in ("used", "limit"):
-            if not _is_number(spend.get(key)):
-                raise ValueError(f"spend.{key} must be a number")
-            out_spend[key] = float(spend[key])
+        # No cap: ``limit`` and ``pct`` are both null (pay-as-you-go, or an
+        # entry that says why extra usage is off).
+        uncapped = isinstance(spend, dict) and "limit" in spend and spend["limit"] is None
+        out_spend = _window_from_json(spend, "spend", nullable=uncapped)
+        if not _is_number(spend.get("used")):
+            raise ValueError("spend.used must be a number")
+        out_spend["used"] = float(spend["used"])
+        if uncapped:
+            if out_spend["pct"] is not None:
+                raise ValueError("spend.pct must be null when spend.limit is null")
+            out_spend["limit"] = None
+        elif _is_number(spend.get("limit")):
+            out_spend["limit"] = float(spend["limit"])
+        else:
+            raise ValueError("spend.limit must be a number")
+        if spend.get("enabled", True) is False:
+            reason = spend.get("disabledReason")
+            if not isinstance(reason, str):
+                raise ValueError("spend.disabledReason must be a string when disabled")
+            out_spend["enabled"] = False
+            out_spend["disabled_reason"] = reason
+        elif spend.get("enabled", True) is not True:
+            raise ValueError("spend.enabled must be a boolean")
         if not isinstance(spend.get("currency"), str):
             raise ValueError("spend.currency must be a string")
         out_spend["currency"] = spend["currency"]

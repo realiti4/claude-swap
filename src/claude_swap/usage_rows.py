@@ -81,7 +81,7 @@ def build_usage_rows(usage: dict, fetched_at: float | None = None) -> list[Usage
     now = time.time()
     rows: list[UsageRow] = []
     spend = usage.get("spend")
-    if spend:
+    if spend and spend.get("limit") is not None:
         rows.append(
             UsageRow(
                 label="$$",
