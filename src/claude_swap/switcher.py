@@ -5507,11 +5507,18 @@ class ClaudeAccountSwitcher:
         # Check before the confirmation prompt (better UX); the chokepoint in
         # _delete_account_files re-checks as a safety net for all paths.
         self._ensure_no_live_session(account_num, email, "--remove-account")
+        from claude_swap import desktop
+
+        desktop_dir = self._desktop_dir(account_info)
+        desktop.ensure_closed(desktop_dir)
 
         if str(active_account) == account_num:
             warning(f"Warning: Account-{account_num} ({email}) is currently active")
 
         if not assume_yes:
+            note = self.desktop_removal_note(account_num)
+            if note:
+                print(note)
             confirm = input(
                 f"Are you sure you want to permanently remove "
                 f"Account-{account_num} ({email})? [y/N] "
@@ -5519,6 +5526,16 @@ class ClaudeAccountSwitcher:
             if confirm.lower() != "y":
                 print(dimmed("Cancelled"))
                 return
+
+        # The desktop folder goes first: a window opened since the check
+        # above stops the removal here, before anything else is deleted.
+        try:
+            desktop.remove_profile(desktop_dir)
+        except OSError as e:
+            raise desktop.DesktopError(
+                f"Could not delete {desktop_dir}: {e}. "
+                f"Account-{account_num} was not removed."
+            ) from e
 
         # Remove backup files
         self._delete_account_files(account_num, email)
@@ -5533,6 +5550,102 @@ class ClaudeAccountSwitcher:
         print(f"{accent('Removed')} Account-{account_num} ({email})")
 
         self._prune_mappings(email, account_info.get("organizationUuid", ""))
+
+    def _desktop_dir(self, account: dict) -> Path:
+        """The data folder of this account's Claude Desktop window
+        (``desktop.py``), whether or not one was ever opened."""
+        from claude_swap import desktop
+
+        return desktop.profile_dir(
+            self.backup_dir,
+            account.get("email", ""),
+            account.get("organizationUuid", "") or "",
+        )
+
+    def desktop_removal_note(self, account_num: str) -> str | None:
+        """The sentence a confirmation shows before an account is removed,
+        when the account has a Claude Desktop folder that goes with it."""
+        from claude_swap import desktop
+
+        data = self._get_sequence_data() or {}
+        account = data.get("accounts", {}).get(str(account_num))
+        if not account:
+            return None
+        folder = self._desktop_dir(account)
+        if not folder.exists():
+            return None
+        size_mb = desktop.folder_size(folder) / 1_000_000
+        return (
+            f"Its Claude Desktop folder ({size_mb:.0f} MB) is deleted too: "
+            "that window's sign-in and its list of conversations."
+        )
+
+    def desktop_last_account(self, account_num: str) -> str | None:
+        """Who the app's own record says was signed in last in this
+        account's desktop window, when that is someone else: the slot number
+        of another managed account, or ``"other"`` for an account that is no
+        slot's. None when it was this account, or nothing says.
+        """
+        from claude_swap import desktop
+
+        accounts = (self._get_sequence_data() or {}).get("accounts", {})
+        account = accounts.get(str(account_num), {})
+        own_uuid = (account.get("uuid") or "").strip()
+        seen = desktop.last_account_uuid(self._desktop_dir(account))
+        if not seen or not own_uuid or seen == own_uuid:
+            return None
+        return next(
+            (
+                num for num, other in accounts.items()
+                if (other.get("uuid") or "").strip() == seen
+            ),
+            "other",
+        )
+
+    def desktop_windows(self) -> tuple[list[dict], list[str]]:
+        """What ``cswap desktop`` lists: one row per account, in slot order,
+        and the names of folders under the desktop root that are no
+        account's.
+
+        A row holds ``number``, ``email``, ``folder``, ``used`` (a window
+        ever ran on it), ``open`` (None when the process list cannot be
+        read), ``size`` in bytes, and ``last_account``
+        (:meth:`desktop_last_account`).
+        """
+        from claude_swap import desktop
+
+        data = self._get_sequence_data_migrated() or {}
+        accounts = data.get("accounts", {})
+        open_now = (
+            desktop.open_folders(self.backup_dir) if desktop.supported() else set()
+        )
+        rows: list[dict] = []
+        owned: set[str] = set()
+        for num in data.get("sequence", []):
+            account = accounts.get(str(num), {})
+            folder = self._desktop_dir(account)
+            owned.add(folder.name)
+            used = desktop.has_profile(folder)
+            rows.append({
+                "number": str(num),
+                "email": account.get("email", ""),
+                "folder": folder,
+                "used": used,
+                "open": None if open_now is None else folder.name in open_now,
+                "size": desktop.folder_size(folder) if used else 0,
+                "last_account": (
+                    self.desktop_last_account(str(num)) if used else None
+                ),
+            })
+        root = desktop.desktop_root(self.backup_dir)
+        try:
+            strays = sorted(
+                d.name for d in root.iterdir()
+                if d.is_dir() and d.name not in owned
+            )
+        except OSError:
+            strays = []
+        return rows, strays
 
     def _build_accounts_info(self) -> list[tuple[int, str, str, str, bool, str, str]]:
         """Build per-account (num, email, org_name, org_uuid, is_active, creds, alias).
@@ -9669,6 +9782,16 @@ class ClaudeAccountSwitcher:
                 "them, then retry --purge."
             )
 
+        # The same for Claude Desktop windows opened with `cswap desktop`:
+        # their data folders sit in the backup directory.
+        from claude_swap import desktop
+
+        desktop.ensure_none_open(self.backup_dir)
+        desktop_root = desktop.desktop_root(self.backup_dir)
+        desktop_dirs = sorted(
+            d.name for d in desktop_root.iterdir() if d.is_dir()
+        ) if desktop_root.is_dir() else []
+
         warning("This will remove ALL claude-swap data from your system:")
         print(f"  - Backup directory: {self.backup_dir}")
         if legacy_distinct and legacy.exists():
@@ -9679,6 +9802,11 @@ class ClaudeAccountSwitcher:
             print("  - All stored account credential files")
         if session_dirs:
             print("  - All session profiles and their Keychain entries")
+        if desktop_dirs:
+            print(
+                "  - Claude Desktop folders (each window's sign-in and its "
+                f"list of conversations): {', '.join(desktop_dirs)}"
+            )
         # The quarantine tree sits inside the backup dir, so rmtree below takes
         # it with everything else. Every file in it is the losing half of a
         # transcript collision that history migration deliberately refused to
@@ -9713,6 +9841,10 @@ class ClaudeAccountSwitcher:
         if confirm.lower() != "y":
             print(dimmed("Cancelled"))
             return
+
+        # Again, before anything is deleted: a window may have been opened
+        # while the question waited.
+        desktop.ensure_none_open(self.backup_dir)
 
         removed_items = []
 
