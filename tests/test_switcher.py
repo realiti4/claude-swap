@@ -750,6 +750,19 @@ class TestActiveSlotFromLogin:
         assert s.current_account_number() == "2"
         assert ("uuid-2" in s._read_credentials()) is not slot_2_stores_it
 
+    def test_stamped_ids_stay_when_another_slots_backup_would_outvote_them(
+        self, temp_home, sample_sequence_data
+    ):
+        """The ids and the config both name slot 1 while only slot 2's backup
+        holds the login: stripped, the backup would hand the login to slot 2."""
+        s = self._switcher(
+            sample_sequence_data, self._login("rt-2", "uuid-1"),
+            backups={"2": self._login("rt-2")},
+        )
+        s._build_accounts_info()
+        assert s.current_account_number() == "1"
+        assert "uuid-1" in s._read_credentials()
+
     def test_login_replaced_before_the_lock_is_not_read_as_the_slots(
         self, temp_home, sample_sequence_data
     ):
