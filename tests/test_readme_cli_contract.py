@@ -44,7 +44,11 @@ VERBS = _readme_verbs()
 
 def _unrecognized(capsys, verb: str) -> set[str]:
     """The tokens argparse reports as unrecognized for ``cswap <verb> PROBE``."""
-    with patch.object(sys, "argv", ["cswap", verb, PROBE]):
+    # `rc` forwards what it does not know to claude, so the probe would reach
+    # the launch and exec it over the test worker: stop there, as a known verb.
+    with patch.object(sys, "argv", ["cswap", verb, PROBE]), patch.object(
+        cli, "_run_launch", side_effect=SystemExit(0)
+    ):
         with pytest.raises(SystemExit):
             cli.main()
     err = capsys.readouterr().err
