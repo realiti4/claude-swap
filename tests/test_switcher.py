@@ -375,6 +375,7 @@ class TestActiveSlotFromLogin:
         account_uuid: str | None = None,
         expires_at: int = 9_999_999_999_000,
         access: str | None = None,
+        stamp: int | None = None,
     ) -> str:
         blob: dict = {
             "accessToken": access or f"at-{refresh}",
@@ -383,6 +384,8 @@ class TestActiveSlotFromLogin:
         }
         if account_uuid is not None:
             blob["accountUuid"] = account_uuid
+        if stamp is not None:
+            blob["refreshTokenExpiresAt"] = stamp
         return json.dumps({"claudeAiOauth": blob})
 
     def _config(self, num: str) -> dict:
@@ -802,7 +805,7 @@ class TestActiveSlotFromLogin:
             s._store._read_unclaimed_credential(i)[0]
             for i in s._store._list_unclaimed_credentials()
         ] == [live]
-        # No reader adopts the row: it names no account for either slot.
+        # No reader adopts the row: unstamped, its lineage names no slot.
         with patch.object(s, "_slot_token_dead", return_value=True):
             assert not any(
                 s._adopt_stashed_login_for_slot(n, self._EMAILS[n]) for n in "12"
@@ -852,6 +855,122 @@ class TestActiveSlotFromLogin:
         ] == [live]
         assert caplog.text.count("preserved before it was replaced") == 1
         assert caplog.text.count("unclaimed credential(s) kept") == 1
+
+    # refreshTokenExpiresAt of slot 1's login and of slot 2's, a day apart.
+    _LINE_1 = 9_000_000_000_000
+    _LINE_2 = _LINE_1 - 86_400_000
+
+    @contextlib.contextmanager
+    def _usage_ok_posts_fail(self):
+        with patch(
+            "claude_swap.oauth.try_fetch_usage_for_account",
+            return_value=oauth.UsageOutcome({"five_hour": {"pct": 1}}),
+        ), patch(
+            "claude_swap.oauth.try_refresh_oauth_credentials",
+            return_value=oauth.RefreshOutcome(None, "http-500"),
+        ):
+            yield
+
+    def _stash_rows(self, s):
+        return [
+            (m["reason"], m["configSlot"], s._store._read_unclaimed_credential(i)[0])
+            for i, m in s._store._list_unclaimed_credentials().items()
+        ]
+
+    @pytest.mark.parametrize(
+        "prior", [("displaced-live-login", "1"), ("unowned-live-login", "2")]
+    )
+    def test_unowned_login_is_stashed_when_the_row_holding_it_is_not_its_own(
+        self, temp_home, sample_sequence_data, prior
+    ):
+        """Only an unowned-login row for the labelled slot outlives the sweep,
+        so only that one is a copy: a row of another reason or slot holding the
+        same bytes is dropped the next pass, and nothing would be left."""
+        s, live = self._idless_renewed_login(sample_sequence_data, 9_999_999_999_000)
+        s._store._write_unclaimed_credential(live, {
+            "reason": prior[0], "configSlot": prior[1],
+            "fingerprint": oauth.credential_fingerprint(live),
+        })
+        with self._usage_ok_posts_fail():
+            s._fetch_active_usage("1", self._EMAILS["1"], live)
+        assert ("unowned-live-login", "1", live) in self._stash_rows(s)
+
+    def test_spent_predecessor_of_the_labelled_slot_is_not_stashed(
+        self, temp_home, sample_sequence_data
+    ):
+        """The file backend's stale-generation restore: the live login lost its
+        ids and is an older generation of slot 1's own lineage, which slot 1's
+        backup (the later expiry, the same stamp) already moved past. Nothing
+        in it is unspent, so it is no row for the stash watch."""
+        live = self._login("rt-1-old", expires_at=1_000, stamp=self._LINE_1)
+        s = self._switcher(sample_sequence_data, live, backups={
+            "1": self._login("rt-1", stamp=self._LINE_1 + 300),
+            "2": self._login("rt-2", stamp=self._LINE_2),
+        })
+        with self._usage_ok_posts_fail():
+            s.usage_entries_by_account()
+        assert self._stash_rows(s) == []
+        assert '"rt-1"' in s._read_credentials()
+
+    def test_known_residual_another_accounts_login_inside_the_jitter_is_not_stashed(
+        self, temp_home, sample_sequence_data
+    ):
+        """Current behaviour, not a goal: slot 2's fresh login minted within the
+        5 s stamp jitter of slot 1's login, held by no backup, reads as slot 1's
+        spent predecessor. The restore then takes it from every store."""
+        live = self._login("rt-2-new", expires_at=1_000, stamp=self._LINE_1 + 4_000)
+        s = self._switcher(sample_sequence_data, live, backups={
+            "1": self._login("rt-1", stamp=self._LINE_1),
+            "2": self._login("rt-2", stamp=self._LINE_2),
+        })
+        with self._usage_ok_posts_fail():
+            s.usage_entries_by_account()
+        assert self._stash_rows(s) == []
+        assert not any(
+            "rt-2-new" in held
+            for held in (s._read_credentials(), self._backup(s, "1"), self._backup(s, "2"))
+        )
+
+    @pytest.mark.parametrize(
+        "live_stamp, live_expires_at, slot_1_stamp, adopted",
+        [
+            (_LINE_2 + 300, 1_000, _LINE_1, True),
+            (_LINE_2 + 8_000, 1_000, _LINE_1, False),
+            (_LINE_2 + 300, 400, _LINE_1, False),
+            (_LINE_2 + 300, 1_000, _LINE_2 + 100, False),
+        ],
+        ids=["slots-own-rotation", "other-lineage", "spent-predecessor", "stamp-shared"],
+    )
+    def test_unowned_login_row_returns_to_the_slot_its_lineage_names(
+        self, temp_home, sample_sequence_data,
+        live_stamp, live_expires_at, slot_1_stamp, adopted,
+    ):
+        """T3698's loss shape end to end: slot 2's rotated login, no ids, held by
+        no backup, under a config naming slot 1. The label is not evidence, so
+        once slot 2's backup is dead the row goes to slot 2 when its stamp is
+        slot 2's lineage and the later generation, and to no other slot."""
+        live = self._login("rt-2-renewed", expires_at=live_expires_at, stamp=live_stamp)
+        slot_1 = self._login("rt-1", stamp=slot_1_stamp)
+        slot_2 = self._login("rt-2-older", expires_at=500, stamp=self._LINE_2)
+        s = self._switcher(
+            sample_sequence_data, live, backups={"1": slot_1, "2": slot_2}
+        )
+        with self._usage_ok_posts_fail():
+            s.usage_entries_by_account()
+        assert self._stash_rows(s) == [("unowned-live-login", "1", live)]
+        for n in "12":
+            for _ in range(2):
+                s._usage_store.record(
+                    {n: FetchRecord(error="invalid_grant")}, {n: (self._EMAILS[n], "")}
+                )
+            assert s._slot_token_dead(n, self._EMAILS[n], is_active=False)
+        with patch("claude_swap.oauth.try_refresh_oauth_credentials") as post:
+            assert not s._adopt_stashed_login_for_slot("1", self._EMAILS["1"])
+            assert s._adopt_stashed_login_for_slot("2", self._EMAILS["2"]) is adopted
+        post.assert_not_called()
+        assert self._backup(s, "1") == slot_1
+        assert self._backup(s, "2") == (live if adopted else slot_2)
+        assert bool(self._stash_rows(s)) is not adopted
 
     def test_login_replaced_before_the_lock_is_not_read_as_the_slots(
         self, temp_home, sample_sequence_data

@@ -7538,14 +7538,26 @@ class ClaudeAccountSwitcher:
                         # while no grant is spent: a stash that fails after the
                         # POST could leave the successor in no durable store.
                         # One row per login, or a live write that keeps
-                        # failing adds one a pass.
+                        # failing adds one a pass. Only this slot's own
+                        # unowned-login row counts (the sweep keeps that one),
+                        # and a spent predecessor (the backup is its later
+                        # generation) holds no grant to keep.
+                        # shortcut: two different logins minted within the 5 s
+                        # stamp jitter read as one lineage, upgrade if a
+                        # recorded consume ledger exists.
                         try:
                             live_fp = oauth.credential_fingerprint(live)
                             if not any(
-                                oauth.credential_fingerprint(
+                                (row or {}).get("reason") == "unowned-live-login"
+                                and str(row.get("configSlot")) == account_num
+                                and oauth.credential_fingerprint(
                                     self._store._read_unclaimed_credential(i)[0]
                                 ) == live_fp
-                                for i in self._store._list_unclaimed_credentials()
+                                for i, row in
+                                self._store._list_unclaimed_credentials().items()
+                            ) and not self._unresolved_row_is_slots_own_rotation(
+                                account_num, live, backup,
+                                self._get_sequence_data(),
                             ):
                                 self._stash_live_credential(
                                     live, "unowned-live-login", account_num, None
@@ -9598,6 +9610,10 @@ class ClaudeAccountSwitcher:
         """
         if meta.get("reason") in ("foreign", "alien", "known-foreign"):
             return False
+        if meta.get("reason") == "unowned-live-login":
+            # Its liveOauthAccount is the config's label, not evidence of whose
+            # login this is; (b) and (d) decide.
+            return True
         live = meta.get("liveOauthAccount")
         if not isinstance(live, dict):
             return False
