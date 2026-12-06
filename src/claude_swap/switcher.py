@@ -8512,16 +8512,30 @@ class ClaudeAccountSwitcher:
         """Each slot's ``oauth.Availability``, judged as the usage-aware switch
         strategies judge it: on the decision-grade value
         (``UsageEntry.decision_value``) and the windows ``autoswitch.model``
-        names. A sentinel such as "token expired", or a reading too old to act
-        on, leaves the account unknown."""
-        models = self._poll_policy_inputs()[2]
+        names, except that under ``dynamic`` a model window binding every
+        account is not a blackout and is dropped, as the engine drops it. A
+        sentinel such as "token expired", or a reading too old to act on,
+        leaves the account unknown."""
+        threshold, weekly_threshold, models = self._poll_policy_inputs()
         now = self._usage_store.clock()
-        out: dict[str, oauth.Availability] = {}
-        for info in accounts_info:
-            value = entries[str(info[0])].decision_value()
-            usage = value if isinstance(value, dict) else None
-            out[str(info[0])] = oauth.account_availability(usage, now, models)
-        return out
+        values = {
+            str(info[0]): entries[str(info[0])].decision_value()
+            for info in accounts_info
+        }
+        if models and load_settings(self.backup_dir).strategy == "dynamic":
+            # Function-local: autoswitch imports this module at load.
+            from claude_swap.autoswitch import _model_window_binds_everywhere
+
+            if _model_window_binds_everywhere(
+                values, models, threshold, weekly_threshold
+            ):
+                models = ()
+        return {
+            slot: oauth.account_availability(
+                value if isinstance(value, dict) else None, now, models
+            )
+            for slot, value in values.items()
+        }
 
     def _build_list_payload(
         self,

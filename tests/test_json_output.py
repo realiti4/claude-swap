@@ -453,6 +453,41 @@ class TestListJsonUsableAt:
         assert row["usageStatus"] == "unavailable"
         assert "usableAt" not in row
 
+    @pytest.mark.parametrize(
+        ("strategy", "blocked"), [("dynamic", False), ("best", True)]
+    )
+    def test_a_model_window_binding_every_account_blocks_only_where_the_engine_agrees(
+        self, switcher, strategy, blocked
+    ):
+        """``dynamic`` drops the model set when the model window binds every
+        account while 5h/7d are open (#321), so the list must not read that as
+        a blackout; ``best`` never drops it, so the list keeps the block."""
+        from claude_swap.settings import set_setting
+        from claude_swap.usage_store import UsageEntry
+
+        set_setting(switcher.backup_dir, "autoswitch.strategy", strategy)
+        set_setting(switcher.backup_dir, "autoswitch.model", "Fable")
+        reset = _iso_in(5 * 3600)
+        entries = {
+            str(n): UsageEntry(
+                last_good={
+                    "five_hour": {"pct": 20.0, "resets_at": _iso_in(3600)},
+                    "seven_day": {"pct": 30.0, "resets_at": _iso_in(86400)},
+                    "scoped": [{"name": "Fable", "pct": 100.0, "resets_at": reset}],
+                },
+                fetched_at=time.time(),
+                age_s=0.0,
+            )
+            for n in (1, 2, 3, 4)
+        }
+        payload = self._payload(switcher, entries, usable_first=True)
+        assert [a["number"] for a in payload["accounts"]] == [1, 2, 3, 4]
+        for row in payload["accounts"]:
+            if blocked:
+                assert row["usableAt"] == reset
+            else:
+                assert "usableAt" not in row
+
 
 # --------------------------------------------------------------------------- #
 # --status --json
