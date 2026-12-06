@@ -55,7 +55,13 @@ from typing import ClassVar
 from claude_swap import oauth, poll_policy
 from claude_swap.exceptions import ClaudeSwitchError
 from claude_swap.json_output import SCHEMA_VERSION, USAGE_TOKEN_EXPIRED
-from claude_swap.lines import BindingWindow, binding_window, line_room, window_line
+from claude_swap.lines import (
+    BindingWindow,
+    binding_window,
+    has_line_room,
+    line_room,
+    window_line,
+)
 from claude_swap.locking import FileLock
 from claude_swap.models import AccountPolicy
 from claude_swap.poll_policy import (
@@ -2319,7 +2325,10 @@ class AutoSwitchEngine:
             room = self._room(usage.get(num), settings, thresholds[num])
             if room is None:
                 room = thresholds[num] - (100.0 - h)
-            if room <= 0 or room < settings.hysteresis_pct:
+            has_room = self._has_room(usage.get(num), settings, thresholds[num])
+            if has_room is None:
+                has_room = room >= settings.hysteresis_pct
+            if room <= 0 or not has_room:
                 continue
             binding = self._binding(usage.get(num), settings, thresholds[num])
             lh = binding.line_headroom if binding is not None else h
@@ -2470,6 +2479,9 @@ class AutoSwitchEngine:
             room = self._room(usage.get(num), settings, thresholds[num])
             if room is None:
                 room = thresholds[num] - (100.0 - h)
+            has_room = self._has_room(usage.get(num), settings, thresholds[num])
+            if has_room is None:
+                has_room = room >= settings.hysteresis_pct
             over = (
                 binding.over
                 if binding is not None
@@ -2516,7 +2528,7 @@ class AutoSwitchEngine:
                     # a target a few points short of its line while it crosses it
                     # and runs out (measured: 5h 85% under a 90 line, landed on,
                     # 92/93/99% held by cooldown, the session limit hit at 100%).
-                    if trigger == "consume-first" and room < settings.hysteresis_pct:
+                    if trigger == "consume-first" and not has_room:
                         continue
                 elif active_headroom is not None:
                     # best: the candidate must beat the active account by the
@@ -2546,7 +2558,7 @@ class AutoSwitchEngine:
                 # (proactive) move first prefers targets with the hysteresis
                 # margin of room: one a few points under its line would need
                 # leaving again within the cooldown it is about to start.
-                tight = trigger == "proactive" and room < settings.hysteresis_pct
+                tight = trigger == "proactive" and not has_room
                 key = (tight, reset_ts if reset_ts is not None else float("inf"), -lh)
             else:
                 key = (-lh,)
@@ -2561,7 +2573,7 @@ class AutoSwitchEngine:
                     # best's key is already headroom; a room bar on top would
                     # let a tenth of a point of room outrank points of headroom.
                     key = (over, *key)
-                elif not over and room >= settings.hysteresis_pct:
+                elif not over and has_room:
                     # Room to spare, the hysteresis margin under every line:
                     # safe to spend the soonest weekly reset first.
                     key = (0, *key)
@@ -2863,6 +2875,22 @@ class AutoSwitchEngine:
             ),
             line,
             settings.weekly_threshold,
+        )
+
+    def _has_room(
+        self, value: dict | str | None, settings: AutoSwitchSettings, line: float
+    ) -> bool | None:
+        """Whether every window sits at least its configured room margin under
+        its switch line (see ``lines.has_line_room``), or None when no window
+        is reported."""
+        return has_line_room(
+            oauth.relevant_windows(
+                value if isinstance(value, dict) else None, self._models
+            ),
+            line,
+            settings.hysteresis_pct,
+            settings.weekly_threshold,
+            settings.weekly_hysteresis_pct,
         )
 
     def _in_cooldown(self, state: dict) -> bool:
