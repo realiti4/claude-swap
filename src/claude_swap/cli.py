@@ -1886,6 +1886,7 @@ Aliases: ls=list  rm=remove  update=upgrade""",
   %(prog)s switch --strategy next-available # rotate, skipping rate-limited accounts
   %(prog)s switch user@example.com
   %(prog)s list --token-status
+  %(prog)s list --usable-first               # who can be used now, then who frees up next
   %(prog)s list --json
   %(prog)s import-usage usage.json --hold 600  # adopt another machine's list --json
   %(prog)s add --slot 3                      # add to a specific slot
@@ -1915,6 +1916,14 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
         "--token-status",
         action="store_true",
         help="Show source-labelled OAuth token diagnostics (use with 'list')",
+    )
+    parser.add_argument(
+        "--usable-first",
+        action="store_true",
+        help=(
+            "Order accounts by when they can be used: usable now first, then "
+            "those at a limit by when it resets (use with 'list')"
+        ),
     )
     parser.add_argument(
         "--json",
@@ -2231,6 +2240,9 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
     if args.token_status and not args.list:
         parser.error("--token-status can only be used with 'list'")
 
+    if args.usable_first and not args.list:
+        parser.error("--usable-first can only be used with 'list'")
+
     # Only the tui branch consults it, so anywhere else it parsed cleanly and
     # did nothing — `cswap watch --auto` opened the watch page in silence.
     if args.tui_auto and not args.tui:
@@ -2366,6 +2378,7 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
             payload = switcher.list_accounts(
                 show_token_status=args.token_status,
                 json_output=args.json,
+                usable_first=args.usable_first,
                 read_only=args.read_only,
             )
         elif args.switch:

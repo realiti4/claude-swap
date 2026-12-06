@@ -1,6 +1,6 @@
 [project]
 name = "claude-swap"
-version = "1.5.0b1"
+version = "1.6.0b1"
 description = "Multi-account switcher for Claude Code"
 readme = "README.md"
 requires-python = ">=3.12"
@@ -23,6 +23,7 @@ classifiers = [
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
     "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
     "Topic :: Utilities",
 ]
 
@@ -46,7 +47,13 @@ build-backend = "hatchling.build"
 packages = ["src/claude_swap"]
 
 [dependency-groups]
-dev = ["pytest>=8.0", "pytest-asyncio>=0.24", "pytest-xdist>=3.5"]
+# pytest stays below 9.2 until pytest-xdist releases its `--dist loadgroup` fix
+# (pytest-dev/pytest-xdist#1407). pytest 9.2.0 keeps a test's id in `Node._id`,
+# and pytest-xdist 3.8.0 marks a group by setting `item._nodeid`, which 9.2.0
+# no longer reads, so nothing is grouped and nothing fails: the real-Keychain
+# tests spread over the workers and race. Measured with both versions;
+# tests/test_real_keychain_grouping.py fails on that pair.
+dev = ["pytest>=8.0,<9.2", "pytest-asyncio>=0.24", "pytest-xdist>=3.5"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
