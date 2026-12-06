@@ -59,9 +59,13 @@ def _child_pytest(tmp_path, worker, *opts):
     (tmp_path / "home").mkdir()
     if worker:
         env["PYTEST_XDIST_WORKER"] = "gw0"
+    # The scratch rootdir has no ini file, so the loop scope pyproject sets is
+    # passed here: pytest-asyncio warns when it is unset, and `-W error` turns
+    # that warning into a startup failure.
     done = subprocess.run(
         [sys.executable, "-c", CHILD, "-q", "-p", "no:cacheprovider",
-         "-p", "tests.conftest", f"--rootdir={tmp_path}", str(tmp_path), *opts],
+         "-p", "tests.conftest", "-o", "asyncio_default_fixture_loop_scope=function",
+         f"--rootdir={tmp_path}", str(tmp_path), *opts],
         cwd=ROOT, env=env, capture_output=True, text=True,
     )
     return done.returncode, done.stdout.splitlines()[-1], done.stdout + done.stderr
