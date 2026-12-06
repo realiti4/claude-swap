@@ -452,14 +452,16 @@ def _ahead_of_pace() -> dict:
     }
 
 
-def _list_output(switcher, entries, monkeypatch, capsys, *, terminal: bool) -> str:
+def _list_output(
+    switcher, entries, monkeypatch, capsys, *, terminal: bool, usable_first: bool = False
+) -> str:
     monkeypatch.setattr(printer, "stdout_is_terminal", lambda: terminal)
     creds = json.dumps({"claudeAiOauth": {"accessToken": "sk-test"}})
     with patch.object(switcher, "_read_credentials", return_value=creds), \
          patch.object(switcher, "_read_account_credentials", return_value=creds), \
          patch.object(switcher, "_collect_usage_entries", return_value=entries), \
          patch("claude_swap.switcher.get_running_instances", return_value=([], [])):
-        switcher.list_accounts()
+        switcher.list_accounts(usable_first=usable_first)
     return capsys.readouterr().out
 
 
@@ -522,6 +524,135 @@ class TestNarrowWindow:
         rows = [line for line in out.splitlines() if BAR_TICK in line]
         assert len(rows) == 3
         assert all(len(line) <= 80 for line in rows)
+
+
+# ---------------------------------------------------------------------------
+# cswap list --usable-first
+# ---------------------------------------------------------------------------
+
+
+def _measured_entry(usage: dict, age_s: float = 0.0) -> UsageEntry:
+    return UsageEntry(last_good=usage, fetched_at=time.time() - age_s, age_s=age_s)
+
+
+def _usable_first_entries() -> dict[str, UsageEntry]:
+    """Slot 1 waits a day on its weekly limit (its 5h window resets sooner),
+    slot 2 is an API-key account with no reading, slot 3 waits 40 minutes on
+    its 5h limit, and slot 4 is usable."""
+    return {
+        "1": _measured_entry({
+            "five_hour": {"pct": 20.0, "resets_at": _iso_in(600)},
+            "seven_day": {"pct": 100.0, "resets_at": _iso_in(DAY + 1800)},
+        }),
+        "2": UsageEntry(sentinel=USAGE_API_KEY),
+        "3": _measured_entry({
+            "five_hour": {"pct": 100.0, "resets_at": _iso_in(40 * 60 + 30)},
+            "seven_day": {"pct": 60.0, "resets_at": _iso_in(4 * DAY)},
+        }),
+        "4": _measured_entry(_measured()),
+    }
+
+
+@pytest.fixture
+def four_accounts(temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict):
+    accounts = sample_sequence_data["accounts"]
+    accounts["1"]["email"] = "test@example.com"
+    for num in (3, 4):
+        accounts[str(num)] = {"email": f"account{num}@example.com", "uuid": f"uuid-{num}"}
+    sample_sequence_data["sequence"] = [1, 2, 3, 4]
+    switcher = ClaudeAccountSwitcher()
+    switcher._setup_directories()
+    switcher._write_json(switcher.sequence_file, sample_sequence_data)
+    return switcher
+
+
+def _emails(out: str) -> list[str]:
+    """The accounts in the order their headers print."""
+    return re.findall(r"(?m)^ +\d+:? +([\w.]+@example\.com)", _ESC.sub("", out))
+
+
+def _header_line(out: str, email: str) -> str:
+    return next(line for line in _ESC.sub("", out).splitlines() if email in line)
+
+
+class TestUsableFirst:
+    def test_without_the_flag_the_list_is_unchanged(self, four_accounts, capsys, monkeypatch):
+        out = _list_output(
+            four_accounts, _usable_first_entries(), monkeypatch, capsys, terminal=False
+        )
+        assert _emails(out) == [
+            "test@example.com", "account2@example.com",
+            "account3@example.com", "account4@example.com",
+        ]
+        assert "usable in" not in out
+
+    @pytest.mark.parametrize("terminal", [False, True])
+    def test_usable_now_first_then_soonest_usable_again_then_unknown(
+        self, four_accounts, capsys, monkeypatch, terminal
+    ):
+        printer._colors_enabled = False
+        out = _list_output(
+            four_accounts, _usable_first_entries(), monkeypatch, capsys,
+            terminal=terminal, usable_first=True,
+        )
+        if terminal:
+            assert BAR_FILLED in out
+        assert _emails(out) == [
+            "account4@example.com", "account3@example.com",
+            "test@example.com", "account2@example.com",
+        ]
+
+    @pytest.mark.parametrize("terminal", [False, True])
+    def test_an_account_at_its_limit_says_when_it_is_usable_again(
+        self, four_accounts, capsys, monkeypatch, terminal
+    ):
+        out = _list_output(
+            four_accounts, _usable_first_entries(), monkeypatch, capsys,
+            terminal=terminal, usable_first=True,
+        )
+        assert _header_line(out, "account3@example.com").endswith("· usable in 40m")
+        # The weekly limit decides, not the 5h window that resets in 10m.
+        assert _header_line(out, "test@example.com").endswith("· usable in 1d 0h")
+        assert "usable in" not in _header_line(out, "account4@example.com")
+        assert "usable in" not in _header_line(out, "account2@example.com")
+
+    def test_a_limit_that_reset_since_the_reading_no_longer_holds_the_account(
+        self, four_accounts, capsys, monkeypatch
+    ):
+        entries = _usable_first_entries()
+        entries["3"] = _measured_entry(
+            {
+                "five_hour": {"pct": 100.0, "resets_at": _iso_in(-30)},
+                "seven_day": {"pct": 60.0, "resets_at": _iso_in(4 * DAY)},
+            },
+            age_s=120,
+        )
+        out = _list_output(
+            four_accounts, entries, monkeypatch, capsys, terminal=False, usable_first=True
+        )
+        # Usable accounts keep their usual order.
+        assert _emails(out) == [
+            "account3@example.com", "account4@example.com",
+            "test@example.com", "account2@example.com",
+        ]
+        assert "usable in" not in _header_line(out, "account3@example.com")
+
+    def test_a_reading_too_old_to_act_on_sorts_with_the_unknown(
+        self, four_accounts, capsys, monkeypatch
+    ):
+        # The same judgement as list --json and switch --strategy next-available:
+        # an old 5% says nothing about the account now. Its figures still print.
+        entries = _usable_first_entries()
+        entries["4"] = _measured_entry(_measured(5.0, 10.0), age_s=2 * 3600)
+        out = _list_output(
+            four_accounts, entries, monkeypatch, capsys, terminal=False, usable_first=True
+        )
+        assert _emails(out) == [
+            "account3@example.com", "test@example.com",
+            "account2@example.com", "account4@example.com",
+        ]
+        assert "last read 2h ago" in out
+        assert "  5%" in out
 
 
 class TestInstanceAlignment:
