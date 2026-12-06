@@ -80,3 +80,34 @@ jobs:
         # that holds under either ordering.
         timeout-minutes: 15
         run: uv run pytest -o faulthandler_timeout=600
+
+  # The three jobs above test the oldest supported Python on each system. This
+  # one tests the newer ones on Linux, and the newest on macOS, where the
+  # Keychain, menu bar and Claude Desktop code runs.
+  test-newer-python:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, python: '3.13' }
+          - { os: ubuntu-latest, python: '3.14' }
+          - { os: ubuntu-latest, python: '3.15' }
+          - { os: macos-latest, python: '3.15' }
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v6
+        with:
+          python-version: ${{ matrix.python }}
+
+      - name: Install dependencies
+        run: uv sync --locked
+
+      - name: Run tests
+        # The faulthandler budget and timeout of macos-keychain, for the same
+        # reason; on Linux they cost nothing.
+        timeout-minutes: 15
+        run: uv run pytest -o faulthandler_timeout=600
