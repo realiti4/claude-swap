@@ -521,6 +521,81 @@ class TestProperLockfile:
         assert len(finished) == 2  # both still get the lock, one at a time
         assert most == 1
 
+    def test_delete_race_denial_on_mkdir_is_retried_not_raised(self, lock_dir, monkeypatch):
+        fake = _FailFirstCalls("mkdir", _delete_race_denial(), 2)
+        monkeypatch.setattr(claude_locks, "os", fake)
+        ran = False
+        with proper_lockfile(lock_dir, timeout=2.0):
+            ran = True
+        assert ran
+        assert fake.raised == 2
+        assert not lock_dir.exists()
+
+    def test_delete_race_denial_backs_off_once_per_denial(self, lock_dir, monkeypatch):
+        naps = []
+        real_nap = claude_locks._nap
+
+        def recording_nap(want, start, timeout):
+            naps.append(want)
+            real_nap(want, start, timeout)
+
+        monkeypatch.setattr(claude_locks, "_nap", recording_nap)
+        monkeypatch.setattr(claude_locks, "os", _FailFirstCalls("mkdir", _delete_race_denial(), 2))
+        with proper_lockfile(lock_dir, timeout=2.0):
+            pass
+        assert naps == [0.05, 0.05]
+
+    def test_persistent_delete_race_denial_raises_once_the_window_is_spent(self, lock_dir, monkeypatch):
+        monkeypatch.setattr(claude_locks, "_DELETE_RACE_RETRY_S", 0.0, raising=False)
+        fake = _FailFirstCalls("mkdir", _delete_race_denial(), 10**6)
+        monkeypatch.setattr(claude_locks, "os", fake)
+        with pytest.raises(PermissionError):
+            with proper_lockfile(lock_dir, timeout=2.0):
+                pytest.fail("lock acquired under a persistent denial")
+        assert fake.raised == 1
+
+    def test_other_permission_error_on_mkdir_raises_at_once(self, lock_dir, monkeypatch):
+        fake = _FailFirstCalls("mkdir", PermissionError(13, "Permission denied"), 10**6)
+        monkeypatch.setattr(claude_locks, "os", fake)
+        with pytest.raises(PermissionError):
+            with proper_lockfile(lock_dir, timeout=2.0):
+                pytest.fail("lock acquired under a permission error")
+        assert fake.raised == 1
+
+    def test_delete_race_window_restarts_after_another_outcome(self, lock_dir, monkeypatch):
+        """Two collisions more than the window apart, with a held-lock outcome in
+        between, are two separate races, not one run of denials."""
+        clock = _FakeClock()
+        monkeypatch.setattr(claude_locks, "time", clock)
+        fake = _ScriptedMkdir(["deny"] + ["exists"] * 20 + ["deny"], clock)
+        monkeypatch.setattr(claude_locks, "os", fake)
+        ran = False
+        with proper_lockfile(lock_dir, timeout=60.0):
+            ran = True
+        assert ran
+        assert fake.denied == 2
+        assert not lock_dir.exists()
+
+    def test_lasting_delete_race_denial_raises_at_the_shipped_window(self, lock_dir, monkeypatch):
+        """A denial that lasts raises once the shipped window has passed, not at
+        the lock budget. Bounds: 0.75 s window, back-off of 0.05 s per denial."""
+        clock = _FakeClock()
+        monkeypatch.setattr(claude_locks, "time", clock)
+        monkeypatch.setattr(claude_locks, "os", _ScriptedMkdir(["deny"] * 10**6, clock))
+        with pytest.raises(PermissionError):
+            with proper_lockfile(lock_dir, timeout=9.0):
+                pytest.fail("lock acquired under a lasting denial")
+        assert 0.75 <= clock.now <= 0.80 + 1e-9
+
+    def test_lasting_delete_race_denial_respects_the_lock_deadline(self, lock_dir, monkeypatch):
+        clock = _FakeClock()
+        monkeypatch.setattr(claude_locks, "time", clock)
+        monkeypatch.setattr(claude_locks, "os", _ScriptedMkdir(["deny"] * 10**6, clock))
+        with pytest.raises(PermissionError):
+            with proper_lockfile(lock_dir, timeout=0.3):
+                pytest.fail("lock acquired under a lasting denial")
+        assert clock.now <= 0.3 + 0.05 + 1e-9
+
     def test_takeover_leaves_no_takeover_dir(self, lock_dir):
         lock_dir.mkdir()
         past = time.time() - 30
@@ -634,6 +709,87 @@ class _ForcedTakeoverRace:
             if second:
                 self._retaken.wait(2)
         return os.rmdir(path, *args, **kwargs)
+
+
+class _FailFirstCalls:
+    """Stand-in for ``claude_locks.os``: the named function raises ``exc`` for
+    its first ``times`` calls, then behaves like ``os``. ``raised`` counts them."""
+
+    def __init__(self, name: str, exc: BaseException, times: int) -> None:
+        self._name = name
+        self._exc = exc
+        self._left = times
+        self.raised = 0
+
+    def __getattr__(self, attr):
+        real = getattr(os, attr)
+        if attr != self._name:
+            return real
+
+        def wrapper(*args, **kwargs):
+            if self._left > 0:
+                self._left -= 1
+                self.raised += 1
+                raise self._exc
+            return real(*args, **kwargs)
+
+        return wrapper
+
+
+def _delete_race_denial() -> PermissionError:
+    """The error Windows raises for a directory that is being deleted."""
+    e = PermissionError(13, "Access is denied")
+    e.winerror = 5
+    return e
+
+
+# Real time passes between mkdir calls; the fake clock moves the same way.
+_CALL_COST_S = 0.001
+
+
+class _ScriptedMkdir:
+    """Stand-in for ``claude_locks.os``: each mkdir call takes the next step of
+    ``script`` ('deny', 'exists' or 'ok'); once it runs out, mkdir is 'ok'."""
+
+    def __init__(self, script, clock):
+        self._script = list(script)
+        self._clock = clock
+        self.calls = 0
+        self.denied = 0
+
+    def __getattr__(self, attr):
+        real = getattr(os, attr)
+        if attr != "mkdir":
+            return real
+
+        def mkdir(path, *args, **kwargs):
+            self.calls += 1
+            self._clock.now += _CALL_COST_S
+            step = self._script.pop(0) if self._script else "ok"
+            if step == "deny":
+                self.denied += 1
+                raise _delete_race_denial()
+            if step == "exists":
+                raise FileExistsError(17, "File exists", str(path))
+            return real(path, *args, **kwargs)
+
+        return mkdir
+
+
+class _FakeClock:
+    """Stand-in for ``claude_locks.time``: sleep advances the clock, nothing waits."""
+
+    def __init__(self):
+        self.now = 0.0
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+    def time(self):
+        return time.time()
 
 
 class TestLockPaths:

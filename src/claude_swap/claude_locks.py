@@ -61,6 +61,12 @@ TOUCH_INTERVAL_S = 3.0
 DEFAULT_TIMEOUT_S = 9.0
 # A short back-off after an arm declines, so the retry loop cannot spin hot.
 _DECLINE_BACKOFF_S = 0.05
+# Windows answers WinError 5 to mkdir on a directory that is being deleted (see
+# proper_lockfile). fsutil.py retries the same condition for about 0.75 s; a
+# run of consecutive denials that outlasts this window is a real one and raises;
+# any other outcome of the loop starts the run over.
+_DELETE_RACE_WIN_ERROR = 5
+_DELETE_RACE_RETRY_S = 0.75
 # A stale-lock takeover is a stat followed by an rmdir, and two waiters that
 # both saw the same dead holder could each run it: the second rmdir then hit
 # the first waiter's fresh lock (#420). Takeovers are serialized through this
@@ -163,17 +169,36 @@ def proper_lockfile(
 
     Raises:
         ClaudeCodeLockTimeout: The lock stayed held past ``timeout``.
+        PermissionError: any permission error on the lock directory. A Windows
+            access denial (WinError 5) is retried for ``_DELETE_RACE_RETRY_S``
+            first; the rest raise at once.
     """
     if timeout is None:
         timeout = DEFAULT_TIMEOUT_S
     lock_dir.parent.mkdir(parents=True, exist_ok=True)
     start = time.monotonic()
+    denied_since: float | None = None
     while True:
         try:
             os.mkdir(lock_dir)
             break
         except FileExistsError:
-            pass
+            denied_since = None
+        except PermissionError as e:
+            # A Windows directory being deleted answers WinError 5 for a moment
+            # instead of FileExistsError. Retry that briefly; anything else, and
+            # a run of denials that outlasts the window, raises at once.
+            now = time.monotonic()
+            if denied_since is None:
+                denied_since = now
+            if (
+                getattr(e, "winerror", None) != _DELETE_RACE_WIN_ERROR
+                or now - denied_since >= _DELETE_RACE_RETRY_S
+                or now - start > timeout
+            ):
+                raise
+            _nap(_DECLINE_BACKOFF_S, start, timeout)
+            continue
         if time.monotonic() - start > timeout:
             raise ClaudeCodeLockTimeout(
                 f"Could not acquire {lock_dir.name} — Claude Code appears "
