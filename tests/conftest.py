@@ -23,7 +23,7 @@ from claude_swap import macos_keychain as _macos_keychain
 from claude_swap import paths as _paths
 
 
-class RealStoreWriteBlocked(Exception):
+class RealStoreWriteBlocked(BaseException):
     """A test process tried to write the REAL account store.
 
     Raised from a process-global ``sys.addaudithook`` — installed once,
@@ -44,15 +44,20 @@ class RealStoreWriteBlocked(Exception):
     ``a@example.com``/``b@example.com`` pair ``EngineHarness.seed`` (this
     repo, ``tests/test_autoswitch.py``) writes.
 
-    I-3 (round 9): deliberately NOT a ``PermissionError``/``OSError``
-    subclass. ``pathlib.Path.mkdir(parents=True, exist_ok=True)`` catches
-    ``OSError`` internally and swallows it when the target already exists —
-    so an ``OSError``-based refusal into an EXISTING protected directory
-    (``cache.write_cache``, ``_atomic_b64_write``, ``_update_global_config``
-    all call ``mkdir(exist_ok=True)``) fired but never reached the caller.
-    A plain ``Exception`` cannot be caught by any ``except OSError:`` in the
-    stdlib or this codebase, so the refusal can no longer be absorbed by
-    the very shape it is meant to guard.
+    Deliberately neither an ``OSError`` nor an ``Exception``: a
+    ``BaseException`` subclass, so that no handler can absorb the refusal.
+
+    * Not an ``OSError``: ``pathlib.Path.mkdir(parents=True, exist_ok=True)``
+      catches ``OSError`` internally and swallows it when the target already
+      exists, so an ``OSError`` refusal into an EXISTING protected directory
+      (``cache.write_cache``, ``_atomic_b64_write``, ``_update_global_config``
+      all call ``mkdir(exist_ok=True)``) never reached the caller. No
+      ``except OSError`` in the stdlib or this codebase catches it.
+    * Not an ``Exception``: src has many ``except Exception`` containments
+      (``check_for_update`` among them), each of which would hide a refusal
+      such as ``main()``'s write of ``<backup root>/cache``. A
+      ``BaseException`` passes them all with no src change; narrowing them is
+      refused (the consume paths' ``except Exception`` is their last defence).
     """
 
 
@@ -446,7 +451,9 @@ class _KeychainStore:
         self.data: dict[tuple[str, str], str] = {}
 
     # Mirrors the ``macos_keychain`` (security CLI) contract.
-    def get_password(self, service: str, account: str) -> str | None:
+    def get_password(
+        self, service: str, account: str, timeout: float | None = None
+    ) -> str | None:
         return self.data.get((service, account))
 
     def item_exists(self, service: str, account: str) -> bool:
@@ -457,6 +464,13 @@ class _KeychainStore:
 
     def delete_password(self, service: str, account: str) -> None:
         self.data.pop((service, account), None)  # absent = no-op (rc 44)
+
+
+def _iso_dir(factory, name):
+    # A numbered mktemp lists all of basetemp per call (cost grows per test); mkdtemp does not.
+    root = factory.getbasetemp() / "iso"
+    root.mkdir(exist_ok=True)
+    return Path(tempfile.mkdtemp(prefix=name, dir=root))
 
 
 @pytest.fixture(autouse=True)
@@ -491,13 +505,18 @@ def _isolate_real_home(request, tmp_path_factory, monkeypatch):
     # may be the very app drawing the menu bar while the suite runs.
     monkeypatch.setattr(
         "claude_swap.app_bundle.APPLICATIONS_DIR",
-        tmp_path_factory.mktemp("isolated_applications"),
+        _iso_dir(tmp_path_factory, "isolated_applications"),
+    )
+    # Frozen at import from the real backup root, so no $HOME redirect reaches it.
+    monkeypatch.setattr(
+        "claude_swap.update_check.CACHE_PATH",
+        _iso_dir(tmp_path_factory, "isolated_update_check") / "update_check.json",
     )
     if "temp_home" in request.fixturenames:
         return  # temp_home provides its own isolated home
     if "tmp_keychain" in request.fixturenames:
         return  # real-keychain integration tests need the real $HOME
-    safe_home = tmp_path_factory.mktemp("isolated_home")
+    safe_home = _iso_dir(tmp_path_factory, "isolated_home")
     (safe_home / ".claude").mkdir(parents=True, exist_ok=True)
     monkeypatch.setenv("HOME", str(safe_home))
     monkeypatch.setenv("USERPROFILE", str(safe_home))
@@ -555,6 +574,26 @@ def block_real_oauth_profile_fetch(request, monkeypatch):
         subscription, "fetch_plan", lambda token, *a, **k: subscription.PlanFetch()
     )
     yield
+
+
+@pytest.fixture(autouse=True)
+def block_real_desktop_start(monkeypatch):
+    """Safety net: no test may start the Claude Desktop app on Windows.
+
+    ``desktop._start`` picks the platform's way to start the app, so a test
+    that reaches it without a stand-in would open a real window on a Windows
+    host. A test of the start itself replaces ``_spawn_detached`` with its
+    own recorder. Yields the real function, for the test of it.
+    """
+    from claude_swap import desktop
+
+    real = desktop._spawn_detached
+
+    def refuse(argv, env):
+        raise AssertionError(f"a test tried to start a real program: {argv[0]}")
+
+    monkeypatch.setattr(desktop, "_spawn_detached", refuse)
+    yield real
 
 
 @pytest.fixture
@@ -833,6 +872,12 @@ def _deterministic_colour(monkeypatch):
     # was already happening. Drop either one now and its own test dies.
     monkeypatch.delenv("FORCE_COLOR", raising=False)
     monkeypatch.delenv("NO_COLOR", raising=False)
+    # Python 3.14's argparse colours its help through `_colorize.can_colorize`,
+    # which lets PYTHON_COLORS=1 force colour even on a captured stdout, ahead
+    # of NO_COLOR and FORCE_COLOR. Tests asserting on `--help` text then see
+    # escape codes inside the strings. `printer` never reads this variable, so
+    # it is not part of the detection tests above.
+    monkeypatch.delenv("PYTHON_COLORS", raising=False)
     monkeypatch.setattr("claude_swap.printer._colors_enabled", None)
     # The OTHER latched global in the same module. `tui/app.py` calls
     # `printer.set_theme("light")`, a plain assignment with nothing restoring

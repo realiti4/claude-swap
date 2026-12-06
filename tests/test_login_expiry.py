@@ -188,11 +188,24 @@ class TestCliList:
         assert len(lines) == 1
 
     def test_age_note_stays_on_the_last_usage_row(self):
+        # A reading waiting for its next scheduled poll.
         now = time.time()
-        entry = UsageEntry(last_good=_MEASURED, fetched_at=now - 3 * 3600, age_s=3 * 3600)
+        entry = UsageEntry(last_good=_MEASURED, fetched_at=now - 240, age_s=240)
         with_note = _usage_entry_lines(entry, now + DUE)
         assert "ago" in with_note[-2] and "7d:" in with_note[-2]
         assert "login:" in with_note[-1] and "ago" not in with_note[-1]
+
+    def test_a_headed_block_still_ends_with_the_login_row(self):
+        # A reading whose latest fetch failed carries its age above the rows.
+        now = time.time()
+        entry = UsageEntry(
+            last_good=_MEASURED, fetched_at=now - 3 * 3600, age_s=3 * 3600,
+            last_error="timeout", consecutive_failures=4,
+        )
+        head, *rows = _usage_entry_lines(entry, now + DUE)
+        assert head == "last read 3h ago (timeout)"
+        assert "7d:" in rows[-2] and "login:" in rows[-1]
+        assert not any("ago" in row for row in rows)
 
 
 # ---------------------------------------------------------------------------
@@ -274,6 +287,8 @@ async def _dashboard(tmp_path, accounts, size):
 
     from claude_swap.tui.widgets import AccountsPanel, MenuItem
 
+    # The widths below are calibrated with every org tag drawn.
+    (tmp_path / "settings.json").write_text('{"ui": {"orgTag": "on"}}')
     app = make_app(FakeSwitcher(accounts, tmp_path))
     async with app.run_test(size=size) as pilot:
         await _workers_done(pilot)
@@ -385,6 +400,7 @@ async def test_switch_screen_card_header_keeps_the_note_within_the_width(tmp_pat
         make_account(1, active=True, email="dev-account-1@a.io", alias="work"), time.time() + DUE
     )
     # 76 columns: the full note overflows the header, the short one fits.
+    (tmp_path / "settings.json").write_text('{"ui": {"orgTag": "on"}}')
     for size, expect in (((100, 24), "re-login in 5d 12h"), ((76, 24), "re-login in 5d")):
         app = make_app(FakeSwitcher([acc, make_account(2)], tmp_path))
         async with app.run_test(size=size) as pilot:

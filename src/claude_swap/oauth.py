@@ -6,6 +6,8 @@ import hashlib
 import json
 import logging
 import math
+import os
+import socket
 import ssl
 import sys
 import urllib.error
@@ -13,6 +15,7 @@ import urllib.request
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from typing import Literal
 
 from claude_swap.printer import warning as print_warning
 
@@ -35,8 +38,36 @@ USAGE_PROBE_MODEL = "claude-haiku-5-5"
 USAGE_PROBE_API_VERSION = "2023-06-01"
 # OAuth inference requests are only accepted with Claude Code's system prompt.
 USAGE_PROBE_SYSTEM = "You are Claude Code, Anthropic's official CLI for Claude."
+# The unified headers carry a per-model weekly bucket only on responses to
+# that model's own requests: a Haiku probe never sees Fable's ``7d_oi``. So,
+# with ``usage.fableProbe`` on, a second, best-effort 1-token probe per scoped
+# model reads just that bucket (see ``_add_scoped_limits``).
+# Model id -> the unified header prefix of the bucket its responses carry.
+# Sonnet and Opus probes carry no per-model bucket (checked 2026-11), so they
+# are not probed; a new bucket needs its model and prefix here and its display
+# name and claim in ``_UNIFIED_SCOPED_WINDOWS``.
+USAGE_PROBE_SCOPED_MODELS = {"claude-fable-5-1": "7d_oi"}
+
+# How long the consume gate lets each step of a refresh request take. A grant
+# is single-use: once the request is out, giving up on a slow reply loses the
+# successor while the server retires the token cswap still holds. 30 s is what
+# Claude Code gives the same request (`30000` around the token POST, read in
+# the 2.1.333 binary).
+GATE_REFRESH_TIMEOUT_S = 30.0
 
 _logger = logging.getLogger("claude-swap")
+
+# Refresh failures that happen before any byte of the request is written: the
+# name did not resolve, the connection was refused, or the TLS handshake
+# rejected the certificate.
+_NEVER_SENT = (socket.gaierror, ConnectionRefusedError, ssl.SSLCertVerificationError)
+
+# The token endpoint's error codes (RFC 6749 section 5.2). A refresh failure
+# is logged with one of these or as unrecognised, never with the reply text.
+_OAUTH_ERROR_CODES = frozenset({
+    "invalid_request", "invalid_client", "invalid_grant",
+    "unauthorized_client", "unsupported_grant_type", "invalid_scope",
+})
 
 
 def extract_access_token(credentials: str) -> str | None:
@@ -87,6 +118,27 @@ def access_token_fingerprint(credentials: str) -> str | None:
     if not isinstance(token, str) or not token:
         return None
     return "sha256-at:" + hashlib.sha256(token.encode()).hexdigest()
+
+
+def login_account_ids(credentials: str) -> tuple[str, str] | None:
+    """``(accountUuid, organizationUuid)`` a stored login carries, or ``None``
+    when it carries no account uuid.
+
+    Claude Code (read in 2.1.329 to 2.1.333) writes both into
+    ``claudeAiOauth`` at sign-in, from the profile of the account that signed
+    in, and a refresh copies them from the login it renews. So they say whose
+    login this is without asking the network, and they still say it once the
+    access token has expired. Seen on a login made under 2.1.333; the copy on
+    refresh is read, not seen. A login from before those versions has neither
+    until its next sign-in, and a setup token never has them. The
+    organisation is ``""`` when only the account is recorded.
+    """
+    data = extract_oauth_data(credentials)
+    account = data.get("accountUuid") if data else None
+    if not isinstance(account, str) or not account.strip():
+        return None
+    org = data.get("organizationUuid")
+    return account.strip(), org.strip() if isinstance(org, str) else ""
 
 
 def _refresh_token_expires_at_ms(credentials: str) -> float | None:
@@ -296,8 +348,15 @@ def try_refresh_oauth_credentials(
             json.dumps(data), None, _parse_token_account(resp_data)
         )
     except urllib.error.HTTPError as e:
-        body = e.read().decode(errors="replace") if hasattr(e, "read") else ""
-        _logger.debug("OAuth refresh failed: %r, body: %s", e, body[:500])
+        # Reading the error body can fail too, when a gateway drops the
+        # connection part-way. That is a reply without a verdict.
+        unread = ""
+        try:
+            body = e.read().decode(errors="replace") if hasattr(e, "read") else ""
+        except Exception as read_error:
+            body = ""
+            unread = f", body unread ({type(read_error).__name__})"
+        err = None
         # Permanent only when the server itself rejected the grant: a 4xx AND
         # an explicit marker in the body. Anything ambiguous stays transient —
         # a misclassified transient costs one retry, a misclassified permanent
@@ -314,16 +373,76 @@ def try_refresh_oauth_credentials(
                 err = json.loads(body).get("error")
             except (ValueError, AttributeError):
                 err = None
-            # invalid_grant: this slot's refresh lineage is dead.
-            # invalid_client: OUR client credential was rejected — systemic
-            # (client_id rotated/blocked), no evidence about any slot, so it
-            # keeps its own kind and lands no strike.
-            if err in ("invalid_grant", "invalid_client"):
-                return RefreshOutcome(None, err)
+        # The status and a known OAuth error code only: the body is whatever
+        # a server or a proxy chose to send.
+        known = isinstance(err, str) and err in _OAUTH_ERROR_CODES
+        _logger.debug(
+            "OAuth refresh failed: HTTP %s, error %s%s",
+            e.code, err if known else "unrecognised", unread,
+        )
+        # invalid_grant: this slot's refresh lineage is dead.
+        # invalid_client: OUR client credential was rejected — systemic
+        # (client_id rotated/blocked), no evidence about any slot, so it
+        # keeps its own kind and lands no strike.
+        if err in ("invalid_grant", "invalid_client"):
+            return RefreshOutcome(None, err)
+        if e.code >= 500:
+            # Not a verdict on the grant either: a gateway can report an error
+            # for a request the origin already acted on.
+            _warn_grant_fate_unknown(credentials, f"HTTP {e.code}")
+        return RefreshOutcome(None, "transient")
+    except urllib.error.URLError as e:
+        # urllib wraps every failure before the reply is read in URLError:
+        # name lookup, connect, TLS and writing the request. A failure while
+        # reading the reply arrives unwrapped, below.
+        reason = e.reason
+        what = "URLError" if isinstance(reason, str) else type(reason).__name__
+        if isinstance(reason, (str, *_NEVER_SENT)):
+            # Nothing reached the server, so no grant can have been spent.
+            # The ordinary offline case; it stays quiet.
+            _logger.debug("OAuth refresh not sent: %s", what)
+        else:
+            # A timeout or a reset here can be the connect or the write, and
+            # the exception does not say which. INFO, because the default log
+            # keeps it and it is not a reason for alarm.
+            _logger.info(
+                "OAuth refresh for %s failed while connecting or sending "
+                "(%s); whether the request reached the server is unknown.",
+                credential_fingerprint(credentials)[:19],
+                what,
+            )
         return RefreshOutcome(None, "transient")
     except Exception as e:
-        _logger.debug("OAuth refresh failed: %r", e)
+        # The request went out and no usable reply came back: a timeout or
+        # reset while waiting, or a reply that could not be read. The type
+        # name only: a decode error's repr holds the reply bytes.
+        _logger.debug("OAuth refresh failed: %s", type(e).__name__)
+        _warn_grant_fate_unknown(credentials, type(e).__name__)
         return RefreshOutcome(None, "transient")
+
+
+def _warn_grant_fate_unknown(credentials: str, what: str) -> None:
+    """Log a refresh that went out and came back without a verdict on the grant.
+
+    The outcome stays ``transient``: a retry is the only move either way. But
+    a timeout, a reset or a server error is not proof that nothing was spent,
+    and if the server did rotate the grant, the next refresh of these same
+    bytes gets invalid_grant. WARNING is a level the default log keeps, so
+    that later strike can be traced back to this exchange.
+
+    This module is not told which account it serves, so the line carries the
+    head of the credential fingerprint ("sha256:" and 12 hex digits): the
+    value the usage store writes as ``struckFingerprint``. ``what`` is a
+    status or an exception type name, never a repr: a decode error's repr is
+    the reply body, and a reply body can hold tokens.
+    """
+    _logger.warning(
+        "OAuth refresh for %s got no usable reply (%s). The refresh token "
+        "on disk may now be spent; if the next refresh fails with "
+        "invalid_grant, re-run `cswap --add-account` after logging in.",
+        credential_fingerprint(credentials)[:19],
+        what,
+    )
 
 
 def _parse_token_account(resp_data: dict) -> dict | None:
@@ -492,8 +611,36 @@ def fresh_reset_strings(window: dict) -> tuple[str, str] | None:
     return None
 
 
-def request_usage_data(access_token: str) -> dict:
-    """Request raw utilization data from the Anthropic usage API."""
+def window_reset_passed(window: dict | None, now: float | None = None) -> bool:
+    """Whether a usage window's recorded reset has come.
+
+    From then on the stored percentage describes a window that has ended, so
+    the human views print no figure for it. Claude Code 2.1.332 applies the
+    same test to the windows it holds: one is kept only while ``resets_at``
+    lies ahead. A window whose ``resets_at`` is missing or unreadable has not
+    passed one; ``format_reset`` reads exactly the values this accepts, so a
+    passed window always has a clock to print.
+    """
+    if not isinstance(window, dict) or not window.get("resets_at"):
+        return False
+    now_utc = (
+        datetime.now(timezone.utc)
+        if now is None
+        else datetime.fromtimestamp(now, tz=timezone.utc)
+    )
+    try:
+        return datetime.fromisoformat(window["resets_at"]) <= now_utc
+    except (ValueError, TypeError):
+        return False
+
+
+def request_usage_data(
+    access_token: str, *, request_log: bool = False, slot: str | None = None
+) -> dict:
+    """Request raw utilization data from the Anthropic usage API.
+
+    ``request_log`` logs one INFO line for the request (see
+    :func:`_log_usage_request`); ``slot`` is the account number it names."""
     url = "https://api.anthropic.com/api/oauth/usage"
     headers = {
         "Authorization": f"Bearer {access_token}",
@@ -501,8 +648,52 @@ def request_usage_data(access_token: str) -> dict:
         "User-Agent": "claude-swap/1.0",
     }
     req = urllib.request.Request(url, headers=headers)
-    with urllib.request.urlopen(req, timeout=5) as resp:
-        return json.loads(resp.read().decode())
+    outcome, resp_headers = "?", None
+    try:
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            resp_headers = resp.headers
+            data = json.loads(resp.read().decode())
+        outcome = "http-200"
+        return data
+    except Exception as e:
+        resp_headers = getattr(e, "headers", resp_headers)
+        outcome = f"http-{e.code}" if isinstance(e, urllib.error.HTTPError) else type(e).__name__
+        raise
+    finally:
+        if request_log:
+            try:
+                _log_usage_request(access_token, outcome, resp_headers, slot)
+            except Exception:  # a log line must never replace the result or the HTTPError
+                pass
+
+
+def _log_safe(value) -> str:
+    """A server-controlled header value made safe for one log line: ASCII only
+    (a folded header can carry CR/LF and would forge a line), what an id or a
+    number needs, capped."""
+    keep = (c for c in str(value or "") if c.isascii() and (c.isalnum() or c in " ._:-"))
+    return "".join(keep)[:64].strip()
+
+
+def _log_usage_request(
+    access_token: str, outcome: str, headers, slot: str | None
+) -> None:
+    """One INFO line per usage request, success or not, so a block can be
+    traced to the token, slot and process that spent the budget. The token
+    appears only as a 12-hex sha256 prefix of the access token; no email, so
+    the line is paste-safe. No body is read: a 429 adds its Retry-After only."""
+    headers = headers or {}
+    tag = hashlib.sha256(access_token.encode()).hexdigest()[:12]
+    argv0 = os.path.basename(sys.argv[0]) if sys.argv else ""
+    at = f" slot {slot}" if slot is not None else ""
+    parts = [f"Usage request: {outcome} token {tag}{at} pid {os.getpid()} ({argv0 or '?'})"]
+    for name in ("request-id", "x-request-id", "cf-ray"):
+        if value := _log_safe(headers.get(name)):
+            parts.append(f"{name} {value}")
+    if outcome == "http-429":
+        if value := _log_safe(headers.get("Retry-After")):
+            parts.append(f"retry-after {value}")
+    _logger.info(" ".join(parts))
 
 
 def is_setup_token(oauth: dict | None) -> bool:
@@ -527,10 +718,13 @@ USAGE_SOURCE_HEADERS = "headers"
 
 # Unified rate-limit header prefix → usage API window key.
 _UNIFIED_WINDOWS = (("5h", "five_hour"), ("7d", "seven_day"))
-# Per-model weekly buckets in the unified headers → the model display name the
-# usage API's ``weekly_scoped`` limits use, so ``autoswitch.model`` matches
-# them the same way. ``7d_oi`` is Fable's weekly window.
-_UNIFIED_SCOPED_WINDOWS = (("7d_oi", "Fable"),)
+# Per-model weekly buckets in the unified headers, by header prefix: the model
+# display name the usage API's ``weekly_scoped`` limits use, so
+# ``autoswitch.model`` matches them the same way, and the representative claim
+# the headers give when that bucket is the limit their status is about.
+# ``7d_oi`` is Fable's weekly window; Claude Code 2.1.322 labels its claim the
+# "Fable limit".
+_UNIFIED_SCOPED_WINDOWS = {"7d_oi": ("Fable", "seven_day_overage_included")}
 
 
 def _unified_window(headers, prefix: str) -> tuple[float, str | None] | None:
@@ -589,20 +783,11 @@ def parse_unified_ratelimit_headers(headers) -> dict:
         data[key] = {"utilization": pct}
         if resets_at:
             data[key]["resets_at"] = resets_at
-    limits = []
-    for prefix, name in _UNIFIED_SCOPED_WINDOWS:
-        window = _unified_window(headers, prefix)
-        if window is None:
-            continue
-        pct, resets_at = window
-        limit: dict = {
-            "kind": "weekly_scoped",
-            "scope": {"model": {"display_name": name}},
-            "percent": pct,
-        }
-        if resets_at:
-            limit["resets_at"] = resets_at
-        limits.append(limit)
+    limits = [
+        _scoped_limit(name, *window)
+        for prefix, (name, _claim) in _UNIFIED_SCOPED_WINDOWS.items()
+        if (window := _unified_window(headers, prefix)) is not None
+    ]
     if limits:
         data["limits"] = limits
     if headers.get("anthropic-ratelimit-unified-status") == "rejected":
@@ -614,6 +799,29 @@ def parse_unified_ratelimit_headers(headers) -> dict:
     return data
 
 
+def _scoped_limit(
+    name: str,
+    pct: float,
+    resets_at: str | None = None,
+    probe_after: str | None = None,
+) -> dict:
+    """One per-model weekly limit in the usage API's ``limits`` shape.
+
+    ``probe_after`` is the header probe's own addition, for a bucket it read
+    as spent (see :func:`_scoped_limit_from_headers`).
+    """
+    limit: dict = {
+        "kind": "weekly_scoped",
+        "scope": {"model": {"display_name": name}},
+        "percent": pct,
+    }
+    if resets_at:
+        limit["resets_at"] = resets_at
+    if probe_after:
+        limit["probe_after"] = probe_after
+    return limit
+
+
 def request_usage_via_probe(access_token: str) -> dict:
     """Read utilization from the rate-limit headers of a minimal model request.
 
@@ -621,6 +829,8 @@ def request_usage_via_probe(access_token: str) -> dict:
     utilization, and inference is the one thing a setup-token may do. The
     request asks for a single Haiku output token. Returns the raw usage API
     shape (possibly empty) from :func:`parse_unified_ratelimit_headers`.
+    Per-model weekly buckets (Fable's) are not in it: they are only reported
+    on that model's own responses, see :func:`_add_scoped_limits`.
 
     A 429 carrying ``anthropic-ratelimit-unified-status: rejected`` is the
     account confirming its quota refuses inference, whatever the utilization
@@ -632,24 +842,10 @@ def request_usage_via_probe(access_token: str) -> dict:
     re-raises like any other error, so it stays an ``http-429`` failure
     with its Retry-After.
     """
-    body = json.dumps({
-        "model": USAGE_PROBE_MODEL,
-        "max_tokens": 1,
-        "system": USAGE_PROBE_SYSTEM,
-        "messages": [{"role": "user", "content": "hi"}],
-    }).encode()
-    headers = {
-        "Authorization": f"Bearer {access_token}",
-        "anthropic-beta": OAUTH_BETA_HEADER,
-        "anthropic-version": USAGE_PROBE_API_VERSION,
-        "Content-Type": "application/json",
-        "User-Agent": "claude-swap/1.0",
-    }
-    req = urllib.request.Request(
-        USAGE_PROBE_URL, data=body, headers=headers, method="POST"
-    )
     try:
-        with urllib.request.urlopen(req, timeout=10) as resp:
+        with urllib.request.urlopen(
+            _probe_request(access_token, USAGE_PROBE_MODEL), timeout=10
+        ) as resp:
             return parse_unified_ratelimit_headers(resp.headers)
     except urllib.error.HTTPError as e:
         data = parse_unified_ratelimit_headers(e.headers) if e.headers else {}
@@ -666,18 +862,221 @@ def request_usage_via_probe(access_token: str) -> dict:
         return data
 
 
-def _usage_from_probe(access_token: str, context: str) -> "UsageOutcome":
+def _probe_request(access_token: str, model: str) -> urllib.request.Request:
+    """A 1-output-token ``/v1/messages`` request to ``model``."""
+    body = json.dumps({
+        "model": model,
+        "max_tokens": 1,
+        "system": USAGE_PROBE_SYSTEM,
+        "messages": [{"role": "user", "content": "hi"}],
+    }).encode()
+    headers = {
+        "Authorization": f"Bearer {access_token}",
+        "anthropic-beta": OAUTH_BETA_HEADER,
+        "anthropic-version": USAGE_PROBE_API_VERSION,
+        "Content-Type": "application/json",
+        "User-Agent": "claude-swap/1.0",
+    }
+    return urllib.request.Request(
+        USAGE_PROBE_URL, data=body, headers=headers, method="POST"
+    )
+
+
+def _add_scoped_limits(
+    data: dict, access_token: str, last_usage: dict | None
+) -> None:
+    """Add to ``data`` each per-model weekly bucket the main probe lacks.
+
+    The unified headers report such a bucket (Fable's) only on that model's
+    own responses, so each of :data:`USAGE_PROBE_SCOPED_MODELS` costs one
+    more 1-token request per poll (:func:`_probe_scoped_limit`). Only the
+    per-model ``limits`` are taken from it: the 5h/7d windows and any
+    account-level rejection stay the main probe's, since one model's limit
+    refusing says nothing about the others.
+
+    No request is sent for a bucket:
+
+    - the main response already carries;
+    - whose row in ``last_usage`` (the stored reading) is still paused
+      (``poll_policy.scoped_probe_paused``): it was read as spent, and that
+      row is carried into this reading as it is;
+    - when the main probe says ``rejected``, refused or served: the account
+      is past a limit of its own, and a second request only adds load or
+      spends usage credits.
+    """
+    limits = list(data.get("limits") or [])
+    have = {
+        ((lim.get("scope") or {}).get("model") or {}).get("display_name")
+        for lim in limits if isinstance(lim, dict)
+    }
+    now = datetime.now(timezone.utc)
+    for model, prefix in USAGE_PROBE_SCOPED_MODELS.items():
+        name, _claim = _UNIFIED_SCOPED_WINDOWS[prefix]
+        if name in have:
+            continue
+        limit = _paused_scoped_limit(last_usage, name, now)
+        if limit is not None:
+            _logger.debug(
+                "Scoped usage probe (%s) paused until %s: keeping the stored row",
+                model, limit["probe_after"],
+            )
+        elif "rejected" not in data:
+            limit = _probe_scoped_limit(access_token, model, prefix, now)
+        if limit is not None:
+            have.add(name)
+            limits.append(limit)
+    if limits:
+        data["limits"] = limits
+
+
+def _paused_scoped_limit(
+    last_usage: dict | None, name: str, now: datetime
+) -> dict | None:
+    """The stored row for bucket ``name`` as a raw limit while its probe is
+    paused, else None. A row whose reset cannot be read is not kept."""
+    from claude_swap import poll_policy  # it imports this module
+
+    rows = last_usage.get("scoped") if isinstance(last_usage, dict) else None
+    for row in rows if isinstance(rows, list) else []:
+        if not (
+            isinstance(row, dict)
+            and row.get("name") == name
+            and isinstance(row.get("pct"), (int, float))
+            and poll_policy.scoped_probe_paused(row, now.timestamp())
+        ):
+            continue
+        resets_at = row.get("resets_at")
+        try:
+            if resets_at:
+                format_reset(resets_at)
+        except (ValueError, TypeError):
+            return None
+        return _scoped_limit(name, float(row["pct"]), resets_at, row["probe_after"])
+    return None
+
+
+def _probe_scoped_limit(
+    access_token: str, model: str, prefix: str, now: datetime
+) -> dict | None:
+    """One 1-token request to ``model``, read as its weekly bucket.
+
+    A served response, and a 429 with ``anthropic-ratelimit-unified-status:
+    rejected``, both describe the bucket
+    (:func:`_scoped_limit_from_headers`). Anything else (a bare 429, no
+    access to the model, a network error) says nothing about it: None.
+    """
+    try:
+        with urllib.request.urlopen(
+            _probe_request(access_token, model), timeout=10
+        ) as resp:
+            return _scoped_limit_from_headers(resp.headers, prefix, None, now)
+    except urllib.error.HTTPError as e:
+        refused = (
+            e.code == 429 and e.headers
+            and e.headers.get("anthropic-ratelimit-unified-status") == "rejected"
+        )
+        if not refused:
+            _logger.debug("Scoped usage probe (%s) failed: HTTP %s", model, e.code)
+            return None
+        _kind, retry_after = _classify_usage_error(e)
+        return _scoped_limit_from_headers(e.headers, prefix, retry_after, now)
+    except Exception as e:
+        _logger.debug("Scoped usage probe (%s) failed: %r", model, e)
+        return None
+
+
+def _scoped_limit_from_headers(
+    headers, prefix: str, retry_after_s: float | None, now: datetime
+) -> dict | None:
+    """The per-model bucket a scoped probe's response reports, or None when
+    it reports none.
+
+    The bucket is spent when the response's unified status is ``rejected``
+    for it, when the bucket's own ``-status`` is, or when its utilization is
+    at 100%. As Claude Code 2.1.322 reads these headers: a served response
+    whose unified status is ``rejected`` (with an overage status of
+    ``allowed`` or ``allowed_warning``) ran on usage credits, and a bucket
+    status of ``rejected`` means "at or past its limit", which alone does
+    not say requests are refused. So whichever way the next request would
+    go, refused or billed to credits, a spent bucket:
+
+    - reads as at least 100%, whatever its utilization header says (a
+      refusal can bind below it, or arrive without one);
+    - resets at the bucket's own reset, else at the unified reset when the
+      unified status is what marked it;
+    - carries ``probe_after``, before which no request is sent for it again
+      (``poll_policy.scoped_probe_after``). A refusal's Retry-After moves
+      only that deadline: as the row's reset it would end before the bucket
+      does, and a display that rolls a passed weekly reset forward would
+      then show a spent bucket as empty.
+
+    The unified status is for this bucket only when its representative
+    claim names it, or when the response carries no claim. One that names
+    another limit (the 5h window filling after the main probe was served,
+    the usage credits running out) is not this bucket's, which is then read
+    from its own headers alone. The two mistakes are not equal: a bucket
+    wrongly read as spent stays so until ``probe_after``, while one wrongly
+    read as having room costs a request that the next poll corrects.
+    """
+    from claude_swap import poll_policy  # it imports this module
+
+    name, claim = _UNIFIED_SCOPED_WINDOWS[prefix]
+    base = f"anthropic-ratelimit-unified-{prefix}"
+    window = _unified_window(headers, prefix)
+    pct = window[0] if window else None
+    resets_at = _epoch_header_iso(headers.get(f"{base}-reset"))
+    past_limit = (
+        headers.get("anthropic-ratelimit-unified-status") == "rejected"
+        and headers.get("anthropic-ratelimit-unified-representative-claim")
+        in (None, claim)
+    )
+    spent = (
+        past_limit
+        or headers.get(f"{base}-status") == "rejected"
+        or (pct is not None and pct >= 100.0)
+    )
+    if not spent:
+        return None if pct is None else _scoped_limit(name, pct, resets_at)
+    if not past_limit:
+        retry_after_s = None  # the Retry-After of another limit's refusal
+    elif not resets_at:
+        resets_at = _epoch_header_iso(
+            headers.get("anthropic-ratelimit-unified-reset")
+        )
+    until = poll_policy.scoped_probe_after(now.timestamp(), resets_at, retry_after_s)
+    return _scoped_limit(
+        name,
+        max(pct or 0.0, 100.0),
+        resets_at,
+        datetime.fromtimestamp(until, tz=timezone.utc).isoformat(),
+    )
+
+
+def _usage_from_probe(
+    access_token: str,
+    context: str,
+    scoped_probe: bool = False,
+    last_usage: dict | None = None,
+) -> "UsageOutcome":
     """Usage from the header probe, classified like an endpoint fetch.
+
+    ``scoped_probe`` (``usage.fableProbe``) adds the per-model weekly
+    buckets, each from a request of its own unless ``last_usage``, the
+    account's stored reading, shows that bucket as spent (see
+    :func:`_add_scoped_limits`).
 
     The result is marked ``source: headers`` and keeps the probe's
     ``rejected`` entry, so a refused probe is stored (and decided on) as an
     account at its limit until the refusal ends, never as a healthy reading.
-    That rejection outranks a window that fails to normalise: the reading
-    then keeps only ``rejected`` (readable windows go with the unreadable
-    one) instead of failing as ``bad-response``.
+    That rejection outranks a window that fails to normalise: instead of
+    failing as ``bad-response``, the reading then keeps ``rejected`` and
+    drops the account's windows, readable ones included. Per-model rows are
+    not among those and stay.
     """
     try:
         data = request_usage_via_probe(access_token)
+        if scoped_probe:
+            _add_scoped_limits(data, access_token, last_usage)
     except Exception as e:
         kind, retry_after = _classify_usage_error(e)
         cause = kind if retry_after is None else f"{kind}, retry-after {retry_after:.0f}s"
@@ -693,11 +1092,13 @@ def _usage_from_probe(access_token: str, context: str) -> "UsageOutcome":
             _logger.warning("Usage header probe failed %s: %s", context, kind)
             return UsageOutcome(None, error=kind)
         # A rejection outranks its unreadable windows: the refusal and its
-        # Retry-After are kept, so the account stays at its limit.
+        # Retry-After are kept, so the account stays at its limit. So are
+        # the per-model rows: a paused one dropped here would be asked about
+        # again as soon as the refusal ends.
         _logger.warning(
             "Usage header probe %s: %s, keeping the rejection", context, kind
         )
-        usage = {}
+        usage = build_usage_result({"limits": data.get("limits")}) or {}
     if "rejected" in data:
         usage["rejected"] = data["rejected"]
         _logger.warning(
@@ -905,6 +1306,9 @@ def build_usage_result(data: dict) -> dict | None:
             if lim.get("resets_at"):
                 scoped_entry["resets_at"] = lim["resets_at"]
                 scoped_entry["countdown"], scoped_entry["clock"] = format_reset(lim["resets_at"])
+            if isinstance(lim.get("probe_after"), str):
+                # Only the header probe sets it (see _scoped_limit_from_headers).
+                scoped_entry["probe_after"] = lim["probe_after"]
             scoped.append(scoped_entry)
         if scoped:
             result["scoped"] = scoped
@@ -927,10 +1331,11 @@ def _header_reading_complete(usage: dict, models: Sequence[str]) -> bool:
     """Whether a header-probe reading carries every window a decision needs.
 
     The 7d window always, plus each configured per-model window; the headers
-    only carry Fable's, so ``all`` (every per-model window the account has)
-    can never be shown complete. A missing 5h window is not a gap: an Ultra
-    account has none (a 5h header without a usable utilization fails the
-    reading instead, see :func:`parse_unified_ratelimit_headers`).
+    only carry Fable's, and only with ``usage.fableProbe`` on, so ``all``
+    (every per-model window the account has) can never be shown complete.
+    A missing 5h window is not a gap: an Ultra account has none (a 5h header
+    without a usable utilization fails the reading instead, see
+    :func:`parse_unified_ratelimit_headers`).
     """
     if not isinstance(usage.get("seven_day"), dict):
         return False
@@ -1024,6 +1429,76 @@ def account_headroom(
 
 
 @dataclass(frozen=True)
+class Availability:
+    """Whether a usage reading lets its account serve requests, and from when.
+
+    ``state`` is ``"unknown"`` when the reading has no window to judge,
+    ``"blocked"`` while a window is at its limit, else ``"usable"``. For a
+    blocked account ``resets_at`` is the moment it can serve requests again,
+    as the reading stores it, and ``resets_ts`` the same moment as an epoch. Both
+    are None when that moment cannot be told.
+    """
+
+    state: Literal["usable", "blocked", "unknown"]
+    resets_at: str | None = None
+    resets_ts: float | None = None
+
+
+def account_availability(
+    usage: dict | None, now: float, models: Sequence[str] = ()
+) -> Availability:
+    """When the account behind ``usage`` can serve requests again.
+
+    Judged over the windows :func:`relevant_windows` yields, so it agrees
+    with :func:`account_headroom` on which windows count. A window at 100%
+    blocks until its reset, and an account with several of them is usable
+    again only once the last one resets. A window whose reset has already
+    passed blocks nothing: the reading predates the reset, and the figure
+    describes the window that ended (:func:`window_reset_passed`). A full
+    window with no readable reset keeps the account blocked with no known
+    end. A refused probe's window that has ended is left out: it says when
+    to ask again, nothing about the limits. A reading left with no windows
+    is unknown, never usable: an incomplete header-probe reading proves
+    nothing about the limits.
+    """
+    windows: list[tuple[float, str | None, float | None]] = []
+    for label, pct, resets_at in relevant_windows(usage, models):
+        ts = _reset_epoch(resets_at)
+        if label == REJECTED_LABEL and ts is not None and ts <= now:
+            continue
+        windows.append((pct, resets_at, ts))
+    if not windows:
+        return Availability("unknown")
+    blocked = False
+    end_known = True
+    latest: tuple[float, str] | None = None
+    for pct, resets_at, ts in windows:
+        if pct < 100.0:
+            continue
+        if ts is None:
+            blocked, end_known = True, False
+        elif ts > now:
+            blocked = True
+            if latest is None or ts > latest[0]:
+                latest = (ts, resets_at)
+    if not blocked:
+        return Availability("usable")
+    if not end_known or latest is None:
+        return Availability("blocked")
+    return Availability("blocked", resets_at=latest[1], resets_ts=latest[0])
+
+
+def _reset_epoch(resets_at: str | None) -> float | None:
+    """``resets_at`` as an epoch, or None when it is missing or unreadable."""
+    if not resets_at:
+        return None
+    try:
+        return datetime.fromisoformat(resets_at).timestamp()
+    except (ValueError, TypeError):
+        return None
+
+
+@dataclass(frozen=True)
 class UsageOutcome:
     """Result of a usage-API fetch attempt.
 
@@ -1054,14 +1529,13 @@ def fetch_usage(access_token: str) -> dict | None:
         return None
 
 
-# Refresh failures that will not resolve by retrying THIS pass, so the caller
-# must not fall through to the usage endpoint with the known-expired token.
-# `consume-busy` belongs here for a reason the other two make obvious only in
-# hindsight: the retry re-enters the same gate, finds it still held, and the
-# distinct kind arrives as generic "refresh-failed" — hiding it, and spending a
-# guaranteed 401 per pass to learn nothing.
+# Refresh refusals that keep their own kind in the outcome instead of the
+# generic "refresh-failed": each has its own note (``ERROR_NOTES``) and none
+# is a verdict on the token. `consume-busy` is another gate holding the slot;
+# `live-login` is the gate declining a grant the live login also holds.
 _DETERMINISTIC_REFRESH_ERRORS = (
     "store-unmirrored", "invalid_client", "consume-busy", "stash-unreadable",
+    "live-login",
 )
 
 
@@ -1073,8 +1547,20 @@ def try_fetch_usage_for_account(
     persist_credentials: Callable[[str, str, str], None] | None = None,
     refresh_via: Callable[[str, str, str], RefreshOutcome] | None = None,
     header_probe: bool = False,
+    scoped_probe: bool = False,
+    last_usage: dict | None = None,
+    request_log: bool = False,
 ) -> UsageOutcome:
-    """Fetch usage for an account, refreshing expired tokens for inactive accounts only.
+    """Fetch usage for an account, refreshing an inactive account's token
+    when the usage endpoint answers 401.
+
+    The usage request goes first even when the stored expiry has passed. A
+    refresh token is spent once it is sent, so it is not sent on a connection
+    that has just failed a cheaper request: a timeout or a network error here
+    ends the call with nothing spent, and the store's backoff paces the next
+    try. The endpoint answers 401 to an expired access token (issue #596's
+    log on cswap 1.1.0: ``Usage fetch failed for account 2: http-401`` for a
+    token past its expiry). One refresh attempt per call.
 
     Active accounts are never refreshed — Claude Code owns those credentials.
     ``refresh_via(account_num, email, snapshot)`` supersedes the direct POST
@@ -1088,7 +1574,10 @@ def try_fetch_usage_for_account(
     ``header_probe`` its usage comes from :func:`request_usage_via_probe`
     instead, in place of the endpoint request, so the caller's poll plan and
     backoff pace it exactly like an endpoint fetch; without it the outcome is
-    the ``"setup-token"`` error and no request is sent.
+    the ``"setup-token"`` error and no request is sent. ``scoped_probe`` and
+    ``last_usage`` (the account's stored reading) only shape that probe, see
+    :func:`_usage_from_probe`. ``request_log`` logs a line for each usage
+    endpoint request (see :func:`request_usage_data`).
     """
     context = f"for account {account_num}"  # no email: paste-safe for public issues
     oauth = extract_oauth_data(credentials)
@@ -1098,54 +1587,15 @@ def try_fetch_usage_for_account(
 
     if is_setup_token(oauth):
         if header_probe:
-            return _usage_from_probe(access_token, context)
+            return _usage_from_probe(
+                access_token, context, scoped_probe, last_usage
+            )
         return UsageOutcome(None, error="setup-token")
 
     working_credentials = credentials
 
-    if (
-        not is_active
-        and oauth.get("refreshToken")
-        and is_oauth_token_expired(oauth.get("expiresAt"))
-    ):
-        if refresh_via is not None:
-            refresh = refresh_via(account_num, email, working_credentials)
-        else:
-            refresh = try_refresh_oauth_credentials(working_credentials)
-        if refresh.credentials:
-            working_credentials = refresh.credentials
-            if refresh_via is None:
-                _persist(persist_credentials, account_num, email, working_credentials)
-            oauth = extract_oauth_data(working_credentials) or oauth
-            access_token = oauth.get("accessToken") or access_token
-        elif refresh.error in ("invalid_grant", "no_refresh_token"):
-            # The refresh-token lineage is server-rejected (or structurally
-            # absent) — permanently dead. Don't hit the usage endpoint with
-            # a token we know is expired (that just adds a 401/429 to a lost
-            # cause): report the permanent failure distinctly so the store
-            # can quarantine the account. The strike binds to the bytes the
-            # gate actually POSTed (it may have substituted a fresher
-            # re-read for our snapshot) — fall back to the snapshot's
-            # fingerprint only for the direct-POST path.
-            return UsageOutcome(
-                None, error=refresh.error,
-                struck_fp=(
-                    refresh.consumed_fp
-                    or credential_fingerprint(working_credentials)
-                ),
-            )
-        elif refresh.error in _DETERMINISTIC_REFRESH_ERRORS:
-            # Deterministic refusals (M4 parity guard; a systemic client_id
-            # rejection; another process holding the consume gate): hitting the
-            # usage endpoint with the known-expired token would 401 every pass.
-            # Surface the distinct kind instead — ERROR_NOTES renders the
-            # remedy for each.
-            return UsageOutcome(None, error=refresh.error)
-        # A transient refresh failure falls through to try the (expired) token;
-        # the 401 path below retries the refresh.
-
     try:
-        data = request_usage_data(access_token)
+        data = request_usage_data(access_token, request_log=request_log, slot=account_num)
         return UsageOutcome(build_usage_result(data))
     except urllib.error.HTTPError as e:
         kind, retry_after = _classify_usage_error(e)
@@ -1158,11 +1608,12 @@ def try_fetch_usage_for_account(
             _log_usage_failure(context, e, kind, retry_after)
             return UsageOutcome(None, error=kind, retry_after_s=retry_after)
 
-        # Retry once after refreshing on 401 (inactive accounts only). A
-        # server-rejected grant (invalid_grant) means this refresh-token lineage
-        # is permanently dead — surface it distinctly (not the generic
-        # "refresh-failed") so the store can quarantine instead of retrying a
-        # dead token forever.
+        # The server refused the access token and the request came back, so
+        # the network works: refresh once and ask again (inactive accounts
+        # only). A server-rejected grant (invalid_grant) means this
+        # refresh-token lineage is permanently dead — surface it distinctly
+        # (not the generic "refresh-failed") so the store can quarantine
+        # instead of retrying a dead token forever.
         if refresh_via is not None:
             refresh = refresh_via(account_num, email, working_credentials)
         else:
@@ -1194,7 +1645,7 @@ def try_fetch_usage_for_account(
             return UsageOutcome(None, error="refresh-failed")
 
         try:
-            data = request_usage_data(new_token)
+            data = request_usage_data(new_token, request_log=request_log, slot=account_num)
             return UsageOutcome(build_usage_result(data))
         except Exception as retry_error:
             kind, retry_after = _classify_usage_error(retry_error)

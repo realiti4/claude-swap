@@ -12,13 +12,13 @@ import time
 from dataclasses import replace
 from functools import partial
 
-from textual.app import App
+from textual.app import App, SuspendNotSupported
 from textual.binding import Binding
 from textual.reactive import reactive
 from textual.worker import WorkerState
 
 from claude_swap import printer
-from claude_swap.models import AccountsSnapshot
+from claude_swap.models import AccountSnapshot, AccountsSnapshot, org_tag_shown
 from claude_swap.snapshot_source import account_identity
 from claude_swap.settings import load_settings, load_ui_settings, set_setting
 from claude_swap.switcher import ClaudeAccountSwitcher
@@ -82,9 +82,10 @@ class CswapApp(App):
             self.threshold_pct = None
             self.weekly_threshold_pct = None
         try:
-            self._theme_name = load_ui_settings(switcher.backup_dir).theme
+            ui = load_ui_settings(switcher.backup_dir)
+            self._theme_name, self.org_tag = ui.theme, ui.org_tag
         except Exception:
-            self._theme_name = "auto"
+            self._theme_name, self.org_tag = "auto", "auto"
 
     def on_mount(self) -> None:
         self.register_theme(CSWAP_DARK)
@@ -317,10 +318,12 @@ class CswapApp(App):
         )
 
     def confirm_remove(self, number: str, email: str) -> None:
+        desktop_note = self.switcher.desktop_removal_note(number)
         self.push_screen(
             ConfirmModal(
                 f"Remove account {number} ({email})?\n\n"
-                "Its stored credentials and config backup are deleted.",
+                "Its stored credentials and config backup are deleted."
+                + (f"\n\n{desktop_note}" if desktop_note else ""),
                 title="Remove account",
                 yes_label="Remove",
             ),
@@ -353,6 +356,44 @@ class CswapApp(App):
                 partial(self.switcher.add_account),
                 show_output=True,
             )
+
+    def action_add_signin(self) -> None:
+        self.push_screen(
+            ConfirmModal(
+                "Sign in to another account through Claude Code?\n\n"
+                "The dashboard steps aside and this terminal shows a sign-in "
+                "link: open it in a private window, sign in, and paste the "
+                "code back. The account you are using stays active.",
+                title="Add account",
+                yes_label="Sign in",
+            ),
+            self._on_signin_confirm,
+        )
+
+    def _on_signin_confirm(self, confirmed: bool | None) -> None:
+        """Hand the terminal to ``cswap login`` and show what it reported.
+
+        The one action that blocks the UI loop, on purpose: Claude Code's
+        sign-in is a terminal prompt, so the app is suspended until it
+        returns. ``run_action`` captures what cswap prints for the result
+        modal; the sign-in itself is a child process and writes to the
+        terminal directly.
+        """
+        if not confirmed:
+            return
+        if self.busy:
+            self.notify("Another action is still running", severity="warning")
+            return
+        try:
+            with self.suspend():
+                result = run_action(self.switcher.login_account)
+        except SuspendNotSupported:
+            self.notify(
+                "This terminal cannot be handed over. Run: cswap login",
+                severity="warning",
+            )
+            return
+        self._action_done("Sign in to another account", result, True)
 
     def action_add_token(self) -> None:
         self.push_screen(AddTokenModal(), self._on_token_form)
@@ -408,6 +449,11 @@ class CswapApp(App):
         if isinstance(self.screen, WatchScreen):
             return
         self.push_screen(WatchScreen())
+
+    def tag_shown(self, acc: AccountSnapshot) -> bool:
+        """Whether ``ui.orgTag`` draws ``acc``'s org tag in any TUI account view."""
+        accounts = self.snapshot.accounts if self.snapshot else ()
+        return org_tag_shown(self.org_tag, acc.email, [a.email for a in accounts])
 
     # -- theme --------------------------------------------------------------
 
