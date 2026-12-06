@@ -45,7 +45,7 @@ class ClaudeSession:
     kind: str  # "interactive", "bg", "daemon", "daemon-worker"
     entrypoint: str  # "cli", "claude-vscode", "claude-desktop", "sdk-cli", "mcp"
     status: str | None = None  # "busy", "idle", "waiting"
-    harness: str = ""  # tag a third-party writer sets on its record; "" when absent or not a string
+    harness: str = ""  # the record's "harness" field; "" when absent or not a string
 
 
 @dataclass

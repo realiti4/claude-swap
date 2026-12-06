@@ -381,9 +381,9 @@ class TestHelpers:
     def test_scan_live_sessions_skips_records_from_other_tools(
         self, tmp_path, harness, entrypoint
     ):
-        """omp and session-hub write records into sessions/ so that peers can
-        reach them. Neither is a Claude Code process, so neither may hold the
-        profile's guards closed (#507)."""
+        """#507 reports these two (harness, entrypoint) pairs as written by omp and by
+        session-hub's LAN bridge, not by Claude Code. A live record with either
+        pair does not keep the profile's guards closed."""
         pid_dir = tmp_path / "sessions"
         pid_dir.mkdir(parents=True)
         (pid_dir / f"{os.getpid()}.json").write_text(json.dumps({
@@ -419,6 +419,23 @@ class TestHelpers:
         (pid_dir / f"{os.getpid()}.json").write_text(json.dumps(record))
         sessions, unreadable = scan_live_sessions(tmp_path)
         assert [s.pid for s in sessions] == [os.getpid()]
+        assert unreadable == 0
+        assert not profile_is_quiescent(tmp_path)
+
+    def test_claude_record_beside_a_skipped_record_stays_live(self, tmp_path, monkeypatch):
+        """One profile can hold a claude record and an omp record. Skipping the
+        omp one must not hide the claude one, or a guard opens under a live
+        claude instance."""
+        monkeypatch.setattr("claude_swap.process_detection.is_pid_alive", lambda pid: True)
+        monkeypatch.setattr("claude_swap.process_detection.pid_matches_record", lambda pid, proc_start: True)
+        pid_dir = tmp_path / "sessions"
+        pid_dir.mkdir(parents=True)
+        (pid_dir / "4242.json").write_text(json.dumps(
+            {"pid": 4242, "entrypoint": "cli"}))
+        (pid_dir / "4343.json").write_text(json.dumps(
+            {"pid": 4343, "entrypoint": "omp", "harness": "omp"}))
+        sessions, unreadable = scan_live_sessions(tmp_path)
+        assert [s.pid for s in sessions] == [4242]
         assert unreadable == 0
         assert not profile_is_quiescent(tmp_path)
 
