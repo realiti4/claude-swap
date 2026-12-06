@@ -488,6 +488,52 @@ class TestListJsonUsableAt:
             else:
                 assert "usableAt" not in row
 
+    @pytest.mark.parametrize(
+        ("line", "fable_1", "kept"), [(99.0, 95.0, True), (80.0, 85.0, False)]
+    )
+    def test_the_model_window_is_judged_on_each_accounts_own_line(
+        self, switcher, line, fable_1, kept
+    ):
+        """The global line is 90. Slot 1 on a 99 line is open at Fable 95, so
+        the engine keeps the model set and slots 2 to 4 wait for Fable. On an
+        80 line the same slot is walled at Fable 85, so the window binds every
+        account and the engine drops the set, which the list must follow."""
+        from claude_swap.settings import set_setting
+        from claude_swap.usage_store import UsageEntry
+
+        set_setting(switcher.backup_dir, "autoswitch.strategy", "dynamic")
+        set_setting(switcher.backup_dir, "autoswitch.model", "Fable")
+        switcher.set_account_threshold("1", line)
+        reset = _iso_in(5 * 3600)
+        entries = {
+            str(n): UsageEntry(
+                last_good={
+                    "five_hour": {"pct": 20.0, "resets_at": _iso_in(3600)},
+                    "seven_day": {"pct": 30.0, "resets_at": _iso_in(86400)},
+                    "scoped": [
+                        {
+                            "name": "Fable",
+                            "pct": fable_1 if n == 1 else 100.0,
+                            "resets_at": reset,
+                        }
+                    ],
+                },
+                fetched_at=time.time(),
+                age_s=0.0,
+            )
+            for n in (1, 2, 3, 4)
+        }
+        rows = {
+            a["number"]: a
+            for a in self._payload(switcher, entries, usable_first=True)["accounts"]
+        }
+        assert "usableAt" not in rows[1]
+        for num in (2, 3, 4):
+            if kept:
+                assert rows[num]["usableAt"] == reset
+            else:
+                assert "usableAt" not in rows[num]
+
 
 # --------------------------------------------------------------------------- #
 # --status --json

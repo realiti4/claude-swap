@@ -8526,8 +8526,13 @@ class ClaudeAccountSwitcher:
             # Function-local: autoswitch imports this module at load.
             from claude_swap.autoswitch import _model_window_binds_everywhere
 
+            lines = {
+                num: policy.threshold
+                for num, policy in self.account_policies().items()
+                if policy.threshold is not None
+            }
             if _model_window_binds_everywhere(
-                values, models, threshold, weekly_threshold
+                values, models, threshold, weekly_threshold, lines
             ):
                 models = ()
         return {
