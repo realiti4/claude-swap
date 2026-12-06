@@ -47,6 +47,10 @@ Weekly windows (`sevenDay` and per-model `scoped` entries, never `fiveHour`) add
 
 The two projections stay `--json`-only, since a linear projection is too rough to present as fact in the UI.
 
+## `cswap resets --json`
+
+`cswap resets [--hourly | --weekly] --json` emits `{"schemaVersion": 1, "sortBy": "next"|"hourly"|"weekly", "activeAccountNumber": …, "accounts": […]}` ordered by the selected reset window (accounts without an upcoming reset sort last). Each account row carries `number`, `email`, `active`, `usageStatus`, `nextResetAt`, `hourly`, and `weekly` (plus optional `alias` and `disabled`); each non-null window holds `resetsAt`, `countdown`, `clock`, `passed`, and optional `pct`.
+
 ## `cswap auto --json`
 
 `cswap auto --json` emits an event stream instead: one JSON object per line (`{"schemaVersion":1,"event":"switch","ts":…, …}`) with kinds like `poll`, `switch`, `no-switch`, `account-quarantined`, `all-exhausted`, `error`. The contract is additive: new kinds and fields may appear, so scripts should ignore unknown ones.

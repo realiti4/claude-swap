@@ -218,6 +218,7 @@ cswap auto                      # Auto-switch when nearing rate limits (see abov
 cswap config                    # Show or edit settings (see Configuration below)
 cswap list                      # Show all accounts with 5h/7d usage and reset times
 cswap list --token-status       # Add source-labelled OAuth token diagnostics
+cswap resets                    # List accounts ordered by next reset (--hourly / --weekly)
 cswap status                    # Show current account
 cswap login --email me@x.com    # Sign in to another account, pre-filling its address
 cswap add --slot 3              # Add account to a specific slot (prompts before overwrite)

@@ -14,7 +14,7 @@ import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from claude_swap import macos_keychain
 
@@ -7751,6 +7751,56 @@ class ClaudeAccountSwitcher:
                         print(f"  {dimmed('●')} {muted(label)}   {muted(cwd)}  {dimmed(f'({", ".join(parts)})')}")
         except Exception:
             self._logger.debug("Failed to detect running instances", exc_info=True)
+
+    def list_resets(
+        self,
+        sort_by: Literal["next", "hourly", "weekly"] = "next",
+        json_output: bool = False,
+        fetch: set[str] | None = None,
+    ) -> dict | None:
+        """List managed accounts sorted by next usage reset time.
+
+        In ``json_output`` mode, returns the schema-v1 payload (printing nothing)
+        for the CLI to serialize; otherwise prints the aligned table and returns None.
+        """
+        from claude_swap import resets
+
+        if not self.sequence_file.exists():
+            if json_output:
+                return resets.resets_payload([], sort_by=sort_by, active_account_number=None)
+            print(dimmed("No accounts are managed yet."))
+            return None
+
+        accounts_info = self._build_accounts_info()
+        if not accounts_info:
+            if json_output:
+                return resets.resets_payload([], sort_by=sort_by, active_account_number=None)
+            print(dimmed("No accounts are managed yet."))
+            return None
+
+        entries = self._collect_usage_entries(accounts_info, fetch=fetch)
+        seq_data = self._get_sequence_data() or {}
+        disabled_by_slot = {
+            str(info[0]): self._disabled_from_data(seq_data, str(info[0]))
+            for info in accounts_info
+        }
+        now = self._usage_store.clock()
+        rows = resets.build_reset_rows(
+            accounts_info,
+            entries,
+            disabled_by_slot,
+            sort_by=sort_by,
+            now=now,
+            decision_grade=json_output,
+        )
+        if json_output:
+            active_num = next((info[0] for info in accounts_info if info[4]), None)
+            return resets.resets_payload(
+                rows, sort_by=sort_by, active_account_number=active_num
+            )
+        for line in resets.render_resets_table(rows):
+            print(line)
+        return None
 
     def _bar_layout(
         self, indent: int, blocks: list[tuple[UsageEntry, float | None]]

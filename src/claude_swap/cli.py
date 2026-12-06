@@ -1019,6 +1019,73 @@ def _print_threshold_table(switcher: ClaudeAccountSwitcher) -> None:
         print(f"  Account-{num}  {value:g}%")
 
 
+def _resets_command(argv: list[str]) -> None:
+    """Handle `cswap resets [--hourly | --weekly] [--json]`."""
+    parser = argparse.ArgumentParser(
+        prog=f"{_prog_name()} resets",
+        description=(
+            "List managed accounts ordered by their next usage reset time "
+            "(soonest first)."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""
+Examples:
+  cswap resets           # soonest upcoming reset (hourly or weekly)
+  cswap resets --hourly  # sort by next 5-hour window reset
+  cswap resets --weekly  # sort by next 7-day window reset
+  cswap resets --json    # machine-readable JSON output
+        """,
+    )
+    sort_group = parser.add_mutually_exclusive_group()
+    sort_group.add_argument(
+        "--hourly",
+        action="store_true",
+        help="Sort by next 5-hour (hourly) reset time",
+    )
+    sort_group.add_argument(
+        "--weekly",
+        action="store_true",
+        help="Sort by next 7-day (weekly) reset time",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit machine-readable JSON to stdout",
+    )
+    parser.add_argument("--debug", action="store_true", help="Enable debug logging")
+    args = parser.parse_args(argv)
+
+    sort_by = "hourly" if args.hourly else ("weekly" if args.weekly else "next")
+    try:
+        interactive = (
+            False
+            if args.json
+            else bool(sys.stdin.isatty() and sys.stderr.isatty())
+        )
+    except (AttributeError, ValueError):
+        interactive = False
+
+    try:
+        switcher = ClaudeAccountSwitcher(debug=args.debug, interactive=interactive)
+        _guard_root(switcher)
+        payload = switcher.list_resets(sort_by=sort_by, json_output=args.json)
+    except ClaudeSwitchError as e:
+        if args.json:
+            print(json.dumps(error_envelope(e), indent=2))
+        else:
+            error(f"Error: {e}")
+        sys.exit(1)
+    except KeyboardInterrupt:
+        print(
+            f"\n{dimmed('Operation cancelled')}",
+            file=sys.stderr if args.json else sys.stdout,
+        )
+        sys.exit(130)
+
+    if args.json and payload is not None:
+        print(json.dumps(payload, indent=2))
+
+
 def _priority_command(argv: list[str]) -> None:
     """Set, clear, or inspect tiers without enabling the strategy implicitly."""
     parser = argparse.ArgumentParser(
@@ -1792,6 +1859,9 @@ def main() -> None:
     if argv and argv[0] == "move":
         _move_command(argv[1:])
         return
+    if argv and argv[0] == "resets":
+        _resets_command(argv[1:])
+        return
 
     # Bare `cswap` in an interactive terminal opens the TUI dashboard (like
     # lazygit/k9s). TTY-gated on both ends so scripts and pipes keep getting
@@ -1812,6 +1882,7 @@ def main() -> None:
 Commands:
   %(prog)s help                       show this help
   %(prog)s list                       list managed accounts
+  %(prog)s resets [--hourly|--weekly] list accounts sorted by next usage reset
   %(prog)s status                     show current account
   %(prog)s switch                     rotate to the next account
   %(prog)s switch <num|email>         switch to a specific account
