@@ -462,6 +462,28 @@ class TestListJsonUsableAt:
         assert row["usageStatus"] == "unavailable"
         assert "usableAt" not in row
 
+    def test_a_lapsed_model_window_on_a_trust_extended_reading_is_unknown(self, switcher):
+        # The engine reads such a reading as unknown (``decision_value`` with
+        # the configured models); the list must not rank it as usable.
+        from claude_swap.usage_store import STALE_OK_S, UsageEntry
+
+        age_s = STALE_OK_S + 60.0
+        entries = self._entries()
+        entries["1"] = UsageEntry(
+            last_good={
+                "five_hour": {"pct": 20.0, "resets_at": _iso_in(600)},
+                "seven_day": {"pct": 30.0, "resets_at": _iso_in(86400)},
+                "scoped": [{"name": "Fable", "pct": 100.0, "resets_at": _iso_in(-600)}],
+            },
+            fetched_at=time.time() - age_s,
+            age_s=age_s,
+            trust_extended=True,
+        )
+        switcher._poll_inputs_override = (95.0, None, ("Fable",))
+        payload = self._payload(switcher, entries, usable_first=True)
+        assert [a["number"] for a in payload["accounts"]] == [4, 3, 1, 2]
+        assert "usableAt" not in payload["accounts"][2]
+
 
 # --------------------------------------------------------------------------- #
 # --status --json

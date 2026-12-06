@@ -8214,11 +8214,13 @@ class ClaudeAccountSwitcher:
         ``models=()`` (account-wide 5h/7d only), deliberately, and every
         other ``decision_value()`` call in this file (the CLI's
         ``--list``/``--status`` JSON, the lockstep-usage duplicate-account
-        heuristic) matches it: a pinned model's scoped window is a property
-        of `cswap auto`'s ``AutoSwitchSettings.model``, which lives on the
-        ENGINE, not on ``ClaudeAccountSwitcher`` — this class holds no model
-        to scope by TODAY. A manual `cswap switch`/`--list`/`--status` shows
-        the account-wide picture; only the auto-switch engine (which holds
+        heuristic) matches it, except ``_availability_by_slot``, which scopes
+        by the configured models so ``--usable-first`` ranks an account as
+        the engine reads it. A pinned model's scoped window is a property of
+        `cswap auto`'s ``AutoSwitchSettings.model``, which lives on the
+        ENGINE, not on ``ClaudeAccountSwitcher``: these callers hold no model
+        to scope by. A manual `cswap switch`/`--list`/`--status` shows the
+        account-wide picture; only the auto-switch engine (which holds
         ``self._models``) folds a pinned model's window into what it reads
         as "rolled" or "spent". Widening these to a model needs resolving one
         from settings at a single default-resolution site (the way
@@ -8478,7 +8480,7 @@ class ClaudeAccountSwitcher:
         now = self._usage_store.clock()
         out: dict[str, oauth.Availability] = {}
         for info in accounts_info:
-            value = entries[str(info[0])].decision_value()
+            value = entries[str(info[0])].decision_value(models)
             usage = value if isinstance(value, dict) else None
             out[str(info[0])] = oauth.account_availability(usage, now, models)
         return out
