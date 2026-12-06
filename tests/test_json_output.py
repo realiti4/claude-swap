@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
@@ -188,6 +189,11 @@ class TestJsonHelpers:
 
         assert "loginExpiresAt" not in account_row(1, "a@x.com", "", "", True, None)
 
+    def test_account_row_carries_usable_at_only_when_given(self):
+        row = account_row(1, "a@x.com", "", "", True, None, usable_at="2026-12-07T15:12:00Z")
+        assert row["usableAt"] == "2026-12-07T15:12:00Z"
+        assert "usableAt" not in account_row(1, "a@x.com", "", "", True, None)
+
 
 # --------------------------------------------------------------------------- #
 # --list --json
@@ -368,6 +374,165 @@ class TestListJson:
             # The failed refetch is why the row is unavailable, so it says so.
             assert row["usageError"] == "timeout"
             assert row["usageRetryAt"].endswith("Z")
+
+
+def _iso_in(seconds: float) -> str:
+    return (
+        (datetime.now(timezone.utc) + timedelta(seconds=seconds))
+        .isoformat(timespec="seconds")
+        .replace("+00:00", "Z")
+    )
+
+
+class TestListJsonUsableAt:
+    """``usableAt`` on every ``list --json``, and ``--usable-first`` ordering."""
+
+    @pytest.fixture
+    def switcher(self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict):
+        accounts = sample_sequence_data["accounts"]
+        accounts["1"]["email"] = "test@example.com"
+        for num in (3, 4):
+            accounts[str(num)] = {"email": f"account{num}@example.com", "uuid": f"uuid-{num}"}
+        sample_sequence_data["sequence"] = [1, 2, 3, 4]
+        switcher = ClaudeAccountSwitcher()
+        switcher._setup_directories()
+        switcher._write_json(switcher.sequence_file, sample_sequence_data)
+        return switcher
+
+    def _entries(self, *, age_3: float = 0.0) -> dict:
+        """Slot 1 waits on its weekly limit, slot 2 has no reading, slot 3
+        waits on its 5h limit, slot 4 is usable."""
+        from claude_swap.usage_store import UsageEntry
+
+        def measured(usage: dict, age_s: float = 0.0) -> UsageEntry:
+            return UsageEntry(last_good=usage, fetched_at=time.time() - age_s, age_s=age_s)
+
+        return {
+            "1": measured({
+                "five_hour": {"pct": 20.0, "resets_at": _iso_in(600)},
+                "seven_day": {"pct": 100.0, "resets_at": _iso_in(86400 + 1800)},
+            }),
+            "2": UsageEntry(sentinel=USAGE_TOKEN_EXPIRED),
+            "3": measured(
+                {
+                    "five_hour": {"pct": 100.0, "resets_at": _iso_in(40 * 60)},
+                    "seven_day": {"pct": 60.0, "resets_at": _iso_in(4 * 86400)},
+                },
+                age_s=age_3,
+            ),
+            "4": measured({"five_hour": {"pct": 30.0, "resets_at": _iso_in(3600)}}),
+        }
+
+    def _payload(self, switcher, entries, **kwargs) -> dict:
+        creds = json.dumps({"claudeAiOauth": {"accessToken": "sk-test"}})
+        with patch.object(switcher, "_read_credentials", return_value=creds), \
+             patch.object(switcher, "_read_account_credentials", return_value=creds), \
+             patch.object(switcher, "_collect_usage_entries", return_value=entries):
+            return switcher.list_accounts(json_output=True, **kwargs)
+
+    def test_usable_at_marks_accounts_at_a_limit_in_the_usual_order(self, switcher):
+        payload = self._payload(switcher, self._entries())
+        assert [a["number"] for a in payload["accounts"]] == [1, 2, 3, 4]
+        by_num = {a["number"]: a for a in payload["accounts"]}
+        # The resetsAt of the window holding the account, as the API sent it.
+        assert by_num[1]["usableAt"] == by_num[1]["usage"]["sevenDay"]["resetsAt"]
+        assert by_num[3]["usableAt"] == by_num[3]["usage"]["fiveHour"]["resetsAt"]
+        assert "usableAt" not in by_num[2]
+        assert "usableAt" not in by_num[4]
+
+    def test_usable_first_orders_the_accounts(self, switcher):
+        payload = self._payload(switcher, self._entries(), usable_first=True)
+        assert [a["number"] for a in payload["accounts"]] == [4, 3, 1, 2]
+        assert payload["activeAccountNumber"] == 1
+
+    def test_a_reading_too_old_to_act_on_counts_as_unknown(self, switcher):
+        # The JSON judges the decision-grade reading, as its ``usage`` does.
+        payload = self._payload(switcher, self._entries(age_3=4000.0), usable_first=True)
+        assert [a["number"] for a in payload["accounts"]] == [4, 1, 2, 3]
+        row = payload["accounts"][-1]
+        assert row["usageStatus"] == "unavailable"
+        assert "usableAt" not in row
+
+    @pytest.mark.parametrize(
+        ("strategy", "blocked"), [("dynamic", False), ("best", True)]
+    )
+    def test_a_model_window_binding_every_account_blocks_only_where_the_engine_agrees(
+        self, switcher, strategy, blocked
+    ):
+        """``dynamic`` drops the model set when the model window binds every
+        account while 5h/7d are open (#321), so the list must not read that as
+        a blackout; ``best`` never drops it, so the list keeps the block."""
+        from claude_swap.settings import set_setting
+        from claude_swap.usage_store import UsageEntry
+
+        set_setting(switcher.backup_dir, "autoswitch.strategy", strategy)
+        set_setting(switcher.backup_dir, "autoswitch.model", "Fable")
+        reset = _iso_in(5 * 3600)
+        entries = {
+            str(n): UsageEntry(
+                last_good={
+                    "five_hour": {"pct": 20.0, "resets_at": _iso_in(3600)},
+                    "seven_day": {"pct": 30.0, "resets_at": _iso_in(86400)},
+                    "scoped": [{"name": "Fable", "pct": 100.0, "resets_at": reset}],
+                },
+                fetched_at=time.time(),
+                age_s=0.0,
+            )
+            for n in (1, 2, 3, 4)
+        }
+        payload = self._payload(switcher, entries, usable_first=True)
+        assert [a["number"] for a in payload["accounts"]] == [1, 2, 3, 4]
+        for row in payload["accounts"]:
+            if blocked:
+                assert row["usableAt"] == reset
+            else:
+                assert "usableAt" not in row
+
+    @pytest.mark.parametrize(
+        ("line", "fable_1", "kept"), [(99.0, 95.0, True), (80.0, 85.0, False)]
+    )
+    def test_the_model_window_is_judged_on_each_accounts_own_line(
+        self, switcher, line, fable_1, kept
+    ):
+        """The global line is 90. Slot 1 on a 99 line is open at Fable 95, so
+        the engine keeps the model set and slots 2 to 4 wait for Fable. On an
+        80 line the same slot is walled at Fable 85, so the window binds every
+        account and the engine drops the set, which the list must follow."""
+        from claude_swap.settings import set_setting
+        from claude_swap.usage_store import UsageEntry
+
+        set_setting(switcher.backup_dir, "autoswitch.strategy", "dynamic")
+        set_setting(switcher.backup_dir, "autoswitch.model", "Fable")
+        switcher.set_account_threshold("1", line)
+        reset = _iso_in(5 * 3600)
+        entries = {
+            str(n): UsageEntry(
+                last_good={
+                    "five_hour": {"pct": 20.0, "resets_at": _iso_in(3600)},
+                    "seven_day": {"pct": 30.0, "resets_at": _iso_in(86400)},
+                    "scoped": [
+                        {
+                            "name": "Fable",
+                            "pct": fable_1 if n == 1 else 100.0,
+                            "resets_at": reset,
+                        }
+                    ],
+                },
+                fetched_at=time.time(),
+                age_s=0.0,
+            )
+            for n in (1, 2, 3, 4)
+        }
+        rows = {
+            a["number"]: a
+            for a in self._payload(switcher, entries, usable_first=True)["accounts"]
+        }
+        assert "usableAt" not in rows[1]
+        for num in (2, 3, 4):
+            if kept:
+                assert rows[num]["usableAt"] == reset
+            else:
+                assert "usableAt" not in rows[num]
 
 
 # --------------------------------------------------------------------------- #

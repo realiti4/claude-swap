@@ -52,6 +52,7 @@ from claude_swap.credentials import (  # noqa: F401  (constants re-exported for 
     ActiveCredentials,
     CredentialStore,
     looks_like_api_key,
+    looks_like_session_key,
     merge_shared_credential_fields,
     newer_login,
     shared_credential_fields,
@@ -343,6 +344,37 @@ def _plan_marker(record: dict | None, now: float) -> str:
     if now - record["fetchedAt"] >= 2 * subscription.PLAN_TTL_S:
         marker += f" {dimmed('(' + format_age(int(record['fetchedAt'] * 1000)) + ')')}"
     return marker
+
+
+_AVAILABILITY_RANK = {"usable": 0, "blocked": 1, "unknown": 2}
+
+
+def _usable_first(
+    accounts_info: list[tuple[int, str, str, str, bool, str, str]],
+    availability: dict[str, oauth.Availability],
+) -> list[tuple[int, str, str, str, bool, str, str]]:
+    """``accounts_info`` in the order of ``cswap list --usable-first``.
+
+    Accounts that can serve requests now come first, then those at a limit,
+    soonest usable again first, then those at a limit with no known end, then
+    those whose usage is unknown. The sort is stable, so accounts that tie
+    keep their usual list order.
+    """
+
+    def key(info: tuple[int, str, str, str, bool, str, str]) -> tuple[int, bool, float]:
+        avail = availability[str(info[0])]
+        ts = avail.resets_ts
+        return (_AVAILABILITY_RANK[avail.state], ts is None, ts or 0.0)
+
+    return sorted(accounts_info, key=key)
+
+
+def _usable_in(avail: oauth.Availability | None, now: float) -> str | None:
+    """The countdown (``"40m"``) a ``--usable-first`` header shows for an
+    account at its limit, or None when there is no known end to wait for."""
+    if avail is None or avail.resets_ts is None:
+        return None
+    return oauth.format_countdown(avail.resets_ts - now)
 
 
 def _usage_entry_lines(
@@ -5316,7 +5348,9 @@ class ClaudeAccountSwitcher:
         family (``sk-ant-api03-…``, ``sk-ant-usr-…``, …) is a managed API key
         (stored raw, activated on Claude Code's API-key auth axis); an OAuth-prefixed
         ``sk-ant-oat…`` token — or anything else — is treated as an OAuth
-        setup-token. No Anthropic API calls are made.
+        setup-token. A claude.ai session key (``sk-ant-sid…``) is refused:
+        Claude Code cannot sign in with one, and it would otherwise be stored
+        and activated as an API key. No Anthropic API calls are made.
 
         Args:
             token: Raw OAuth setup-token or ``sk-ant-…`` API key, or ``"-"`` to read
@@ -5343,6 +5377,13 @@ class ClaudeAccountSwitcher:
         token = token.strip()
         if not token:
             raise ValidationError("Token cannot be empty")
+        if looks_like_session_key(token):
+            raise ValidationError(
+                "This is a claude.ai session key (sk-ant-sid...), the browser's "
+                "login cookie, and Claude Code cannot sign in with it. Use "
+                "'cswap login' to add the account through the browser, or "
+                "'claude setup-token' for a token add-token accepts."
+            )
 
         is_api_key = looks_like_api_key(token)
 
@@ -8480,17 +8521,59 @@ class ClaudeAccountSwitcher:
                     break
         return out
 
+    def _availability_by_slot(
+        self,
+        accounts_info: list[tuple[int, str, str, str, bool, str, str]],
+        entries: dict[str, UsageEntry],
+    ) -> dict[str, oauth.Availability]:
+        """Each slot's ``oauth.Availability``, judged as the usage-aware switch
+        strategies judge it: on the decision-grade value
+        (``UsageEntry.decision_value``) and the windows ``autoswitch.model``
+        names, except that under ``dynamic`` a model window binding every
+        account is not a blackout and is dropped, as the engine drops it. A
+        sentinel such as "token expired", or a reading too old to act on,
+        leaves the account unknown."""
+        threshold, weekly_threshold, models = self._poll_policy_inputs()
+        now = self._usage_store.clock()
+        values = {
+            str(info[0]): entries[str(info[0])].decision_value()
+            for info in accounts_info
+        }
+        if models and load_settings(self.backup_dir).strategy == "dynamic":
+            # Function-local: autoswitch imports this module at load.
+            from claude_swap.autoswitch import _model_window_binds_everywhere
+
+            lines = {
+                num: policy.threshold
+                for num, policy in self.account_policies().items()
+                if policy.threshold is not None
+            }
+            if _model_window_binds_everywhere(
+                values, models, threshold, weekly_threshold, lines
+            ):
+                models = ()
+        return {
+            slot: oauth.account_availability(
+                value if isinstance(value, dict) else None, now, models
+            )
+            for slot, value in values.items()
+        }
+
     def _build_list_payload(
         self,
         accounts_info: list[tuple[int, str, str, str, bool, str, str]],
         entries: dict[str, UsageEntry],
         plans: dict[str, dict] | None = None,
+        usable_first: bool = False,
     ) -> dict:
         """Build the ``--list --json`` payload from gathered account + usage data."""
         active_num: int | None = None
         accounts = []
         seq_data = self._get_sequence_data() or {}
         now = self._usage_store.clock()
+        availability = self._availability_by_slot(accounts_info, entries)
+        if usable_first:
+            accounts_info = _usable_first(accounts_info, availability)
         for num, email, org_name, org_uuid, is_active, creds, alias in accounts_info:
             if is_active:
                 active_num = num
@@ -8515,6 +8598,7 @@ class ClaudeAccountSwitcher:
                     policy=self._policy_from_data(seq_data, str(num)),
                     login_expires_at=oauth.login_expires_at_iso(creds),
                     subscription_plan=(plans or {}).get(str(num)),
+                    usable_at=availability[str(num)].resets_at,
                 )
             )
         payload = {
@@ -8540,6 +8624,7 @@ class ClaudeAccountSwitcher:
         show_token_status: bool = False,
         json_output: bool = False,
         fetch: set[str] | None = None,
+        usable_first: bool = False,
     ) -> dict | None:
         """List all managed accounts.
 
@@ -8549,6 +8634,12 @@ class ClaudeAccountSwitcher:
         ``fetch`` restricts which accounts *may* be fetched this pass (the TUI
         watch view's adaptive set); ``None`` — the CLI default — leaves every
         stale account eligible.
+
+        ``usable_first`` orders the accounts by when they can serve requests
+        (``_usable_first``) and heads each account at a limit with when it is
+        usable again. Both views judge the decision-grade value, so they agree
+        with each other and with the usage-aware switch strategies; the human
+        view still prints an older reading, headed "last read ... ago".
         """
         if not self.sequence_file.exists():
             # JSON mode must never prompt — emit an empty list instead of the
@@ -8568,7 +8659,14 @@ class ClaudeAccountSwitcher:
         plans = self._plans_for_pass(accounts_info, fetch)
 
         if json_output:
-            return self._build_list_payload(accounts_info, entries, plans)
+            return self._build_list_payload(
+                accounts_info, entries, plans, usable_first=usable_first
+            )
+
+        availability: dict[str, oauth.Availability] = {}
+        if usable_first:
+            availability = self._availability_by_slot(accounts_info, entries)
+            accounts_info = _usable_first(accounts_info, availability)
 
         seq_data = self._get_sequence_data() or {}
         tag_mode = load_ui_settings(self.backup_dir).org_tag
@@ -8584,6 +8682,7 @@ class ClaudeAccountSwitcher:
         for i, (num, email, org_name, org_uuid, is_active, creds, alias) in enumerate(accounts_info):
             disabled = self._disabled_from_data(seq_data, str(num))
             plan = plans.get(str(num))
+            usable_in = _usable_in(availability.get(str(num)), self._usage_store.clock())
             if layout is not None:
                 from claude_swap import list_view
 
@@ -8600,6 +8699,7 @@ class ClaudeAccountSwitcher:
                     disabled=disabled,
                     plan=plan["plan"] if plan else None,
                     plan_age=plan_age,
+                    usable_in=usable_in,
                 )
                 print(list_view.to_ansi(header))
             else:
@@ -8611,6 +8711,8 @@ class ClaudeAccountSwitcher:
                 if disabled:
                     markers += f" {muted('(disabled)')}"
                 markers += _plan_marker(plan, self._usage_store.clock())
+                if usable_in is not None:
+                    markers += f" {muted(f'· usable in {usable_in}')}"
                 print(f"  {num}: {label}{tag}{markers}")
             login_expires_at = oauth.login_expires_at_epoch(creds)
             for line in _usage_entry_lines(entries[str(num)], login_expires_at, num, layout):
@@ -11426,9 +11528,11 @@ class ClaudeAccountSwitcher:
         - Any stale legacy ~/.claude-swap-backup directory left around from
           before the XDG migration
 
-        One file is left on purpose: ``session.MIGRATION_LOCK`` in ``~/.claude``,
-        an empty lock file. Deleting a lock another launch may be holding lets
-        a third one take a fresh copy of it at the same time.
+        Two files are left on purpose, both empty lock files in ``~/.claude``:
+        ``session.MIGRATION_LOCK``, and where ``cswap desktop`` works
+        ``desktop.LAUNCH_LOCK``, which this holds while it deletes. Deleting
+        a lock another launch may be holding lets a third one take a fresh
+        copy of it at the same time.
         """
         self._refuse_session_shell()
         legacy = get_legacy_backup_root()
@@ -11532,83 +11636,86 @@ class ClaudeAccountSwitcher:
             print(dimmed("Cancelled"))
             return
 
-        # Again, before anything is deleted: a window may have been opened
-        # while the question waited.
-        desktop.ensure_none_open(self.backup_dir)
-
         removed_items = []
 
-        # Remove credentials. On macOS backups may be in the Keychain and/or .enc
-        # files (auto-fallback), so clean both; Linux/WSL/Windows are file-only.
-        data = self._get_sequence_data()
-        if data:
-            for account_num, account_info in data.get("accounts", {}).items():
-                email = account_info.get("email", "")
-                nums = [account_num]
-                if str(account_num) != "None":
-                    nums.append("None")
-                usernames = [f"account-{num}-{email}" for num in nums]
+        # Window starts wait from this last look for an open window until
+        # the backup directory is gone: one started in between would have
+        # its folder deleted under it. A window opened while the question
+        # waited stops the purge here, before anything is deleted.
+        with desktop.starts_held():
+            desktop.ensure_none_open(self.backup_dir)
 
-                # .enc files (Linux/WSL/Windows always; macOS fallback copies).
-                for num in nums:
-                    cred_file = self.credentials_dir / f".creds-{num}-{email}.enc"
-                    try:
-                        if cred_file.exists():
-                            cred_file.unlink()
-                            removed_items.append(f"Credential file: {cred_file.name}")
-                    except Exception:
-                        pass  # Ignore errors during purge
+            # Remove credentials. On macOS backups may be in the Keychain and/or .enc
+            # files (auto-fallback), so clean both; Linux/WSL/Windows are file-only.
+            data = self._get_sequence_data()
+            if data:
+                for account_num, account_info in data.get("accounts", {}).items():
+                    email = account_info.get("email", "")
+                    nums = [account_num]
+                    if str(account_num) != "None":
+                        nums.append("None")
+                    usernames = [f"account-{num}-{email}" for num in nums]
 
-                # macOS Keychain items via `security` (current macOS backend).
-                if self.platform == Platform.MACOS:
-                    for username in usernames:
+                    # .enc files (Linux/WSL/Windows always; macOS fallback copies).
+                    for num in nums:
+                        cred_file = self.credentials_dir / f".creds-{num}-{email}.enc"
                         try:
-                            macos_keychain.delete_password(SECURITY_SERVICE, username)
-                            removed_items.append(f"Credential: {username}")
+                            if cred_file.exists():
+                                cred_file.unlink()
+                                removed_items.append(f"Credential file: {cred_file.name}")
                         except Exception:
                             pass  # Ignore errors during purge
 
-                # Items the legacy ``keyring`` library stored (service
-                # ``claude-code``) that the keyring → security migration left
-                # behind: its keyring-less fallback in 0.23–0.30 copied without
-                # deleting, a delete can fail, and an ambiguous account-None is
-                # never attributed. Best-effort through ``security`` (deleting
-                # another app's item never prompts). Checked attribute-only first
-                # so the summary lists only items that were there. Windows
-                # Credential Manager entries from before 0.11 are out of reach
-                # without the keyring library; Linux/WSL never used one.
-                if self.platform == Platform.MACOS:
-                    for username in usernames:
-                        try:
-                            if macos_keychain.item_exists(KEYRING_SERVICE, username):
-                                macos_keychain.delete_password(KEYRING_SERVICE, username)
-                                removed_items.append(
-                                    f"Legacy keyring credential: {username}"
-                                )
-                        except Exception:
-                            pass  # Ignore errors during purge
+                    # macOS Keychain items via `security` (current macOS backend).
+                    if self.platform == Platform.MACOS:
+                        for username in usernames:
+                            try:
+                                macos_keychain.delete_password(SECURITY_SERVICE, username)
+                                removed_items.append(f"Credential: {username}")
+                            except Exception:
+                                pass  # Ignore errors during purge
 
-        # Session-profile keychain entries must go BEFORE the backup dir:
-        # the hashed service names are derived from the dir paths and can't
-        # be recomputed once the directories are deleted.
-        if session_dirs:
-            from claude_swap.session import delete_macos_keychain_entry
+                    # Items the legacy ``keyring`` library stored (service
+                    # ``claude-code``) that the keyring → security migration left
+                    # behind: its keyring-less fallback in 0.23–0.30 copied without
+                    # deleting, a delete can fail, and an ambiguous account-None is
+                    # never attributed. Best-effort through ``security`` (deleting
+                    # another app's item never prompts). Checked attribute-only first
+                    # so the summary lists only items that were there. Windows
+                    # Credential Manager entries from before 0.11 are out of reach
+                    # without the keyring library; Linux/WSL never used one.
+                    if self.platform == Platform.MACOS:
+                        for username in usernames:
+                            try:
+                                if macos_keychain.item_exists(KEYRING_SERVICE, username):
+                                    macos_keychain.delete_password(KEYRING_SERVICE, username)
+                                    removed_items.append(
+                                        f"Legacy keyring credential: {username}"
+                                    )
+                            except Exception:
+                                pass  # Ignore errors during purge
 
-            for d in session_dirs:
-                delete_macos_keychain_entry(d)
-            removed_items.append(
-                f"Session profiles: {', '.join(d.name for d in session_dirs)}"
-            )
+            # Session-profile keychain entries must go BEFORE the backup dir:
+            # the hashed service names are derived from the dir paths and can't
+            # be recomputed once the directories are deleted.
+            if session_dirs:
+                from claude_swap.session import delete_macos_keychain_entry
 
-        # Remove backup directory
-        if self.backup_dir.exists():
-            # Close log handlers before deleting (required on Windows)
-            for handler in self._logger.handlers[:]:
-                handler.close()
-                self._logger.removeHandler(handler)
+                for d in session_dirs:
+                    delete_macos_keychain_entry(d)
+                removed_items.append(
+                    f"Session profiles: {', '.join(d.name for d in session_dirs)}"
+                )
 
-            shutil.rmtree(self.backup_dir)
-            removed_items.append(f"Directory: {self.backup_dir}")
+            # Remove backup directory
+            if self.backup_dir.exists():
+                # Close log handlers before deleting (required on Windows)
+                for handler in self._logger.handlers[:]:
+                    handler.close()
+                    self._logger.removeHandler(handler)
+
+                shutil.rmtree(self.backup_dir)
+                removed_items.append(f"Directory: {self.backup_dir}")
 
         # Also clean a stale legacy directory if it somehow still exists
         # (e.g. a partial pre-migration state, or files re-created after init).
