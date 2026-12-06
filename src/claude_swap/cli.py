@@ -583,10 +583,10 @@ def _desktop_command(argv: list[str]) -> None:
     parser = argparse.ArgumentParser(
         prog=f"{_prog_name()} desktop",
         description=(
-            "[EXPERIMENTAL, macOS] Open a Claude Desktop window for a stored "
-            "account, beside the normal app and the other accounts' windows. "
-            "Each window keeps its own sign-in: you sign in there once. With "
-            "no account, lists the windows."
+            "[EXPERIMENTAL, macOS and Windows] Open a Claude Desktop window "
+            "for a stored account, beside the normal app and the other "
+            "accounts' windows. Each window keeps its own sign-in: you sign "
+            "in there once. With no account, lists the windows."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
@@ -619,7 +619,7 @@ Examples:
         from claude_swap import desktop
 
         if not desktop.supported():
-            raise desktop.DesktopError("cswap desktop works on macOS only for now.")
+            raise desktop.DesktopError(desktop.UNSUPPORTED)
         switcher = ClaudeAccountSwitcher(debug=args.debug)
         _guard_root(switcher)
 
@@ -706,6 +706,8 @@ def _desktop_other_account_note(
 
 def _print_desktop_windows(switcher: ClaudeAccountSwitcher) -> None:
     """Print the list `cswap desktop` shows with no account."""
+    from claude_swap import desktop
+
     rows, strays = switcher.desktop_windows()
     if not rows:
         print(dimmed("No accounts are managed yet."))
@@ -728,7 +730,7 @@ def _print_desktop_windows(switcher: ClaudeAccountSwitcher) -> None:
             )
             print(f"     {muted(note)}")
     if any(r["open"] is None for r in rows if r["used"]):
-        warning("Could not read the process list, so open windows are not marked.")
+        warning(f"{desktop.cannot_tell()}, so open windows are not marked.")
     if strays:
         root = rows[0]["folder"].parent
         print(muted(
@@ -1902,7 +1904,7 @@ Commands:
   %(prog)s run <num|email> [-- ...]   run as an account, this terminal only
   %(prog)s run                        run the current dir's mapped account
   %(prog)s rc <num|email> [name]      Remote Control as an account
-  %(prog)s desktop <num|email>        Claude Desktop window for an account (macOS)
+  %(prog)s desktop <num|email>        Claude Desktop window for an account (macOS, Windows)
   %(prog)s desktop                    list the Claude Desktop windows
   %(prog)s map <num|email> [path]     map a directory to an account
   %(prog)s map                        list directory mappings
@@ -1932,6 +1934,7 @@ Aliases: ls=list  rm=remove  update=upgrade""",
   %(prog)s switch --strategy next-available # rotate, skipping rate-limited accounts
   %(prog)s switch user@example.com
   %(prog)s list --token-status
+  %(prog)s list --usable-first               # who can be used now, then who frees up next
   %(prog)s list --json
   %(prog)s import-usage usage.json --hold 600  # adopt another machine's list --json
   %(prog)s add --slot 3                      # add to a specific slot
@@ -1961,6 +1964,14 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
         "--token-status",
         action="store_true",
         help="Show source-labelled OAuth token diagnostics (use with 'list')",
+    )
+    parser.add_argument(
+        "--usable-first",
+        action="store_true",
+        help=(
+            "Order accounts by when they can be used: usable now first, then "
+            "those at a limit by when it resets (use with 'list')"
+        ),
     )
     parser.add_argument(
         "--json",
@@ -2269,6 +2280,9 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
     if args.token_status and not args.list:
         parser.error("--token-status can only be used with 'list'")
 
+    if args.usable_first and not args.list:
+        parser.error("--usable-first can only be used with 'list'")
+
     # Only the tui branch consults it, so anywhere else it parsed cleanly and
     # did nothing — `cswap watch --auto` opened the watch page in silence.
     if args.tui_auto and not args.tui:
@@ -2401,6 +2415,7 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
             payload = switcher.list_accounts(
                 show_token_status=args.token_status,
                 json_output=args.json,
+                usable_first=args.usable_first,
             )
         elif args.switch:
             from claude_swap.settings import load_settings, parse_model_names
