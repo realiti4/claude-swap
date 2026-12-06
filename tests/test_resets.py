@@ -243,6 +243,8 @@ class TestResetsCLI:
             "2": _entry(h5_s=1800, d7_s=4 * 86400),
         }
 
+        real_usage_store = switcher._usage_store.__class__
+
         with (
             patch.object(
                 ClaudeAccountSwitcher,
@@ -257,7 +259,12 @@ class TestResetsCLI:
                 "_collect_usage_entries",
                 return_value=mock_entries,
             ),
-            patch("claude_swap.usage_store.time.time", return_value=BASE_NOW),
+            patch(
+                "claude_swap.switcher.UsageStore",
+                side_effect=lambda *a, **kw: real_usage_store(
+                    *a, **{**kw, "clock": lambda: BASE_NOW}
+                ),
+            ),
         ):
             # Default / --hourly -> personal (30m) before work-1 (2h)
             monkeypatch.setattr("sys.argv", ["cswap", "resets", "--hourly"])
