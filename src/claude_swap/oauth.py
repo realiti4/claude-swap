@@ -1456,19 +1456,25 @@ def account_availability(
     passed blocks nothing: the reading predates the reset, and the figure
     describes the window that ended (:func:`window_reset_passed`). A full
     window with no readable reset keeps the account blocked with no known
-    end. A reading with no windows at all is unknown, never usable: an
-    incomplete header-probe reading proves nothing about the limits.
+    end. A refused probe's window that has ended is left out: it says when
+    to ask again, nothing about the limits. A reading left with no windows
+    is unknown, never usable: an incomplete header-probe reading proves
+    nothing about the limits.
     """
-    windows = relevant_windows(usage, models)
+    windows: list[tuple[float, str | None, float | None]] = []
+    for label, pct, resets_at in relevant_windows(usage, models):
+        ts = _reset_epoch(resets_at)
+        if label == REJECTED_LABEL and ts is not None and ts <= now:
+            continue
+        windows.append((pct, resets_at, ts))
     if not windows:
         return Availability("unknown")
     blocked = False
     end_known = True
     latest: tuple[float, str] | None = None
-    for _, pct, resets_at in windows:
+    for pct, resets_at, ts in windows:
         if pct < 100.0:
             continue
-        ts = _reset_epoch(resets_at)
         if ts is None:
             blocked, end_known = True, False
         elif ts > now:

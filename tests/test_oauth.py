@@ -222,6 +222,23 @@ class TestAccountAvailability:
         }
         assert self._availability(usage).resets_at == self._at(300)
 
+    def test_an_ended_refusal_without_limits_is_unknown_not_usable(self):
+        # The refusal only said when to ask again; the reading has no 7d window.
+        usage = {
+            "five_hour": {"pct": 5.0},
+            "source": oauth.USAGE_SOURCE_HEADERS,
+            "rejected": {"retry_after_s": 300, "resets_at": self._at(-60)},
+        }
+        assert self._availability(usage) == oauth.Availability("unknown")
+
+    def test_an_ended_refusal_leaves_the_limits_deciding(self):
+        usage = {
+            "seven_day": {"pct": 20.0},
+            "source": oauth.USAGE_SOURCE_HEADERS,
+            "rejected": {"retry_after_s": 300, "resets_at": self._at(-60)},
+        }
+        assert self._availability(usage) == oauth.Availability("usable")
+
 
 class TestRelevantWindows:
     """Test relevant_windows — the canonical window source."""

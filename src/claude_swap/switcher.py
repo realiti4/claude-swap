@@ -7590,18 +7590,18 @@ class ClaudeAccountSwitcher:
     def _availability_by_slot(
         self,
         accounts_info: list[tuple[int, str, str, str, bool, str, str]],
-        values: dict[str, dict | str | None],
+        entries: dict[str, UsageEntry],
     ) -> dict[str, oauth.Availability]:
-        """Each slot's ``oauth.Availability``, judged on ``values`` (the usage
-        value a view shows per slot). A sentinel such as "token expired"
-        carries no reading, so its account is unknown. The windows that count
-        are the ones auto-switch and the usage-aware switch strategies weigh
-        (``autoswitch.model``)."""
+        """Each slot's ``oauth.Availability``, judged as the usage-aware switch
+        strategies judge it: on the decision-grade value
+        (``UsageEntry.decision_value``) and the windows ``autoswitch.model``
+        names. A sentinel such as "token expired", or a reading too old to act
+        on, leaves the account unknown."""
         models = self._poll_policy_inputs()[2]
         now = self._usage_store.clock()
         out: dict[str, oauth.Availability] = {}
         for info in accounts_info:
-            value = values.get(str(info[0]))
+            value = entries[str(info[0])].decision_value()
             usage = value if isinstance(value, dict) else None
             out[str(info[0])] = oauth.account_availability(usage, now, models)
         return out
@@ -7618,11 +7618,7 @@ class ClaudeAccountSwitcher:
         accounts = []
         seq_data = self._get_sequence_data() or {}
         now = self._usage_store.clock()
-        # Judged on the decision-grade value, the one each row's ``usage`` carries.
-        availability = self._availability_by_slot(
-            accounts_info,
-            {slot: entry.decision_value() for slot, entry in entries.items()},
-        )
+        availability = self._availability_by_slot(accounts_info, entries)
         if usable_first:
             accounts_info = _usable_first(accounts_info, availability)
         for num, email, org_name, org_uuid, is_active, creds, alias in accounts_info:
@@ -7688,8 +7684,9 @@ class ClaudeAccountSwitcher:
 
         ``usable_first`` orders the accounts by when they can serve requests
         (``_usable_first``) and heads each account at a limit with when it is
-        usable again. Each view judges the usage it shows: the human view
-        what it prints, however old, and the JSON the decision-grade value.
+        usable again. Both views judge the decision-grade value, so they agree
+        with each other and with the usage-aware switch strategies; the human
+        view still prints an older reading, headed "last read ... ago".
         """
         if not self.sequence_file.exists():
             # JSON mode must never prompt — emit an empty list instead of the
@@ -7715,14 +7712,7 @@ class ClaudeAccountSwitcher:
 
         availability: dict[str, oauth.Availability] = {}
         if usable_first:
-            # A sentinel shows in place of any reading (``_usage_entry_lines``).
-            availability = self._availability_by_slot(
-                accounts_info,
-                {
-                    slot: entry.sentinel if entry.sentinel is not None else entry.last_good
-                    for slot, entry in entries.items()
-                },
-            )
+            availability = self._availability_by_slot(accounts_info, entries)
             accounts_info = _usable_first(accounts_info, availability)
 
         seq_data = self._get_sequence_data() or {}

@@ -622,10 +622,10 @@ class TestUsableFirst:
         entries = _usable_first_entries()
         entries["3"] = _measured_entry(
             {
-                "five_hour": {"pct": 100.0, "resets_at": _iso_in(-600)},
+                "five_hour": {"pct": 100.0, "resets_at": _iso_in(-30)},
                 "seven_day": {"pct": 60.0, "resets_at": _iso_in(4 * DAY)},
             },
-            age_s=2 * 3600,
+            age_s=120,
         )
         out = _list_output(
             four_accounts, entries, monkeypatch, capsys, terminal=False, usable_first=True
@@ -636,6 +636,23 @@ class TestUsableFirst:
             "test@example.com", "account2@example.com",
         ]
         assert "usable in" not in _header_line(out, "account3@example.com")
+
+    def test_a_reading_too_old_to_act_on_sorts_with_the_unknown(
+        self, four_accounts, capsys, monkeypatch
+    ):
+        # The same judgement as list --json and switch --strategy next-available:
+        # an old 5% says nothing about the account now. Its figures still print.
+        entries = _usable_first_entries()
+        entries["4"] = _measured_entry(_measured(5.0, 10.0), age_s=2 * 3600)
+        out = _list_output(
+            four_accounts, entries, monkeypatch, capsys, terminal=False, usable_first=True
+        )
+        assert _emails(out) == [
+            "account3@example.com", "test@example.com",
+            "account2@example.com", "account4@example.com",
+        ]
+        assert "last read 2h ago" in out
+        assert "  5%" in out
 
 
 class TestInstanceAlignment:
