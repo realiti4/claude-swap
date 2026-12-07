@@ -276,7 +276,10 @@ def _credential_object(credentials: str | None) -> dict | None:
 # one account's credential under another. keychainOverflow (Claude Code
 # 2.1.331+) points at a machine-level Keychain item cswap never swaps. It
 # follows the machine only while it holds nothing but slot and key; otherwise
-# the target slot's own pointer is kept as stored.
+# the target slot's own pointer is kept as stored. designOauth is the
+# /design-login grant: it has its own OAuth client and refresh token, Claude
+# Code uses it whichever account is logged in (2.1.270) and rotates its
+# refresh token on its own (2.1.296), so a slot's copy goes stale.
 SHARED_CREDENTIAL_KEYS = frozenset({
     "mcpOAuth",
     "mcpOAuthClientConfig",
@@ -284,6 +287,7 @@ SHARED_CREDENTIAL_KEYS = frozenset({
     "mcpXaaIdpConfig",
     "pluginSecrets",
     "keychainOverflow",
+    "designOauth",
 })
 
 # Account-scoped siblings cswap knows about, named so the unrecognized-key

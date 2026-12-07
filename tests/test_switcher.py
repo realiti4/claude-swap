@@ -10936,6 +10936,32 @@ class TestSharedOAuthCredentialPreservation:
             "mcpOAuthClientConfig": {"server": {"clientId": "current"}},
         }
 
+    @pytest.mark.parametrize(
+        "target_grant",
+        [None, {"refreshToken": "rotated-out"}],
+        ids=["target-has-none", "target-has-older"],
+    )
+    def test_live_design_grant_follows_the_switch(self, temp_home, target_grant):
+        # The /design-login grant (#450) serves whichever account is active
+        # and rotates on its own, so the live copy is the only current one.
+        switcher = ClaudeAccountSwitcher()
+        target = {"claudeAiOauth": {"accessToken": "target"}}
+        if target_grant is not None:
+            target["designOauth"] = target_grant
+        live = json.dumps({
+            "claudeAiOauth": {"accessToken": "live"},
+            "designOauth": {"refreshToken": "current"},
+        })
+
+        composed = json.loads(
+            switcher._prepare_credentials_for_activation(json.dumps(target), live)
+        )
+
+        assert composed == {
+            "claudeAiOauth": {"accessToken": "target"},
+            "designOauth": {"refreshToken": "current"},
+        }
+
     @staticmethod
     def _cred(token, pointer=None):
         data = {"claudeAiOauth": {"accessToken": token}}
