@@ -5248,6 +5248,10 @@ class ClaudeAccountSwitcher:
         The ownership check runs before the locks are taken; under them
         there is only local I/O.
 
+        Without ``open_browser`` the sign-in finishes only when the code is
+        pasted on standard input. Input that cannot carry it is refused
+        before anything is printed (``signin.require_code_input``).
+
         Args:
             identifier: NUM|EMAIL|ALIAS of a stored account to sign in again.
             email: Address to pre-fill on the sign-in page.
@@ -5301,6 +5305,7 @@ class ClaudeAccountSwitcher:
             raise ValidationError(f"Invalid email format: {email}")
 
         if not open_browser:
+            signin.require_code_input()
             wanted = hint if target is not None else "the account to add"
             print(
                 f"Open the link below in a browser window where you can sign "
