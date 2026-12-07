@@ -186,7 +186,9 @@ def test_no_text_or_path_is_stored(env):
 def test_a_session_started_in_the_home_directory_shows_as_tilde(env, monkeypatch):
     # The folder name of $HOME is the user name, which must not be stored.
     backup, config, project = env
+    # expanduser reads HOME on POSIX and USERPROFILE on Windows.
     monkeypatch.setenv("HOME", "/home/zebrauser")
+    monkeypatch.setenv("USERPROFILE", "/home/zebrauser")
     now = time.time()
     _write(project / "s.jsonl", [
         {**_user(now - 10), "cwd": "/home/zebrauser"}, _reply(now - 9, "m1"),
@@ -438,3 +440,86 @@ def test_human(n, text):
 def test_short_model():
     assert tokens.short_model("claude-opus-5-5") == "opus 5.5"
     assert tokens.short_model(None) == "?"
+
+
+def _owner(account, org="org-1"):
+    """The ``session-owner`` record Claude Code writes (it has no timestamp)."""
+    return {"type": "session-owner", "accountUuid": account, "organizationUuid": org,
+            "via": "login", "sessionId": "x"}
+
+
+LOGINS = {("acct-1", "org-1"): "1", ("acct-2", "org-1"): "2"}
+
+
+def test_a_cswap_run_session_is_credited_to_its_own_account(env):
+    # `cswap run 2` while account 1 is the default login, nothing logged:
+    # the run session's owner is account 2, so its requests are account 2's.
+    backup, config, project = env
+    now = time.time()
+    _write(project / "default.jsonl", [_owner("acct-1"), _user(now - 20), _reply(now - 19, "m1")])
+    _write(project / "run.jsonl", [_owner("acct-2"), _user(now - 10), _reply(now - 9, "m2", inp=7)])
+    ledger = _ledger(backup, config)
+    totals = ledger.totals(0, "1", LOGINS)
+    assert set(totals) == {"1", "2"}
+    assert totals["2"]["sent"] == 7
+    assert [p.account for p in ledger.prompts(0, "1", LOGINS)] == ["1", "2"]
+
+
+def test_a_cswap_run_session_ignores_switches_of_the_default_login(env):
+    # The default login switches 1 -> 3 mid-session; the `cswap run 2`
+    # session keeps paying with account 2, and nothing of it is uncertain.
+    backup, config, project = env
+    base = time.time() - 1000
+    _log_switches(backup, (base + 500, "1", "3"))
+    _write(project / "run.jsonl", [
+        _owner("acct-2"),
+        _user(base + 100), _reply(base + 101, "m1"),
+        _user(base + 501), _reply(base + 502, "m2"),
+    ])
+    logins = {**LOGINS, ("acct-3", "org-1"): "3"}
+    totals = _ledger(backup, config).totals(0, "3", logins)
+    assert set(totals) == {"2"}
+    assert totals["2"]["calls"] == 2
+    assert totals["2"]["uncertain_calls"] == 0
+
+
+def test_a_default_login_session_still_follows_the_switch_log(env):
+    # Started on account 1 (its owner stays 1), switched to 2 part-way:
+    # requests after the switch are account 2's, as before.
+    backup, config, project = env
+    base = time.time() - 1000
+    _log_switches(backup, (base + 500, "1", "2"))
+    _write(project / "s.jsonl", [
+        _owner("acct-1"),
+        _user(base + 100), _reply(base + 101, "m1"),
+        _user(base + 700), _reply(base + 701, "m2"),
+    ])
+    assert set(_ledger(backup, config).totals(0, "2", LOGINS)) == {"1", "2"}
+
+
+def test_a_session_of_an_unknown_login_is_credited_by_time(env):
+    backup, config, project = env
+    now = time.time()
+    _write(project / "s.jsonl", [_owner("acct-9"), _user(now - 10), _reply(now - 9, "m1")])
+    assert set(_ledger(backup, config).totals(0, "1", LOGINS)) == {"1"}
+
+
+def test_session_owners_survive_the_cache(env):
+    backup, config, project = env
+    now = time.time()
+    _write(project / "run.jsonl", [_owner("acct-2"), _user(now - 10), _reply(now - 9, "m1")])
+    _ledger(backup, config)
+    reloaded = tokens.Ledger(backup, config_dir=config)  # from the cache, no rescan
+    assert set(reloaded.totals(0, "1", LOGINS)) == {"2"}
+    assert "acct-2" in (backup / "cache" / tokens.CACHE_FILENAME).read_text()
+
+
+def test_the_json_report_says_the_account_split_is_an_estimate():
+    from claude_swap import cli
+    assert cli._tokens_json(24, {}, [])["accountsEstimated"] is True
+
+
+def test_the_text_report_says_the_account_split_is_an_estimate(capsys):
+    from claude_swap import cli
+    cli._print_tokens_report(24, {}, [])
+    assert "estimate" in capsys.readouterr().out

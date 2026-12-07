@@ -558,9 +558,10 @@ def _tokens_command(argv: list[str]) -> None:
     ledger = tokens.ledger_for(switcher.backup_dir)
     ledger.refresh(force=True)  # a one-off command: always read the latest
     current = switcher.current_account_number()
+    logins = _stored_logins(switcher)
 
-    prompts = ledger.prompts(since, current)
-    totals = ledger.totals(since, current)
+    prompts = ledger.prompts(since, current, logins)
+    totals = ledger.totals(since, current, logins)
     # `prompts[-0:]` would be the whole list, so 0 must be handled explicitly.
     listed = prompts[-args.limit:] if args.limit > 0 else []
 
@@ -570,11 +571,34 @@ def _tokens_command(argv: list[str]) -> None:
         _print_tokens_report(hours, totals, listed)
 
 
+def _stored_logins(switcher: ClaudeAccountSwitcher) -> dict[tuple[str, str], str]:
+    """``(accountUuid, organizationUuid)`` -> slot for every stored account.
+
+    Lets the token ledger credit a `cswap run` session to the account it ran
+    as (tokens.Ledger._own_login_sessions). Accounts stored without an
+    account id are left out; their sessions are credited by the switch log.
+    """
+    data = switcher._get_sequence_data() or {}
+    logins: dict[tuple[str, str], str] = {}
+    for slot, record in (data.get("accounts") or {}).items():
+        if not isinstance(record, dict):
+            continue
+        account_uuid = record.get("uuid") or ""
+        if account_uuid:
+            logins[(account_uuid, record.get("organizationUuid") or "")] = str(slot)
+    return logins
+
+
 def _tokens_json(hours: float, totals: dict, prompts: list) -> dict:
     """The `cswap tokens --json` document. Field names are a contract: add, never rename."""
     return {
         "schemaVersion": 1,
         "hours": hours,
+        # The token counts are read from the transcripts. Which account each
+        # request is credited to is estimated from cswap's switch log (and,
+        # for `cswap run` sessions, the login the session ran under), so it
+        # may not match the server's usage figures.
+        "accountsEstimated": True,
         # {slot: {sent, received, calls, prompts, cache_read, uncertain_calls,
         # uncertain_sent}}; "?" = unknown. "uncertain_*" = sent within a
         # minute after a switch (see tokens.UNCERTAIN_AFTER_SWITCH_S).
@@ -611,6 +635,11 @@ def _print_tokens_report(hours: float, totals: dict, prompts: list) -> None:
         f"Tokens from this computer's Claude Code logs, last {hours:g}h "
         "(sent = input + cache read + cache write; received = output)"
     )
+
+    print(dimmed(
+        "Per-account figures are an estimate: each request is credited from cswap's "
+        "switch log, and the server's usage reading wins where they disagree."
+    ))
 
     # Totals per account. "cache hit" is the share of sent tokens served from
     # the prompt cache: high is cheap, and a drop after a switch is the cost

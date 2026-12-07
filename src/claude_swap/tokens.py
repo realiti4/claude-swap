@@ -10,8 +10,9 @@ are as read from Claude Code 2.1.331 and 2.1.332 transcripts.
 
 Privacy
 -------
-Only numbers, model ids, timestamps, opaque session and message ids and the
-project *folder name* are kept. Prompt text, reply text and tool output are
+Only numbers, model ids, timestamps, opaque session and message ids, each
+session's account and organisation ids (never an email) and the project
+*folder name* are kept. Prompt text, reply text and tool output are
 never stored, returned or logged. A line is parsed only to read those fields.
 
 Transcript paths are not stored either. They contain the home directory, and
@@ -51,8 +52,33 @@ accounts when a switch lands while it is being answered. Its requests before
 the switch go to the old account, the rest to the new one, and the prompt
 lists both (:attr:`Prompt.accounts`).
 
-Two sessions running side by side share one login on this computer, so they
-are credited the same way: by time, each request on its own.
+Two sessions running side by side on the default login share that login, so
+they are credited the same way: by time, each request on its own.
+
+Sessions on their own login (``cswap run``)
+-------------------------------------------
+``cswap run N`` starts Claude Code in a profile of its own, signed in to
+account N whatever the default login is, and with ``run.shareHistory`` (on
+by default) it writes its transcripts into the same ``projects/`` folder.
+Crediting such a session by the switch log would put its requests on
+whichever account the *default* login was on at the time.
+
+Each transcript carries ``session-owner`` records naming the
+``accountUuid`` and ``organizationUuid`` it runs under. The owner is set when
+the session starts and is not updated after a switch (in 289 local
+transcripts it never changed within one), so it cannot be used per request.
+It does tell the two kinds of session apart. A session whose owner is a
+stored cswap account other than the one active when the session started (by
+the switch log, or the current account when nothing is logged) did not start
+on the default login: it is a session-mode session, and every request in it
+is credited to its owner. Those requests involve no switch, so they are
+never *uncertain*. A session whose owner cswap does not know (an account
+that was never added, or a login from before Claude Code wrote account ids)
+is credited by time as before.
+
+Edge case: a ``cswap run`` session for the account that was then the default
+login cannot be told apart, but ``cswap run`` launches plain ``claude`` on the
+default login in that case anyway.
 
 Known limitation: when a running Claude Code adopts a switch
 -------------------------------------------------------------
@@ -152,7 +178,9 @@ CACHE_FILENAME = "tokens_ledger.json"
 #   2 - requests gained ``sent_ts`` and ``msg_id`` (per-request crediting and
 #       dedupe across files); per-file "ids" replaced by per-file "prev";
 #       files keyed by a hash of their path instead of the path
-CACHE_VERSION = 2
+#   3 - "sessions": each session's owner login and first record time, for
+#       telling ``cswap run`` sessions apart (rescan to fill it in)
+CACHE_VERSION = 3
 
 # How much history to keep: eight days covers a full weekly window plus a day
 # of slack for a window that reset late.
@@ -362,6 +390,11 @@ class Ledger:
         # finding a subagent's parent prompt without a scan of every prompt.
         # Derived from self._prompts, never saved.
         self._session_prompts: dict[str, list[tuple[float, str]]] = {}
+        # Session id -> [accountUuid, organizationUuid, first record ts]. The
+        # owner comes from the session's first ``session-owner`` record (None
+        # until one is read); the time is its earliest timestamped record.
+        # Decides whether a session ran on its own login (``cswap run``).
+        self._sessions: dict[str, list] = {}
         # (ts, from slot, to slot) for every switch in claude-swap.log, oldest first.
         self._switches: list[tuple[float, str, str]] = []
 
@@ -379,6 +412,7 @@ class Ledger:
             return
         self._files = raw.get("files") or {}
         self._prompts = raw.get("prompts") or {}
+        self._sessions = raw.get("sessions") or {}
         requests = []
         for row in raw.get("requests") or []:
             try:
@@ -395,6 +429,7 @@ class Ledger:
             "files": self._files,
             "requests": self._requests,  # NamedTuples serialise as lists
             "prompts": self._prompts,
+            "sessions": self._sessions,
         }
         self.cache_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         tmp = self.cache_path.with_name(f".{CACHE_FILENAME}.{os.getpid()}.tmp")
@@ -497,6 +532,11 @@ class Ledger:
             for key, meta in self._prompts.items()
             if meta[0] >= cutoff or key in referenced
         }
+        live_sessions = {r.session for r in self._requests}
+        self._sessions = {
+            session: meta for session, meta in self._sessions.items()
+            if session in live_sessions
+        }
         self._reindex()
 
     def _scan_file(self, path: Path, info: dict) -> None:
@@ -521,7 +561,11 @@ class Ledger:
             # user record (a prompt or a tool result) nor a reply with usage,
             # and transcripts can be large. The parsed "type" below is what
             # really decides.
-            if b'"output_tokens"' not in raw_line and b'"type":"user"' not in raw_line:
+            if (
+                b'"output_tokens"' not in raw_line
+                and b'"type":"user"' not in raw_line
+                and b'"session-owner"' not in raw_line
+            ):
                 continue
             try:
                 record = json.loads(raw_line)
@@ -530,11 +574,18 @@ class Ledger:
             if not isinstance(record, dict):
                 continue
             record_type = record.get("type")
+            if record_type == "session-owner":
+                # Carries no timestamp, and triggers no request.
+                self._record_owner(record, session)
+                continue
             if record_type not in ("user", "assistant"):
                 continue
             ts = _parse_iso_timestamp(record.get("timestamp"))
             if ts is None:
                 continue
+            meta = self._sessions.setdefault(session, [None, None, ts])
+            if meta[2] is None or ts < meta[2]:
+                meta[2] = ts
 
             if record_type == "user":
                 self._record_prompt(record, ts, session, info, is_subagent)
@@ -543,6 +594,20 @@ class Ledger:
             # Whatever this record was, the next new request was triggered no
             # earlier than now: a prompt, a tool result, or the reply before.
             info["prev"] = ts
+
+    def _record_owner(self, record: dict, session: str) -> None:
+        """Remember which login ``session`` runs under, from its first owner record.
+
+        Only the account and organisation ids are kept, never an email.
+        """
+        account = record.get("accountUuid")
+        if not isinstance(account, str) or not account:
+            return
+        org = record.get("organizationUuid")
+        meta = self._sessions.setdefault(session, [None, None, None])
+        if meta[0] is None:
+            meta[0] = account
+            meta[1] = org if isinstance(org, str) else ""
 
     def _record_prompt(
         self, record: dict, ts: float, session: str, info: dict, is_subagent: bool
@@ -680,8 +745,40 @@ class Ledger:
             account = to_slot
         return account
 
-    def _account_for(self, request: _Request, current: str | None) -> str:
+    def _own_login_sessions(
+        self, current: str | None, logins: dict[tuple[str, str], str] | None
+    ) -> dict[str, str]:
+        """Session id -> slot, for every session that ran on its own login.
+
+        ``logins`` maps a stored account's ``(accountUuid, organizationUuid)``
+        to its slot. A session whose owner is one of those accounts, but not
+        the one active when the session started, ran in a ``cswap run``
+        profile (see "Sessions on their own login" above).
+        """
+        if not logins:
+            return {}
+        by_account: dict[str, str | None] = {}
+        for (account, _org), slot in logins.items():
+            # The same account in two organisations is two slots, so the
+            # account id alone names a slot only when it names one.
+            by_account[account] = slot if account not in by_account else None
+        pinned: dict[str, str] = {}
+        for session, (account, org, started) in self._sessions.items():
+            if not account or started is None:
+                continue
+            slot = logins.get((account, org or "")) or by_account.get(account)
+            if slot is None:
+                continue  # not a stored account: credited by time
+            if self.account_at(started, current) != slot:
+                pinned[session] = slot
+        return pinned
+
+    def _account_for(
+        self, request: _Request, current: str | None, pinned: dict[str, str]
+    ) -> str:
         """The account that paid for ``request``, ``"?"`` when unknown."""
+        if request.session in pinned:
+            return pinned[request.session]
         return self.account_at(request.sent_ts, current) or "?"
 
     def _just_after_switch(self, ts: float) -> bool:
@@ -695,12 +792,21 @@ class Ledger:
         i = bisect.bisect_right(self._switches, (ts, chr(0x10FFFF), chr(0x10FFFF)))
         return i > 0 and ts - self._switches[i - 1][0] < UNCERTAIN_AFTER_SWITCH_S
 
-    def prompts(self, since: float = 0.0, current: str | None = None) -> list[Prompt]:
+    def prompts(
+        self,
+        since: float = 0.0,
+        current: str | None = None,
+        logins: dict[tuple[str, str], str] | None = None,
+    ) -> list[Prompt]:
         """Every prompt with a request at or after ``since``, oldest first.
 
         ``current`` is the active slot. It is used to credit requests when
-        claude-swap.log has no switches (see :meth:`account_at`).
+        claude-swap.log has no switches (see :meth:`account_at`). ``logins``
+        maps each stored account's ``(accountUuid, organizationUuid)`` to its
+        slot, so that ``cswap run`` sessions are credited to their own
+        account (see :meth:`_own_login_sessions`).
         """
+        pinned = self._own_login_sessions(current, logins)
         by_key: dict[str, Prompt] = {}
         for request in self._requests:
             if request.ts < since:
@@ -717,7 +823,7 @@ class Ledger:
                     key=key, session=session, ts=prompt_ts, project=project
                 )
 
-            account = self._account_for(request, current)
+            account = self._account_for(request, current, pinned)
             if prompt.account is None:
                 prompt.account = account  # whoever served the first request
             share = prompt.accounts.setdefault(
@@ -736,7 +842,12 @@ class Ledger:
             prompt.models[model] = prompt.models.get(model, 0) + 1
         return sorted(by_key.values(), key=lambda p: p.ts)
 
-    def totals(self, since: float, current: str | None = None) -> dict[str, dict]:
+    def totals(
+        self,
+        since: float,
+        current: str | None = None,
+        logins: dict[tuple[str, str], str] | None = None,
+    ) -> dict[str, dict]:
         """Per-slot totals since ``since``.
 
         ``{slot: {sent, received, calls, prompts, cache_read, uncertain_calls,
@@ -752,7 +863,11 @@ class Ledger:
         ``sent`` that was sent within :data:`UNCERTAIN_AFTER_SWITCH_S` after a
         switch. They are credited to the new account, which is right only if
         Claude Code adopted the new login at once (see the module docstring).
+        Requests of a session on its own login (``cswap run``) never are.
+        ``current`` and ``logins`` are as for :meth:`prompts`.
         """
+        pinned = self._own_login_sessions(current, logins)
+
         def empty() -> dict:
             return {
                 "sent": 0, "received": 0, "calls": 0, "prompts": 0, "cache_read": 0,
@@ -764,13 +879,13 @@ class Ledger:
         for request in self._requests:
             if request.ts < since:
                 continue
-            account = self._account_for(request, current)
+            account = self._account_for(request, current, pinned)
             row = by_account[account]
             row["sent"] += request.sent
             row["received"] += request.output_tokens
             row["calls"] += 1
             row["cache_read"] += request.cache_read
-            if self._just_after_switch(request.sent_ts):
+            if request.session not in pinned and self._just_after_switch(request.sent_ts):
                 row["uncertain_calls"] += 1
                 row["uncertain_sent"] += request.sent
             prompts_seen[account].add(request.prompt_key or f"{request.session}:0")
