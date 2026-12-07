@@ -471,7 +471,7 @@ _WRAPPER_BODIES = {"_write_account_credentials", "write_account_credentials"}
 #   taken from inside a read that the write path's own verification reaches, so PR 286
 #   suppresses it for a verification read (CredentialStore._in_attribution_read).
 #
-#   switcher.py::_register_login_as_new_slot/_adopt_login_into_slot/
+#   switcher.py::_register_login_as_new_slot/_adopt_login_into_owner/
 #   _adopt_stashed_login_for_slot/_adopt_into_dead_slot — PR 199's bare-login-heals-
 #   its-slot engine tick, in functions this round never saw. Each writes only after
 #   independently matching the live login's identity against the roster (the
@@ -480,7 +480,7 @@ _WRAPPER_BODIES = {"_write_account_credentials", "write_account_credentials"}
 CROSS_PR_WRITE_SITES: dict[tuple[str, str], int] = {
     ("credentials.py", "_read_account_credentials"): 1,
     ("switcher.py", "_register_login_as_new_slot"): 1,
-    ("switcher.py", "_adopt_login_into_slot"): 1,
+    ("switcher.py", "_adopt_login_into_owner"): 1,
     ("switcher.py", "_adopt_stashed_login_for_slot"): 1,
     ("switcher.py", "_adopt_into_dead_slot"): 1,
 }
