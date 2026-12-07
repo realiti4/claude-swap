@@ -1454,7 +1454,7 @@ class CredentialStore:
                     macos_keychain.set_password,
                     CLAUDE_CODE_KEYCHAIN_SERVICE,
                     macos_keychain.keychain_account_name(),
-                    credentials,
+                    _drop_stamped_ids(credentials),
                 )
             except macos_keychain.KEYCHAIN_ERRORS as e:
                 # _kc_call flipped routing to file mode; fall through to the file.
@@ -1518,6 +1518,11 @@ class CredentialStore:
                 "a running session may not hot-reload until restart"
             )
 
+    def _live_ids_strippable(self) -> bool:
+        """False for a macOS custom profile, whose Keychain item cswap never
+        authors: `_strip_stamped_ids_from_live` leaves its login alone."""
+        return not (self._use_keychain() and not _active_store_is_the_default_secure_store())
+
     def _strip_stamped_ids_from_live(self, active: ActiveCredentials) -> str:
         """The live login ``active`` was read as, with the stamped ids dropped
         from the live store first when it carries them.
@@ -1539,7 +1544,7 @@ class CredentialStore:
         if stripped == creds or active.degraded or active.keychain_unavailable:
             return creds
         keychain = self._use_keychain()
-        if keychain and not _active_store_is_the_default_secure_store():
+        if not self._live_ids_strippable():
             return creds
         item = (CLAUDE_CODE_KEYCHAIN_SERVICE, macos_keychain.keychain_account_name())
         try:

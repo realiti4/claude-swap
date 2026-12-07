@@ -429,16 +429,20 @@ class TestActiveSlotFromLogin:
         cfg = s._get_claude_config_path()
         cfg.parent.mkdir(parents=True, exist_ok=True)
         s._write_json(cfg, label if isinstance(label, dict) else self._config(label))
-        # Claude Code's own write, into the store this backend reads first:
-        # cswap's writer drops the stamped ids, and the strip never writes
-        # file-sourced bytes into an item that does not hold them.
+        self._write_live(s, live)
+        return s
+
+    @staticmethod
+    def _write_live(s: ClaudeAccountSwitcher, live: str) -> None:
+        """Claude Code's own write, into the store this backend reads first:
+        cswap's writer drops the stamped ids, and the strip never writes
+        file-sourced bytes into an item that does not hold them."""
         if s._store._use_keychain():
             macos_keychain.set_password(
                 CLAUDE_CODE_KEYCHAIN_SERVICE, macos_keychain.keychain_account_name(), live,
             )
         else:
             get_credentials_path().write_text(live)
-        return s
 
     def _backup(self, s: ClaudeAccountSwitcher, num: str) -> str:
         return s._read_account_credentials(num, self._EMAILS[num])
@@ -713,10 +717,8 @@ class TestActiveSlotFromLogin:
         assert asked == {"1": self._login("rt-stored-1"), "2": renewed}
         assert entries["2"].decision_value()["five_hour"]["pct"] == 22
         assert self._backup(s, "2") == renewed
-        # Only the file write drops the stamped ids; the Keychain write keeps them.
-        assert s._read_credentials() == (
-            renewed if s._store._use_keychain() else self._login("rt-2-renewed")
-        )
+        # The live write drops the stamped ids on either backend; the backup keeps them.
+        assert s._read_credentials() == self._login("rt-2-renewed")
         assert self._backup(s, "1") == self._login("rt-stored-1")
 
     @pytest.mark.parametrize("slot_2_stores_it", [False, True])
@@ -777,11 +779,13 @@ class TestActiveSlotFromLogin:
         """A /login stamped with slot 1's ids while the server answers another
         account: the ids are proven not the login's, so the backup is stored
         and the live store left without them and the login is read as that
-        account's, never slot 1's. Ids the server agrees with stay."""
+        account's, never slot 1's. Ids the server agrees with stay. An owner's
+        backup that already carries them (registered before this) is left as
+        it is, since a rewrite shifts its `.prev`; no live write installs them."""
         live = self._login("rt-new", "uuid-1")
         s = self._switcher(
             sample_sequence_data, live, slots=slots,
-            backups={holder: self._login("rt-new")} if holder else None,
+            backups={holder: self._login("rt-new", "uuid-1")} if holder else None,
         )
         slot_1 = self._backup(s, "1")
         with patch(
@@ -796,22 +800,54 @@ class TestActiveSlotFromLogin:
             stored = s._read_account_credentials(owner, answer["email"])
             assert self._backup(s, "1") == slot_1
             assert "rt-new" in stored
-            assert "uuid-1" not in stored
+            assert ("uuid-1" in stored) is bool(holder)
 
-    def test_a_strip_that_leaves_the_ids_live_is_retried(
+    def test_a_strip_that_leaves_the_ids_live_is_retried_and_the_heal_repeats(
         self, temp_home, sample_sequence_data,
     ):
         """The lock the strip needs can time out: the adopt then reports the
-        question unsettled, so the caller keeps the profile and asks again."""
+        question unsettled, so the next pass keeps the profile and asks again
+        without a second probe. Ids that come back on the same login after it
+        settled are healed again."""
         live = self._login("rt-new", "uuid-1")
         s = self._switcher(sample_sequence_data, live)
         profile = {"uuid": "uuid-new", "email": "new@example.com", "organizationUuid": ""}
-        with patch.object(
-            s._store, "_strip_stamped_ids_from_live", side_effect=lambda active: active.value
-        ):
-            assert s._adopt_login_into_slot("1", live, profile) is False
-        assert s._adopt_login_into_slot("1", live, profile) is True
-        assert "uuid-1" not in s._read_credentials()
+        with patch(
+            "claude_swap.oauth.fetch_oauth_profile", return_value=profile
+        ) as probe:
+            with patch.object(
+                s._store, "_strip_stamped_ids_from_live",
+                side_effect=lambda active: active.value,
+            ):
+                s._resync_rotated_backup("1", self._EMAILS["1"], "", live)
+            assert "uuid-1" in s._read_credentials()
+            for _ in range(2):
+                s._resync_rotated_backup("1", self._EMAILS["1"], "", live)
+                assert "uuid-1" not in s._read_credentials()
+                self._write_live(s, live)
+        assert probe.call_count == 2
+
+    def test_ids_a_store_cannot_strip_are_settled_with_one_log_line(
+        self, temp_home, sample_sequence_data, caplog,
+    ):
+        """On a store the strip never writes (a macOS custom profile) the ids
+        cannot go: the adopt stores the backup without them and settles, so
+        later passes neither probe, take the lock, nor log again."""
+        live = self._login("rt-new", "uuid-1")
+        s = self._switcher(sample_sequence_data, live)
+        profile = {"uuid": "uuid-new", "email": "new@example.com", "organizationUuid": ""}
+        with patch(
+            "claude_swap.oauth.fetch_oauth_profile", return_value=profile
+        ) as probe, patch.object(
+            s._store, "_live_ids_strippable", return_value=False
+        ), patch.object(
+            s, "_adopt_login_into_owner", wraps=s._adopt_login_into_owner
+        ) as adopt, caplog.at_level("INFO"):
+            for _ in range(3):
+                s._resync_rotated_backup("1", self._EMAILS["1"], "", live)
+        assert "uuid-1" in s._read_credentials()
+        assert (probe.call_count, adopt.call_count) == (1, 1)
+        assert caplog.text.count("not one cswap strips") == 1
 
     @pytest.mark.parametrize("stamped, kept", [("uuid-1", False), ("uuid-new", True)])
     def test_add_stores_the_login_without_ids_the_profile_contradicts(
@@ -1035,13 +1071,22 @@ class TestActiveSlotFromLogin:
         """T3698's loss shape end to end: slot 2's rotated login, no ids, held by
         no backup, under a config naming slot 1. The label is not evidence, so
         once slot 2's backup is dead the row goes to slot 2 when its stamp is
-        slot 2's lineage and the later generation, and to no other slot."""
+        slot 2's lineage and the later generation, and to no other slot. A pass
+        stashes the row only while the stamp is shared; when slot 2's lineage is
+        unshared it reads the login as slot 2's (see test_renewed_idless_login_
+        follows_its_predecessors_slot_not_the_label), so that row is seeded, and
+        the sweep keeps it: slot 2 only "stores" the login as the live one."""
         live = self._login("rt-2-renewed", expires_at=live_expires_at, stamp=live_stamp)
         slot_1 = self._login("rt-1", stamp=slot_1_stamp)
         slot_2 = self._login("rt-2-older", expires_at=500, stamp=self._LINE_2)
         s = self._switcher(
             sample_sequence_data, live, backups={"1": slot_1, "2": slot_2}
         )
+        if adopted:
+            s._store._write_unclaimed_credential(live, {
+                "reason": "unowned-live-login", "configSlot": "1",
+                "fingerprint": oauth.credential_fingerprint(live),
+            })
         with self._usage_ok_posts_fail():
             s.usage_entries_by_account()
         assert self._stash_rows(s) == [("unowned-live-login", "1", live)]
@@ -1058,6 +1103,38 @@ class TestActiveSlotFromLogin:
         assert self._backup(s, "1") == slot_1
         assert self._backup(s, "2") == (live if adopted else slot_2)
         assert bool(self._stash_rows(s)) is not adopted
+
+    @pytest.mark.parametrize("holder", ["2", "3"])
+    def test_renewed_idless_login_follows_its_predecessors_slot_not_the_label(
+        self, temp_home, sample_sequence_data, holder
+    ):
+        """Under the pin the config always names slot 1 and a switch leaves the
+        live login without ids (slot 2), as does the strip of forged ones
+        (slot 3). Claude Code then renews it: a new refresh token, the same
+        login stamp, no ids, held by no backup. The server says it is the
+        holder's, so the collector reads it as the holder's, never slot 1's,
+        and slot 1's backup is never written."""
+        live = self._login("rt-h-renewed", stamp=self._LINE_2 + 300)
+        s = self._switcher(
+            sample_sequence_data, live, slots=("1", "2", "3"), backups={
+                "1": self._login("rt-1", stamp=self._LINE_1),
+                holder: self._login("rt-h", expires_at=500, stamp=self._LINE_2),
+            },
+        )
+        slot_1 = self._backup(s, "1")
+        profile = {
+            "uuid": f"uuid-{holder}", "email": self._EMAILS[holder],
+            "organizationUuid": "",
+        }
+        with self._usage_ok_posts_fail(), patch(
+            "claude_swap.oauth.fetch_oauth_profile", return_value=profile
+        ):
+            for later in (0, 7_200):
+                with patch.object(s._usage_store, "clock", lambda: time.time() + later):
+                    s.usage_entries_by_account()
+                    assert s.current_account_number() == holder
+        assert self._backup(s, "1") == slot_1
+        assert s._read_credentials() == live
 
     def test_login_replaced_before_the_lock_is_not_read_as_the_slots(
         self, temp_home, sample_sequence_data

@@ -232,3 +232,17 @@ def test_a_keychain_strip_stamps_a_present_credentials_file_to_the_item_mdat_and
         assert json.loads(s._store._read_active_credentials().value) == kc_login
     else:
         assert not live.exists()
+
+
+def test_a_backup_installed_as_the_live_login_reaches_the_keychain_without_ids(
+    temp_home: Path, block_real_keychain,
+):
+    """A slot backup that kept stamped ids (one registered before they were
+    dropped) is written to the item without them, as the file route does."""
+    s, live = _active_switcher(temp_home, _login())
+    s.platform = Platform.MACOS
+    key = (credentials.CLAUDE_CODE_KEYCHAIN_SERVICE, macos_keychain.keychain_account_name())
+
+    s._store._write_oauth_credentials(json.dumps(_login(**IDS)))
+
+    assert json.loads(block_real_keychain.data[key]) == _login()

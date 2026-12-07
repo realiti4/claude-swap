@@ -776,6 +776,9 @@ class ClaudeAccountSwitcher:
         self._resolved_owners: dict[
             tuple[str, str, str, str, str, str], dict
         ] = {}
+        # Fingerprints whose contradicted ids a strip removed from the live
+        # store: ids back on one are asked about again (`_resync_rotated_backup`).
+        self._ids_healed: set[str] = set()
         # When the oracle can't settle a drifted lineage (unreachable, or an
         # unverifiable resolution), the verdict itself is never cached (see
         # above), but the collect pass's own resync call site (unlike the
@@ -5100,6 +5103,17 @@ class ClaudeAccountSwitcher:
         settled = self._adopt_login_into_owner(account_num, bare, resolved)
         data = self._get_sequence_data() or {}
         owner = self._slot_owning_resolved_identity(data, resolved)
+        if owner and not self._store._live_ids_strippable():
+            # Retrying could never end: say so once and stop.
+            warned = (owner, "ids-kept", oauth.credential_fingerprint(bare) or "")
+            if warned not in self._provenance_warned:
+                self._provenance_warned.add(warned)
+                self._logger.info(
+                    "Account-%s's login carries ids the server contradicts, and "
+                    "this credential store is not one cswap strips: they stay.",
+                    owner,
+                )
+            return settled
         if not (
             owner and self._backup_holds_login(
                 data["accounts"], owner, bare, cached=False
@@ -5114,9 +5128,12 @@ class ClaudeAccountSwitcher:
             return False
         if oauth.credential_fingerprint(live.value or "") != oauth.credential_fingerprint(bare):
             return settled  # the login moved on: nothing live to clear
-        return settled and not oauth.login_account_ids(
+        healed = settled and not oauth.login_account_ids(
             self._store._strip_stamped_ids_from_live(live)
         )
+        if healed:
+            self._ids_healed.add(oauth.credential_fingerprint(bare) or "")
+        return healed
 
     def _adopt_login_into_owner(
         self, account_num: str, creds: str, resolved: dict
@@ -5414,7 +5431,44 @@ class ClaudeAccountSwitcher:
         ]
         if len(holders) == 1:
             return holders[0], active
+        if not ids and not holders:
+            owner = self._slot_of_rotated_login(accounts, live, cached)
+            if owner is not None:
+                return owner, active
         return (None if label_slot in ruled_out else label_slot), active
+
+    def _slot_of_rotated_login(
+        self, accounts: dict, live: str, cached: bool
+    ) -> str | None:
+        """The one slot whose backup ``live`` is the own rotation of, else None.
+
+        A renewal Claude Code makes carries no ids and a refresh token no
+        backup holds, but keeps its login's ``refreshTokenExpiresAt``
+        (`_refresh_expiry`) and extends the access token. So the one slot whose
+        backup has that stamp (within ``newer_login``'s jitter) and an earlier
+        access-token expiry is the login's, whatever the config names: under a
+        pin it names the pinned account for every slot. Two backups with the
+        stamp, or none, leave it to the label.
+        """
+        live_at = _refresh_expiry(live)
+        live_exp = (oauth.extract_oauth_data(live) or {}).get("expiresAt")
+        if live_at is None or not isinstance(live_exp, (int, float)):
+            return None
+        owners = []
+        for num, account in accounts.items():
+            backup = self._read_account_credentials(
+                num, account.get("email", ""), cached=cached
+            )
+            at = _refresh_expiry(backup)
+            if at is not None and not (
+                newer_login(at, live_at) or newer_login(live_at, at)
+            ):
+                owners.append((num, backup))
+        if len(owners) != 1:
+            return None
+        num, backup = owners[0]
+        exp = (oauth.extract_oauth_data(backup) or {}).get("expiresAt")
+        return num if isinstance(exp, (int, float)) and live_exp > exp else None
 
     def _account_exists(self, email: str, organization_uuid: str) -> bool:
         """Check if account exists by (email, organizationUuid) composite key."""
@@ -8219,6 +8273,10 @@ class ClaudeAccountSwitcher:
             fp = oauth.credential_fingerprint(creds) or ""
             lineage = self._lineage_key(account_num, email, fp)
             verdict = self._probe_verdicts.get(lineage)
+            if verdict is False and fp in self._ids_healed and oauth.login_account_ids(creds):
+                # Contradicted ids back on a login that was healed: not one-shot.
+                self._ids_healed.discard(fp)
+                verdict = None
             if verdict is False:
                 # Known-foreign lineage; already warned. The ADOPT still gets
                 # another go: its refusals (a strike still race-doubted, an
@@ -12546,6 +12604,8 @@ class ClaudeAccountSwitcher:
         live_slots = live_slots or set()
         stored: dict[str, str] | None = None
         by_uuid: dict[str, tuple[str, str, str]] | None = None
+        accounts = (self._get_sequence_data() or {}).get("accounts")
+        accounts = accounts if isinstance(accounts, dict) else {}
 
         def _slot_fingerprints() -> "tuple[dict[str, str], dict[str, tuple[str, str, str]]]":
             # BUILT ON FIRST NEED. This runs inside `_perform_switch`'s three
@@ -12604,11 +12664,14 @@ class ClaudeAccountSwitcher:
                 if stored is None:
                     stored, by_uuid = _slot_fingerprints()
                 if fp is not None and fp in stored and not (
-                    # A collect pass hands the labelled slot the LIVE login as
+                    # A collect pass hands the active slot the LIVE login as
                     # its credential, so that slot always "stores" the login
-                    # this row was stashed for: the label's word, not a copy.
+                    # this row was stashed for: the live store's word, not a
+                    # copy. Only its backup holding it is one.
                     row.get("reason") == "unowned-live-login"
-                    and stored[fp] == str(row.get("configSlot"))
+                    and oauth.credential_fingerprint(self._read_account_credentials(
+                        stored[fp], (accounts.get(stored[fp]) or {}).get("email", ""),
+                    )) != fp
                 ):
                     why = f"Account-{stored[fp]} already stores that credential"
                 else:
