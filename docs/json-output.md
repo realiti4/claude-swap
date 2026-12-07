@@ -17,6 +17,7 @@ Each account row has a `usage` object with `fiveHour` and `sevenDay` windows (`p
 - A per-model `scoped` window carries `probeAfter` (ISO-8601) when a setup-token's Fable probe (`usage.fableProbe`) found it used up: the row is kept as read, and Fable is not asked again before that time.
 - Usage is served from a per-account cache: when the usage API is briefly unreachable, the last-known numbers are shown instead of nothing (the human view heads them with their age and the failure, e.g. `last read 6m ago (timeout)`).
 - A window's `pct` is the figure as last read. Once its `resetsAt` has passed, that figure describes the window that ended; the human views print `?` for it, and the JSON is unchanged.
+- `resetsAt` is not stable to the second. The usage API returns it with sub-second jitter, so two reads of the same window differ (`2026-12-10T06:00:00.327962+00:00` and `2026-12-10T05:59:59.557971+00:00`), and a reading taken from the rate-limit headers is in whole seconds. To tell whether two readings belong to the same window, compare the parsed instants with a few seconds of tolerance rather than the strings; cswap allows 5 seconds when it makes the same comparison.
 
 ## Optional row fields
 
