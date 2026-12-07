@@ -33,6 +33,13 @@ def _replace_login(acc: AccountSnapshot, login_expires_at: float | None) -> Acco
     return dataclasses.replace(acc, login_expires_at=login_expires_at)
 
 
+def _with_login(accounts: list[AccountSnapshot], login_expires_at: float) -> list[AccountSnapshot]:
+    """``accounts`` with a login expiry, for a render compared with one of
+    ``accounts`` itself. Both then show the same reset times: a list built
+    twice reads the clock twice, and a minute can pass in between."""
+    return [_replace_login(acc, login_expires_at) for acc in accounts]
+
+
 async def _workers_done(pilot) -> None:
     """Wait for the thread workers only (the engine worker runs until its screen
     stops it); the caller then pushes its screen, or pauses once."""
@@ -308,8 +315,9 @@ class TestDashboardFit:
         # snapshot without any expiry renders, column for column. The minis'
         # chips carry their reset countdown, so the screen is wide enough for
         # the long address's row (87 columns) without the note.
-        fresh, size, shown = await _dashboard(tmp_path, _mixed(time.time() + FAR), (100, 24))
-        bare, _size, bare_shown = await _dashboard(tmp_path, _mixed(None), (100, 24))
+        accounts = _mixed(None)
+        fresh, size, shown = await _dashboard(tmp_path, _with_login(accounts, time.time() + FAR), (100, 24))
+        bare, _size, bare_shown = await _dashboard(tmp_path, accounts, (100, 24))
         assert fresh == bare
         assert size.height == len(fresh)  # nothing wrapped
         assert shown == bare_shown > 0
@@ -330,8 +338,9 @@ class TestDashboardFit:
         # 88 columns: the rows fit without a note (79 wide) but not even the
         # short one, so they read as before and keep their usage figures and
         # the menu its rows.
-        lines, size, shown = await _dashboard(tmp_path, _seven(time.time() + DUE), (88, 24))
-        bare, _size, bare_shown = await _dashboard(tmp_path, _seven(None), (88, 24))
+        accounts = _seven(None)
+        lines, size, shown = await _dashboard(tmp_path, _with_login(accounts, time.time() + DUE), (88, 24))
+        bare, _size, bare_shown = await _dashboard(tmp_path, accounts, (88, 24))
         assert lines == bare
         assert size.height == len(lines)
         assert shown == bare_shown > 0
