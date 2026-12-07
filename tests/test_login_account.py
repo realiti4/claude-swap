@@ -5,6 +5,8 @@ return; these tests are about which slot a completed sign-in lands in and
 what is left untouched.
 """
 import json
+import os
+from functools import partial
 from pathlib import Path
 from unittest.mock import patch
 
@@ -18,6 +20,24 @@ from claude_swap.exceptions import (
     ValidationError,
 )
 from claude_swap.switcher import ClaudeAccountSwitcher
+
+REQUIRE_CODE_INPUT = signin.require_code_input
+
+
+@pytest.fixture(autouse=True)
+def code_input(monkeypatch):
+    """A terminal to paste the code into, whatever the test runner's own
+    standard input is."""
+    monkeypatch.setattr(signin, "require_code_input", lambda: None)
+
+
+@pytest.fixture
+def null_input(monkeypatch):
+    """Standard input is the null device, as in a coding agent's shell tool."""
+    fd = os.open(os.devnull, os.O_RDONLY)
+    monkeypatch.setattr(signin, "require_code_input", partial(REQUIRE_CODE_INPUT, fd))
+    yield
+    os.close(fd)
 
 
 def _creds(tag: str) -> str:
@@ -175,6 +195,32 @@ def test_the_link_is_left_to_the_person_unless_the_browser_is_asked_for(
     run = _login(s, _sign_in(*C), open_browser=True)
     run.assert_called_once_with(s.backup_dir, email=None, sso=False, open_browser=True)
     assert "Open the link below" not in capsys.readouterr().out
+
+
+def test_a_sign_in_with_nowhere_to_paste_the_code_is_refused_before_it_starts(
+    temp_home: Path, null_input, capsys
+):
+    """Claude Code would wait for the code forever: the error is all that
+    is printed."""
+    s = _switcher(temp_home)
+
+    with patch("claude_swap.signin.run") as run:
+        with pytest.raises(SignInError, match="nowhere to paste"):
+            s.login_account()
+
+    run.assert_not_called()
+    assert capsys.readouterr().out == ""
+    assert list(s._get_sequence_data()["accounts"]) == ["1"]
+
+
+def test_with_the_browser_no_code_is_needed(temp_home: Path, null_input):
+    """The browser hands the sign-in back to Claude Code by itself."""
+    s = _switcher(temp_home)
+
+    run = _login(s, _sign_in(*B), open_browser=True)
+
+    run.assert_called_once()
+    assert list(s._get_sequence_data()["accounts"]) == ["1", "2"]
 
 
 def test_the_instruction_names_the_account_being_signed_in_again(
