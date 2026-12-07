@@ -213,7 +213,9 @@ def run(
         # Claude Code writes to the same output. When that is not a terminal,
         # Python holds what the caller printed in a buffer, which would come
         # out after Claude Code's lines, or not at all if the run is killed.
-        sys.stdout.flush()
+        # A process started with its output closed has no sys.stdout.
+        if sys.stdout is not None:
+            sys.stdout.flush()
         try:
             returncode = subprocess.run(
                 sign_in_command(claude_bin, email, sso),

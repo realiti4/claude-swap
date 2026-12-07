@@ -193,6 +193,16 @@ def test_what_was_printed_comes_out_before_claude_code_writes(monkeypatch, backu
     assert order[:2] == ["flush", "claude"]
 
 
+def test_a_closed_output_does_not_stop_the_sign_in(monkeypatch, backup):
+    """Python sets ``sys.stdout`` to None when it starts with its output
+    closed; Claude Code is started all the same."""
+    monkeypatch.setattr(sys, "stdout", None)
+
+    result = _run(monkeypatch, backup, FakeClaude())
+
+    assert result.email == "b@example.com"
+
+
 def test_success_without_a_stored_credential_is_an_error(monkeypatch, backup):
     """Exit 0 is not proof: the credential is read back."""
     with pytest.raises(SignInError, match="stored no subscription login"):
