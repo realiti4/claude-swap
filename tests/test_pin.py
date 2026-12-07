@@ -9513,6 +9513,15 @@ class TestTheSwitchItselfNamesThePin:
         )
 
 
+@pytest.fixture
+def code_input(monkeypatch):
+    """A terminal to paste the sign-in code into, whatever the runner's own
+    standard input is (the stand-in test_login_account uses)."""
+    from claude_swap import signin
+    monkeypatch.setattr(signin, "require_code_input", lambda: None)
+
+
+@pytest.mark.usefixtures("code_input")
 class TestRenewingAnAccountOnAPinnedHost:
     """`cswap login` rewrites the live login through `_activate_stored_login`,
     the writer a `--force` switch uses, when the renewed account is the one
@@ -9577,6 +9586,7 @@ class TestRenewingAnAccountOnAPinnedHost:
         assert carried == []
 
 
+@pytest.mark.usefixtures("code_input")
 class TestRenewingWhenTheLiveLoginIsNotAttributed:
     """While the config names the pin it cannot say whose the live login is,
     and `cswap login` rewrites the live credential when the renewed account is
@@ -12247,6 +12257,42 @@ class TestAddAccountUnderASpliceRegistersTheLogin:
         assert _json.loads(sw._read_account_credentials(
             "2", "b@example.com"))["claudeAiOauth"]["refreshToken"] == "rt-live"
         assert sw._get_sequence_data()["activeAccountNumber"] == 2
+
+    def test_a_new_login_under_the_pin_stores_a_config_naming_itself(
+        self, temp_home, mock_claude_config, sample_sequence_data
+    ):
+        """THE CREATE PATH: a /login of an account with no slot yet, under the
+        pin. The live config names the pin, so the slot's stored config must be
+        un-spliced to the server's answer, not the live file byte for byte."""
+        import json as _json
+        from claude_swap.switcher import ClaudeAccountSwitcher
+
+        accs = sample_sequence_data["accounts"]
+        accs["1"].update(email="test@example.com", uuid="test-uuid-1234")
+        del accs["2"]
+        sample_sequence_data["sequence"] = [1]
+        sample_sequence_data["activeAccountNumber"] = 1
+        sw = ClaudeAccountSwitcher()
+        sw._setup_directories()
+        sw._write_json(sw.sequence_file, sample_sequence_data)
+        from claude_swap import settings as _s
+        sp = _s.settings_path(sw.backup_dir)
+        cur = _s._read_raw(sp) if sp.exists() else {}
+        cur["remoteControl"] = {"pinnedEmail": "test@example.com",
+                                "pinnedOrganizationUuid": ""}
+        sp.write_text(_json.dumps(cur))
+        assert sw._config_names_the_pin("test@example.com", ""), "premise: the config names the pin"
+        sw._write_credentials(_json.dumps({"claudeAiOauth": {
+            "accessToken": "sk-live", "refreshToken": "rt-live",
+            "expiresAt": 99_999_999_999_999}}))
+        with _patch("claude_swap.oauth.fetch_oauth_profile", return_value={
+                "uuid": "u-2", "email": "b@example.com", "organizationUuid": "o-2"}):
+            sw.add_account()
+        assert "2" in sw._get_sequence_data()["accounts"], "premise: slot 2 was created"
+        stored = _json.loads(sw._read_account_config("2", "b@example.com"))
+        named = stored["oauthAccount"]
+        assert (named.get("emailAddress"), named.get("accountUuid"),
+                named.get("organizationUuid")) == ("b@example.com", "u-2", "o-2")
 
 
 class TestAddAccountUnderAWitnessGapRegistersTheLogin:

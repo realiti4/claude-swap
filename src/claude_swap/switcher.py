@@ -5839,12 +5839,6 @@ class ClaudeAccountSwitcher:
         self._write_account_credentials(
             account_num, current_email, current_creds, attributed=True
         )
-        # NO UN-SPLICE HERE, AND IT NEEDS NONE. This slot's roster row is
-        # written just below, so `_config_naming_slot` would find nothing
-        # to name it with. What protects this line is the refusal beside
-        # the identity capture above: a config the pin has rewritten
-        # cannot reach it.
-        self._write_account_config(account_num, current_email, current_config)
         self._usage_store.clear_dead_token(
             [account_num], {account_num: (current_email, organization_uuid)}
         )
@@ -5868,6 +5862,13 @@ class ClaudeAccountSwitcher:
         data["lastUpdated"] = get_timestamp()
 
         self._write_json(self.sequence_file, data)
+        # AFTER THE ROSTER ROW, which is what `_config_naming_slot` names the
+        # slot from. Under a splice the live config names the pin, and a /login
+        # of another account is no longer refused but resolved by the server.
+        self._write_account_config(
+            account_num, current_email,
+            self._config_naming_slot(current_config, account_num, current_email),
+        )
         tag = self._get_display_tag(current_email, organization_name, organization_uuid)
         self._logger.info(f"Added account {account_num}: {current_email} (org: {organization_uuid or 'personal'})")
         if migrate_from:
