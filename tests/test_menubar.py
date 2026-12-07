@@ -684,6 +684,41 @@ def test_format_title_scoped_past_its_reset():
     assert menubar.format_title("a@x.com", usage, s, _NOW) == "⇄ Fable ? · Opus 7%"
 
 
+def test_format_title_fills_the_7d_slot_from_a_scoped_window_without_seven_day():
+    # Team/Enterprise seats: seven_day is null, the only weekly limit is scoped (#476).
+    usage = oauth.build_usage_result({
+        "five_hour": {"utilization": 39.0},
+        "seven_day": None,
+        "limits": [{
+            "kind": "weekly_scoped", "group": "weekly", "percent": 4,
+            "scope": {"model": {"display_name": "Fable"}},
+        }],
+    })
+    both = menubar.MenuBarSettings(show_account_name=True, title_pct="both")
+    assert menubar.format_title("office@x.com", usage, both) == "⇄ office · 39% · Fable 4%"
+    weekly = menubar.MenuBarSettings(show_account_name=False, title_pct="7d")
+    assert menubar.format_title("office@x.com", usage, weekly) == "⇄ Fable 4%"
+
+
+def test_format_title_scoped_stand_in_picks_the_fullest_window_still_running():
+    s = menubar.MenuBarSettings(show_account_name=False, title_pct="7d")
+    usage = {"scoped": [
+        {"name": "Fable", "pct": 100.0, "resets_at": _iso(-86400)},
+        {"name": "Opus", "pct": 30.0, "resets_at": _iso(86400)},
+        {"name": "Sonnet", "pct": 12.0, "resets_at": _iso(86400)},
+    ]}
+    assert menubar.format_title("a@x.com", usage, s, _NOW) == "⇄ Opus 30%"
+
+
+def test_format_title_scoped_stand_in_not_used_when_seven_day_exists_or_scoped_shown():
+    usage = {**_USAGE, "scoped": [{"name": "Fable", "pct": 55.0}]}
+    s = menubar.MenuBarSettings(show_account_name=False, title_pct="7d")
+    assert menubar.format_title("a@x.com", usage, s) == "⇄ 18%"
+    no_weekly = {"five_hour": {"pct": 9.0}, "scoped": [{"name": "Fable", "pct": 55.0}]}
+    shown = menubar.MenuBarSettings(show_account_name=False, title_pct="both", title_scoped=True)
+    assert menubar.format_title("a@x.com", no_weekly, shown) == "⇄ 9% · Fable 55%"
+
+
 # --- run() app glue ------------------------------------------------------------
 
 def test_run_without_rumps_raises_clean_error(monkeypatch):
