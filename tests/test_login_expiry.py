@@ -218,10 +218,15 @@ PLAN = {"plan": {"tier": "default_claude_max_20x"}, "fetchedAt": time.time()}
 
 class TestCardAndMiniRow:
     def test_nothing_while_the_login_is_not_due(self):
+        # One clock for both sides, so a countdown cannot tick between them.
+        now = time.time()
         acc = make_account(2, email="a@example.com", alias="dev")
-        fresh = _replace_login(acc, time.time() + FAR)
-        assert widgets.account_card_text(fresh, 100).plain == widgets.account_card_text(acc, 100).plain
-        assert widgets.mini_account_text(fresh, time.time()).plain == widgets.mini_account_text(acc, time.time()).plain
+        fresh = _replace_login(acc, now + FAR)
+        assert (
+            widgets.account_card_text(fresh, 100, now=now).plain
+            == widgets.account_card_text(acc, 100, now=now).plain
+        )
+        assert widgets.mini_account_text(fresh, now).plain == widgets.mini_account_text(acc, now).plain
 
     def test_note_ends_the_header_and_the_mini_row(self):
         now = time.time()
@@ -301,11 +306,18 @@ async def _dashboard(tmp_path, accounts, size):
 
 class TestDashboardFit:
     @pytest.mark.asyncio
-    async def test_fresh_logins_render_exactly_as_without_the_field(self, tmp_path):
+    async def test_fresh_logins_render_exactly_as_without_the_field(self, tmp_path, monkeypatch):
         # The mixed case that once wrapped: the rows must be the ones a
         # snapshot without any expiry renders, column for column.
-        fresh, size, shown = await _dashboard(tmp_path, _mixed(time.time() + FAR), (80, 24))
-        bare, _size, bare_shown = await _dashboard(tmp_path, _mixed(None), (80, 24))
+        # Both dashboards must see one clock: the rows print each window's
+        # reset as a countdown and a clock time, so a minute boundary passing
+        # between the two builds or renders changed them (a flaky failure).
+        now = time.time()
+        monkeypatch.setattr(time, "time", lambda: now)
+        bare_accounts = _mixed(None)
+        fresh_accounts = [_replace_login(acc, now + FAR) for acc in bare_accounts]
+        fresh, size, shown = await _dashboard(tmp_path, fresh_accounts, (80, 24))
+        bare, _size, bare_shown = await _dashboard(tmp_path, bare_accounts, (80, 24))
         assert fresh == bare
         assert size.height == len(fresh)  # nothing wrapped
         assert shown == bare_shown > 0
