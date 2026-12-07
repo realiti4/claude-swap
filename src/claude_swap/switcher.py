@@ -5228,11 +5228,14 @@ class ClaudeAccountSwitcher:
 
         - An account with no slot gets the next one. It is stored, not
           activated.
-        - An account that has a slot keeps its stored login, unless that
-          login is marked dead or the slot was named with ``identifier``;
-          then the new login replaces it. A healthy login is left alone
-          because the usual cause is the browser signing in an account it
-          already held while another was wanted.
+        - An account that has a slot gets the new login there. A stored
+          login that is not in use can be dead without cswap knowing: its
+          refresh token is tried only once its access token is refused.
+        - The account Claude Code is using keeps its login, unless that
+          login is marked dead or the slot was named with ``identifier``.
+          Replacing it rewrites the login running sessions use, and the
+          usual cause of signing it in unasked is the browser holding it
+          while another account was wanted.
         - With ``identifier`` the account that came back must be the one
           that slot held when the command started, and still hold it. With
           ``email`` it must have that address. Otherwise nothing is stored.
@@ -5372,12 +5375,12 @@ class ClaudeAccountSwitcher:
             return
         if outcome == "kept":
             print(
-                f"{accent('Already saved')} as Account {account_num} ({who}). "
-                "Its stored login was left as it is."
+                f"{who} is Account {account_num}, the account Claude Code is "
+                "using. Its login was kept and the new sign-in was not saved."
             )
             print(dimmed(self._OTHER_ACCOUNT_HINT))
             print(dimmed(
-                f"To sign Account {account_num} in again: "
+                "To replace its login with a new sign-in: "
                 f"cswap login {account_num}"
             ))
             return
@@ -5414,6 +5417,8 @@ class ClaudeAccountSwitcher:
         print(f"{accent('Updated credentials')} for Account {account_num} ({who}).")
         if is_live:
             print(dimmed("Claude Code now uses the new login."))
+        if target is None:
+            print(dimmed(self._OTHER_ACCOUNT_HINT))
 
     def _store_sign_in(
         self,
@@ -5445,8 +5450,9 @@ class ClaudeAccountSwitcher:
         last, so no slot is listed without a login.
 
         Returns ``(outcome, slot, is_live)``. ``outcome`` is ``"added"`` or
-        ``"updated"`` for a stored login, ``"kept"`` when the account's
-        healthy stored login was left alone, and ``"unmanaged"`` when the
+        ``"updated"`` for a stored login, ``"kept"`` when the account is the
+        one Claude Code is using and its login, not marked dead and not
+        named, was left alone, and ``"unmanaged"`` when the
         account is the one Claude Code is using and has no slot. ``is_live``
         says whether the account is the one Claude Code is using.
 
@@ -5489,9 +5495,10 @@ class ClaudeAccountSwitcher:
         if (
             slot is not None
             and target is None
+            and is_live
             and not self._slot_token_dead(slot, result.email)
         ):
-            return "kept", slot, is_live
+            return "kept", slot, True
 
         account_num = slot or str(self._get_next_account_number())
         if alias is not None:

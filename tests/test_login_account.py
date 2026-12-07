@@ -256,35 +256,33 @@ def test_a_cancelled_sign_in_changes_nothing(temp_home: Path, capsys):
 # -- an account that already has a slot --------------------------------------
 
 
-def test_a_healthy_stored_login_is_left_alone(temp_home: Path, capsys):
-    """The browser signed in an account that is already saved while another
-    was wanted: the slot keeps the login it had."""
+def test_an_idle_account_gets_the_new_login_without_naming_it(
+    temp_home: Path, capsys
+):
+    """Its stored login can be dead without cswap knowing (#674), so the
+    login that just came back replaces it. The live login is not touched,
+    and the output says how to sign in a different account."""
     s = _switcher(temp_home, stored=((1, A), (2, B)))
-
-    _login(s, _sign_in(*B))
-
-    assert s._read_account_credentials("2", "b@example.com") == _creds("old2")
-    assert list(s._get_sequence_data()["accounts"]) == ["1", "2"]
-    out = capsys.readouterr().out
-    assert "Already saved" in out and "Account 2" in out
-    assert "private window" in out
-    assert "cswap login 2" in out
-
-
-def test_a_dead_stored_login_is_replaced(temp_home: Path, capsys):
-    s = _switcher(temp_home, stored=((1, A), (2, B)))
+    s._write_credentials(_creds("live1"))
     s.set_alias("2", "spare")
+    live_config = s._get_claude_config_path().read_bytes()
 
-    with patch.object(s, "_slot_token_dead", return_value=True), \
-         patch.object(s._usage_store, "clear_dead_token") as clear:
+    with patch.object(s._usage_store, "clear_dead_token") as clear, \
+         patch.object(s, "_activate_stored_login") as activate:
         _login(s, _sign_in(*B))
 
     assert s._read_account_credentials("2", "b@example.com") == _creds("new")
     clear.assert_called_once_with(["2"], {"2": ("b@example.com", "org-b")})
+    activate.assert_not_called()
     data = s._get_sequence_data()
+    assert list(data["accounts"]) == ["1", "2"]
     assert data["accounts"]["2"]["alias"] == "spare"
     assert data["activeAccountNumber"] == 1
-    assert "Updated credentials" in capsys.readouterr().out
+    assert s._read_active_credentials().value == _creds("live1")
+    assert s._get_claude_config_path().read_bytes() == live_config
+    out = capsys.readouterr().out
+    assert "Updated credentials" in out and "Account 2" in out
+    assert "private window" in out
 
 
 def test_naming_the_account_replaces_even_a_healthy_login(temp_home: Path):
@@ -398,7 +396,7 @@ def test_the_dead_mark_is_read_under_the_lock(temp_home: Path):
     repaired the slot in between, and that repair would then be replaced."""
     from claude_swap.locking import FileLock
 
-    s = _switcher(temp_home, stored=((1, A), (2, B)))
+    s = _switcher(temp_home)
     lock_held = []
 
     def dead(num, email):
@@ -410,16 +408,21 @@ def test_the_dead_mark_is_read_under_the_lock(temp_home: Path):
         return False
 
     with patch.object(s, "_slot_token_dead", side_effect=dead):
-        _login(s, _sign_in(*B))
+        _login(s, _sign_in(*A))
 
     assert lock_held == [True]
-    assert s._read_account_credentials("2", "b@example.com") == _creds("old2")
+    assert s._read_account_credentials("1", "a@example.com") == _creds("old1")
 
 
 # -- the account Claude Code is using ----------------------------------------
 
 
-def test_the_live_account_with_a_healthy_login_is_left_alone(temp_home: Path):
+def test_the_live_account_with_a_healthy_login_is_left_alone(
+    temp_home: Path, capsys
+):
+    """Replacing it would rewrite the login running sessions use, for what
+    is usually the browser holding it while another account was wanted.
+    The output says the sign-in was not saved and how to save it."""
     s = _switcher(temp_home)
 
     with patch.object(s, "_activate_stored_login") as activate:
@@ -427,6 +430,10 @@ def test_the_live_account_with_a_healthy_login_is_left_alone(temp_home: Path):
 
     activate.assert_not_called()
     assert s._read_account_credentials("1", "a@example.com") == _creds("old1")
+    out = capsys.readouterr().out
+    assert "the new sign-in was not saved" in out
+    assert "private window" in out
+    assert "cswap login 1" in out
 
 
 def test_renewing_the_live_account_rewrites_the_live_login_from_the_slot(
