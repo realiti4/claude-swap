@@ -15,6 +15,7 @@ import urllib.request
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from typing import Literal
 
 from claude_swap.printer import warning as print_warning
 
@@ -1472,6 +1473,76 @@ def account_headroom(
     if not pcts:
         return None
     return 100.0 - max(pcts)
+
+
+@dataclass(frozen=True)
+class Availability:
+    """Whether a usage reading lets its account serve requests, and from when.
+
+    ``state`` is ``"unknown"`` when the reading has no window to judge,
+    ``"blocked"`` while a window is at its limit, else ``"usable"``. For a
+    blocked account ``resets_at`` is the moment it can serve requests again,
+    as the reading stores it, and ``resets_ts`` the same moment as an epoch. Both
+    are None when that moment cannot be told.
+    """
+
+    state: Literal["usable", "blocked", "unknown"]
+    resets_at: str | None = None
+    resets_ts: float | None = None
+
+
+def account_availability(
+    usage: dict | None, now: float, models: Sequence[str] = ()
+) -> Availability:
+    """When the account behind ``usage`` can serve requests again.
+
+    Judged over the windows :func:`relevant_windows` yields, so it agrees
+    with :func:`account_headroom` on which windows count. A window at 100%
+    blocks until its reset, and an account with several of them is usable
+    again only once the last one resets. A window whose reset has already
+    passed blocks nothing: the reading predates the reset, and the figure
+    describes the window that ended (:func:`window_reset_passed`). A full
+    window with no readable reset keeps the account blocked with no known
+    end. A refused probe's window that has ended is left out: it says when
+    to ask again, nothing about the limits. A reading left with no windows
+    is unknown, never usable: an incomplete header-probe reading proves
+    nothing about the limits.
+    """
+    windows: list[tuple[float, str | None, float | None]] = []
+    for label, pct, resets_at in relevant_windows(usage, models):
+        ts = _reset_epoch(resets_at)
+        if label == REJECTED_LABEL and ts is not None and ts <= now:
+            continue
+        windows.append((pct, resets_at, ts))
+    if not windows:
+        return Availability("unknown")
+    blocked = False
+    end_known = True
+    latest: tuple[float, str] | None = None
+    for pct, resets_at, ts in windows:
+        if pct < 100.0:
+            continue
+        if ts is None:
+            blocked, end_known = True, False
+        elif ts > now:
+            blocked = True
+            if latest is None or ts > latest[0]:
+                latest = (ts, resets_at)
+    if not blocked:
+        return Availability("usable")
+    if not end_known or latest is None:
+        return Availability("blocked")
+    return Availability("blocked", resets_at=latest[1], resets_ts=latest[0])
+
+
+def _reset_epoch(resets_at: str | None) -> float | None:
+    """``resets_at`` as an epoch, or None when it is missing or unreadable."""
+    if not resets_at:
+        return None
+    try:
+        return datetime.fromisoformat(resets_at).timestamp()
+    except (ValueError, TypeError):
+        return None
 
 
 @dataclass(frozen=True)

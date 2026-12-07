@@ -179,6 +179,36 @@ class TestCLI:
         switcher_cls.return_value.list_accounts.assert_called_once_with(
             show_token_status=True,
             json_output=False,
+            usable_first=False,
+        )
+
+    def test_usable_first_flag_requires_list(self, capsys):
+        with patch.object(sys, "argv", ["claude-swap", "status", "--usable-first"]):
+            with pytest.raises(SystemExit) as excinfo:
+                cli.main()
+
+        assert excinfo.value.code == 2
+        assert "--usable-first can only be used with 'list'" in capsys.readouterr().err
+
+    @pytest.mark.parametrize(
+        "argv,json_output",
+        [
+            (["list", "--usable-first"], False),
+            (["ls", "--usable-first", "--json"], True),
+        ],
+    )
+    def test_usable_first_flag_is_forwarded_to_list(self, argv, json_output):
+        with patch("claude_swap.cli.ClaudeAccountSwitcher") as switcher_cls, \
+             patch.object(sys, "argv", ["claude-swap", *argv]), \
+             patch("os.geteuid", return_value=1000, create=True), \
+             patch("claude_swap.update_check.check_for_update", return_value=None):
+            switcher_cls.return_value.list_accounts.return_value = {"accounts": []}
+            cli.main()
+
+        switcher_cls.return_value.list_accounts.assert_called_once_with(
+            show_token_status=False,
+            json_output=json_output,
+            usable_first=True,
         )
 
     def test_strategy_best_requires_switch(self, capsys):
@@ -1646,7 +1676,7 @@ class TestSubcommandAliases:
             switcher_cls.return_value.list_accounts.return_value = payload
             cli.main()
         switcher_cls.return_value.list_accounts.assert_called_once_with(
-            show_token_status=False, json_output=True,
+            show_token_status=False, json_output=True, usable_first=False,
         )
 
     def test_run_subcommand_still_dispatches(self, tmp_path):
@@ -1717,7 +1747,7 @@ class TestJsonOutputCli:
             cli.main()
 
         switcher_cls.return_value.list_accounts.assert_called_once_with(
-            show_token_status=False, json_output=True,
+            show_token_status=False, json_output=True, usable_first=False,
         )
         out = capsys.readouterr().out
         assert json.loads(out) == payload  # exactly one JSON object, no extra text

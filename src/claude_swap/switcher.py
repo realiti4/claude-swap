@@ -52,6 +52,7 @@ from claude_swap.credentials import (  # noqa: F401  (constants re-exported for 
     ActiveCredentials,
     CredentialStore,
     looks_like_api_key,
+    looks_like_session_key,
     merge_shared_credential_fields,
     shared_credential_fields,
 )
@@ -293,6 +294,37 @@ def _plan_marker(record: dict | None, now: float) -> str:
     if now - record["fetchedAt"] >= 2 * subscription.PLAN_TTL_S:
         marker += f" {dimmed('(' + format_age(int(record['fetchedAt'] * 1000)) + ')')}"
     return marker
+
+
+_AVAILABILITY_RANK = {"usable": 0, "blocked": 1, "unknown": 2}
+
+
+def _usable_first(
+    accounts_info: list[tuple[int, str, str, str, bool, str, str]],
+    availability: dict[str, oauth.Availability],
+) -> list[tuple[int, str, str, str, bool, str, str]]:
+    """``accounts_info`` in the order of ``cswap list --usable-first``.
+
+    Accounts that can serve requests now come first, then those at a limit,
+    soonest usable again first, then those at a limit with no known end, then
+    those whose usage is unknown. The sort is stable, so accounts that tie
+    keep their usual list order.
+    """
+
+    def key(info: tuple[int, str, str, str, bool, str, str]) -> tuple[int, bool, float]:
+        avail = availability[str(info[0])]
+        ts = avail.resets_ts
+        return (_AVAILABILITY_RANK[avail.state], ts is None, ts or 0.0)
+
+    return sorted(accounts_info, key=key)
+
+
+def _usable_in(avail: oauth.Availability | None, now: float) -> str | None:
+    """The countdown (``"40m"``) a ``--usable-first`` header shows for an
+    account at its limit, or None when there is no known end to wait for."""
+    if avail is None or avail.resets_ts is None:
+        return None
+    return oauth.format_countdown(avail.resets_ts - now)
 
 
 def _usage_entry_lines(
@@ -4950,7 +4982,9 @@ class ClaudeAccountSwitcher:
         family (``sk-ant-api03-…``, ``sk-ant-usr-…``, …) is a managed API key
         (stored raw, activated on Claude Code's API-key auth axis); an OAuth-prefixed
         ``sk-ant-oat…`` token — or anything else — is treated as an OAuth
-        setup-token. No Anthropic API calls are made.
+        setup-token. A claude.ai session key (``sk-ant-sid…``) is refused:
+        Claude Code cannot sign in with one, and it would otherwise be stored
+        and activated as an API key. No Anthropic API calls are made.
 
         Args:
             token: Raw OAuth setup-token or ``sk-ant-…`` API key, or ``"-"`` to read
@@ -4977,6 +5011,13 @@ class ClaudeAccountSwitcher:
         token = token.strip()
         if not token:
             raise ValidationError("Token cannot be empty")
+        if looks_like_session_key(token):
+            raise ValidationError(
+                "This is a claude.ai session key (sk-ant-sid...), the browser's "
+                "login cookie, and Claude Code cannot sign in with it. Use "
+                "'cswap login' to add the account through the browser, or "
+                "'claude setup-token' for a token add-token accepts."
+            )
 
         is_api_key = looks_like_api_key(token)
 
@@ -5189,11 +5230,14 @@ class ClaudeAccountSwitcher:
 
         - An account with no slot gets the next one. It is stored, not
           activated.
-        - An account that has a slot keeps its stored login, unless that
-          login is marked dead or the slot was named with ``identifier``;
-          then the new login replaces it. A healthy login is left alone
-          because the usual cause is the browser signing in an account it
-          already held while another was wanted.
+        - An account that has a slot gets the new login there. A stored
+          login that is not in use can be dead without cswap knowing: its
+          refresh token is tried only once its access token is refused.
+        - The account Claude Code is using keeps its login, unless that
+          login is marked dead or the slot was named with ``identifier``.
+          Replacing it rewrites the login running sessions use, and the
+          usual cause of signing it in unasked is the browser holding it
+          while another account was wanted.
         - With ``identifier`` the account that came back must be the one
           that slot held when the command started, and still hold it. With
           ``email`` it must have that address. Otherwise nothing is stored.
@@ -5208,6 +5252,10 @@ class ClaudeAccountSwitcher:
 
         The ownership check runs before the locks are taken; under them
         there is only local I/O.
+
+        Without ``open_browser`` the sign-in finishes only when the code is
+        pasted on standard input. Input that cannot carry it is refused
+        before anything is printed (``signin.require_code_input``).
 
         Args:
             identifier: NUM|EMAIL|ALIAS of a stored account to sign in again.
@@ -5262,6 +5310,7 @@ class ClaudeAccountSwitcher:
             raise ValidationError(f"Invalid email format: {email}")
 
         if not open_browser:
+            signin.require_code_input()
             wanted = hint if target is not None else "the account to add"
             print(
                 f"Open the link below in a browser window where you can sign "
@@ -5328,12 +5377,12 @@ class ClaudeAccountSwitcher:
             return
         if outcome == "kept":
             print(
-                f"{accent('Already saved')} as Account {account_num} ({who}). "
-                "Its stored login was left as it is."
+                f"{who} is Account {account_num}, the account Claude Code is "
+                "using. Its login was kept and the new sign-in was not saved."
             )
             print(dimmed(self._OTHER_ACCOUNT_HINT))
             print(dimmed(
-                f"To sign Account {account_num} in again: "
+                "To replace its login with a new sign-in: "
                 f"cswap login {account_num}"
             ))
             return
@@ -5370,6 +5419,8 @@ class ClaudeAccountSwitcher:
         print(f"{accent('Updated credentials')} for Account {account_num} ({who}).")
         if is_live:
             print(dimmed("Claude Code now uses the new login."))
+        if target is None:
+            print(dimmed(self._OTHER_ACCOUNT_HINT))
 
     def _store_sign_in(
         self,
@@ -5401,8 +5452,9 @@ class ClaudeAccountSwitcher:
         last, so no slot is listed without a login.
 
         Returns ``(outcome, slot, is_live)``. ``outcome`` is ``"added"`` or
-        ``"updated"`` for a stored login, ``"kept"`` when the account's
-        healthy stored login was left alone, and ``"unmanaged"`` when the
+        ``"updated"`` for a stored login, ``"kept"`` when the account is the
+        one Claude Code is using and its login, not marked dead and not
+        named, was left alone, and ``"unmanaged"`` when the
         account is the one Claude Code is using and has no slot. ``is_live``
         says whether the account is the one Claude Code is using.
 
@@ -5445,9 +5497,10 @@ class ClaudeAccountSwitcher:
         if (
             slot is not None
             and target is None
+            and is_live
             and not self._slot_token_dead(slot, result.email)
         ):
-            return "kept", slot, is_live
+            return "kept", slot, True
 
         account_num = slot or str(self._get_next_account_number())
         if alias is not None:
@@ -7558,17 +7611,40 @@ class ClaudeAccountSwitcher:
                     break
         return out
 
+    def _availability_by_slot(
+        self,
+        accounts_info: list[tuple[int, str, str, str, bool, str, str]],
+        entries: dict[str, UsageEntry],
+    ) -> dict[str, oauth.Availability]:
+        """Each slot's ``oauth.Availability``, judged as the usage-aware switch
+        strategies judge it: on the decision-grade value
+        (``UsageEntry.decision_value``) and the windows ``autoswitch.model``
+        names. A sentinel such as "token expired", or a reading too old to act
+        on, leaves the account unknown."""
+        models = self._poll_policy_inputs()[2]
+        now = self._usage_store.clock()
+        out: dict[str, oauth.Availability] = {}
+        for info in accounts_info:
+            value = entries[str(info[0])].decision_value()
+            usage = value if isinstance(value, dict) else None
+            out[str(info[0])] = oauth.account_availability(usage, now, models)
+        return out
+
     def _build_list_payload(
         self,
         accounts_info: list[tuple[int, str, str, str, bool, str, str]],
         entries: dict[str, UsageEntry],
         plans: dict[str, dict] | None = None,
+        usable_first: bool = False,
     ) -> dict:
         """Build the ``--list --json`` payload from gathered account + usage data."""
         active_num: int | None = None
         accounts = []
         seq_data = self._get_sequence_data() or {}
         now = self._usage_store.clock()
+        availability = self._availability_by_slot(accounts_info, entries)
+        if usable_first:
+            accounts_info = _usable_first(accounts_info, availability)
         for num, email, org_name, org_uuid, is_active, creds, alias in accounts_info:
             if is_active:
                 active_num = num
@@ -7593,6 +7669,7 @@ class ClaudeAccountSwitcher:
                     policy=self._policy_from_data(seq_data, str(num)),
                     login_expires_at=oauth.login_expires_at_iso(creds),
                     subscription_plan=(plans or {}).get(str(num)),
+                    usable_at=availability[str(num)].resets_at,
                 )
             )
         payload = {
@@ -7618,6 +7695,7 @@ class ClaudeAccountSwitcher:
         show_token_status: bool = False,
         json_output: bool = False,
         fetch: set[str] | None = None,
+        usable_first: bool = False,
     ) -> dict | None:
         """List all managed accounts.
 
@@ -7627,6 +7705,12 @@ class ClaudeAccountSwitcher:
         ``fetch`` restricts which accounts *may* be fetched this pass (the TUI
         watch view's adaptive set); ``None`` — the CLI default — leaves every
         stale account eligible.
+
+        ``usable_first`` orders the accounts by when they can serve requests
+        (``_usable_first``) and heads each account at a limit with when it is
+        usable again. Both views judge the decision-grade value, so they agree
+        with each other and with the usage-aware switch strategies; the human
+        view still prints an older reading, headed "last read ... ago".
         """
         if not self.sequence_file.exists():
             # JSON mode must never prompt — emit an empty list instead of the
@@ -7646,7 +7730,14 @@ class ClaudeAccountSwitcher:
         plans = self._plans_for_pass(accounts_info, fetch)
 
         if json_output:
-            return self._build_list_payload(accounts_info, entries, plans)
+            return self._build_list_payload(
+                accounts_info, entries, plans, usable_first=usable_first
+            )
+
+        availability: dict[str, oauth.Availability] = {}
+        if usable_first:
+            availability = self._availability_by_slot(accounts_info, entries)
+            accounts_info = _usable_first(accounts_info, availability)
 
         seq_data = self._get_sequence_data() or {}
         tag_mode = load_ui_settings(self.backup_dir).org_tag
@@ -7662,6 +7753,7 @@ class ClaudeAccountSwitcher:
         for i, (num, email, org_name, org_uuid, is_active, creds, alias) in enumerate(accounts_info):
             disabled = self._disabled_from_data(seq_data, str(num))
             plan = plans.get(str(num))
+            usable_in = _usable_in(availability.get(str(num)), self._usage_store.clock())
             if layout is not None:
                 from claude_swap import list_view
 
@@ -7678,6 +7770,7 @@ class ClaudeAccountSwitcher:
                     disabled=disabled,
                     plan=plan["plan"] if plan else None,
                     plan_age=plan_age,
+                    usable_in=usable_in,
                 )
                 print(list_view.to_ansi(header))
             else:
@@ -7689,6 +7782,8 @@ class ClaudeAccountSwitcher:
                 if disabled:
                     markers += f" {muted('(disabled)')}"
                 markers += _plan_marker(plan, self._usage_store.clock())
+                if usable_in is not None:
+                    markers += f" {muted(f'· usable in {usable_in}')}"
                 print(f"  {num}: {label}{tag}{markers}")
             login_expires_at = oauth.login_expires_at_epoch(creds)
             for line in _usage_entry_lines(entries[str(num)], login_expires_at, num, layout):

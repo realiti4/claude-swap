@@ -1858,6 +1858,7 @@ Aliases: ls=list  rm=remove  update=upgrade""",
   %(prog)s switch --strategy next-available # rotate, skipping rate-limited accounts
   %(prog)s switch user@example.com
   %(prog)s list --token-status
+  %(prog)s list --usable-first               # who can be used now, then who frees up next
   %(prog)s list --json
   %(prog)s import-usage usage.json --hold 600  # adopt another machine's list --json
   %(prog)s add --slot 3                      # add to a specific slot
@@ -1887,6 +1888,14 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
         "--token-status",
         action="store_true",
         help="Show source-labelled OAuth token diagnostics (use with 'list')",
+    )
+    parser.add_argument(
+        "--usable-first",
+        action="store_true",
+        help=(
+            "Order accounts by when they can be used: usable now first, then "
+            "those at a limit by when it resets (use with 'list')"
+        ),
     )
     parser.add_argument(
         "--json",
@@ -2186,6 +2195,9 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
     if args.token_status and not args.list:
         parser.error("--token-status can only be used with 'list'")
 
+    if args.usable_first and not args.list:
+        parser.error("--usable-first can only be used with 'list'")
+
     if args.json and not (args.list or args.status or args.switch or args.switch_to):
         parser.error("--json can only be used with 'list', 'status', or 'switch'")
 
@@ -2313,6 +2325,7 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
             payload = switcher.list_accounts(
                 show_token_status=args.token_status,
                 json_output=args.json,
+                usable_first=args.usable_first,
             )
         elif args.switch:
             from claude_swap.settings import load_settings, parse_model_names
