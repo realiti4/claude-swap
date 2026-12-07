@@ -57,6 +57,7 @@ from claude_swap.credentials import (  # noqa: F401  (constants re-exported for 
     SECURITY_SERVICE,
     ActiveCredentials,
     CredentialStore,
+    _drop_stamped_ids,
     looks_like_api_key,
     looks_like_session_key,
     merge_shared_credential_fields,
@@ -5068,7 +5069,56 @@ class ClaudeAccountSwitcher:
         )
         return True
 
+    @classmethod
+    def _bare_when_contradicted(cls, creds: str, profile: dict) -> str:
+        """``creds`` without its stamped ids when the server's ``profile``
+        names another account than they do. A profile that says nothing
+        (no uuid) never contradicts them."""
+        ids = oauth.login_account_ids(creds)
+        if ids and cls._login_ids_fit_slot(profile, *ids) is False:
+            return _drop_stamped_ids(creds)
+        return creds
+
     def _adopt_login_into_slot(
+        self, account_num: str, creds: str, resolved: dict
+    ) -> bool:
+        """`_adopt_login_into_owner` for a login whose stamped ids the server
+        may contradict.
+
+        Claude Code stamps them from its first profile read of a /login. When
+        something answered that read as another account, a login the server
+        attributes to one account carries another's, and `_active_slot` reads
+        it as that slot's. A profile that disagrees proves them not the login's:
+        the backup is stored without them, and the live store loses them once
+        the owner's backup holds the lineage (never before: bare, the login
+        would name no slot). False while the live store still carries them,
+        so a later pass retries without another probe.
+        """
+        bare = self._bare_when_contradicted(creds, resolved)
+        if bare == creds:
+            return self._adopt_login_into_owner(account_num, creds, resolved)
+        settled = self._adopt_login_into_owner(account_num, bare, resolved)
+        data = self._get_sequence_data() or {}
+        owner = self._slot_owning_resolved_identity(data, resolved)
+        if not (
+            owner and self._backup_holds_login(
+                data["accounts"], owner, bare, cached=False
+            )
+        ):
+            return settled
+        try:
+            with macos_keychain.fresh_reads():
+                live = self._read_active_credentials()
+        except Exception:
+            self._logger.debug("live credential read failed", exc_info=True)
+            return False
+        if oauth.credential_fingerprint(live.value or "") != oauth.credential_fingerprint(bare):
+            return settled  # the login moved on: nothing live to clear
+        return settled and not oauth.login_account_ids(
+            self._store._strip_stamped_ids_from_live(live)
+        )
+
+    def _adopt_login_into_owner(
         self, account_num: str, creds: str, resolved: dict
     ) -> bool:
         """Store a credential in the slot the server says owns it.
@@ -5528,6 +5578,9 @@ class ClaudeAccountSwitcher:
         profile = oauth.fetch_oauth_profile(token)
         if not profile:
             return unverified("the identity lookup did not resolve")
+        # What is stored is then the server's attribution, never ids that
+        # name another account (see `_adopt_login_into_slot`).
+        creds = self._bare_when_contradicted(creds, profile)
         # Uuid first, like ``_resolved_matches_slot_identity``: uuids are
         # stable where an email can be recycled across accounts. The EMAIL is
         # consulted only without a stored uuid; the org block below runs on

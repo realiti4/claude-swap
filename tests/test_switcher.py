@@ -762,6 +762,79 @@ class TestActiveSlotFromLogin:
         assert s.current_account_number() == "1"
         assert "uuid-1" in s._read_credentials()
 
+    @pytest.mark.parametrize(
+        "answer, slots, holder, kept_ids",
+        [
+            ({"uuid": "uuid-new", "email": "new@example.com"}, ("1", "2"), None, False),
+            ({"uuid": "uuid-3", "email": _EMAILS["3"]}, ("1", "2", "3"), "3", False),
+            ({"uuid": "uuid-1", "email": _EMAILS["1"]}, ("1", "2"), None, True),
+        ],
+        ids=["new-account", "already-stored", "server-agrees"],
+    )
+    def test_ids_the_server_contradicts_are_not_the_logins(
+        self, temp_home, sample_sequence_data, answer, slots, holder, kept_ids,
+    ):
+        """A /login stamped with slot 1's ids while the server answers another
+        account: the ids are proven not the login's, so the backup is stored
+        and the live store left without them and the login is read as that
+        account's, never slot 1's. Ids the server agrees with stay."""
+        live = self._login("rt-new", "uuid-1")
+        s = self._switcher(
+            sample_sequence_data, live, slots=slots,
+            backups={holder: self._login("rt-new")} if holder else None,
+        )
+        slot_1 = self._backup(s, "1")
+        with patch(
+            "claude_swap.oauth.fetch_oauth_profile",
+            return_value={**answer, "organizationUuid": ""},
+        ):
+            s._resync_rotated_backup("1", self._EMAILS["1"], "", live)
+        owner = "1" if kept_ids else "3"
+        assert s.current_account_number() == owner
+        assert ("uuid-1" in s._read_credentials()) is kept_ids
+        if not kept_ids:
+            stored = s._read_account_credentials(owner, answer["email"])
+            assert self._backup(s, "1") == slot_1
+            assert "rt-new" in stored
+            assert "uuid-1" not in stored
+
+    def test_a_strip_that_leaves_the_ids_live_is_retried(
+        self, temp_home, sample_sequence_data,
+    ):
+        """The lock the strip needs can time out: the adopt then reports the
+        question unsettled, so the caller keeps the profile and asks again."""
+        live = self._login("rt-new", "uuid-1")
+        s = self._switcher(sample_sequence_data, live)
+        profile = {"uuid": "uuid-new", "email": "new@example.com", "organizationUuid": ""}
+        with patch.object(
+            s._store, "_strip_stamped_ids_from_live", side_effect=lambda active: active.value
+        ):
+            assert s._adopt_login_into_slot("1", live, profile) is False
+        assert s._adopt_login_into_slot("1", live, profile) is True
+        assert "uuid-1" not in s._read_credentials()
+
+    @pytest.mark.parametrize("stamped, kept", [("uuid-1", False), ("uuid-new", True)])
+    def test_add_stores_the_login_without_ids_the_profile_contradicts(
+        self, temp_home, sample_sequence_data, stamped, kept,
+    ):
+        """`cswap add` verifies the login against the server before storing
+        it: ids that name another account never reach the new slot's backup."""
+        who = {"emailAddress": "new@example.com", "accountUuid": "uuid-new",
+               "organizationUuid": ""}
+        s = self._switcher(
+            sample_sequence_data, self._login("rt-new", stamped),
+            label={"oauthAccount": who},
+        )
+        with patch(
+            "claude_swap.oauth.fetch_oauth_profile",
+            return_value={"uuid": "uuid-new", "email": "new@example.com",
+                          "organizationUuid": ""},
+        ):
+            s.add_account()
+        stored = s._read_account_credentials("3", "new@example.com")
+        assert "rt-new" in stored
+        assert (stamped in stored) is kept
+
     def _idless_renewed_login(self, sample_sequence_data, slot_1_expires_at):
         """Slot 2's renewed login with no ids, held by no backup, under a
         config naming slot 1 whose backup has the expiry given."""
