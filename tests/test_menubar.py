@@ -711,7 +711,7 @@ def test_format_title_fills_the_7d_slot_from_a_scoped_window_without_seven_day()
         }],
     })
     both = menubar.MenuBarSettings(show_account_name=True, title_pct="both")
-    assert menubar.format_title("office@x.com", usage, both) == "⇄ office · 39% · Fable 4%"
+    assert menubar.format_title("office@x.com", usage, both) == "⇄ office · 5h 39% · Fable 4%"
     weekly = menubar.MenuBarSettings(show_account_name=False, title_pct="7d")
     assert menubar.format_title("office@x.com", usage, weekly) == "⇄ Fable 4%"
 
@@ -732,7 +732,7 @@ def test_format_title_scoped_stand_in_not_used_when_seven_day_exists_or_scoped_s
     assert menubar.format_title("a@x.com", usage, s) == "⇄ 18%"
     no_weekly = {"five_hour": {"pct": 9.0}, "scoped": [{"name": "Fable", "pct": 55.0}]}
     shown = menubar.MenuBarSettings(show_account_name=False, title_pct="both", title_scoped=True)
-    assert menubar.format_title("a@x.com", no_weekly, shown) == "⇄ 9% · Fable 55%"
+    assert menubar.format_title("a@x.com", no_weekly, shown) == "⇄ 5h 9% · Fable 55%"
 
 
 # --- run() app glue ------------------------------------------------------------
