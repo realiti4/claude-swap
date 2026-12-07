@@ -68,13 +68,30 @@ Each transcript carries ``session-owner`` records naming the
 the session starts and is not updated after a switch (in 289 local
 transcripts it never changed within one), so it cannot be used per request.
 It does tell the two kinds of session apart. A session whose owner is a
-stored cswap account other than the one active when the session started (by
-the switch log, or the current account when nothing is logged) did not start
-on the default login: it is a session-mode session, and every request in it
-is credited to its owner. Those requests involve no switch, so they are
-never *uncertain*. A session whose owner cswap does not know (an account
-that was never added, or a login from before Claude Code wrote account ids)
-is credited by time as before.
+stored cswap account other than the one active (by the switch log, or the
+current account when nothing is logged) both when its transcript begins and
+when its first request is sent did not start on the default login: it is
+credited to its owner, every request of it. Both times are checked because
+each alone misleads: a resumed or forked transcript begins with records
+copied from an older session, and a default-login session can be opened
+just before a switch and send its first request after it. Those requests involve no
+switch, so they are never *uncertain*.
+
+Strictly this finds "the owner differs from the account cswap had active",
+which is a ``cswap run`` session in practice. It is also a default-login
+session that started after a ``/login`` cswap did not see, or after a switch
+that has rotated out of the log; for those, the owner is still the better
+guess for the requests near the start.
+
+Everything else is credited by time as before:
+
+* a session whose owner cswap does not know (an account never added, a
+  stored account without an account id, or a login from before Claude Code
+  wrote account ids);
+* a session started before a logged ``move``, ``swap`` or ``remove``. The
+  switch log speaks in the slot numbers of its day and the stored accounts
+  in today's, so the two cannot be compared across a renumbering (see
+  "Known limitation: slot numbers change").
 
 Edge case: a ``cswap run`` session for the account that was then the default
 login cannot be told apart, but ``cswap run`` launches plain ``claude`` on the
@@ -102,7 +119,9 @@ known:
   paid.
 * The ``session-owner`` records in transcripts carry an account id, but it is
   not per request: Claude Code sets it once and keeps it (in 26 local
-  transcripts that ran across a switch it never changed). It is not used.
+  transcripts that ran across a switch it never changed). It is therefore
+  not used per request, only to recognise a session that ran on its own
+  login (see "Sessions on their own login" above).
 
 If Claude Code kept the old login for a while (the macOS Keychain cache, or
 a version that only re-reads on restart), requests in that gap are credited
@@ -178,9 +197,10 @@ CACHE_FILENAME = "tokens_ledger.json"
 #   2 - requests gained ``sent_ts`` and ``msg_id`` (per-request crediting and
 #       dedupe across files); per-file "ids" replaced by per-file "prev";
 #       files keyed by a hash of their path instead of the path
-#   3 - "sessions": each session's owner login and first record time, for
-#       telling ``cswap run`` sessions apart (rescan to fill it in)
-CACHE_VERSION = 3
+#   3 - "sessions": each session's owner login and start, for telling
+#       ``cswap run`` sessions apart (rescan to fill it in)
+#   4 - sessions gained the time their transcript begins
+CACHE_VERSION = 4
 
 # How much history to keep: eight days covers a full weekly window plus a day
 # of slack for a window that reset late.
@@ -219,6 +239,15 @@ _LOG_BACKUPS = 3
 _SWITCH_LINE = re.compile(
     r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d),(\d+) - \w+ - "
     r"Switched from account (\d+) to (\d+)"
+)
+
+
+# A line that renumbers slots, logged by ``cswap move``, ``swap`` and
+# ``remove``. Only its time is used: a session that started before one is not
+# compared with today's slot numbers (see "Sessions on their own login").
+_RENUMBER_LINE = re.compile(
+    r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d),(\d+) - \w+ - "
+    r"(?:Moved slot: |Swapped slots: |Removed account )"
 )
 
 
@@ -329,15 +358,42 @@ def _project_name(cwd: object) -> str:
     return os.path.basename(cwd)
 
 
-def _transcript_order(path: Path) -> tuple[int, str]:
-    """Sort key that puts main transcripts before subagent transcripts.
+def _dict_or_empty(value: object) -> dict:
+    return value if isinstance(value, dict) else {}
+
+
+def _is_number(value: object) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _transcript_order(path: Path) -> tuple[int, float, str]:
+    """Sort key: main transcripts before subagent transcripts, oldest first.
 
     A subagent's requests are charged to the parent session's latest prompt
     (see :meth:`Ledger._record_request`). That prompt is read from the main
     transcript, so on a fresh scan the main file must be read first.
     Directory listing order alone gives no such promise.
+
+    Oldest first (by last change) so that a resumed or forked session's file,
+    which copies an older session's records, is normally read after that
+    session's own: the copies are then recognised by message id and neither
+    counted again nor taken as the new session's start. An original still
+    being written after its fork is read after it, which only matters on a
+    cold scan.
     """
-    return (1 if path.parent.name == "subagents" else 0, str(path))
+    try:
+        mtime = path.stat().st_mtime
+    except OSError:
+        mtime = 0.0  # gone; the scan skips it
+    return (1 if path.parent.name == "subagents" else 0, mtime, str(path))
+
+
+def _session_of(path: Path) -> str:
+    """Session id of a transcript.
+
+    Main transcript: ``<session>.jsonl``. Subagent: ``<session>/subagents/x.jsonl``.
+    """
+    return path.parent.parent.name if path.parent.name == "subagents" else path.stem
 
 
 def _file_key(path: Path) -> str:
@@ -390,13 +446,18 @@ class Ledger:
         # finding a subagent's parent prompt without a scan of every prompt.
         # Derived from self._prompts, never saved.
         self._session_prompts: dict[str, list[tuple[float, str]]] = {}
-        # Session id -> [accountUuid, organizationUuid, first record ts]. The
-        # owner comes from the session's first ``session-owner`` record (None
-        # until one is read); the time is its earliest timestamped record.
-        # Decides whether a session ran on its own login (``cswap run``).
+        # Session id -> [accountUuid, organizationUuid, first request sent,
+        # transcript begins]. Made at the session's first newly counted
+        # request: its send time, the first timestamp of the file it was read
+        # from, and the latest ``session-owner`` record that file had shown by
+        # then (None until one is read). Decides whether a session
+        # ran on its own login (``cswap run``). Kept while any of the
+        # session's transcripts is, so a quiet spell cannot reset the start.
         self._sessions: dict[str, list] = {}
         # (ts, from slot, to slot) for every switch in claude-swap.log, oldest first.
         self._switches: list[tuple[float, str, str]] = []
+        # Times of every logged slot renumbering (move, swap, remove), sorted.
+        self._renumbers: list[float] = []
 
         self._load_cache()
 
@@ -410,15 +471,32 @@ class Ledger:
             return
         if not isinstance(raw, dict) or raw.get("version") != CACHE_VERSION:
             return
-        self._files = raw.get("files") or {}
-        self._prompts = raw.get("prompts") or {}
-        self._sessions = raw.get("sessions") or {}
+        # The cache is only ever written by us, but a damaged one must not
+        # break every later run (refresh() swallows errors, so a bad entry
+        # would never be rewritten): anything of the wrong shape is dropped,
+        # and a file or session dropped here is simply read again.
+        self._files = {
+            key: info for key, info in _dict_or_empty(raw.get("files")).items()
+            if isinstance(info, dict) and isinstance(info.get("off"), int)
+        }
+        self._prompts = {
+            key: meta for key, meta in _dict_or_empty(raw.get("prompts")).items()
+            if isinstance(meta, list) and len(meta) == 3 and _is_number(meta[0])
+        }
+        self._sessions = {
+            key: meta for key, meta in _dict_or_empty(raw.get("sessions")).items()
+            if isinstance(meta, list) and len(meta) == 4
+            and all(v is None or isinstance(v, str) for v in meta[:2])
+            and _is_number(meta[2]) and _is_number(meta[3])
+        }
         requests = []
         for row in raw.get("requests") or []:
             try:
                 requests.append(_Request(*row))
             except TypeError:
                 continue  # wrong length: a damaged row, skip it
+            if not (_is_number(requests[-1].ts) and _is_number(requests[-1].sent_ts)):
+                requests.pop()
         self._requests = requests
         self._reindex()
 
@@ -509,6 +587,9 @@ class Ledger:
                 # counted, and the message-id check stops them counting twice.
                 info = {"ino": stat.st_ino, "off": 0, "n": 0, "last": None, "prev": None}
                 self._files[key] = info
+            # Which session the file belongs to, so the session's entry is
+            # kept while the file is (see _prune).
+            info["s"] = _session_of(path)
             if stat.st_size == info["off"]:
                 continue  # nothing new
             self._scan_file(path, info)
@@ -532,7 +613,9 @@ class Ledger:
             for key, meta in self._prompts.items()
             if meta[0] >= cutoff or key in referenced
         }
-        live_sessions = {r.session for r in self._requests}
+        live_sessions = {r.session for r in self._requests} | {
+            info.get("s") for info in self._files.values()
+        }
         self._sessions = {
             session: meta for session, meta in self._sessions.items()
             if session in live_sessions
@@ -542,8 +625,7 @@ class Ledger:
     def _scan_file(self, path: Path, info: dict) -> None:
         """Read new complete lines of one transcript and record what they cost."""
         is_subagent = path.parent.name == "subagents"
-        # Main transcript: <session>.jsonl. Subagent: <session>/subagents/x.jsonl.
-        session = path.parent.parent.name if is_subagent else path.stem
+        session = _session_of(path)
 
         with open(path, "rb") as fh:
             fh.seek(info["off"])
@@ -561,8 +643,11 @@ class Ledger:
             # user record (a prompt or a tool result) nor a reply with usage,
             # and transcripts can be large. The parsed "type" below is what
             # really decides.
+            # Until the file's first timestamp is known (when the transcript
+            # begins, whatever its record type), every line is parsed.
             if (
-                b'"output_tokens"' not in raw_line
+                info.get("first") is not None
+                and b'"output_tokens"' not in raw_line
                 and b'"type":"user"' not in raw_line
                 and b'"session-owner"' not in raw_line
             ):
@@ -576,16 +661,13 @@ class Ledger:
             record_type = record.get("type")
             if record_type == "session-owner":
                 # Carries no timestamp, and triggers no request.
-                self._record_owner(record, session)
-                continue
-            if record_type not in ("user", "assistant"):
+                self._record_owner(record, session, info)
                 continue
             ts = _parse_iso_timestamp(record.get("timestamp"))
-            if ts is None:
+            if ts is not None and info.get("first") is None:
+                info["first"] = ts  # when this transcript begins
+            if record_type not in ("user", "assistant") or ts is None:
                 continue
-            meta = self._sessions.setdefault(session, [None, None, ts])
-            if meta[2] is None or ts < meta[2]:
-                meta[2] = ts
 
             if record_type == "user":
                 self._record_prompt(record, ts, session, info, is_subagent)
@@ -595,19 +677,23 @@ class Ledger:
             # earlier than now: a prompt, a tool result, or the reply before.
             info["prev"] = ts
 
-    def _record_owner(self, record: dict, session: str) -> None:
-        """Remember which login ``session`` runs under, from its first owner record.
+    def _record_owner(self, record: dict, session: str, info: dict) -> None:
+        """Note which login this transcript says it runs under.
 
+        The file remembers its latest owner record, for the session's first
+        request to take (see _record_request). A session whose entry was made
+        before any owner record was read takes this one.
         Only the account and organisation ids are kept, never an email.
         """
         account = record.get("accountUuid")
         if not isinstance(account, str) or not account:
             return
         org = record.get("organizationUuid")
-        meta = self._sessions.setdefault(session, [None, None, None])
-        if meta[0] is None:
-            meta[0] = account
-            meta[1] = org if isinstance(org, str) else ""
+        owner = [account, org if isinstance(org, str) else ""]
+        info["owner"] = owner
+        meta = self._sessions.get(session)
+        if meta is not None and meta[0] is None:
+            meta[0], meta[1] = owner
 
     def _record_prompt(
         self, record: dict, ts: float, session: str, info: dict, is_subagent: bool
@@ -673,6 +759,17 @@ class Ledger:
         else:
             prompt_key = info.get("last")
 
+        if session not in self._sessions:
+            # The session's first request counted here: its start, and the
+            # login its file had named by then. Copies of an older session's
+            # records were caught by the message-id check above, so they do
+            # not move the start back.
+            owner = info.get("owner") or [None, None]
+            begins = info.get("first")
+            self._sessions[session] = [
+                owner[0], owner[1], sent_ts, begins if begins is not None else sent_ts
+            ]
+
         if message_id:
             self._by_msg_id[message_id] = len(self._requests)
         self._requests.append(_Request(
@@ -714,10 +811,16 @@ class Ledger:
         ] + [self.log_path]
 
         switches: list[tuple[float, str, str]] = []
+        renumbers: list[float] = []
         for log_file in log_files:
             try:
                 with open(log_file, encoding="utf-8", errors="replace") as fh:
                     for line in fh:
+                        renumber = _RENUMBER_LINE.match(line)
+                        if renumber:
+                            when = datetime.strptime(renumber.group(1), "%Y-%m-%d %H:%M:%S")
+                            renumbers.append(when.timestamp() + int(renumber.group(2)) / 1000)
+                            continue
                         match = _SWITCH_LINE.match(line)
                         if not match:
                             continue
@@ -728,7 +831,9 @@ class Ledger:
                 continue  # no such backup (or no log yet): nothing to add
         # Normally already in order. Sorting guards against a clock change.
         switches.sort()
+        renumbers.sort()
         self._switches = switches
+        self._renumbers = renumbers
 
     # -- queries ----------------------------------------------------------
 
@@ -738,12 +843,12 @@ class Ledger:
         Before the first logged switch, the answer is that switch's *from*
         account. With no switches logged at all, it is ``current``.
         """
-        account = self._switches[0][1] if self._switches else current
-        for switch_ts, _from_slot, to_slot in self._switches:
-            if switch_ts > ts:
-                break
-            account = to_slot
-        return account
+        if not self._switches:
+            return current
+        # Index of the first switch later than ts; the one before it is the
+        # latest switch at or before ts.
+        i = bisect.bisect_right(self._switches, (ts, chr(0x10FFFF), chr(0x10FFFF)))
+        return self._switches[i - 1][2] if i else self._switches[0][1]
 
     def _own_login_sessions(
         self, current: str | None, logins: dict[tuple[str, str], str] | None
@@ -762,15 +867,27 @@ class Ledger:
             # The same account in two organisations is two slots, so the
             # account id alone names a slot only when it names one.
             by_account[account] = slot if account not in by_account else None
+        last_renumber = self._renumbers[-1] if self._renumbers else None
         pinned: dict[str, str] = {}
-        for session, (account, org, started) in self._sessions.items():
-            if not account or started is None:
+        for session, (account, org, first_sent, begins) in self._sessions.items():
+            if not account:
                 continue
-            slot = logins.get((account, org or "")) or by_account.get(account)
-            if slot is None:
+            started = min(first_sent, begins)
+            if last_renumber is not None and last_renumber >= started:
+                continue  # slot numbers changed since: not comparable
+            if org:
+                # An organisation on both sides must match: another org is
+                # another plan. A stored login without one matches any.
+                owner_slot = logins.get((account, org)) or logins.get((account, ""))
+            else:
+                owner_slot = by_account.get(account)
+            if owner_slot is None:
                 continue  # not a stored account: credited by time
-            if self.account_at(started, current) != slot:
-                pinned[session] = slot
+            if (
+                self.account_at(begins, current) != owner_slot
+                and self.account_at(first_sent, current) != owner_slot
+            ):
+                pinned[session] = owner_slot
         return pinned
 
     def _account_for(

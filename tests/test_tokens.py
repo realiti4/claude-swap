@@ -5,6 +5,7 @@ Transcripts are written to a temporary directory in the shape Claude Code
 """
 
 import json
+import os
 import time
 from datetime import datetime, timezone
 
@@ -523,3 +524,260 @@ def test_the_text_report_says_the_account_split_is_an_estimate(capsys):
     from claude_swap import cli
     cli._print_tokens_report(24, {}, [])
     assert "estimate" in capsys.readouterr().out
+
+
+def _renumber_line(ts, text="Moved slot: 1 (a@example.com) -> 4"):
+    stamp = datetime.fromtimestamp(ts)
+    return f"{stamp:%Y-%m-%d %H:%M:%S},{stamp.microsecond // 1000:03d} - INFO - {text}\n"
+
+
+def test_a_refresh_while_a_reply_is_awaited_keeps_the_session_start(env):
+    # Read once after the prompt, before its reply; a switch then lands. The
+    # session started on account 1 (its owner), so it is a default-login
+    # session and its later request follows the switch.
+    backup, config, project = env
+    base = time.time() - 1000
+    _write(project / "s.jsonl", [_owner("acct-1"), _user(base + 100), _reply(base + 101, "m0")])
+    ledger = _ledger(backup, config)
+    _write(project / "s.jsonl", [_user(base + 150)], mode="a")
+    ledger.refresh(force=True)
+    _log_switches(backup, (base + 200, "1", "2"))
+    _write(project / "s.jsonl", [
+        _reply(base + 300, "m1"), _owner("acct-1"), _user(base + 400), _reply(base + 401, "m2"),
+    ], mode="a")
+    ledger.refresh(force=True)
+    totals = ledger.totals(0, "2", LOGINS)
+    # m1 answers the prompt sent at +150, before the switch: account 1.
+    assert {slot: row["calls"] for slot, row in totals.items()} == {"1": 2, "2": 1}
+
+
+def test_a_session_entry_outlives_its_aged_out_requests_while_its_file_is_tracked(env):
+    backup, config, project = env
+    now = time.time()
+    _write(project / "s.jsonl", [_owner("acct-2"), _user(now - 10), _reply(now - 9, "m1")])
+    ledger = _ledger(backup, config)
+    started = ledger._sessions["s"][2:]
+    ledger._prune(now)  # every request is now older than the cutoff
+    assert ledger._sessions["s"][2:] == started
+
+
+@pytest.mark.parametrize("sessions", [
+    {"s": None}, {"s": ["a", "b", 1.0]}, {"s": ["a", "b", "x", 1.0]}, ["oops"],
+    {"s": [1, 2, 3.0, 4.0]},
+])
+def test_a_damaged_sessions_cache_is_dropped_and_rebuilt(env, sessions):
+    backup, config, project = env
+    now = time.time()
+    _write(project / "run.jsonl", [_owner("acct-2"), _user(now - 10), _reply(now - 9, "m1")])
+    cache = backup / "cache" / tokens.CACHE_FILENAME
+    cache.parent.mkdir()
+    cache.write_text(json.dumps({
+        "version": tokens.CACHE_VERSION, "files": {"k": None}, "requests": [["x"] * 10],
+        "prompts": {"p": None}, "sessions": sessions,
+    }))
+    ledger = _ledger(backup, config)
+    assert set(ledger.totals(0, "1", LOGINS)) == {"2"}
+    assert ledger.prompts(0, "1", LOGINS)[0].account == "2"
+    assert json.loads(cache.read_text())["sessions"]["run"][0] == "acct-2"
+
+
+def test_a_resumed_session_starts_at_its_own_first_request(env):
+    # A resumed session copies the old session's records (same message ids)
+    # under the login it resumed on. Its start is its own first request, so
+    # a default-login resume on account 2 follows later switches.
+    backup, config, project = env
+    base = time.time() - 5000
+    _log_switches(backup, (base + 1000, "1", "2"), (base + 3000, "2", "3"))
+    _write(project / "old.jsonl", [_owner("acct-1"), _user(base + 100), _reply(base + 101, "m1")])
+    # "new" sorts before "old" by name: it must still be read after it.
+    _write(project / "new.jsonl", [
+        _owner("acct-2"), _user(base + 100), _reply(base + 101, "m1"),
+        _user(base + 2000), _reply(base + 2001, "m2"),
+        _user(base + 4000), _reply(base + 4001, "m3"),
+    ])
+    os.utime(project / "old.jsonl", (base + 200, base + 200))
+    logins = {**LOGINS, ("acct-3", "org-1"): "3"}
+    totals = _ledger(backup, config).totals(0, "3", logins)
+    assert {slot: row["calls"] for slot, row in totals.items()} == {"1": 1, "2": 1, "3": 1}
+
+
+def test_a_session_older_than_a_renumbering_is_credited_by_time(env):
+    # Started on account 1, switched to 2, then account 1 moved to slot 2:
+    # the log's "1" is not today's "1", so the session is not pinned.
+    backup, config, project = env
+    base = time.time() - 1000
+    log = _switch_line(base + 500, "1", "2") + _renumber_line(
+        base + 800, "Swapped slots: 1 (a@example.com) <-> 2 (b@example.com)"
+    )
+    (backup / "claude-swap.log").write_text(log, encoding="utf-8")
+    _write(project / "s.jsonl", [
+        _owner("acct-1"), _user(base + 100), _reply(base + 101, "m1"),
+        _user(base + 700), _reply(base + 701, "m2"),
+    ])
+    swapped = {("acct-1", "org-1"): "2", ("acct-2", "org-1"): "1"}
+    totals = _ledger(backup, config).totals(0, "1", swapped)
+    assert {slot: row["calls"] for slot, row in totals.items()} == {"1": 1, "2": 1}
+
+
+def test_a_session_started_after_a_renumbering_can_still_be_pinned(env):
+    backup, config, project = env
+    base = time.time() - 1000
+    (backup / "claude-swap.log").write_text(
+        _renumber_line(base + 50, "Removed account 3: c@example.com"), encoding="utf-8"
+    )
+    _write(project / "run.jsonl", [_owner("acct-2"), _user(base + 100), _reply(base + 101, "m1")])
+    assert set(_ledger(backup, config).totals(0, "1", LOGINS)) == {"2"}
+
+
+def test_with_no_switch_logged_an_owner_other_than_current_is_pinned(env):
+    # The maintainer's case: `cswap run 2` while 1 is active and nothing was
+    # ever switched. The default-login session stays on 1.
+    backup, config, project = env
+    now = time.time()
+    _write(project / "a.jsonl", [_owner("acct-1"), _user(now - 30), _reply(now - 29, "m1")])
+    _write(project / "b.jsonl", [_owner("acct-2"), _user(now - 20), _reply(now - 19, "m2")])
+    totals = _ledger(backup, config).totals(0, "1", LOGINS)
+    assert {slot: row["calls"] for slot, row in totals.items()} == {"1": 1, "2": 1}
+
+
+@pytest.mark.parametrize("owner_org, logins, expected", [
+    ("", {("acct-2", "org-1"): "2"}, {"2"}),                  # no org on the owner: by account
+    ("org-9", {("acct-2", "org-1"): "2"}, {"1"}),             # another org: not this slot
+    ("org-9", {("acct-2", ""): "2"}, {"2"}),                  # stored without an org: matches
+    ("org-b", {("acct-2", "org-a"): "2", ("acct-2", "org-b"): "3"}, {"3"}),  # exact pair
+    ("", {("acct-2", "org-a"): "2", ("acct-2", "org-b"): "3"}, {"1"}),       # ambiguous
+])
+def test_owner_organisation_matching(env, owner_org, logins, expected):
+    backup, config, project = env
+    now = time.time()
+    _write(project / "run.jsonl", [
+        _owner("acct-2", owner_org), _user(now - 10), _reply(now - 9, "m1"),
+    ])
+    assert set(_ledger(backup, config).totals(0, "1", logins)) == expected
+
+
+def test_an_owner_record_after_the_first_request_still_counts(env):
+    backup, config, project = env
+    now = time.time()
+    _write(project / "run.jsonl", [_user(now - 10), _reply(now - 9, "m1"), _owner("acct-2")])
+    assert set(_ledger(backup, config).totals(0, "1", LOGINS)) == {"2"}
+
+
+def test_a_subagent_of_a_run_session_is_credited_with_it(env):
+    backup, config, project = env
+    now = time.time()
+    _write(project / "run.jsonl", [_owner("acct-2"), _user(now - 20), _reply(now - 19, "m1")])
+    sub = project / "run" / "subagents"
+    sub.mkdir(parents=True)
+    _write(sub / "agent-1.jsonl", [_user(now - 15, "do x"), _reply(now - 14, "m2")])
+    totals = _ledger(backup, config).totals(0, "1", LOGINS)
+    assert set(totals) == {"2"} and totals["2"]["calls"] == 2
+
+
+def test_a_session_with_an_owner_but_no_request_pins_nothing(env):
+    backup, config, project = env
+    now = time.time()
+    _write(project / "idle.jsonl", [_owner("acct-2"), _user(now - 10)])
+    _write(project / "s.jsonl", [_user(now - 5), _reply(now - 4, "m1")])
+    ledger = _ledger(backup, config)
+    assert "idle" not in ledger._sessions
+    assert set(ledger.totals(0, "1", LOGINS)) == {"1"}
+
+
+def test_a_pinned_prompt_is_not_split_by_a_default_login_switch(env):
+    backup, config, project = env
+    base = time.time() - 1000
+    _log_switches(backup, (base + 500, "1", "3"))
+    _write(project / "run.jsonl", [
+        _owner("acct-2"), _user(base + 100), _reply(base + 101, "m1"),
+        _tool_result(base + 501), _reply(base + 502, "m2"),
+    ])
+    logins = {**LOGINS, ("acct-3", "org-1"): "3"}
+    [prompt] = _ledger(backup, config).prompts(0, "3", logins)
+    assert prompt.accounts.keys() == {"2"} and not prompt.split
+
+
+def test_only_default_login_requests_near_a_switch_are_uncertain(env):
+    backup, config, project = env
+    base = time.time() - 1000
+    _log_switches(backup, (base + 500, "1", "3"))
+    _write(project / "run.jsonl", [
+        _owner("acct-2"), _user(base + 100), _reply(base + 101, "m1"),
+        _user(base + 510), _reply(base + 511, "m2"),
+    ])
+    _write(project / "s.jsonl", [
+        _owner("acct-1"), _user(base + 90), _reply(base + 91, "m3"),
+        _user(base + 512), _reply(base + 513, "m4"),
+    ])
+    logins = {**LOGINS, ("acct-3", "org-1"): "3"}
+    totals = _ledger(backup, config).totals(0, "3", logins)
+    assert totals["2"]["uncertain_calls"] == 0
+    assert totals["3"]["uncertain_calls"] == 1
+
+
+def test_a_version_2_cache_is_rescanned_so_owners_are_read(env):
+    backup, config, project = env
+    now = time.time()
+    _write(project / "run.jsonl", [_owner("acct-2"), _user(now - 10), _reply(now - 9, "m1")])
+    cache = backup / "cache" / tokens.CACHE_FILENAME
+    cache.parent.mkdir()
+    cache.write_text(json.dumps({"version": 2, "files": {}, "requests": [], "prompts": {}}))
+    assert set(_ledger(backup, config).totals(0, "1", LOGINS)) == {"2"}
+
+
+class _StubSwitcher:
+    def __init__(self, backup, accounts):
+        self.backup_dir = backup
+        self._accounts = accounts
+
+    def _get_sequence_data(self):
+        return {"accounts": self._accounts}
+
+    def current_account_number(self):
+        return "1"
+
+
+def test_stored_logins():
+    from claude_swap import cli
+    stub = _StubSwitcher(None, {
+        "1": {"uuid": "acct-1", "organizationUuid": "org-1"},
+        "2": {"uuid": "acct-2"},
+        "3": {"uuid": ""},
+        "4": "not a record",
+        5: {"uuid": "acct-5", "organizationUuid": None},
+    })
+    assert cli._stored_logins(stub) == {
+        ("acct-1", "org-1"): "1", ("acct-2", ""): "2", ("acct-5", ""): "5",
+    }
+
+
+def test_tokens_command_json_credits_run_sessions(env, monkeypatch, capsys):
+    from claude_swap import cli
+    backup, config, project = env
+    now = time.time()
+    _write(project / "run.jsonl", [_owner("acct-2"), _user(now - 10), _reply(now - 9, "m1")])
+    stub = _StubSwitcher(backup, {
+        "1": {"uuid": "acct-1", "organizationUuid": "org-1"},
+        "2": {"uuid": "acct-2", "organizationUuid": "org-1"},
+    })
+    monkeypatch.setattr(cli, "ClaudeAccountSwitcher", lambda: stub)
+    monkeypatch.setattr(tokens, "_LEDGERS", {})
+    monkeypatch.setattr(tokens, "get_claude_config_home", lambda: config)
+    cli._tokens_command(["--json"])
+    out = json.loads(capsys.readouterr().out)
+    assert out["accountsEstimated"] is True
+    assert set(out["totals"]) == {"2"}
+    assert out["prompts"][0]["account"] == "2"
+
+
+def test_a_default_login_session_opened_just_before_a_switch_is_not_pinned(env):
+    # Opened while account 1 was active (owner 1), switched to 2 before the
+    # first request: still a default-login session, credited by time.
+    backup, config, project = env
+    base = time.time() - 1000
+    _log_switches(backup, (base + 200, "1", "2"))
+    _write(project / "s.jsonl", [
+        _owner("acct-1"), {**_user(base + 100, "hi"), "type": "system"},
+        _user(base + 300), _reply(base + 301, "m1"),
+    ])
+    assert set(_ledger(backup, config).totals(0, "2", LOGINS)) == {"2"}
