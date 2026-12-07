@@ -96,7 +96,12 @@ from claude_swap.locking import FileLock
 from claude_swap.models import Platform
 from claude_swap.paths import get_default_global_config_path
 from claude_swap.printer import accent, dimmed, muted, warning
-from claude_swap.process_detection import ClaudeSession, scan_sessions
+from claude_swap.process_detection import (
+    ClaudeSession,
+    scan_launch_markers,
+    scan_sessions,
+    write_launch_marker,
+)
 from claude_swap.settings import (
     atomic_write_json,
     explicit_share_history,
@@ -610,7 +615,14 @@ def scan_live_sessions(session_dir: Path) -> tuple[list[ClaudeSession], int]:
     """
     if not session_dir.exists():
         return [], 0
-    return scan_sessions(claude_dir=session_dir)
+    sessions, unreadable = scan_sessions(claude_dir=session_dir)
+    # A Remote Control server writes no session record, so the markers
+    # ``cswap run`` and ``cswap rc`` leave count as well. A claude that
+    # writes a record has the marker's pid, and is listed once.
+    launches, unreadable_launches = scan_launch_markers(session_dir)
+    seen = {s.pid for s in sessions}
+    sessions += [s for s in launches if s.pid not in seen]
+    return sessions, unreadable + unreadable_launches
 
 
 def profile_is_quiescent(session_dir: Path) -> bool:
@@ -924,6 +936,15 @@ class SessionManager:
             f"{accent('Launching')} Account-{account_num} ({email}) "
             f"{muted('[session mode]')}"
         )
+        try:
+            write_launch_marker(session_dir)
+        except OSError as exc:
+            warning(
+                f"Could not mark this launch in the session profile ({exc}). "
+                "A Remote Control server started now is not seen by "
+                f"'cswap switch {account_num}' or 'cswap auto' while it has "
+                "no session running."
+            )
         self._exec(claude_bin, claude_args, env=_probe_env(session_dir))
 
     def _history_on_the_fast_path(

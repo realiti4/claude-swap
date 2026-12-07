@@ -12,6 +12,9 @@ from unittest.mock import patch
 import pytest
 
 from claude_swap.process_detection import (
+    LAUNCH_MARKER_DIR,
+    scan_launch_markers,
+    write_launch_marker,
     PID_REUSE_SLACK_S,
     ClaudeSession,
     IdeInstance,
@@ -729,3 +732,61 @@ class TestFormatAge:
     def test_days(self):
         ms = int((time.time() - 172800) * 1000)  # 2 days ago
         assert format_age(ms) == "2d ago"
+
+
+class TestLaunchMarkers:
+    """``cswap run`` and ``cswap rc`` leave a marker that stands in for the
+    session record a Remote Control server does not write."""
+
+    def test_a_written_marker_names_this_live_process(self, tmp_path):
+        path = write_launch_marker(tmp_path)
+
+        assert path.parent == tmp_path / LAUNCH_MARKER_DIR
+        sessions, unreadable = scan_launch_markers(tmp_path)
+        assert [s.pid for s in sessions] == [os.getpid()]
+        assert sessions[0].kind == "cswap-launch"
+        assert unreadable == 0
+
+    def test_a_marker_of_an_exited_process_does_not_count(self, tmp_path):
+        marker_dir = tmp_path / LAUNCH_MARKER_DIR
+        marker_dir.mkdir()
+        (marker_dir / "999999.json").write_text(json.dumps({"pid": 999999}))
+
+        with patch("claude_swap.process_detection.is_pid_alive", return_value=False):
+            assert scan_launch_markers(tmp_path) == ([], 0)
+
+    def test_writing_removes_markers_of_exited_processes(self, tmp_path):
+        marker_dir = tmp_path / LAUNCH_MARKER_DIR
+        marker_dir.mkdir()
+        dead = marker_dir / "999999.json"
+        dead.write_text(json.dumps({"pid": 999999}))
+        real_alive = __import__("claude_swap.process_detection", fromlist=["x"]).is_pid_alive
+
+        with patch(
+            "claude_swap.process_detection.is_pid_alive",
+            side_effect=lambda pid: pid != 999999 and real_alive(pid),
+        ):
+            write_launch_marker(tmp_path)
+
+        assert not dead.exists()
+        assert (marker_dir / f"{os.getpid()}.json").exists()
+
+    def test_an_unreadable_marker_is_counted(self, tmp_path):
+        marker_dir = tmp_path / LAUNCH_MARKER_DIR
+        marker_dir.mkdir()
+        (marker_dir / "1234.json").write_text("{not json")
+
+        assert scan_launch_markers(tmp_path) == ([], 1)
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="Windows stamps no start")
+    def test_the_marker_carries_this_process_start(self, tmp_path):
+        """Stamped as claude stamps ``procStart``, so a recycled pid is told
+        apart the same way."""
+        path = write_launch_marker(tmp_path)
+
+        stamp = json.loads(path.read_text())["procStart"]
+        assert stamp
+        assert pid_matches_record(os.getpid(), stamp)
+
+    def test_no_marker_directory_holds_none(self, tmp_path):
+        assert scan_launch_markers(tmp_path) == ([], 0)

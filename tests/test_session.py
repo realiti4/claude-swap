@@ -38,7 +38,11 @@ from claude_swap.fsutil import (
 from claude_swap.locking import FileLock
 from claude_swap.models import Platform
 from claude_swap.paths import get_backup_root, get_global_config_path
-from claude_swap.process_detection import ClaudeSession
+from claude_swap.process_detection import (
+    LAUNCH_MARKER_DIR,
+    ClaudeSession,
+    write_launch_marker,
+)
 from claude_swap.session import (
     MCP_DISPLACED_STASH,
     MCP_MIRROR_MARKER,
@@ -114,6 +118,17 @@ def _windows_without_symlinks(monkeypatch):
     machine."""
     monkeypatch.setattr(session_mod, "can_symlink", lambda _dir: False)
     monkeypatch.setattr(fsutil, "_LINK_PROBES", {})
+
+
+@pytest.fixture(autouse=True)
+def _launch_marker_without_ps(monkeypatch):
+    """The launch marker stamps its process's start with ``ps``, which these
+    tests reach through their own fakes of ``subprocess.run`` and
+    ``shutil.which``. The stamp is tested in ``test_process_detection.py``,
+    so here a marker carries none."""
+    from claude_swap import process_detection
+
+    monkeypatch.setattr(process_detection, "own_start_stamp", lambda: None)
 
 
 @pytest.fixture(autouse=True)
@@ -1738,6 +1753,22 @@ def capture_exec(monkeypatch):
 
 
 class TestRun:
+    def test_a_profile_launch_leaves_a_marker_for_the_claude_it_becomes(
+        self, manager, capture_exec, auth_status_tracks_seed, refresh_rotates
+    ):
+        """The pid survives the exec, so the marker written just before it
+        names the claude for as long as it runs, also a Remote Control
+        server that writes no session record."""
+        with pytest.raises(_ExecCalled):
+            manager.run("2", ["remote-control"])
+
+        session_dir = session_dir_for(
+            manager.switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
+        )
+        sessions, unreadable = scan_live_sessions(session_dir)
+        assert [(s.pid, s.kind) for s in sessions] == [(os.getpid(), "cswap-launch")]
+        assert unreadable == 0
+
     def test_claude_not_on_path(self, manager, monkeypatch):
         monkeypatch.setattr(session_mod.shutil, "which", lambda name: None)
         with pytest.raises(SessionError, match="not found on PATH"):
@@ -2655,6 +2686,45 @@ class TestGuards:
             seeded_switcher.read_account_credentials(ACCOUNT_NUM, ACCOUNT_EMAIL)
             == CREDS
         )
+
+    def test_switch_sees_a_remote_control_server_without_a_session_record(
+        self, seeded_switcher, monkeypatch
+    ):
+        """A ``claude remote-control`` server writes no session record, only
+        the launch marker ``cswap rc`` left. Once it has renewed, the switch
+        refuses, and the stored backup keeps its own login instead of taking
+        the server's."""
+        session_dir = session_dir_for(
+            seeded_switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
+        )
+        session_dir.mkdir(parents=True)
+        (session_dir / ".credentials.json").write_text(ROTATED_CREDS)
+        (session_dir / ".claude.json").write_text(CONFIG)
+        write_launch_marker(session_dir)
+        monkeypatch.setattr(seeded_switcher, "_get_current_account", lambda: None)
+
+        with pytest.raises(SwitchError, match="rotated past the stored backup"):
+            seeded_switcher._perform_switch(ACCOUNT_NUM)
+
+        assert (
+            seeded_switcher.read_account_credentials(ACCOUNT_NUM, ACCOUNT_EMAIL)
+            == CREDS
+        )
+        assert not profile_is_quiescent(session_dir)
+
+    def test_a_claude_with_a_record_and_a_marker_is_listed_once(
+        self, seeded_switcher
+    ):
+        session_dir = session_dir_for(
+            seeded_switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
+        )
+        make_live(session_dir)
+        write_launch_marker(session_dir)
+
+        sessions, unreadable = scan_live_sessions(session_dir)
+
+        assert [s.pid for s in sessions] == [os.getpid()]
+        assert unreadable == 0
 
     def test_switch_adopts_exited_session_credential_first(
         self, seeded_switcher, monkeypatch
@@ -4970,7 +5040,11 @@ class TestShareHistoryIsTheDefault:
         def run(**kwargs) -> Path:
             with pytest.raises(_ExecCalled) as exc:
                 manager.run("2", [], **kwargs)
-            return Path(exc.value.env["CLAUDE_CONFIG_DIR"])
+            session_dir = Path(exc.value.env["CLAUDE_CONFIG_DIR"])
+            # The claude this launch became has exited before the next one:
+            # its marker names the test process, which is still alive.
+            shutil.rmtree(session_dir / LAUNCH_MARKER_DIR, ignore_errors=True)
+            return session_dir
 
         return run
 
