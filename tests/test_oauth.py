@@ -130,6 +130,116 @@ class TestAccountHeadroom:
         assert oauth.account_headroom(usage, ["ALL"]) == 3.0
 
 
+class TestAccountAvailability:
+    """account_availability: whether an account can serve requests now, and
+    when one at its limit can again."""
+
+    NOW = datetime(2026, 12, 6, 12, 0, tzinfo=timezone.utc).timestamp()
+
+    def _at(self, seconds: float) -> str:
+        return datetime.fromtimestamp(self.NOW + seconds, tz=timezone.utc).isoformat()
+
+    def _availability(self, usage, models=()):
+        return oauth.account_availability(usage, self.NOW, models)
+
+    def test_under_every_limit_is_usable(self):
+        usage = {
+            "five_hour": {"pct": 99.0, "resets_at": self._at(600)},
+            "seven_day": {"pct": 50.0, "resets_at": self._at(86400)},
+        }
+        assert self._availability(usage) == oauth.Availability("usable")
+
+    @pytest.mark.parametrize("window", ["five_hour", "seven_day"])
+    def test_the_full_window_decides_when(self, window):
+        # The other window resets sooner, but it is not what holds the account.
+        other = "seven_day" if window == "five_hour" else "five_hour"
+        usage = {
+            window: {"pct": 100.0, "resets_at": self._at(7200)},
+            other: {"pct": 40.0, "resets_at": self._at(600)},
+        }
+        avail = self._availability(usage)
+        assert avail.state == "blocked"
+        assert avail.resets_at == self._at(7200)
+        assert avail.resets_ts == self.NOW + 7200
+
+    def test_two_full_windows_wait_for_the_later_reset(self):
+        usage = {
+            "five_hour": {"pct": 100.0, "resets_at": self._at(1800)},
+            "seven_day": {"pct": 100.0, "resets_at": self._at(3 * 86400)},
+        }
+        assert self._availability(usage).resets_at == self._at(3 * 86400)
+
+    def test_a_reset_that_has_passed_no_longer_blocks(self):
+        # Read before the reset: the 100% describes the window that ended.
+        usage = {
+            "five_hour": {"pct": 100.0, "resets_at": self._at(-60)},
+            "seven_day": {"pct": 30.0, "resets_at": self._at(86400)},
+        }
+        assert self._availability(usage) == oauth.Availability("usable")
+
+    def test_a_passed_reset_leaves_the_other_full_window_deciding(self):
+        usage = {
+            "five_hour": {"pct": 100.0, "resets_at": self._at(-60)},
+            "seven_day": {"pct": 100.0, "resets_at": self._at(86400)},
+        }
+        assert self._availability(usage).resets_at == self._at(86400)
+
+    @pytest.mark.parametrize("resets_at", [None, "", "not-a-date"])
+    def test_full_window_without_a_readable_reset_has_no_known_end(self, resets_at):
+        usage = {
+            "five_hour": {"pct": 100.0, "resets_at": resets_at},
+            "seven_day": {"pct": 100.0, "resets_at": self._at(86400)},
+        }
+        assert self._availability(usage) == oauth.Availability("blocked")
+
+    @pytest.mark.parametrize(
+        "usage",
+        [
+            None,
+            {},
+            {"spend": {"pct": 100.0}},
+            {"five_hour": {"pct": None}},
+            # An incomplete header-probe reading proves nothing.
+            {"five_hour": {"pct": 5.0}, "source": oauth.USAGE_SOURCE_HEADERS},
+        ],
+    )
+    def test_a_reading_without_windows_is_unknown_never_usable(self, usage):
+        assert self._availability(usage) == oauth.Availability("unknown")
+
+    def test_a_named_model_window_counts_like_any_other(self):
+        usage = {
+            "five_hour": {"pct": 10.0, "resets_at": self._at(600)},
+            "scoped": [{"name": "Fable", "pct": 100.0, "resets_at": self._at(5 * 86400)}],
+        }
+        assert self._availability(usage).state == "usable"
+        assert self._availability(usage, ("Fable",)).resets_at == self._at(5 * 86400)
+
+    def test_a_refused_probe_blocks_until_the_refusal_ends(self):
+        usage = {
+            "seven_day": {"pct": 20.0},
+            "source": oauth.USAGE_SOURCE_HEADERS,
+            "rejected": {"retry_after_s": 300, "resets_at": self._at(300)},
+        }
+        assert self._availability(usage).resets_at == self._at(300)
+
+    def test_an_ended_refusal_without_limits_is_unknown_not_usable(self):
+        # The refusal only said when to ask again; the reading has no 7d window.
+        usage = {
+            "five_hour": {"pct": 5.0},
+            "source": oauth.USAGE_SOURCE_HEADERS,
+            "rejected": {"retry_after_s": 300, "resets_at": self._at(-60)},
+        }
+        assert self._availability(usage) == oauth.Availability("unknown")
+
+    def test_an_ended_refusal_leaves_the_limits_deciding(self):
+        usage = {
+            "seven_day": {"pct": 20.0},
+            "source": oauth.USAGE_SOURCE_HEADERS,
+            "rejected": {"retry_after_s": 300, "resets_at": self._at(-60)},
+        }
+        assert self._availability(usage) == oauth.Availability("usable")
+
+
 class TestRelevantWindows:
     """Test relevant_windows — the canonical window source."""
 

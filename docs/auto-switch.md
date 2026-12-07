@@ -63,7 +63,9 @@ An account whose refresh token has died is quarantined and reported until you ei
 
 Runs safely alongside Claude Code: switches take the same credential locks Claude Code uses, so a swap never collides with a token refresh.
 
-On some accounts, Claude Code 2.1.333 and 2.1.334 stop an already-open interactive session when the login changes under it, with "This session belongs to another account", and wait for you to choose "Copy to … and continue". Work in that session stops until you answer, so it does not carry on unattended across an automatic switch. New sessions and `claude -p` runs are not asked. Claude Code has no setting for this.
+On some accounts, Claude Code 2.1.333 and newer stop an already-open interactive session when the login changes under it, with "This session belongs to another account". Work in that session stops until you answer, so it does not carry on unattended across an automatic switch. New sessions and `claude -p` runs are not asked.
+
+From Claude Code 2.1.337 you can turn the dialog off: set `CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1` in your shell, or in the `env` block of `~/.claude/settings.json`. A project's `.claude/settings.json` cannot set it. The dialog's "Continue, and don't ask again for …" choice does the same for one pair of accounts, in one direction.
 
 ## Cron and systemd timers
 
