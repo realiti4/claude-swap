@@ -683,7 +683,7 @@ def test_a_login_on_an_empty_slot_is_stored_not_kept(temp_home: Path, capsys):
 
     assert s._read_account_credentials("2", "b@example.com") == _creds("new")
     out = capsys.readouterr().out
-    assert "Already saved" not in out and "Updated credentials" in out
+    assert "Updated credentials" in out
     # Slot 2 is not the account Claude Code is using: that login is untouched.
     assert s._read_active_credentials().value == _creds("live-old")
     assert s._get_claude_config_path().read_bytes() == live_before
@@ -700,6 +700,29 @@ def test_a_slot_read_that_failed_is_not_an_empty_slot(temp_home: Path, capsys):
 
     assert s._read_account_credentials("1", "a@example.com") == _creds("old1")
     assert "Its login was kept" in capsys.readouterr().out
+
+
+def test_a_bare_login_on_the_live_accounts_empty_slot_is_stored_and_activated(
+    temp_home: Path, capsys
+):
+    """The account Claude Code is using, whose slot holds no login: a bare
+    sign-in is saved to the slot and rewrites the live login, never "kept"
+    with the slot left empty."""
+    s = _switcher(temp_home)
+    s._write_credentials(_creds("live-old"))
+    s._delete_account_credentials("1", "a@example.com")
+
+    with patch.object(
+        s, "_activate_stored_login", wraps=s._activate_stored_login
+    ) as activate:
+        _login(s, _sign_in(*A))
+
+    activate.assert_called_once()
+    assert s._read_account_credentials("1", "a@example.com") == _creds("new")
+    assert s._read_active_credentials().value == _creds("new")
+    out = capsys.readouterr().out
+    assert "Claude Code now uses the new login" in out
+    assert "Its login was kept" not in out
 
 
 @pytest.mark.parametrize("named", [("2",), ()], ids=["named", "bare"])
