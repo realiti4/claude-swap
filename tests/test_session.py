@@ -778,6 +778,67 @@ class TestBootstrap:
         assert token_endpoint.accepts((session_dir / ".credentials.json").read_text())
         assert token_endpoint.posted == []
 
+    def test_a_profile_ahead_of_a_spent_backup_keeps_its_login(
+        self, manager, seeded_switcher, auth_status_tracks_seed, token_endpoint,
+        monkeypatch,
+    ):
+        """A session refreshed in its profile and exited, so the backup holds
+        a spent refresh token and the profile the live one. When the profile
+        check answers "invalid", the refresh gate takes the profile's newer
+        login instead of the backup, so the spent refresh token is never
+        posted and the profile keeps a login the endpoint accepts."""
+        session_dir, _, _ = manager.setup_session("2", share=False)
+        token_endpoint.refresh_in_profile(session_dir)
+        spent = json.loads(
+            seeded_switcher.read_account_credentials(ACCOUNT_NUM, ACCOUNT_EMAIL)
+        )["claudeAiOauth"]["refreshToken"]
+        live = json.loads((session_dir / ".credentials.json").read_text())[
+            "claudeAiOauth"
+        ]["refreshToken"]
+        # Days later: the stored login's access token has long expired.
+        stored = json.loads(
+            seeded_switcher.read_account_credentials(ACCOUNT_NUM, ACCOUNT_EMAIL)
+        )
+        stored["claudeAiOauth"]["expiresAt"] = 1
+        seeded_switcher._store._write_account_credentials(
+            ACCOUNT_NUM, ACCOUNT_EMAIL, json.dumps(stored)
+        )
+        token_endpoint.posted.clear()
+        answers = iter(["invalid"])
+        real = session_mod.SessionManager._session_validity
+        monkeypatch.setattr(
+            session_mod.SessionManager,
+            "_session_validity",
+            lambda self, *a: next(answers, None) or real(self, *a),
+        )
+
+        manager.setup_session("2", share=False)
+
+        assert spent not in token_endpoint.posted
+        assert token_endpoint.posted in ([], [live])
+        assert token_endpoint.accepts((session_dir / ".credentials.json").read_text())
+
+    def test_a_dead_stored_login_refuses_instead_of_seeding_the_profile(
+        self, manager, seeded_switcher, auth_status_tracks_seed, token_endpoint
+    ):
+        """The token endpoint refuses the stored login and the profile holds
+        nothing newer: seeding the profile with that login only moves the
+        "Please /login" into claude, and replaces whatever the profile held.
+        The run says to sign in again and leaves the profile alone."""
+        session_dir = session_dir_for(
+            seeded_switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
+        )
+        session_dir.mkdir(parents=True)
+        (session_dir / ".claude.json").write_text(CONFIG)
+        (session_dir / "keep.txt").write_text("the profile's own file")
+        token_endpoint.valid.clear()
+
+        with pytest.raises(SessionError, match="cswap login 2"):
+            manager.setup_session("2", share=False)
+
+        assert not (session_dir / ".credentials.json").exists()
+        assert (session_dir / "keep.txt").read_text() == "the profile's own file"
+
     def test_new_login_stored_while_a_session_ran_replaces_its_later_refresh(
         self, manager, seeded_switcher, auth_status_tracks_seed, token_endpoint
     ):
