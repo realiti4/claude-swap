@@ -973,6 +973,26 @@ class TestActiveSlotFromLogin:
             s._fetch_active_usage("1", self._EMAILS["1"], bare)
         assert refresh.call_count == 1
 
+    def test_a_demoted_engines_raw_restamped_creds_do_not_hide_a_server_401_refresh(
+        self, temp_home, sample_sequence_data,
+    ):
+        """A demoted engine's collector never strips, so `creds` is Claude
+        Code's raw re-stamp while another process listed the login: both
+        sides of the comparison are read through the strip."""
+        bare = self._login("rt-1")
+        s = self._switcher(sample_sequence_data, bare, backups={"1": bare})
+        s._suppress_login_restore_write = True
+        stamped = self._stamped_and_listed(s, bare)
+        with patch(
+            "claude_swap.oauth.try_fetch_usage_for_account",
+            return_value=oauth.UsageOutcome(None, error="http-401"),
+        ), patch(
+            "claude_swap.oauth.try_refresh_oauth_credentials",
+            return_value=oauth.RefreshOutcome(self._login("rt-1-renewed"), None),
+        ) as refresh:
+            s._fetch_active_usage("1", self._EMAILS["1"], stamped)
+        assert refresh.call_count == 1
+
     def test_a_listed_login_no_backup_holds_is_stashed_before_it_is_replaced(
         self, temp_home, sample_sequence_data,
     ):

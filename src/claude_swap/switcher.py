@@ -7375,8 +7375,9 @@ class ClaudeAccountSwitcher:
                     # next pass.
                     return _defer(force_refresh)
                 live_oauth = oauth.extract_oauth_data(live) if live else None
-                # The collector read `creds` through the strip: compare like with like.
+                # Compare like with like: both sides through the strip.
                 live_seen = self._store._without_stripped_ids(live)
+                creds_seen = self._store._without_stripped_ids(creds)
                 # Under-lock TOCTOU guards. A `cswap switch` or `/login`
                 # completing between the pre-lock attribution and lock
                 # acquisition replaces the live credential (and the config
@@ -7403,7 +7404,7 @@ class ClaudeAccountSwitcher:
                     return _defer(force_refresh)
                 if (
                     live_oauth
-                    and live_seen != creds
+                    and live_seen != creds_seen
                     # A CC invalid_grant wipe empties the token fields in
                     # place but keeps metadata (observed on 2.1.181), and an
                     # external writer can land an accessToken-only blob —
@@ -7570,7 +7571,7 @@ class ClaudeAccountSwitcher:
                         # CC cleared the live store — recover from the
                         # backup's grant.
                         refresh_input = backup if backup_usable else creds
-                    elif live_seen == creds:
+                    elif live_seen == creds_seen:
                         # Nothing moved since the collector read, but the
                         # bytes don't match the backup's lineage. The
                         # generation ordering (expiresAt moves forward on
