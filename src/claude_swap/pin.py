@@ -1330,6 +1330,50 @@ def splice_live_tier(switcher, credentials: str) -> str:
         return credentials
 
 
+def carry_live_ids(switcher, credentials: str) -> "tuple[str, bool]":
+    """``credentials`` for the live store, and whether its ids stay on it.
+
+    Under a pin Claude Code stamps the PINNED account's ids on the live login
+    and reads them before ``oauthAccount``; a write that drops them, or lands
+    another login's, changes the identity every running session sees. So the
+    live login's own ids replace the incoming ones. No pin: unchanged, and the
+    store strips as before. Never blocks a write.
+    """
+    try:
+        if pinned_identity(switcher) is None:
+            return credentials, False
+        from claude_swap.credentials import IDENTITY_ID_KEYS, _credential_object, without_identity_ids
+
+        seen = switcher._read_active_credentials()
+        live = ((_credential_object(seen.value) or {}).get("claudeAiOauth") or {})
+        ids = {k: v for k, v in live.items() if k in IDENTITY_ID_KEYS}
+        data = _credential_object(without_identity_ids(credentials))
+        if not ids or not isinstance(data, dict) or not isinstance(data.get("claudeAiOauth"), dict):
+            return credentials, False
+        data["claudeAiOauth"].update(ids)
+        return json.dumps(data), True
+    except Exception as e:  # noqa: BLE001 (an optional feature cannot block a write)
+        _logger.warning("Pin live-ids carry skipped: %r", e)
+        return credentials, False
+
+
+def without_pinned_ids(switcher, credentials: str) -> str:
+    """``credentials`` for a slot backup, without the ids Claude Code stamped.
+
+    Under a pin those ids are the pinned account's, whatever login they ride
+    on, so a backup keeps none. Unchanged on no pin and on any failure.
+    """
+    try:
+        if pinned_identity(switcher) is None:
+            return credentials
+        from claude_swap.credentials import without_identity_ids
+
+        return without_identity_ids(credentials)
+    except Exception as e:  # noqa: BLE001 (an optional feature cannot block a write)
+        _logger.warning("Pin backup-ids strip skipped: %r", e)
+        return credentials
+
+
 def keep_slot_tier(previous: str, credentials: str) -> str:
     """``credentials`` for a slot's backup, keeping the team or enterprise tier
     of ``previous`` (its stored backup) against an incoming non-seat one.

@@ -13361,3 +13361,91 @@ class TestAPinKeepsTheTierItsAccountHas:
         assert json.loads(stored)["claudeAiOauth"]["refreshToken"] == "rt-old3", (
             "DEFECT: an adoption whose tier-keep read failed wrote the profile")
         assert self._tier(stored) == self.ENT
+
+
+class TestAPinKeepsOneIdentityAcrossLiveAndBackupWrites:
+    """Under a serving pin Claude Code stamps the PINNED ids on the live login
+    and reads them before `oauthAccount`. A cswap write that drops them, or
+    lets another login's land, changes the identity every session sees; a
+    backup that keeps them names the wrong account for its slot."""
+
+    PIN = {"accountUuid": "u-pin", "organizationUuid": "org-pin"}
+    FORGED = {"accountUuid": "u-forged", "organizationUuid": "org-forged"}
+
+    @staticmethod
+    def _blob(tag, ids):
+        import json as _json
+
+        return _json.dumps({"claudeAiOauth": {
+            "accessToken": f"sk-{tag}", "refreshToken": f"rt-{tag}",
+            "expiresAt": 99_999_999_999_999, **ids}})
+
+    @staticmethod
+    def _ids(blob):
+        import json as _json
+
+        login = _json.loads(blob)["claudeAiOauth"]
+        return {k: login[k] for k in ("accountUuid", "organizationUuid") if k in login}
+
+    def _host(self, sample_sequence_data, pinned=True):
+        import json as _json
+        from claude_swap import settings as _s
+        from claude_swap.switcher import ClaudeAccountSwitcher
+
+        accs = sample_sequence_data["accounts"]
+        accs["1"].update(email="test@example.com", uuid="test-uuid-1234")
+        accs.pop("2", None)
+        sample_sequence_data["sequence"] = [1]
+        sample_sequence_data["activeAccountNumber"] = 1
+        sw = ClaudeAccountSwitcher()
+        sw._setup_directories()
+        sw._write_json(sw.sequence_file, sample_sequence_data)
+        if pinned:
+            sp = _s.settings_path(sw.backup_dir)
+            sp.write_text(_json.dumps({"remoteControl": {
+                "pinnedEmail": "test@example.com", "pinnedOrganizationUuid": ""}}))
+        # CC's own stamp: the store write that bypasses the strip.
+        sw._store._write_credentials(self._blob("live", self.PIN), keep_ids=True)
+        return sw
+
+    def test_a_live_write_keeps_the_ids_the_live_login_carries(
+        self, temp_home, mock_claude_config, sample_sequence_data
+    ):
+        sw = self._host(sample_sequence_data)
+        assert self._ids(sw._read_active_credentials().value) == self.PIN, "premise"
+        sw._write_credentials(self._blob("next", self.FORGED))
+        live = sw._read_active_credentials().value
+        assert self._ids(live) == self.PIN, (
+            "DEFECT: a live write under a pin dropped or replaced the pinned "
+            "ids every running session reads")
+        assert '"rt-next"' in live
+
+    def test_a_live_write_with_no_pin_still_strips_the_ids(
+        self, temp_home, mock_claude_config, sample_sequence_data
+    ):
+        sw = self._host(sample_sequence_data, pinned=False)
+        sw._write_credentials(self._blob("next", self.FORGED))
+        assert self._ids(sw._read_active_credentials().value) == {}
+
+    def test_a_login_added_under_the_pin_keeps_the_pins_ids_out_of_its_slot(
+        self, temp_home, mock_claude_config, sample_sequence_data
+    ):
+        """`cswap add` after a /login under the pin: the live bytes carry the
+        pin's ids, and the new slot's backup gets none of them."""
+        sw = self._host(sample_sequence_data)
+        live_before = sw._read_active_credentials().value
+        with _patch("claude_swap.oauth.fetch_oauth_profile", return_value={
+                "uuid": "u-2", "email": "b@example.com", "organizationUuid": "o-2"}):
+            sw.add_account()
+        assert "2" in sw._get_sequence_data()["accounts"], "premise: slot 2 created"
+        assert self._ids(sw._read_account_credentials("2", "b@example.com")) == {}, (
+            "DEFECT: the pin's stamped ids went into another account's backup")
+        assert self._ids(live_before) == self.PIN
+
+    @pytest.mark.parametrize("pinned, kept", [(True, {}), (False, PIN)])
+    def test_a_backup_write_strips_ids_under_the_pin_only(
+        self, temp_home, mock_claude_config, sample_sequence_data, pinned, kept
+    ):
+        sw = self._host(sample_sequence_data, pinned=pinned)
+        sw._write_account_credentials("1", "test@example.com", self._blob("a", self.PIN))
+        assert self._ids(sw._read_account_credentials("1", "test@example.com")) == kept

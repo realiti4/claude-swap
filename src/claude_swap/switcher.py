@@ -1176,7 +1176,9 @@ class ClaudeAccountSwitcher:
         # The one live writer: a team/enterprise tier would seat every session.
         from claude_swap import pin as _pin
 
-        self._store._write_credentials(_pin.splice_live_tier(self, credentials))
+        credentials, keep_ids = _pin.carry_live_ids(
+            self, _pin.splice_live_tier(self, credentials))
+        self._store._write_credentials(credentials, keep_ids=keep_ids)
 
     def _prepare_credentials_for_activation(
         self, target_credentials: str, live_credentials: str | None
@@ -1467,6 +1469,11 @@ class ClaudeAccountSwitcher:
         through here.
         """
         self._refuse_if_peer_shares_grant(account_num, email, credentials, attributed)
+        from claude_swap import pin as _pin
+
+        from claude_swap import pin as _pin
+
+        credentials = _pin.without_pinned_ids(self, credentials)
         previous, previous_unreadable = self._read_account_credentials_ex(
             account_num, email
         )
