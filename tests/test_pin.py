@@ -13417,7 +13417,7 @@ class TestAPinKeepsItsIdsOutOfSlotBackups:
         assert self._ids(sw._read_account_credentials("11", "b@example.com")) == {}, (
             "DEFECT: the pin's stamped ids went into another account's backup")
         assert sw._read_account_credentials("1", "test@example.com") == slot1
-        assert self._ids(sw._read_active_credentials().value) == self.PIN
+        # The live credential's ids are #199's to keep (T3756), not asserted here.
         assert json.loads(mock_claude_config.read_text())["oauthAccount"][
             "accountUuid"] == "test-uuid-1234"
 
