@@ -307,6 +307,8 @@ def _credential_object(credentials: str | None) -> dict | None:
 _STAMPED_ID_KEYS = ("accountUuid", "organizationUuid")
 # Bound on each lock the observed-login strip takes: the next pass retries.
 _STRIP_LOCK_TIMEOUT_S = 2.0
+# Fingerprints `.ids-stripped` remembers (A -> B -> A must not strip A twice).
+_STRIPPED_KEEP = 8
 
 
 def _drop_stamped_ids(credentials: str) -> str:
@@ -1537,12 +1539,19 @@ class CredentialStore:
         the login into the plaintext file and flips routing; an existing
         ``.credentials.json`` only has its mtime set to the item's mdat. Skipped
         for a degraded read and a macOS custom profile. A failure keeps the
-        original bytes and is logged once per generation.
+        original bytes and is logged once per generation. A login is stripped
+        once per fingerprint (``.ids-stripped``, written after a strip that
+        succeeded): Claude Code re-stamps ids under a pin, and writing the
+        live store again for each would be a write per pass. Every later read
+        of that login is answered without them (`_without_stripped_ids`).
         """
         creds = active.value or ""
         stripped = _drop_stamped_ids(creds)
         if stripped == creds or active.degraded or active.keychain_unavailable:
             return creds
+        fp = oauth.credential_fingerprint(creds)
+        if fp and fp in self._stripped_fingerprints():
+            return stripped
         keychain = self._use_keychain()
         if not self._live_ids_strippable():
             return creds
@@ -1564,16 +1573,41 @@ class CredentialStore:
                     self._stamp_credentials_file_to_item_mdat("the strip")
                 else:
                     self._write_active_credentials_file(stripped)
+                if fp:
+                    with suppress(OSError):  # unset: the next pass strips again
+                        atomic_write_text(
+                            self._stripped_ids_marker(),
+                            "\n".join([*self._stripped_fingerprints(), fp][-_STRIPPED_KEEP:]),
+                        )
         except (ClaudeSwitchError, *macos_keychain.KEYCHAIN_ERRORS) as e:
             self._log_detected_login(
                 creds, slot=None,
                 outcome=f"ids left in the live store: {type(e).__name__}",
             )
             return creds
+        # Every strip is a live write: never folded into an earlier line.
         self._log_detected_login(
             creds, slot=None, outcome="stripped the stamped ids from the live store",
+            dedupe=False,
         )
         return stripped
+
+    def _stripped_ids_marker(self) -> Path:
+        return self._host.credentials_dir / ".ids-stripped"
+
+    def _stripped_fingerprints(self) -> list[str]:
+        try:
+            return self._stripped_ids_marker().read_text(encoding="utf-8").split()
+        except (OSError, UnicodeDecodeError):
+            return []
+
+    def _without_stripped_ids(self, creds: str) -> str:
+        """``creds`` as the strip leaves them when this login was stripped
+        already: its ids are Claude Code's re-stamp, not news. Else as given."""
+        bare = _drop_stamped_ids(creds) if creds else creds
+        if bare != creds and oauth.credential_fingerprint(creds) in self._stripped_fingerprints():
+            return bare
+        return creds
 
     def _stamp_credentials_file_to_item_mdat(self, after: str) -> None:
         """Set a present ``.credentials.json``'s mtime to the Keychain item's mdat.
@@ -1687,6 +1721,7 @@ class CredentialStore:
         outcome: str,
         email: "str | None" = None,
         uuid: "str | None" = None,
+        dedupe: bool = True,
     ) -> None:
         """One INFO line per (fingerprint, outcome) for every login the
         collect/resync/adopt path sees, whatever the outcome (the owner's
@@ -1719,11 +1754,12 @@ class CredentialStore:
         # digest).
         full_fp = (creds and oauth.credential_fingerprint(creds)) or "unknown"
         key = (full_fp, outcome)
-        if key in self._login_line_seen:
-            return
-        if len(self._login_line_seen) >= self._LOGIN_LINE_DEDUP_MAX:
-            self._login_line_seen.clear()
-        self._login_line_seen.add(key)
+        if dedupe:
+            if key in self._login_line_seen:
+                return
+            if len(self._login_line_seen) >= self._LOGIN_LINE_DEDUP_MAX:
+                self._login_line_seen.clear()
+            self._login_line_seen.add(key)
         self._host._logger.info(
             "login: utc=%s host=%s email=%s uuid=%s fp=%s slot=%s outcome=%s",
             get_timestamp(),

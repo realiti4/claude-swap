@@ -4795,7 +4795,7 @@ class ClaudeAccountSwitcher:
         nothing: a login without them, an empty or non-OAuth store, a slot
         with no recorded uuid.
         """
-        ids = oauth.login_account_ids(live)
+        ids = oauth.login_account_ids(self._store._without_stripped_ids(live))
         if ids:
             data = self._get_sequence_data() or {}
             owner = self._slot_for_login_ids(data, *ids)
@@ -5409,7 +5409,7 @@ class ClaudeAccountSwitcher:
         if not live or active.keychain_unavailable or active.degraded:
             return label_slot, active
         ruled_out: set[str] = set()
-        ids = oauth.login_account_ids(live)
+        ids = oauth.login_account_ids(self._store._without_stripped_ids(live))
         if ids:
             owner = self._slot_for_login_ids(data, *ids)
             if owner is not None:
@@ -7081,7 +7081,9 @@ class ClaudeAccountSwitcher:
                 self._record_active_verdict(active)
                 if not (read_only or self._suppress_login_restore_write):
                     keep_ids = False
-                    if current_identity is not None and oauth.login_account_ids(creds):
+                    if current_identity is not None and oauth.login_account_ids(
+                        self._store._without_stripped_ids(creds)
+                    ):
                         # Without the ids `_active_slot` answers the label,
                         # else the one backup holding the login. Keep them
                         # unless the label names this slot and that answer
@@ -8285,7 +8287,9 @@ class ClaudeAccountSwitcher:
             fp = oauth.credential_fingerprint(creds) or ""
             lineage = self._lineage_key(account_num, email, fp)
             verdict = self._probe_verdicts.get(lineage)
-            if verdict is False and fp in self._ids_healed and oauth.login_account_ids(creds):
+            if verdict is False and fp in self._ids_healed and oauth.login_account_ids(
+                self._store._without_stripped_ids(creds)
+            ):
                 # Contradicted ids back on a login that was healed: not one-shot.
                 self._ids_healed.discard(fp)
                 verdict = None
@@ -12428,7 +12432,7 @@ class ClaudeAccountSwitcher:
         owner. A login without ids, or one whose ids settle nothing because
         this slot records no uuid, gets :meth:`_verdict_without_identity`.
         """
-        ids = oauth.login_account_ids(original_creds)
+        ids = oauth.login_account_ids(self._store._without_stripped_ids(original_creds))
         owner = self._slot_for_login_ids(data, *ids) if ids else None
         if owner is not None and owner != current_account:
             return self._foreign_verdict(owner, original_creds, data)

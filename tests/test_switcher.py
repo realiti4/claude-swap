@@ -802,13 +802,12 @@ class TestActiveSlotFromLogin:
             assert "rt-new" in stored
             assert ("uuid-1" in stored) is bool(holder)
 
-    def test_a_strip_that_leaves_the_ids_live_is_retried_and_the_heal_repeats(
+    def test_a_strip_that_leaves_the_ids_live_is_retried_without_another_probe(
         self, temp_home, sample_sequence_data,
     ):
         """The lock the strip needs can time out: the adopt then reports the
         question unsettled, so the next pass keeps the profile and asks again
-        without a second probe. Ids that come back on the same login after it
-        settled are healed again."""
+        without a second probe."""
         live = self._login("rt-new", "uuid-1")
         s = self._switcher(sample_sequence_data, live)
         profile = {"uuid": "uuid-new", "email": "new@example.com", "organizationUuid": ""}
@@ -821,11 +820,59 @@ class TestActiveSlotFromLogin:
             ):
                 s._resync_rotated_backup("1", self._EMAILS["1"], "", live)
             assert "uuid-1" in s._read_credentials()
-            for _ in range(2):
-                s._resync_rotated_backup("1", self._EMAILS["1"], "", live)
-                assert "uuid-1" not in s._read_credentials()
+            assert not s._store._stripped_fingerprints()
+            s._resync_rotated_backup("1", self._EMAILS["1"], "", live)
+        assert "uuid-1" not in s._read_credentials()
+        assert probe.call_count == 1
+
+    def test_ids_stamped_again_on_a_stripped_login_are_left_alone(
+        self, temp_home, sample_sequence_data, caplog,
+    ):
+        """Under a pin Claude Code stamps the pinned ids on the same login
+        after every strip. The login is stripped once: later stamps are not
+        written over, not read as a slot's ids, and neither re-probed nor
+        re-adopted. A renewal (a new fingerprint) is stripped and logged."""
+        live = self._login("rt-new", "uuid-1")
+        s = self._switcher(sample_sequence_data, live)
+        profile = {"uuid": "uuid-new", "email": "new@example.com", "organizationUuid": ""}
+        with patch(
+            "claude_swap.oauth.fetch_oauth_profile", return_value=profile
+        ) as probe, patch.object(
+            s, "_adopt_login_into_owner", wraps=s._adopt_login_into_owner
+        ) as adopt, caplog.at_level("INFO"):
+            s._resync_rotated_backup("1", self._EMAILS["1"], "", live)
+            assert "uuid-1" not in s._read_credentials()
+            bare_slot = s.current_account_number()
+            counts = (probe.call_count, adopt.call_count)
+            for _ in range(3):
                 self._write_live(s, live)
-        assert probe.call_count == 2
+                path = get_credentials_path()
+                os.utime(path, (1_000, 1_000))
+                s._resync_rotated_backup("1", self._EMAILS["1"], "", live)
+                s._build_accounts_info()
+                assert s._read_credentials() == live
+                assert path.stat().st_mtime == 1_000
+                assert s.current_account_number() == bare_slot
+                assert (probe.call_count, adopt.call_count) == counts
+            assert caplog.text.count("stripped the stamped ids") == 1
+            renewed = self._login("rt-renewed", "uuid-1")
+            self._write_live(s, renewed)
+            s._build_accounts_info()
+            assert "uuid-1" not in s._read_credentials()
+            assert caplog.text.count("stripped the stamped ids") == 2
+
+    def test_a_login_stripped_once_is_not_stripped_again_after_another_was(
+        self, temp_home, sample_sequence_data, caplog,
+    ):
+        """A, then B, then A stamped again: A is still remembered."""
+        a, b = self._login("rt-a", "uuid-1"), self._login("rt-b", "uuid-1")
+        s = self._switcher(sample_sequence_data, a)
+        with caplog.at_level("INFO"):
+            for live in (a, b, a):
+                self._write_live(s, live)
+                s._build_accounts_info()
+        assert s._read_credentials() == a, "A's strip repeated"
+        assert caplog.text.count("stripped the stamped ids") == 2
 
     def test_ids_a_store_cannot_strip_are_settled_with_one_log_line(
         self, temp_home, sample_sequence_data, caplog,
@@ -870,6 +917,28 @@ class TestActiveSlotFromLogin:
         stored = s._read_account_credentials("3", "new@example.com")
         assert "rt-new" in stored
         assert (stamped in stored) is kept
+
+    def test_an_added_login_has_the_pinned_ids_stripped_from_live_at_most_once(
+        self, temp_home, sample_sequence_data, caplog,
+    ):
+        """`cswap add` leaves the live store as Claude Code wrote it. Passes
+        that observe the login afterwards strip the pinned ids it carries at
+        most once, however often Claude Code stamps them again."""
+        who = {"emailAddress": "new@example.com", "accountUuid": "uuid-new",
+               "organizationUuid": ""}
+        stamped = self._login("rt-new", "uuid-1")
+        s = self._switcher(sample_sequence_data, stamped, label={"oauthAccount": who})
+        profile = {"uuid": "uuid-new", "email": "new@example.com", "organizationUuid": ""}
+        with patch(
+            "claude_swap.oauth.fetch_oauth_profile", return_value=profile
+        ), caplog.at_level("INFO"):
+            s.add_account()
+            assert s._read_credentials() == stamped
+            for _ in range(3):
+                self._write_live(s, stamped)
+                s._resync_rotated_backup("3", "new@example.com", "", stamped)
+                s._build_accounts_info()
+        assert caplog.text.count("stripped the stamped ids") <= 1
 
     def _idless_renewed_login(self, sample_sequence_data, slot_1_expires_at):
         """Slot 2's renewed login with no ids, held by no backup, under a
