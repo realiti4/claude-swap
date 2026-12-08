@@ -804,6 +804,26 @@ class TestAlternationChunkPct:
             set_setting(tmp_path, "autoswitch.alternationChunkPct", "101")
 
 
+class TestSwitchCostPct:
+    """T3733: `autoswitch.switchCostPct`, the 7d room a candidate needs to be worth a real
+    switch (the cache rewrite, ~1 Ultra point). 0 prices nothing."""
+
+    def test_default_and_zero_disables(self, tmp_path: Path):
+        assert AutoSwitchSettings().switch_cost_pct == 1.0
+        assert load_settings(tmp_path).switch_cost_pct == 1.0
+        assert set_setting(tmp_path, "autoswitch.switchCostPct", "0") == 0.0
+        assert load_settings(tmp_path).switch_cost_pct == 0.0
+
+    def test_load_clamps_and_drops_garbage(self, tmp_path: Path):
+        for raw, expected in ((150, 100.0), (-5, 0.0), ("big", 1.0), (None, 1.0)):
+            settings_path(tmp_path).write_text(json.dumps({"autoswitch": {"switchCostPct": raw}}))
+            assert load_settings(tmp_path).switch_cost_pct == expected, raw
+
+    def test_set_rejects_out_of_range(self, tmp_path: Path):
+        with pytest.raises(ConfigError, match="between 0 and 100"):
+            set_setting(tmp_path, "autoswitch.switchCostPct", "101")
+
+
 def _local(root: Path) -> Path:
     return root / "settings.local.json"
 

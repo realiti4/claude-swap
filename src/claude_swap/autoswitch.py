@@ -563,6 +563,7 @@ def _expiring_walk(
     plans: Mapping[str, str | None],
     landing_cost: Callable[[str], float],
     now: float,
+    switch_cost: float = 0.0,
 ) -> tuple[float, _WalkRows]:
     """The fleet's burn rate (7d points per second, 0.0 when none is measurable; it
     only words the plan) and the primary's ``(account, room, reset)`` row, ``room`` its
@@ -573,7 +574,9 @@ def _expiring_walk(
     that serves (``headroom`` over that wall on every window). A reset's distance is no
     test, and neither is what a cold landing costs against the room: only a cold
     landing the 5h window cannot absorb waits for its roll, since it would wall that
-    window on arrival.
+    window on arrival. A switch is not free either (T3733): an account other than the
+    active (``accounts[0]``) is the primary only when its room exceeds ``switch_cost``
+    (Ultra points), and when none does the first with room is, as before.
     """
     def weight(n: str) -> float:
         return 1.0 / _PLAN_COST_SCALE.get(plans.get(n), 1.0)
@@ -589,6 +592,7 @@ def _expiring_walk(
     elapsed = sum(max(_SEVEN_DAYS_S - (r - now), 0.0) for _, r in seen.values()) / len(seen)
     spent = sum(pct * weight(n) for n, (pct, _) in seen.items())
     rate = spent / elapsed if spent > 0 and elapsed > 0 else 0.0
+    fallback: tuple[str, float, float] | None = None
     for n in sorted((n for n in accounts if n in seen), key=lambda n: seen[n][1]):
         pct, reset = seen[n]
         wall = _wall_headroom(bars.get(n), PRIMARY_WALL_PCT)
@@ -606,8 +610,21 @@ def _expiring_walk(
             or (five is not None and 100.0 - five - landing_cost(n) <= wall)
         ):
             continue
-        return rate, [(n, room * weight(n), reset)]
-    return rate, []
+        row = (n, room * weight(n), reset)
+        if n in accounts[:1] or row[1] > switch_cost:
+            return rate, [row]
+        fallback = fallback or row
+    return rate, [fallback] if fallback else []
+
+
+def _handoff_s(walk: tuple[float, _WalkRows], current: str, now: float) -> float | None:
+    """Seconds until ``current``, when it is the primary, hands off: its 7d reset, or its
+    room spent at the fleet's rate, whichever is first. None when it is not (unknown)."""
+    rate, rows = walk
+    if not rows or rows[0][0] != current:
+        return None
+    _, room, reset = rows[0]
+    return min(reset - now, room / rate if rate > 0 else math.inf)
 
 
 def _hhmm_z(ts: float, now: float) -> str:
@@ -806,7 +823,7 @@ def dynamic_expiring_walk(
         [current, *oauth_candidates], usage, headroom, bars,
         {n: p.weekly_cap for n, p in policies.items()},
         {n: getattr(e, "plan", None) for n, e in entries.items()},
-        landing_cost, now,
+        landing_cost, now, settings.switch_cost_pct,
     )
 
 
@@ -876,6 +893,7 @@ def primary_warm_turn(
     settings: AutoSwitchSettings,
     last_active_at: dict,
     now: float,
+    handoff_s: float | None = None,
 ) -> tuple[str | None, list[str]]:
     """``(pair, admitted)`` for an active that is the primary (T3400); the tick and the "Next
     best" panel both call it. ``rotation`` is `_rotation_order`'s, ``floor_headroom`` and
@@ -884,7 +902,9 @@ def primary_warm_turn(
     kept warm: the warm one with the latest `last_active_at`, else the top of the rotation.
     ``admitted`` is empty while its turn is not due (a cold one, or not warm within
     `_warming_interval`: the primary holds), else the pair then the other partners in
-    rotation order, which are fallbacks for a pair that cannot be landed on."""
+    rotation order, which are fallbacks for a pair that cannot be landed on. ``handoff_s``
+    (T3733), the seconds until the primary hands off, past two cache TTLs holds the primary
+    too: no turn is worth its cache rewrite that far ahead. None (unknown) holds nothing."""
     cold = {n for n in rotation if not _is_warm(n, last_active_at, now, settings.cache_ttl_seconds)}
 
     def cold_cost(n: str) -> float:
@@ -902,7 +922,8 @@ def primary_warm_turn(
         ]
     warm = [n for n in admitted if n not in cold]
     pair = max(warm, key=last_active_at.__getitem__) if warm else next(iter(admitted), None)
-    if warm and _is_warm(pair, last_active_at, now, _warming_interval(settings)):
+    far = handoff_s is not None and handoff_s > 2 * settings.cache_ttl_seconds
+    if far or (warm and _is_warm(pair, last_active_at, now, _warming_interval(settings))):
         return pair, []
     return pair, [pair, *(n for n in admitted if n != pair)] if pair else []
 
@@ -3842,6 +3863,7 @@ class AutoSwitchEngine:
                     rotation, floor_headroom=floor_headroom, usage=usage, entries=entries,
                     current=current, models=axis_models, settings=settings,
                     last_active_at=last_active_at, now=now,
+                    handoff_s=_handoff_s(walk, current, now),
                 )
             # #403 BOUNDED WALLED-ESCAPE: `raw_active_headroom` is the
             # NEVER-widened model-gated reading — the widen above can call

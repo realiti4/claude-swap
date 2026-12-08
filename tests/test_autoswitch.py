@@ -18841,8 +18841,9 @@ class TestThePrimaryIsSpentToItsWall:
 
     @staticmethod
     def _primary_active(h, partners: dict) -> dict:
-        """1 is the primary (7d 40%, resets in 3 h); ``partners``: number -> (7d %, reset)."""
-        fleet = {"1": _xw(h, 10.0, 40.0, 3 * _H), "4": _xw(h, 100.0, 100.0, 6.9 * _D)}
+        """1 is the primary (7d 40%, resets in 1 h, inside two TTLs: T3733 holds a warm turn
+        that is further from the hand-off); ``partners``: number -> (7d %, reset)."""
+        fleet = {"1": _xw(h, 10.0, 40.0, 1 * _H), "4": _xw(h, 100.0, 100.0, 6.9 * _D)}
         fleet.update({n: _xw(h, 10.0, pct, left) for n, (pct, left) in partners.items()})
         return fleet
 
@@ -18939,7 +18940,7 @@ class TestThePrimaryIsSpentToItsWall:
         _xw_stamp(h, **{"3": 120.0})  # the third account is warm: no turn is due on it later
         usage = {
             "1": _xw(h, 97.0, 10.0, 6 * _D),  # headroom 3: its line
-            "2": _xw(h, 10.0, 98.0, 4 * _H),  # headroom 2: the primary, under the 3-point cut
+            "2": _xw(h, 10.0, 97.5, 4 * _H),  # headroom 2.5: the primary, under the 3-point cut
             "3": _xw(h, 10.0, 10.0, 5 * _D),
             "4": _xw(h, 100.0, 100.0, 6.9 * _D),
         }
@@ -19124,6 +19125,126 @@ def test_a_weekly_cap_of_one_hundred_is_no_cap():
     headroom = {"1": 0.0, "2": 40.0}
     # The room is 7d's 39 points to 99% (a cap of 100 is none, as models.py reads it), not 100 - 100.
     assert _xw_room(usage, headroom, {"2": 100.0}) == 39.0
+
+
+def _sc_walk(usage: dict, headroom: dict, plans: dict | None = None, **settings) -> list:
+    """`dynamic_expiring_walk`'s primary row for active 1 and candidates 2 and 3."""
+    from types import SimpleNamespace
+
+    from claude_swap.autoswitch import dynamic_expiring_walk
+
+    entries = {n: SimpleNamespace(plan=p) for n, p in (plans or {}).items()}
+    return dynamic_expiring_walk(
+        "1", ["2", "3"], usage, headroom, {}, {}, entries, {},
+        AutoSwitchSettings(strategy="dynamic", **settings), 1_000_000.0,
+    )[1]
+
+
+class TestTheSwitchCostIsPricedInTheWalk:
+    """T3733: a real switch rewrites the cache (~7.5 M tokens, about one Ultra 7d point,
+    `switchCostPct`), so a candidate is the primary only when its room exceeds that."""
+
+    NOW = 1_000_000.0
+
+    def _fleet(self, two_pct: float) -> tuple[dict, dict]:
+        """1 (active, resets in 6 d), 2 (resets in 6 h at ``two_pct``), 3 (resets in 2 d)."""
+        usage = _xw_unit(
+            self.NOW, **{"1": (32.0, 6 * _D), "2": (two_pct, 6 * _H), "3": (50.0, 2 * _D)}
+        )
+        return usage, {"1": 68.0, "2": 100.0 - two_pct, "3": 50.0}
+
+    def test_a_next_reset_whose_room_is_under_the_cost_gives_way_to_a_later_one(self):
+        usage, headroom = self._fleet(98.5)  # 2 has half a point to 99%, 3 has 49
+        assert [n for n, _, _ in _sc_walk(usage, headroom)] == ["3"]
+        assert [n for n, _, _ in _sc_walk(usage, headroom, switch_cost_pct=0.0)] == ["2"]
+
+    def test_it_is_still_the_primary_when_no_other_account_has_room(self):
+        usage, headroom = self._fleet(98.5)
+        headroom |= {"1": 0.0, "3": 0.0}
+        assert [n for n, _, _ in _sc_walk(usage, headroom)] == ["2"]
+
+    def test_the_active_needs_room_not_room_over_the_cost(self):
+        usage = _xw_unit(self.NOW, **{"1": (98.5, 6 * _H), "2": (32.0, 2 * _D), "3": (50.0, 6 * _D)})
+        headroom = {"1": 1.5, "2": 68.0, "3": 50.0}
+        assert [n for n, _, _ in _sc_walk(usage, headroom)] == ["1"]
+
+    def test_a_max_5x_candidates_room_is_weighted_before_the_compare(self):
+        usage, headroom = self._fleet(95.8)  # 2 has 3.2 Ultra points: 0.8 on Max 5x
+        assert [n for n, _, _ in _sc_walk(usage, headroom)] == ["2"]
+        assert [n for n, _, _ in _sc_walk(usage, headroom, plans={"2": "Max 5x"})] == ["3"]
+
+    @pytest.mark.parametrize(("cost", "outcome", "active"), [
+        (1.0, TickOutcome.NO_ACTION, 1), (0.0, TickOutcome.SWITCHED, 2),
+    ])
+    def test_the_tick_does_not_switch_for_room_under_the_cost(
+        self, temp_home, cost, outcome, active
+    ):
+        h = _xw_harness(temp_home, switch_cost_pct=cost)
+        usage = {
+            "1": _xw(h, 10.0, 32.0, 6 * _D), "2": _xw(h, 10.0, 98.5, 4 * _H),
+            "3": _xw(h, 100.0, 100.0, 6.5 * _D), "4": _xw(h, 100.0, 100.0, 6.9 * _D),
+        }
+        assert (_xw_tick(h, usage), h.active_number()) == (outcome, active)
+
+
+@pytest.mark.parametrize(
+    ("handoff_s", "due"), [(None, True), (600.0, True), (7200.0, True), (7201.0, False)]
+)
+def test_a_warm_turn_is_not_due_when_the_primary_hands_off_beyond_two_ttls(handoff_s, due):
+    from claude_swap.autoswitch import primary_warm_turn
+
+    now = 1_000_000.0
+    got = primary_warm_turn(
+        ["2", "3"], floor_headroom={"2": 80.0, "3": 80.0},
+        usage={n: {"five_hour": {"pct": 10.0}} for n in "23"}, entries={}, current="1",
+        models=(), settings=AutoSwitchSettings(strategy="dynamic"),
+        last_active_at={"2": now - 3100.0}, now=now, handoff_s=handoff_s,
+    )
+    assert got == ("2", ["2", "3"] if due else [])
+
+
+@pytest.mark.parametrize(
+    ("walk", "current", "expect"),
+    [
+        ((0.01, [("1", 10.0, 5000.0)]), "1", 1000.0),  # its room runs out first
+        ((0.01, [("1", 100.0, 5000.0)]), "1", 4000.0),  # its reset comes first
+        ((0.0, [("1", 100.0, 5000.0)]), "1", 4000.0),  # no measurable rate: the reset
+        ((0.01, [("2", 10.0, 5000.0)]), "1", None),  # the active is not the primary
+        ((0.0, []), "1", None),
+    ],
+)
+def test_the_handoff_is_the_sooner_of_the_primarys_reset_and_its_room_at_the_fleet_rate(
+    walk, current, expect
+):
+    from claude_swap.autoswitch import _handoff_s
+
+    assert _handoff_s(walk, current, 1000.0) == expect
+
+
+def test_the_tick_warms_a_partner_only_once_the_primary_is_within_two_ttls_of_handing_off(
+    temp_home,
+):
+    """From the stamp the engine itself wrote leaving 2 for the primary: while the primary
+    resets 3 h away (past two TTLs, 7200 s) the due turn is held; at 6800 s it is taken."""
+    h = _xw_harness(temp_home)
+    h.make_live("acct2@example.invalid", 2)
+
+    def fleet(left: float) -> dict:
+        return {
+            "1": _xw(h, 10.0, 10.0, left), "2": _xw(h, 10.0, 20.0, 5 * _D),
+            "3": _xw(h, 10.0, 25.0, 5.5 * _D), "4": _xw(h, 100.0, 100.0, 6.9 * _D),
+        }
+
+    assert _xw_tick(h, fleet(3 * _H + 3100.0)) is TickOutcome.SWITCHED
+    assert (h.active_number(), _xw_switch(h).trigger) == (1, "expiring-window")
+    assert "2" in h.engine._read_state()["lastActiveAt"]  # written by the engine, not seeded
+    h.events.clear()
+    h.clock.advance(3100.0)  # 2's cache lapses in 500 s: its turn is due
+    assert _xw_tick(h, fleet(3 * _H)) is TickOutcome.NO_ACTION
+    assert h.active_number() == 1
+    h.clock.advance(4000.0)
+    assert _xw_tick(h, fleet(3 * _H - 4000.0)) is TickOutcome.SWITCHED
+    assert (h.active_number(), _xw_switch(h).trigger) == (2, "alternation")
 
 
 def _dco(
