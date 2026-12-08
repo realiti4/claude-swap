@@ -444,6 +444,22 @@ class TestActiveSlotFromLogin:
         else:
             get_credentials_path().write_text(live)
 
+    @staticmethod
+    def _age_live_store(s: ClaudeAccountSwitcher, kc_writes) -> tuple:
+        """Mark the live store so a later write shows: the file's mtime, or on
+        the Keychain backend the count of item writes so far."""
+        if s._store._use_keychain():
+            return (None, kc_writes.call_count)
+        os.utime(get_credentials_path(), (1_000, 1_000))
+        return (1_000, kc_writes.call_count)
+
+    @staticmethod
+    def _live_store_untouched(s: ClaudeAccountSwitcher, kc_writes, mark: tuple) -> bool:
+        mtime, writes = mark
+        if kc_writes.call_count != writes:
+            return False
+        return mtime is None or get_credentials_path().stat().st_mtime == mtime
+
     def _backup(self, s: ClaudeAccountSwitcher, num: str) -> str:
         return s._read_account_credentials(num, self._EMAILS[num])
 
@@ -839,19 +855,20 @@ class TestActiveSlotFromLogin:
             "claude_swap.oauth.fetch_oauth_profile", return_value=profile
         ) as probe, patch.object(
             s, "_adopt_login_into_owner", wraps=s._adopt_login_into_owner
-        ) as adopt, caplog.at_level("INFO"):
+        ) as adopt, patch.object(
+            macos_keychain, "set_password", wraps=macos_keychain.set_password
+        ) as kc_writes, caplog.at_level("INFO"):
             s._resync_rotated_backup("1", self._EMAILS["1"], "", live)
             assert "uuid-1" not in s._read_credentials()
             bare_slot = s.current_account_number()
             counts = (probe.call_count, adopt.call_count)
             for _ in range(3):
                 self._write_live(s, live)
-                path = get_credentials_path()
-                os.utime(path, (1_000, 1_000))
+                mark = self._age_live_store(s, kc_writes)
                 s._resync_rotated_backup("1", self._EMAILS["1"], "", live)
                 s._build_accounts_info()
                 assert s._read_credentials() == live
-                assert path.stat().st_mtime == 1_000
+                assert self._live_store_untouched(s, kc_writes, mark)
                 assert s.current_account_number() == bare_slot
                 assert (probe.call_count, adopt.call_count) == counts
             assert caplog.text.count("stripped the stamped ids") == 1
@@ -931,18 +948,19 @@ class TestActiveSlotFromLogin:
         profile = {"uuid": "uuid-new", "email": "new@example.com", "organizationUuid": ""}
         with patch(
             "claude_swap.oauth.fetch_oauth_profile", return_value=profile
-        ), caplog.at_level("INFO"):
+        ), patch.object(
+            macos_keychain, "set_password", wraps=macos_keychain.set_password
+        ) as kc_writes, caplog.at_level("INFO"):
             s.add_account()
             assert s._read_credentials() == stamped
-            path = get_credentials_path()
             for _ in range(3):
                 self._write_live(s, stamped)
-                os.utime(path, (1_000, 1_000))
+                mark = self._age_live_store(s, kc_writes)
                 s._resync_rotated_backup("3", "new@example.com", "", stamped)
                 s._build_accounts_info()
+                assert self._live_store_untouched(s, kc_writes, mark)
         assert caplog.text.count("stripped the stamped ids") == 0
         assert s._read_credentials() == stamped
-        assert path.stat().st_mtime == 1_000
 
     def _stamped_and_listed(self, s, bare):
         """Claude Code's re-stamp of ``bare`` (slot 1's pinned ids) in the live
