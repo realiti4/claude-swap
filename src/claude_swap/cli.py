@@ -8,6 +8,7 @@ import json
 import math
 import os
 import sys
+from datetime import datetime, timezone
 
 from claude_swap import __version__, paths, printer
 from claude_swap.exceptions import ClaudeSwitchError, SessionError
@@ -599,13 +600,27 @@ def _tokens_json(hours: float, totals: dict, prompts: list) -> dict:
         # for `cswap run` sessions, the login the session ran under), so it
         # may not match the server's usage figures.
         "accountsEstimated": True,
-        # {slot: {sent, received, calls, prompts, cache_read, uncertain_calls,
-        # uncertain_sent}}; "?" = unknown. "uncertain_*" = sent within a
+        # One entry per slot; "?" = unknown. "uncertain*" = sent within a
         # minute after a switch (see tokens.UNCERTAIN_AFTER_SWITCH_S).
-        "totals": totals,
+        "totals": {
+            slot: {
+                "sent": row["sent"],
+                "received": row["received"],
+                "calls": row["calls"],
+                "prompts": row["prompts"],
+                "cacheRead": row["cache_read"],
+                "uncertainCalls": row["uncertain_calls"],
+                "uncertainSent": row["uncertain_sent"],
+            }
+            for slot, row in totals.items()
+        },
         "prompts": [
             {
-                "ts": p.ts,
+                # When the prompt was sent, in UTC, written like the "ts" of
+                # `cswap auto --json`.
+                "ts": datetime.fromtimestamp(p.ts, tz=timezone.utc)
+                .isoformat(timespec="seconds")
+                .replace("+00:00", "Z"),
                 # The account that served the first request. A switch while
                 # the prompt was being answered splits it: see "accounts".
                 "account": p.account,

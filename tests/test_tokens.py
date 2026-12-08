@@ -520,6 +520,30 @@ def test_the_json_report_says_the_account_split_is_an_estimate():
     assert cli._tokens_json(24, {}, [])["accountsEstimated"] is True
 
 
+def test_the_json_report_uses_camel_case_keys_and_an_iso_time():
+    from claude_swap import cli
+    totals = {"1": {"sent": 30, "received": 5, "calls": 2, "prompts": 1, "cache_read": 20,
+                    "uncertain_calls": 1, "uncertain_sent": 15}}
+    prompt = tokens.Prompt(
+        key="s:1", session="s", project="myproject", account="1",
+        ts=datetime(2026, 12, 1, 9, 30, tzinfo=timezone.utc).timestamp(),
+        calls=2, sent=30, received=5, cache_read=20, peak_context=18,
+        models={"claude-opus-5-5": 2},
+        accounts={"1": {"calls": 2, "sent": 30, "received": 5}},
+    )
+    out = cli._tokens_json(24, totals, [prompt])
+    assert out["totals"] == {"1": {
+        "sent": 30, "received": 5, "calls": 2, "prompts": 1, "cacheRead": 20,
+        "uncertainCalls": 1, "uncertainSent": 15,
+    }}
+    assert out["prompts"] == [{
+        "ts": "2026-12-01T09:30:00Z", "account": "1",
+        "accounts": {"1": {"calls": 2, "sent": 30, "received": 5}},
+        "project": "myproject", "calls": 2, "sent": 30, "received": 5,
+        "cacheRead": 20, "peakContext": 18, "models": {"claude-opus-5-5": 2},
+    }]
+
+
 def test_the_text_report_says_the_account_split_is_an_estimate(capsys):
     from claude_swap import cli
     cli._print_tokens_report(24, {}, [])
@@ -781,3 +805,75 @@ def test_a_default_login_session_opened_just_before_a_switch_is_not_pinned(env):
         _user(base + 300), _reply(base + 301, "m1"),
     ])
     assert set(_ledger(backup, config).totals(0, "2", LOGINS)) == {"2"}
+
+
+def _reply_with(ts, **message):
+    """A reply whose ``message`` has some fields replaced."""
+    record = _reply(ts, "m0")
+    record["message"].update(message)
+    return record
+
+
+@pytest.mark.parametrize("make", [
+    lambda ts: {**_reply(ts, "m0"), "message": "not an object"},
+    lambda ts: _reply_with(ts, id=["m0"]),
+    lambda ts: _reply_with(ts, model={"name": "opus"}),
+    lambda ts: _reply_with(ts, usage={"input_tokens": "many", "output_tokens": 5}),
+    lambda ts: _reply_with(ts, usage={"input_tokens": 10, "output_tokens": [5]}),
+    lambda ts: {**_user(ts), "message": "not an object"},
+    lambda ts: {**_user(ts), "message": {"content": [{"type": ["text"]}]}},
+], ids=["message", "id", "model", "count-text", "count-list", "user-message", "block-type"])
+def test_a_record_of_an_unexpected_shape_is_skipped_and_the_scan_goes_on(env, make):
+    backup, config, project = env
+    now = time.time()
+    _write(project / "s.jsonl", [make(now - 20), _user(now - 10), _reply(now - 9, "m1", inp=7)])
+    ledger = _ledger(backup, config)
+    [prompt] = ledger.prompts()
+    assert (prompt.calls, prompt.sent) == (1, 7)
+    # The scan finished, so what it read is saved for the next run.
+    assert (backup / "cache" / tokens.CACHE_FILENAME).exists()
+
+
+def test_a_transcript_that_cannot_be_opened_does_not_stop_the_others(env):
+    backup, config, project = env
+    now = time.time()
+    # A folder stands in for a transcript that cannot be opened. It is read first.
+    (project / "a.jsonl").mkdir()
+    _write(project / "s.jsonl", [_user(now - 10), _reply(now - 9, "m1")])
+    assert [p.calls for p in _ledger(backup, config).prompts()] == [1]
+
+
+def test_a_default_login_session_opened_after_the_active_slot_moved_is_not_pinned(env):
+    # By the log account 1 is active. It then moves to slot 4, which logs no
+    # switch. A default-login session opened after that is owned by today's
+    # slot 4 while the log still says 1. It is not a `cswap run` session: the
+    # next switch takes it to account 2.
+    backup, config, project = env
+    base = time.time() - 1000
+    (backup / "claude-swap.log").write_text(
+        _switch_line(base + 100, "2", "1")
+        + _renumber_line(base + 200, "Moved slot: 1 (a@example.com) -> 4")
+        + _switch_line(base + 500, "4", "2"),
+        encoding="utf-8",
+    )
+    _write(project / "s.jsonl", [
+        _owner("acct-1"), _user(base + 300), _reply(base + 301, "m1"),
+        _user(base + 600), _reply(base + 601, "m2"),
+    ])
+    logins = {("acct-1", "org-1"): "4", ("acct-2", "org-1"): "2"}
+    totals = _ledger(backup, config).totals(0, "2", logins)
+    assert totals["2"]["calls"] == 1
+
+
+def test_with_no_switch_logged_a_renumbering_does_not_stop_pinning(env):
+    # With no switch in the log the active account is the current one, in
+    # today's numbers whatever was moved since. A `cswap run 2` session that
+    # began before the move is still account 2's.
+    backup, config, project = env
+    base = time.time() - 1000
+    (backup / "claude-swap.log").write_text(
+        _renumber_line(base + 500, "Moved slot: 1 (a@example.com) -> 4"), encoding="utf-8"
+    )
+    _write(project / "run.jsonl", [_owner("acct-2"), _user(base + 100), _reply(base + 101, "m1")])
+    logins = {("acct-1", "org-1"): "4", ("acct-2", "org-1"): "2"}
+    assert set(_ledger(backup, config).totals(0, "4", logins)) == {"2"}

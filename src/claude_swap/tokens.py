@@ -88,10 +88,12 @@ Everything else is credited by time as before:
 * a session whose owner cswap does not know (an account never added, a
   stored account without an account id, or a login from before Claude Code
   wrote account ids);
-* a session started before a logged ``move``, ``swap`` or ``remove``. The
-  switch log speaks in the slot numbers of its day and the stored accounts
-  in today's, so the two cannot be compared across a renumbering (see
-  "Known limitation: slot numbers change").
+* a session whose start the switch log describes in older slot numbers: a
+  ``move``, ``swap`` or ``remove`` was logged after the switch that says
+  which account was active then. The switch log speaks in the slot numbers
+  of its day and the stored accounts in today's, so the two cannot be
+  compared across a renumbering (see "Known limitation: slot numbers
+  change").
 
 Edge case: a ``cswap run`` session for the account that was then the default
 login cannot be told apart, but ``cswap run`` launches plain ``claude`` on the
@@ -140,9 +142,10 @@ Known limitation: slot numbers change
 Switches are logged with slot numbers, and a request is credited to the slot
 number active when it was sent. ``cswap move``, ``cswap swap`` and
 ``cswap remove`` renumber slots later, so a request sent before one of them
-is shown under whichever account holds that number today. Crediting by
-account identity instead, replaying the logged renumberings, is planned as a
-follow-up (see issue #612).
+is shown under whichever account holds that number today. Moving or swapping
+the active account logs no switch, so its requests stay under its old number
+until the next switch. Crediting by account identity instead, replaying the
+logged renumberings, is planned as a follow-up (see issue #612).
 
 Not visible here: usage that never passed through this computer (claude.ai,
 another machine on the same account), and Claude Code processes that run with
@@ -227,6 +230,15 @@ UNCERTAIN_AFTER_SWITCH_S = 60.0
 # an interruption notice). These made no API request, so they are skipped.
 _SYNTHETIC_MODEL = "<synthetic>"
 
+# The ``usage`` fields read from a reply, in the order _Request stores them:
+# uncached input, cache read, cache write, output.
+_USAGE_FIELDS = (
+    "input_tokens",
+    "cache_read_input_tokens",
+    "cache_creation_input_tokens",
+    "output_tokens",
+)
+
 # How many rotated copies of claude-swap.log logging_config keeps
 # (RotatingFileHandler backupCount). Older switches than these are gone.
 _LOG_BACKUPS = 3
@@ -243,8 +255,9 @@ _SWITCH_LINE = re.compile(
 
 
 # A line that renumbers slots, logged by ``cswap move``, ``swap`` and
-# ``remove``. Only its time is used: a session that started before one is not
-# compared with today's slot numbers (see "Sessions on their own login").
+# ``remove``. Only its time is used: it decides whether the slot the switch
+# log names for a session's start can be compared with today's slot numbers
+# (see Ledger._in_todays_slot_numbers).
 _RENUMBER_LINE = re.compile(
     r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d),(\d+) - \w+ - "
     r"(?:Moved slot: |Swapped slots: |Removed account )"
@@ -330,11 +343,14 @@ def _is_user_prompt(record: dict) -> bool:
     """
     if record.get("isMeta") or record.get("isSidechain"):
         return False
-    content = (record.get("message") or {}).get("content")
+    content = _dict_or_empty(record.get("message")).get("content")
     if isinstance(content, str):
         return bool(content.strip())
     if isinstance(content, list):
-        block_types = {block.get("type") for block in content if isinstance(block, dict)}
+        block_types = {
+            block["type"] for block in content
+            if isinstance(block, dict) and isinstance(block.get("type"), str)
+        }
         if "tool_result" in block_types:
             return False
         return bool(block_types & {"text", "image"})
@@ -364,6 +380,19 @@ def _dict_or_empty(value: object) -> dict:
 
 def _is_number(value: object) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _token_count(value: object) -> int | None:
+    """A ``usage`` field as a token count, or None when it is not one.
+
+    A missing or null field counts as zero. Anything else has to be a whole
+    number that is not negative.
+    """
+    if value is None:
+        return 0
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+        return value
+    return None
 
 
 def _transcript_order(path: Path) -> tuple[int, float, str]:
@@ -592,7 +621,10 @@ class Ledger:
             info["s"] = _session_of(path)
             if stat.st_size == info["off"]:
                 continue  # nothing new
-            self._scan_file(path, info)
+            try:
+                self._scan_file(path, info)
+            except OSError:
+                continue  # cannot be opened: the rest is still read, this one next time
             changed = True
 
         # Forget files that were deleted or have aged out.
@@ -719,19 +751,28 @@ class Ledger:
         info: dict,
         is_subagent: bool,
     ) -> None:
-        """Add the API request behind this assistant record to the ledger."""
-        message = record.get("message") or {}
+        """Add the API request behind this assistant record to the ledger.
+
+        A record whose model, message id or token counts are not of the type
+        read here is left out, so one odd record cannot stop the scan.
+        """
+        message = _dict_or_empty(record.get("message"))
         usage = message.get("usage")
         model = message.get("model")
-        if not isinstance(usage, dict) or model in (None, _SYNTHETIC_MODEL):
+        message_id = message.get("id")
+        if (
+            not isinstance(usage, dict)
+            or not isinstance(model, str)
+            or model == _SYNTHETIC_MODEL
+            or not (message_id is None or isinstance(message_id, str))
+        ):
             return
 
-        input_tokens = int(usage.get("input_tokens") or 0)
-        cache_read = int(usage.get("cache_read_input_tokens") or 0)
-        cache_write = int(usage.get("cache_creation_input_tokens") or 0)
-        output_tokens = int(usage.get("output_tokens") or 0)
+        counts = [_token_count(usage.get(name)) for name in _USAGE_FIELDS]
+        if None in counts:
+            return
+        input_tokens, cache_read, cache_write, output_tokens = counts
 
-        message_id = message.get("id")
         if message_id and message_id in self._by_msg_id:
             # Seen before: a later content block of the same response, or a
             # copy in a resumed or forked session's file. Count it once. The
@@ -850,6 +891,21 @@ class Ledger:
         i = bisect.bisect_right(self._switches, (ts, chr(0x10FFFF), chr(0x10FFFF)))
         return self._switches[i - 1][2] if i else self._switches[0][1]
 
+    def _in_todays_slot_numbers(self, ts: float) -> bool:
+        """Is :meth:`account_at`'s answer for ``ts`` in today's slot numbers?
+
+        A switch line speaks in the slot numbers of its day. The answer for
+        ``ts`` is taken from one switch, the latest at or before ``ts`` or
+        else the first, so it is in today's numbers only if no ``move``,
+        ``swap`` or ``remove`` was logged since that switch. With no switch
+        logged the answer is the current account, which always is.
+        """
+        if not self._switches or not self._renumbers:
+            return True
+        i = bisect.bisect_right(self._switches, (ts, chr(0x10FFFF), chr(0x10FFFF)))
+        answered_by = self._switches[max(i - 1, 0)][0]
+        return self._renumbers[-1] < answered_by
+
     def _own_login_sessions(
         self, current: str | None, logins: dict[tuple[str, str], str] | None
     ) -> dict[str, str]:
@@ -867,14 +923,15 @@ class Ledger:
             # The same account in two organisations is two slots, so the
             # account id alone names a slot only when it names one.
             by_account[account] = slot if account not in by_account else None
-        last_renumber = self._renumbers[-1] if self._renumbers else None
         pinned: dict[str, str] = {}
         for session, (account, org, first_sent, begins) in self._sessions.items():
             if not account:
                 continue
-            started = min(first_sent, begins)
-            if last_renumber is not None and last_renumber >= started:
-                continue  # slot numbers changed since: not comparable
+            if not self._in_todays_slot_numbers(min(first_sent, begins)):
+                # The log names the account active at the session's start by
+                # an older number, which cannot be compared with the owner's
+                # slot of today: credited by time.
+                continue
             if org:
                 # An organisation on both sides must match: another org is
                 # another plan. A stored login without one matches any.
