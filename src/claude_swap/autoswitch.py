@@ -544,9 +544,10 @@ def expiring_order(
     now: float,
 ) -> list[str]:
     """The primary (T3400), as a list of at most one account: the soonest-resetting
-    account whose 7d room is worth spending first, which is the engine's default
-    landing and is spent to ``PRIMARY_WALL_PCT``. ``accounts[0]`` is the active, the
-    rest the admissible OAuth candidates. See ``_expiring_walk``."""
+    account whose 7d room is worth spending first, spent to ``PRIMARY_WALL_PCT``.
+    ``accounts[0]`` is the active, the rest the admissible OAuth candidates. This runs the
+    walk at no switch cost (``switch_cost`` 0): the engine's own primary is the walk
+    ``dynamic_expiring_walk`` runs at ``settings.switch_cost_pct``. See ``_expiring_walk``."""
     _, rows = _expiring_walk(accounts, usage, headroom, bars, caps, plans, landing_cost, now)
     return [n for n, _, _ in rows]
 
@@ -641,7 +642,8 @@ def _plan_note(
     """What `dynamic` plans, for the holds: the primary's room to its wall and the
     reset it is spent before, the share of the fleet's turns that room covers at the
     measured rate, and the partner kept warm (a turn every ``cache_ttl_seconds`` less
-    one ``alternation_chunk_seconds``)."""
+    one ``alternation_chunk_seconds``), from when the primary's hand-off comes within two
+    TTLs when it is further off (`primary_warm_turn` holds the turn until then)."""
     if not rows:
         return "nothing expiring; no account has 7d room it can spend now"
     n, room, reset = rows[0]
@@ -653,6 +655,9 @@ def _plan_note(
         note += f", ~{min(room / (rate * (reset - now)), 1.0) * 100:.0f}% of turns"
     if warming:
         note += f"; warming #{warming} every {_warming_interval(settings) / 60:g} min"
+        opens = now + _handoff_s((rate, rows), n, now) - 2 * settings.cache_ttl_seconds
+        if opens > now:
+            note += f" from {_hhmm_z(opens, now)}"
     return note
 
 
@@ -895,16 +900,25 @@ def primary_warm_turn(
     now: float,
     handoff_s: float | None = None,
 ) -> tuple[str | None, list[str]]:
-    """``(pair, admitted)`` for an active that is the primary (T3400); the tick and the "Next
-    best" panel both call it. ``rotation`` is `_rotation_order`'s, ``floor_headroom`` and
-    ``models`` its axis. The partners are those the tick admits: the percent step's room cut
+    """``(pair, admitted)`` for an active that is the primary (T3400); the tick calls it (the
+    "Next best" panel names the primary through `dynamic_expiring_walk` and does not read
+    the warm turn). ``rotation`` is `_rotation_order`'s, ``floor_headroom`` and ``models`` its
+    axis. The partners are those the tick admits: the percent step's room cut
     (`_step_admissible`), or with the step off the landing floor. ``pair`` is the one partner
     kept warm: the warm one with the latest `last_active_at`, else the top of the rotation.
-    ``admitted`` is empty while its turn is not due (a cold one, or not warm within
-    `_warming_interval`: the primary holds), else the pair then the other partners in
-    rotation order, which are fallbacks for a pair that cannot be landed on. ``handoff_s``
-    (T3733), the seconds until the primary hands off, past two cache TTLs holds the primary
-    too: no turn is worth its cache rewrite that far ahead. None (unknown) holds nothing."""
+    ``admitted`` is empty while its turn is not due (not warm within `_warming_interval`: the
+    primary holds), else the pair then the other partners in rotation order, which are
+    fallbacks for a pair that cannot be landed on. A cold pair is due at once.
+
+    ``handoff_s`` (T3733) is the seconds until the primary hands off, as `_handoff_s` predicts
+    it: from the 7d reset and the 7d room at the fleet's rate only. Past two cache TTLs no
+    turn is due, cold pair or not, since a turn that far ahead pays its cache rewrite for a
+    cache that lapses again before the hand-off; the primary holds and the first turn is
+    taken once the horizon opens, on a partner that has gone cold meanwhile. The trade: a
+    5h wall, a ``--model`` window wall or a pin 429 wall before that hand-off lands on a
+    partner that may be cold, accepted because the 5h reading is not predictable here and
+    such a landing's cost is bounded by the walled escape (`cold_switch_cost_pct`). None
+    (unknown: the active is not the primary) holds nothing."""
     cold = {n for n in rotation if not _is_warm(n, last_active_at, now, settings.cache_ttl_seconds)}
 
     def cold_cost(n: str) -> float:

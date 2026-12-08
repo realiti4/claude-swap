@@ -18741,7 +18741,8 @@ class TestThePrimaryIsSpentToItsWall:
         """Active 1 resets first, in 26 h, with 19 points to 99%: 190 points over 57.1 h
         of mean elapsed time is 3.3 pts/h, so 19 points cover about 22% of the turns
         until the reset. 2 is the partner kept warm, a turn every 50 minutes (the TTL
-        3600 s less the 600 s chunk)."""
+        3600 s less the 600 s chunk), but only once the hand-off is within two TTLs: 19
+        points at 3.3 pts/h hand off in 5.7 h, so the turn opens 3.7 h from now, 17:29Z."""
         h = _xw_harness(temp_home)
         _xw_stamp(h, **{"2": 120.0})
         fleet = {
@@ -18754,7 +18755,7 @@ class TestThePrimaryIsSpentToItsWall:
         assert _xw_hold(h).reason == "below-threshold"
         assert _xw_hold(h).detail == (
             "active account is healthy (20% headroom, not about to wall); "
-            "#1: 19 pts to 99% by Tue 15:46Z, ~22% of turns; warming #2 every 50 min"
+            "#1: 19 pts to 99% by Tue 15:46Z, ~22% of turns; warming #2 every 50 min from 17:29Z"
         )
 
     @pytest.mark.parametrize("how", ["weekly-cap", "disabled"])
@@ -18936,11 +18937,11 @@ class TestThePrimaryIsSpentToItsWall:
         assert _xw_hold(h).detail.endswith("warming #3 every 50 min")
 
     def test_a_partner_at_97_leaves_for_the_primary_at_98_and_it_holds_there(self, temp_home):
-        h = _xw_harness(temp_home)
+        h = _xw_harness(temp_home, switch_cost_pct=0.0)  # the knob has its own tests
         _xw_stamp(h, **{"3": 120.0})  # the third account is warm: no turn is due on it later
         usage = {
             "1": _xw(h, 97.0, 10.0, 6 * _D),  # headroom 3: its line
-            "2": _xw(h, 10.0, 97.5, 4 * _H),  # headroom 2.5: the primary, under the 3-point cut
+            "2": _xw(h, 10.0, 98.0, 4 * _H),  # headroom 2: the primary, under the 3-point cut
             "3": _xw(h, 10.0, 10.0, 5 * _D),
             "4": _xw(h, 100.0, 100.0, 6.9 * _D),
         }
@@ -18991,6 +18992,7 @@ class TestThePrimaryIsSpentToItsWall:
         h = _xw_harness(temp_home, cache_ttl_seconds=600.0, alternation_chunk_seconds=600.0)
         _xw_stamp(h, **{"2": 100.0, "3": 100.0})
         usage = self._primary_active(h, {"2": (20.0, 5 * _D), "3": (25.0, 5.5 * _D)})
+        usage["1"] = _xw(h, 10.0, 40.0, 0.3 * _H)  # inside two 600 s TTLs of its reset
         assert _xw_tick(h, usage) is TickOutcome.NO_ACTION
         assert h.active_number() == 1
         assert _xw_hold(h).detail.endswith("warming #2 every 10 min")
@@ -19092,10 +19094,10 @@ def test_the_plan_says_when_no_account_has_room_to_spend():
 def test_a_reset_a_day_or_more_out_names_its_weekday():
     now = 1_000_000.0  # Mon 1970-01-12 13:46:40Z
     # 62 points over 36 h mean elapsed is 1.7 pts/h: 2's 69 points to 99% cover a third
-    # of the 120 h to its reset.
+    # of the 120 h to its reset, and hand off in 40 h: the warm turn opens 38 h from now.
     usage = _xw_unit(now, **{"1": (32.0, 6 * _D), "2": (30.0, 5 * _D)})
     assert _xw_note(usage, {"1": 0.0, "2": 70.0}, now, "1") == (
-        "#2: 69 pts to 99% by Sat 13:46Z, ~33% of turns; warming #1 every 50 min"
+        "#2: 69 pts to 99% by Sat 13:46Z, ~33% of turns; warming #1 every 50 min from Wed 03:50Z"
     )
 
 
@@ -19141,8 +19143,10 @@ def _sc_walk(usage: dict, headroom: dict, plans: dict | None = None, **settings)
 
 
 class TestTheSwitchCostIsPricedInTheWalk:
-    """T3733: a real switch rewrites the cache (~7.5 M tokens, about one Ultra 7d point,
-    `switchCostPct`), so a candidate is the primary only when its room exceeds that."""
+    """T3733: a real switch (a change of primary) rewrites the cache: measured on lmd42,
+    2026-11-09..12-08, ~7.5 M input-equivalent tokens a switch (6.1 M when the target was
+    touched in the hour before, 9.4 M cold) against ~7.7 M per 7d Ultra point, so about one
+    point (`switchCostPct`). A candidate is the primary only when its room exceeds that."""
 
     NOW = 1_000_000.0
 
@@ -19221,7 +19225,7 @@ def test_the_handoff_is_the_sooner_of_the_primarys_reset_and_its_room_at_the_fle
     assert _handoff_s(walk, current, 1000.0) == expect
 
 
-def test_the_tick_warms_a_partner_only_once_the_primary_is_within_two_ttls_of_handing_off(
+def test_the_tick_takes_the_cold_first_turn_once_the_primary_is_within_two_ttls_of_handing_off(
     temp_home,
 ):
     """From the stamp the engine itself wrote leaving 2 for the primary: while the primary
