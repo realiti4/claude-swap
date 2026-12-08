@@ -13409,8 +13409,6 @@ class TestAPinKeepsItsIdsOutOfSlotBackups:
         self, temp_home, mock_claude_config, sample_sequence_data
     ):
         sw = self._host(sample_sequence_data)
-        sw._write_account_config("12", "c@example.com", json.dumps(
-            {"oauthAccount": {"emailAddress": "c@example.com", "accountUuid": "u-c"}}))
         slot1 = sw._read_account_credentials("1", "test@example.com")
         self._stamp_live(sw, self._blob("b", self.PIN))
         with _patch("claude_swap.oauth.fetch_oauth_profile", return_value={
@@ -13460,7 +13458,7 @@ class TestAPinKeepsItsIdsOutOfSlotBackups:
                                   "organizationUuid": "", "added": "2024-01-01T00:00:00Z"}
         data["sequence"] = [1, 11, 12]
         sw._write_json(sw.sequence_file, data)
-        sw._write_account_credentials("11", "b@example.com", self._blob("b", {}))
+        sw._write_account_credentials("11", "b@example.com", self._blob("old", {}))
         sw._write_account_credentials("12", "c@example.com", self._blob("c", {}))
         sw._write_account_config("12", "c@example.com", json.dumps(
             {"oauthAccount": {"emailAddress": "c@example.com", "accountUuid": "u-c"}}))
@@ -13472,6 +13470,8 @@ class TestAPinKeepsItsIdsOutOfSlotBackups:
                 "uuid": "u-b", "email": "b@example.com", "organizationUuid": ""}):
             sw.switch_to("12")
         assert "rt-c" in sw._read_active_credentials().value, "premise: switched"
-        assert "rt-b" in sw._read_account_credentials("11", "b@example.com")
+        backed_up = sw._read_account_credentials("11", "b@example.com")
+        assert "rt-b" in backed_up and "rt-old" not in backed_up
+        assert self._ids(backed_up) == {}
         assert sw._read_account_credentials("1", "test@example.com") == slot1, (
             "DEFECT: a listed account's login stamped with the pin landed in slot 1")
