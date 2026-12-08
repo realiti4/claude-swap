@@ -995,7 +995,7 @@ class CredentialStore:
             return False  # best-effort; a down Keychain can't be cleaned now
         return True
 
-    def _write_credentials(self, credentials: str, *, keep_ids: bool = False) -> None:
+    def _write_credentials(self, credentials: str) -> None:
         """Write Claude Code's active credential, enforcing a single auth axis.
 
         Detects the kind from the payload (raw ``sk-ant-…`` key vs OAuth JSON) and
@@ -1015,7 +1015,7 @@ class CredentialStore:
         if looks_like_api_key(credentials):
             self._write_managed_credentials(credentials.strip())
         else:
-            self._write_oauth_credentials(credentials, keep_ids=keep_ids)
+            self._write_oauth_credentials(credentials)
             self._clear_managed_key()
 
     def _write_managed_credentials(self, api_key: str) -> None:
@@ -1159,7 +1159,7 @@ class CredentialStore:
         except OSError as e:
             self._host._logger.warning(f"Failed to remove credentials file: {e}")
 
-    def _write_oauth_credentials(self, credentials: str, *, keep_ids: bool = False) -> None:
+    def _write_oauth_credentials(self, credentials: str) -> None:
         """Write Claude Code's active OAuth credentials.
 
         macOS writes the Keychain when usable (recording backend ``"keychain"``). On
@@ -1191,8 +1191,7 @@ class CredentialStore:
         Raises:
             CredentialWriteError: If writing credentials fails.
         """
-        if not keep_ids:
-            credentials = without_identity_ids(credentials)
+        credentials = without_identity_ids(credentials)
         keychain_usable = self._use_keychain()
         default_store = keychain_usable and _active_store_is_the_default_secure_store()
         # The Keychain answers and the file is where this profile's write

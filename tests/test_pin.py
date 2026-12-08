@@ -13363,32 +13363,26 @@ class TestAPinKeepsTheTierItsAccountHas:
         assert self._tier(stored) == self.ENT
 
 
-class TestAPinKeepsOneIdentityAcrossLiveAndBackupWrites:
-    """Under a serving pin Claude Code stamps the PINNED ids on the live login
-    and reads them before `oauthAccount`. A cswap write that drops them, or
-    lets another login's land, changes the identity every session sees; a
-    backup that keeps them names the wrong account for its slot."""
+class TestAPinKeepsItsIdsOutOfSlotBackups:
+    """Under a serving pin Claude Code stamps the PINNED ids on whatever login
+    is live. A slot backup that keeps them names the wrong account for its
+    slot, and the next switch reads them as that slot's owner."""
 
-    PIN = {"accountUuid": "u-pin", "organizationUuid": "org-pin"}
-    FORGED = {"accountUuid": "u-forged", "organizationUuid": "org-forged"}
+    PIN = {"accountUuid": "test-uuid-1234", "organizationUuid": "org-pin"}
+    OWN = {"accountUuid": "u-own", "organizationUuid": "o-own"}
 
     @staticmethod
     def _blob(tag, ids):
-        import json as _json
-
-        return _json.dumps({"claudeAiOauth": {
+        return json.dumps({"claudeAiOauth": {
             "accessToken": f"sk-{tag}", "refreshToken": f"rt-{tag}",
             "expiresAt": 99_999_999_999_999, **ids}})
 
     @staticmethod
     def _ids(blob):
-        import json as _json
-
-        login = _json.loads(blob)["claudeAiOauth"]
+        login = json.loads(blob)["claudeAiOauth"]
         return {k: login[k] for k in ("accountUuid", "organizationUuid") if k in login}
 
     def _host(self, sample_sequence_data, pinned=True):
-        import json as _json
         from claude_swap import settings as _s
         from claude_swap.switcher import ClaudeAccountSwitcher
 
@@ -13401,51 +13395,83 @@ class TestAPinKeepsOneIdentityAcrossLiveAndBackupWrites:
         sw._setup_directories()
         sw._write_json(sw.sequence_file, sample_sequence_data)
         if pinned:
-            sp = _s.settings_path(sw.backup_dir)
-            sp.write_text(_json.dumps({"remoteControl": {
+            _s.settings_path(sw.backup_dir).write_text(json.dumps({"remoteControl": {
                 "pinnedEmail": "test@example.com", "pinnedOrganizationUuid": ""}}))
-        # CC's own stamp: the store write that bypasses the strip.
-        sw._store._write_credentials(self._blob("live", self.PIN), keep_ids=True)
+        sw._write_account_credentials("1", "test@example.com", self._blob("s1", {}))
         return sw
 
-    def test_a_live_write_keeps_the_ids_the_live_login_carries(
+    def _stamp_live(self, sw, blob):
+        """CC's own write: the live login with ids, past cswap's strip."""
+        with _patch("claude_swap.credentials.without_identity_ids", side_effect=lambda c: c):
+            sw._store._write_credentials(blob)
+
+    def test_an_added_login_under_the_pin_leaves_slot_1_and_the_live_login_alone(
         self, temp_home, mock_claude_config, sample_sequence_data
     ):
         sw = self._host(sample_sequence_data)
-        assert self._ids(sw._read_active_credentials().value) == self.PIN, "premise"
-        sw._write_credentials(self._blob("next", self.FORGED))
-        live = sw._read_active_credentials().value
-        assert self._ids(live) == self.PIN, (
-            "DEFECT: a live write under a pin dropped or replaced the pinned "
-            "ids every running session reads")
-        assert '"rt-next"' in live
+        sw._write_account_config("12", "c@example.com", json.dumps(
+            {"oauthAccount": {"emailAddress": "c@example.com", "accountUuid": "u-c"}}))
+        slot1 = sw._read_account_credentials("1", "test@example.com")
+        self._stamp_live(sw, self._blob("b", self.PIN))
+        with _patch("claude_swap.oauth.fetch_oauth_profile", return_value={
+                "uuid": "u-b", "email": "b@example.com", "organizationUuid": "o-b"}):
+            sw.add_account(slot=11)
+        assert self._ids(sw._read_account_credentials("11", "b@example.com")) == {}, (
+            "DEFECT: the pin's stamped ids went into another account's backup")
+        assert sw._read_account_credentials("1", "test@example.com") == slot1
+        assert self._ids(sw._read_active_credentials().value) == self.PIN
+        assert json.loads(mock_claude_config.read_text())["oauthAccount"][
+            "accountUuid"] == "test-uuid-1234"
 
-    def test_a_live_write_with_no_pin_still_strips_the_ids(
+    def test_a_slots_own_ids_survive_a_backup_write_under_the_pin(
+        self, temp_home, mock_claude_config, sample_sequence_data
+    ):
+        sw = self._host(sample_sequence_data)
+        sw._write_account_credentials("1", "test@example.com", self._blob("s1", self.OWN))
+        assert self._ids(sw._read_account_credentials("1", "test@example.com")) == self.OWN
+
+    def test_the_pinned_ids_are_dropped_from_a_backup_write_under_the_pin(
+        self, temp_home, mock_claude_config, sample_sequence_data
+    ):
+        sw = self._host(sample_sequence_data)
+        sw._write_account_credentials("1", "test@example.com", self._blob("s1", self.PIN))
+        assert self._ids(sw._read_account_credentials("1", "test@example.com")) == {}
+
+    def test_with_no_pin_backup_and_live_writes_are_unchanged(
         self, temp_home, mock_claude_config, sample_sequence_data
     ):
         sw = self._host(sample_sequence_data, pinned=False)
-        sw._write_credentials(self._blob("next", self.FORGED))
+        sw._write_account_credentials("1", "test@example.com", self._blob("s1", self.PIN))
+        assert self._ids(sw._read_account_credentials("1", "test@example.com")) == self.PIN
+        sw._write_credentials(self._blob("next", self.PIN))
         assert self._ids(sw._read_active_credentials().value) == {}
 
-    def test_a_login_added_under_the_pin_keeps_the_pins_ids_out_of_its_slot(
+    def test_a_relogin_of_a_listed_account_stamped_with_the_pin_never_lands_in_slot_1(
         self, temp_home, mock_claude_config, sample_sequence_data
     ):
-        """`cswap add` after a /login under the pin: the live bytes carry the
-        pin's ids, and the new slot's backup gets none of them."""
+        """No `cswap add`: /login of an account already on the list leaves its
+        live login stamped with the pinned ids. Whatever then attributes it
+        writes only its own slot, never the pinned one."""
         sw = self._host(sample_sequence_data)
-        live_before = sw._read_active_credentials().value
+        data = sw._get_sequence_data()
+        data["accounts"]["11"] = {"email": "b@example.com", "uuid": "u-b",
+                                  "organizationUuid": "", "added": "2024-01-01T00:00:00Z"}
+        data["accounts"]["12"] = {"email": "c@example.com", "uuid": "u-c",
+                                  "organizationUuid": "", "added": "2024-01-01T00:00:00Z"}
+        data["sequence"] = [1, 11, 12]
+        sw._write_json(sw.sequence_file, data)
+        sw._write_account_credentials("11", "b@example.com", self._blob("b", {}))
+        sw._write_account_credentials("12", "c@example.com", self._blob("c", {}))
+        sw._write_account_config("12", "c@example.com", json.dumps(
+            {"oauthAccount": {"emailAddress": "c@example.com", "accountUuid": "u-c"}}))
+        slot1 = sw._read_account_credentials("1", "test@example.com")
+        self._stamp_live(sw, self._blob("b", self.PIN))
+        mock_claude_config.write_text(json.dumps({"oauthAccount": {
+            "emailAddress": "b@example.com", "accountUuid": "u-b"}}))
         with _patch("claude_swap.oauth.fetch_oauth_profile", return_value={
-                "uuid": "u-2", "email": "b@example.com", "organizationUuid": "o-2"}):
-            sw.add_account()
-        assert "2" in sw._get_sequence_data()["accounts"], "premise: slot 2 created"
-        assert self._ids(sw._read_account_credentials("2", "b@example.com")) == {}, (
-            "DEFECT: the pin's stamped ids went into another account's backup")
-        assert self._ids(live_before) == self.PIN
-
-    @pytest.mark.parametrize("pinned, kept", [(True, {}), (False, PIN)])
-    def test_a_backup_write_strips_ids_under_the_pin_only(
-        self, temp_home, mock_claude_config, sample_sequence_data, pinned, kept
-    ):
-        sw = self._host(sample_sequence_data, pinned=pinned)
-        sw._write_account_credentials("1", "test@example.com", self._blob("a", self.PIN))
-        assert self._ids(sw._read_account_credentials("1", "test@example.com")) == kept
+                "uuid": "u-b", "email": "b@example.com", "organizationUuid": ""}):
+            sw.switch_to("12")
+        assert "rt-c" in sw._read_active_credentials().value, "premise: switched"
+        assert "rt-b" in sw._read_account_credentials("11", "b@example.com")
+        assert sw._read_account_credentials("1", "test@example.com") == slot1, (
+            "DEFECT: a listed account's login stamped with the pin landed in slot 1")
