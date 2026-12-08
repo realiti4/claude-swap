@@ -918,12 +918,12 @@ class TestActiveSlotFromLogin:
         assert "rt-new" in stored
         assert (stamped in stored) is kept
 
-    def test_an_added_login_has_the_pinned_ids_stripped_from_live_at_most_once(
+    def test_an_added_logins_pinned_ids_are_left_in_the_live_store_by_later_passes(
         self, temp_home, sample_sequence_data, caplog,
     ):
         """`cswap add` leaves the live store as Claude Code wrote it. Passes
-        that observe the login afterwards strip the pinned ids it carries at
-        most once, however often Claude Code stamps them again."""
+        that observe the login afterwards write nothing to it (no strip, no
+        line, mtime kept), however often Claude Code stamps the ids again."""
         who = {"emailAddress": "new@example.com", "accountUuid": "uuid-new",
                "organizationUuid": ""}
         stamped = self._login("rt-new", "uuid-1")
@@ -934,11 +934,69 @@ class TestActiveSlotFromLogin:
         ), caplog.at_level("INFO"):
             s.add_account()
             assert s._read_credentials() == stamped
+            path = get_credentials_path()
             for _ in range(3):
                 self._write_live(s, stamped)
+                os.utime(path, (1_000, 1_000))
                 s._resync_rotated_backup("3", "new@example.com", "", stamped)
                 s._build_accounts_info()
-        assert caplog.text.count("stripped the stamped ids") <= 1
+        assert caplog.text.count("stripped the stamped ids") == 0
+        assert s._read_credentials() == stamped
+        assert path.stat().st_mtime == 1_000
+
+    def _stamped_and_listed(self, s, bare):
+        """Claude Code's re-stamp of ``bare`` (slot 1's pinned ids) in the live
+        store, its fingerprint already on the stripped list."""
+        stamped = json.dumps({"claudeAiOauth": {
+            **json.loads(bare)["claudeAiOauth"], "accountUuid": "uuid-1"}})
+        s._store._stripped_ids_marker().write_text(oauth.credential_fingerprint(bare))
+        self._write_live(s, stamped)
+        return stamped
+
+    def test_a_listed_logins_restamped_ids_do_not_hide_a_server_401_refresh(
+        self, temp_home, sample_sequence_data,
+    ):
+        """The collector holds the login without the ids and the live store
+        holds Claude Code's re-stamp of it: they are the same login, so a 401
+        on a locally valid token is refreshed, not read as rotated by someone
+        else and served again."""
+        bare = self._login("rt-1")
+        s = self._switcher(sample_sequence_data, bare, backups={"1": bare})
+        self._stamped_and_listed(s, bare)
+        with patch(
+            "claude_swap.oauth.try_fetch_usage_for_account",
+            return_value=oauth.UsageOutcome(None, error="http-401"),
+        ), patch(
+            "claude_swap.oauth.try_refresh_oauth_credentials",
+            return_value=oauth.RefreshOutcome(self._login("rt-1-renewed"), None),
+        ) as refresh:
+            s._fetch_active_usage("1", self._EMAILS["1"], bare)
+        assert refresh.call_count == 1
+
+    def test_a_listed_login_no_backup_holds_is_stashed_before_it_is_replaced(
+        self, temp_home, sample_sequence_data,
+    ):
+        """The ids Claude Code re-stamped on a listed login are not what names
+        its owner: with no backup holding it, it is stashed before the write."""
+        s, bare = self._idless_renewed_login(sample_sequence_data, 9_999_999_999_000)
+        stamped = self._stamped_and_listed(s, bare)
+        with self._usage_ok_posts_fail():
+            s._fetch_active_usage("1", self._EMAILS["1"], bare)
+        assert ("unowned-live-login", "1", stamped) in self._stash_rows(s)
+
+    def test_a_fingerprint_stripped_twice_logs_both_strips(
+        self, temp_home, sample_sequence_data, caplog,
+    ):
+        """A strip that is repeated (the list forgot the login) is a second
+        live write and a second line."""
+        live = self._login("rt-a", "uuid-1")
+        s = self._switcher(sample_sequence_data, live)
+        with caplog.at_level("INFO"):
+            for _ in range(2):
+                self._write_live(s, live)
+                s._build_accounts_info()
+                s._store._stripped_ids_marker().unlink()
+        assert caplog.text.count("stripped the stamped ids") == 2
 
     def _idless_renewed_login(self, sample_sequence_data, slot_1_expires_at):
         """Slot 2's renewed login with no ids, held by no backup, under a
