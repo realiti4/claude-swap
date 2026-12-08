@@ -74,6 +74,10 @@ Opt-in, and it spends quota: each warm request is one minimal Haiku prompt (`cla
 
 Runs safely alongside Claude Code: switches take the same credential locks Claude Code uses, so a swap never collides with a token refresh.
 
+On some accounts, Claude Code 2.1.333 and newer stop an already-open interactive session when the login changes under it, with "This session belongs to another account". Work in that session stops until you answer, so it does not carry on unattended across an automatic switch. New sessions and `claude -p` runs are not asked.
+
+From Claude Code 2.1.337 you can turn the dialog off: set `CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1` in your shell, or in the `env` block of `~/.claude/settings.json`. A project's `.claude/settings.json` cannot set it. The dialog's "Continue, and don't ask again for …" choice does the same for one pair of accounts, in one direction.
+
 ## Cron and systemd timers
 
 For cron/systemd timers, `--once` reports the outcome in its exit code (`0` switched, `1` error, `2` nothing to do, `3` blocked — no viable target), and `--json` emits one JSON event per line:

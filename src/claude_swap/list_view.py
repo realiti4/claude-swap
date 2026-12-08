@@ -279,10 +279,13 @@ def account_header(
     disabled: bool,
     plan: dict | None,
     plan_age: str | None,
+    usable_in: str | None = None,
 ) -> Text:
     """`` 1  mujo  mujo@example.com  [Org]   ACTIVE   · Ultra``: the number
     dim, the alias bold in the accent, the email muted (bold when there is
-    no alias), the ACTIVE badge on the accent (``[ACTIVE]`` without colour)."""
+    no alias), the ACTIVE badge on the accent (``[ACTIVE]`` without colour).
+    ``usable_in`` (``cswap list --usable-first``) ends the line with
+    ``· usable in 40m`` for an account at its limit."""
     text = Text()
     text.append(f"{num:>3}  ", style="dim")
     if alias:
@@ -307,6 +310,8 @@ def account_header(
         text.append(subscription.plan_label(plan) or "", style=plan_style(plan, palette))
         if plan_age:
             text.append(f" ({plan_age})", style="dim")
+    if usable_in:
+        text.append(f"  · usable in {usable_in}", style=palette.muted)
     return text
 
 
