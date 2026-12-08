@@ -1643,7 +1643,10 @@ class CredentialStore:
         when the item's fresh locked read has both tokens empty and the file is
         the backup's lineage with a complete unexpired pair and ``barred(fp)``
         (the engine's quarantine, a host lookup the store may not reach) is
-        false. No POST, no item created, the file only has its mtime stamped.
+        false. An item that is an older generation of the file's own login
+        (same lineage, smaller ``expiresAt``) is re-seated the same way: Claude
+        Code refreshed into the file only and would blank the item on the
+        spent token. No POST, no item created, the file only has its mtime stamped.
 
         Once per slot and generation across processes: the fingerprint is
         recorded in ``credentials_dir/.reseated-<slot>`` before the write (no
@@ -1670,9 +1673,17 @@ class CredentialStore:
                 return creds
         except (OSError, UnicodeDecodeError):
             pass
+        def _seatable_item(stored):
+            blank = _blank_item(stored)
+            if blank is not None:
+                return blank, "blank"
+            if stored and self._fresher_plaintext_login(stored, same_lineage_only=True):
+                return _credential_object(stored), "stale"
+            return None, ""
+
         try:
             if (
-                _blank_item(macos_keychain.get_password(*item)) is None
+                _seatable_item(macos_keychain.get_password(*item))[0] is None
                 or oauth.credential_fingerprint(
                     self._read_backup_uncached(account_num, email)
                 ) != fp
@@ -1684,7 +1695,7 @@ class CredentialStore:
                 claude_storage_write_lock(timeout=_STRIP_LOCK_TIMEOUT_S),
             ):
                 with macos_keychain.fresh_reads():
-                    blank = _blank_item(macos_keychain.get_password(*item))
+                    blank, kind = _seatable_item(macos_keychain.get_password(*item))
                 if blank is None or cred_file.read_text(encoding="utf-8") != text:
                     return creds
                 seated = json.dumps({**blank, "claudeAiOauth": login})
@@ -1704,7 +1715,7 @@ class CredentialStore:
             return creds
         self._log_detected_login(
             seated, slot=account_num, email=email,
-            outcome="re-seated the blank Keychain login from the plaintext file",
+            outcome=f"re-seated the {kind} Keychain login from the plaintext file",
         )
         return seated
 

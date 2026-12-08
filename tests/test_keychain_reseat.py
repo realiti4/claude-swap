@@ -325,3 +325,32 @@ def test_each_slot_keeps_its_own_record_of_the_generation_it_was_seated(
         s._build_accounts_info()
 
     assert json.loads(block_real_keychain.data[KEY]) == _blank(), "slot 1's generation seated twice"
+
+
+def _stale(expires=FUTURE_MS - 60_000, stamp=5_000):
+    """The spent generation the Keychain keeps when Claude Code rotated into the file only."""
+    item = _login(refresh="rt-spent", access="sk-spent", expires=expires)
+    item["claudeAiOauth"]["refreshTokenExpiresAt"] = stamp
+    item["mcpOAuth"] = {"srv": {"accessToken": "live"}}
+    return item
+
+
+@pytest.mark.parametrize(
+    ("item", "reseated"),
+    [
+        (_stale(), True),
+        (_stale(stamp=5_000 + credentials.LINEAGE_STAMP_JITTER_MS + 1), False),  # another login
+        (_stale(expires=FUTURE_MS), False),  # the same generation
+        (_stale(expires=FUTURE_MS + 1), False),  # a newer one
+    ],
+    ids=["older-generation", "different-lineage", "same-generation", "newer-generation"],
+)
+def test_a_stale_same_lineage_keychain_item_is_reseated_and_nothing_else_is(
+    temp_home: Path, block_real_keychain, no_refresh, item, reseated,
+):
+    s, _live = _mac(temp_home, block_real_keychain, item=item)
+
+    s._build_accounts_info()
+
+    assert json.loads(block_real_keychain.data[KEY]) == (_reseated(_login()) if reseated else item)
+    no_refresh.assert_not_called()
