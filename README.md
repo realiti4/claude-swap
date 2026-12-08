@@ -310,6 +310,8 @@ cswap menubar --uninstall-service   # stop it and remove the LaunchAgent
 cswap menubar --foreground          # run attached to this terminal, for debugging
 ```
 
+Prefer a desktop widget? See [docs/ubersicht.md](https://github.com/realiti4/claude-swap/blob/main/docs/ubersicht.md).
+
 `cswap upgrade` restarts a running menu bar when the build changed. The wrapper app in `/Applications`, file locations, environment handling and the Login Items switch are in [docs/menubar.md](https://github.com/realiti4/claude-swap/blob/main/docs/menubar.md).
 
 </details>
@@ -443,6 +445,7 @@ A claude.ai session key (`sk-ant-sid...`, the browser's `sessionKey` cookie) is 
 - [docs/desktop.md](https://github.com/realiti4/claude-swap/blob/main/docs/desktop.md) — how `cswap desktop` opens a Claude Desktop window per account on macOS and Windows: signing in, what the windows share, where the data is. Read it before relying on it; it is experimental.
 - [docs/json-output.md](https://github.com/realiti4/claude-swap/blob/main/docs/json-output.md) — every field in `--json` output, including the optional ones. Read it before writing a script against `cswap list --json` or `cswap auto --json`.
 - [docs/menubar.md](https://github.com/realiti4/claude-swap/blob/main/docs/menubar.md) — how the macOS menu bar runs under launchd: start at login, the wrapper app in `/Applications`, file locations, upgrades, the Login Items switch. Read it when the icon is missing or the service misbehaves.
+- [docs/ubersicht.md](https://github.com/realiti4/claude-swap/blob/main/docs/ubersicht.md) — a macOS desktop widget for [Übersicht](https://tracesof.net/uebersicht/) showing every account's usage, with click to switch. Read it to install the widget.
 
 `cswap --help` and `cswap <command> --help` document every flag.
 
