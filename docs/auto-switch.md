@@ -65,7 +65,7 @@ Runs safely alongside Claude Code: switches take the same credential locks Claud
 
 On some accounts, Claude Code 2.1.333 and newer stop an already-open interactive session when the login changes under it, with "This session belongs to another account". Work in that session stops until you answer, so it does not carry on unattended across an automatic switch. New sessions and `claude -p` runs are not asked.
 
-From Claude Code 2.1.337 you can turn the dialog off: set `CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1` in your shell, or in the `env` block of `~/.claude/settings.json`. A project's `.claude/settings.json` cannot set it. The dialog's "Continue, and don't ask again for …" choice does the same for one pair of accounts, in one direction.
+From Claude Code 2.1.337, `CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1` in the shell or in the `env` block of `~/.claude/settings.json` (or `$CLAUDE_CONFIG_DIR/settings.json`) turns the dialog off; a project's `.claude/settings.json` cannot set it. By default (`claude.disableAccountDialog = true`), cswap keeps `CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1` set in Claude Code's user `settings.json` on every switch and when auto-switch runs, while leaving an explicit value already written there alone until you change `claude.disableAccountDialog` explicitly. Run `cswap config set claude.disableAccountDialog false` to remove it and let Claude Code show the dialog (where "Continue, and don't ask again for …" allows one pair of accounts in one direction).
 
 ## Cron and systemd timers
 

@@ -19,6 +19,7 @@ from claude_swap.paths import (
     LEGACY_BACKUP_DIRNAME,
     get_backup_root,
     get_claude_config_home,
+    get_claude_settings_path,
     get_credentials_path,
     get_default_global_config_path,
     get_global_config_path,
@@ -49,6 +50,18 @@ class TestGetClaudeConfigHome:
         custom = tmp_path / "custom-claude"
         monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(custom))
         assert get_claude_config_home() == custom
+
+
+class TestGetClaudeSettingsPath:
+    def test_default_is_settings_json_in_dot_claude(self, isolated_home: Path):
+        assert get_claude_settings_path() == isolated_home / ".claude" / "settings.json"
+
+    def test_respects_claude_config_dir(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        custom = tmp_path / "custom-claude"
+        monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(custom))
+        assert get_claude_settings_path() == custom / "settings.json"
 
 
 class TestGetGlobalConfigPath:

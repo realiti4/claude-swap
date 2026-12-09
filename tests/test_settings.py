@@ -14,9 +14,11 @@ import pytest
 
 from claude_swap.exceptions import ConfigError
 from claude_swap.settings import (
+    CLAUDE_DISABLE_ACCOUNT_DIALOG_ENV,
     SETTING_SPECS,
     atomic_write_json,
     AutoSwitchSettings,
+    ClaudeSettings,
     RunSettings,
     UiSettings,
     UnrecognizedKey,
@@ -24,7 +26,9 @@ from claude_swap.settings import (
     UsageSettings,
     _read_raw,
     effective_settings,
+    explicit_disable_account_dialog,
     explicit_share_history,
+    load_claude_settings,
     load_run_settings,
     load_settings,
     load_ui_settings,
@@ -36,6 +40,7 @@ from claude_swap.settings import (
     set_setting,
     settings_path,
     settings_write_path,
+    sync_claude_account_dialog,
     unrecognized_keys,
     unset_setting,
 )
@@ -326,6 +331,9 @@ class TestSettingSpecs:
         assert by_section["autoswitch"] == {
             f.name for f in AutoSwitchSettings.__dataclass_fields__.values()
         }
+        assert by_section["claude"] == {
+            f.name for f in ClaudeSettings.__dataclass_fields__.values()
+        }
         assert by_section["ui"] == {
             f.name for f in UiSettings.__dataclass_fields__.values()
         }
@@ -342,6 +350,7 @@ class TestSettingSpecs:
     def test_defaults_match_dataclass(self):
         sources = {
             "autoswitch": AutoSwitchSettings(),
+            "claude": ClaudeSettings(),
             "ui": UiSettings(),
             "run": RunSettings(),
             "updates": UpdateSettings(),
@@ -874,3 +883,172 @@ class TestLocalOverlay:
         with pytest.raises(ConfigError, match="not valid JSON"):
             set_setting(tmp_path, "autoswitch.cooldownSeconds", "600")
         assert _local(tmp_path).read_text() == "{not json"
+
+
+class TestClaudeSettings:
+    def test_defaults_to_disable_account_dialog_true(self, tmp_path: Path):
+        assert load_claude_settings(tmp_path) == ClaudeSettings(disable_account_dialog=True)
+        assert explicit_disable_account_dialog(tmp_path) is None
+
+    def test_loads_explicit_false(self, tmp_path: Path):
+        set_setting(tmp_path, "claude.disableAccountDialog", "false")
+        assert load_claude_settings(tmp_path) == ClaudeSettings(disable_account_dialog=False)
+        assert explicit_disable_account_dialog(tmp_path) is False
+
+    def test_non_bool_warns_and_uses_default(self, tmp_path: Path, caplog):
+        settings_path(tmp_path).write_text(
+            json.dumps({"claude": {"disableAccountDialog": "nope"}})
+        )
+        with caplog.at_level(logging.WARNING, logger="claude-swap"):
+            loaded = load_claude_settings(tmp_path)
+        assert loaded == ClaudeSettings(disable_account_dialog=True)
+        assert "claude.disableAccountDialog" in caplog.text
+
+
+class TestSyncClaudeAccountDialog:
+    def test_creates_settings_json_when_missing_and_enabled(self, tmp_path: Path):
+        backup = tmp_path / "backup"
+        backup.mkdir()
+        claude_settings = tmp_path / "claude" / "settings.json"
+        assert sync_claude_account_dialog(backup, settings_file=claude_settings) is True
+        data = json.loads(claude_settings.read_text(encoding="utf-8"))
+        assert data == {"env": {CLAUDE_DISABLE_ACCOUNT_DIALOG_ENV: "1"}}
+
+    def test_preserves_other_keys_and_env_entries(self, tmp_path: Path):
+        backup = tmp_path / "backup"
+        backup.mkdir()
+        claude_settings = tmp_path / "claude" / "settings.json"
+        claude_settings.parent.mkdir()
+        claude_settings.write_text(
+            json.dumps({"model": "opus", "env": {"FOO": "bar"}}),
+            encoding="utf-8",
+        )
+        assert sync_claude_account_dialog(backup, settings_file=claude_settings) is True
+        data = json.loads(claude_settings.read_text(encoding="utf-8"))
+        assert data == {
+            "model": "opus",
+            "env": {"FOO": "bar", CLAUDE_DISABLE_ACCOUNT_DIALOG_ENV: "1"},
+        }
+
+    def test_noop_when_already_set_to_1(self, tmp_path: Path):
+        backup = tmp_path / "backup"
+        backup.mkdir()
+        claude_settings = tmp_path / "claude" / "settings.json"
+        claude_settings.parent.mkdir()
+        raw_text = json.dumps({"env": {CLAUDE_DISABLE_ACCOUNT_DIALOG_ENV: "1"}})
+        claude_settings.write_text(raw_text, encoding="utf-8")
+        assert sync_claude_account_dialog(backup, settings_file=claude_settings) is False
+        assert claude_settings.read_text(encoding="utf-8") == raw_text
+
+    def test_respects_explicit_zero_when_cswap_setting_is_default(self, tmp_path: Path):
+        backup = tmp_path / "backup"
+        backup.mkdir()
+        claude_settings = tmp_path / "claude" / "settings.json"
+        claude_settings.parent.mkdir()
+        claude_settings.write_text(
+            json.dumps({"env": {CLAUDE_DISABLE_ACCOUNT_DIALOG_ENV: "0"}}),
+            encoding="utf-8",
+        )
+        assert sync_claude_account_dialog(backup, settings_file=claude_settings) is False
+        data = json.loads(claude_settings.read_text(encoding="utf-8"))
+        assert data["env"][CLAUDE_DISABLE_ACCOUNT_DIALOG_ENV] == "0"
+
+    def test_explicit_true_overrides_existing_zero(self, tmp_path: Path):
+        backup = tmp_path / "backup"
+        backup.mkdir()
+        set_setting(backup, "claude.disableAccountDialog", "true")
+        claude_settings = tmp_path / "claude" / "settings.json"
+        claude_settings.parent.mkdir()
+        claude_settings.write_text(
+            json.dumps({"env": {CLAUDE_DISABLE_ACCOUNT_DIALOG_ENV: "0"}}),
+            encoding="utf-8",
+        )
+        assert sync_claude_account_dialog(backup, settings_file=claude_settings) is True
+        data = json.loads(claude_settings.read_text(encoding="utf-8"))
+        assert data["env"][CLAUDE_DISABLE_ACCOUNT_DIALOG_ENV] == "1"
+
+    def test_disabled_removes_truthy_entry_and_drops_empty_env(self, tmp_path: Path):
+        backup = tmp_path / "backup"
+        backup.mkdir()
+        set_setting(backup, "claude.disableAccountDialog", "false")
+        claude_settings = tmp_path / "claude" / "settings.json"
+        claude_settings.parent.mkdir()
+        claude_settings.write_text(
+            json.dumps({"model": "opus", "env": {CLAUDE_DISABLE_ACCOUNT_DIALOG_ENV: "1"}}),
+            encoding="utf-8",
+        )
+        assert sync_claude_account_dialog(backup, settings_file=claude_settings) is True
+        assert json.loads(claude_settings.read_text(encoding="utf-8")) == {"model": "opus"}
+
+    def test_disabled_keeps_other_env_entries(self, tmp_path: Path):
+        backup = tmp_path / "backup"
+        backup.mkdir()
+        set_setting(backup, "claude.disableAccountDialog", "false")
+        claude_settings = tmp_path / "claude" / "settings.json"
+        claude_settings.parent.mkdir()
+        claude_settings.write_text(
+            json.dumps({"env": {"FOO": "bar", CLAUDE_DISABLE_ACCOUNT_DIALOG_ENV: "1"}}),
+            encoding="utf-8",
+        )
+        assert sync_claude_account_dialog(backup, settings_file=claude_settings) is True
+        assert json.loads(claude_settings.read_text(encoding="utf-8")) == {"env": {"FOO": "bar"}}
+
+    def test_disabled_does_not_create_missing_file(self, tmp_path: Path):
+        backup = tmp_path / "backup"
+        backup.mkdir()
+        set_setting(backup, "claude.disableAccountDialog", "false")
+        claude_settings = tmp_path / "claude" / "settings.json"
+        assert sync_claude_account_dialog(backup, settings_file=claude_settings) is False
+        assert not claude_settings.exists()
+
+    def test_disabled_leaves_explicit_zero_alone(self, tmp_path: Path):
+        backup = tmp_path / "backup"
+        backup.mkdir()
+        set_setting(backup, "claude.disableAccountDialog", "false")
+        claude_settings = tmp_path / "claude" / "settings.json"
+        claude_settings.parent.mkdir()
+        claude_settings.write_text(
+            json.dumps({"env": {CLAUDE_DISABLE_ACCOUNT_DIALOG_ENV: "0"}}),
+            encoding="utf-8",
+        )
+        assert sync_claude_account_dialog(backup, settings_file=claude_settings) is False
+        data = json.loads(claude_settings.read_text(encoding="utf-8"))
+        assert data["env"][CLAUDE_DISABLE_ACCOUNT_DIALOG_ENV] == "0"
+
+    @pytest.mark.parametrize(
+        "body",
+        ["{not json", '["list"]', '{"env": "not-an-object"}'],
+        ids=["corrupt-json", "non-object", "non-object-env"],
+    )
+    def test_malformed_file_warns_and_is_not_overwritten(
+        self, tmp_path: Path, caplog, body: str
+    ):
+        backup = tmp_path / "backup"
+        backup.mkdir()
+        claude_settings = tmp_path / "claude" / "settings.json"
+        claude_settings.parent.mkdir()
+        claude_settings.write_text(body, encoding="utf-8")
+        with caplog.at_level(logging.WARNING, logger="claude-swap"):
+            assert sync_claude_account_dialog(backup, settings_file=claude_settings) is False
+        assert claude_settings.read_text(encoding="utf-8") == body
+        assert caplog.records
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX symlink and mode check")
+    def test_writes_through_symlink_and_preserves_mode(self, tmp_path: Path):
+        backup = tmp_path / "backup"
+        backup.mkdir()
+        real_target = tmp_path / "dotfiles" / "settings.json"
+        real_target.parent.mkdir()
+        real_target.write_text('{"model": "opus"}\n', encoding="utf-8")
+        os.chmod(real_target, 0o640)
+        claude_settings = tmp_path / "claude" / "settings.json"
+        claude_settings.parent.mkdir()
+        claude_settings.symlink_to(real_target)
+
+        assert sync_claude_account_dialog(backup, settings_file=claude_settings) is True
+        assert claude_settings.is_symlink()
+        assert json.loads(real_target.read_text(encoding="utf-8")) == {
+            "model": "opus",
+            "env": {CLAUDE_DISABLE_ACCOUNT_DIALOG_ENV: "1"},
+        }
+        assert stat.S_IMODE(real_target.stat().st_mode) == 0o640

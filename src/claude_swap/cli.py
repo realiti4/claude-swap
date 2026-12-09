@@ -19,6 +19,7 @@ from claude_swap.models import (
     ACCOUNT_THRESHOLD_MIN,
 )
 from claude_swap.printer import (
+    abbreviate_path,
     accent,
     bolded,
     dimmed,
@@ -1456,14 +1457,18 @@ def _config_command(argv: list[str]) -> None:
     loudly here instead of silently degrading at `cswap auto` time. `list`
     also names the keys a hand edit left in the file that nothing reads.
     """
+    from claude_swap.paths import get_claude_settings_path
     from claude_swap.settings import (
+        CLAUDE_DISABLE_ACCOUNT_DIALOG_ENV,
         SETTING_SPECS,
         effective_settings,
         format_setting_value,
+        load_claude_settings,
         load_usage_settings,
         set_setting,
         setting_spec,
         settings_write_path,
+        sync_claude_account_dialog,
         unrecognized_keys,
         unset_setting,
     )
@@ -1589,6 +1594,20 @@ Examples:
         elif action == "set":
             value = set_setting(root, args.key, args.value)
             print(f"{args.key} = {format_setting_value(value)}")
+            if args.key == "claude.disableAccountDialog":
+                if sync_claude_account_dialog(root):
+                    action_note = (
+                        f"set {CLAUDE_DISABLE_ACCOUNT_DIALOG_ENV}=1"
+                        if value
+                        else f"removed {CLAUDE_DISABLE_ACCOUNT_DIALOG_ENV}"
+                    )
+                    print(
+                        muted(
+                            f"Updated {abbreviate_path(str(get_claude_settings_path()))} "
+                            f"({action_note})"
+                        ),
+                        file=sys.stderr,
+                    )
             usage = load_usage_settings(root)
             if (
                 args.key.startswith("usage.")
@@ -1616,6 +1635,21 @@ Examples:
                     else f"default: {format_setting_value(spec.default)}"
                 )
                 print(f"{args.key} unset ({now})")
+                if args.key == "claude.disableAccountDialog":
+                    if sync_claude_account_dialog(root):
+                        enabled = load_claude_settings(root).disable_account_dialog
+                        action_note = (
+                            f"set {CLAUDE_DISABLE_ACCOUNT_DIALOG_ENV}=1"
+                            if enabled
+                            else f"removed {CLAUDE_DISABLE_ACCOUNT_DIALOG_ENV}"
+                        )
+                        print(
+                            muted(
+                                f"Updated {abbreviate_path(str(get_claude_settings_path()))} "
+                                f"({action_note})"
+                            ),
+                            file=sys.stderr,
+                        )
             else:
                 spec = setting_spec(args.key)
                 from_base = any(s for sp, _, s in effective_settings(root) if sp is spec)

@@ -2,7 +2,7 @@
 
 One versioned JSON file for user-tunable claude-swap preferences, written
 atomically with the backup dir's 0600/0700 modes. v1 carries the
-``autoswitch``, ``ui``, ``run``, ``updates`` and ``usage`` sections; other sections can
+``autoswitch``, ``claude``, ``ui``, ``run``, ``updates`` and ``usage`` sections; other sections can
 be added additively.
 Unknown keys (future fields, other tools' experiments) survive a round trip.
 
@@ -27,16 +27,22 @@ import json
 import logging
 import math
 import os
+import stat
 import sys
 from dataclasses import dataclass
 from pathlib import Path
 
 from claude_swap.exceptions import ConfigError
-from claude_swap.fsutil import atomic_write_text, publish_target
+from claude_swap.fsutil import (
+    atomic_write_text,
+    publish_target,
+    read_text_with_retry,
+)
 
 SETTINGS_SCHEMA_VERSION = 1
 SETTINGS_FILENAME = "settings.json"
 LOCAL_SETTINGS_FILENAME = "settings.local.json"
+CLAUDE_DISABLE_ACCOUNT_DIALOG_ENV = "CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG"
 AUTOSWITCH_STRATEGIES = (
     "best", "weekly-first", "consume-first", "priority-consume-first",
 )
@@ -144,8 +150,24 @@ class UsageSettings:
     request_log: bool = False
 
 
+@dataclass(frozen=True)
+class ClaudeSettings:
+    """Claude Code integration preferences (``claude`` section).
+
+    ``disable_account_dialog``: keep ``CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1``
+    in the ``env`` block of Claude Code's user ``settings.json``
+    (``<config_home>/settings.json``) so Claude Code 2.1.337+ does not stop
+    open sessions with "This session belongs to another account" when cswap
+    switches the active login. On by default; set to ``false`` to let Claude
+    Code ask (which also removes the entry cswap manages).
+    """
+
+    disable_account_dialog: bool = True
+
+
 _SECTION_DEFAULT_SOURCES = {
     "autoswitch": AutoSwitchSettings,
+    "claude": ClaudeSettings,
     "ui": UiSettings,
     "run": RunSettings,
     "updates": UpdateSettings,
@@ -221,6 +243,10 @@ SETTING_SPECS: dict[str, SettingSpec] = {
         SettingSpec(
             "autoswitch", "model", "model", "string",
             help="Also switch on these models' weekly limits (e.g. Fable, Fable,Opus, or all)",
+        ),
+        SettingSpec(
+            "claude", "disableAccountDialog", "disable_account_dialog", "bool",
+            help="Set CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1 in Claude Code's settings.json so open sessions continue across switches",
         ),
         SettingSpec(
             "ui", "theme", "theme", "choice", choices=("dark", "light", "auto"),
@@ -508,6 +534,164 @@ def load_settings(backup_root: Path) -> AutoSwitchSettings:
     return _clamped(settings)
 
 
+def load_claude_settings(backup_root: Path) -> ClaudeSettings:
+    """Load the claude section; missing/corrupt file or non-bool value → default."""
+    raw = _read_raw(settings_path(backup_root))
+    section = raw.get("claude")
+    default = ClaudeSettings()
+    if not isinstance(section, dict):
+        return default
+    value = section.get("disableAccountDialog", default.disable_account_dialog)
+    if not isinstance(value, bool):
+        _logger.warning(
+            "settings.json: claude.disableAccountDialog %r is not true or false; using %r",
+            value, default.disable_account_dialog,
+        )
+        return default
+    return ClaudeSettings(disable_account_dialog=value)
+
+
+def explicit_disable_account_dialog(backup_root: Path) -> bool | None:
+    """``claude.disableAccountDialog`` as the user set it; None when unset."""
+    section = _read_raw(settings_path(backup_root)).get("claude")
+    value = (
+        section.get("disableAccountDialog") if isinstance(section, dict) else None
+    )
+    return value if isinstance(value, bool) else None
+
+
+def _is_truthy_env(value: object) -> bool:
+    if isinstance(value, bool):
+        return value
+    return isinstance(value, str) and value.strip().lower() in ("1", "true", "yes")
+
+
+def sync_claude_account_dialog(
+    backup_root: Path,
+    *,
+    settings_file: Path | None = None,
+) -> bool:
+    """Sync ``CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG`` into Claude Code's ``settings.json``.
+
+    Claude Code 2.1.337+ reads ``CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1`` from
+    the shell or from the ``env`` block of ``<config_home>/settings.json`` to
+    skip the "This session belongs to another account" prompt when the active
+    login changes underneath an open session.
+
+    Behavior:
+    - When ``claude.disableAccountDialog`` is true (default): ensures
+      ``env.CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG`` is ``"1"``. If the key is
+      already present with another value (e.g. ``"0"``) and the user never
+      explicitly configured ``claude.disableAccountDialog`` in cswap, their
+      explicit Claude Code setting is left alone.
+    - When ``claude.disableAccountDialog`` is false: removes a truthy
+      ``CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG`` entry from ``env`` (and drops
+      ``env`` if it becomes empty), leaving an already-absent file untouched.
+
+    Best-effort: a malformed, non-object or unwritable ``settings.json`` logs
+    a warning and returns ``False`` instead of interrupting a switch. Returns
+    ``True`` when ``settings.json`` was written, ``False`` when no change was
+    needed or the file could not be updated.
+    """
+    if settings_file is not None:
+        target_path = settings_file
+    else:
+        from claude_swap.paths import get_claude_settings_path
+
+        target_path = get_claude_settings_path()
+    enabled = load_claude_settings(backup_root).disable_account_dialog
+    explicit = explicit_disable_account_dialog(backup_root)
+
+    try:
+        text = read_text_with_retry(target_path)
+    except FileNotFoundError:
+        if not enabled:
+            return False
+        raw: dict = {}
+    except (OSError, UnicodeDecodeError) as e:
+        _logger.warning(
+            "Could not read %s to update %s: %s",
+            target_path, CLAUDE_DISABLE_ACCOUNT_DIALOG_ENV, e,
+        )
+        return False
+    else:
+        try:
+            parsed = json.loads(text.strip() or "{}")
+        except json.JSONDecodeError as e:
+            _logger.warning(
+                "Could not parse %s to update %s: %s",
+                target_path, CLAUDE_DISABLE_ACCOUNT_DIALOG_ENV, e,
+            )
+            return False
+        if not isinstance(parsed, dict):
+            _logger.warning(
+                "%s is not a JSON object; skipping %s update",
+                target_path, CLAUDE_DISABLE_ACCOUNT_DIALOG_ENV,
+            )
+            return False
+        raw = parsed
+
+    env = raw.get("env")
+    if env is not None and not isinstance(env, dict):
+        _logger.warning(
+            "%s has a non-object 'env' entry; skipping %s update",
+            target_path, CLAUDE_DISABLE_ACCOUNT_DIALOG_ENV,
+        )
+        return False
+
+    if enabled:
+        current = (
+            env.get(CLAUDE_DISABLE_ACCOUNT_DIALOG_ENV)
+            if isinstance(env, dict)
+            else None
+        )
+        if current == "1":
+            return False
+        if current is not None and explicit is None:
+            _logger.debug(
+                "%s already sets %s=%r and claude.disableAccountDialog is at default; leaving it alone",
+                target_path, CLAUDE_DISABLE_ACCOUNT_DIALOG_ENV, current,
+            )
+            return False
+        new_env = dict(env) if isinstance(env, dict) else {}
+        new_env[CLAUDE_DISABLE_ACCOUNT_DIALOG_ENV] = "1"
+        raw["env"] = new_env
+    else:
+        if not isinstance(env, dict) or CLAUDE_DISABLE_ACCOUNT_DIALOG_ENV not in env:
+            return False
+        if not _is_truthy_env(env.get(CLAUDE_DISABLE_ACCOUNT_DIALOG_ENV)):
+            return False
+        new_env = dict(env)
+        del new_env[CLAUDE_DISABLE_ACCOUNT_DIALOG_ENV]
+        if new_env:
+            raw["env"] = new_env
+        else:
+            del raw["env"]
+
+    try:
+        dest = publish_target(target_path)
+        mode = 0o644
+        if sys.platform != "win32":
+            try:
+                mode = stat.S_IMODE(dest.stat().st_mode)
+            except OSError:
+                mode = 0o644
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write_text(
+            dest,
+            json.dumps(raw, indent=2) + "\n",
+            mode=mode,
+            follow_symlinks=False,
+        )
+    except OSError as e:
+        _logger.warning(
+            "Could not write %s to update %s: %s",
+            target_path, CLAUDE_DISABLE_ACCOUNT_DIALOG_ENV, e,
+        )
+        return False
+    return True
+
+
 def load_ui_settings(backup_root: Path) -> UiSettings:
     """Load the ui section; missing/corrupt file or a bad value → its default."""
     raw = _read_raw(settings_path(backup_root))
@@ -761,6 +945,7 @@ def effective_settings(backup_root: Path) -> list[tuple[SettingSpec, object, boo
     raw = _read_raw(settings_path(backup_root))
     loaded = {
         "autoswitch": load_settings(backup_root),
+        "claude": load_claude_settings(backup_root),
         "ui": load_ui_settings(backup_root),
         "run": load_run_settings(backup_root),
         "updates": load_update_settings(backup_root),

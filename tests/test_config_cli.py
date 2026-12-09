@@ -50,6 +50,7 @@ class TestConfigList:
             "autoswitch.includeApiKeyAccounts",
             "autoswitch.unhealthyTicks",
             "autoswitch.model",
+            "claude.disableAccountDialog",
             "ui.theme",
             "ui.orgTag",
             "run.shareHistory",
@@ -59,7 +60,7 @@ class TestConfigList:
             "usage.requestLog",
         ):
             assert key in out
-        assert out.count("(default)") == 16
+        assert out.count("(default)") == 17
 
     def test_set_key_not_marked_default(self, temp_home, capsys):
         _run(["set", "autoswitch.cooldownSeconds", "600"], capsys)
@@ -86,7 +87,9 @@ class TestConfigList:
         assert payload["schemaVersion"] == 1
         assert payload["path"].endswith("settings.json")
         by_key = {entry["key"]: entry for entry in payload["settings"]}
-        assert len(by_key) == 16
+        assert len(by_key) == 17
+        assert by_key["claude.disableAccountDialog"]["value"] is True
+        assert by_key["claude.disableAccountDialog"]["isSet"] is False
         assert by_key["autoswitch.threshold"]["value"] == 90.0
         assert by_key["autoswitch.threshold"]["isSet"] is False
         # An unset weekly line reports null, not the threshold it falls back
@@ -459,3 +462,29 @@ class TestSettingsCache:
         )
         assert sw._poll_policy_inputs()[0] == 70.0
         assert sw._usage_settings().header_probe is True
+
+
+class TestDisableAccountDialogCli:
+    def test_config_set_and_unset_syncs_claude_settings(self, temp_home, capsys):
+        claude_settings = temp_home / ".claude" / "settings.json"
+        code, out, err = _run(["set", "claude.disableAccountDialog", "true"], capsys)
+        assert code == 0
+        assert "claude.disableAccountDialog = true" in out
+        assert "CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1" in err
+        assert json.loads(claude_settings.read_text()) == {
+            "env": {"CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG": "1"}
+        }
+
+        code, out, err = _run(["set", "claude.disableAccountDialog", "false"], capsys)
+        assert code == 0
+        assert "claude.disableAccountDialog = false" in out
+        assert "removed CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG" in err
+        assert json.loads(claude_settings.read_text()) == {}
+
+        code, out, err = _run(["unset", "claude.disableAccountDialog"], capsys)
+        assert code == 0
+        assert "default: true" in out
+        assert "CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1" in err
+        assert json.loads(claude_settings.read_text()) == {
+            "env": {"CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG": "1"}
+        }
