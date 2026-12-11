@@ -1988,6 +1988,14 @@ def main() -> None:
     if argv and argv[0] == "move":
         _move_command(argv[1:])
         return
+    if argv and argv[0] == "desktop-follow":
+        from claude_swap import desktop_follow
+
+        sys.exit(desktop_follow.run(argv[1:]))
+    if argv and argv[0] == "usage-report":
+        from claude_swap import desktop_usage
+
+        sys.exit(desktop_usage.run(argv[1:]))
 
     # Bare `cswap` in an interactive terminal opens the TUI dashboard (like
     # lazygit/k9s). TTY-gated on both ends so scripts and pipes keep getting
@@ -2047,8 +2055,10 @@ Commands:
   %(prog)s watch                      dashboard, opened on the live watch page
   %(prog)s menubar                    macOS menu bar app, kept running by launchd
   %(prog)s menubar --service-status   is it running? does it start at login?
+  %(prog)s desktop-follow --on        Windows: bill Claude Desktop's Code tab to the active account
+  %(prog)s usage-report               Windows: tokens against weekly percentage per account (HTML)
   %(prog)s upgrade                    self-upgrade to latest
-  %(prog)s purge                      remove all claude-swap data
+  %(prog)s purge                     remove all claude-swap data
 
 Aliases: ls=list  rm=remove  update=upgrade""",
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -2548,10 +2558,16 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
             if payload is not None and models:
                 payload["models"] = list(models)
                 payload["modelSource"] = model_source
+            from claude_swap import desktop_follow
+
+            desktop_follow.publish_tokens_after_switch()
         elif args.switch_to:
             payload = switcher.switch_to(
                 args.switch_to, json_output=args.json, force=args.force
             )
+            from claude_swap import desktop_follow
+
+            desktop_follow.publish_tokens_after_switch()
         elif args.status:
             payload = switcher.status(json_output=args.json)
         elif args.purge:
