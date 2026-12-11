@@ -562,6 +562,21 @@ def explicit_disable_account_dialog(backup_root: Path) -> bool | None:
     return value if isinstance(value, bool) else None
 
 
+def stored_disable_account_dialog(backup_root: Path) -> bool | None:
+    """``claude.disableAccountDialog`` in the file writes land in; None when absent.
+
+    What `cswap config` puts back when it has to undo its own write. Not the
+    effective value: with ``settings.local.json`` in play the key may be set
+    in ``settings.json`` only, and writing that value into the local file
+    would hide later changes to it.
+    """
+    section = _read_file(settings_write_path(backup_root)).get("claude")
+    value = (
+        section.get("disableAccountDialog") if isinstance(section, dict) else None
+    )
+    return value if isinstance(value, bool) else None
+
+
 def apply_disable_account_dialog(claude_settings: Path, disable: bool) -> bool:
     """Set or remove ``CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG`` in Claude Code's settings.
 

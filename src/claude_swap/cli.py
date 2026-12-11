@@ -1482,13 +1482,13 @@ def _config_command(argv: list[str]) -> None:
         SETTING_SPECS,
         apply_disable_account_dialog,
         effective_settings,
-        explicit_disable_account_dialog,
         format_setting_value,
         load_claude_settings,
         load_usage_settings,
         set_setting,
         setting_spec,
         settings_write_path,
+        stored_disable_account_dialog,
         unrecognized_keys,
         unset_setting,
     )
@@ -1499,10 +1499,10 @@ def _config_command(argv: list[str]) -> None:
         """Carry claude.disableAccountDialog into Claude Code's settings file.
 
         Called after cswap's own file has taken the new choice. Claude Code's
-        file is written last, and when that fails the stored choice is put
-        back to ``stored_before`` (None: not set). So a command that ends in
-        an error leaves both files as they were, and Claude Code's check is
-        never off behind an error message.
+        file is written last, and when that fails the key goes back to
+        ``stored_before``, what the file cswap writes held (None: nothing).
+        So a command that ends in an error changes neither choice, and
+        Claude Code's check is never off behind an error message.
         """
         claude_settings = get_claude_settings_path()
         try:
@@ -1648,10 +1648,10 @@ Examples:
             else:
                 print(format_setting_value(value))
         elif action == "set":
-            dialog_before = explicit_disable_account_dialog(root)
+            dialog_stored = stored_disable_account_dialog(root)
             value = set_setting(root, args.key, args.value)
             if args.key == dialog_key:
-                apply_account_dialog(root, value, stored_before=dialog_before)
+                apply_account_dialog(root, value, stored_before=dialog_stored)
             print(f"{args.key} = {format_setting_value(value)}")
             usage = load_usage_settings(root)
             if (
@@ -1669,6 +1669,7 @@ Examples:
                 )
         elif action == "unset":
             dialog_before = load_claude_settings(root).disable_account_dialog
+            dialog_stored = stored_disable_account_dialog(root)
             if unset_setting(root, args.key):
                 spec = setting_spec(args.key)
                 value, is_set = next(
@@ -1678,7 +1679,7 @@ Examples:
                 # entry someone added by hand is not removed by clearing a
                 # key that never asked for it.
                 if args.key == dialog_key and value != dialog_before:
-                    apply_account_dialog(root, value, stored_before=dialog_before)
+                    apply_account_dialog(root, value, stored_before=dialog_stored)
                 # With settings.local.json in play, settings.json may still set it.
                 now = (
                     f"now {format_setting_value(value)}, from settings.json"

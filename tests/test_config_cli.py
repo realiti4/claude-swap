@@ -570,6 +570,26 @@ class TestDisableAccountDialogCli:
         assert json.loads(out)["value"] is True
         assert json.loads(out)["isSet"] is True
 
+    def test_a_failed_set_leaves_no_override_in_settings_local(
+        self, claude_settings, capsys
+    ):
+        base = _settings_file(capsys)
+        base.parent.mkdir(parents=True, exist_ok=True)
+        base.write_text(json.dumps({"claude": {"disableAccountDialog": True}}))
+        local = base.with_name("settings.local.json")
+        local.write_text(json.dumps({"ui": {"theme": "dark"}}))
+        claude_settings.write_text('{"model": "opus",}')
+
+        code, _, err = _run(["set", "claude.disableAccountDialog", "false"], capsys)
+        assert code == 1
+        assert "not valid JSON" in err
+        # settings.json still decides: the local file gained no value of its
+        # own that would hide a later change there.
+        assert "claude" not in json.loads(local.read_text())
+        assert json.loads(local.read_text())["ui"] == {"theme": "dark"}
+        code, out, _ = _run(["get", "claude.disableAccountDialog"], capsys)
+        assert out.strip() == "true"
+
     def test_a_failed_unset_keeps_the_stored_choice(self, claude_settings, capsys):
         _run(["set", "claude.disableAccountDialog", "true"], capsys)
         broken = '{"env": {"CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG": "1"},}'
