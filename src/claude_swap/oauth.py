@@ -1243,6 +1243,59 @@ def _log_usage_failure(
 
 
 
+def _spend_entry(eu: object) -> dict | None:
+    """The ``spend`` entry of an ``extra_usage`` object, or None for no entry.
+
+    Claude Code returns nullable ``used_credits``, ``monthly_limit`` and
+    ``utilization``; ``monthly_limit`` null is pay-as-you-go with no cap. An
+    entry with all three present is the capped spend line every view renders.
+    Enabled with credits used and no cap keeps ``limit`` and ``pct`` None, so
+    ``list --json`` still reports the amount that can grow without bound; the
+    human views skip an entry with no limit. Disabled with a ``disabled_reason``
+    keeps ``enabled`` False and the reason, so a consumer can tell "off" from
+    "unknown". Any other null leaves the entry out; five_hour/seven_day are
+    unaffected.
+    """
+    if not isinstance(eu, dict):
+        return None
+    used_credits = eu.get("used_credits")
+    monthly_limit = eu.get("monthly_limit")
+    utilization = eu.get("utilization")
+    reason = eu.get("disabled_reason")
+    try:
+        if eu.get("is_enabled"):
+            if used_credits is None:
+                return None
+            if monthly_limit is not None and utilization is not None:
+                limit, pct = float(monthly_limit) / 100, float(utilization)
+            elif monthly_limit is None and utilization is None:
+                limit, pct = None, None
+            else:
+                return None
+            entry: dict = {
+                "used": float(used_credits) / 100,
+                "limit": limit,
+                "pct": pct,
+                "currency": eu.get("currency", "USD"),
+            }
+            if eu.get("resets_at"):
+                entry["resets_at"] = eu["resets_at"]
+                entry["countdown"], entry["clock"] = format_reset(eu["resets_at"])
+            return entry
+        if isinstance(reason, str) and reason:
+            return {
+                "used": float(used_credits or 0) / 100,
+                "limit": None,
+                "pct": None,
+                "currency": eu.get("currency", "USD"),
+                "enabled": False,
+                "disabled_reason": reason,
+            }
+    except (TypeError, ValueError) as e:
+        _logger.debug("extra_usage parse failed: %r", e)
+    return None
+
+
 def build_usage_result(data: dict) -> dict | None:
     """Normalize raw usage API data into the structure used by the CLI.
 
@@ -1261,29 +1314,9 @@ def build_usage_result(data: dict) -> dict | None:
         if window is not None:
             result[key] = _window_entry(key, window)
 
-    eu = data.get("extra_usage")
-    if eu and eu.get("is_enabled"):
-        # Claude Code returns nullable used_credits, monthly_limit, and utilization
-        # (monthly_limit=None = unlimited). All three are needed to render the spend
-        # line, so when any is null skip just the spend entry; five_hour/seven_day
-        # go through unchanged.
-        used_credits = eu.get("used_credits")
-        monthly_limit = eu.get("monthly_limit")
-        utilization = eu.get("utilization")
-        if used_credits is not None and monthly_limit is not None and utilization is not None:
-            try:
-                spend_entry: dict = {
-                    "used": float(used_credits) / 100,
-                    "limit": float(monthly_limit) / 100,
-                    "pct": float(utilization),
-                    "currency": eu.get("currency", "USD"),
-                }
-                if eu.get("resets_at"):
-                    spend_entry["resets_at"] = eu["resets_at"]
-                    spend_entry["countdown"], spend_entry["clock"] = format_reset(eu["resets_at"])
-                result["spend"] = spend_entry
-            except (TypeError, ValueError) as e:
-                _logger.debug("extra_usage parse failed: %r", e)
+    spend_entry = _spend_entry(data.get("extra_usage"))
+    if spend_entry is not None:
+        result["spend"] = spend_entry
 
     # Per-model weekly limits live in the newer ``limits`` array as
     # ``weekly_scoped`` entries carrying a ``scope.model.display_name`` (e.g.

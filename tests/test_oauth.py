@@ -470,8 +470,8 @@ class TestFetchUsage:
         assert result["spend"]["pct"] == 14.58
         assert result["spend"]["currency"] == "USD"
 
-    def test_extra_usage_unlimited_keeps_other_rows(self):
-        """Unlimited (monthly_limit=None) drops the spend entry without losing five_hour/seven_day."""
+    def test_extra_usage_unlimited_keeps_spend_without_a_limit(self):
+        """Unlimited (monthly_limit=None) keeps the amount spent, with no limit or pct."""
         result = self._fetch_with_response({
             "five_hour": {"utilization": 22.0, "resets_at": None},
             "seven_day": {"utilization": 61.0, "resets_at": None},
@@ -486,6 +486,36 @@ class TestFetchUsage:
         assert result is not None
         assert result["five_hour"]["pct"] == 22.0
         assert result["seven_day"]["pct"] == 61.0
+        assert result["spend"] == {
+            "used": 729.0, "limit": None, "pct": None, "currency": "USD",
+        }
+
+    def test_extra_usage_disabled_with_reason_keeps_a_disabled_entry(self):
+        """Credits off for a stated reason is kept, so "off" differs from "unknown"."""
+        result = self._fetch_with_response({
+            "five_hour": {"utilization": 22.0, "resets_at": None},
+            "extra_usage": {
+                "is_enabled": False,
+                "used_credits": None,
+                "disabled_reason": "out_of_credits",
+            },
+        })
+        assert result is not None
+        assert result["five_hour"]["pct"] == 22.0
+        assert result["spend"] == {
+            "used": 0.0, "limit": None, "pct": None, "currency": "USD",
+            "enabled": False, "disabled_reason": "out_of_credits",
+        }
+
+    def test_extra_usage_enabled_without_used_credits_has_no_entry(self):
+        result = self._fetch_with_response({
+            "five_hour": {"utilization": 22.0, "resets_at": None},
+            "extra_usage": {
+                "is_enabled": True, "used_credits": None,
+                "monthly_limit": None, "utilization": None,
+            },
+        })
+        assert result is not None
         assert "spend" not in result
 
     def test_extra_usage_partial_keeps_other_rows(self):
