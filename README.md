@@ -99,6 +99,8 @@ cswap auto --once                    # single check-and-switch, for cron/scripts
 cswap auto --dry-run                 # log what it would do, never switch
 ```
 
+Claude Code may pause an open session after an account switch. If you want it to continue on the new account without asking, run `cswap config set claude.disableAccountDialog true` before starting Claude Code. See [Running alongside Claude Code](https://github.com/realiti4/claude-swap/blob/main/docs/auto-switch.md#running-alongside-claude-code).
+
 <details>
 <summary>Strategies, per-account controls & behavior</summary>
 
@@ -251,7 +253,7 @@ The original flag spellings (`cswap --switch`, `cswap --list`, ...) keep working
 ## Tips
 
 - **Do you need to restart after switching?** Usually not. On **Linux and Windows**, credentials are stored in a file and Claude Code re-reads them whenever that file changes, so the new account takes effect on your next message — no restart needed. On **macOS**, credentials live in the Keychain, which Claude Code caches for about 30 seconds; a running session picks up the switch once that cache expires. Restart Claude Code (or close and reopen the VS Code extension tab) only if you want the change to apply instantly.
-- **Continuing sessions after switching:** You can keep using the same Claude Code session after switching — run `cswap switch` in any terminal and carry on. If you'd prefer a clean start, close and reopen Claude Code (or the VS Code extension tab) and use `--resume` to pick your previous session. Either way, the first message on the new account may use more tokens as the conversation cache rebuilds. Your conversation stays available when you switch accounts. If the accounts belong to different organizations, [some models](https://platform.claude.com/docs/en/build-with-claude/preserved-thinking#account-bound-thinking) may need to work through earlier steps again because they can't reuse the original account's thinking. This applies between separate personal plans too, since each is its own organization.
+- **Continuing sessions after switching:** You can keep the same conversation after a `cswap switch` from any terminal. Claude Code may ask before continuing on the new account. If you'd prefer a clean start, close and reopen Claude Code (or the VS Code extension tab) and use `--resume` to pick your previous session. Either way, the first message on the new account may use more tokens as the conversation cache rebuilds. Your conversation stays available when you switch accounts. If the accounts belong to different organizations, [some models](https://platform.claude.com/docs/en/build-with-claude/preserved-thinking#account-bound-thinking) may need to work through earlier steps again because they can't reuse the original account's thinking. This applies between separate personal plans too, since each is its own organization.
 - **"This session belongs to another account":** After a switch, Claude Code can stop an open session with this until you answer the dialog, and end background agents running in it. To let open sessions carry on, run `cswap config set claude.disableAccountDialog true`; see [Running alongside Claude Code](https://github.com/realiti4/claude-swap/blob/main/docs/auto-switch.md#running-alongside-claude-code).
 
 ## How it works
