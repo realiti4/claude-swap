@@ -45,6 +45,7 @@ class ClaudeSession:
     kind: str  # "interactive", "bg", "daemon", "daemon-worker"
     entrypoint: str  # "cli", "claude-vscode", "claude-desktop", "sdk-cli", "mcp"
     status: str | None = None  # "busy", "idle", "waiting"
+    harness: str = ""  # the record's "harness" field; "" when absent or not a string
 
 
 @dataclass
@@ -284,6 +285,7 @@ def scan_sessions(claude_dir: Path | None = None) -> tuple[list[ClaudeSession], 
                     "Skipping session file %s: pid %s was recycled", path, pid
                 )
                 continue
+            harness = data.get("harness")
             sessions.append(ClaudeSession(
                 pid=pid,
                 session_id=data.get("sessionId", ""),
@@ -292,6 +294,7 @@ def scan_sessions(claude_dir: Path | None = None) -> tuple[list[ClaudeSession], 
                 kind=data.get("kind", ""),
                 entrypoint=data.get("entrypoint", ""),
                 status=data.get("status"),
+                harness=harness if isinstance(harness, str) else "",
             ))
         except (
             json.JSONDecodeError,   # malformed JSON

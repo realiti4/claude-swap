@@ -599,8 +599,27 @@ def session_identity_drifted(session_dir: Path, email: str, org_uuid: str) -> bo
     return bool(profile_org and org_uuid and profile_org != org_uuid)
 
 
+# (harness, entrypoint) pairs that issue #507 reports from omp (oh-my-pi, running
+# the session-hub plugin) and session-hub's LAN bridge. The report says these are
+# not Claude Code processes and hold no credentials of this profile. That is the
+# reporter's claim, not verified here. Every other pair, including a record that
+# names a harness without these entrypoints, still counts as live.
+NON_CLAUDE_RECORD_PAIRS = frozenset({("omp", "omp"), ("lan", "session-hub-lan")})
+
+
+def _is_other_tool_record(session: ClaudeSession) -> bool:
+    # A JSON list or object is unhashable and cannot be a set member; it is
+    # never one of these records, so it stays live.
+    return isinstance(session.entrypoint, str) and (
+        session.harness, session.entrypoint
+    ) in NON_CLAUDE_RECORD_PAIRS
+
+
 def scan_live_sessions(session_dir: Path) -> tuple[list[ClaudeSession], int]:
     """Live Claude instances for a profile, and records that could not be read.
+
+    Records whose pair is in NON_CLAUDE_RECORD_PAIRS are dropped after the
+    liveness checks; the unreadable count is unaffected.
 
     Every caller of this gates a destructive step, so the unreadable count
     travels with the list: a record we could not read is not evidence that
@@ -610,7 +629,8 @@ def scan_live_sessions(session_dir: Path) -> tuple[list[ClaudeSession], int]:
     """
     if not session_dir.exists():
         return [], 0
-    return scan_sessions(claude_dir=session_dir)
+    sessions, unreadable = scan_sessions(claude_dir=session_dir)
+    return [s for s in sessions if not _is_other_tool_record(s)], unreadable
 
 
 def profile_is_quiescent(session_dir: Path) -> bool:
