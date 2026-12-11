@@ -967,6 +967,12 @@ def pytest_configure():
         atexit.register(gc.freeze)
 
 
+def _write_slot_backup(switcher, num, email, creds):
+    """A real slot's backup: the credential plus the config record every slot writer writes."""
+    switcher._write_account_credentials(str(num), email, creds)
+    switcher._write_account_config(str(num), email, "{}")
+
+
 def _advancing_clock(clock, budget):
     """A scripted `monotonic` that MOVES ON READ.
 
