@@ -577,6 +577,42 @@ def _same_directory(left: Path, right: Path) -> bool:
 
 
 
+def _approve_account_moves(config: dict, accounts: dict) -> None:
+    """Approve, in ``config``, moving a session between any two managed
+    accounts.
+
+    Claude Code (seen in 2.1.341) records which login started a session and,
+    when the login changes under an open session, stops it with "This session
+    belongs to another account" until someone answers. Its "Continue, and
+    don't ask again" choice stores the pair in ``approvedAccountMoves`` as
+    ``login:<accountUuid>:<organizationUuid>>login:<accountUuid>:<organizationUuid>``
+    and the check passes from then on. Sessions started on an account cswap
+    does not manage are still asked, and keys already present are kept.
+
+    Every pair is written, not only the moves onto the target, because a
+    running Claude Code notices the new credential before it re-reads
+    ``.claude.json``. Measured on 2.1.341 with a file credential: a message
+    sent right after the switch was refused while its approval was already on
+    disk, and one sent ten seconds later passed. An approval written at an
+    earlier switch is already loaded when the login changes.
+    """
+    logins = sorted({
+        f"login:{acct['uuid']}:{acct['organizationUuid']}"
+        for acct in accounts.values()
+        if acct.get("uuid") and acct.get("organizationUuid")
+    })
+    approved = config.get("approvedAccountMoves", {})
+    if len(logins) < 2 or not isinstance(approved, dict):
+        return
+    approved.update({
+        f"{source}>{target}": True
+        for source in logins
+        for target in logins
+        if source != target
+    })
+    config["approvedAccountMoves"] = approved
+
+
 class ClaudeAccountSwitcher:
     """Multi-account switcher for Claude Code."""
 
@@ -9624,13 +9660,14 @@ class ClaudeAccountSwitcher:
                 current_config_data = self._read_json(config_path)
                 if current_config_data is not None:
                     current_config_data["oauthAccount"] = oauth_section
-                    self._write_json(config_path, current_config_data)
                 else:
                     if config_path.exists():
                         self._salvage_unreadable(
                             config_path, emit_output, warnings_out
                         )
-                    self._write_json(config_path, target_config_data)
+                    current_config_data = target_config_data
+                _approve_account_moves(current_config_data, data["accounts"])
+                self._write_json(config_path, current_config_data)
                 transaction.record_step("config_written")
                 self._logger.info("Updated config file")
 
@@ -9838,14 +9875,15 @@ class ClaudeAccountSwitcher:
                 # the user it "could not be parsed", which is the same
                 # ""-vs-None conflation this branch exists to separate.
                 existing_config["oauthAccount"] = target_oauth
-                self._write_json(config_path, existing_config)
             else:
                 if config_path.exists():
                     salvage = self._salvage_unreadable(
                         config_path, emit_output, warnings_out
                     )
                     del salvage
-                self._write_json(config_path, target_config_data)
+                existing_config = target_config_data
+            _approve_account_moves(existing_config, data["accounts"])
+            self._write_json(config_path, existing_config)
             config_written = True
 
             data["activeAccountNumber"] = int(target_account)

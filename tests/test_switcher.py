@@ -16658,3 +16658,135 @@ class TestSessionProfileQuarantineRecovery:
         assert s._usage_store.entries(self._ident())["2"].token_dead()
         net.usage.assert_not_called()
         net.refresh.assert_not_called()
+
+
+class TestSwitchApprovesAccountMoves:
+    """A switch writes Claude Code's own approval for moving an open session
+    between any two managed accounts, so the "This session belongs to another
+    account" dialog does not stop it."""
+
+    def _setup(self, temp_home: Path) -> ClaudeAccountSwitcher:
+        s = ClaudeAccountSwitcher()
+        s.platform = Platform.LINUX
+        s._setup_directories()
+        s._init_sequence_file()
+        return s
+
+    def _seed(self, s: ClaudeAccountSwitcher, num: int, org: str) -> None:
+        email = f"user{num}@example.com"
+        s._write_account_credentials(
+            str(num),
+            email,
+            json.dumps({
+                "claudeAiOauth": {
+                    "accessToken": f"sk-{num}",
+                    "refreshToken": f"rt-{num}",
+                },
+            }),
+        )
+        s._write_account_config(
+            str(num),
+            email,
+            json.dumps({
+                "oauthAccount": {
+                    "emailAddress": email,
+                    "accountUuid": f"uuid-{num}",
+                    "organizationUuid": org,
+                },
+            }),
+        )
+        data = s._get_sequence_data()
+        data["accounts"][str(num)] = {
+            "email": email,
+            "uuid": f"uuid-{num}",
+            "organizationUuid": org,
+            "organizationName": "",
+            "added": "2024-01-01T00:00:00Z",
+        }
+        data["sequence"] = sorted({*data["sequence"], num})
+        if data["activeAccountNumber"] is None:
+            data["activeAccountNumber"] = num
+        s._write_json(s.sequence_file, data)
+
+    def _seed_two_live(self, temp_home: Path) -> ClaudeAccountSwitcher:
+        s = self._setup(temp_home)
+        self._seed(s, 1, "org-a")
+        self._seed(s, 2, "org-a")
+        (temp_home / ".claude" / ".credentials.json").write_text(json.dumps({
+            "claudeAiOauth": {"accessToken": "sk-live", "refreshToken": "rt-live"},
+        }))
+        return s
+
+    @pytest.mark.parametrize("force", [False, True])
+    def test_switch_without_a_live_config_still_approves(
+        self, temp_home: Path, force: bool
+    ):
+        s = self._seed_two_live(temp_home)
+        (temp_home / ".claude.json").unlink(missing_ok=True)
+
+        with patch.object(s, "list_accounts"):
+            s.switch_to("2", force=force)
+
+        config = json.loads((temp_home / ".claude.json").read_text())
+        assert config["oauthAccount"]["accountUuid"] == "uuid-2"
+        assert config["approvedAccountMoves"] == {
+            "login:uuid-1:org-a>login:uuid-2:org-a": True,
+            "login:uuid-2:org-a>login:uuid-1:org-a": True,
+        }
+
+    @pytest.mark.parametrize("force", [False, True])
+    def test_switch_leaves_a_value_it_cannot_extend(
+        self, temp_home: Path, force: bool
+    ):
+        s = self._seed_two_live(temp_home)
+        (temp_home / ".claude.json").write_text(json.dumps({
+            "oauthAccount": {
+                "emailAddress": "user1@example.com",
+                "accountUuid": "uuid-1",
+                "organizationUuid": "org-a",
+            },
+            "approvedAccountMoves": ["not", "a", "dict"],
+        }))
+
+        with patch.object(s, "list_accounts"):
+            s.switch_to("2", force=force)
+
+        config = json.loads((temp_home / ".claude.json").read_text())
+        assert config["oauthAccount"]["accountUuid"] == "uuid-2"
+        assert config["approvedAccountMoves"] == ["not", "a", "dict"]
+
+    @pytest.mark.parametrize("force", [False, True])
+    def test_switch_approves_moves_between_managed_accounts(
+        self, temp_home: Path, force: bool
+    ):
+        s = self._setup(temp_home)
+        self._seed(s, 1, "org-a")
+        self._seed(s, 2, "org-a")
+        self._seed(s, 3, "org-b")
+        # An add-token placeholder has no organization, so no login key.
+        self._seed(s, 4, "")
+        (temp_home / ".claude" / ".credentials.json").write_text(json.dumps({
+            "claudeAiOauth": {"accessToken": "sk-live", "refreshToken": "rt-live"},
+        }))
+        user_approval = "login:uuid-x:org-x>login:uuid-1:org-a"
+        (temp_home / ".claude.json").write_text(json.dumps({
+            "oauthAccount": {
+                "emailAddress": "user1@example.com",
+                "accountUuid": "uuid-1",
+                "organizationUuid": "org-a",
+            },
+            "approvedAccountMoves": {user_approval: True},
+            "projects": {"/repo": {}},
+        }))
+
+        with patch.object(s, "list_accounts"):
+            s.switch_to("2", force=force)
+
+        config = json.loads((temp_home / ".claude.json").read_text())
+        assert config["oauthAccount"]["accountUuid"] == "uuid-2"
+        assert config["projects"] == {"/repo": {}}
+        logins = ["login:uuid-1:org-a", "login:uuid-2:org-a", "login:uuid-3:org-b"]
+        assert config["approvedAccountMoves"] == {
+            user_approval: True,
+            **{f"{a}>{b}": True for a in logins for b in logins if a != b},
+        }
