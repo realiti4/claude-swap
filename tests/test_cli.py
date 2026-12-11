@@ -1863,6 +1863,54 @@ class TestAutoCommand:
         assert self._run([], temp_home) == 0
         assert self.FakeEngine.instances  # loop path constructed the engine
 
+    DIALOG_VAR = "CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG"
+
+    def test_loop_mode_mentions_the_account_dialog_setting(
+        self, temp_home, capsys, monkeypatch
+    ):
+        monkeypatch.delenv(self.DIALOG_VAR, raising=False)
+        assert self._run([], temp_home) == 0
+        out, err = capsys.readouterr()
+        assert "cswap config set claude.disableAccountDialog true" in err
+        assert "before starting Claude Code" in err
+        assert "disableAccountDialog" not in out
+
+    @pytest.mark.parametrize(
+        "argv",
+        [["--json"], ["--once"], ["--once", "--json"], ["--dry-run"]],
+        ids=["json", "once", "once-json", "dry-run"],
+    )
+    def test_scripts_and_dry_runs_get_no_account_dialog_note(
+        self, temp_home, capsys, monkeypatch, argv
+    ):
+        monkeypatch.delenv(self.DIALOG_VAR, raising=False)
+        self._run(argv, temp_home)
+        out, err = capsys.readouterr()
+        assert "disableAccountDialog" not in out + err
+
+    def test_no_account_dialog_note_once_the_variable_is_set(
+        self, temp_home, capsys, monkeypatch
+    ):
+        monkeypatch.delenv(self.DIALOG_VAR, raising=False)
+        (temp_home / ".claude" / "settings.json").write_text(
+            json.dumps({"env": {self.DIALOG_VAR: "1"}})
+        )
+        assert self._run([], temp_home) == 0
+        assert "disableAccountDialog" not in capsys.readouterr().err
+
+    def test_no_account_dialog_note_after_an_explicit_false(
+        self, temp_home, capsys, monkeypatch
+    ):
+        from claude_swap.paths import get_backup_root
+        from claude_swap.settings import set_setting
+
+        monkeypatch.delenv(self.DIALOG_VAR, raising=False)
+        backup = get_backup_root()
+        backup.mkdir(parents=True, exist_ok=True)
+        set_setting(backup, "claude.disableAccountDialog", "false")
+        assert self._run([], temp_home) == 0
+        assert "disableAccountDialog" not in capsys.readouterr().err
+
     def test_flags_override_settings_json(self, temp_home):
         from claude_swap.paths import get_backup_root
 
