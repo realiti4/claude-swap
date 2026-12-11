@@ -92,7 +92,10 @@ _BASE_PATH_DIRS = ("/usr/bin", "/bin", "/usr/sbin", "/sbin")
 # name as cancelling its uppercase twin (`https_proxy=` switches off an
 # `HTTPS_PROXY`), so dropping it would hand the agent a proxy the shell had
 # turned off. launchd sets an empty string as an empty variable.
-_PROFILE_ENV_KEYS = ("CLAUDE_CONFIG_DIR", "CLAUDE_SECURESTORAGE_CONFIG_DIR", "XDG_DATA_HOME")
+_PROFILE_ENV_KEYS = (
+    "CLAUDE_CONFIG_DIR", "CLAUDE_SECURESTORAGE_CONFIG_DIR", "XDG_DATA_HOME",
+    "CSWAP_DATA_DIR",
+)
 _FORWARDED_ENV_KEYS = (
     "https_proxy", "HTTPS_PROXY", "http_proxy", "HTTP_PROXY",
     "no_proxy", "NO_PROXY", "SSL_CERT_FILE", "SSL_CERT_DIR",

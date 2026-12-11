@@ -13,9 +13,10 @@ claude-code does. Key rules (from claude-code source):
   ``CLAUDE_SECURESTORAGE_CONFIG_DIR`` when that is defined (empty means
   ``~/.claude``) and the config home otherwise.
 
-Also resolves the cswap backup root, which on Linux/WSL follows the XDG Base
-Directory Specification (``$XDG_DATA_HOME/claude-swap``) and falls back to the
-legacy ``~/.claude-swap-backup`` on macOS/Windows.
+Also resolves the cswap backup root: ``$CSWAP_DATA_DIR`` when that names an
+absolute path, otherwise the XDG Base Directory Specification on Linux/WSL
+(``$XDG_DATA_HOME/claude-swap``) and the legacy ``~/.claude-swap-backup`` on
+macOS/Windows.
 
 References:
 - claude-code utils/env.ts getGlobalClaudeFile
@@ -34,6 +35,12 @@ from claude_swap.exceptions import MigrationError
 from claude_swap.models import Platform
 
 LEGACY_BACKUP_DIRNAME = ".claude-swap-backup"
+
+# Names a backup root of the user's choosing, on every platform. It is what
+# lets a second, independent set of accounts exist beside the default one:
+# together with ``CLAUDE_CONFIG_DIR`` it gives one Claude Code profile its own
+# slots, active account and auto-switch state.
+DATA_DIR_ENV = "CSWAP_DATA_DIR"
 
 
 def get_claude_config_home() -> Path:
@@ -116,9 +123,25 @@ def get_legacy_backup_root() -> Path:
     return Path.home() / LEGACY_BACKUP_DIRNAME
 
 
+def get_data_dir_override() -> Path | None:
+    """Return the backup root ``$CSWAP_DATA_DIR`` names, or ``None``.
+
+    Read the way ``$XDG_DATA_HOME`` is below: ignored when unset, empty or
+    non-absolute, with a leading ``~`` expanded for values that reached the
+    environment without shell expansion (a launchd plist, a systemd unit).
+    The path is the root itself; no ``claude-swap`` component is appended.
+    """
+    raw = os.environ.get(DATA_DIR_ENV, "")
+    if not raw:
+        return None
+    path = Path(os.path.expanduser(raw))
+    return path if path.is_absolute() else None
+
+
 def get_backup_root() -> Path:
     """Return the cswap backup root for the current platform.
 
+    ``$CSWAP_DATA_DIR`` when it names an absolute path (any platform).
     Linux/WSL: ``$XDG_DATA_HOME/claude-swap`` (default ``~/.local/share/claude-swap``).
     macOS/Windows/unknown: ``~/.claude-swap-backup`` (legacy layout).
 
@@ -127,6 +150,9 @@ def get_backup_root() -> Path:
     via systemd unit files or Dockerfiles (which don't get shell expansion)
     still work.
     """
+    override = get_data_dir_override()
+    if override is not None:
+        return override
     if Platform.detect() in (Platform.LINUX, Platform.WSL):
         xdg = os.environ.get("XDG_DATA_HOME", "")
         if xdg:
@@ -202,12 +228,18 @@ def migrate_legacy_backup_dir(target: Path) -> bool:
       first run on a fresh box, then legacy synced in from another machine).
       In that case wipe the artifacts and migrate normally.
 
+    Never runs under ``$CSWAP_DATA_DIR``: a root the user chose is a second
+    set of accounts, and the legacy directory beside it is the default set's
+    own data on macOS and Windows, not something left behind to move.
+
     Returns:
         True if the move ran in this call, False if it was a no-op.
 
     Raises:
         MigrationError: on a genuine collision, or when ``shutil.move`` fails.
     """
+    if get_data_dir_override() is not None:
+        return False
     legacy = get_legacy_backup_root()
     try:
         same_path = legacy.resolve() == target.resolve()

@@ -18,12 +18,14 @@ orchestration would re-couple. The store owns only its two pieces of state:
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import logging
 import os
 import sys
 import threading
 import time
+import unicodedata
 from pathlib import Path
 from typing import NamedTuple, Protocol
 
@@ -38,6 +40,7 @@ from claude_swap.models import Platform
 from claude_swap.paths import (
     get_claude_config_home,
     get_credentials_path,
+    get_data_dir_override,
     get_default_claude_config_home,
     get_global_config_path,
 )
@@ -135,6 +138,26 @@ def _active_store_is_the_default_secure_store() -> bool:
 # CLI on macOS. Deliberately distinct from KEYRING_SERVICE so old keyring items and
 # new security items coexist during migration (safe write → verify → delete).
 SECURITY_SERVICE = "claude-swap"
+
+
+def backup_keychain_service() -> str:
+    """Keychain service holding this backup root's per-account credentials.
+
+    ``SECURITY_SERVICE`` for the default root. A root named by
+    ``$CSWAP_DATA_DIR`` gets a service of its own, suffixed with a hash of the
+    path, because the items are keyed by slot number and email only: two roots
+    sharing one service would read, overwrite and purge each other's backups
+    whenever a slot number and an email coincide.
+
+    The path is hashed as written (``~`` expanded, NFC-normalized), not
+    resolved, so the name does not move when a symlink on the way changes.
+    """
+    override = get_data_dir_override()
+    if override is None:
+        return SECURITY_SERVICE
+    normalized = unicodedata.normalize("NFC", str(override))
+    digest = hashlib.sha256(normalized.encode("utf-8")).hexdigest()[:8]
+    return f"{SECURITY_SERVICE}-{digest}"
 
 # Service name of Claude Code's *active* OAuth credential in the macOS Keychain
 # (read by Claude Code itself; we read/write it when switching accounts).
@@ -1263,7 +1286,7 @@ class CredentialStore:
     # -- backup credential backends ---------------------------------------
     #
     # Two backends for per-account backups: base64 ``.enc`` files under
-    # ``credentials_dir`` and the macOS Keychain (``SECURITY_SERVICE``). On macOS
+    # ``credentials_dir`` and the macOS Keychain (``backup_keychain_service``). On macOS
     # reads are ``.enc``-wins: a fallback ``.enc`` (written while the Keychain was
     # unusable) is authoritative over a possibly-stale Keychain copy, so a Keychain
     # that recovers can't shadow a newer file. A successful Keychain write
@@ -1368,7 +1391,7 @@ class CredentialStore:
             )
         creds = self._kc_call(
             macos_keychain.get_password,
-            SECURITY_SERVICE,
+            backup_keychain_service(),
             self._backup_username(account_num, email),
         )
         value = creds or ""
@@ -1384,7 +1407,7 @@ class CredentialStore:
         try:
             self._kc_call(
                 macos_keychain.set_password,
-                SECURITY_SERVICE,
+                backup_keychain_service(),
                 self._backup_username(account_num, email),
                 credentials,
             )
@@ -1400,7 +1423,7 @@ class CredentialStore:
         try:
             self._kc_call(
                 macos_keychain.delete_password,
-                SECURITY_SERVICE,
+                backup_keychain_service(),
                 self._backup_username(account_num, email),
             )
         finally:
@@ -1410,7 +1433,7 @@ class CredentialStore:
         """Delete a slot's retained ``.prev`` Keychain item. Raises on failure."""
         self._kc_call(
             macos_keychain.delete_password,
-            SECURITY_SERVICE,
+            backup_keychain_service(),
             self._prev_backup_username(account_num, email),
         )
 
@@ -1830,7 +1853,7 @@ class CredentialStore:
             if self._use_keychain():
                 self._kc_call(
                     macos_keychain.set_password,
-                    SECURITY_SERVICE,
+                    backup_keychain_service(),
                     self._prev_backup_username(account_num, email),
                     current,
                 )
@@ -1863,7 +1886,7 @@ class CredentialStore:
             try:
                 return self._kc_call(
                     macos_keychain.get_password,
-                    SECURITY_SERVICE,
+                    backup_keychain_service(),
                     self._prev_backup_username(account_num, email),
                 ) or ""
             except macos_keychain.KEYCHAIN_ERRORS as e:

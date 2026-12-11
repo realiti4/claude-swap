@@ -932,6 +932,7 @@ def test_build_plist_forwards_the_profile_of_the_installing_shell(tmp_path):
         "CLAUDE_CONFIG_DIR": "/Users/x/.claude-work",
         "CLAUDE_SECURESTORAGE_CONFIG_DIR": "/Users/x/.claude-work",
         "XDG_DATA_HOME": "/Users/x/.local/share",
+        "CSWAP_DATA_DIR": "/Users/x/.claude-swap-work",
         "UNRELATED": "no",
     }
     parsed = plistlib.loads(launch_agent.build_plist(PROGRAM, home=tmp_path, env=env))
@@ -939,6 +940,7 @@ def test_build_plist_forwards_the_profile_of_the_installing_shell(tmp_path):
     assert forwarded["CLAUDE_CONFIG_DIR"] == "/Users/x/.claude-work"
     assert forwarded["CLAUDE_SECURESTORAGE_CONFIG_DIR"] == "/Users/x/.claude-work"
     assert forwarded["XDG_DATA_HOME"] == "/Users/x/.local/share"
+    assert forwarded["CSWAP_DATA_DIR"] == "/Users/x/.claude-swap-work"
     assert "UNRELATED" not in forwarded
 
 

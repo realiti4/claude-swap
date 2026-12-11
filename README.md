@@ -278,6 +278,8 @@ Session-mode profiles (`cswap run`) live under the backup directory in `sessions
 
 On Linux/WSL, set `XDG_DATA_HOME` to override the default location.
 
+On any platform, `CSWAP_DATA_DIR` names the backup directory itself. Set it together with `CLAUDE_CONFIG_DIR` to give one Claude Code profile its own set of accounts; do not add one account to two sets, because each would rotate the other's login away.
+
 The log file, `claude-swap.log`, is in the backup directory too. Add `--debug` to a command (`cswap list --debug`) to record debug detail and print it to the terminal.
 
 <details>
