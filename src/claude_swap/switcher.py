@@ -108,7 +108,6 @@ from claude_swap.settings import (
     load_usage_settings,
     parse_model_names,
     settings_stamp,
-    sync_claude_account_dialog,
 )
 if TYPE_CHECKING:
     from claude_swap.list_view import BarLayout
@@ -9681,7 +9680,6 @@ class ClaudeAccountSwitcher:
             target_email,
             data["accounts"][target_account].get("organizationUuid", ""),
         )
-        sync_claude_account_dialog(self.backup_dir)
         return {"from": from_ref, "to": to_ref, "warnings": warnings_out}
 
     def _activate_stored_login(
@@ -9894,7 +9892,6 @@ class ClaudeAccountSwitcher:
             target_email,
             data["accounts"][target_account].get("organizationUuid", ""),
         )
-        sync_claude_account_dialog(self.backup_dir)
         return {"from": from_ref, "to": to_ref, "warnings": warnings_out}
 
     def _print_switch_followup(self) -> None:

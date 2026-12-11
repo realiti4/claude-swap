@@ -5,6 +5,9 @@ atomically with the backup dir's 0600/0700 modes. v1 carries the
 ``autoswitch``, ``claude``, ``ui``, ``run``, ``updates`` and ``usage`` sections; other sections can
 be added additively.
 Unknown keys (future fields, other tools' experiments) survive a round trip.
+One key reaches outside the backup root: ``claude.disableAccountDialog`` is
+also carried into Claude Code's own settings file when the user sets it (see
+``apply_disable_account_dialog``).
 
 ``settings.local.json`` beside it is opt-in: once someone creates it, it
 overrides ``settings.json`` (a section present in both merges key by key, local
@@ -33,11 +36,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from claude_swap.exceptions import ConfigError
-from claude_swap.fsutil import (
-    atomic_write_text,
-    publish_target,
-    read_text_with_retry,
-)
+from claude_swap.fsutil import atomic_write_text, publish_target
 
 SETTINGS_SCHEMA_VERSION = 1
 SETTINGS_FILENAME = "settings.json"
@@ -152,17 +151,16 @@ class UsageSettings:
 
 @dataclass(frozen=True)
 class ClaudeSettings:
-    """Claude Code integration preferences (``claude`` section).
+    """What cswap sets up in Claude Code itself (``claude`` section).
 
-    ``disable_account_dialog``: keep ``CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1``
-    in the ``env`` block of Claude Code's user ``settings.json``
-    (``<config_home>/settings.json``) so Claude Code 2.1.337+ does not stop
-    open sessions with "This session belongs to another account" when cswap
-    switches the active login. On by default; set to ``false`` to let Claude
-    Code ask (which also removes the entry cswap manages).
+    ``disable_account_dialog``: whether open Claude Code sessions carry on
+    after a switch without asking. `cswap config set` applies the choice to
+    Claude Code's own settings file as it stores it (see
+    ``apply_disable_account_dialog``); nothing else acts on the value. Off by
+    default, and an unset key leaves Claude Code's file alone.
     """
 
-    disable_account_dialog: bool = True
+    disable_account_dialog: bool = False
 
 
 _SECTION_DEFAULT_SOURCES = {
@@ -246,7 +244,7 @@ SETTING_SPECS: dict[str, SettingSpec] = {
         ),
         SettingSpec(
             "claude", "disableAccountDialog", "disable_account_dialog", "bool",
-            help="Set CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1 in Claude Code's settings.json so open sessions continue across switches",
+            help="Open Claude Code sessions continue after a switch without asking (sets a variable in Claude Code's settings.json)",
         ),
         SettingSpec(
             "ui", "theme", "theme", "choice", choices=("dark", "light", "auto"),
@@ -552,7 +550,11 @@ def load_claude_settings(backup_root: Path) -> ClaudeSettings:
 
 
 def explicit_disable_account_dialog(backup_root: Path) -> bool | None:
-    """``claude.disableAccountDialog`` as the user set it; None when unset."""
+    """``claude.disableAccountDialog`` as the user set it; None when unset.
+
+    The `cswap auto` reminder needs the difference: someone who never chose
+    is told about the setting, someone who answered ``false`` is not.
+    """
     section = _read_raw(settings_path(backup_root)).get("claude")
     value = (
         section.get("disableAccountDialog") if isinstance(section, dict) else None
@@ -560,136 +562,89 @@ def explicit_disable_account_dialog(backup_root: Path) -> bool | None:
     return value if isinstance(value, bool) else None
 
 
-def _is_truthy_env(value: object) -> bool:
-    if isinstance(value, bool):
-        return value
-    return isinstance(value, str) and value.strip().lower() in ("1", "true", "yes")
+def apply_disable_account_dialog(claude_settings: Path, disable: bool) -> bool:
+    """Set or remove ``CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG`` in Claude Code's settings.
 
+    Claude Code ties an open session to the account that started it. When the
+    login changes under it, every request of that session is refused until
+    someone answers "This session belongs to another account"; a background
+    agent cannot answer and is ended instead. The variable turns that check
+    off. In Claude Code 2.1.337, the last version whose code could be read,
+    any non-empty value counts, it is taken from the process environment or
+    from the ``env`` block of the user's ``settings.json`` (a project's
+    cannot set it), a session started without it keeps asking, and a session
+    owned by an organization with restricted retention is asked regardless.
+    Claude Code's changelog names the variable from 2.1.339.
 
-def sync_claude_account_dialog(
-    backup_root: Path,
-    *,
-    settings_file: Path | None = None,
-) -> bool:
-    """Sync ``CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG`` into Claude Code's ``settings.json``.
+    ``claude_settings`` is that user file (``paths.get_claude_settings_path``).
+    ``disable`` true stores the documented value ``"1"``; false removes the
+    entry whatever it holds, and an ``env`` block left empty with it. Every
+    other key is kept, text outside ASCII stays as typed, the file keeps its
+    mode, and a symlinked file is written through. Returns whether the file
+    changed. A file that cannot be read, parsed or written raises
+    ``ConfigError`` and stays as it was.
 
-    Claude Code 2.1.337+ reads ``CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1`` from
-    the shell or from the ``env`` block of ``<config_home>/settings.json`` to
-    skip the "This session belongs to another account" prompt when the active
-    login changes underneath an open session.
-
-    Behavior:
-    - When ``claude.disableAccountDialog`` is true (default): ensures
-      ``env.CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG`` is ``"1"``. If the key is
-      already present with another value (e.g. ``"0"``) and the user never
-      explicitly configured ``claude.disableAccountDialog`` in cswap, their
-      explicit Claude Code setting is left alone.
-    - When ``claude.disableAccountDialog`` is false: removes a truthy
-      ``CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG`` entry from ``env`` (and drops
-      ``env`` if it becomes empty), leaving an already-absent file untouched.
-
-    Best-effort: a malformed, non-object or unwritable ``settings.json`` logs
-    a warning and returns ``False`` instead of interrupting a switch. Returns
-    ``True`` when ``settings.json`` was written, ``False`` when no change was
-    needed or the file could not be updated.
+    Called only for `cswap config set|unset claude.disableAccountDialog`. The
+    file is Claude Code's and nothing locks it, so cswap edits it when the
+    user asks and at no other time.
     """
-    if settings_file is not None:
-        target_path = settings_file
-    else:
-        from claude_swap.paths import get_claude_settings_path
-
-        target_path = get_claude_settings_path()
-    enabled = load_claude_settings(backup_root).disable_account_dialog
-    explicit = explicit_disable_account_dialog(backup_root)
-
-    try:
-        text = read_text_with_retry(target_path)
-    except FileNotFoundError:
-        if not enabled:
-            return False
-        raw: dict = {}
-    except (OSError, UnicodeDecodeError) as e:
-        _logger.warning(
-            "Could not read %s to update %s: %s",
-            target_path, CLAUDE_DISABLE_ACCOUNT_DIALOG_ENV, e,
-        )
-        return False
-    else:
-        try:
-            parsed = json.loads(text.strip() or "{}")
-        except json.JSONDecodeError as e:
-            _logger.warning(
-                "Could not parse %s to update %s: %s",
-                target_path, CLAUDE_DISABLE_ACCOUNT_DIALOG_ENV, e,
-            )
-            return False
-        if not isinstance(parsed, dict):
-            _logger.warning(
-                "%s is not a JSON object; skipping %s update",
-                target_path, CLAUDE_DISABLE_ACCOUNT_DIALOG_ENV,
-            )
-            return False
-        raw = parsed
-
+    remedy = "fix it and run this again"
+    raw = _read_raw_for_write(claude_settings, remedy=remedy)
     env = raw.get("env")
     if env is not None and not isinstance(env, dict):
-        _logger.warning(
-            "%s has a non-object 'env' entry; skipping %s update",
-            target_path, CLAUDE_DISABLE_ACCOUNT_DIALOG_ENV,
-        )
-        return False
-
-    if enabled:
-        current = (
-            env.get(CLAUDE_DISABLE_ACCOUNT_DIALOG_ENV)
-            if isinstance(env, dict)
-            else None
-        )
-        if current == "1":
+        raise ConfigError(f'{claude_settings}: "env" is not a JSON object; {remedy}')
+    if disable:
+        if env is not None and env.get(CLAUDE_DISABLE_ACCOUNT_DIALOG_ENV) == "1":
             return False
-        if current is not None and explicit is None:
-            _logger.debug(
-                "%s already sets %s=%r and claude.disableAccountDialog is at default; leaving it alone",
-                target_path, CLAUDE_DISABLE_ACCOUNT_DIALOG_ENV, current,
-            )
-            return False
-        new_env = dict(env) if isinstance(env, dict) else {}
-        new_env[CLAUDE_DISABLE_ACCOUNT_DIALOG_ENV] = "1"
-        raw["env"] = new_env
+        raw["env"] = {**(env or {}), CLAUDE_DISABLE_ACCOUNT_DIALOG_ENV: "1"}
     else:
-        if not isinstance(env, dict) or CLAUDE_DISABLE_ACCOUNT_DIALOG_ENV not in env:
+        if not env or CLAUDE_DISABLE_ACCOUNT_DIALOG_ENV not in env:
             return False
-        if not _is_truthy_env(env.get(CLAUDE_DISABLE_ACCOUNT_DIALOG_ENV)):
-            return False
-        new_env = dict(env)
-        del new_env[CLAUDE_DISABLE_ACCOUNT_DIALOG_ENV]
-        if new_env:
-            raw["env"] = new_env
-        else:
+        del env[CLAUDE_DISABLE_ACCOUNT_DIALOG_ENV]
+        if not env:
             del raw["env"]
-
     try:
-        dest = publish_target(target_path)
+        mode = stat.S_IMODE(claude_settings.stat().st_mode)
+    except OSError:
         mode = 0o644
-        if sys.platform != "win32":
-            try:
-                mode = stat.S_IMODE(dest.stat().st_mode)
-            except OSError:
-                mode = 0o644
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        atomic_write_text(
-            dest,
-            json.dumps(raw, indent=2) + "\n",
-            mode=mode,
-            follow_symlinks=False,
-        )
-    except OSError as e:
-        _logger.warning(
-            "Could not write %s to update %s: %s",
-            target_path, CLAUDE_DISABLE_ACCOUNT_DIALOG_ENV, e,
-        )
-        return False
+    try:
+        claude_settings.parent.mkdir(parents=True, exist_ok=True)
+        # ensure_ascii off: Claude Code writes this file as plain UTF-8, and
+        # people edit it by hand.
+        text = json.dumps(raw, indent=2, ensure_ascii=False) + "\n"
+        atomic_write_text(claude_settings, text, mode=mode)
+    except (OSError, UnicodeEncodeError) as e:
+        raise ConfigError(f"could not write {claude_settings}: {e}") from e
     return True
+
+
+def account_dialog_disabled(claude_settings: Path) -> bool:
+    """Whether a Claude Code started now would find the variable set.
+
+    True for a non-empty value in this process's environment, which a Claude
+    Code started from the same shell shares, or in the ``env`` block of
+    ``claude_settings``. A file that cannot be read counts as not set.
+    """
+    if os.environ.get(CLAUDE_DISABLE_ACCOUNT_DIALOG_ENV):
+        return True
+    try:
+        env = json.loads(claude_settings.read_text(encoding="utf-8")).get("env")
+    except (OSError, ValueError, AttributeError):
+        return False
+    return isinstance(env, dict) and bool(env.get(CLAUDE_DISABLE_ACCOUNT_DIALOG_ENV))
+
+
+def account_dialog_hint_due(backup_root: Path, claude_settings: Path) -> bool:
+    """Whether `cswap auto` should mention ``claude.disableAccountDialog``.
+
+    Yes while the variable is not set and the user has not answered with an
+    explicit ``false``, which is how someone who wants Claude Code to keep
+    asking turns the reminder off.
+    """
+    return (
+        explicit_disable_account_dialog(backup_root) is not False
+        and not account_dialog_disabled(claude_settings)
+    )
 
 
 def load_ui_settings(backup_root: Path) -> UiSettings:
@@ -868,12 +823,15 @@ def format_setting_value(value) -> str:
     return str(value)
 
 
-def _read_raw_for_write(path: Path) -> dict:
+def _read_raw_for_write(
+    path: Path, *, remedy: str = "fix or delete it before changing settings"
+) -> dict:
     """Raw read for the config write path: a corrupt file errors, never {}.
 
     ``_read_raw``'s degrade-to-defaults is right for reads, but a
     read-modify-write starting from ``{}`` would replace a malformed (and
-    maybe hand-recoverable) file with a near-empty one.
+    maybe hand-recoverable) file with a near-empty one. ``remedy`` ends the
+    error; the default suits cswap's own file, which is safe to delete.
     """
     try:
         text = path.read_text(encoding="utf-8")
@@ -884,15 +842,9 @@ def _read_raw_for_write(path: Path) -> dict:
     try:
         raw = json.loads(text.strip() or "{}")  # a touched, empty file is {}
     except json.JSONDecodeError as e:
-        raise ConfigError(
-            f"{path} is not valid JSON ({e}); fix or delete it before "
-            "changing settings"
-        ) from e
+        raise ConfigError(f"{path} is not valid JSON ({e}); {remedy}") from e
     if not isinstance(raw, dict):
-        raise ConfigError(
-            f"{path} is not a JSON object; fix or delete it before "
-            "changing settings"
-        )
+        raise ConfigError(f"{path} is not a JSON object; {remedy}")
     return raw
 
 

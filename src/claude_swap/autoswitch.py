@@ -68,7 +68,6 @@ from claude_swap.settings import (
     atomic_write_json,
     log_unrecognized_keys,
     parse_model_names,
-    sync_claude_account_dialog,
 )
 from claude_swap.switcher import ClaudeAccountSwitcher
 from claude_swap.usage_store import (
@@ -793,7 +792,6 @@ class AutoSwitchEngine:
         # warned) on the first tick where every relevant account has readable
         # usage — adaptive polling legitimately leaves gaps before that.
         self._model_check_done = not self._models
-        self._dialog_synced = False
 
     # -- state file ---------------------------------------------------------
 
@@ -995,9 +993,6 @@ class AutoSwitchEngine:
     def tick(self) -> TickOutcome:
         """Evaluate once: poll usage, maybe switch. Never raises."""
         try:
-            if not self.dry_run and not self._dialog_synced:
-                sync_claude_account_dialog(self.switcher.backup_dir)
-                self._dialog_synced = True
             outcome = self._tick_inner()
             self._persist_health_counters(self._health_account)
             return outcome

@@ -11,7 +11,7 @@ import sys
 from datetime import datetime, timezone
 
 from claude_swap import __version__, paths, printer
-from claude_swap.exceptions import ClaudeSwitchError, SessionError
+from claude_swap.exceptions import ClaudeSwitchError, ConfigError, SessionError
 from claude_swap.json_output import error_envelope
 from claude_swap.models import (
     ACCOUNT_PRIORITY_MAX,
@@ -1381,8 +1381,13 @@ Defaults live in settings.json in the backup root; flags override them.
     args = parser.parse_args(argv)
 
     from claude_swap.autoswitch import AutoSwitchEngine, AutoSwitchEvent, pct_label
+    from claude_swap.paths import get_claude_settings_path
     from claude_swap.printer import accent, yellowed
-    from claude_swap.settings import load_settings, merged_with_cli
+    from claude_swap.settings import (
+        account_dialog_hint_due,
+        load_settings,
+        merged_with_cli,
+    )
 
     def jsonl_emit(event: AutoSwitchEvent) -> None:
         print(json.dumps(event.to_json()), flush=True)
@@ -1431,6 +1436,20 @@ Defaults live in settings.json in the backup root; flags override them.
                     f"{' (dry-run)' if args.dry_run else ''} — Ctrl-C to stop"
                 )
             )
+            # Only here: --json and --once feed scripts and cron logs, and a
+            # dry run never changes the login.
+            if not args.dry_run and account_dialog_hint_due(
+                switcher.backup_dir, get_claude_settings_path()
+            ):
+                print(
+                    muted(
+                        "Claude Code may pause open sessions after a switch. "
+                        "Run `cswap config set claude.disableAccountDialog "
+                        "true` to let them continue, or set it to false to "
+                        "hide this note."
+                    ),
+                    file=sys.stderr,
+                )
         sys.exit(engine.run_loop())
     except ClaudeSwitchError as e:
         if args.json:
@@ -1461,17 +1480,34 @@ def _config_command(argv: list[str]) -> None:
     from claude_swap.settings import (
         CLAUDE_DISABLE_ACCOUNT_DIALOG_ENV,
         SETTING_SPECS,
+        apply_disable_account_dialog,
         effective_settings,
         format_setting_value,
         load_claude_settings,
         load_usage_settings,
+        parse_setting_value,
         set_setting,
         setting_spec,
         settings_write_path,
-        sync_claude_account_dialog,
         unrecognized_keys,
         unset_setting,
     )
+
+    def apply_account_dialog(disable: bool) -> None:
+        """Carry claude.disableAccountDialog into Claude Code's settings file."""
+        claude_settings = get_claude_settings_path()
+        if not apply_disable_account_dialog(claude_settings, disable):
+            return
+        where = abbreviate_path(str(claude_settings))
+        print(
+            muted(
+                f"Set {CLAUDE_DISABLE_ACCOUNT_DIALOG_ENV}=1 in {where}. It "
+                "applies to Claude Code sessions started from now on."
+                if disable
+                else f"Removed {CLAUDE_DISABLE_ACCOUNT_DIALOG_ENV} from {where}."
+            ),
+            file=sys.stderr,
+        )
 
     key_lines = "\n".join(
         f"  {spec.dotted:<34}{spec.help} (default {format_setting_value(spec.default)})"
@@ -1592,22 +1628,15 @@ Examples:
             else:
                 print(format_setting_value(value))
         elif action == "set":
+            if args.key == "claude.disableAccountDialog":
+                # Claude Code's file first: when it cannot be edited the
+                # command fails before cswap records a choice that is not
+                # in effect.
+                apply_account_dialog(
+                    parse_setting_value(setting_spec(args.key), args.value)
+                )
             value = set_setting(root, args.key, args.value)
             print(f"{args.key} = {format_setting_value(value)}")
-            if args.key == "claude.disableAccountDialog":
-                if sync_claude_account_dialog(root):
-                    action_note = (
-                        f"set {CLAUDE_DISABLE_ACCOUNT_DIALOG_ENV}=1"
-                        if value
-                        else f"removed {CLAUDE_DISABLE_ACCOUNT_DIALOG_ENV}"
-                    )
-                    print(
-                        muted(
-                            f"Updated {abbreviate_path(str(get_claude_settings_path()))} "
-                            f"({action_note})"
-                        ),
-                        file=sys.stderr,
-                    )
             usage = load_usage_settings(root)
             if (
                 args.key.startswith("usage.")
@@ -1623,11 +1652,25 @@ Examples:
                     file=sys.stderr,
                 )
         elif action == "unset":
+            dialog_before = load_claude_settings(root).disable_account_dialog
             if unset_setting(root, args.key):
                 spec = setting_spec(args.key)
                 value, is_set = next(
                     (v, s) for sp, v, s in effective_settings(root) if sp is spec
                 )
+                # Only a changed choice reaches Claude Code's file, so an
+                # entry someone added by hand is not removed by clearing a
+                # key that never asked for it.
+                if args.key == "claude.disableAccountDialog" and value != dialog_before:
+                    try:
+                        apply_account_dialog(value)
+                    except ConfigError:
+                        # Keep the stored choice in step with Claude Code's
+                        # file, so the command can simply be run again.
+                        set_setting(
+                            root, args.key, format_setting_value(dialog_before)
+                        )
+                        raise
                 # With settings.local.json in play, settings.json may still set it.
                 now = (
                     f"now {format_setting_value(value)}, from settings.json"
@@ -1635,21 +1678,6 @@ Examples:
                     else f"default: {format_setting_value(spec.default)}"
                 )
                 print(f"{args.key} unset ({now})")
-                if args.key == "claude.disableAccountDialog":
-                    if sync_claude_account_dialog(root):
-                        enabled = load_claude_settings(root).disable_account_dialog
-                        action_note = (
-                            f"set {CLAUDE_DISABLE_ACCOUNT_DIALOG_ENV}=1"
-                            if enabled
-                            else f"removed {CLAUDE_DISABLE_ACCOUNT_DIALOG_ENV}"
-                        )
-                        print(
-                            muted(
-                                f"Updated {abbreviate_path(str(get_claude_settings_path()))} "
-                                f"({action_note})"
-                            ),
-                            file=sys.stderr,
-                        )
             else:
                 spec = setting_spec(args.key)
                 from_base = any(s for sp, _, s in effective_settings(root) if sp is spec)
