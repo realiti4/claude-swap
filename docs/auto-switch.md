@@ -65,6 +65,8 @@ Runs safely alongside Claude Code: switches take the same credential locks Claud
 
 On some accounts, Claude Code 2.1.333 and newer stop an already-open interactive session when the login changes under it, with "This session belongs to another account". Work in that session stops until you answer, so it does not carry on unattended across an automatic switch. New sessions and `claude -p` runs are not asked.
 
+A switch answers it for sessions started on an account cswap manages: it writes the approval the dialog's "Continue, and don't ask again for …" choice stores, for every pair of accounts you added, into `.claude.json`. A pair is approved from the first switch that knows both accounts, and an open session does not read the file at once, so a message sent right at that first switch may still be stopped once. Sessions started on any other account are still asked.
+
 From Claude Code 2.1.337 you can turn the dialog off: set `CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1` in your shell, or in the `env` block of `~/.claude/settings.json`. A project's `.claude/settings.json` cannot set it. The dialog's "Continue, and don't ask again for …" choice does the same for one pair of accounts, in one direction.
 
 ## Cron and systemd timers

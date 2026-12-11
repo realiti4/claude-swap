@@ -89,7 +89,7 @@ Read next: the module docstrings of `usage_store.py`, `poll_policy.py` and `snap
 1. backs up the outgoing login into its slot, after `_classify_outgoing_credential` decides whether the live credential really belongs to that slot;
 2. reads the target slot's backup;
 3. writes the target credential to the live store;
-4. replaces `oauthAccount` in the live `.claude.json`, leaving the rest of the file alone;
+4. replaces `oauthAccount` in the live `.claude.json` and approves moving open sessions between the managed accounts, leaving the rest of the file alone;
 5. records the new active slot in `sequence.json`.
 
 A failure rolls the earlier steps back. Everything under the locks is local I/O; the identity lookup that step 1 needs is fetched before the locks are taken.
