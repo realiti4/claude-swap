@@ -50,6 +50,7 @@ class TestConfigList:
             "autoswitch.includeApiKeyAccounts",
             "autoswitch.unhealthyTicks",
             "autoswitch.model",
+            "claude.disableAccountDialog",
             "ui.theme",
             "ui.orgTag",
             "run.shareHistory",
@@ -468,3 +469,159 @@ class TestSettingsCache:
         )
         assert sw._poll_policy_inputs()[0] == 70.0
         assert sw._usage_settings().header_probe is True
+
+
+class TestDisableAccountDialogCli:
+    """`claude.disableAccountDialog` is carried into Claude Code's settings file."""
+
+    VAR = "CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG"
+
+    @pytest.fixture
+    def claude_settings(self, temp_home) -> Path:
+        return temp_home / ".claude" / "settings.json"
+
+    def test_set_true_writes_the_variable_and_false_removes_it(
+        self, claude_settings, capsys
+    ):
+        code, out, err = _run(["set", "claude.disableAccountDialog", "true"], capsys)
+        assert code == 0
+        assert "claude.disableAccountDialog = true" in out
+        assert f"Set {self.VAR}=1" in err
+        assert "started from now on" in err
+        assert "shares the conversation's history" in err
+        assert json.loads(claude_settings.read_text()) == {"env": {self.VAR: "1"}}
+
+        code, out, err = _run(["set", "claude.disableAccountDialog", "false"], capsys)
+        assert code == 0
+        assert "claude.disableAccountDialog = false" in out
+        assert f"Removed {self.VAR}" in err
+        assert json.loads(claude_settings.read_text()) == {}
+
+    def test_unset_after_true_removes_the_variable(self, claude_settings, capsys):
+        _run(["set", "claude.disableAccountDialog", "true"], capsys)
+        code, out, err = _run(["unset", "claude.disableAccountDialog"], capsys)
+        assert code == 0
+        assert "default: false" in out
+        assert f"Removed {self.VAR}" in err
+        assert json.loads(claude_settings.read_text()) == {}
+
+    def test_other_keys_leave_claude_code_settings_alone(self, claude_settings, capsys):
+        assert _run(["set", "autoswitch.threshold", "80"], capsys)[0] == 0
+        assert _run(["unset", "autoswitch.threshold"], capsys)[0] == 0
+        assert not claude_settings.exists()
+
+    def test_a_variable_added_by_hand_survives_until_the_user_says_false(
+        self, claude_settings, capsys
+    ):
+        by_hand = json.dumps({"env": {self.VAR: "1"}})
+        claude_settings.write_text(by_hand)
+
+        # The key was never set, so clearing it has nothing to undo.
+        code, _, err = _run(["unset", "claude.disableAccountDialog"], capsys)
+        assert code == 0
+        assert "nothing to do" in err
+        assert claude_settings.read_text() == by_hand
+
+        # false removes it; added back by hand, clearing that false keeps it.
+        _run(["set", "claude.disableAccountDialog", "false"], capsys)
+        assert json.loads(claude_settings.read_text()) == {}
+        claude_settings.write_text(by_hand)
+        code, _, _ = _run(["unset", "claude.disableAccountDialog"], capsys)
+        assert code == 0
+        assert claude_settings.read_text() == by_hand
+
+    def test_a_claude_code_settings_file_it_cannot_edit_fails_the_set(
+        self, claude_settings, capsys
+    ):
+        broken = '{"model": "opus",}'
+        claude_settings.write_text(broken)
+
+        code, out, err = _run(["set", "claude.disableAccountDialog", "true"], capsys)
+        assert code == 1
+        assert "not valid JSON" in err
+        assert "claude.disableAccountDialog = true" not in out
+        assert claude_settings.read_text() == broken
+
+        # cswap did not record a choice that is not in effect.
+        code, out, _ = _run(["get", "claude.disableAccountDialog", "--json"], capsys)
+        assert code == 0
+        assert json.loads(out)["value"] is False
+        assert json.loads(out)["isSet"] is False
+
+    def test_a_cswap_settings_file_it_cannot_write_leaves_claude_code_alone(
+        self, claude_settings, capsys
+    ):
+        own = _settings_file(capsys)
+        own.parent.mkdir(parents=True, exist_ok=True)
+        own.write_text('{"ui": {"theme": "dark"},}')
+
+        code, out, err = _run(["set", "claude.disableAccountDialog", "true"], capsys)
+        assert code == 1
+        assert "not valid JSON" in err
+        assert "Set CLAUDE_CODE" not in err
+        assert out == ""
+        # The failed command did not turn Claude Code's check off.
+        assert not claude_settings.exists()
+
+    def test_a_failed_set_false_keeps_the_stored_true(self, claude_settings, capsys):
+        _run(["set", "claude.disableAccountDialog", "true"], capsys)
+        broken = '{"env": {"CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG": "1"},}'
+        claude_settings.write_text(broken)
+
+        code, out, err = _run(["set", "claude.disableAccountDialog", "false"], capsys)
+        assert code == 1
+        assert "not valid JSON" in err
+        assert out == ""
+        assert claude_settings.read_text() == broken
+        code, out, _ = _run(["get", "claude.disableAccountDialog", "--json"], capsys)
+        assert json.loads(out)["value"] is True
+        assert json.loads(out)["isSet"] is True
+
+    def test_a_failed_set_leaves_no_override_in_settings_local(
+        self, claude_settings, capsys
+    ):
+        base = _settings_file(capsys)
+        base.parent.mkdir(parents=True, exist_ok=True)
+        base.write_text(json.dumps({"claude": {"disableAccountDialog": True}}))
+        local = base.with_name("settings.local.json")
+        local.write_text(json.dumps({"ui": {"theme": "dark"}}))
+        claude_settings.write_text('{"model": "opus",}')
+
+        code, _, err = _run(["set", "claude.disableAccountDialog", "false"], capsys)
+        assert code == 1
+        assert "not valid JSON" in err
+        # settings.json still decides: the local file gained no value of its
+        # own that would hide a later change there.
+        assert "claude" not in json.loads(local.read_text())
+        assert json.loads(local.read_text())["ui"] == {"theme": "dark"}
+        code, out, _ = _run(["get", "claude.disableAccountDialog"], capsys)
+        assert out.strip() == "true"
+
+    def test_a_failed_unset_keeps_the_stored_choice(self, claude_settings, capsys):
+        _run(["set", "claude.disableAccountDialog", "true"], capsys)
+        broken = '{"env": {"CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG": "1"},}'
+        claude_settings.write_text(broken)
+
+        code, out, err = _run(["unset", "claude.disableAccountDialog"], capsys)
+        assert code == 1
+        assert "not valid JSON" in err
+        assert "unset" not in out
+        assert claude_settings.read_text() == broken
+
+        # Still true, so the same command works once the file is fixed.
+        code, out, _ = _run(["get", "claude.disableAccountDialog", "--json"], capsys)
+        assert json.loads(out)["value"] is True
+        assert json.loads(out)["isSet"] is True
+        claude_settings.write_text(json.dumps({"env": {self.VAR: "1"}}))
+        code, out, _ = _run(["unset", "claude.disableAccountDialog"], capsys)
+        assert code == 0
+        assert "default: false" in out
+        assert json.loads(claude_settings.read_text()) == {}
+
+    def test_a_bad_value_is_refused_before_anything_is_written(
+        self, claude_settings, capsys
+    ):
+        code, _, err = _run(["set", "claude.disableAccountDialog", "maybe"], capsys)
+        assert code == 1
+        assert "expects true or false" in err
+        assert not claude_settings.exists()

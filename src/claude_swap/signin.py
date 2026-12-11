@@ -52,6 +52,17 @@ starts the browser with the ``browser`` setting, else ``$BROWSER``, else
 ``open``, and reads ``BROWSER=true`` as there being no browser; that value is
 what keeps it from opening one. Only the macOS build was read for this.
 
+Without the browser, the pasted code is the only way the sign-in can finish.
+The printed link is the one whose page shows a code; the link that hands the
+sign-in back to Claude Code by itself goes to the browser, which is not
+opened. Claude Code reads the code as a line from standard input whether or
+not that is a terminal, and when it is not a terminal it goes on waiting
+after the input has ended, for the browser to answer (read from the Linux
+build of Claude Code 2.1.337, and observed with it). Standard input that is
+closed, the null device or a file would therefore leave the sign-in waiting
+forever, so ``require_code_input`` refuses it before anything starts. A pipe
+is let through: a program at its other end can write the code.
+
 One sign-in runs at a time. The scratch directory has a fixed path, which
 fixes the name of its Keychain item, so a run that died half-way is cleaned
 up by the next one. A sign-in does not start until both are gone: the
@@ -66,7 +77,9 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import stat
 import subprocess
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -140,6 +153,27 @@ def sign_in_command(claude_bin: str, email: str | None, sso: bool) -> list[str]:
     return command
 
 
+def require_code_input(fd: int = 0) -> None:
+    """Refuse a sign-in whose code has no way in.
+
+    Call it for a sign-in without the browser: the code pasted on standard
+    input is then the only way it can finish (see the module docstring).
+    ``fd`` is the descriptor Claude Code inherits, not ``sys.stdin``, which a
+    caller may have swapped: the TUI does.
+
+    Raises:
+        SignInError: ``fd`` is not a terminal, a pipe or a socket, so
+            nothing can write the code into it.
+    """
+    if not _can_carry_code(fd):
+        raise SignInError(
+            "There is nowhere to paste the sign-in code: standard input is "
+            "not a terminal or a pipe. Run cswap login in a terminal, or add "
+            "--browser to finish in the default browser (one already logged "
+            "in to claude.ai signs in that account)."
+        )
+
+
 def run(
     backup_dir: Path,
     *,
@@ -176,6 +210,12 @@ def run(
                 "remove the directory if it is still there."
             )
         scratch.mkdir(mode=0o700, parents=True)
+        # Claude Code writes to the same output. When that is not a terminal,
+        # Python holds what the caller printed in a buffer, which would come
+        # out after Claude Code's lines, or not at all if the run is killed.
+        # A process started with its output closed has no sys.stdout.
+        if sys.stdout is not None:
+            sys.stdout.flush()
         try:
             returncode = subprocess.run(
                 sign_in_command(claude_bin, email, sso),
@@ -236,3 +276,41 @@ def _remove_scratch(scratch: Path) -> bool:
     item_gone = delete_macos_keychain_entry(scratch)
     shutil.rmtree(scratch, ignore_errors=True)
     return item_gone and not scratch.exists()
+
+
+def _can_carry_code(fd: int) -> bool:
+    """Whether a person or a program can still write into ``fd``.
+
+    A terminal, a pipe or a socket can. A closed descriptor, the null device
+    and a file cannot: the code exists only once the sign-in has started.
+    """
+    try:
+        if _is_terminal(fd):
+            return True
+        mode = os.fstat(fd).st_mode
+    except (OSError, ValueError):
+        return False
+    return stat.S_ISFIFO(mode) or stat.S_ISSOCK(mode)
+
+
+def _is_terminal(fd: int) -> bool:
+    """Whether ``fd`` is a terminal.
+
+    On Windows ``isatty`` is true for every character device, the null
+    device ``NUL`` included, so the console is asked instead.
+    """
+    if os.name != "nt":
+        return os.isatty(fd)
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.GetConsoleMode.argtypes = [
+        wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD),
+    ]
+    kernel32.GetConsoleMode.restype = wintypes.BOOL
+    mode = wintypes.DWORD()
+    return bool(
+        kernel32.GetConsoleMode(msvcrt.get_osfhandle(fd), ctypes.byref(mode))
+    )
