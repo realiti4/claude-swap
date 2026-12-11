@@ -217,11 +217,20 @@ class TestListJson:
         self, temp_home: Path, mock_claude_config: Path,
         sample_sequence_data: dict, capsys,
     ):
+        # Reset instant must stay FUTURE — #325 nulls a reading whose own
+        # reset has already elapsed, and a hardcoded calendar date only
+        # stays future until the wall clock catches up to it.
+        from datetime import datetime, timedelta, timezone
+
+        resets_at = (
+            (datetime.now(timezone.utc) + timedelta(hours=1))
+            .isoformat().replace("+00:00", "Z")
+        )
         sample_sequence_data["accounts"]["1"]["email"] = "test@example.com"
         active_creds = json.dumps({"claudeAiOauth": {"accessToken": "sk-active"}})
         backup_creds = json.dumps({"claudeAiOauth": {"accessToken": "sk-backup"}})
         usage = {
-            "five_hour": {"pct": 10.0, "resets_at": "2026-01-01T00:00:00Z",
+            "five_hour": {"pct": 10.0, "resets_at": resets_at,
                           "countdown": "1h", "clock": "01:00"},
         }
 
@@ -242,7 +251,7 @@ class TestListJson:
         acct1 = next(a for a in payload["accounts"] if a["number"] == 1)
         assert acct1["active"] is True
         assert acct1["usageStatus"] == "ok"
-        assert acct1["usage"]["fiveHour"]["resetsAt"] == "2026-01-01T00:00:00Z"
+        assert acct1["usage"]["fiveHour"]["resetsAt"] == resets_at
 
     def test_list_payload_includes_alias(
         self, temp_home: Path, mock_claude_config: Path,
@@ -453,6 +462,28 @@ class TestListJsonUsableAt:
         assert row["usageStatus"] == "unavailable"
         assert "usableAt" not in row
 
+    def test_a_lapsed_model_window_on_a_trust_extended_reading_is_unknown(self, switcher):
+        # The engine reads such a reading as unknown (``decision_value`` with
+        # the configured models); the list must not rank it as usable.
+        from claude_swap.usage_store import STALE_OK_S, UsageEntry
+
+        age_s = STALE_OK_S + 60.0
+        entries = self._entries()
+        entries["1"] = UsageEntry(
+            last_good={
+                "five_hour": {"pct": 20.0, "resets_at": _iso_in(600)},
+                "seven_day": {"pct": 30.0, "resets_at": _iso_in(86400)},
+                "scoped": [{"name": "Fable", "pct": 100.0, "resets_at": _iso_in(-600)}],
+            },
+            fetched_at=time.time() - age_s,
+            age_s=age_s,
+            trust_extended=True,
+        )
+        switcher._poll_inputs_override = (95.0, None, ("Fable",))
+        payload = self._payload(switcher, entries, usable_first=True)
+        assert [a["number"] for a in payload["accounts"]] == [4, 3, 1, 2]
+        assert "usableAt" not in payload["accounts"][2]
+
 
 # --------------------------------------------------------------------------- #
 # --status --json
@@ -474,9 +505,18 @@ class TestStatusJson:
         self, temp_home: Path, mock_claude_config: Path,
         sample_sequence_data: dict, capsys,
     ):
+        # Reset instant must stay FUTURE — #325 nulls a reading whose own
+        # reset has already elapsed, and a hardcoded calendar date only
+        # stays future until the wall clock catches up to it.
+        from datetime import datetime, timedelta, timezone
+
+        resets_at = (
+            (datetime.now(timezone.utc) + timedelta(hours=1))
+            .isoformat().replace("+00:00", "Z")
+        )
         sample_sequence_data["accounts"]["1"]["email"] = "test@example.com"
         active_creds = json.dumps({"claudeAiOauth": {"accessToken": "sk-active"}})
-        usage = {"five_hour": {"pct": 25.0, "resets_at": "2026-01-01T00:00:00Z",
+        usage = {"five_hour": {"pct": 25.0, "resets_at": resets_at,
                                "countdown": "1h", "clock": "01:00"}}
 
         switcher = ClaudeAccountSwitcher()
@@ -493,7 +533,7 @@ class TestStatusJson:
         assert active["number"] == 1
         assert active["managed"] is True
         assert active["usageStatus"] == "ok"
-        assert active["usage"]["fiveHour"]["resetsAt"] == "2026-01-01T00:00:00Z"
+        assert active["usage"]["fiveHour"]["resetsAt"] == resets_at
         assert payload["totalManagedAccounts"] == 2
 
     def test_status_managed_includes_display_grade_last_good(
@@ -836,6 +876,18 @@ class TestAccountRowDisabled:
     def test_disabled_absent_by_default(self):
         row = account_row(1, "a@example.com", "", "", False, None)
         assert "disabled" not in row
+
+
+def test_the_relogin_remedy_runs_from_any_active_slot():
+    """A slot is normally quarantined while some OTHER account is active.
+    `cswap add` captures the ACTIVE credential and refuses then, which is why
+    the remedy once named a switch first. `cswap login` signs a slot in
+    without touching the active login, so the remedy needs no switch."""
+    from claude_swap.switcher import SENTINEL_NOTES
+    from claude_swap.json_output import USAGE_RELOGIN_REQUIRED
+    relogin = SENTINEL_NOTES[USAGE_RELOGIN_REQUIRED]
+    assert relogin.endswith("cswap login"), relogin
+    assert "switch" not in relogin.lower(), relogin
 
 
 class TestUsageFromJson:
