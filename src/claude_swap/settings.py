@@ -74,6 +74,10 @@ class AutoSwitchSettings:
     interval_seconds: float = 60.0
     cooldown_seconds: float = 300.0
     hysteresis_pct: float = 10.0
+    # Room margin for the 7-day and per-model windows in room-margin checks
+    # (consume-first, tight-landing tie-break, stale-landing). None = use
+    # ``hysteresis_pct`` for every window.
+    weekly_hysteresis_pct: float | None = None
     strategy: str = "best"  # Opt-in alternatives are in AUTOSWITCH_STRATEGIES.
     include_api_key_accounts: bool = False
     unhealthy_ticks: int = 3
@@ -204,6 +208,10 @@ SETTING_SPECS: dict[str, SettingSpec] = {
         SettingSpec(
             "autoswitch", "hysteresisPct", "hysteresis_pct", "float", 0.0, 50.0,
             help="A target must beat the active account by this many pct of headroom",
+        ),
+        SettingSpec(
+            "autoswitch", "weeklyHysteresisPct", "weekly_hysteresis_pct", "float", 0.0, 50.0,
+            help="Room margin for 7d/per-model windows under consume-first (unset: hysteresisPct)",
         ),
         SettingSpec(
             "autoswitch", "strategy", "strategy", "choice",

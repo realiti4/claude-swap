@@ -68,6 +68,18 @@ def line_headroom(pct: float, line: float, threshold: float) -> float:
     return (100.0 - threshold) * (100.0 - pct) / (100.0 - line)
 
 
+def window_room_margin(
+    label: str, hysteresis_pct: float, weekly_hysteresis_pct: float | None
+) -> float:
+    """Room margin required under one window's switch line:
+    ``weekly_hysteresis_pct`` for every window that resets weekly (7d and
+    per-model), ``hysteresis_pct`` for the 5h window and for all of them while
+    no weekly margin is configured."""
+    if weekly_hysteresis_pct is None or label == FIVE_HOUR_LABEL:
+        return hysteresis_pct
+    return weekly_hysteresis_pct
+
+
 def line_room(
     windows: Iterable[tuple[str, float, str | None]],
     threshold: float,
@@ -89,6 +101,33 @@ def line_room(
         for label, pct, _ in windows
     ]
     return min(rooms) if rooms else None
+
+
+def has_line_room(
+    windows: Iterable[tuple[str, float, str | None]],
+    threshold: float,
+    hysteresis_pct: float,
+    weekly_threshold: float | None = None,
+    weekly_hysteresis_pct: float | None = None,
+) -> bool | None:
+    """Whether every window sits at least its own room margin under its own
+    switch line (``line - pct >= margin``). ``None`` when the account reports
+    no window.
+
+    With ``weekly_hysteresis_pct is None`` every window uses
+    ``hysteresis_pct``, matching ``line_room(...) >= hysteresis_pct`` bit for
+    bit. Setting ``weekly_hysteresis_pct`` lets weekly/per-model windows run
+    closer to their line under ``consume-first`` without loosening the 5h
+    margin.
+    """
+    seen = False
+    for label, pct, _ in windows:
+        seen = True
+        line = window_line(label, threshold, weekly_threshold)
+        margin = window_room_margin(label, hysteresis_pct, weekly_hysteresis_pct)
+        if line - pct < margin:
+            return False
+    return True if seen else None
 
 
 @dataclass(frozen=True)
