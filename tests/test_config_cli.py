@@ -97,6 +97,8 @@ class TestConfigList:
 
         by_key = {entry["key"]: entry for entry in payload["settings"]}
         assert set(by_key) == set(SETTING_SPECS)
+        assert by_key["claude.disableAccountDialog"]["value"] is False
+        assert by_key["claude.disableAccountDialog"]["isSet"] is False
         assert by_key["autoswitch.threshold"]["value"] == 90.0
         assert by_key["autoswitch.threshold"]["isSet"] is False
         # An unset weekly line reports null, not the threshold it falls back
