@@ -84,6 +84,9 @@ class AutoSwitchSettings:
     # 5h/7d windows still have headroom. None = account-wide 5h/7d only
     # (default).
     model: str | None = None
+    # Opt-in: let `cswap auto` also keep OAuth accounts' five-hour windows
+    # started. The warmer keeps its own five-hour duplicate-spend guard.
+    warmup_five_hour: bool = False
 
 
 @dataclass(frozen=True)
@@ -221,6 +224,10 @@ SETTING_SPECS: dict[str, SettingSpec] = {
         SettingSpec(
             "autoswitch", "model", "model", "string",
             help="Also switch on these models' weekly limits (e.g. Fable, Fable,Opus, or all)",
+        ),
+        SettingSpec(
+            "autoswitch", "warmupFiveHour", "warmup_five_hour", "bool",
+            help="Let cswap auto start cold or unconfirmed five-hour windows",
         ),
         SettingSpec(
             "ui", "theme", "theme", "choice", choices=("dark", "light", "auto"),
@@ -383,7 +390,11 @@ def _clamped(settings: AutoSwitchSettings) -> AutoSwitchSettings:
             clamped = num(value, spec.default, spec.lo, spec.hi)
             kwargs[spec.field] = int(clamped) if spec.kind == "int" else clamped
         elif spec.kind == "bool":
-            if isinstance(value, str):
+            if spec.field == "warmup_five_hour":
+                # This opt-in can spend quota; only a real JSON boolean may
+                # enable it. In particular, the string "false" is truthy.
+                kwargs[spec.field] = value if isinstance(value, bool) else spec.default
+            elif isinstance(value, str):
                 # Never bool(str): bool("false") is True, so a hand-edited
                 # quoted "false" would switch the flag on rather than off. A
                 # quoted boolean is read by the same words `cswap config set`

@@ -1023,6 +1023,8 @@ def run(switcher) -> int:
                     # engine emits it once per run; dropping it would leave a
                     # menu-bar user with a silently inert filter.
                     rumps.notification("claude-swap", "Configuration warning", ev.human())
+                elif ev.kind == "warmup" and getattr(ev, "action", None) == "failed":
+                    rumps.notification("claude-swap", "Five-hour warm-up failed", ev.human())
                 elif ev.kind == "error":
                     # A failed tick. The engine retries by itself, so dropping
                     # this hid a switch that could never succeed; say it once

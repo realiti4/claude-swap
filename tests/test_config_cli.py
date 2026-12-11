@@ -50,6 +50,7 @@ class TestConfigList:
             "autoswitch.includeApiKeyAccounts",
             "autoswitch.unhealthyTicks",
             "autoswitch.model",
+            "autoswitch.warmupFiveHour",
             "ui.theme",
             "ui.orgTag",
             "run.shareHistory",
@@ -59,7 +60,7 @@ class TestConfigList:
             "usage.requestLog",
         ):
             assert key in out
-        assert out.count("(default)") == 16
+        assert out.count("(default)") == 17
 
     def test_set_key_not_marked_default(self, temp_home, capsys):
         _run(["set", "autoswitch.cooldownSeconds", "600"], capsys)
@@ -86,7 +87,7 @@ class TestConfigList:
         assert payload["schemaVersion"] == 1
         assert payload["path"].endswith("settings.json")
         by_key = {entry["key"]: entry for entry in payload["settings"]}
-        assert len(by_key) == 16
+        assert len(by_key) == 17
         assert by_key["autoswitch.threshold"]["value"] == 90.0
         assert by_key["autoswitch.threshold"]["isSet"] is False
         # An unset weekly line reports null, not the threshold it falls back
@@ -94,6 +95,7 @@ class TestConfigList:
         assert by_key["autoswitch.weeklyThreshold"]["value"] is None
         assert by_key["autoswitch.weeklyThreshold"]["isSet"] is False
         assert by_key["autoswitch.includeApiKeyAccounts"]["value"] is False
+        assert by_key["autoswitch.warmupFiveHour"]["value"] is False
         assert by_key["updates.check"]["value"] is True
         assert payload["unrecognized"] == []
 
@@ -180,6 +182,15 @@ class TestConfigSetGet:
         assert "= false" in out
         raw = json.loads(_settings_file(capsys).read_text())
         assert raw["autoswitch"]["includeApiKeyAccounts"] is False
+
+    def test_set_five_hour_warmup(self, temp_home, capsys):
+        code, out, _ = _run(
+            ["set", "autoswitch.warmupFiveHour", "yes"], capsys
+        )
+        assert code == 0
+        assert "= true" in out
+        raw = json.loads(_settings_file(capsys).read_text())
+        assert raw["autoswitch"]["warmupFiveHour"] is True
 
     def test_fable_probe_alone_says_it_needs_the_header_probe(
         self, temp_home, capsys

@@ -97,6 +97,10 @@ cswap auto --model Fable             # also switch when the Fable weekly limit i
 cswap auto --strategy weekly-first   # spend the soonest-expiring weekly quota first
 cswap auto --once                    # single check-and-switch, for cron/scripts
 cswap auto --dry-run                 # log what it would do, never switch
+
+# One process can also keep five-hour windows started (opt-in, spends quota):
+cswap config set autoswitch.warmupFiveHour true
+cswap auto
 ```
 
 <details>
@@ -129,6 +133,7 @@ The weekly ones exist because weekly quota left unused at its reset is lost.
 - If a usage check fails it keeps using the last-known numbers for a limited time while it retries, and an expired token on an idle machine makes it hold rather than fail over.
 - An account whose refresh token has died is quarantined and reported until you [re-add it](#refresh-expired-tokens).
 - API-key accounts are never rotated onto unless you pass `--include-api-key-accounts`.
+- **Five-hour warm-up (opt-in).** `cswap config set autoswitch.warmupFiveHour true`, or press `w` on the TUI's Auto screen, makes the same `cswap auto` process start the five-hour window of accounts that have none, every ten minutes. It sends one small Haiku request per cold account, so it spends quota. See [Keep five-hour windows warm](#keep-five-hour-windows-warm-opt-in).
 
 For cron/systemd timers, `--once` reports the outcome in its exit code (`0` switched, `1` error, `2` nothing to do, `3` blocked — no viable target), and `--json` emits one JSON event per line:
 
@@ -139,6 +144,18 @@ For cron/systemd timers, `--once` reports the outcome in its exit code (`0` swit
 Defaults like the threshold and cooldown are configurable with `cswap config set autoswitch.threshold 80` — flags override them (see [Configuration](#configuration)).
 
 </details>
+
+### Keep five-hour windows warm (opt-in)
+
+`cswap warmup` checks stored OAuth accounts every ten minutes and sends one minimal Haiku request to any account with no live five-hour window. It spends real five-hour and weekly quota and is off unless you run it or set `autoswitch.warmupFiveHour`. Use it without auto-switching, or let `cswap auto` do it, but run only one of the two.
+
+```bash
+cswap warmup --once --dry-run   # show every decision, spend nothing
+cswap warmup --once             # warm confirmed-cold accounts once
+cswap warmup                    # keep checking in the foreground
+```
+
+The rules (which accounts are skipped, how unavailable usage is handled, the duplicate-spend guard) are in [docs/auto-switch.md](https://github.com/realiti4/claude-swap/blob/main/docs/auto-switch.md#five-hour-warm-up).
 
 The exact rules (margins, landing, polling cadence, tier handling) are in [docs/auto-switch.md](https://github.com/realiti4/claude-swap/blob/main/docs/auto-switch.md).
 
@@ -215,6 +232,7 @@ This replaces the stored login without creating a duplicate, whether or not it i
 cswap run 2                     # Run an account in this terminal only (session mode)
 cswap rc 2 laptop -w            # Remote Control named laptop, each new session in its own git worktree
 cswap auto                      # Auto-switch when nearing rate limits (see above)
+cswap warmup                    # Keep five-hour windows ready (opt-in quota spend)
 cswap config                    # Show or edit settings (see Configuration below)
 cswap list                      # Show all accounts with 5h/7d usage and reset times
 cswap list --token-status       # Add source-labelled OAuth token diagnostics
@@ -274,7 +292,7 @@ The original flag spellings (`cswap --switch`, `cswap --list`, ...) keep working
 | macOS | macOS Keychain | `~/.claude-swap-backup/` |
 | Linux / WSL | File-based (inside the backup directory, under `credentials/`) | `${XDG_DATA_HOME:-~/.local/share}/claude-swap/` |
 
-Session-mode profiles (`cswap run`) live under the backup directory in `sessions/`. Claude Desktop windows (`cswap desktop`) keep their data in `desktop/`. Tool preferences (`settings.json`) and auto-switch state (`autoswitch_state.json` — cooldown and quarantined accounts; delete it to reset) live in the backup directory root.
+Session-mode profiles (`cswap run`) live under the backup directory in `sessions/`. Claude Desktop windows (`cswap desktop`) keep their data in `desktop/`. Tool preferences (`settings.json`), auto-switch state (`autoswitch_state.json` — cooldown and quarantined accounts; delete it to reset), and five-hour warmer state (`warmup_state.json`) live in the backup directory root.
 
 On Linux/WSL, set `XDG_DATA_HOME` to override the default location.
 
