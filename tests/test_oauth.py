@@ -6,6 +6,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import ssl
 import urllib.error
 from datetime import datetime, timezone
@@ -32,6 +33,22 @@ class TestExtractAccessToken:
 
     def test_empty_string(self):
         assert oauth.extract_access_token("") is None
+
+
+class TestIsOauthTokenExpired:
+    """A non-finite numeric stamp must answer like a missing one, not raise."""
+
+    def test_infinity_is_not_expired(self):
+        assert oauth.is_oauth_token_expired(float("inf")) is False
+
+    def test_negative_infinity_is_not_expired(self):
+        assert oauth.is_oauth_token_expired(float("-inf")) is False
+
+    def test_nan_is_not_expired(self):
+        assert oauth.is_oauth_token_expired(float("nan")) is False
+
+    def test_oversized_int_is_not_expired(self):
+        assert oauth.is_oauth_token_expired(10**400) is False
 
 
 class TestAccountHeadroom:
@@ -612,6 +629,31 @@ class TestRefreshOAuthCredentials:
         assert seen_body["client_id"] == oauth.OAUTH_CLIENT_ID
         assert "scope" not in seen_body
 
+    def test_wrapper_attributes_its_post_to_the_caller_slot(self, caplog):
+        """The wrapper still called `try_refresh_oauth_credentials` with no
+        `slot`, so this was the one refresh POST left logging "for account
+        None" — the only one of the two entry points into the refresh POST
+        that a caller with a known slot could not date."""
+        mock_response = MagicMock()
+        mock_response.read.return_value = json.dumps({
+            "access_token": "new-access",
+            "refresh_token": "new-refresh",
+            "expires_in": 3600,
+        }).encode()
+        mock_response.__enter__ = lambda s: s
+        mock_response.__exit__ = MagicMock(return_value=False)
+
+        with patch("claude_swap.oauth.urllib.request.urlopen",
+                   return_value=mock_response), \
+             caplog.at_level(logging.INFO, logger="claude-swap"):
+            oauth.refresh_oauth_credentials(self._make_credentials(), slot="7")
+
+        messages = [r.getMessage() for r in caplog.records]
+        assert any(
+            re.fullmatch(r"Refresh POST for account 7: ok in \d+\.\d s", m)
+            for m in messages
+        ), messages
+
 
 class TestTryRefreshOAuthCredentials:
     """Typed refresh outcomes: permanent vs transient failure classification."""
@@ -619,11 +661,17 @@ class TestTryRefreshOAuthCredentials:
     _make_credentials = staticmethod(TestRefreshOAuthCredentials._make_credentials)
 
     @staticmethod
-    def _http_error(code, body: bytes, msg="err"):
+    def _http_error(code, body: bytes, msg="err", headers=None):
+        import email.message
         import io
 
+        hdrs = None
+        if headers is not None:
+            hdrs = email.message.Message()
+            for k, v in headers.items():
+                hdrs[k] = v
         return urllib.error.HTTPError(
-            oauth.OAUTH_TOKEN_URL, code, msg, hdrs=None, fp=io.BytesIO(body)
+            oauth.OAUTH_TOKEN_URL, code, msg, hdrs=hdrs, fp=io.BytesIO(body)
         )
 
     def test_success_rotates_and_has_no_error(self):
@@ -646,12 +694,180 @@ class TestTryRefreshOAuthCredentials:
         assert rotated["accessToken"] == "new-access"
         assert rotated["refreshToken"] == "new-refresh"
 
-    def test_invalid_grant_body_on_400_is_permanent(self):
-        err = self._http_error(400, b'{"error": "invalid_grant"}')
-        with patch("claude_swap.oauth.urllib.request.urlopen", side_effect=err):
+    @pytest.mark.no_oauth_profile_fake
+    def test_refresh_keeps_the_previous_blobs_tier(self):
+        credentials = json.dumps({
+            "organizationUuid": "org-1",
+            "claudeAiOauth": {
+                "accessToken": "old-access",
+                "refreshToken": "old-refresh",
+                "expiresAt": 0,
+                "subscriptionType": "pro",
+                "rateLimitTier": "default_claude_ai",
+            },
+        })
+        mock_response = MagicMock()
+        mock_response.read.return_value = json.dumps({
+            "access_token": "new-access",
+            "refresh_token": "new-refresh",
+            "expires_in": 3600,
+            "scope": "user:profile user:inference",
+        }).encode()
+        mock_response.__enter__ = lambda s: s
+        mock_response.__exit__ = MagicMock(return_value=False)
+
+        with patch(
+            "claude_swap.oauth.urllib.request.urlopen", return_value=mock_response
+        ) as urlopen:
+            outcome = oauth.try_refresh_oauth_credentials(credentials)
+
+        assert urlopen.call_count == 1  # a blob that has its tier asks the profile nothing
+        rotated = json.loads(outcome.credentials)
+        oauth_blob = rotated["claudeAiOauth"]
+        assert oauth_blob["subscriptionType"] == "pro"
+        assert oauth_blob["rateLimitTier"] == "default_claude_ai"
+        assert rotated["organizationUuid"] == "org-1"
+        assert oauth_blob["accessToken"] == "new-access"
+        assert oauth_blob["refreshToken"] == "new-refresh"
+        assert oauth_blob["scopes"] == ["user:profile", "user:inference"]
+
+    @pytest.mark.no_oauth_profile_fake
+    def test_refresh_of_a_tierless_blob_makes_only_the_grant_post(self):
+        """The profile GET never runs between the grant POST and the successor's persist."""
+        mock_response = MagicMock()
+        mock_response.read.return_value = json.dumps({
+            "access_token": "new-access", "refresh_token": "new-refresh", "expires_in": 3600,
+        }).encode()
+        mock_response.__enter__ = lambda s: s
+        mock_response.__exit__ = MagicMock(return_value=False)
+
+        with patch(
+            "claude_swap.oauth.urllib.request.urlopen", return_value=mock_response
+        ) as urlopen:
             outcome = oauth.try_refresh_oauth_credentials(self._make_credentials())
+
+        assert urlopen.call_count == 1
+        assert "subscriptionType" not in json.loads(outcome.credentials)["claudeAiOauth"]
+
+    @pytest.mark.no_oauth_profile_fake
+    @pytest.mark.parametrize("extra, profile, filled", [
+        ({}, {"account": {"uuid": "u"}, "organization": {
+            "organization_type": "claude_max", "rate_limit_tier": "default_claude_max_20x"}},
+         {"subscriptionType": "max", "rateLimitTier": "default_claude_max_20x",
+          "subscriptionTypeSource": "sign_in"}),
+        ({}, {"account": {"uuid": "u"}, "organization": {
+            "organization_type": "claude_free", "rate_limit_tier": "default"}}, {}),
+        ({}, urllib.error.URLError("down"), {}),
+        # cswap wrote this one itself, so it has no source: CC would fetch the
+        # PINNED account's profile for it. The slot's own profile corrects and stamps it.
+        ({"subscriptionType": "pro", "rateLimitTier": "default_claude_ai"},
+         {"account": {"uuid": "u"}, "organization": {
+             "organization_type": "claude_max", "rate_limit_tier": "default_claude_max_20x"}},
+         {"subscriptionType": "max", "rateLimitTier": "default_claude_max_20x",
+          "subscriptionTypeSource": "sign_in"}),
+        ({"subscriptionType": "pro", "rateLimitTier": None, "subscriptionTypeSource": "profile"},
+         {"account": {"uuid": "u"}, "organization": {
+             "organization_type": "claude_max", "rate_limit_tier": "default_claude_max_20x"}},
+         {"subscriptionType": "max", "rateLimitTier": "default_claude_max_20x",
+          "subscriptionTypeSource": "sign_in"}),
+        # CC's own profile writer under a pin saves the PINNED account's tier
+        # (T3674): "profile" is never trusted as the slot's own, tier or not.
+        ({"subscriptionType": "max", "rateLimitTier": "default_claude_max_20x",
+          "subscriptionTypeSource": "profile"},
+         {"account": {"uuid": "u"}, "organization": {
+             "organization_type": "claude_enterprise", "rate_limit_tier": "default_claude_zero"}},
+         {"subscriptionType": "enterprise", "rateLimitTier": "default_claude_zero",
+          "subscriptionTypeSource": "sign_in"}),
+        # A profile that names the type and no tier must not leave the pinned
+        # account's tier under the slot's own stamp.
+        ({"subscriptionType": "max", "rateLimitTier": "default_claude_max_20x",
+          "subscriptionTypeSource": "profile"},
+         {"account": {"uuid": "u"}, "organization": {"organization_type": "claude_enterprise"}},
+         {"subscriptionType": "enterprise", "rateLimitTier": None,
+          "subscriptionTypeSource": "sign_in"}),
+    ], ids=["max", "unmapped-type", "network", "unsourced-pro", "pro-without-tier",
+            "profile-written-max", "profile-without-tier"])
+    def test_fill_missing_tier_from_the_profile(self, extra, profile, filled):
+        resp = MagicMock()
+        resp.read.return_value = json.dumps(profile).encode() if isinstance(profile, dict) else b""
+        resp.__enter__ = lambda s: s
+        resp.__exit__ = MagicMock(return_value=False)
+        credentials = json.loads(self._make_credentials())
+        credentials["claudeAiOauth"].update(extra)
+        with patch(
+            "claude_swap.oauth.urllib.request.urlopen",
+            side_effect=profile if isinstance(profile, Exception) else None,
+            return_value=resp,
+        ) as urlopen:
+            result = oauth.fill_missing_tier(json.dumps(credentials))
+
+        blob = json.loads(result)["claudeAiOauth"]
+        assert blob["refreshToken"] == "old-refresh"
+        keys = ("subscriptionType", "rateLimitTier", "subscriptionTypeSource")
+        if filled:
+            assert {k: blob.get(k) for k in keys} == filled
+            # CC's own sign_in writer stores no verifiedAt, and its save helpers drop it
+            # from a sign_in blob: a written one would be ignored and then stripped.
+            assert "subscriptionTypeVerifiedAt" not in blob
+        else:
+            assert result == json.dumps(credentials)
+        assert urlopen.call_count == 1  # one own-profile GET, whatever it answered
+        assert urlopen.call_args[0][0].headers["Authorization"] == "Bearer old-access"
+
+    @pytest.mark.no_oauth_profile_fake
+    @pytest.mark.parametrize("credentials", [
+        "not json",
+        '{"claudeAiOauth": {"accessToken": "t", "subscriptionType": "pro",'
+        ' "subscriptionTypeSource": "sign_in", "rateLimitTier": "default_claude_ai"}}',
+    ])
+    def test_fill_missing_tier_leaves_other_input_alone(self, credentials):
+        with patch("claude_swap.oauth.urllib.request.urlopen") as urlopen:
+            assert oauth.fill_missing_tier(credentials) == credentials
+        urlopen.assert_not_called()
+
+    def test_carry_tier_copies_the_donors_source_and_verified_at_as_they_are(self):
+        keys = ("subscriptionType", "rateLimitTier", "subscriptionTypeSource",
+                "subscriptionTypeVerifiedAt")
+        sourced = {"subscriptionType": "max", "rateLimitTier": "t20",
+                   "subscriptionTypeSource": "profile", "subscriptionTypeVerifiedAt": 1700000000000}
+        for donor, carried in ((sourced, sourced), (
+                {"subscriptionType": "max", "rateLimitTier": "t20"},
+                {"subscriptionType": "max", "rateLimitTier": "t20"})):  # nothing invented
+            result = oauth.carry_tier(
+                self._make_credentials(), json.dumps({"claudeAiOauth": {"accessToken": "d", **donor}})
+            )
+            blob = json.loads(result)["claudeAiOauth"]
+            assert {k: blob[k] for k in keys if k in blob} == carried
+
+    def test_equal_but_tier_ignores_only_the_tier_keys(self):
+        def blob(**kw):
+            return json.dumps({"claudeAiOauth": {"accessToken": "a", "refreshToken": "r", **kw}})
+
+        assert oauth.equal_but_tier(blob(), blob())
+        assert oauth.equal_but_tier(blob(), blob(**dict.fromkeys(oauth.TIER_KEYS, "x")))
+        for other in (blob(accessToken="b"), blob(expiresAt=1), blob(scopes=["s"])):
+            assert not oauth.equal_but_tier(blob(subscriptionType="max"), other)
+        assert not oauth.equal_but_tier(blob(), json.dumps({"claudeAiOauth": {}, "other": 1}))
+        assert oauth.equal_but_tier("not json", "not json")
+        assert not oauth.equal_but_tier("not json", '{"apiKey": "k"}')
+        assert not oauth.equal_but_tier('{"apiKey": "k"}', '{"apiKey": "j"}')
+
+    def test_invalid_grant_body_on_400_is_permanent(self, caplog):
+        err = self._http_error(400, b'{"error": "invalid_grant"}')
+        with patch("claude_swap.oauth.urllib.request.urlopen", side_effect=err), \
+             caplog.at_level(logging.INFO, logger="claude-swap"):
+            outcome = oauth.try_refresh_oauth_credentials(
+                self._make_credentials(), slot="3"
+            )
         assert outcome.credentials is None
         assert outcome.error == "invalid_grant"
+        assert any(
+            re.fullmatch(
+                r"Refresh POST for account 3: failed \(invalid_grant\) in \d+\.\d s",
+                r.getMessage(),
+            )
+            for r in caplog.records
+        ), [r.getMessage() for r in caplog.records]
 
     def test_400_without_marker_is_transient(self):
         err = self._http_error(400, b'{"error": "temporarily_unavailable"}')
@@ -672,6 +888,77 @@ class TestTryRefreshOAuthCredentials:
         ):
             outcome = oauth.try_refresh_oauth_credentials(self._make_credentials())
         assert outcome.error == "transient"
+
+    def _transient_info(self, caplog, exc):
+        """The INFO lines of one refresh POST that raised ``exc``."""
+        with patch("claude_swap.oauth.urllib.request.urlopen", side_effect=exc), \
+             caplog.at_level(logging.INFO, logger="claude-swap"):
+            outcome = oauth.try_refresh_oauth_credentials(
+                self._make_credentials(), slot="3"
+            )
+        assert outcome.error == "transient"
+        return [r.getMessage() for r in caplog.records if r.levelno == logging.INFO]
+
+    @pytest.mark.parametrize(
+        "code,headers,cause",
+        [
+            (429, {"Retry-After": "30", "X-Request-Id": "req_abc"},
+             "HTTP 429, retry-after=30, x-request-id=req_abc"),
+            (500, None, "HTTP 500"),
+            (429, {}, "HTTP 429"),
+            # CR/LF dropped (no forged line), an emptied value omitted.
+            (429, {"Retry-After": "\r\n ", "X-Request-Id": "req_a\r\nForged: x"},
+             "HTTP 429, x-request-id=req_aForged: x"),
+            # An RFC 9110 HTTP-date keeps its spaces.
+            (429, {"Retry-After": "Wed, 21 Oct 2015 07:28:00 GMT"},
+             "HTTP 429, retry-after=Wed 21 Oct 2015 07:28:00 GMT"),
+            (429, {"X-Request-Id": "A" * 200}, "HTTP 429, x-request-id=" + "A" * 64),
+            # str.isalnum() is True for non-ASCII letters and digits; they are dropped.
+            (429, {"X-Request-Id": "réq٣"}, "HTTP 429, x-request-id=rq"),
+        ],
+    )
+    def test_transient_http_failure_log_names_status_and_headers(
+        self, caplog, code, headers, cause
+    ):
+        body = b'{"detail": "BODYTEXT old-access old-refresh"}'
+        err = self._http_error(code, body, headers=headers)
+        messages = self._transient_info(caplog, err)
+        assert len(messages) == 1
+        assert re.fullmatch(
+            rf"Refresh POST for account 3: failed \(transient\): {re.escape(cause)} in \d+\.\d s",
+            messages[0],
+        ), messages
+
+    def test_transient_exception_log_names_the_class_only(self, caplog):
+        messages = self._transient_info(caplog, TimeoutError("old-refresh BODYTEXT"))
+        assert len(messages) == 1
+        assert re.fullmatch(
+            r"Refresh POST for account 3: failed \(transient\): TimeoutError in \d+\.\d s",
+            messages[0],
+        ), messages
+
+    @pytest.mark.parametrize(
+        "reason,line",
+        [
+            ("old-access BODYTEXT", "OAuth refresh not sent: URLError"),
+            # urllib wraps a connect-phase OSError: the wrapped class tells them apart.
+            (ConnectionRefusedError("old-refresh BODYTEXT"),
+             "OAuth refresh not sent: ConnectionRefusedError"),
+            (TimeoutError("old-access BODYTEXT"), "(TimeoutError)"),
+        ],
+    )
+    def test_a_wrapped_failure_log_names_the_class_only(self, caplog, reason, line):
+        with patch(
+            "claude_swap.oauth.urllib.request.urlopen",
+            side_effect=urllib.error.URLError(reason),
+        ), caplog.at_level(logging.DEBUG, logger="claude-swap"):
+            outcome = oauth.try_refresh_oauth_credentials(
+                self._make_credentials(), slot="3"
+            )
+        assert outcome.error == "transient"
+        [message] = [r.getMessage() for r in caplog.records]
+        assert line in message
+        assert "BODYTEXT" not in message and "old-" not in message
 
     def test_no_reply_is_logged_with_the_generation(self, caplog):
         """A refresh that got no reply may still have been consumed server-side,
@@ -865,6 +1152,85 @@ class TestTryRefreshOAuthCredentials:
         err = self._http_error(400, b'{"error": "invalid_grant"}')
         with patch("claude_swap.oauth.urllib.request.urlopen", side_effect=err):
             assert oauth.refresh_oauth_credentials(self._make_credentials()) is None
+
+    @pytest.mark.parametrize(
+        "bad_body,check",
+        [
+            (
+                {"refresh_token": "new-refresh"},
+                lambda rotated: rotated["expiresAt"] == 0,
+            ),
+            (
+                {
+                    "access_token": "new-access", "expires_in": "not-a-number",
+                    "refresh_token": "new-refresh",
+                },
+                lambda rotated: (
+                    rotated["expiresAt"] == 0
+                    and rotated["accessToken"] == "new-access"
+                ),
+            ),
+            (
+                {
+                    "access_token": "new-access", "expires_in": float("inf"),
+                    "refresh_token": "new-refresh",
+                },
+                lambda rotated: (
+                    rotated["expiresAt"] == 0
+                    and rotated["accessToken"] == "new-access"
+                ),
+            ),
+            (
+                {
+                    "access_token": "new-access", "expires_in": float("nan"),
+                    "refresh_token": "new-refresh",
+                },
+                lambda rotated: (
+                    rotated["expiresAt"] == 0
+                    and rotated["accessToken"] == "new-access"
+                ),
+            ),
+            (
+                {
+                    "access_token": "new-access", "expires_in": 3600,
+                    "refresh_token": "new-refresh", "scope": ["user:profile"],
+                },
+                lambda rotated: (
+                    rotated["scopes"]
+                    == ["user:profile", "user:inference", "user:sessions:claude_code"]
+                    and rotated["expiresAt"] > 0
+                ),
+            ),
+        ],
+        ids=[
+            "missing-access-token", "non-numeric-expires-in",
+            "infinite-expires-in", "nan-expires-in", "non-string-scope",
+        ],
+    )
+    def test_malformed_200_body_still_keeps_the_new_refresh_token(
+        self, bad_body, check
+    ):
+        """The token endpoint already answered 200 -- the grant is consumed
+        whatever the body's shape. A missing/mistyped `access_token` or
+        `expires_in` must not raise into the generic `except Exception`
+        (which reports `transient` and makes the caller re-POST the very
+        refresh token the server just spent); it must still capture a new
+        `refresh_token` when the body carries one, forcing `expiresAt` to 0
+        so the next reader refreshes again instead."""
+        mock_response = MagicMock()
+        mock_response.read.return_value = json.dumps(bad_body).encode()
+        mock_response.__enter__ = lambda s: s
+        mock_response.__exit__ = MagicMock(return_value=False)
+
+        with patch(
+            "claude_swap.oauth.urllib.request.urlopen", return_value=mock_response
+        ):
+            outcome = oauth.try_refresh_oauth_credentials(self._make_credentials())
+
+        assert outcome.error is None
+        rotated = json.loads(outcome.credentials)["claudeAiOauth"]
+        assert rotated["refreshToken"] == "new-refresh"
+        assert check(rotated)
 
 
 class TestBuildTokenStatus:
@@ -2243,26 +2609,32 @@ class TestInvalidGrantPropagation:
     from a transient 'refresh-failed', so the store can quarantine the account."""
 
     @staticmethod
-    def _expired_credentials() -> str:
+    def _expired_credentials(refresh_token_expires_at=None) -> str:
         from datetime import timedelta
         past_ms = int(
             (datetime.now(timezone.utc) - timedelta(hours=1)).timestamp() * 1000
         )
-        return json.dumps({"claudeAiOauth": {
+        blob = {"claudeAiOauth": {
             "accessToken": "old-access", "refreshToken": "dead-refresh",
             "expiresAt": past_ms,
-        }})
+        }}
+        if refresh_token_expires_at is not None:
+            blob["claudeAiOauth"]["refreshTokenExpiresAt"] = refresh_token_expires_at
+        return json.dumps(blob)
 
     @staticmethod
-    def _valid_credentials() -> str:
+    def _valid_credentials(refresh_token_expires_at=None) -> str:
         from datetime import timedelta
         future_ms = int(
             (datetime.now(timezone.utc) + timedelta(hours=1)).timestamp() * 1000
         )
-        return json.dumps({"claudeAiOauth": {
+        blob = {"claudeAiOauth": {
             "accessToken": "good-access", "refreshToken": "dead-refresh",
             "expiresAt": future_ms,
-        }})
+        }}
+        if refresh_token_expires_at is not None:
+            blob["claudeAiOauth"]["refreshTokenExpiresAt"] = refresh_token_expires_at
+        return json.dumps(blob)
 
     def test_expired_token_with_a_dead_refresh_is_permanent(self):
         """Expired token, server 401, dead refresh: invalid_grant, and the
@@ -2272,17 +2644,36 @@ class TestInvalidGrantPropagation:
             hdrs=None, fp=None,
         )
         with patch("claude_swap.oauth.try_refresh_oauth_credentials",
-                   return_value=oauth.RefreshOutcome(None, "invalid_grant")), \
+                   return_value=oauth.RefreshOutcome(None, "invalid_grant")) as refresh, \
              patch("claude_swap.oauth.request_usage_data",
                    side_effect=err) as usage:
             outcome = oauth.try_fetch_usage_for_account(
                 "1", "a@b.c", self._expired_credentials(), is_active=False,
             )
+        refresh.assert_called_once()
         assert outcome.error == "invalid_grant"
         assert outcome.struck_fp == oauth.credential_fingerprint(
             self._expired_credentials()
         )
         usage.assert_called_once()
+
+    def test_a_refusal_still_posts_inside_the_grants_expiry_buffer(self):
+        """Grant expiring in 60s, inside the 5-minute buffer: after the 401
+        the refresh is still attempted: it can still mint an access token
+        good for hours."""
+        from datetime import timedelta
+        soon_ms = int(
+            (datetime.now(timezone.utc) + timedelta(seconds=60)).timestamp() * 1000
+        )
+        creds = self._expired_credentials(refresh_token_expires_at=soon_ms)
+        with patch("claude_swap.oauth.try_refresh_oauth_credentials",
+                   return_value=oauth.RefreshOutcome(None, "invalid_grant")) as refresh, \
+             patch("claude_swap.oauth.request_usage_data",
+                   side_effect=_usage_refused()):
+            oauth.try_fetch_usage_for_account(
+                "1", "a@b.c", creds, is_active=False,
+            )
+        refresh.assert_called_once()
 
     def test_401_retry_invalid_grant_is_permanent(self):
         """Valid-looking token, server 401, dead refresh → invalid_grant."""
@@ -2297,6 +2688,24 @@ class TestInvalidGrantPropagation:
                 "1", "a@b.c", self._valid_credentials(), is_active=False,
             )
         assert outcome.error == "invalid_grant"
+
+    def test_401_retry_skips_post_when_grant_genuinely_expired(self):
+        """Valid-looking access token, server 401, but the refresh grant is
+        already past expiry: the 401-retry refresh must not POST either."""
+        creds = self._valid_credentials(refresh_token_expires_at=1)
+        err = urllib.error.HTTPError(
+            "https://api.anthropic.com/api/oauth/usage", 401, "Unauthorized",
+            hdrs=None, fp=None,
+        )
+        with patch("claude_swap.oauth.urllib.request.urlopen", side_effect=err), \
+             patch("claude_swap.oauth.try_refresh_oauth_credentials",
+                   return_value=oauth.RefreshOutcome(None, "invalid_grant")) as refresh:
+            outcome = oauth.try_fetch_usage_for_account(
+                "1", "a@b.c", creds, is_active=False,
+            )
+        refresh.assert_not_called()
+        assert outcome.error == "invalid_grant"
+        assert outcome.struck_fp == oauth.credential_fingerprint(creds)
 
     def test_transient_refresh_failure_is_not_permanent(self):
         """A transient refresh failure stays 'refresh-failed', not invalid_grant."""
@@ -2630,6 +3039,64 @@ class TestFetchOauthProfile:
         )
 
 
+@pytest.mark.no_probe_oauth_profile_live_fake
+class TestProbeOauthProfileLive:
+    """``probe_oauth_profile_live`` — the switch-time liveness oracle (issue
+    #199): unlike ``fetch_oauth_profile`` it must tell a proven 401 apart
+    from an unresolvable failure, since only a proven 401 may ever escalate
+    to spending a refresh token. No test exercised it directly before this
+    one — the autouse ``block_real_switch_target_probe`` stub replaced it in
+    every other test, so a change to its 401/other-4xx/5xx split would have
+    passed the whole suite silently."""
+
+    def _response(self):
+        mock_response = MagicMock()
+        mock_response.read.return_value = b"{}"
+        mock_response.__enter__ = lambda s: s
+        mock_response.__exit__ = MagicMock(return_value=False)
+        return mock_response
+
+    def test_200_is_live(self):
+        with patch(
+            "claude_swap.oauth.urllib.request.urlopen",
+            return_value=self._response(),
+        ):
+            assert oauth.probe_oauth_profile_live("sk-live") is True
+
+    @pytest.mark.parametrize(
+        "code, reason, verdict",
+        [
+            (401, "Unauthorized", False),
+            # a 403 is not a 401: the credential may be alive with a scope problem,
+            # and calling it dead would strike a live account
+            (403, "Forbidden", None),
+            (500, "Internal Server Error", None),
+        ],
+    )
+    def test_only_a_proven_401_is_dead(self, code, reason, verdict):
+        err = urllib.error.HTTPError(
+            "https://api.anthropic.com/api/oauth/profile", code, reason, {}, None,
+        )
+        with patch(
+            "claude_swap.oauth.urllib.request.urlopen", side_effect=err,
+        ):
+            assert oauth.probe_oauth_profile_live("sk-live") is verdict
+
+    def test_timeout_is_no_verdict(self):
+        with patch(
+            "claude_swap.oauth.urllib.request.urlopen",
+            side_effect=TimeoutError("timed out"),
+        ):
+            assert oauth.probe_oauth_profile_live("sk-live") is None
+
+    def test_url_error_is_no_verdict(self):
+        with patch(
+            "claude_swap.oauth.urllib.request.urlopen",
+            side_effect=urllib.error.URLError("down"),
+        ):
+            assert oauth.probe_oauth_profile_live("sk-live") is None
+
+
 class TestInvalidGrantTaxonomy:
     """M3: the permanent invalid_grant verdict requires an RFC 6749 §5.2
     parse — top-level error == "invalid_grant" in the JSON body. Substring
@@ -2789,11 +3256,14 @@ class TestConsumeBusyIsDeterministic:
     """A gate refusal keeps its own kind instead of "refresh-failed".
 
     `consume-busy` means another process holds the gate; `live-login` means
-    the live login holds the same grant. Neither is a verdict on the token,
-    each has its own note, and the usage endpoint is not asked again.
+    the live login holds the same grant; `identity-unreadable` means a corrupt
+    session `.claude.json` kept the gate from judging. None is a verdict on
+    the token, each has its own note, and the usage endpoint is not asked again.
     """
 
-    @pytest.mark.parametrize("kind", ["consume-busy", "live-login"])
+    @pytest.mark.parametrize(
+        "kind", ["consume-busy", "live-login", "identity-unreadable"]
+    )
     def test_a_gate_refusal_keeps_its_kind_and_asks_once(self, kind):
         with patch("claude_swap.oauth.request_usage_data",
                    side_effect=_usage_refused()) as usage:
@@ -2819,6 +3289,50 @@ class TestConsumeBusyIsDeterministic:
             k for k in oauth._DETERMINISTIC_REFRESH_ERRORS if k not in ERROR_NOTES
         ]
         assert not missing, missing
+
+    def test_every_gate_kind_is_registered_or_transient(self):
+        """The subset check above is blind to a kind in NEITHER table: it
+        only asks whether every registered kind has a note, never whether
+        every kind the gate can actually RETURN is registered at all. Such a
+        kind falls through ``try_fetch_usage_for_account`` to the usage
+        endpoint with a known-expired token — a guaranteed 401 every pass,
+        landing as generic "refresh-failed" ("(network?)") — the exact
+        misattribution this module's own kinds exist to avoid.
+
+        Derive the population from the source (every literal
+        ``RefreshOutcome(None, "<kind>")`` inside the consume gate) rather
+        than hand-listing it, so a kind added next month fails this check on
+        its own instead of silently joining the blind spot.
+        """
+        import ast
+        import inspect
+
+        from claude_swap import switcher as switcher_mod
+
+        tree = ast.parse(inspect.getsource(switcher_mod))
+        gate_names = {"consume_backup_grant", "_consume_backup_grant_locked"}
+        kinds = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.FunctionDef) and node.name in gate_names:
+                for call in ast.walk(node):
+                    if (
+                        isinstance(call, ast.Call)
+                        and isinstance(call.func, ast.Attribute)
+                        and call.func.attr == "RefreshOutcome"
+                        and len(call.args) >= 2
+                        and isinstance(call.args[0], ast.Constant)
+                        and call.args[0].value is None
+                        and isinstance(call.args[1], ast.Constant)
+                        and isinstance(call.args[1].value, str)
+                    ):
+                        kinds.add(call.args[1].value)
+
+        assert kinds, "derivation found nothing -- the gate's shape moved"
+        unregistered = {
+            k for k in kinds
+            if k != "transient" and k not in oauth._DETERMINISTIC_REFRESH_ERRORS
+        }
+        assert not unregistered, unregistered
 
 
 class TestLoginExpiresAtIso:

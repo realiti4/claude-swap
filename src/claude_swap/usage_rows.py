@@ -78,6 +78,7 @@ def _passed_row(label: str, window: dict) -> UsageRow:
 
 def build_usage_rows(usage: dict, fetched_at: float | None = None) -> list[UsageRow]:
     """The rows of one measurement, in display order (module docstring)."""
+    usage = oauth.display_usage(usage)  # no 5h row without a running 5h window
     now = time.time()
     rows: list[UsageRow] = []
     spend = usage.get("spend")
