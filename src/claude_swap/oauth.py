@@ -1264,14 +1264,19 @@ def build_usage_result(data: dict) -> dict | None:
     eu = data.get("extra_usage")
     if eu and eu.get("is_enabled"):
         # Claude Code returns nullable used_credits, monthly_limit, and utilization
-        # (monthly_limit=None = unlimited). All three are needed to render the spend
-        # line, so when any is null skip just the spend entry; five_hour/seven_day
-        # go through unchanged.
+        # (monthly_limit=None = unlimited). Used and limit are both needed to render
+        # the spend line, so when either is null skip just the spend entry;
+        # five_hour/seven_day go through unchanged. /api/oauth/usage sends
+        # utilization null beside a set limit when nothing is spent yet
+        # (used_credits 0.0, monthly_limit 7500, seen 2026-12-07), so a null
+        # utilization is worked out from the other two.
         used_credits = eu.get("used_credits")
         monthly_limit = eu.get("monthly_limit")
         utilization = eu.get("utilization")
-        if used_credits is not None and monthly_limit is not None and utilization is not None:
+        if used_credits is not None and monthly_limit is not None:
             try:
+                if utilization is None:
+                    utilization = float(used_credits) / float(monthly_limit) * 100
                 spend_entry: dict = {
                     "used": float(used_credits) / 100,
                     "limit": float(monthly_limit) / 100,
@@ -1282,7 +1287,7 @@ def build_usage_result(data: dict) -> dict | None:
                     spend_entry["resets_at"] = eu["resets_at"]
                     spend_entry["countdown"], spend_entry["clock"] = format_reset(eu["resets_at"])
                 result["spend"] = spend_entry
-            except (TypeError, ValueError) as e:
+            except (TypeError, ValueError, ZeroDivisionError) as e:
                 _logger.debug("extra_usage parse failed: %r", e)
 
     # Per-model weekly limits live in the newer ``limits`` array as
