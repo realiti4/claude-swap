@@ -89,7 +89,7 @@ wheels = [
 
 [[package]]
 name = "claude-swap"
-version = "1.6.0b2"
+version = "1.6.0"
 source = { editable = "." }
 dependencies = [
     { name = "textual" },

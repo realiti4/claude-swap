@@ -9,9 +9,10 @@ import logging
 import math
 import os
 import sys
+from datetime import datetime, timezone
 
 from claude_swap import __version__, paths, printer
-from claude_swap.exceptions import ClaudeSwitchError, SessionError
+from claude_swap.exceptions import ClaudeSwitchError, ConfigError, SessionError
 from claude_swap.json_output import error_envelope
 from claude_swap.models import (
     ACCOUNT_PRIORITY_MAX,
@@ -19,6 +20,7 @@ from claude_swap.models import (
     ACCOUNT_THRESHOLD_MIN,
 )
 from claude_swap.printer import (
+    abbreviate_path,
     accent,
     bolded,
     dimmed,
@@ -754,6 +756,198 @@ def _unmap_command(argv: list[str]) -> None:
         sys.exit(130)
 
 
+# Longest look-back `cswap tokens --hours` accepts: the ledger keeps eight
+# days of history (tokens.RETENTION_S), so asking for more would only
+# return the same eight days.
+_TOKENS_MAX_HOURS = 192.0
+
+
+def _tokens_command(argv: list[str]) -> None:
+    """Handle `cswap tokens [--hours N] [--limit N] [--json]`.
+
+    Shows how many tokens Claude Code on this computer sent and received,
+    totalled per cswap account and listed per prompt. Counts are read from
+    Claude Code's local session logs (see tokens.py). Only numbers, model
+    names, times and project folder names are shown, never prompt or reply
+    text.
+    """
+    import time
+
+    from claude_swap import tokens
+
+    parser = argparse.ArgumentParser(
+        prog=f"{_prog_name()} tokens",
+        description="Tokens sent and received per prompt, from this computer's Claude Code logs.",
+    )
+    parser.add_argument(
+        "--hours", type=float, default=24.0,
+        help=f"look back this many hours (default 24, max {_TOKENS_MAX_HOURS:g})",
+    )
+    parser.add_argument(
+        "--limit", type=int, default=25,
+        help="how many recent prompts to list (default 25; 0 shows totals only)",
+    )
+    parser.add_argument("--json", action="store_true", help="machine-readable output")
+    args = parser.parse_args(argv)
+
+    # Clamp rather than reject: a too-large window just means "everything".
+    hours = min(max(args.hours, 0.1), _TOKENS_MAX_HOURS)
+    since = time.time() - hours * 3600
+
+    switcher = ClaudeAccountSwitcher()
+    ledger = tokens.ledger_for(switcher.backup_dir)
+    ledger.refresh(force=True)  # a one-off command: always read the latest
+    current = switcher.current_account_number()
+    logins = _stored_logins(switcher)
+
+    prompts = ledger.prompts(since, current, logins)
+    totals = ledger.totals(since, current, logins)
+    # `prompts[-0:]` would be the whole list, so 0 must be handled explicitly.
+    listed = prompts[-args.limit:] if args.limit > 0 else []
+
+    if args.json:
+        print(json.dumps(_tokens_json(hours, totals, listed), indent=2))
+    else:
+        _print_tokens_report(hours, totals, listed)
+
+
+def _stored_logins(switcher: ClaudeAccountSwitcher) -> dict[tuple[str, str], str]:
+    """``(accountUuid, organizationUuid)`` -> slot for every stored account.
+
+    Lets the token ledger credit a `cswap run` session to the account it ran
+    as (tokens.Ledger._own_login_sessions). Accounts stored without an
+    account id are left out; their sessions are credited by the switch log.
+    """
+    data = switcher._get_sequence_data() or {}
+    logins: dict[tuple[str, str], str] = {}
+    for slot, record in (data.get("accounts") or {}).items():
+        if not isinstance(record, dict):
+            continue
+        account_uuid = record.get("uuid") or ""
+        if account_uuid:
+            logins[(account_uuid, record.get("organizationUuid") or "")] = str(slot)
+    return logins
+
+
+def _tokens_json(hours: float, totals: dict, prompts: list) -> dict:
+    """The `cswap tokens --json` document. Field names are a contract: add, never rename."""
+    return {
+        "schemaVersion": 1,
+        "hours": hours,
+        # The token counts are read from the transcripts. Which account each
+        # request is credited to is estimated from cswap's switch log (and,
+        # for `cswap run` sessions, the login the session ran under), so it
+        # may not match the server's usage figures.
+        "accountsEstimated": True,
+        # One entry per slot; "?" = unknown. "uncertain*" = sent within a
+        # minute after a switch (see tokens.UNCERTAIN_AFTER_SWITCH_S).
+        "totals": {
+            slot: {
+                "sent": row["sent"],
+                "received": row["received"],
+                "calls": row["calls"],
+                "prompts": row["prompts"],
+                "cacheRead": row["cache_read"],
+                "uncertainCalls": row["uncertain_calls"],
+                "uncertainSent": row["uncertain_sent"],
+            }
+            for slot, row in totals.items()
+        },
+        "prompts": [
+            {
+                # When the prompt was sent, in UTC, written like the "ts" of
+                # `cswap auto --json`.
+                "ts": datetime.fromtimestamp(p.ts, tz=timezone.utc)
+                .isoformat(timespec="seconds")
+                .replace("+00:00", "Z"),
+                # The account that served the first request. A switch while
+                # the prompt was being answered splits it: see "accounts".
+                "account": p.account,
+                # {slot: {calls, sent, received}}, one entry per account that
+                # paid for any of this prompt's requests (added in schema 1).
+                "accounts": p.accounts,
+                "project": p.project,
+                "calls": p.calls,
+                "sent": p.sent,
+                "received": p.received,
+                "cacheRead": p.cache_read,
+                "peakContext": p.peak_context,
+                "models": p.models,
+            }
+            for p in prompts
+        ],
+    }
+
+
+def _print_tokens_report(hours: float, totals: dict, prompts: list) -> None:
+    """Print `cswap tokens` as two tables: totals per account, then recent prompts."""
+    import time
+
+    from claude_swap.tokens import UNCERTAIN_AFTER_SWITCH_S, human, short_model
+
+    print(
+        f"Tokens from this computer's Claude Code logs, last {hours:g}h "
+        "(sent = input + cache read + cache write; received = output)"
+    )
+
+    print(dimmed(
+        "Per-account figures are an estimate: each request is credited from cswap's "
+        "switch log, and the server's usage reading wins where they disagree."
+    ))
+
+    # Totals per account. "cache hit" is the share of sent tokens served from
+    # the prompt cache: high is cheap, and a drop after a switch is the cost
+    # of starting cold on another account.
+    print(f"  {'account':<8} {'sent':>9} {'received':>9} {'prompts':>8} {'calls':>6} {'cache hit':>9}")
+    for slot, row in sorted(totals.items()):
+        cache_hit_pct = row["cache_read"] / row["sent"] * 100 if row["sent"] else 0.0
+        print(
+            f"  #{slot:<7} {human(row['sent']):>9} {human(row['received']):>9} "
+            f"{row['prompts']:>8} {row['calls']:>6} {cache_hit_pct:>8.0f}%"
+        )
+
+    if prompts:
+        # One row per prompt, oldest first. "peak ctx" is the largest single
+        # request: how big the conversation got while answering it.
+        print()
+        print(
+            f"  {'time':<11} {'acct':<6} {'project':<16} {'model':<10} "
+            f"{'calls':>5} {'sent':>8} {'recv':>7} {'peak ctx':>8}"
+        )
+        for p in prompts:
+            when = time.strftime("%m-%d %H:%M", time.localtime(p.ts))
+            models = ",".join(short_model(m) for m in p.models)
+            # A prompt that a switch split shows every account that paid for
+            # it, in order, e.g. "1>2". The totals above already put each
+            # request on the right account.
+            acct = ">".join(p.accounts) if p.accounts else (p.account or "?")
+            print(
+                f"  {when:<11} #{acct:<5} {p.project[:16]:<16} "
+                f"{models[:10]:<10} {p.calls:>5} {human(p.sent):>8} "
+                f"{human(p.received):>7} {human(p.peak_context):>8}"
+            )
+
+    # How much of the above rests on Claude Code adopting a switch at once.
+    # Requests sent just after a switch may still have used the old login.
+    uncertain_calls = sum(row.get("uncertain_calls", 0) for row in totals.values())
+    if uncertain_calls:
+        uncertain_sent = sum(row.get("uncertain_sent", 0) for row in totals.values())
+        print(dimmed(
+            f"{uncertain_calls} calls ({human(uncertain_sent)} sent) left within "
+            f"{UNCERTAIN_AFTER_SWITCH_S:g}s after a switch. They are credited to the new "
+            "account, assuming Claude Code picked up the new login at once."
+        ))
+    if any(p.split for p in prompts):
+        print(dimmed(
+            "acct \"1>2\": a switch happened while that prompt was being answered; "
+            "each request is credited to the account it was sent on."
+        ))
+    print(dimmed(
+        "Only this computer is visible; claude.ai or other machines on the "
+        "same accounts are not."
+    ))
+
+
 def _unclaimed_command(argv: list[str]) -> None:
     """Handle `cswap unclaimed [--purge ID]` — inspect or drop a stash row.
 
@@ -1425,8 +1619,13 @@ Defaults live in settings.json in the backup root; flags override them.
     args = parser.parse_args(argv)
 
     from claude_swap.autoswitch import AutoSwitchEngine, AutoSwitchEvent, pct_label
+    from claude_swap.paths import get_claude_settings_path
     from claude_swap.printer import accent, yellowed
-    from claude_swap.settings import load_settings, merged_with_cli
+    from claude_swap.settings import (
+        account_dialog_hint_due,
+        load_settings,
+        merged_with_cli,
+    )
 
     def jsonl_emit(event: AutoSwitchEvent) -> None:
         print(json.dumps(event.to_json()), flush=True)
@@ -1475,6 +1674,20 @@ Defaults live in settings.json in the backup root; flags override them.
                     f"{' (dry-run)' if args.dry_run else ''} — Ctrl-C to stop"
                 )
             )
+            # Only here: --json and --once feed scripts and cron logs, and a
+            # dry run never changes the login.
+            if not args.dry_run and account_dialog_hint_due(
+                switcher.backup_dir, get_claude_settings_path()
+            ):
+                print(
+                    muted(
+                        "Claude Code may pause open sessions after an account "
+                        "switch. For unattended use, run `cswap config set "
+                        "claude.disableAccountDialog true` before starting "
+                        "Claude Code, or set it to false to hide this note."
+                    ),
+                    file=sys.stderr,
+                )
         sys.exit(engine.run_loop())
     except ClaudeSwitchError as e:
         if args.json:
@@ -1501,17 +1714,58 @@ def _config_command(argv: list[str]) -> None:
     loudly here instead of silently degrading at `cswap auto` time. `list`
     also names the keys a hand edit left in the file that nothing reads.
     """
+    from claude_swap.paths import get_claude_settings_path
     from claude_swap.settings import (
+        CLAUDE_DISABLE_ACCOUNT_DIALOG_ENV,
         SETTING_SPECS,
+        apply_disable_account_dialog,
         effective_settings,
         format_setting_value,
+        load_claude_settings,
         load_usage_settings,
         set_setting,
         setting_spec,
         settings_write_path,
+        stored_disable_account_dialog,
         unrecognized_keys,
         unset_setting,
     )
+
+    dialog_key = "claude.disableAccountDialog"
+
+    def apply_account_dialog(root, disable: bool, *, stored_before: bool | None) -> None:
+        """Carry claude.disableAccountDialog into Claude Code's settings file.
+
+        Called after cswap's own file has taken the new choice. Claude Code's
+        file is written last, and when that fails the key goes back to
+        ``stored_before``, what the file cswap writes held (None: nothing).
+        So a command that ends in an error changes neither choice, and
+        Claude Code's check is never off behind an error message.
+        """
+        claude_settings = get_claude_settings_path()
+        try:
+            changed = apply_disable_account_dialog(claude_settings, disable)
+        except ConfigError:
+            if stored_before is None:
+                unset_setting(root, dialog_key)
+            else:
+                set_setting(root, dialog_key, format_setting_value(stored_before))
+            raise
+        if not changed:
+            return
+        where = abbreviate_path(str(claude_settings))
+        print(
+            muted(
+                f"Set {CLAUDE_DISABLE_ACCOUNT_DIALOG_ENV}=1 in {where}. Claude "
+                "Code sessions started from now on continue after a switch "
+                "without asking, which shares the conversation's history "
+                "with the account switched to."
+                if disable
+                else f"Removed {CLAUDE_DISABLE_ACCOUNT_DIALOG_ENV} from {where}. "
+                "Claude Code sessions started from now on ask again."
+            ),
+            file=sys.stderr,
+        )
 
     key_lines = "\n".join(
         f"  {spec.dotted:<34}{spec.help} (default {format_setting_value(spec.default)})"
@@ -1632,7 +1886,10 @@ Examples:
             else:
                 print(format_setting_value(value))
         elif action == "set":
+            dialog_stored = stored_disable_account_dialog(root)
             value = set_setting(root, args.key, args.value)
+            if args.key == dialog_key:
+                apply_account_dialog(root, value, stored_before=dialog_stored)
             print(f"{args.key} = {format_setting_value(value)}")
             usage = load_usage_settings(root)
             if (
@@ -1649,11 +1906,18 @@ Examples:
                     file=sys.stderr,
                 )
         elif action == "unset":
+            dialog_before = load_claude_settings(root).disable_account_dialog
+            dialog_stored = stored_disable_account_dialog(root)
             if unset_setting(root, args.key):
                 spec = setting_spec(args.key)
                 value, is_set = next(
                     (v, s) for sp, v, s in effective_settings(root) if sp is spec
                 )
+                # Only a changed choice reaches Claude Code's file, so an
+                # entry someone added by hand is not removed by clearing a
+                # key that never asked for it.
+                if args.key == dialog_key and value != dialog_before:
+                    apply_account_dialog(root, value, stored_before=dialog_stored)
                 # With settings.local.json in play, settings.json may still set it.
                 now = (
                     f"now {format_setting_value(value)}, from settings.json"
@@ -2045,6 +2309,9 @@ def main() -> None:
     if argv and argv[0] == "unclaimed":
         _unclaimed_command(argv[1:])
         return
+    if argv and argv[0] == "tokens":
+        _tokens_command(argv[1:])
+        return
     if argv and argv[0] == "desktop":
         _desktop_command(argv[1:])
         return
@@ -2114,6 +2381,7 @@ Commands:
   %(prog)s auto                       auto-switch when nearing rate limits
   %(prog)s config [set KEY VALUE]     show or change settings (settings.json)
   %(prog)s unclaimed [--purge ID]     list or drop stashed credential entries
+  %(prog)s tokens [--hours N]         tokens sent/received per prompt (this computer)
   %(prog)s export <path>              export accounts
   %(prog)s import <path>              import accounts
   %(prog)s import-usage <path>        adopt usage another machine read (list --json)
