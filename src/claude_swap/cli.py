@@ -1381,7 +1381,11 @@ Defaults live in settings.json in the backup root; flags override them.
 
     from claude_swap.autoswitch import AutoSwitchEngine, AutoSwitchEvent, pct_label
     from claude_swap.printer import accent, yellowed
-    from claude_swap.settings import load_settings, merged_with_cli
+    from claude_swap.settings import (
+        load_settings,
+        load_settings_strict,
+        merged_with_cli,
+    )
 
     def jsonl_emit(event: AutoSwitchEvent) -> None:
         print(json.dumps(event.to_json()), flush=True)
@@ -1410,6 +1414,10 @@ Defaults live in settings.json in the backup root; flags override them.
             settings,
             jsonl_emit if args.json else human_emit,
             dry_run=args.dry_run,
+            # A running loop follows `cswap config set`; flags still win.
+            settings_source=lambda: merged_with_cli(
+                load_settings_strict(switcher.backup_dir), args
+            ),
         )
 
         if args.once:

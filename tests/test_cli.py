@@ -1810,11 +1810,12 @@ class TestAutoCommand:
         tick_outcome = None  # set per test (TickOutcome)
 
         def __init__(self, switcher, settings, on_event, *, dry_run=False,
-                     state_path=None, clock=None):
+                     state_path=None, clock=None, settings_source=None):
             self.switcher = switcher
             self.settings = settings
             self.on_event = on_event
             self.dry_run = dry_run
+            self.settings_source = settings_source
             type(self).instances.append(self)
 
         def tick(self):
@@ -1906,6 +1907,25 @@ class TestAutoCommand:
         self._run(["--once", "--threshold", "85"], temp_home)
         engine = self.FakeEngine.instances[-1]
         assert (engine.settings.threshold, engine.settings.weekly_threshold) == (85.0, 97.0)
+
+    def test_settings_source_rereads_the_file_and_keeps_the_flags(self, temp_home):
+        from claude_swap.paths import get_backup_root
+
+        backup = get_backup_root()
+        backup.mkdir(parents=True, exist_ok=True)
+        (backup / "settings.json").write_text(json.dumps({
+            "schemaVersion": 1,
+            "autoswitch": {"threshold": 80.0, "cooldownSeconds": 42.0},
+        }))
+        self._run(["--threshold", "60"], temp_home)
+        engine = self.FakeEngine.instances[-1]
+        (backup / "settings.json").write_text(json.dumps({
+            "schemaVersion": 1,
+            "autoswitch": {"threshold": 80.0, "cooldownSeconds": 99.0},
+        }))
+        reloaded = engine.settings_source()
+        assert reloaded.cooldown_seconds == 99.0  # the edit is picked up
+        assert reloaded.threshold == 60.0         # the flag still wins
 
     def test_auto_help_mentions_the_weekly_line(self, temp_home, capsys):
         with patch("os.geteuid", return_value=1000, create=True), \

@@ -508,6 +508,32 @@ def load_settings(backup_root: Path) -> AutoSwitchSettings:
     return _clamped(settings)
 
 
+def load_settings_strict(backup_root: Path) -> AutoSwitchSettings:
+    """``load_settings`` for a running loop: an unreadable file raises.
+
+    ``load_settings`` degrades a missing, empty or malformed file to the
+    defaults, which suits a start-up read but would drop a long-running loop's
+    configured lines whenever a file is caught half-edited. Here a file that is
+    unreadable, empty, not JSON or not an object raises ``ConfigError`` instead,
+    so the caller can keep what it has. A file that does not exist is skipped:
+    ``settings.local.json`` is optional.
+    """
+    for path in (settings_path(backup_root), backup_root / LOCAL_SETTINGS_FILENAME):
+        try:
+            text = path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            continue
+        except (OSError, UnicodeDecodeError) as e:
+            raise ConfigError(f"could not read {path}: {e}") from e
+        try:
+            raw = json.loads(text)
+        except json.JSONDecodeError as e:
+            raise ConfigError(f"{path} is not valid JSON ({e})") from e
+        if not isinstance(raw, dict):
+            raise ConfigError(f"{path} is not a JSON object")
+    return load_settings(backup_root)
+
+
 def load_ui_settings(backup_root: Path) -> UiSettings:
     """Load the ui section; missing/corrupt file or a bad value → its default."""
     raw = _read_raw(settings_path(backup_root))

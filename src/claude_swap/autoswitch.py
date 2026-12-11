@@ -64,10 +64,13 @@ from claude_swap.poll_policy import (
     binding_pct,
 )
 from claude_swap.settings import (
+    SETTING_SPECS,
     AutoSwitchSettings,
     atomic_write_json,
+    format_setting_value,
     log_unrecognized_keys,
     parse_model_names,
+    settings_stamp,
 )
 from claude_swap.switcher import ClaudeAccountSwitcher
 from claude_swap.usage_store import (
@@ -483,6 +486,17 @@ class ConfigWarningEvent(AutoSwitchEvent):
 # ---------------------------------------------------------------------------
 
 
+def _describe_changes(old: AutoSwitchSettings, new: AutoSwitchSettings) -> str:
+    """``autoswitch.key old -> new`` for every key that differs."""
+    return ", ".join(
+        f"{spec.dotted} {format_setting_value(getattr(old, spec.field))}"
+        f" -> {format_setting_value(getattr(new, spec.field))}"
+        for spec in SETTING_SPECS.values()
+        if spec.section == "autoswitch"
+        and getattr(old, spec.field) != getattr(new, spec.field)
+    )
+
+
 class TickOutcome(enum.Enum):
     """Outcome of one evaluation tick; values double as --once exit codes."""
 
@@ -736,6 +750,12 @@ class AutoSwitchEngine:
     ``on_event`` receives every :class:`AutoSwitchEvent`; exceptions it raises
     are not caught (a broken frontend should fail loudly in tests). ``clock``
     is wall time (persisted cooldown timestamps must survive processes).
+
+    ``settings_source`` makes :meth:`run_loop` follow the settings files: it
+    returns the settings the engine should run on (the files with any command
+    line overrides laid over them) and is called between ticks whenever either
+    file's mtime changed. Without it the settings given here hold for the life
+    of the engine.
     """
 
     def __init__(
@@ -747,9 +767,14 @@ class AutoSwitchEngine:
         dry_run: bool = False,
         state_path: Path | None = None,
         clock: Callable[[], float] = time.time,
+        settings_source: Callable[[], AutoSwitchSettings] | None = None,
     ):
         self.switcher = switcher
         self.settings = settings
+        self._settings_source = settings_source
+        # None until the loop's first look, which then finds nothing changed
+        # (and so says nothing) unless the file moved after it was loaded.
+        self._settings_stamp: tuple[float | None, float | None] | None = None
         # Model(s) whose per-model weekly limit also binds the switch decision
         # (empty = account-wide 5h/7d only). ``settings.model`` is a comma-
         # separated list ("Fable", "Opus,Sonnet", "all"); parse once here and
@@ -2981,6 +3006,45 @@ class AutoSwitchEngine:
             self._models,
         )
 
+    def _reload_settings(self) -> None:
+        """Swap in the settings source's answer when the settings files changed.
+
+        Runs between ticks, so a tick still decides on one snapshot. The model
+        axes are derived from the settings and are redone with them; the poll
+        cadence follows on the next tick. A file the source cannot read (gone,
+        empty, not JSON, not an object) leaves the running settings in place
+        and is warned about once per change. Nothing here may end the loop.
+        """
+        if self._settings_source is None:
+            return
+        try:
+            stamp = settings_stamp(self.switcher.backup_dir)
+            if stamp == self._settings_stamp:
+                return
+            previous, self._settings_stamp = self._settings_stamp, stamp
+            if all(m is None for m in stamp):
+                # Both files are gone. Nothing to read, and not a request for
+                # the defaults; a loop that never had a file stays quiet.
+                if previous is not None and any(m is not None for m in previous):
+                    _logger.warning(
+                        "settings files are gone; keeping the running settings"
+                    )
+                return
+            new = self._settings_source()
+            old = self.settings
+            if new == old:
+                return
+            models = parse_model_names(new.model)
+            self.settings = new
+            if new.model != old.model:
+                self._models = models
+                self._model_check_done = not models
+            _logger.info("settings reloaded: %s", _describe_changes(old, new))
+        except Exception as e:
+            _logger.warning(
+                "settings reload failed, keeping the running settings: %s", e
+            )
+
     def _next_delay(self, outcome: TickOutcome) -> float:
         interval = self.settings.interval_seconds
         if outcome is TickOutcome.BLOCKED:
@@ -3044,6 +3108,7 @@ class AutoSwitchEngine:
             self._wake.clear()
             if self._stop.is_set():
                 return 0
+            self._reload_settings()
             try:
                 outcome = self.tick()
             except Exception as e:  # pragma: no cover - tick() already guards

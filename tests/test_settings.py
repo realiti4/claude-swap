@@ -27,6 +27,7 @@ from claude_swap.settings import (
     explicit_share_history,
     load_run_settings,
     load_settings,
+    load_settings_strict,
     load_ui_settings,
     load_update_settings,
     load_usage_settings,
@@ -130,6 +131,29 @@ class TestLoadSettings:
     def test_set_strategy_consume_first(self, tmp_path: Path):
         set_setting(tmp_path, "autoswitch.strategy", "consume-first")
         assert load_settings(tmp_path).strategy == "consume-first"
+
+
+class TestLoadSettingsStrict:
+    def test_a_good_file_loads_like_load_settings(self, tmp_path: Path):
+        settings_path(tmp_path).write_text(
+            json.dumps({"autoswitch": {"threshold": 80.0}})
+        )
+        assert load_settings_strict(tmp_path) == load_settings(tmp_path)
+
+    def test_missing_files_are_skipped(self, tmp_path: Path):
+        assert load_settings_strict(tmp_path) == AutoSwitchSettings()
+
+    @pytest.mark.parametrize("text", ["{not json", "", "  \n", "[1, 2]"])
+    def test_an_unreadable_file_raises(self, tmp_path: Path, text: str):
+        settings_path(tmp_path).write_text(text)
+        with pytest.raises(ConfigError):
+            load_settings_strict(tmp_path)
+
+    def test_the_local_overlay_is_checked_too(self, tmp_path: Path):
+        settings_path(tmp_path).write_text("{}")
+        (tmp_path / "settings.local.json").write_text("{not json")
+        with pytest.raises(ConfigError):
+            load_settings_strict(tmp_path)
 
 
 class TestSaveSettings:

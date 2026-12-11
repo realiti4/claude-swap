@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 import logging
 import os
@@ -32,7 +33,13 @@ from claude_swap.autoswitch import (
 from claude_swap.json_output import USAGE_FOREIGN_CREDENTIAL, USAGE_TOKEN_EXPIRED
 from claude_swap.usage_store import FetchRecord, UsageEntry
 from claude_swap.models import Platform
-from claude_swap.settings import AutoSwitchSettings, settings_path
+from claude_swap.settings import (
+    AutoSwitchSettings,
+    load_settings_strict,
+    merged_with_cli,
+    set_setting,
+    settings_path,
+)
 from claude_swap.switcher import ClaudeAccountSwitcher
 
 
@@ -2974,6 +2981,243 @@ class TestLoopObeysThePollPlan:
         harness.engine.switcher.usage_entries_by_account = boom
         delay = harness.engine._next_delay(TickOutcome.NO_ACTION)
         assert 0.9 * 60 <= delay <= 1.1 * 60
+
+
+class TestSettingsReload:
+    """run_loop follows edits to the settings files (``cswap config set``)."""
+
+    def _source(self, harness, **flags):
+        backup_dir = harness.switcher.backup_dir
+        args = argparse.Namespace(**flags)
+        return lambda: merged_with_cli(load_settings_strict(backup_dir), args)
+
+    def _loop(self, harness, *, between=lambda n: None, ticks=3, source=None):
+        """Run the real loop for ``ticks`` ticks; ``between(n)`` runs after tick n."""
+        harness.engine._settings_source = source or self._source(harness)
+        seen: list[AutoSwitchSettings] = []
+
+        def fake_tick():
+            seen.append(harness.engine.settings)
+            between(len(seen))
+            if len(seen) >= ticks:
+                harness.engine.stop()
+            return TickOutcome.NO_ACTION
+
+        with patch.object(harness.engine, "tick", side_effect=fake_tick), \
+             patch.object(harness.engine._wake, "wait", return_value=None):
+            assert harness.engine.run_loop() == 0
+        return seen
+
+    def _bump(self, path):
+        # Push the mtime a second on, so an edit right after the previous one
+        # cannot land inside the filesystem's mtime resolution and look like
+        # no change.
+        stat = path.stat()
+        os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000_000))
+
+    def _set(self, harness, key, value):
+        set_setting(harness.switcher.backup_dir, key, value)
+        self._bump(settings_path(harness.switcher.backup_dir))
+
+    def _write(self, harness, text):
+        path = settings_path(harness.switcher.backup_dir)
+        path.write_text(text)
+        self._bump(path)
+
+    def _reload_logs(self, caplog):
+        return [
+            r.getMessage() for r in caplog.records
+            if r.getMessage().startswith("settings reload")
+            or "settings files are gone" in r.getMessage()
+        ]
+
+    def test_an_edit_applies_from_the_next_tick_and_is_logged(self, harness, caplog):
+        with caplog.at_level(logging.INFO, logger="claude-swap"):
+            seen = self._loop(
+                harness,
+                between=lambda n: n == 1 and self._set(
+                    harness, "autoswitch.weeklyThreshold", "99"
+                ),
+            )
+        assert [s.weekly_threshold for s in seen] == [None, 99.0, 99.0]
+        assert self._reload_logs(caplog) == [
+            "settings reloaded: autoswitch.weeklyThreshold (none) -> 99"
+        ]
+
+    def test_an_edit_changes_what_the_running_loop_decides(self, harness):
+        # Real ticks. 80% is under the default 90 line and over a 72 one.
+        entries = {
+            n: _entry_for(_usage(80.0 if n == "1" else 10.0), harness.clock.now)
+            for n in ("1", "2", "3")
+        }
+        harness.engine._settings_source = self._source(harness)
+        outcomes: list[TickOutcome] = []
+        real_tick = harness.engine.tick
+
+        def tick():
+            outcome = real_tick()
+            outcomes.append(outcome)
+            if len(outcomes) == 1:
+                self._set(harness, "autoswitch.threshold", "72")
+            else:
+                harness.engine.stop()
+            return outcome
+
+        with patch.object(
+            harness.switcher, "usage_entries_by_account", return_value=entries
+        ), patch.object(harness.engine, "tick", side_effect=tick), \
+             patch.object(harness.engine._wake, "wait", return_value=None):
+            assert harness.engine.run_loop() == 0
+        assert outcomes == [TickOutcome.NO_ACTION, TickOutcome.SWITCHED]
+
+    def test_an_untouched_file_is_read_once(self, harness):
+        calls = []
+        inner = self._source(harness)
+
+        def source():
+            calls.append(1)
+            return inner()
+
+        self._write(harness, "{}")
+        self._loop(harness, ticks=4, source=source)
+        assert len(calls) == 1
+
+    def test_a_touch_that_changes_nothing_is_silent(self, harness, caplog):
+        with caplog.at_level(logging.INFO, logger="claude-swap"):
+            self._loop(
+                harness,
+                between=lambda n: n == 1 and self._set(
+                    harness, "autoswitch.threshold", "90"
+                ),
+            )
+        assert harness.engine.settings.threshold == 90.0
+        assert self._reload_logs(caplog) == []
+
+    def test_no_settings_file_at_all_is_not_a_warning(self, harness, caplog):
+        with caplog.at_level(logging.INFO, logger="claude-swap"):
+            seen = self._loop(harness)
+        assert all(s == harness.settings for s in seen)
+        assert self._reload_logs(caplog) == []
+
+    def test_command_line_overrides_still_win(self, harness):
+        seen = self._loop(
+            harness,
+            between=lambda n: n == 1 and self._set(
+                harness, "autoswitch.cooldownSeconds", "600"
+            ),
+            source=self._source(harness, threshold=85.0),
+        )
+        assert seen[-1].threshold == 85.0
+        assert seen[-1].cooldown_seconds == 600.0
+
+    def test_a_new_model_is_parsed_for_the_next_tick(self, harness):
+        self._loop(
+            harness,
+            between=lambda n: n == 1 and self._set(
+                harness, "autoswitch.model", "Fable"
+            ),
+            ticks=2,
+        )
+        assert harness.engine._models == ("Fable",)
+        assert harness.engine._model_check_done is False
+
+    @pytest.mark.parametrize(
+        "text", ["{not json", "", "   \n", "[1, 2]", '"threshold"'],
+        ids=["invalid-json", "empty", "blank", "list", "string"],
+    )
+    def test_an_unreadable_file_keeps_the_running_settings(
+        self, harness, caplog, text
+    ):
+        self._write(harness, json.dumps({"autoswitch": {"threshold": 80.0}}))
+        with caplog.at_level(logging.INFO, logger="claude-swap"):
+            seen = self._loop(
+                harness,
+                between=lambda n: n == 1 and self._write(harness, text),
+                ticks=4,
+            )
+        # 80 came from the good file; the broken one never replaces it.
+        assert [s.threshold for s in seen] == [80.0, 80.0, 80.0, 80.0]
+        logs = self._reload_logs(caplog)
+        assert logs[0].startswith("settings reloaded: autoswitch.threshold 90 -> 80")
+        assert len(logs) == 2  # warned once for the broken file, not each tick
+        assert logs[1].startswith(
+            "settings reload failed, keeping the running settings"
+        )
+
+    def test_a_repaired_file_is_picked_up_again(self, harness):
+        seen = self._loop(
+            harness,
+            between=lambda n: (
+                self._write(harness, "{oops") if n == 1
+                else self._write(harness, json.dumps(
+                    {"autoswitch": {"threshold": 70.0}}
+                )) if n == 2 else None
+            ),
+            ticks=4,
+        )
+        assert [s.threshold for s in seen] == [90.0, 90.0, 70.0, 70.0]
+
+    def test_deleted_files_keep_the_running_settings(self, harness, caplog):
+        self._write(harness, json.dumps({"autoswitch": {"threshold": 80.0}}))
+        with caplog.at_level(logging.INFO, logger="claude-swap"):
+            seen = self._loop(
+                harness,
+                between=lambda n: n == 1 and settings_path(
+                    harness.switcher.backup_dir
+                ).unlink(),
+                ticks=4,
+            )
+        assert [s.threshold for s in seen] == [80.0] * 4
+        assert self._reload_logs(caplog)[-1] == (
+            "settings files are gone; keeping the running settings"
+        )
+
+    def test_deleting_the_local_overlay_falls_back_to_settings_json(self, harness):
+        backup_dir = harness.switcher.backup_dir
+        self._write(harness, json.dumps({"autoswitch": {"threshold": 80.0}}))
+        local = backup_dir / "settings.local.json"
+        local.write_text(json.dumps({"autoswitch": {"threshold": 60.0}}))
+        seen = self._loop(
+            harness, between=lambda n: n == 1 and local.unlink(), ticks=3
+        )
+        assert [s.threshold for s in seen] == [60.0, 80.0, 80.0]
+
+    def test_a_source_that_raises_keeps_the_running_settings(self, harness, caplog):
+        def boom():
+            raise RuntimeError("store unavailable")
+
+        self._write(harness, "{}")
+        with caplog.at_level(logging.WARNING, logger="claude-swap"):
+            seen = self._loop(harness, source=boom)
+        assert all(s == harness.settings for s in seen)
+        assert len(seen) == 3
+        assert "store unavailable" in self._reload_logs(caplog)[0]
+
+    def test_the_reload_itself_can_never_end_the_loop(self, harness, caplog):
+        with patch(
+            "claude_swap.autoswitch.settings_stamp",
+            side_effect=RuntimeError("stat blew up"),
+        ), caplog.at_level(logging.WARNING, logger="claude-swap"):
+            seen = self._loop(harness)
+        assert len(seen) == 3
+        assert any("stat blew up" in m for m in self._reload_logs(caplog))
+
+    def test_without_a_source_the_settings_never_change(self, harness):
+        backup_dir = harness.switcher.backup_dir
+        ticks = []
+
+        def fake_tick():
+            ticks.append(harness.engine.settings)
+            if len(ticks) == 1:
+                set_setting(backup_dir, "autoswitch.threshold", "50")
+            else:
+                harness.engine.stop()
+            return TickOutcome.NO_ACTION
+
+        with patch.object(harness.engine, "tick", side_effect=fake_tick), \
+             patch.object(harness.engine._wake, "wait", return_value=None):
+            harness.engine.run_loop()
+        assert harness.engine.settings.threshold == 90.0
 
 
 class TestSessionThreshold:
