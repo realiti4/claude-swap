@@ -1443,10 +1443,10 @@ Defaults live in settings.json in the backup root; flags override them.
             ):
                 print(
                     muted(
-                        "Claude Code may pause open sessions after a switch. "
-                        "Run `cswap config set claude.disableAccountDialog "
-                        "true` to let them continue, or set it to false to "
-                        "hide this note."
+                        "Claude Code may pause open sessions after an account "
+                        "switch. For unattended use, run `cswap config set "
+                        "claude.disableAccountDialog true` before starting "
+                        "Claude Code, or set it to false to hide this note."
                     ),
                     file=sys.stderr,
                 )
@@ -1482,10 +1482,10 @@ def _config_command(argv: list[str]) -> None:
         SETTING_SPECS,
         apply_disable_account_dialog,
         effective_settings,
+        explicit_disable_account_dialog,
         format_setting_value,
         load_claude_settings,
         load_usage_settings,
-        parse_setting_value,
         set_setting,
         setting_spec,
         settings_write_path,
@@ -1493,18 +1493,38 @@ def _config_command(argv: list[str]) -> None:
         unset_setting,
     )
 
-    def apply_account_dialog(disable: bool) -> None:
-        """Carry claude.disableAccountDialog into Claude Code's settings file."""
+    dialog_key = "claude.disableAccountDialog"
+
+    def apply_account_dialog(root, disable: bool, *, stored_before: bool | None) -> None:
+        """Carry claude.disableAccountDialog into Claude Code's settings file.
+
+        Called after cswap's own file has taken the new choice. Claude Code's
+        file is written last, and when that fails the stored choice is put
+        back to ``stored_before`` (None: not set). So a command that ends in
+        an error leaves both files as they were, and Claude Code's check is
+        never off behind an error message.
+        """
         claude_settings = get_claude_settings_path()
-        if not apply_disable_account_dialog(claude_settings, disable):
+        try:
+            changed = apply_disable_account_dialog(claude_settings, disable)
+        except ConfigError:
+            if stored_before is None:
+                unset_setting(root, dialog_key)
+            else:
+                set_setting(root, dialog_key, format_setting_value(stored_before))
+            raise
+        if not changed:
             return
         where = abbreviate_path(str(claude_settings))
         print(
             muted(
-                f"Set {CLAUDE_DISABLE_ACCOUNT_DIALOG_ENV}=1 in {where}. It "
-                "applies to Claude Code sessions started from now on."
+                f"Set {CLAUDE_DISABLE_ACCOUNT_DIALOG_ENV}=1 in {where}. Claude "
+                "Code sessions started from now on continue after a switch "
+                "without asking, which shares the conversation's history "
+                "with the account switched to."
                 if disable
-                else f"Removed {CLAUDE_DISABLE_ACCOUNT_DIALOG_ENV} from {where}."
+                else f"Removed {CLAUDE_DISABLE_ACCOUNT_DIALOG_ENV} from {where}. "
+                "Claude Code sessions started from now on ask again."
             ),
             file=sys.stderr,
         )
@@ -1628,14 +1648,10 @@ Examples:
             else:
                 print(format_setting_value(value))
         elif action == "set":
-            if args.key == "claude.disableAccountDialog":
-                # Claude Code's file first: when it cannot be edited the
-                # command fails before cswap records a choice that is not
-                # in effect.
-                apply_account_dialog(
-                    parse_setting_value(setting_spec(args.key), args.value)
-                )
+            dialog_before = explicit_disable_account_dialog(root)
             value = set_setting(root, args.key, args.value)
+            if args.key == dialog_key:
+                apply_account_dialog(root, value, stored_before=dialog_before)
             print(f"{args.key} = {format_setting_value(value)}")
             usage = load_usage_settings(root)
             if (
@@ -1661,16 +1677,8 @@ Examples:
                 # Only a changed choice reaches Claude Code's file, so an
                 # entry someone added by hand is not removed by clearing a
                 # key that never asked for it.
-                if args.key == "claude.disableAccountDialog" and value != dialog_before:
-                    try:
-                        apply_account_dialog(value)
-                    except ConfigError:
-                        # Keep the stored choice in step with Claude Code's
-                        # file, so the command can simply be run again.
-                        set_setting(
-                            root, args.key, format_setting_value(dialog_before)
-                        )
-                        raise
+                if args.key == dialog_key and value != dialog_before:
+                    apply_account_dialog(root, value, stored_before=dialog_before)
                 # With settings.local.json in play, settings.json may still set it.
                 now = (
                     f"now {format_setting_value(value)}, from settings.json"

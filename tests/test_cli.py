@@ -1872,6 +1872,7 @@ class TestAutoCommand:
         assert self._run([], temp_home) == 0
         out, err = capsys.readouterr()
         assert "cswap config set claude.disableAccountDialog true" in err
+        assert "before starting Claude Code" in err
         assert "disableAccountDialog" not in out
 
     @pytest.mark.parametrize(

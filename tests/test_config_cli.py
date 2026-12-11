@@ -481,6 +481,7 @@ class TestDisableAccountDialogCli:
         assert "claude.disableAccountDialog = true" in out
         assert f"Set {self.VAR}=1" in err
         assert "started from now on" in err
+        assert "shares the conversation's history" in err
         assert json.loads(claude_settings.read_text()) == {"env": {self.VAR: "1"}}
 
         code, out, err = _run(["set", "claude.disableAccountDialog", "false"], capsys)
@@ -539,6 +540,35 @@ class TestDisableAccountDialogCli:
         assert code == 0
         assert json.loads(out)["value"] is False
         assert json.loads(out)["isSet"] is False
+
+    def test_a_cswap_settings_file_it_cannot_write_leaves_claude_code_alone(
+        self, claude_settings, capsys
+    ):
+        own = _settings_file(capsys)
+        own.parent.mkdir(parents=True, exist_ok=True)
+        own.write_text('{"ui": {"theme": "dark"},}')
+
+        code, out, err = _run(["set", "claude.disableAccountDialog", "true"], capsys)
+        assert code == 1
+        assert "not valid JSON" in err
+        assert "Set CLAUDE_CODE" not in err
+        assert out == ""
+        # The failed command did not turn Claude Code's check off.
+        assert not claude_settings.exists()
+
+    def test_a_failed_set_false_keeps_the_stored_true(self, claude_settings, capsys):
+        _run(["set", "claude.disableAccountDialog", "true"], capsys)
+        broken = '{"env": {"CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG": "1"},}'
+        claude_settings.write_text(broken)
+
+        code, out, err = _run(["set", "claude.disableAccountDialog", "false"], capsys)
+        assert code == 1
+        assert "not valid JSON" in err
+        assert out == ""
+        assert claude_settings.read_text() == broken
+        code, out, _ = _run(["get", "claude.disableAccountDialog", "--json"], capsys)
+        assert json.loads(out)["value"] is True
+        assert json.loads(out)["isSet"] is True
 
     def test_a_failed_unset_keeps_the_stored_choice(self, claude_settings, capsys):
         _run(["set", "claude.disableAccountDialog", "true"], capsys)
