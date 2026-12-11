@@ -975,6 +975,29 @@ Examples:
         sys.exit(130)
 
 
+def _gui_command(argv: list[str]) -> None:
+    """Handle `cswap gui`: the graphical window (``claude_swap.gui``)."""
+    parser = argparse.ArgumentParser(
+        prog=f"{_prog_name()} gui",
+        description=(
+            "Open the graphical window: every account's usage, one-click "
+            "switching, and adding, renaming and removing accounts."
+        ),
+    )
+    parser.add_argument("--debug", action="store_true", help="Enable debug logging")
+    args = parser.parse_args(argv)
+
+    try:
+        switcher = ClaudeAccountSwitcher(debug=args.debug)
+        _guard_root(switcher)
+    except ClaudeSwitchError as e:
+        error(f"Error: {e}")
+        sys.exit(1)
+    from claude_swap.gui import run as gui_run
+
+    sys.exit(gui_run(switcher))
+
+
 def _move_command(argv: list[str]) -> None:
     """Handle `cswap move NUM|EMAIL|ALIAS SLOT`.
 
@@ -1988,6 +2011,9 @@ def main() -> None:
     if argv and argv[0] == "move":
         _move_command(argv[1:])
         return
+    if argv and argv[0] == "gui":
+        _gui_command(argv[1:])
+        return  # only reachable in tests where sys.exit is mocked
 
     # Bare `cswap` in an interactive terminal opens the TUI dashboard (like
     # lazygit/k9s). TTY-gated on both ends so scripts and pipes keep getting
@@ -2045,6 +2071,7 @@ Commands:
   %(prog)s import-usage <path>        adopt usage another machine read (list --json)
   %(prog)s tui                        interactive dashboard (also: bare %(prog)s)
   %(prog)s watch                      dashboard, opened on the live watch page
+  %(prog)s gui                        graphical window: usage, switching, accounts
   %(prog)s menubar                    macOS menu bar app, kept running by launchd
   %(prog)s menubar --service-status   is it running? does it start at login?
   %(prog)s upgrade                    self-upgrade to latest

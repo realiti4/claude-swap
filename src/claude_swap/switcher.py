@@ -4971,7 +4971,7 @@ class ClaudeAccountSwitcher:
         email: str | None = None,
         slot: int | None = None,
         assume_yes: bool = False,
-    ) -> None:
+    ) -> str | None:
         """Register a raw OAuth setup-token or managed API key as a new account.
 
         Useful for headless servers or when the token is received from another
@@ -4997,6 +4997,10 @@ class ClaudeAccountSwitcher:
                    priority.
             assume_yes: Skip the occupied-slot overwrite prompt (callers with
                    their own confirmation UI, e.g. the TUI, confirm first).
+
+        Returns:
+            The slot number the account is stored in, or ``None`` when the
+            overwrite prompt was declined and nothing was stored.
         """
         self._refuse_session_shell()
         import getpass
@@ -5086,7 +5090,7 @@ class ClaudeAccountSwitcher:
                 f"{accent(f'Updated {kind_label}')} for Account {account_num} "
                 f"({email} {muted('[personal]')})."
             )
-            return
+            return account_num
 
         displace_slot = None
         migrate_from = None
@@ -5202,6 +5206,7 @@ class ClaudeAccountSwitcher:
             f"{accent('Added')} Account {account_num}: {email} "
             f"{muted('[personal]')} {muted(f'(from {source_label})')}"
         )
+        return account_num
 
     #: Printed whenever a sign-in came back as an account other than the one
     #: wanted.
@@ -9895,7 +9900,11 @@ class ClaudeAccountSwitcher:
         return {"from": from_ref, "to": to_ref, "warnings": warnings_out}
 
     def _print_switch_followup(self) -> None:
-        """Print the note after a successful switch, keyed to where the active
+        """Print :meth:`switch_followup` as a dim hint."""
+        print(dimmed(self.switch_followup()))
+
+    def switch_followup(self) -> str:
+        """The note after a successful switch, keyed to where the active
         credential write actually landed.
 
         A restart is never required: Claude Code clears its cached OAuth token when
@@ -9910,12 +9919,11 @@ class ClaudeAccountSwitcher:
             # No write happened this run; fall back to the routing hint.
             backend = "keychain" if self._use_keychain() else "file"
         if backend == "keychain":
-            print(dimmed(
+            return (
                 "Restart Claude Code to apply immediately — otherwise the "
                 "session can take up to ~30 seconds to pick up the new account."
-            ))
-        else:
-            print(dimmed("New account is active on your next message — no restart needed."))
+            )
+        return "New account is active on your next message — no restart needed."
 
     def _quarantined_history_files(self) -> int:
         """How many collided transcripts are parked under the backup dir.

@@ -199,6 +199,10 @@ Run `cswap` on its own (or `cswap tui`) for the full-screen dashboard: live usag
 
 <img src="assets/tui-watch.png" width="760" alt="cswap watch — live 5h/7d usage bars for every account, with reset times and the active account marked">
 
+### Graphical window (GUI)
+
+Run `cswap gui` for the same account cards in a graphical window, with nearly every command a click away: switching, auto-switch, adding, renaming, moving and removing accounts, export and import, and settings. It uses Python's built-in tkinter (on Debian/Ubuntu, install `python3-tk`). Details are in [docs/gui.md](https://github.com/realiti4/claude-swap/blob/main/docs/gui.md).
+
 ### Refresh expired tokens
 
 If an account's login expires or its refresh token dies (auto-switch quarantines and reports such an account), sign it in again:
@@ -242,6 +246,7 @@ cswap unclaimed                 # List stashed credential entries (slot + why th
 cswap unclaimed --purge ID      # Drop one (deletes its bytes; recover with `cswap login`)
 cswap tui                       # Interactive dashboard (also: bare `cswap`)
 cswap watch                     # Dashboard, opened on the live watch page
+cswap gui                       # Graphical window: usage, switching, accounts
 cswap upgrade                   # Upgrade claude-swap to the latest version
 cswap purge                     # Remove all claude-swap data
 ```
@@ -442,6 +447,7 @@ A claude.ai session key (`sk-ant-sid...`, the browser's `sessionKey` cookie) is 
 - [docs/session-mode.md](https://github.com/realiti4/claude-swap/blob/main/docs/session-mode.md) — how `cswap run` works: session profiles, what is shared from `~/.claude`, chat history, MCP servers, tokens, and what waits for a running session. Read it when a session behaves differently from your normal Claude Code.
 - [docs/desktop.md](https://github.com/realiti4/claude-swap/blob/main/docs/desktop.md) — how `cswap desktop` opens a Claude Desktop window per account on macOS and Windows: signing in, what the windows share, where the data is. Read it before relying on it; it is experimental.
 - [docs/json-output.md](https://github.com/realiti4/claude-swap/blob/main/docs/json-output.md) — every field in `--json` output, including the optional ones. Read it before writing a script against `cswap list --json` or `cswap auto --json`.
+- [docs/gui.md](https://github.com/realiti4/claude-swap/blob/main/docs/gui.md) — the graphical window (`cswap gui`): what each card shows, every action and the command it runs, auto-switch, how sign-in and session mode open a terminal, and what to install when tkinter is missing.
 - [docs/menubar.md](https://github.com/realiti4/claude-swap/blob/main/docs/menubar.md) — how the macOS menu bar runs under launchd: start at login, the wrapper app in `/Applications`, file locations, upgrades, the Login Items switch. Read it when the icon is missing or the service misbehaves.
 
 `cswap --help` and `cswap <command> --help` document every flag.
