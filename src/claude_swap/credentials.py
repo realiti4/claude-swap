@@ -466,7 +466,7 @@ class CredentialStore:
         mode so one invocation can't split-brain between backends. A
         ``KeychainError`` / ``TimeoutExpired`` / ``OSError`` (binary missing) marks
         it unusable and re-raises so the caller can fall back. Only those three are
-        caught — a programming error propagates.
+        caught. A payload rejected before spawning says nothing about usability.
 
         Do NOT route ``item_exists`` through here: it returns ``False`` for both
         "absent" and "failed", so a timeout would be misread as a usable Keychain.
@@ -504,6 +504,10 @@ class CredentialStore:
         if self._keychain_usable_cache is None:
             self._keychain_usable_cache = True
         return result
+
+    def _kc_write_password(self, service: str, account: str, password: str) -> None:
+        macos_keychain.check_password_size(service, account, password)
+        self._kc_call(macos_keychain.set_password, service, account, password)
 
     def _use_keychain(self) -> bool:
         """Whether credential ops should target the macOS Keychain right now.
@@ -1013,14 +1017,16 @@ class CredentialStore:
             CredentialWriteError: If persisting the key fails.
         """
         wrote_to_keychain = False
+        oversized = False
         if self._use_keychain():
             try:
-                self._kc_call(
-                    macos_keychain.set_password,
+                self._kc_write_password(
                     CLAUDE_CODE_MANAGED_KEYCHAIN_SERVICE,
                     macos_keychain.keychain_account_name(),
                     api_key,
                 )
+            except macos_keychain.KeychainPayloadTooLarge:
+                oversized = True
             except macos_keychain.KEYCHAIN_ERRORS as e:
                 # _kc_call flipped routing to file mode; fall back to config below.
                 self._host._logger.warning(
@@ -1058,7 +1064,21 @@ class CredentialStore:
 
         # Mutual exclusion: drop the OAuth credential so it can't shadow the key.
         self._clear_oauth_credential()
-        if self._host.platform == Platform.MACOS and not wrote_to_keychain:
+        managed_residual_cleared = False
+        if oversized:
+            try:
+                self._kc_call(
+                    macos_keychain.delete_password,
+                    CLAUDE_CODE_MANAGED_KEYCHAIN_SERVICE,
+                    macos_keychain.keychain_account_name(),
+                )
+            except macos_keychain.KEYCHAIN_ERRORS:
+                pass  # The stale managed item may still shadow the config.
+            else:
+                managed_residual_cleared = True
+        if self._host.platform == Platform.MACOS and not (
+            wrote_to_keychain or managed_residual_cleared
+        ):
             # Same stale-Keychain resurrection guard as the OAuth path: the key
             # fell back to plaintext ``primaryApiKey`` while a stale "Claude Code"
             # Keychain item may remain, and managed-key reads check the Keychain
@@ -1066,9 +1086,7 @@ class CredentialStore:
             # read that residual over the fresh fallback value.
             #
             # ``residual_cleared=False``: the item that would shadow here is the
-            # MANAGED one, and nothing deleted it — ``_clear_oauth_credential``
-            # above removes the OAuth item, a different service. Unverified, so
-            # the conservative verdict is the true one.
+            # MANAGED one, and its absence was not verified.
             with self._pin_lock:
                 self._pin_file_mode(residual_cleared=False)
         self._last_active_credentials_backend = (
@@ -1180,12 +1198,13 @@ class CredentialStore:
         deliberate_file_route = keychain_usable and not default_store
         if default_store:
             try:
-                self._kc_call(
-                    macos_keychain.set_password,
+                self._kc_write_password(
                     CLAUDE_CODE_KEYCHAIN_SERVICE,
                     macos_keychain.keychain_account_name(),
                     credentials,
                 )
+            except macos_keychain.KeychainPayloadTooLarge:
+                deliberate_file_route = True
             except macos_keychain.KEYCHAIN_ERRORS as e:
                 # _kc_call flipped routing to file mode; fall through to the file.
                 # (A programming error is NOT caught here — it propagates.)
@@ -1382,8 +1401,7 @@ class CredentialStore:
     def _kc_write_backup(self, account_num: str, email: str, credentials: str) -> None:
         """Write a per-account backup to the Keychain only. Raises on failure."""
         try:
-            self._kc_call(
-                macos_keychain.set_password,
+            self._kc_write_password(
                 SECURITY_SERVICE,
                 self._backup_username(account_num, email),
                 credentials,
@@ -1432,26 +1450,23 @@ class CredentialStore:
         atomic_write_text(target, encoded)
 
     def _reconcile_enc_after_keychain_write(
-        self, account_num: str, email: str, credentials: str
+        self, enc_file: Path, credentials: str
     ) -> None:
-        """Stop a leftover ``.enc`` from shadowing a just-written Keychain backup.
+        """Stop a fallback file from shadowing a just-written Keychain backup.
 
         ``.enc``-wins reads make this correctness-critical: delete the ``.enc``; if
         the delete fails, atomically rewrite it with the same fresh creds; if that
         also fails, raise so the inconsistency surfaces rather than serving stale.
         """
-        enc_file = self._backup_enc_path(account_num, email)
-        if not enc_file.exists():
-            return
         try:
-            enc_file.unlink()
+            enc_file.unlink(missing_ok=True)
             return
         except Exception as e:
             self._host._logger.warning(
-                f"Could not delete .enc after Keychain backup write ({e}); "
+                f"Could not delete fallback file after Keychain backup write ({e}); "
                 "rewriting it with the fresh credentials to keep both consistent"
             )
-        self._write_backup_enc(account_num, email, credentials)
+        self._atomic_b64_write(enc_file, credentials)
 
     def _read_account_credentials(
         self,
@@ -1622,9 +1637,9 @@ class CredentialStore:
         """Write account credentials to backup (pure I/O — no session invalidation).
 
         macOS writes the Keychain when usable, then reconciles the ``.enc`` away
-        (see ``_reconcile_enc_after_keychain_write``). When the Keychain is unusable
-        it writes the ``.enc`` atomically, then best-effort deletes any stale
-        Keychain copy so a recovered Keychain can't shadow the fresh file.
+        (see ``_reconcile_enc_after_keychain_write``). If the payload is too large
+        or the Keychain is unusable, it writes the ``.enc`` atomically and
+        best-effort drops any stale Keychain copy.
         Linux/WSL/Windows write the ``.enc`` only.
 
         Raises on a file-write failure **before** returning, so the switcher wrapper
@@ -1639,6 +1654,8 @@ class CredentialStore:
         if self._use_keychain():
             try:
                 self._kc_write_backup(account_num, email, credentials)
+            except macos_keychain.KeychainPayloadTooLarge:
+                pass  # Route only this backup to its private file.
             except macos_keychain.KEYCHAIN_ERRORS as e:
                 # Keychain unusable; _kc_call flipped routing to file mode.
                 # (A programming error is NOT caught here — it propagates.)
@@ -1646,7 +1663,9 @@ class CredentialStore:
                     f"Keychain backup write failed, falling back to file: {e}"
                 )
             else:
-                self._reconcile_enc_after_keychain_write(account_num, email, credentials)
+                self._reconcile_enc_after_keychain_write(
+                    self._backup_enc_path(account_num, email), credentials
+                )
                 return
 
         # File mode: write the .enc atomically, then (macOS) best-effort drop the
@@ -1826,18 +1845,21 @@ class CredentialStore:
             return
         if not current or current == new_credentials:
             return
+        prev_file = self._prev_backup_path(account_num, email)
         try:
             if self._use_keychain():
-                self._kc_call(
-                    macos_keychain.set_password,
-                    SECURITY_SERVICE,
-                    self._prev_backup_username(account_num, email),
-                    current,
-                )
-            else:
-                self._atomic_b64_write(
-                    self._prev_backup_path(account_num, email), current
-                )
+                try:
+                    self._kc_write_password(
+                        SECURITY_SERVICE,
+                        self._prev_backup_username(account_num, email),
+                        current,
+                    )
+                except macos_keychain.KeychainPayloadTooLarge:
+                    pass
+                else:
+                    self._reconcile_enc_after_keychain_write(prev_file, current)
+                    return
+            self._atomic_b64_write(prev_file, current)
         except Exception as e:
             self._host._logger.warning(
                 f"Failed to retain previous credential generation for "
@@ -1847,8 +1869,8 @@ class CredentialStore:
     def _read_previous_backup(self, account_num: str, email: str) -> str:
         """Read the retained previous generation. ``""`` when absent/corrupt.
 
-        ``.enc.prev``-wins like the main backup read: a file written while the
-        Keychain was unusable beats a possibly-stale Keychain copy.
+        Like the current backup, the fallback file wins over a possibly stale
+        Keychain copy.
         """
         prev_file = self._prev_backup_path(account_num, email)
         if prev_file.exists():

@@ -546,6 +546,32 @@ def block_real_keychain(request, monkeypatch):
     yield store
 
 
+_real_set_keychain_password = _macos_keychain.set_password
+
+
+@pytest.fixture
+def keychain_stdin_writer(block_real_keychain, monkeypatch):
+    """Use the real write-size check with a fake interactive security process."""
+    import shlex
+    import subprocess
+
+    def fake_run(argv, *, input, **kwargs):
+        assert argv == ["/usr/bin/security", "-i"]
+        (
+            command, update, account_flag, account,
+            service_flag, service, value_flag, value,
+        ) = shlex.split(input)
+        assert (command, update, account_flag, service_flag, value_flag) == (
+            "add-generic-password", "-U", "-a", "-s", "-X"
+        )
+        block_real_keychain.set_password(service, account, bytes.fromhex(value).decode())
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(_macos_keychain.spawn, "run", fake_run)
+    monkeypatch.setattr(_macos_keychain, "set_password", _real_set_keychain_password)
+    return block_real_keychain
+
+
 @pytest.fixture(autouse=True)
 def block_real_oauth_profile_fetch(request, monkeypatch):
     """Safety net: no test may make a live ``/api/oauth/profile`` request.

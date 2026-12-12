@@ -66,6 +66,10 @@ class KeychainError(Exception):
     """A ``security`` invocation failed for a reason other than "not found"."""
 
 
+class KeychainPayloadTooLarge(Exception):
+    """The write exceeds the interactive command size limit."""
+
+
 class KeychainTimeout(KeychainError):
     """A ``security`` invocation did not finish within its time limit."""
 
@@ -168,6 +172,21 @@ def item_exists(service: str, account: str) -> bool:
     return result.returncode == 0
 
 
+def _password_command(service: str, account: str, hex_value: str) -> str:
+    # `-X` passes the value as hex, avoiding any escaping issues for the secret.
+    return (
+        f"add-generic-password -U -a {_quote(account)} -s {_quote(service)} "
+        f"-X {hex_value}\n"
+    )
+
+
+def check_password_size(service: str, account: str, password: str) -> None:
+    """Reject writes that need the caller's file backend."""
+    command = _password_command(service, account, password.encode("utf-8").hex())
+    if len(command.encode("utf-8")) > SECURITY_STDIN_LINE_LIMIT:
+        raise KeychainPayloadTooLarge("security add-generic-password exceeds the stdin line limit")
+
+
 def set_password(service: str, account: str, password: str) -> None:
     """Create or update a generic-password item (``-U``).
 
@@ -177,11 +196,7 @@ def set_password(service: str, account: str, password: str) -> None:
     timeout.
     """
     hex_value = password.encode("utf-8").hex()
-    # `-X` passes the value as hex, avoiding any escaping issues for the secret.
-    command = (
-        f"add-generic-password -U -a {_quote(account)} -s {_quote(service)} "
-        f"-X {hex_value}\n"
-    )
+    command = _password_command(service, account, hex_value)
     try:
         if len(command.encode("utf-8")) <= SECURITY_STDIN_LINE_LIMIT:
             result = spawn.run(
