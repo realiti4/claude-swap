@@ -257,7 +257,7 @@ def interpreter_error(python: Path) -> str | None:
     """
     try:
         proc = subprocess.run(
-            [str(python), "-c", "import claude_swap"],
+            [str(python), "-P", "-c", "import claude_swap"],
             capture_output=True,
             text=True,
             timeout=30,
@@ -314,7 +314,7 @@ def maybe_reexec(backup_dir: Path, argv: list[str] | None = None) -> str | None:
         return _stay_put(f"the bundled interpreter cannot start: {error}")
     args = sys.argv[1:] if argv is None else argv
     try:
-        os.execv(str(python), [str(python), "-m", "claude_swap", *args])
+        os.execv(str(python), [str(python), "-P", "-m", "claude_swap", *args])
     except OSError as exc:
         return _stay_put(f"could not exec {python}: {exc}")
     return None  # pragma: no cover - execv does not return

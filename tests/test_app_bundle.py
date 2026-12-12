@@ -207,7 +207,7 @@ def test_maybe_reexec_execs_the_same_command_inside_the_bundle(tmp_path: Path):
         app_bundle.maybe_reexec(backup)
 
     python = str(apps / app_bundle.BUNDLE_DIRNAME / "Contents" / "MacOS" / "python")
-    assert calls == [(python, [python, "-m", "claude_swap", "menubar"])]
+    assert calls == [(python, [python, "-P", "-m", "claude_swap", "menubar"])]
 
 
 def test_maybe_reexec_falls_back_when_the_bundle_cannot_be_built(tmp_path: Path, capsys):
@@ -248,6 +248,14 @@ def test_maybe_reexec_falls_back_when_execv_fails(tmp_path: Path, capsys):
 
     assert reason is not None and "Permission denied" in reason
     assert "works as before" in capsys.readouterr().err
+
+
+def test_interpreter_check_runs_with_safe_path(tmp_path: Path):
+    python = tmp_path / "python"
+    with patch.object(app_bundle.subprocess, "run") as run:
+        run.return_value.returncode = 0
+        assert app_bundle.interpreter_error(python) is None
+    assert run.call_args.args[0] == [str(python), "-P", "-c", "import claude_swap"]
 
 
 def test_interpreter_error_reports_an_unrunnable_interpreter(tmp_path: Path):
