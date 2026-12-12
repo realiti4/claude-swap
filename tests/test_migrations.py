@@ -529,3 +529,34 @@ class TestKeychainPromptWait:
             migrations.migrate_macos_keyring_to_security(switcher)
 
         assert _legacy_reads(keychain_reads) == [LEGACY_USER, LEGACY_USER_B]
+
+
+@pytest.mark.parametrize("existing", [None, "current-file"])
+def test_oversized_legacy_migration_completes_without_overwriting_backup(
+    temp_home, keychain_stdin_writer, existing,
+):
+    import os
+    import stat
+
+    s = _make_switcher(temp_home, Platform.MACOS)
+    another = "b@example.com"
+    _seed_sequence(s, {"1": {"email": EMAIL}, "2": {"email": another}})
+    oversized = "x" * 3072
+    keychain_stdin_writer.set_password(KEYRING_SERVICE, LEGACY_USER, oversized)
+    keychain_stdin_writer.set_password(KEYRING_SERVICE, f"account-2-{another}", "normal")
+    if existing is not None:
+        s._write_backup_enc("1", EMAIL, existing)
+
+    run_migrations(s)
+
+    state = json.loads((s.backup_dir / ".migrations.json").read_text())
+    assert "macos_keyring_to_security" in state["applied"]
+    assert s._read_account_credentials("1", EMAIL) == (existing or oversized)
+    assert keychain_stdin_writer.get_password(KEYRING_SERVICE, LEGACY_USER) == (
+        oversized if existing is not None else None
+    )
+    assert keychain_stdin_writer.get_password("claude-swap", f"account-2-{another}") == "normal"
+    assert s._store._use_keychain()
+    assert s._store._keychain_disabled_until == 0
+    if os.name == "posix":
+        assert stat.S_IMODE(s._backup_enc_path("1", EMAIL).stat().st_mode) == 0o600

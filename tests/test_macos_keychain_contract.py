@@ -1394,3 +1394,75 @@ class TestPinnedFileModeEndsWhenTheFileIsGone:
         store._read_active_credentials()
         assert store._use_keychain() is False
 
+
+
+def test_oversized_backup_keeps_keychain_usable_and_retains_previous_generation(
+    macos_switcher, keychain_stdin_writer,
+):
+    import stat
+
+    s = macos_switcher
+    email = "oversized@example.com"
+    user = f"account-1-{email}"
+    oversized = "x" * 3072
+    enc = s._backup_enc_path("1", email)
+    prev = s._store._prev_backup_path("1", email)
+
+    s._write_account_credentials("1", email, "original")
+    s._write_account_credentials("1", email, oversized)
+    assert s._read_account_credentials("1", email) == oversized
+    assert s._store._read_previous_backup("1", email) == "original"
+    assert s._store._use_keychain()
+    assert s._store._keychain_disabled_until == 0
+    if os.name == "posix":
+        assert stat.S_IMODE(enc.stat().st_mode) == 0o600
+
+    s._write_account_credentials("1", email, "next")
+    assert keychain_stdin_writer.get_password("claude-swap", user) == "next"
+    assert not enc.exists()
+    assert prev.is_file()
+    assert s._store._read_previous_backup("1", email) == oversized
+    if os.name == "posix":
+        assert stat.S_IMODE(prev.stat().st_mode) == 0o600
+
+    s._write_account_credentials("1", email, "another")
+    assert keychain_stdin_writer.get_password("claude-swap", user) == "another"
+    assert s._store._read_previous_backup("1", email) == "next"
+    assert not prev.exists()
+
+
+def test_oversized_active_oauth_write_keeps_keychain_usable(
+    macos_switcher, keychain_stdin_writer,
+):
+    from claude_swap.credentials import CLAUDE_CODE_KEYCHAIN_SERVICE
+
+    account = macos_keychain.keychain_account_name()
+    s = macos_switcher
+    s._store._write_oauth_credentials("original")
+    s._store._write_oauth_credentials("x" * 3072)
+    assert keychain_stdin_writer.get_password(CLAUDE_CODE_KEYCHAIN_SERVICE, account) is None
+    assert s._read_active_credentials().value == "x" * 3072
+    assert s._store._use_keychain()
+
+    s._store._write_oauth_credentials("next")
+    assert keychain_stdin_writer.get_password(CLAUDE_CODE_KEYCHAIN_SERVICE, account) == "next"
+
+
+def test_oversized_active_api_key_write_keeps_keychain_usable(
+    macos_switcher, keychain_stdin_writer,
+):
+    from claude_swap.credentials import CLAUDE_CODE_MANAGED_KEYCHAIN_SERVICE
+
+    account = macos_keychain.keychain_account_name()
+    s = macos_switcher
+    oversized = "sk-ant-fake-" + "x" * 3072
+    s._store._write_managed_credentials("sk-ant-fake-original")
+    s._store._write_managed_credentials(oversized)
+    assert keychain_stdin_writer.get_password(CLAUDE_CODE_MANAGED_KEYCHAIN_SERVICE, account) is None
+    assert s._read_active_credentials().value == oversized
+    assert s._store._use_keychain()
+
+    s._store._write_managed_credentials("sk-ant-fake-next")
+    assert keychain_stdin_writer.get_password(
+        CLAUDE_CODE_MANAGED_KEYCHAIN_SERVICE, account
+    ) == "sk-ant-fake-next"
