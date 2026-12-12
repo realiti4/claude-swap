@@ -1034,3 +1034,25 @@ def _crossing_clock(reads):
         return tick
 
     return clock
+
+
+@pytest.fixture
+def registry_dist(monkeypatch, tmp_path):
+    """Provide an installed-wheel RECORD with no direct URL."""
+    from importlib import metadata
+
+    info = tmp_path / "claude_swap-1.6.0.dist-info"
+    info.mkdir()
+    (info / "METADATA").write_text("Name: claude-swap\nVersion: 1.6.0\n", encoding="utf-8")
+    (info / "RECORD").write_text(
+        f"{info.name}/METADATA,,\n{info.name}/RECORD,,\n", encoding="utf-8"
+    )
+    real_distribution = metadata.distribution
+
+    def distribution(name):
+        if name == "claude-swap":
+            return metadata.PathDistribution(info)
+        return real_distribution(name)
+
+    monkeypatch.setattr(metadata, "distribution", distribution)
+    return info

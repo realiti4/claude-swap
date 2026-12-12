@@ -1190,27 +1190,60 @@ class TestCLI:
         assert "starts at login: yes" in capsys.readouterr().out
 
 
+@pytest.mark.usefixtures("registry_dist")
 class TestUpdateCheckSetting:
     """The passive update hint honours `updates.check` in settings.json."""
 
-    def _run_list(self, backup_root: Path) -> MagicMock:
-        check = MagicMock(return_value=None)
+    def _run_list(self, backup_root: Path):
         with patch("claude_swap.cli.ClaudeAccountSwitcher"), \
              patch("claude_swap.paths.get_backup_root", return_value=backup_root), \
              patch.object(sys, "argv", ["claude-swap", "--list"]), \
              patch("os.geteuid", return_value=1000, create=True), \
-             patch("claude_swap.update_check.check_for_update", check):
+             patch("claude_swap.update_check._detect_install_method", return_value=None), \
+             patch("claude_swap.update_check.urllib.request.urlopen") as network, \
+             patch("claude_swap.update_check.subprocess.run") as run:
             cli.main()
-        return check
+        return network, run
 
     def test_checks_by_default(self, tmp_path: Path):
-        self._run_list(tmp_path).assert_called_once_with(__version__)
+        network, run = self._run_list(tmp_path / "absent")
+        network.assert_called_once()
+        run.assert_not_called()
 
     def test_setting_false_skips_the_check(self, tmp_path: Path):
-        from claude_swap.settings import set_setting
-
         set_setting(tmp_path, "updates.check", "false")
-        self._run_list(tmp_path).assert_not_called()
+        network, run = self._run_list(tmp_path)
+        network.assert_not_called()
+        run.assert_not_called()
+
+    @pytest.mark.parametrize("platform_name", ["LINUX", "WSL"])
+    def test_upgrade_honors_unmigrated_legacy_opt_out(
+        self, tmp_path, monkeypatch, capsys, platform_name,
+    ):
+        from claude_swap import paths
+        from claude_swap.models import Platform
+
+        monkeypatch.setattr(Platform, "detect", lambda: Platform[platform_name])
+        monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "xdg"))
+        legacy = paths.get_legacy_backup_root()
+        current = paths.get_backup_root()
+        assert legacy != current
+        set_setting(legacy, "updates.check", "false")
+        with patch.object(sys, "argv", ["cswap", "upgrade"]), \
+             patch("os.geteuid", return_value=1000, create=True), \
+             patch("claude_swap.update_check._detect_install_method", return_value="uv"), \
+             patch("claude_swap.update_check.urllib.request.urlopen") as network, \
+             patch("claude_swap.update_check.subprocess.run") as run:
+            run.return_value.returncode = 9
+            with pytest.raises(SystemExit) as exc:
+                cli.main()
+
+        run.assert_not_called()
+        network.assert_not_called()
+        assert exc.value.code == 1
+        assert "disabled by updates.check" in capsys.readouterr().err
+        assert (legacy / "settings.json").is_file()
+        assert not current.exists()
 
 
 class TestCLICommands:

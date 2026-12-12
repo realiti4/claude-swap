@@ -116,9 +116,8 @@ class RunSettings:
 
 @dataclass(frozen=True)
 class UpdateSettings:
-    """Update notification (``updates`` section). ``check`` turns the daily
-    PyPI lookup behind the "newer version available" hint on or off;
-    ``cswap upgrade`` works either way."""
+    """Update policy (``updates`` section). ``check`` enables the daily update
+    hint and permits ``cswap upgrade`` for registry installs."""
 
     check: bool = True
 
@@ -260,7 +259,7 @@ SETTING_SPECS: dict[str, SettingSpec] = {
         ),
         SettingSpec(
             "updates", "check", "check", "bool",
-            help="Check PyPI once a day and print a hint when a newer release exists",
+            help="Enable the daily PyPI update hint and allow cswap upgrade",
         ),
         SettingSpec(
             "usage", "headerProbe", "header_probe", "bool",
@@ -443,15 +442,22 @@ def _read_raw(path: Path) -> dict:
     return _overlay(_read_file(path), _read_file(path.with_name(LOCAL_SETTINGS_FILENAME)))
 
 
-def _read_file(path: Path) -> dict:
+def _read_file(path: Path, *, strict: bool = False) -> dict:
     try:
-        raw = json.loads(path.read_text(encoding="utf-8").strip() or "{}")
+        text = path.read_text(encoding="utf-8")
+        raw = json.loads(text if strict else text.strip() or "{}")
     except FileNotFoundError:
+        if strict:
+            raise
         return {}
     except (OSError, json.JSONDecodeError, UnicodeDecodeError) as e:
+        if strict:
+            raise
         _logger.warning("Could not read %s (%s); using defaults", path, e)
         return {}
     if not isinstance(raw, dict):
+        if strict:
+            raise ValueError("settings file is not a JSON object")
         _logger.warning("%s is not a JSON object; using defaults", path)
         return {}
     return raw
@@ -703,20 +709,44 @@ def explicit_share_history(backup_root: Path) -> bool | None:
 
 
 def load_update_settings(backup_root: Path) -> UpdateSettings:
-    """Load the updates section; missing/corrupt file or non-boolean → default."""
-    raw = _read_raw(settings_path(backup_root))
-    section = raw.get("updates")
-    default = UpdateSettings()
-    if not isinstance(section, dict):
-        return default
-    check = section.get("check", default.check)
-    if not isinstance(check, bool):
-        _logger.warning(
-            "settings.json: updates.check %r is not true or false; using %r",
-            check, default.check,
-        )
-        return default
-    return UpdateSettings(check=check)
+    """Use defaults for an absent root. Require readable settings in an existing root."""
+    check = UpdateSettings().check
+    found = False
+    path = backup_root
+    try:
+        try:
+            root = backup_root.lstat()
+        except FileNotFoundError:
+            return UpdateSettings()
+        if not stat.S_ISDIR(root.st_mode) or (
+            getattr(root, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+        ):
+            raise ValueError("update settings root is not a plain directory")
+
+        # Open the directory to verify read access even when its settings
+        # filenames can be looked up through search permission alone.
+        with os.scandir(backup_root):
+            for path in (settings_path(backup_root), backup_root / LOCAL_SETTINGS_FILENAME):
+                try:
+                    path.lstat()
+                except FileNotFoundError:
+                    continue
+                if not stat.S_ISREG(path.stat().st_mode):
+                    raise ValueError("update settings file is not a regular file")
+                section = _read_file(path, strict=True).get("updates", {})
+                if not isinstance(section, dict):
+                    raise ValueError("updates section is not an object")
+                check = section.get("check", check)
+                if not isinstance(check, bool):
+                    raise ValueError("updates.check is not a boolean")
+                found = True
+        path = backup_root
+        if not os.path.samestat(root, backup_root.lstat()):
+            raise ValueError("update settings root changed during read")
+    except (OSError, ValueError, RecursionError):
+        _logger.warning("Could not load update settings from %s; updates are disabled", path)
+        return UpdateSettings(check=False)
+    return UpdateSettings(check=found and check)
 
 
 def load_usage_settings(backup_root: Path) -> UsageSettings:
