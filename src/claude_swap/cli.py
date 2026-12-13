@@ -2005,6 +2005,13 @@ def main() -> None:
     force_utf8_output()
     _use_native_tls()
     argv = sys.argv[1:]
+    # Claude Code runs this after every reply: it must stay quiet and quick,
+    # so it is dispatched before anything else here reads settings or the
+    # terminal.
+    if argv and argv[0] == "statusline":
+        from claude_swap import statusline
+
+        sys.exit(statusline.run(argv[1:]))
     try:
         from claude_swap.appearance import cli_should_probe, cli_theme
         # `run` execs a child that takes over the terminal, and `--json`
@@ -2111,6 +2118,7 @@ Commands:
   %(prog)s config [set KEY VALUE]     show or change settings (settings.json)
   %(prog)s unclaimed [--purge ID]     list or drop stashed credential entries
   %(prog)s tokens [--hours N]         tokens sent/received per prompt (this computer)
+  %(prog)s statusline [-- <cmd>]      keep the usage Claude Code shows its status line
   %(prog)s export <path>              export accounts
   %(prog)s import <path>              import accounts
   %(prog)s import-usage <path>        adopt usage another machine read (list --json)

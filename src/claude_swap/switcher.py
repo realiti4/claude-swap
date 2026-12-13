@@ -42,6 +42,7 @@ from claude_swap.json_output import (
     account_ref,
     account_row,
     last_good_usage_fields,
+    live_usage_fields,
     usage_failure_fields,
     usage_fields,
     usage_freshness_fields,
@@ -6864,7 +6865,7 @@ class ClaudeAccountSwitcher:
             return num, self._fetch_account_usage(
                 info,
                 entry.rejected_fingerprint if entry else None,
-                entry.last_good if entry else None,
+                entry.measured_usage if entry else None,
             )
 
         with ThreadPoolExecutor() as executor:
@@ -7339,7 +7340,7 @@ class ClaudeAccountSwitcher:
             recent_429 = before is not None and before.recent_429(now)
             plans[num] = poll_policy.plan_after_fetch(
                 prev_interval_s=before.poll_interval_s if before else None,
-                prev_usage=before.last_good if before else None,
+                prev_usage=before.measured_usage if before else None,
                 new_usage=rec.usage,
                 is_active=bool(info_by_num[num][4]),
                 threshold=threshold,
@@ -7578,6 +7579,11 @@ class ClaudeAccountSwitcher:
             usage = entry.decision_value() if entry else None
             if not isinstance(usage, dict):
                 continue
+            # Fetched readings only: a status line may round its resets (see
+            # usage_store.LIVE_RESET_MATCH_S), which would read as lockstep.
+            usage = entry.measured_usage
+            if not isinstance(usage, dict):
+                continue
             h5 = usage.get("five_hour")
             d7 = usage.get("seven_day")
             if not isinstance(h5, dict) or not isinstance(d7, dict):
@@ -7657,6 +7663,7 @@ class ClaudeAccountSwitcher:
                     entry.decision_value(),
                     usage_fetched_at=entry.fetched_at,
                     usage_age_s=entry.age_s,
+                    usage_live_at=entry.live_at,
                     last_good_usage=entry.last_good,
                     last_error=entry.last_error,
                     backoff_until=(
@@ -7949,10 +7956,13 @@ class ClaudeAccountSwitcher:
             active["alias"] = alias
         if usage is not None:
             active.update(usage_freshness_fields(entry.fetched_at, entry.age_s))
+            active.update(
+                live_usage_fields(entry.live_at, entry.fetched_at, entry.age_s)
+            )
         else:
             active.update(
                 last_good_usage_fields(
-                    entry.last_good, entry.fetched_at, entry.age_s
+                    entry.last_good, entry.fetched_at, entry.age_s, entry.live_at
                 )
             )
             now = self._usage_store.clock()
