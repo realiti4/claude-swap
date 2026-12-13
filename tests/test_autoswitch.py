@@ -221,6 +221,12 @@ class TestEngineHarnessIsolation:
         ), "h1's seed() bled into h2's store"
 
 
+def _peer_rows(line):
+    """A poll line's peer rows by account. Which window chips a row shows is not
+    these tests' subject, so they assert how each row ends."""
+    return dict(row.split(": ", 1) for row in line.split(" | others: ")[1].split(", "))
+
+
 class TestDecisionTable:
     def test_below_threshold_is_no_action(self, harness):
         harness.engine.settings = replace(harness.engine.settings, strategy="best")
@@ -1428,7 +1434,7 @@ class TestDecisionTable:
         assert event.earliest_reset_at == "2026-07-03T11:00:00Z"
         assert event.waiting_on["number"] == 1
         poll = next(e for e in harness.events if isinstance(e, PollEvent))
-        assert f"#{off[-1]}: 5h 100% · 7d 0% ({why})" in poll.human()
+        assert _peer_rows(poll.human())[f"#{off[-1]}"].endswith(f"7d 0% ({why})")
         # Every caller gets the exclusion, not only the one the tick makes.
         assert harness.engine._earliest_recovery(usage)[1] == "1"
 
@@ -1510,9 +1516,9 @@ class TestDecisionTable:
         capped = {"five_hour": {"pct": 0.0}, "seven_day": {"pct": 80.0}}
         harness.tick_with_usage({"1": _usage(100), "2": capped, "3": _usage(0)})
         poll = next(e for e in harness.events if isinstance(e, PollEvent))
-        line = poll.human()
-        assert "#2: 5h 0% · 7d 80% (weekly cap 80%)" in line
-        assert ("#3: 5h 0% · 7d 0% (disabled)" in line) is disabled
+        rows = _peer_rows(poll.human())
+        assert rows["#2"].endswith("7d 80% (weekly cap 80%)")
+        assert rows["#3"].endswith("7d 0% (disabled)" if disabled else "7d 0%")
         switched = [e.to_ref["number"] for e in harness.events if isinstance(e, SwitchEvent)]
         assert switched == ([] if disabled else [3])
 
