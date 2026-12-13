@@ -1408,6 +1408,9 @@ class PollEvent(AutoSwitchEvent):
     # only when set. Every pct above stays RAW: the lines are applied where
     # the engine compares, never to the numbers it logs.
     weekly_threshold: float | None = None
+    # account number → why auto-switch will not pick it ("disabled", "weekly
+    # cap 80%"), so such a row does not read like a pickable one. Additive field.
+    excluded: dict[str, str] = field(default_factory=dict)
 
     def _fields(self) -> dict:
         fields = {
@@ -1425,9 +1428,16 @@ class PollEvent(AutoSwitchEvent):
             fields["spend"] = self.spend
         if self.weekly_threshold is not None:
             fields["weeklyThreshold"] = self.weekly_threshold
+        if self.excluded:
+            fields["excluded"] = self.excluded
         return fields
 
     def _describe(self, num: str) -> str:
+        reason = self.excluded.get(num)
+        text = self._describe_reading(num)
+        return f"{text} ({reason})" if reason else text
+
+    def _describe_reading(self, num: str) -> str:
         wins = self.windows.get(num)
         if wins:
             text = " · ".join(f"{name} {pct:.0f}%" for name, pct in wins.items())
@@ -1445,6 +1455,8 @@ class PollEvent(AutoSwitchEvent):
                 ),
                 self.weekly_threshold,
             )
+            if num in self.excluded:
+                return text  # one reason per row, and the exclusion wins
             if kind == "full":
                 text += f" ({model} full)"
             elif kind == "model":
@@ -3248,6 +3260,7 @@ class AutoSwitchEngine:
         )
         expiring = [n for n, _, _ in walk[1]]
         bar = proactive_switch_bar_pct(settings.strategy, settings.threshold)
+        disabled = set(self.switcher.disabled_account_numbers())
         self._emit(
             PollEvent(
                 active=active_ref,
@@ -3258,6 +3271,13 @@ class AutoSwitchEngine:
                 landing_bars={num: self._bars.get(num, bar) for num in headroom},
                 strategy=settings.strategy,
                 weekly_threshold=settings.weekly_threshold,
+                excluded={
+                    num: "disabled"
+                    if num in disabled
+                    else f"weekly cap {pct_label(policies[num].weekly_cap)}%"
+                    for num in headroom
+                    if num in disabled or _capped(num, usage) is not None
+                },
                 fetch_errors={
                     num: entry.last_error
                     for num, entry in entries.items()
@@ -4350,7 +4370,7 @@ class AutoSwitchEngine:
             # the block above, it kept the ordinary cadence for the whole
             # window and never named the reset it had just measured.
             self._blocked_wait_long = True
-            earliest, earliest_num, all_provable = self._earliest_recovery(usage)
+            earliest, earliest_num, all_provable = self._earliest_recovery(usage, current)
             earliest_ts = earliest.timestamp() if earliest is not None else None
             if not all_provable:
                 # A blocked account that cannot prove its return may beat any
@@ -6556,7 +6576,7 @@ class AutoSwitchEngine:
             )
 
     def _earliest_recovery(
-        self, usage: dict[str, dict | str | None]
+        self, usage: dict[str, dict | str | None], current: str
     ) -> tuple[datetime | None, str | None, bool]:
         """Earliest moment any account becomes usable again (UTC), which
         account that is, and whether every blocked account could prove one.
@@ -6565,7 +6585,8 @@ class AutoSwitchEngine:
         windows — an account blocked on both 5h and a scoped weekly limit
         isn't usable when the 5h rolls over — then the minimum across
         accounts, the active one included (its recovery also ends the
-        blocked state). A blocked account whose exhausted windows carry no
+        blocked state) and any other disabled one excluded (the engine will
+        never act on its reset). A blocked account whose exhausted windows carry no
         reset time at all could recover at any moment. That does not erase
         what the others proved, so it is reported as the third element
         rather than by discarding the first two: the caller ANNOUNCES the
@@ -6575,8 +6596,9 @@ class AutoSwitchEngine:
         earliest_num: str | None = None
         all_provable = True
         now = self.clock()
+        disabled = set(self.switcher.disabled_account_numbers()) - {current}
         for num, value in usage.items():
-            if not isinstance(value, dict):
+            if num in disabled or not isinstance(value, dict):
                 continue
             blocked = [
                 resets_at

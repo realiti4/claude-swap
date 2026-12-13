@@ -1396,6 +1396,31 @@ class TestDecisionTable:
         )
         assert harness.engine._next_delay(outcome) == NO_RESET_FALLBACK_S
 
+    def test_all_exhausted_does_not_name_a_disabled_accounts_reset(self, harness):
+        harness.switcher.set_account_disabled("3", True)
+        outcome = harness.tick_with_usage({
+            "1": _usage(100, "2026-07-03T11:00:00Z"),
+            "2": _usage(100, "2026-07-03T12:00:00Z"),
+            "3": _usage(100, "2026-07-03T10:00:00Z"),
+        })
+        assert outcome is TickOutcome.BLOCKED
+        event = next(e for e in harness.events if isinstance(e, AllExhaustedEvent))
+        assert event.earliest_reset_at == "2026-07-03T11:00:00Z"
+        assert event.waiting_on["number"] == 1
+
+    @pytest.mark.parametrize("disabled", [True, False])
+    def test_the_poll_line_says_why_a_peer_is_not_picked(self, harness, disabled):
+        harness.switcher.set_account_disabled("3", disabled)
+        harness.switcher.set_account_weekly_cap("2", 80)
+        capped = {"five_hour": {"pct": 0.0}, "seven_day": {"pct": 80.0}}
+        harness.tick_with_usage({"1": _usage(100), "2": capped, "3": _usage(0)})
+        poll = next(e for e in harness.events if isinstance(e, PollEvent))
+        line = poll.human()
+        assert "#2: 5h 0% · 7d 80% (weekly cap 80%)" in line
+        assert ("#3: 5h 0% · 7d 0% (disabled)" in line) is disabled
+        switched = [e.to_ref["number"] for e in harness.events if isinstance(e, SwitchEvent)]
+        assert switched == ([] if disabled else [3])
+
     @pytest.mark.parametrize("offset", [-60.0, 0.0])
     def test_all_exhausted_ignores_non_future_reset(self, harness, offset):
         from datetime import datetime, timezone
