@@ -1408,8 +1408,9 @@ class PollEvent(AutoSwitchEvent):
     # only when set. Every pct above stays RAW: the lines are applied where
     # the engine compares, never to the numbers it logs.
     weekly_threshold: float | None = None
-    # account number → why auto-switch will not pick it ("disabled", "weekly
-    # cap 80%"), so such a row does not read like a pickable one. Additive field.
+    # account number → why auto-switch will not pick it ("disabled",
+    # "quarantined", "no backup" or "weekly cap 80%", one per account), so such
+    # a row does not read like a pickable one. Additive field.
     excluded: dict[str, str] = field(default_factory=dict)
 
     def _fields(self) -> dict:
@@ -3260,7 +3261,16 @@ class AutoSwitchEngine:
         )
         expiring = [n for n, _, _ in walk[1]]
         bar = proactive_switch_bar_pct(settings.strategy, settings.threshold)
+        # What `_peers_on` drops besides a cap, with the reason: the poll line
+        # prints it and `_earliest_recovery` never waits on such a peer.
         disabled = set(self.switcher.disabled_account_numbers())
+        unavailable = {
+            num: "disabled" if num in disabled
+            else "quarantined" if num in quarantined
+            else "no backup"
+            for num in usage
+            if num in disabled or num in quarantined or num not in switchable
+        }
         self._emit(
             PollEvent(
                 active=active_ref,
@@ -3272,11 +3282,10 @@ class AutoSwitchEngine:
                 strategy=settings.strategy,
                 weekly_threshold=settings.weekly_threshold,
                 excluded={
-                    num: "disabled"
-                    if num in disabled
-                    else f"weekly cap {pct_label(policies[num].weekly_cap)}%"
+                    num: unavailable.get(num)
+                    or f"weekly cap {pct_label(policies[num].weekly_cap)}%"
                     for num in headroom
-                    if num in disabled or _capped(num, usage) is not None
+                    if num in unavailable or _capped(num, usage) is not None
                 },
                 fetch_errors={
                     num: entry.last_error
@@ -4370,7 +4379,9 @@ class AutoSwitchEngine:
             # the block above, it kept the ordinary cadence for the whole
             # window and never named the reset it had just measured.
             self._blocked_wait_long = True
-            earliest, earliest_num, all_provable = self._earliest_recovery(usage, current)
+            earliest, earliest_num, all_provable = self._earliest_recovery(
+                usage, set(unavailable) - {current}, policies
+            )
             earliest_ts = earliest.timestamp() if earliest is not None else None
             if not all_provable:
                 # A blocked account that cannot prove its return may beat any
@@ -6576,17 +6587,21 @@ class AutoSwitchEngine:
             )
 
     def _earliest_recovery(
-        self, usage: dict[str, dict | str | None], current: str
+        self,
+        usage: dict[str, dict | str | None],
+        skip: set[str],
+        policies: Mapping[str, AccountPolicy],
     ) -> tuple[datetime | None, str | None, bool]:
         """Earliest moment any account becomes usable again (UTC), which
         account that is, and whether every blocked account could prove one.
 
         Per account that's the *latest* reset among its ≥100% relevant
-        windows — an account blocked on both 5h and a scoped weekly limit
-        isn't usable when the 5h rolls over — then the minimum across
+        windows, plus, past its weekly cap, every weekly window at or over
+        the cap (an account blocked on both 5h and a scoped weekly limit
+        isn't usable when the 5h rolls over), then the minimum across
         accounts, the active one included (its recovery also ends the
-        blocked state) and any other disabled one excluded (the engine will
-        never act on its reset). A blocked account whose exhausted windows carry no
+        blocked state). ``skip`` holds the peers the engine will never act on.
+        A blocked account whose exhausted windows carry no
         reset time at all could recover at any moment. That does not erase
         what the others proved, so it is reported as the third element
         rather than by discarding the first two: the caller ANNOUNCES the
@@ -6596,18 +6611,28 @@ class AutoSwitchEngine:
         earliest_num: str | None = None
         all_provable = True
         now = self.clock()
-        disabled = set(self.switcher.disabled_account_numbers()) - {current}
         for num, value in usage.items():
-            if num in disabled or not isinstance(value, dict):
+            if num in skip or not isinstance(value, dict):
                 continue
+            cap = policies.get(num, AccountPolicy()).weekly_cap
+            capped = weekly_capped(cap, value) is not None
             blocked = [
                 resets_at
                 for _, pct, resets_at in oauth.relevant_windows(value, self._models)
                 if pct >= 100.0
             ]
-            if not blocked:
+            if not blocked and not capped:
                 continue  # not exhausted — doesn't gate the blocked state
             usable_at = _limiting_reset_ts(value, self._models)
+            if capped:
+                lifts = [
+                    _parse_reset_ts(resets_at)
+                    for label, pct, resets_at in oauth.relevant_windows(value, ("all",))
+                    if label != oauth.FIVE_HOUR_LABEL and pct >= cap
+                ]
+                usable_at = max(
+                    (t for t in (usable_at, *lifts) if t is not None), default=None
+                )
             if usable_at is None or usable_at <= now:
                 all_provable = False  # could return at any moment — don't oversleep
                 continue

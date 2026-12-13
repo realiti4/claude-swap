@@ -1396,8 +1396,18 @@ class TestDecisionTable:
         )
         assert harness.engine._next_delay(outcome) == NO_RESET_FALLBACK_S
 
-    def test_all_exhausted_does_not_name_a_disabled_accounts_reset(self, harness):
-        harness.switcher.set_account_disabled("3", True)
+    @pytest.mark.parametrize("why", ["disabled", "quarantined", "no backup"])
+    def test_all_exhausted_does_not_name_an_excluded_accounts_reset(
+        self, harness, monkeypatch, why
+    ):
+        if why == "disabled":
+            harness.switcher.set_account_disabled("3", True)
+        elif why == "quarantined":
+            harness.engine._quarantine("3", "c@example.com", "invalid_grant")
+        else:
+            monkeypatch.setattr(
+                harness.switcher, "_account_is_switchable", lambda num: num != "3"
+            )
         outcome = harness.tick_with_usage({
             "1": _usage(100, "2026-07-03T11:00:00Z"),
             "2": _usage(100, "2026-07-03T12:00:00Z"),
@@ -1407,6 +1417,79 @@ class TestDecisionTable:
         event = next(e for e in harness.events if isinstance(e, AllExhaustedEvent))
         assert event.earliest_reset_at == "2026-07-03T11:00:00Z"
         assert event.waiting_on["number"] == 1
+        poll = next(e for e in harness.events if isinstance(e, PollEvent))
+        assert f"#3: 5h 100% · 7d 0% ({why})" in poll.human()
+
+    @pytest.mark.parametrize(
+        ("peer", "reset", "number"),
+        [
+            # 5h full and over the cap: the weekly reset lifts the cap, not the 5h
+            (
+                {
+                    "five_hour": {"pct": 100.0, "resets_at": "2026-07-03T10:00:00Z"},
+                    "seven_day": {"pct": 85.0, "resets_at": "2026-07-03T15:00:00Z"},
+                },
+                "2026-07-03T12:00:00Z",
+                1,
+            ),
+            # over the cap with nothing full: its weekly reset is a recovery
+            (
+                {
+                    "five_hour": {"pct": 0.0},
+                    "seven_day": {"pct": 85.0, "resets_at": "2026-07-03T11:00:00Z"},
+                },
+                "2026-07-03T11:00:00Z",
+                2,
+            ),
+            # a per-model window counts against the cap too
+            (
+                {
+                    "five_hour": {"pct": 0.0},
+                    "seven_day": {"pct": 0.0},
+                    "scoped": [
+                        {"name": "Fable", "pct": 85.0, "resets_at": "2026-07-03T11:00:00Z"}
+                    ],
+                },
+                "2026-07-03T11:00:00Z",
+                2,
+            ),
+        ],
+    )
+    def test_a_capped_account_recovers_when_its_cap_lifts(
+        self, harness, peer, reset, number
+    ):
+        harness.switcher.set_account_weekly_cap("2", 80)
+        harness.tick_with_usage({
+            "1": _usage(100, "2026-07-03T12:00:00Z"),
+            "2": peer,
+            "3": _usage(100, "2026-07-03T13:00:00Z"),
+        })
+        event = next(e for e in harness.events if isinstance(e, AllExhaustedEvent))
+        assert event.earliest_reset_at == reset
+        assert event.waiting_on["number"] == number
+
+    @pytest.mark.parametrize("disabled", [True, False])
+    def test_the_tick_after_a_reset_switches_to_the_recovered_account(
+        self, harness, disabled
+    ):
+        from datetime import datetime, timezone
+
+        harness.switcher.set_account_disabled("3", disabled)
+        # #3 lifts only 3 minutes before the active: inside the hysteresis, so
+        # the walled tick waits instead of moving to it.
+        walled = {
+            "1": _usage(100, "2026-07-03T11:00:00Z"),
+            "2": _usage(100, "2026-07-03T12:00:00Z"),
+            "3": _usage(100, "2026-07-03T10:57:00Z"),
+        }
+        assert harness.tick_with_usage(walled) is TickOutcome.BLOCKED
+        assert any(isinstance(e, AllExhaustedEvent) for e in harness.events)
+        assert harness.engine._sleep_until_ts is not None
+
+        harness.clock.now = datetime(2026, 7, 3, 10, 58, tzinfo=timezone.utc).timestamp()
+        outcome = harness.tick_with_usage({**walled, "3": _usage(0)})
+        assert (outcome is TickOutcome.SWITCHED) is not disabled
+        assert harness.active_number() == (1 if disabled else 3)
 
     @pytest.mark.parametrize("disabled", [True, False])
     def test_the_poll_line_says_why_a_peer_is_not_picked(self, harness, disabled):
