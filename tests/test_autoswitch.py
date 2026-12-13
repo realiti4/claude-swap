@@ -1408,17 +1408,20 @@ class TestDecisionTable:
             monkeypatch.setattr(
                 harness.switcher, "_account_is_switchable", lambda num: num != "3"
             )
-        outcome = harness.tick_with_usage({
+        usage = {
             "1": _usage(100, "2026-07-03T11:00:00Z"),
             "2": _usage(100, "2026-07-03T12:00:00Z"),
             "3": _usage(100, "2026-07-03T10:00:00Z"),
-        })
+        }
+        outcome = harness.tick_with_usage(usage)
         assert outcome is TickOutcome.BLOCKED
         event = next(e for e in harness.events if isinstance(e, AllExhaustedEvent))
         assert event.earliest_reset_at == "2026-07-03T11:00:00Z"
         assert event.waiting_on["number"] == 1
         poll = next(e for e in harness.events if isinstance(e, PollEvent))
         assert f"#3: 5h 100% · 7d 0% ({why})" in poll.human()
+        # Every caller gets the exclusion, not only the one the tick makes.
+        assert harness.engine._earliest_recovery(usage)[1] == "1"
 
     @pytest.mark.parametrize(
         ("peer", "reset", "number"),

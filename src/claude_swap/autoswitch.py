@@ -3261,16 +3261,7 @@ class AutoSwitchEngine:
         )
         expiring = [n for n, _, _ in walk[1]]
         bar = proactive_switch_bar_pct(settings.strategy, settings.threshold)
-        # What `_peers_on` drops besides a cap, with the reason: the poll line
-        # prints it and `_earliest_recovery` never waits on such a peer.
-        disabled = set(self.switcher.disabled_account_numbers())
-        unavailable = {
-            num: "disabled" if num in disabled
-            else "quarantined" if num in quarantined
-            else "no backup"
-            for num in usage
-            if num in disabled or num in quarantined or num not in switchable
-        }
+        unavailable = self._unavailable_peers(usage)
         self._emit(
             PollEvent(
                 active=active_ref,
@@ -4379,9 +4370,7 @@ class AutoSwitchEngine:
             # the block above, it kept the ordinary cadence for the whole
             # window and never named the reset it had just measured.
             self._blocked_wait_long = True
-            earliest, earliest_num, all_provable = self._earliest_recovery(
-                usage, set(unavailable) - {current}, policies
-            )
+            earliest, earliest_num, all_provable = self._earliest_recovery(usage)
             earliest_ts = earliest.timestamp() if earliest is not None else None
             if not all_provable:
                 # A blocked account that cannot prove its return may beat any
@@ -6586,11 +6575,25 @@ class AutoSwitchEngine:
                 )
             )
 
+    def _unavailable_peers(
+        self, usage: dict[str, dict | str | None]
+    ) -> dict[str, str]:
+        """Accounts in ``usage`` candidate selection drops for a reason other
+        than a cap or a line, mapped to that reason."""
+        disabled = set(self.switcher.disabled_account_numbers())
+        switchable = set(self.switcher.switchable_account_numbers())
+        quarantine = self._read_state().get("quarantine")
+        quarantined = set(quarantine) if isinstance(quarantine, dict) else set()
+        return {
+            num: "disabled" if num in disabled
+            else "quarantined" if num in quarantined
+            else "no backup"
+            for num in usage
+            if num in disabled or num in quarantined or num not in switchable
+        }
+
     def _earliest_recovery(
-        self,
-        usage: dict[str, dict | str | None],
-        skip: set[str],
-        policies: Mapping[str, AccountPolicy],
+        self, usage: dict[str, dict | str | None]
     ) -> tuple[datetime | None, str | None, bool]:
         """Earliest moment any account becomes usable again (UTC), which
         account that is, and whether every blocked account could prove one.
@@ -6600,7 +6603,8 @@ class AutoSwitchEngine:
         the cap (an account blocked on both 5h and a scoped weekly limit
         isn't usable when the 5h rolls over), then the minimum across
         accounts, the active one included (its recovery also ends the
-        blocked state). ``skip`` holds the peers the engine will never act on.
+        blocked state) and any other in :meth:`_unavailable_peers` excluded
+        (the engine will never act on its reset).
         A blocked account whose exhausted windows carry no
         reset time at all could recover at any moment. That does not erase
         what the others proved, so it is reported as the third element
@@ -6611,6 +6615,9 @@ class AutoSwitchEngine:
         earliest_num: str | None = None
         all_provable = True
         now = self.clock()
+        current = self.switcher.current_account_number()
+        skip = set(self._unavailable_peers(usage)) - {current}
+        policies = self.switcher.account_policies()
         for num, value in usage.items():
             if num in skip or not isinstance(value, dict):
                 continue
