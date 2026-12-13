@@ -1396,12 +1396,22 @@ class TestDecisionTable:
         )
         assert harness.engine._next_delay(outcome) == NO_RESET_FALLBACK_S
 
-    @pytest.mark.parametrize("why", ["disabled", "quarantined", "no backup"])
+    @pytest.mark.parametrize(
+        ("why", "off", "resets"),
+        [
+            ("disabled", "3", ("11:00", "12:00", "10:00")),
+            ("quarantined", "3", ("11:00", "12:00", "10:00")),
+            ("no backup", "3", ("11:00", "12:00", "10:00")),
+            # The active account (#1) is named even when disabled.
+            ("disabled", "12", ("11:00", "10:57", "12:00")),
+        ],
+    )
     def test_all_exhausted_does_not_name_an_excluded_accounts_reset(
-        self, harness, monkeypatch, why
+        self, harness, monkeypatch, why, off, resets
     ):
         if why == "disabled":
-            harness.switcher.set_account_disabled("3", True)
+            for num in off:
+                harness.switcher.set_account_disabled(num, True)
         elif why == "quarantined":
             harness.engine._quarantine("3", "c@example.com", "invalid_grant")
         else:
@@ -1409,9 +1419,8 @@ class TestDecisionTable:
                 harness.switcher, "_account_is_switchable", lambda num: num != "3"
             )
         usage = {
-            "1": _usage(100, "2026-07-03T11:00:00Z"),
-            "2": _usage(100, "2026-07-03T12:00:00Z"),
-            "3": _usage(100, "2026-07-03T10:00:00Z"),
+            num: _usage(100, f"2026-07-03T{at}:00Z")
+            for num, at in zip("123", resets)
         }
         outcome = harness.tick_with_usage(usage)
         assert outcome is TickOutcome.BLOCKED
@@ -1419,7 +1428,7 @@ class TestDecisionTable:
         assert event.earliest_reset_at == "2026-07-03T11:00:00Z"
         assert event.waiting_on["number"] == 1
         poll = next(e for e in harness.events if isinstance(e, PollEvent))
-        assert f"#3: 5h 100% · 7d 0% ({why})" in poll.human()
+        assert f"#{off[-1]}: 5h 100% · 7d 0% ({why})" in poll.human()
         # Every caller gets the exclusion, not only the one the tick makes.
         assert harness.engine._earliest_recovery(usage)[1] == "1"
 
