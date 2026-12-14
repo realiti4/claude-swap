@@ -945,7 +945,7 @@ class TestTryRefreshOAuthCredentials:
         else:
             assert result == json.dumps(credentials)
         assert urlopen.call_count == 1  # one own-profile GET, whatever it answered
-        assert urlopen.call_args[0][0].headers["Authorization"] == "Bearer old-access"
+        assert urlopen.call_args[0][0].get_header("Authorization") == "Bearer old-access"
 
     @pytest.mark.no_oauth_profile_fake
     @pytest.mark.parametrize("credentials", [
