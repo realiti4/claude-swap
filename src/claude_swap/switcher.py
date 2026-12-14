@@ -49,6 +49,7 @@ from claude_swap.json_output import (
 from claude_swap.credentials import (  # noqa: F401  (constants re-exported for migrations/tests)
     CLAUDE_CODE_KEYCHAIN_SERVICE,
     SECURITY_SERVICE,
+    backup_keychain_service,
     ActiveCredentials,
     CredentialStore,
     looks_like_api_key,
@@ -92,6 +93,7 @@ from claude_swap.printer import (
 from claude_swap.usage_rows import build_usage_rows, row_body
 from claude_swap.paths import (
     get_backup_root,
+    get_data_dir_override,
     get_credentials_path,
     get_default_claude_config_home,
     get_default_global_config_path,
@@ -9954,7 +9956,11 @@ class ClaudeAccountSwitcher:
         """
         self._refuse_session_shell()
         legacy = get_legacy_backup_root()
-        legacy_distinct = legacy != self.backup_dir
+        # Under $CSWAP_DATA_DIR the legacy directory is the default set of
+        # accounts on macOS and Windows, which this purge was not asked about.
+        legacy_distinct = (
+            legacy != self.backup_dir and get_data_dir_override() is None
+        )
 
         # Refuse while any session-mode claude is running: purging would pull
         # its profile (and keychain entry) out from under a live process.
@@ -10088,7 +10094,7 @@ class ClaudeAccountSwitcher:
                     if self.platform == Platform.MACOS:
                         for username in usernames:
                             try:
-                                macos_keychain.delete_password(SECURITY_SERVICE, username)
+                                macos_keychain.delete_password(backup_keychain_service(), username)
                                 removed_items.append(f"Credential: {username}")
                             except Exception:
                                 pass  # Ignore errors during purge

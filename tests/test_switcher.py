@@ -6792,6 +6792,32 @@ class TestPurgeLegacyCleanup:
         out = capsys.readouterr().out
         assert "Legacy backup directory" not in out
 
+    def test_purge_under_a_data_dir_override_leaves_the_default_store(
+        self, temp_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+    ):
+        """Under ``$CSWAP_DATA_DIR`` the legacy path is the default store on
+        macOS and Windows: another set of accounts, not a leftover."""
+        from claude_swap.paths import get_backup_root, get_legacy_backup_root
+
+        monkeypatch.setattr(Platform, "detect", staticmethod(lambda: Platform.MACOS))
+        default_store = get_legacy_backup_root()
+        default_store.mkdir(parents=True, exist_ok=True)
+        (default_store / "sequence.json").write_text("{}")
+
+        second = tmp_path / "second-store"
+        monkeypatch.setenv("CSWAP_DATA_DIR", str(second))
+        assert get_backup_root() == second
+
+        switcher = ClaudeAccountSwitcher()
+        assert switcher.backup_dir == second
+        with patch("builtins.input", return_value="y"):
+            switcher.purge()
+
+        out = capsys.readouterr().out
+        assert "Legacy backup directory" not in out
+        assert not second.exists()
+        assert (default_store / "sequence.json").exists()
+
 
 class TestPurgeQuarantineWarning:
     """``purge`` removes the whole backup directory, and the history-migration
