@@ -22,6 +22,7 @@ from unittest.mock import patch
 import pytest
 
 from claude_swap import macos_keychain as _macos_keychain
+from claude_swap import oauth as _oauth
 from claude_swap import paths as _paths
 
 
@@ -919,6 +920,36 @@ def _unreachable_urlopen(*args, **kwargs):
 
 
 urllib.request.urlopen = _unreachable_urlopen
+
+_real_open_no_redirect = _oauth.open_no_redirect
+
+
+def _open_no_redirect_through_urlopen(req, timeout, context=None):
+    """``oauth.open_no_redirect`` sends through an opener of its own, which
+    neither the guard above nor a test's stand-in for
+    ``urllib.request.urlopen`` would catch. Under test it goes through
+    ``urllib.request.urlopen``, whatever that is when the call is made."""
+    extra = {} if context is None else {"context": context}
+    return urllib.request.urlopen(req, timeout=timeout, **extra)
+
+
+_oauth.open_no_redirect = _open_no_redirect_through_urlopen
+
+
+@pytest.fixture
+def real_open_no_redirect(monkeypatch):
+    """Put the real ``oauth.open_no_redirect`` back, for a test of its
+    redirect handling against loopback servers. Proxies are switched off for
+    it, so a loopback address is dialled directly."""
+    for name in ("http_proxy", "https_proxy", "all_proxy"):
+        monkeypatch.delenv(name, raising=False)
+        monkeypatch.delenv(name.upper(), raising=False)
+    monkeypatch.delenv("NO_PROXY", raising=False)
+    monkeypatch.setenv("no_proxy", "*")
+    _oauth._no_redirect_opener.cache_clear()  # the opener reads proxies when built
+    monkeypatch.setattr(_oauth, "open_no_redirect", _real_open_no_redirect)
+    yield
+    _oauth._no_redirect_opener.cache_clear()
 
 
 @pytest.fixture(autouse=True)
