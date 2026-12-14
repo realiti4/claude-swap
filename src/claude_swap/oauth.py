@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import logging
@@ -15,6 +16,7 @@ import urllib.request
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from typing import Literal
 
 from claude_swap.printer import warning as print_warning
 
@@ -67,6 +69,68 @@ _OAUTH_ERROR_CODES = frozenset({
     "invalid_request", "invalid_client", "invalid_grant",
     "unauthorized_client", "unsupported_grant_type", "invalid_scope",
 })
+
+
+def bearer_request(
+    url: str,
+    access_token: str,
+    headers: dict[str, str],
+    *,
+    data: bytes | None = None,
+    method: str | None = None,
+) -> urllib.request.Request:
+    """A request that carries ``access_token`` to ``url`` and nowhere else.
+
+    urllib follows a redirect by copying the request's headers to the new
+    address, a different host included, so a token passed in ``headers`` would
+    travel with it. A header added as unredirected goes out with the first
+    request only. Measured on Python 3.13.5 and 3.15.3 against two local
+    servers: a redirected GET, and a POST redirected with a 302, delivered a
+    plain ``Authorization`` header to the second server.
+
+    Send it with :func:`open_no_redirect`, which does not follow a redirect at
+    all.
+    """
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    req.add_unredirected_header("Authorization", f"Bearer {access_token}")
+    return req
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Leaves every redirect unanswered, so urllib raises the 3xx reply as
+    the ``HTTPError`` it is."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+@functools.cache
+def _no_redirect_opener() -> urllib.request.OpenerDirector:
+    """urllib's default opener without the redirect step. Built once, at the
+    first request, as urllib builds its own."""
+    return urllib.request.build_opener(_NoRedirect)
+
+
+def open_no_redirect(req: urllib.request.Request, timeout: float):
+    """``urlopen`` for a request that carries a token: a redirect is an
+    ``HTTPError`` with the 3xx status, and no second request is made.
+
+    What the address in a redirect answers is not this endpoint's answer, and
+    urllib's own opener hands it back as if it were. A 401 from there would be
+    taken for a refused access token, and on that the usage path spends an
+    idle account's refresh token and marks a live session's login expired. A
+    refresh request answered with a 302 is repeated there as a GET without
+    its body: an ``invalid_grant`` in the reply would mark a working login
+    dead, and a token in it would be stored as the account's. Refused, the
+    redirect is one more failed request, an ``http-3xx`` kind for a usage
+    request and ``transient`` for a refresh.
+
+    Measured on Python 3.15.3 against two local servers: with this opener the
+    caller gets the 302 and the second server gets no request; with urllib's
+    own, the refresh came back as ``invalid_grant`` or with the second
+    server's token, as that server answered.
+    """
+    return _no_redirect_opener().open(req, timeout=timeout)
 
 
 def extract_access_token(credentials: str) -> str | None:
@@ -299,6 +363,9 @@ def try_refresh_oauth_credentials(
     ``timeout_s`` bounds the network exchange. Callers that hold locks other
     processes contend for should pass a budget comfortably inside the
     contenders' acquire timeout (see ``_fetch_active_usage``).
+
+    A redirect from the token address is not followed (:func:`open_no_redirect`)
+    and comes back as ``transient``.
     """
     # ``no_refresh_token`` is a PERMANENT verdict (it strikes at
     # AUTH_DEAD_STRIKES=1), so it demands a structurally complete OAuth dict
@@ -331,7 +398,7 @@ def try_refresh_oauth_credentials(
             },
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+        with open_no_redirect(req, timeout=timeout_s) as resp:
             resp_data = json.loads(resp.read().decode())
 
         now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
@@ -497,13 +564,12 @@ def fetch_oauth_profile(access_token: str) -> dict | None:
     """
     url = "https://api.anthropic.com/api/oauth/profile"
     headers = {
-        "Authorization": f"Bearer {access_token}",
         "Content-Type": "application/json",
         "User-Agent": "claude-swap/1.0",
     }
-    req = urllib.request.Request(url, headers=headers)
+    req = bearer_request(url, access_token, headers)
     try:
-        with urllib.request.urlopen(req, timeout=5) as resp:
+        with open_no_redirect(req, timeout=5) as resp:
             data = json.loads(resp.read().decode())
     except urllib.error.HTTPError as e:
         if e.code == 401:
@@ -642,14 +708,13 @@ def request_usage_data(
     :func:`_log_usage_request`); ``slot`` is the account number it names."""
     url = "https://api.anthropic.com/api/oauth/usage"
     headers = {
-        "Authorization": f"Bearer {access_token}",
         "anthropic-beta": OAUTH_BETA_HEADER,
         "User-Agent": "claude-swap/1.0",
     }
-    req = urllib.request.Request(url, headers=headers)
+    req = bearer_request(url, access_token, headers)
     outcome, resp_headers = "?", None
     try:
-        with urllib.request.urlopen(req, timeout=5) as resp:
+        with open_no_redirect(req, timeout=5) as resp:
             resp_headers = resp.headers
             data = json.loads(resp.read().decode())
         outcome = "http-200"
@@ -842,7 +907,7 @@ def request_usage_via_probe(access_token: str) -> dict:
     with its Retry-After.
     """
     try:
-        with urllib.request.urlopen(
+        with open_no_redirect(
             _probe_request(access_token, USAGE_PROBE_MODEL), timeout=10
         ) as resp:
             return parse_unified_ratelimit_headers(resp.headers)
@@ -870,14 +935,13 @@ def _probe_request(access_token: str, model: str) -> urllib.request.Request:
         "messages": [{"role": "user", "content": "hi"}],
     }).encode()
     headers = {
-        "Authorization": f"Bearer {access_token}",
         "anthropic-beta": OAUTH_BETA_HEADER,
         "anthropic-version": USAGE_PROBE_API_VERSION,
         "Content-Type": "application/json",
         "User-Agent": "claude-swap/1.0",
     }
-    return urllib.request.Request(
-        USAGE_PROBE_URL, data=body, headers=headers, method="POST"
+    return bearer_request(
+        USAGE_PROBE_URL, access_token, headers, data=body, method="POST"
     )
 
 
@@ -965,7 +1029,7 @@ def _probe_scoped_limit(
     access to the model, a network error) says nothing about it: None.
     """
     try:
-        with urllib.request.urlopen(
+        with open_no_redirect(
             _probe_request(access_token, model), timeout=10
         ) as resp:
             return _scoped_limit_from_headers(resp.headers, prefix, None, now)
@@ -1425,6 +1489,76 @@ def account_headroom(
     if not pcts:
         return None
     return 100.0 - max(pcts)
+
+
+@dataclass(frozen=True)
+class Availability:
+    """Whether a usage reading lets its account serve requests, and from when.
+
+    ``state`` is ``"unknown"`` when the reading has no window to judge,
+    ``"blocked"`` while a window is at its limit, else ``"usable"``. For a
+    blocked account ``resets_at`` is the moment it can serve requests again,
+    as the reading stores it, and ``resets_ts`` the same moment as an epoch. Both
+    are None when that moment cannot be told.
+    """
+
+    state: Literal["usable", "blocked", "unknown"]
+    resets_at: str | None = None
+    resets_ts: float | None = None
+
+
+def account_availability(
+    usage: dict | None, now: float, models: Sequence[str] = ()
+) -> Availability:
+    """When the account behind ``usage`` can serve requests again.
+
+    Judged over the windows :func:`relevant_windows` yields, so it agrees
+    with :func:`account_headroom` on which windows count. A window at 100%
+    blocks until its reset, and an account with several of them is usable
+    again only once the last one resets. A window whose reset has already
+    passed blocks nothing: the reading predates the reset, and the figure
+    describes the window that ended (:func:`window_reset_passed`). A full
+    window with no readable reset keeps the account blocked with no known
+    end. A refused probe's window that has ended is left out: it says when
+    to ask again, nothing about the limits. A reading left with no windows
+    is unknown, never usable: an incomplete header-probe reading proves
+    nothing about the limits.
+    """
+    windows: list[tuple[float, str | None, float | None]] = []
+    for label, pct, resets_at in relevant_windows(usage, models):
+        ts = _reset_epoch(resets_at)
+        if label == REJECTED_LABEL and ts is not None and ts <= now:
+            continue
+        windows.append((pct, resets_at, ts))
+    if not windows:
+        return Availability("unknown")
+    blocked = False
+    end_known = True
+    latest: tuple[float, str] | None = None
+    for pct, resets_at, ts in windows:
+        if pct < 100.0:
+            continue
+        if ts is None:
+            blocked, end_known = True, False
+        elif ts > now:
+            blocked = True
+            if latest is None or ts > latest[0]:
+                latest = (ts, resets_at)
+    if not blocked:
+        return Availability("usable")
+    if not end_known or latest is None:
+        return Availability("blocked")
+    return Availability("blocked", resets_at=latest[1], resets_ts=latest[0])
+
+
+def _reset_epoch(resets_at: str | None) -> float | None:
+    """``resets_at`` as an epoch, or None when it is missing or unreadable."""
+    if not resets_at:
+        return None
+    try:
+        return datetime.fromisoformat(resets_at).timestamp()
+    except (ValueError, TypeError):
+        return None
 
 
 @dataclass(frozen=True)

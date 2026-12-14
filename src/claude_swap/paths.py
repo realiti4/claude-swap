@@ -44,6 +44,11 @@ def get_claude_config_home() -> Path:
     return Path.home() / ".claude"
 
 
+def get_claude_settings_path() -> Path:
+    """Return Claude Code's user settings file (``<config_home>/settings.json``)."""
+    return get_claude_config_home() / "settings.json"
+
+
 def _pick_global_config(legacy: Path, global_cfg: Path) -> Path:
     """Claude Code 2.1.299's choice between ``.config.json`` and ``.claude.json``."""
     try:

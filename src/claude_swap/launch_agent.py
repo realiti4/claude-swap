@@ -279,7 +279,7 @@ def resolve_program() -> list[str]:
     if which:
         return [str(Path(os.path.abspath(which)))]
 
-    return [sys.executable, "-m", "claude_swap"]
+    return [sys.executable, "-P", "-m", "claude_swap"]
 
 
 def program_arguments(program: list[str] | None = None) -> list[str]:
