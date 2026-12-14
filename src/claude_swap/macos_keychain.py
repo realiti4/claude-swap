@@ -20,20 +20,21 @@ The read/write/delete shapes mirror Claude Code's own implementation
   would overflow ``security -i``'s 4096-byte stdin line buffer cannot go that
   way: the line would be cut mid-argument and the entry corrupted. Such a value
   (a credential of about 2 KB or more, typically one carrying MCP sign-ins) is
-  passed in argv, as Claude Code's own write does (the 2.1.345 binary carries
-  the message "the credentials exceed the security -i stdin limit; using
-  argv"). ``fits_stdin`` tells a caller beforehand which way a value would go,
-  so one that has another place for it can keep it off the command line; the
-  backup store does (see ``CredentialStore._backup_fits_keychain``).
+  passed in argv. Claude Code's own write has the same fallback: the 2.1.345
+  binary carries the message "the credentials exceed the security -i stdin
+  limit; using argv". ``fits_stdin`` tells a caller beforehand which way a
+  value would go, so one that has another place for it can keep it off the
+  command line; the backup store does (see
+  ``CredentialStore._backup_fits_keychain``).
 
-  Replacing the secret in-process instead is not an option. Measured on macOS
-  27.2.1 with ad-hoc signed CPython 3.13.5 and 3.15.3:
+  One in-process alternative was tried and dropped. Measured on macOS 27.2.1
+  with ad-hoc signed CPython 3.13.5 and 3.15.3:
   ``SecKeychainItemModifyAttributesAndData`` on an item ``security`` created
   returns success, and moves the item into the calling interpreter's own
   partition. The next ``security find-generic-password -w`` then waits on a
   permission dialog (securityd logs ``ACL partition mismatch: client
   apple-tool: ACL ("cdhash:...")``), and Claude Code reads its login the same
-  way.
+  way. Other Security.framework calls were not measured.
 - ``get_password`` uses ``find-generic-password ... -w`` and treats exit code 44
   as "not found" (returns ``None``); any *other* non-zero exit raises so callers
   can tell a genuine miss apart from a locked/denied/unavailable Keychain.
