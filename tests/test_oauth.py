@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import logging
@@ -52,60 +53,118 @@ class TestBearerRequest:
         assert (req.get_method(), req.data) == ("POST", b"{}")
 
     @pytest.mark.parametrize("method,status", [("GET", 302), ("GET", 307), ("POST", 302)])
-    def test_a_redirect_is_followed_without_the_token(self, method, status):
-        """Two loopback servers, the stock urllib opener: the first server
-        gets the token and answers with a redirect to the second."""
-        import threading
+    def test_the_stock_opener_follows_a_redirect_without_the_token(self, method, status):
+        """The unredirected header on its own, under the opener urllib ships."""
         import urllib.request
-        from http.server import BaseHTTPRequestHandler, HTTPServer
 
-        received = {}
-
-        class _Quiet(BaseHTTPRequestHandler):
-            def log_message(self, *args):
-                pass
-
-            def _take(self, name):
-                received[name] = self.headers.get("Authorization")
-                self.rfile.read(int(self.headers.get("Content-Length") or 0))
-
-        class Elsewhere(_Quiet):
-            def do_GET(self):
-                self._take("elsewhere")
-                self.send_response(200)
-                self.send_header("Content-Length", "2")
-                self.end_headers()
-                self.wfile.write(b"{}")
-
-        class Redirects(_Quiet):
-            def do_GET(self):
-                self._take("first")
-                self.send_response(status)
-                self.send_header("Location", f"http://localhost:{elsewhere.server_port}/")
-                self.send_header("Content-Length", "0")
-                self.end_headers()
-
-            do_POST = do_GET
-
-        elsewhere = HTTPServer(("127.0.0.1", 0), Elsewhere)
-        first = HTTPServer(("127.0.0.1", 0), Redirects)
-        for server in (elsewhere, first):
-            threading.Thread(target=server.serve_forever, daemon=True).start()
-        try:
+        with _redirecting_pair(status) as (url, received):
             req = oauth.bearer_request(
-                f"http://127.0.0.1:{first.server_port}/", "tok", {},
-                data=b"{}" if method == "POST" else None, method=method,
+                url, "tok", {}, data=b"{}" if method == "POST" else None, method=method
             )
             # The suite replaces urlopen with a guard; this is the opener it
             # stands in for, minus any proxy the environment names.
             opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
             with opener.open(req, timeout=5) as resp:
                 assert resp.read() == b"{}"
-        finally:
-            for server in (elsewhere, first):
-                server.shutdown()
-                server.server_close()
-        assert received == {"first": "Bearer tok", "elsewhere": None}
+        assert received == {"first": ["Bearer tok"], "elsewhere": [None]}
+
+
+class TestOpenBearer:
+    """A redirect is the caller's error to see; no second request is made."""
+
+    @pytest.mark.parametrize("method,status", [
+        ("GET", 301), ("GET", 302), ("GET", 303), ("GET", 307), ("GET", 308),
+        ("POST", 302), ("POST", 307),
+    ])
+    def test_a_redirect_is_raised_and_not_followed(self, real_open_bearer, method, status):
+        with _redirecting_pair(status) as (url, received):
+            req = oauth.bearer_request(
+                url, "tok", {}, data=b"{}" if method == "POST" else None, method=method
+            )
+            with pytest.raises(urllib.error.HTTPError) as raised:
+                oauth.open_bearer(req, timeout=5)
+            raised.value.close()
+        assert raised.value.code == status
+        assert received == {"first": ["Bearer tok"], "elsewhere": []}
+
+    def test_an_answer_that_is_no_redirect_comes_back(self, real_open_bearer):
+        with _redirecting_pair(200) as (url, received):
+            with oauth.open_bearer(oauth.bearer_request(url, "tok", {}), timeout=5) as resp:
+                assert (resp.status, resp.read()) == (200, b"{}")
+        assert received == {"first": ["Bearer tok"], "elsewhere": []}
+
+    def test_a_redirected_usage_request_spends_no_refresh_token(self):
+        """What the refusal buys: the 3xx is a failed request, where a 401
+        from the address it names would have set a refresh off."""
+        creds = json.dumps({"claudeAiOauth": {"accessToken": "at", "refreshToken": "rt"}})
+        redirect = urllib.error.HTTPError(
+            "https://api.anthropic.com/api/oauth/usage", 302, "Found", None, None
+        )
+        refresh_via = MagicMock()
+        with patch("claude_swap.oauth.urllib.request.urlopen", side_effect=redirect):
+            outcome = oauth.try_fetch_usage_for_account(
+                "2", "a@example.com", creds, is_active=False, refresh_via=refresh_via
+            )
+        assert (outcome.usage, outcome.error) == (None, "http-302")
+        refresh_via.assert_not_called()
+
+
+@contextlib.contextmanager
+def _redirecting_pair(status: int):
+    """Two loopback servers. The first answers every request with ``status``
+    and a ``Location`` naming the second (a plain ``{}`` when ``status`` is
+    200); the second answers ``{}``. Yields the first one's URL and the
+    ``Authorization`` header of each request either one received."""
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    received: dict[str, list] = {"first": [], "elsewhere": []}
+
+    class _Quiet(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def _take(self, name):
+            received[name].append(self.headers.get("Authorization"))
+            self.rfile.read(int(self.headers.get("Content-Length") or 0))
+
+        def _answer(self, code, location=None):
+            body = b"" if location else b"{}"
+            self.send_response(code)
+            if location:
+                self.send_header("Location", location)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    class Elsewhere(_Quiet):
+        def do_GET(self):
+            self._take("elsewhere")
+            self._answer(200)
+
+    class First(_Quiet):
+        def do_GET(self):
+            self._take("first")
+            if status == 200:
+                self._answer(200)
+            else:
+                self._answer(status, f"http://localhost:{elsewhere.server_port}/")
+
+        do_POST = do_GET
+
+    elsewhere = HTTPServer(("127.0.0.1", 0), Elsewhere)
+    first = HTTPServer(("127.0.0.1", 0), First)
+    for server in (elsewhere, first):
+        # The default half-second poll is how long each shutdown() would wait.
+        threading.Thread(
+            target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+        ).start()
+    try:
+        yield f"http://127.0.0.1:{first.server_port}/", received
+    finally:
+        for server in (elsewhere, first):
+            server.shutdown()
+            server.server_close()
 
 
 class TestAccountHeadroom:

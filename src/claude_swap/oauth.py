@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import logging
@@ -86,10 +87,41 @@ def bearer_request(
     request only. Measured on Python 3.13.5 and 3.15.3 against two local
     servers: a redirected GET, and a POST redirected with a 302, delivered a
     plain ``Authorization`` header to the second server.
+
+    Send it with :func:`open_bearer`, which does not follow a redirect at all.
     """
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
     req.add_unredirected_header("Authorization", f"Bearer {access_token}")
     return req
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Leaves every redirect unanswered, so urllib raises the 3xx reply as
+    the ``HTTPError`` it is."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+@functools.cache
+def _bearer_opener() -> urllib.request.OpenerDirector:
+    """urllib's default opener without the redirect step. Built once, at the
+    first request, as urllib builds its own."""
+    return urllib.request.build_opener(_NoRedirect)
+
+
+def open_bearer(req: urllib.request.Request, timeout: float):
+    """``urlopen`` for a :func:`bearer_request`: a redirect is an ``HTTPError``
+    with the 3xx status, and no second request is made.
+
+    What the address in a redirect answers is not this endpoint's answer. A
+    401 from there would be taken for a refused access token, and on that
+    the usage path spends an idle account's refresh token and marks a live
+    session's login expired. Refused, the redirect is one more failed request
+    with an ``http-3xx`` kind. Measured on Python 3.15.3 against two local
+    servers: the caller gets the 302 and the second server gets no request.
+    """
+    return _bearer_opener().open(req, timeout=timeout)
 
 
 def extract_access_token(credentials: str) -> str | None:
@@ -525,7 +557,7 @@ def fetch_oauth_profile(access_token: str) -> dict | None:
     }
     req = bearer_request(url, access_token, headers)
     try:
-        with urllib.request.urlopen(req, timeout=5) as resp:
+        with open_bearer(req, timeout=5) as resp:
             data = json.loads(resp.read().decode())
     except urllib.error.HTTPError as e:
         if e.code == 401:
@@ -670,7 +702,7 @@ def request_usage_data(
     req = bearer_request(url, access_token, headers)
     outcome, resp_headers = "?", None
     try:
-        with urllib.request.urlopen(req, timeout=5) as resp:
+        with open_bearer(req, timeout=5) as resp:
             resp_headers = resp.headers
             data = json.loads(resp.read().decode())
         outcome = "http-200"
@@ -863,7 +895,7 @@ def request_usage_via_probe(access_token: str) -> dict:
     with its Retry-After.
     """
     try:
-        with urllib.request.urlopen(
+        with open_bearer(
             _probe_request(access_token, USAGE_PROBE_MODEL), timeout=10
         ) as resp:
             return parse_unified_ratelimit_headers(resp.headers)
@@ -985,7 +1017,7 @@ def _probe_scoped_limit(
     access to the model, a network error) says nothing about it: None.
     """
     try:
-        with urllib.request.urlopen(
+        with open_bearer(
             _probe_request(access_token, model), timeout=10
         ) as resp:
             return _scoped_limit_from_headers(resp.headers, prefix, None, now)

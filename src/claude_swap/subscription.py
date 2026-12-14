@@ -48,7 +48,6 @@ from __future__ import annotations
 import json
 import logging
 import time
-import urllib.request
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -135,7 +134,7 @@ def fetch_plan(access_token: str, timeout: float = 5.0) -> PlanFetch:
         {"Content-Type": "application/json", "User-Agent": "claude-swap/1.0"},
     )
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with oauth.open_bearer(req, timeout=timeout) as resp:
             data = json.loads(resp.read().decode())
     except Exception as e:  # noqa: BLE001 — display-only; never let it surface
         _logger.debug("Plan fetch failed: %r", e)
