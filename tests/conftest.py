@@ -20,6 +20,7 @@ from unittest.mock import patch
 import pytest
 
 from claude_swap import macos_keychain as _macos_keychain
+from claude_swap import oauth as _oauth
 from claude_swap import paths as _paths
 
 
@@ -576,6 +577,26 @@ def block_real_oauth_profile_fetch(request, monkeypatch):
     yield
 
 
+@pytest.fixture(autouse=True)
+def block_real_desktop_start(monkeypatch):
+    """Safety net: no test may start the Claude Desktop app on Windows.
+
+    ``desktop._start`` picks the platform's way to start the app, so a test
+    that reaches it without a stand-in would open a real window on a Windows
+    host. A test of the start itself replaces ``_spawn_detached`` with its
+    own recorder. Yields the real function, for the test of it.
+    """
+    from claude_swap import desktop
+
+    real = desktop._spawn_detached
+
+    def refuse(argv, env):
+        raise AssertionError(f"a test tried to start a real program: {argv[0]}")
+
+    monkeypatch.setattr(desktop, "_spawn_detached", refuse)
+    yield real
+
+
 @pytest.fixture
 def temp_home(tmp_path: Path):
     """Create a temporary home directory for testing."""
@@ -767,6 +788,35 @@ def _unreachable_urlopen(*args, **kwargs):
 
 
 urllib.request.urlopen = _unreachable_urlopen
+
+_real_open_no_redirect = _oauth.open_no_redirect
+
+
+def _open_no_redirect_through_urlopen(req, timeout):
+    """``oauth.open_no_redirect`` sends through an opener of its own, which
+    neither the guard above nor a test's stand-in for
+    ``urllib.request.urlopen`` would catch. Under test it goes through
+    ``urllib.request.urlopen``, whatever that is when the call is made."""
+    return urllib.request.urlopen(req, timeout=timeout)
+
+
+_oauth.open_no_redirect = _open_no_redirect_through_urlopen
+
+
+@pytest.fixture
+def real_open_no_redirect(monkeypatch):
+    """Put the real ``oauth.open_no_redirect`` back, for a test of its
+    redirect handling against loopback servers. Proxies are switched off for
+    it, so a loopback address is dialled directly."""
+    for name in ("http_proxy", "https_proxy", "all_proxy"):
+        monkeypatch.delenv(name, raising=False)
+        monkeypatch.delenv(name.upper(), raising=False)
+    monkeypatch.delenv("NO_PROXY", raising=False)
+    monkeypatch.setenv("no_proxy", "*")
+    _oauth._no_redirect_opener.cache_clear()  # the opener reads proxies when built
+    monkeypatch.setattr(_oauth, "open_no_redirect", _real_open_no_redirect)
+    yield
+    _oauth._no_redirect_opener.cache_clear()
 
 
 @pytest.fixture(autouse=True)

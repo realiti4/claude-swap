@@ -1,6 +1,6 @@
 # Claude Desktop: how `cswap desktop` works
 
-Reference for `cswap desktop`. It is experimental and works on macOS only.
+Reference for `cswap desktop`. It is experimental and works on macOS and Windows. On Windows it needs the app installed per user: see [On Windows](#on-windows).
 
 ## What it does
 
@@ -21,21 +21,29 @@ Each window is a separate copy of the Claude Desktop app, started on a data fold
 
 cswap starts the copy with `--user-data-dir`, a switch of the browser engine the app is built on. Anthropic does not document it for Claude Desktop, so a future version of the app may stop taking it. If the app starts and leaves the folder empty, cswap says so.
 
-Running `cswap desktop 2` again while that window is open brings it forward. The app itself does not stop two copies from using one folder, so cswap checks the running processes before it starts one, and refuses to start anything when it cannot read them.
+Running `cswap desktop 2` again while that window is open brings it forward. On macOS the app itself does not stop two copies from using one folder, so cswap checks the running processes before it starts one, and refuses to start anything when it cannot read them. On Windows the app allows one copy per folder, and cswap tells a running copy by the lock file it holds in its data folder. It starts and deletes nothing when it cannot check that file.
 
-The app is started with the environment of a login session, not your terminal's. Variables such as `CLAUDE_CONFIG_DIR` or an exported token do not reach it.
+The app is started with the environment of a login session, not your terminal's. Variables such as `CLAUDE_CONFIG_DIR` or an exported token do not reach it. On Windows that is what the machine and your user account have set, the same as for an app you start from the Start menu.
 
-Measured on Claude Desktop 18.35363.2.
+Measured on Claude Desktop 18.35363.2, on macOS and on Windows 11.
+
+## On Windows
+
+cswap starts the app through the launcher of its per-user install, `%LOCALAPPDATA%\AnthropicClaude\claude.exe`. Without that file `cswap desktop` says so and starts nothing. The MSIX package of the app is not supported: it was not tried.
+
+Closing a window does not quit the app. It keeps running, `cswap desktop` lists the window as open, and `cswap desktop 2` shows it again. To quit, choose **File**, then **Exit**, in the menu at the top left of that window. cswap never ends the app for you.
 
 ## Signing in
 
 The first time a window opens it shows the sign-in screen. Sign in there as the account the window is for. cswap does not copy any login into the desktop app, and it does not check which account you signed in with. `cswap desktop` marks a window whose last sign-in, by the app's own record, was a different account.
 
-If you sign in by email and the browser offers to open the app after you click the link, cancel and choose **Log in with code**, then type the code into the window you started from. Every copy of the app answers the same links, and which copy a link reaches was not tested.
+If you sign in by email and the browser offers to open the app after you click the link, cancel and choose **Log in with code**, then type the code into the window you started from. Every copy of the app answers the same links, and which copy a link reaches was not tested. On Windows the links are registered to the app with no data folder (read in the registry, not tried), so expect one to reach your normal app.
 
 A window stays signed in after you quit it.
 
 ## What the windows share
+
+This section was seen on macOS. On Windows the Code tab of a window was not tried.
 
 Every window uses your normal `~/.claude` and `~/.claude.json`, like the command line does. Settings, MCP servers, skills, `CLAUDE.md` and project memory are the same in all of them.
 
@@ -51,10 +59,14 @@ Read in the app's code, not tried: a copy on its own data folder turns off the l
 
 Each account's window has a folder in `desktop/` under the [backup directory](../README.md#data-locations), named after the account's email. It holds that window's sign-in, its list of conversations and the Claude Code the app downloads for its Code tab, which makes it several hundred megabytes.
 
-The folder is deleted with its account by `cswap remove`, which names it before asking, by `cswap desktop N --delete`, and with everything else by `cswap purge`. All three refuse while the window is open: quit that window first. `cswap swap` and `cswap move` leave the folder with its account.
+The folder is deleted with its account by `cswap remove`, which names it before asking, by `cswap desktop N --delete`, and with everything else by `cswap purge`. All three refuse while the window is open: quit that window first. On Windows a closed window still counts as open until you [quit the app](#on-windows). A window you open while `cswap purge` is deleting waits, and is then not started. `cswap swap` and `cswap move` leave the folder with its account.
+
+Opening a window and deleting a folder take turns through one empty lock file, `~/.claude/.cswap-desktop.lock`. `cswap purge` leaves it behind.
 
 ## Not covered
 
-- Windows and Linux.
+- Linux.
+- The MSIX package of the app on Windows.
+- On Windows, the Code tab of a window and what the windows share.
 - How the app's updater behaves while several copies run. All windows are the one installed app.
 - Sign-in with Google or SSO in a window. Only the email sign-in was tried.
