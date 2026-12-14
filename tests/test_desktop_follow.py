@@ -146,6 +146,17 @@ def test_proxy_listens_only_on_loopback():
     assert cmd[cmd.index("--listen-port") + 1] == "8899"
 
 
+def test_proxy_intercepts_only_the_api_and_its_own_probe():
+    import re
+
+    cmd = df.proxy_command("mitmdump", 8899)
+    pattern = re.compile(next(a for a in cmd if a.startswith("allow_hosts=")).split("=", 1)[1])
+    for host in ("api.anthropic.com:443", "cswap.invalid:80", "cswap.invalid"):
+        assert pattern.match(host), host
+    for host in ("pypi.org:443", "files.pythonhosted.org:443", "github.com:443", "api.anthropic.com.evil.test:443"):
+        assert not pattern.match(host), host
+
+
 def test_task_runs_windowless_and_every_minute(monkeypatch):
     calls = []
     monkeypatch.setattr(df.sys, "platform", "win32")
@@ -493,3 +504,34 @@ def test_stop_kills_the_recorded_pid_and_any_other_proxy_of_ours_on_the_port(hom
     assert calls[0][:3] == ["taskkill", "/PID", "4242"]
     script = calls[1][-1]
     assert "--listen-port 8899 " in script and "desktop-follow" in script and "Stop-Process" in script
+
+
+def _venv_behind_a_link(tmp_path):
+    real = tmp_path / "cpython-3.15.2"
+    real.mkdir()
+    (real / "python.exe").write_text("")
+    link = tmp_path / "cpython-3.15"
+    try:
+        link.symlink_to(real, target_is_directory=True)
+    except OSError:
+        pytest.skip("cannot create a link here")
+    cfg = tmp_path / "tools" / "claude-swap" / "pyvenv.cfg"
+    cfg.parent.mkdir(parents=True)
+    cfg.write_text(f"home = {link}\nversion_info = 3.15.2\n", encoding="utf-8")
+    return real, cfg
+
+
+def test_repoint_tool_venvs_replaces_a_linked_home_with_the_real_folder(tmp_path, monkeypatch):
+    monkeypatch.setattr(df.sys, "platform", "win32")
+    real, cfg = _venv_behind_a_link(tmp_path)
+    assert df.repoint_tool_venvs(root=tmp_path / "tools") == ["claude-swap"]
+    assert cfg.read_text(encoding="utf-8") == f"home = {real.resolve()}\nversion_info = 3.15.2\n"
+    assert df.repoint_tool_venvs(root=tmp_path / "tools") == []
+
+
+def test_repoint_tool_venvs_does_nothing_off_windows(tmp_path, monkeypatch):
+    monkeypatch.setattr(df.sys, "platform", "linux")
+    _, cfg = _venv_behind_a_link(tmp_path)
+    before = cfg.read_text(encoding="utf-8")
+    assert df.repoint_tool_venvs(root=tmp_path / "tools") == []
+    assert cfg.read_text(encoding="utf-8") == before

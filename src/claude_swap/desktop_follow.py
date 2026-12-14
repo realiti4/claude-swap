@@ -19,6 +19,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -248,12 +249,19 @@ def stage_addon() -> Path:
     return staged
 
 
+# The only hosts the proxy intercepts: the API, and the health probe the addon answers itself.
+# Everything else that inherits HTTPS_PROXY from Claude's env block (uv, git, cargo, curl) is
+# tunnelled untouched with its own certificate, so it never meets mitmproxy's CA.
+INTERCEPTED_HOSTS = r"^(api\.anthropic\.com|cswap\.invalid)(:\d+)?$"
+
+
 def proxy_command(mitmdump: str, port: int, addon: Path | None = None) -> list[str]:
     return [
         mitmdump,
         "--listen-host", LISTEN_HOST,
         "--listen-port", str(port),
         "--set", f"confdir={state_dir() / _CONFDIR}",
+        "--set", f"allow_hosts={INTERCEPTED_HOSTS}",
         "-s", str(addon or addon_path()),
         "-q",
     ]
@@ -600,6 +608,47 @@ def _sample_usage() -> None:
         pass
 
 
+def _uv_tools_dir() -> Path:
+    if os.environ.get("UV_TOOL_DIR"):
+        return Path(os.environ["UV_TOOL_DIR"])
+    return Path(os.environ.get("APPDATA") or Path.home() / "AppData" / "Roaming") / "uv" / "tools"
+
+
+def repoint_tool_venvs(tools: tuple[str, ...] = ("claude-swap", "mitmproxy"), root: Path | None = None) -> list[str]:
+    """Point the uv tool venvs of cswap and its proxy at a real Python folder.
+
+    uv writes ``home = ...\\cpython-3.15-windows-x86_64-none`` into a tool venv's
+    ``pyvenv.cfg``, and that folder is a junction to the patch-version folder.
+    On Windows, a process inside the Claude Desktop tree that opens a path
+    through such a junction leaks about 340 bytes of NTFS kernel pool
+    (bindflt.sys; anthropics/claude-code#96870), so every interpreter start of
+    cswap and mitmproxy leaked until reboot. ``uv tool install --force`` and
+    ``uv tool upgrade`` bring the junction back, so this runs on each ``--ensure``.
+    Returns the tools it rewrote; never raises.
+    """
+    if sys.platform != "win32":
+        return []
+    fixed = []
+    for name in tools:
+        cfg = (root or _uv_tools_dir()) / name / "pyvenv.cfg"
+        try:
+            text = cfg.read_text(encoding="utf-8")
+            match = re.search(r"^home\s*=\s*(.+?)\s*$", text, re.MULTILINE)
+            if not match:
+                continue
+            home = match.group(1)
+            real = os.path.realpath(home)
+            if real.startswith("\\\\?\\"):
+                real = real[4:]
+            if os.path.normcase(real) == os.path.normcase(os.path.normpath(home)) or not os.path.isfile(os.path.join(real, "python.exe")):
+                continue
+            cfg.write_text(text[: match.start(1)] + real + text[match.end(1):], encoding="utf-8")
+            fixed.append(name)
+        except OSError:
+            continue
+    return fixed
+
+
 def ensure(*, port: int | None = None) -> str:
     """Bring a wanted proxy back; give the wiring up when it cannot be.
 
@@ -611,6 +660,7 @@ def ensure(*, port: int | None = None) -> str:
     so a single failed restart is not a reason to give the wiring up: only
     ``_GIVE_UP_AFTER`` failed runs in a row are.
     """
+    repoint_tool_venvs()
     state = load_state()
     if not state.get("enabled"):
         return "off"
