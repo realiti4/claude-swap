@@ -171,7 +171,8 @@ class TestLongBackupGoesToItsFile:
         return base64.b64decode(path.read_text(encoding="utf-8")).decode("utf-8")
 
     def _write(self, store, login: str) -> None:
-        store._write_account_credentials(self.NUM, self.EMAIL, login)
+        # Attributed: these tests put a different login into one slot.
+        store._write_account_credentials(self.NUM, self.EMAIL, login, attributed=True)
 
     def test_the_test_logins_sit_on_either_side_of_the_limit(self):
         assert macos_keychain.fits_stdin(*self.ITEM, _login("short"))
