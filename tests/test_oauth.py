@@ -111,6 +111,34 @@ class TestOpenNoRedirect:
             assert oauth.fetch_policy_limits("tok") is None
         assert received == {"first": ["Bearer tok"], "elsewhere": []}
 
+    def test_a_context_reaches_the_tls_handshake_of_the_opener_used(
+        self, real_open_no_redirect, monkeypatch
+    ):
+        """The opener built for a context does TLS with that context, goes
+        through the session's proxy (how these requests reach the pin), and
+        still refuses redirects."""
+        # An unset proxy leaves no ProxyHandler in any opener.
+        monkeypatch.setenv("https_proxy", "http://127.0.0.1:1")
+        used = []
+        monkeypatch.setattr(
+            urllib.request.OpenerDirector, "open",
+            lambda self, req, data=None, timeout=None: used.append(self),
+        )
+        context = ssl.create_default_context()
+        oauth.open_no_redirect(
+            oauth.bearer_request("https://api.anthropic.com/x", "tok", {}),
+            timeout=5, context=context,
+        )
+        (opener,) = used
+
+        def of(kind):
+            return [h for h in opener.handlers if isinstance(h, kind)]
+
+        (https,) = of(urllib.request.HTTPSHandler)
+        assert https._context is context
+        assert of(urllib.request.ProxyHandler)
+        assert [type(h) for h in of(urllib.request.HTTPRedirectHandler)] == [oauth._NoRedirect]
+
     def test_an_answer_that_is_no_redirect_comes_back(self, real_open_no_redirect):
         with _redirecting_pair(200) as (url, received):
             with oauth.open_no_redirect(oauth.bearer_request(url, "tok", {}), timeout=5) as resp:
@@ -3354,6 +3382,14 @@ class TestEveryPinRoutedCallCarriesThePinAwareContext:
         assert seen, "fetch_plan made no request"
         assert seen[0].get("context") is self.SENTINEL, (
             "fetch_plan did not pass the pin-aware context")
+
+    @pytest.mark.no_policy_limits_fake
+    def test_the_policy_limits_request_carries_it(self, monkeypatch):
+        seen = self._capture(monkeypatch)
+        oauth.fetch_policy_limits("tok")
+        assert seen, "fetch_policy_limits made no request"
+        assert seen[0].get("context") is self.SENTINEL, (
+            "fetch_policy_limits did not pass the pin-aware context")
 
     def test_the_token_refresh_needs_no_pin_ca(self):
         """THE ONE SITE THAT DOES NOT NEED IT, and the docstring used to name
