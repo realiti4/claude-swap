@@ -18,6 +18,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Literal
 
+from claude_swap import proxy as network_proxy
 from claude_swap.printer import warning as print_warning
 
 OAUTH_BETA_HEADER = "oauth-2025-04-20"
@@ -111,6 +112,14 @@ def _no_redirect_opener() -> urllib.request.OpenerDirector:
     return urllib.request.build_opener(_NoRedirect)
 
 
+@functools.cache
+def _proxied_no_redirect_opener(proxy_url: str) -> urllib.request.OpenerDirector:
+    """The no-redirect opener bound to one account's loopback router."""
+    local_url = network_proxy.local_proxy_url(proxy_url)
+    handler = urllib.request.ProxyHandler({"http": local_url, "https": local_url})
+    return urllib.request.build_opener(handler, _NoRedirect)
+
+
 def open_no_redirect(req: urllib.request.Request, timeout: float):
     """``urlopen`` for a request that carries a token: a redirect is an
     ``HTTPError`` with the 3xx status, and no second request is made.
@@ -130,7 +139,13 @@ def open_no_redirect(req: urllib.request.Request, timeout: float):
     own, the refresh came back as ``invalid_grant`` or with the second
     server's token, as that server answered.
     """
-    return _no_redirect_opener().open(req, timeout=timeout)
+    proxy_url = network_proxy.current_request_proxy()
+    opener = (
+        _proxied_no_redirect_opener(proxy_url)
+        if proxy_url is not None
+        else _no_redirect_opener()
+    )
+    return opener.open(req, timeout=timeout)
 
 
 def extract_access_token(credentials: str) -> str | None:

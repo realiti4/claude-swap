@@ -24,6 +24,7 @@ It works on the same files and Keychain items Claude Code uses, and takes Claude
 - `switcher.py`: `ClaudeAccountSwitcher`. Slots, add, remove, switch, swap, move, usage collection and the token refresh gate. See the map below.
 - `autoswitch.py`: `AutoSwitchEngine`. Decides when to switch and reports through typed events; it never prints. `lines.py` holds the per-window switch lines.
 - `session.py`: `SessionManager`, behind `cswap run`. `mappings.py` maps a directory to an account.
+- `proxy.py`: per-account HTTP/SOCKS5 upstreams, the loopback CONNECT router, and the request context used by `oauth.py`. `session.py` starts detached routers; `switcher.py` owns their account assignments.
 - `signin.py`: runs Claude Code's own sign-in in a scratch profile for `cswap login` and returns what it stored.
 - `desktop.py`: behind `cswap desktop`. Starts a copy of the Claude Desktop app per account on a data folder of its own and finds the running ones.
 - `usage_store.py`: `UsageStore`, the per-account usage table. `poll_policy.py` holds every polling number. `snapshot_source.py` is the read path for dashboards.
@@ -60,7 +61,7 @@ Everything lives under the backup root (its location per platform is in the [REA
 
 | Path | Owner | Holds |
 |---|---|---|
-| `sequence.json` | `switcher.py` | The slots, each slot's identity, alias and policy, and which slot is active |
+| `sequence.json` | `switcher.py` | The slots, each slot's identity, alias, policy and proxy, and which slot is active |
 | `configs/`, `credentials/` (Keychain on macOS) | `switcher.py` through `CredentialStore` | Each slot's backed-up config and credential |
 | `cache/usage.json` | `usage_store.py` | Last good usage reading and fetch state per account |
 | `settings.json` | `settings.py` | User preferences |
@@ -111,6 +112,14 @@ Read next: the docstrings of `consume_backup_grant` and `_fetch_active_usage`.
 If the account is already the active default login, it starts plain `claude` instead, because two copies of one credential drift apart.
 
 Read next: the module docstring of `session.py`.
+
+### Per-account proxy routing
+
+`cswap proxy` stores an upstream URL on the slot. A launch through `cswap run` that needs managed routing starts a detached loopback CONNECT server from `proxy.py` and puts its URL in Claude's `HTTPS_PROXY`. An isolated session reads its own slot at launch and keeps that route; a default-login launch reads `activeAccountNumber` after every switch. A changed route closes established tunnels so reconnects cannot keep the old account's egress. The router watches the Claude process id and exits with it.
+
+`oauth.py` reads the current account's upstream from a context variable. `switcher.py` binds that context around each usage worker and the refresh gate, and `signin.py` starts an in-process loopback router for a stored account's re-login. `ProxyHandler` targets that loopback URL, which gives urllib the same HTTP and SOCKS5 support as a Claude launch.
+
+Read next: the module docstring of `proxy.py` and [proxy.md](proxy.md).
 
 ### A sign-in
 
