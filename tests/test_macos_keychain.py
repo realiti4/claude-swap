@@ -10,6 +10,7 @@ function bodies run against a fake process.)
 from __future__ import annotations
 
 import subprocess
+import traceback
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -200,6 +201,21 @@ def test_timeout_becomes_keychain_error(fn, args):
         with pytest.raises(macos_keychain.KeychainTimeout) as raised:
             getattr(macos_keychain, fn)(*args)
     assert isinstance(raised.value, macos_keychain.KeychainError)
+
+
+def test_set_password_timeout_keeps_the_command_line_out_of_a_traceback():
+    # The argv branch: the command line that timed out holds the secret as hex.
+    big = "x" * macos_keychain.SECURITY_STDIN_LINE_LIMIT
+
+    def timed_out(args, **kwargs):
+        raise subprocess.TimeoutExpired(cmd=args, timeout=5)
+
+    with patch("claude_swap.macos_keychain.subprocess.run", side_effect=timed_out):
+        with pytest.raises(macos_keychain.KeychainTimeout) as raised:
+            macos_keychain.set_password("svc", "acct", big)
+    rendered = "".join(traceback.format_exception(raised.value))
+    assert "timed out after" in rendered
+    assert big.encode().hex() not in rendered
 
 
 def test_item_exists_stays_false_on_timeout_and_missing_binary():
