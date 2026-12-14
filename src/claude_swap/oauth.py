@@ -70,6 +70,28 @@ _OAUTH_ERROR_CODES = frozenset({
 })
 
 
+def bearer_request(
+    url: str,
+    access_token: str,
+    headers: dict[str, str],
+    *,
+    data: bytes | None = None,
+    method: str | None = None,
+) -> urllib.request.Request:
+    """A request that carries ``access_token`` to ``url`` and nowhere else.
+
+    urllib follows a redirect by copying the request's headers to the new
+    address, a different host included, so a token passed in ``headers`` would
+    travel with it. A header added as unredirected goes out with the first
+    request only. Measured on Python 3.13.5 and 3.15.3 against two local
+    servers: a redirected GET, and a POST redirected with a 302, delivered a
+    plain ``Authorization`` header to the second server.
+    """
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    req.add_unredirected_header("Authorization", f"Bearer {access_token}")
+    return req
+
+
 def extract_access_token(credentials: str) -> str | None:
     """Extract the OAuth access token from a credentials JSON string."""
     try:
@@ -498,11 +520,10 @@ def fetch_oauth_profile(access_token: str) -> dict | None:
     """
     url = "https://api.anthropic.com/api/oauth/profile"
     headers = {
-        "Authorization": f"Bearer {access_token}",
         "Content-Type": "application/json",
         "User-Agent": "claude-swap/1.0",
     }
-    req = urllib.request.Request(url, headers=headers)
+    req = bearer_request(url, access_token, headers)
     try:
         with urllib.request.urlopen(req, timeout=5) as resp:
             data = json.loads(resp.read().decode())
@@ -643,11 +664,10 @@ def request_usage_data(
     :func:`_log_usage_request`); ``slot`` is the account number it names."""
     url = "https://api.anthropic.com/api/oauth/usage"
     headers = {
-        "Authorization": f"Bearer {access_token}",
         "anthropic-beta": OAUTH_BETA_HEADER,
         "User-Agent": "claude-swap/1.0",
     }
-    req = urllib.request.Request(url, headers=headers)
+    req = bearer_request(url, access_token, headers)
     outcome, resp_headers = "?", None
     try:
         with urllib.request.urlopen(req, timeout=5) as resp:
@@ -871,14 +891,13 @@ def _probe_request(access_token: str, model: str) -> urllib.request.Request:
         "messages": [{"role": "user", "content": "hi"}],
     }).encode()
     headers = {
-        "Authorization": f"Bearer {access_token}",
         "anthropic-beta": OAUTH_BETA_HEADER,
         "anthropic-version": USAGE_PROBE_API_VERSION,
         "Content-Type": "application/json",
         "User-Agent": "claude-swap/1.0",
     }
-    return urllib.request.Request(
-        USAGE_PROBE_URL, data=body, headers=headers, method="POST"
+    return bearer_request(
+        USAGE_PROBE_URL, access_token, headers, data=body, method="POST"
     )
 
 

@@ -129,13 +129,10 @@ def fetch_plan(access_token: str, timeout: float = 5.0) -> PlanFetch:
     with nothing in it. Must not be called while a credential or config lock is
     held, the same rule as every other network call here.
     """
-    req = urllib.request.Request(
+    req = oauth.bearer_request(
         PROFILE_URL,
-        headers={
-            "Authorization": f"Bearer {access_token}",
-            "Content-Type": "application/json",
-            "User-Agent": "claude-swap/1.0",
-        },
+        access_token,
+        {"Content-Type": "application/json", "User-Agent": "claude-swap/1.0"},
     )
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:

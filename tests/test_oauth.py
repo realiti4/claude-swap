@@ -34,6 +34,80 @@ class TestExtractAccessToken:
         assert oauth.extract_access_token("") is None
 
 
+class TestBearerRequest:
+    """The access token goes to the address asked for and to no other."""
+
+    def test_token_is_set_as_an_unredirected_header(self):
+        req = oauth.bearer_request(
+            "https://api.anthropic.com/x", "tok", {"User-Agent": "claude-swap/1.0"}
+        )
+        assert req.get_header("Authorization") == "Bearer tok"
+        assert req.unredirected_hdrs == {"Authorization": "Bearer tok"}
+        assert "Authorization" not in req.headers
+        assert req.get_header("User-agent") == "claude-swap/1.0"
+        assert req.get_method() == "GET"
+
+    def test_body_and_method_are_passed_through(self):
+        req = oauth.bearer_request("https://api.anthropic.com/x", "tok", {}, data=b"{}", method="POST")
+        assert (req.get_method(), req.data) == ("POST", b"{}")
+
+    @pytest.mark.parametrize("method,status", [("GET", 302), ("GET", 307), ("POST", 302)])
+    def test_a_redirect_is_followed_without_the_token(self, method, status):
+        """Two loopback servers, the stock urllib opener: the first server
+        gets the token and answers with a redirect to the second."""
+        import threading
+        import urllib.request
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+
+        received = {}
+
+        class _Quiet(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def _take(self, name):
+                received[name] = self.headers.get("Authorization")
+                self.rfile.read(int(self.headers.get("Content-Length") or 0))
+
+        class Elsewhere(_Quiet):
+            def do_GET(self):
+                self._take("elsewhere")
+                self.send_response(200)
+                self.send_header("Content-Length", "2")
+                self.end_headers()
+                self.wfile.write(b"{}")
+
+        class Redirects(_Quiet):
+            def do_GET(self):
+                self._take("first")
+                self.send_response(status)
+                self.send_header("Location", f"http://localhost:{elsewhere.server_port}/")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            do_POST = do_GET
+
+        elsewhere = HTTPServer(("127.0.0.1", 0), Elsewhere)
+        first = HTTPServer(("127.0.0.1", 0), Redirects)
+        for server in (elsewhere, first):
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            req = oauth.bearer_request(
+                f"http://127.0.0.1:{first.server_port}/", "tok", {},
+                data=b"{}" if method == "POST" else None, method=method,
+            )
+            # The suite replaces urlopen with a guard; this is the opener it
+            # stands in for, minus any proxy the environment names.
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            with opener.open(req, timeout=5) as resp:
+                assert resp.read() == b"{}"
+        finally:
+            for server in (elsewhere, first):
+                server.shutdown()
+                server.server_close()
+        assert received == {"first": "Bearer tok", "elsewhere": None}
+
+
 class TestAccountHeadroom:
     """Test account_headroom."""
 
@@ -2492,7 +2566,7 @@ class TestFetchOauthProfile:
 
         def mock_urlopen(req, timeout=0):
             seen["url"] = req.full_url
-            seen["auth"] = req.headers.get("Authorization")
+            seen["auth"] = req.get_header("Authorization")
             return self._profile_response({
                 "account": {"uuid": "acc-uuid", "email": "a@b.c"},
                 "organization": {"uuid": "org-uuid"},
