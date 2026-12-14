@@ -133,6 +133,35 @@ def test_set_password_large_payload_falls_back_to_argv():
         assert "acct" in args and "svc" in args
 
 
+def _longest_stdin_value(service: str, account: str) -> str:
+    """The longest value whose command still fits ``security -i``'s line buffer."""
+    frame = f'add-generic-password -U -a "{account}" -s "{service}" -X \n'
+    return "x" * ((macos_keychain.SECURITY_STDIN_LINE_LIMIT - len(frame)) // 2)
+
+
+def test_fits_stdin_ends_exactly_where_set_password_turns_to_argv():
+    service, account = "claude-swap", "account-1-a@example.com"
+    longest = _longest_stdin_value(service, account)
+    assert macos_keychain.fits_stdin(service, account, longest)
+    assert not macos_keychain.fits_stdin(service, account, longest + "x")
+
+    with patch("claude_swap.macos_keychain.subprocess.run") as run:
+        run.return_value = _completed(0)
+        macos_keychain.set_password(service, account, longest)
+        assert run.call_args.args[0] == ["/usr/bin/security", "-i"]
+        macos_keychain.set_password(service, account, longest + "x")
+        assert run.call_args.args[0][:2] == ["/usr/bin/security", "add-generic-password"]
+
+
+def test_fits_stdin_counts_the_account_and_the_encoded_bytes():
+    service, account = "claude-swap", "account-1-a@example.com"
+    longest = _longest_stdin_value(service, account)
+    # A longer account name leaves less room on the line.
+    assert not macos_keychain.fits_stdin(service, account + "-longer", longest)
+    # One character, two UTF-8 bytes, four hex digits.
+    assert not macos_keychain.fits_stdin(service, account, longest[:-1] + "é")
+
+
 def test_set_password_raises_on_nonzero():
     with patch("claude_swap.macos_keychain.subprocess.run") as run:
         run.return_value = _completed(45, stderr="nope")
