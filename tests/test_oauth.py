@@ -69,27 +69,27 @@ class TestBearerRequest:
         assert received == {"first": ["Bearer tok"], "elsewhere": [None]}
 
 
-class TestOpenBearer:
+class TestOpenNoRedirect:
     """A redirect is the caller's error to see; no second request is made."""
 
     @pytest.mark.parametrize("method,status", [
         ("GET", 301), ("GET", 302), ("GET", 303), ("GET", 307), ("GET", 308),
         ("POST", 302), ("POST", 307),
     ])
-    def test_a_redirect_is_raised_and_not_followed(self, real_open_bearer, method, status):
+    def test_a_redirect_is_raised_and_not_followed(self, real_open_no_redirect, method, status):
         with _redirecting_pair(status) as (url, received):
             req = oauth.bearer_request(
                 url, "tok", {}, data=b"{}" if method == "POST" else None, method=method
             )
             with pytest.raises(urllib.error.HTTPError) as raised:
-                oauth.open_bearer(req, timeout=5)
+                oauth.open_no_redirect(req, timeout=5)
             raised.value.close()
         assert raised.value.code == status
         assert received == {"first": ["Bearer tok"], "elsewhere": []}
 
-    def test_an_answer_that_is_no_redirect_comes_back(self, real_open_bearer):
+    def test_an_answer_that_is_no_redirect_comes_back(self, real_open_no_redirect):
         with _redirecting_pair(200) as (url, received):
-            with oauth.open_bearer(oauth.bearer_request(url, "tok", {}), timeout=5) as resp:
+            with oauth.open_no_redirect(oauth.bearer_request(url, "tok", {}), timeout=5) as resp:
                 assert (resp.status, resp.read()) == (200, b"{}")
         assert received == {"first": ["Bearer tok"], "elsewhere": []}
 
@@ -110,11 +110,12 @@ class TestOpenBearer:
 
 
 @contextlib.contextmanager
-def _redirecting_pair(status: int):
+def _redirecting_pair(status: int, elsewhere_answer: tuple[int, bytes] = (200, b"{}")):
     """Two loopback servers. The first answers every request with ``status``
     and a ``Location`` naming the second (a plain ``{}`` when ``status`` is
-    200); the second answers ``{}``. Yields the first one's URL and the
-    ``Authorization`` header of each request either one received."""
+    200); the second answers with the status and body in ``elsewhere_answer``.
+    Yields the first one's URL and the ``Authorization`` header of each
+    request either one received."""
     import threading
     from http.server import BaseHTTPRequestHandler, HTTPServer
 
@@ -128,8 +129,7 @@ def _redirecting_pair(status: int):
             received[name].append(self.headers.get("Authorization"))
             self.rfile.read(int(self.headers.get("Content-Length") or 0))
 
-        def _answer(self, code, location=None):
-            body = b"" if location else b"{}"
+        def _answer(self, code, body=b"{}", location=None):
             self.send_response(code)
             if location:
                 self.send_header("Location", location)
@@ -140,7 +140,7 @@ def _redirecting_pair(status: int):
     class Elsewhere(_Quiet):
         def do_GET(self):
             self._take("elsewhere")
-            self._answer(200)
+            self._answer(*elsewhere_answer)
 
     class First(_Quiet):
         def do_GET(self):
@@ -148,7 +148,7 @@ def _redirecting_pair(status: int):
             if status == 200:
                 self._answer(200)
             else:
-                self._answer(status, f"http://localhost:{elsewhere.server_port}/")
+                self._answer(status, b"", f"http://localhost:{elsewhere.server_port}/")
 
         do_POST = do_GET
 
@@ -785,6 +785,18 @@ class TestTryRefreshOAuthCredentials:
             outcome = oauth.try_refresh_oauth_credentials(self._make_credentials())
         assert outcome.credentials is None
         assert outcome.error == "invalid_grant"
+
+    def test_a_redirect_from_the_token_address_is_transient_and_not_followed(
+        self, real_open_no_redirect, monkeypatch
+    ):
+        """urllib's own opener repeats a 302'd POST as a GET to the address
+        named, and that address's answer here would mark the login dead."""
+        dead = (400, b'{"error": "invalid_grant"}')
+        with _redirecting_pair(302, elsewhere_answer=dead) as (url, received):
+            monkeypatch.setattr(oauth, "OAUTH_TOKEN_URL", url)
+            outcome = oauth.try_refresh_oauth_credentials(self._make_credentials())
+        assert outcome == oauth.RefreshOutcome(None, "transient")
+        assert received == {"first": [None], "elsewhere": []}
 
     def test_400_without_marker_is_transient(self):
         err = self._http_error(400, b'{"error": "temporarily_unavailable"}')
