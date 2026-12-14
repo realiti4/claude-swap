@@ -1,20 +1,25 @@
 """Tests for `cswap move` (ClaudeAccountSwitcher.move_account)."""
 
+import json
 import os
 import sys
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
-from claude_swap import macos_keychain
+from claude_swap import macos_keychain, oauth
 from claude_swap.credentials import CredentialStore
 from claude_swap.exceptions import (
     AccountNotFoundError,
     ConfigError,
     CredentialError,
+    LockError,
+    SessionError,
     ValidationError,
 )
 from claude_swap.models import Platform
+from claude_swap.session import keychain_service_name
 from claude_swap.switcher import ClaudeAccountSwitcher
 
 
@@ -69,10 +74,12 @@ class TestMoveAccount:
     def test_move_holds_account_lock(
         self, temp_home: Path, sample_sequence_data: dict, monkeypatch
     ):
-        """The relocate path runs under the same lock switch/persist take."""
+        """The relocate path runs under the same lock switch/persist take.
+        The slot's refresh lock is only tried, never held."""
         switcher = ClaudeAccountSwitcher()
         self._write(switcher, sample_sequence_data)
         entered: list[object] = []
+        tried: list[object] = []
 
         class SpyLock:
             def __init__(self, path):
@@ -85,10 +92,18 @@ class TestMoveAccount:
             def __exit__(self, *exc):
                 return False
 
+            def acquire(self, timeout=None):
+                tried.append((self.path.name, timeout))
+                return True
+
+            def release(self):
+                pass
+
         monkeypatch.setattr("claude_swap.switcher.FileLock", SpyLock)
         switcher.move_account("2", "5")
 
         assert entered == [switcher.lock_file]
+        assert tried == [(".consume-2.lock", 0)]
 
     def test_relocate_rechecks_target(
         self, temp_home: Path, sample_sequence_data: dict
@@ -120,6 +135,12 @@ class TestMoveAccount:
 
             def __exit__(self, *exc):
                 return False
+
+            def acquire(self, timeout=None):
+                return True
+
+            def release(self):
+                pass
 
         monkeypatch.setattr("claude_swap.switcher.FileLock", SpyLock)
         num_src, num_target, swapped = switcher.move_account("1", "2")
@@ -194,7 +215,11 @@ class TestMoveAccount:
         exact scenario used to fall through and only abort later, by luck,
         when the target's strict clear also hit the same unreadable dir —
         a gap through which the source's own live refresh token could have
-        been silently treated as absent and dropped)."""
+        been silently treated as absent and dropped).
+
+        The slot's refresh lock lives in the same directory and is tried
+        before that read, so it is the first thing that cannot be opened,
+        and the move stops there."""
         if sys.platform == "win32" or os.geteuid() == 0:
             pytest.skip("needs POSIX permission semantics (non-root)")
         switcher = ClaudeAccountSwitcher()
@@ -205,7 +230,7 @@ class TestMoveAccount:
 
         switcher.credentials_dir.chmod(0o000)
         try:
-            with pytest.raises(ConfigError, match="could not be read"):
+            with pytest.raises(ConfigError, match="could not be opened"):
                 switcher.move_account("2", "5")
         finally:
             switcher.credentials_dir.chmod(0o700)
@@ -576,3 +601,249 @@ class TestMoveUnreadableSourceIsNotAbsent:
         assert (num_src, num_target, swapped) == ("2", "5", False)
         data = switcher._get_sequence_data()
         assert data["accounts"]["5"]["email"] == "account2@example.com"
+
+
+class TestMoveSessionProfileKeychain:
+    """A relocated session profile must not strand its keychain entry.
+
+    On macOS the profile's credential lives in a keychain item whose service
+    name is the hash of the profile DIR PATH
+    (``session.keychain_service_name``), so ``os.replace`` on the dir leaves
+    the item behind at the old name. Nothing in cswap ever names that service
+    again -- ``purge`` enumerates the profile dirs that still exist -- so an
+    entry missed here is permanent.
+    """
+
+    @pytest.fixture(autouse=True)
+    def as_macos(self, monkeypatch):
+        """Take the keychain arm of the session helpers on any host."""
+        monkeypatch.setattr(
+            Platform, "detect", classmethod(lambda cls: Platform.MACOS)
+        )
+
+    def _write(self, switcher, data):
+        switcher._setup_directories()
+        switcher._write_json(switcher.sequence_file, data)
+
+    def test_move_deletes_the_old_paths_session_keychain_entry(
+        self, temp_home: Path, sample_sequence_data: dict
+    ):
+        switcher = ClaudeAccountSwitcher()
+        self._write(switcher, sample_sequence_data)
+        email = "account2@example.com"
+        old_dir = switcher._session_dir("2", email)
+        old_dir.mkdir(parents=True)
+        (old_dir / ".credentials.json").write_text("plaintext-seed")
+        old_service = keychain_service_name(old_dir)
+        account = macos_keychain.keychain_account_name()
+        # The rotated generation claude wrote back into the profile: the
+        # newest tokens this account ever had, and what is left exposed.
+        macos_keychain.set_password(old_service, account, "rotated-generation")
+
+        switcher.move_account("2", "5")
+
+        assert not old_dir.exists()
+        assert switcher._session_dir("5", email).exists()
+        assert macos_keychain.get_password(old_service, account) is None
+
+
+_STORED = json.dumps(
+    {
+        "claudeAiOauth": {
+            "accessToken": "stored-access",
+            "refreshToken": "stored-refresh",
+            "expiresAt": 1,
+        }
+    }
+)
+_ROTATED = json.dumps(
+    {
+        "claudeAiOauth": {
+            "accessToken": "fresh-access",
+            "refreshToken": "rotated-refresh",
+            "expiresAt": 9999999999999,
+        }
+    }
+)
+
+
+class TestMoveAdoptsSessionCredential:
+    """``move`` relocates the BACKUP; a profile's rotated credential must get
+    into that backup first.
+
+    Claude rotates the token family inside the session profile and nothing
+    syncs it back, so after a session that refreshed, the backup is a consumed
+    generation. The profile's Keychain item cannot follow the relocation (its
+    service name hashes the old path) and is deleted with the old slot key, so
+    without adoption the destination profile is seeded from a grant whose
+    first refresh gets invalid_grant -- and the fresh generation is gone.
+    """
+
+    EMAIL = "account2@example.com"
+
+    def _switcher(self, sample_sequence_data: dict) -> ClaudeAccountSwitcher:
+        switcher = ClaudeAccountSwitcher()
+        switcher._setup_directories()
+        switcher._write_json(switcher.sequence_file, sample_sequence_data)
+        return switcher
+
+    def _seed(
+        self,
+        switcher: ClaudeAccountSwitcher,
+        backup: str,
+        profile: str,
+        identity: str | None = None,
+    ) -> Path:
+        # The pure store write: the post-write hook invalidates the profile
+        # written next, which a real backup write must do but is not what this
+        # models (a session that rotated AFTER the backup was taken).
+        switcher._store._write_account_credentials("2", self.EMAIL, backup)
+        session_dir = switcher._session_dir("2", self.EMAIL)
+        session_dir.mkdir(parents=True)
+        (session_dir / ".credentials.json").write_text(profile)
+        if identity is None:
+            identity = json.dumps(
+                {"oauthAccount": {"emailAddress": self.EMAIL, "organizationUuid": ""}}
+            )
+        (session_dir / ".claude.json").write_text(identity)
+        return session_dir
+
+    def test_move_carries_the_profiles_newer_generation(
+        self, temp_home: Path, sample_sequence_data: dict
+    ):
+        switcher = self._switcher(sample_sequence_data)
+        self._seed(switcher, backup=_STORED, profile=_ROTATED)
+
+        switcher.move_account("2", "5")
+
+        assert switcher.read_account_credentials("5", self.EMAIL) == _ROTATED
+        assert switcher._session_dir("5", self.EMAIL).exists()
+        data = switcher._get_sequence_data()
+        assert data["accounts"]["5"]["email"] == self.EMAIL
+
+    def test_move_keeps_a_backup_that_is_ahead_of_the_profile(
+        self, temp_home: Path, sample_sequence_data: dict
+    ):
+        """A re-login landed in the backup after the profile last ran: the
+        backup is the later generation and must not be downgraded."""
+        switcher = self._switcher(sample_sequence_data)
+        self._seed(switcher, backup=_ROTATED, profile=_STORED)
+
+        switcher.move_account("2", "5")
+
+        assert switcher.read_account_credentials("5", self.EMAIL) == _ROTATED
+
+    def test_move_refuses_when_the_ahead_profile_cannot_be_adopted(
+        self, temp_home: Path, sample_sequence_data: dict
+    ):
+        """Profile ahead but its identity unreadable: adoption cannot tell
+        whose credential that is, and the move must not carry the consumed
+        backup silently. Nothing moves."""
+        switcher = self._switcher(sample_sequence_data)
+        session_dir = self._seed(
+            switcher, backup=_STORED, profile=_ROTATED, identity="not json{{{"
+        )
+
+        with pytest.raises(SessionError, match="could not be adopted"):
+            switcher.move_account("2", "5")
+
+        data = switcher._get_sequence_data()
+        assert "5" not in data["accounts"]
+        assert data["accounts"]["2"]["email"] == self.EMAIL
+        assert switcher.read_account_credentials("2", self.EMAIL) == _STORED
+        assert session_dir.exists()
+        assert (session_dir / ".credentials.json").read_text() == _ROTATED
+
+
+class TestMoveKeepsARefreshedLoginWithItsAccount:
+    """A stored login's refresh token works once, and the login that replaces
+    it is saved under the slot number the refresh started with. ``move``
+    changes that number, so it does not run under a refresh, and it takes
+    along a refreshed login that an earlier refresh had to set aside."""
+
+    EMAIL = "account2@example.com"
+
+    def _switcher(self, sample_sequence_data: dict) -> ClaudeAccountSwitcher:
+        switcher = ClaudeAccountSwitcher()
+        switcher._setup_directories()
+        switcher._write_json(switcher.sequence_file, sample_sequence_data)
+        switcher._store._write_account_credentials("2", self.EMAIL, _STORED)
+        return switcher
+
+    def _set_aside(self, switcher: ClaudeAccountSwitcher) -> None:
+        """What a refresh leaves when it could not save the login it got:
+        slot 2 still stores the spent login, the new one waits for slot 2."""
+        switcher._store._write_unclaimed_credential(
+            _ROTATED,
+            {
+                "reason": "consume-gate-store-unreadable",
+                "configSlot": "2",
+                "consumedFp": oauth.credential_fingerprint(_STORED),
+                "fingerprint": oauth.credential_fingerprint(_ROTATED),
+            },
+        )
+
+    def test_move_refuses_while_the_login_is_being_refreshed(
+        self, temp_home: Path, sample_sequence_data: dict
+    ):
+        """`cswap move 2 5` in another terminal while a refresh of account 2
+        waits for the server's reply. Moved then, the account would keep the
+        spent login in slot 5 and the new one would be set aside for slot 2,
+        where nothing looks for it."""
+        switcher = self._switcher(sample_sequence_data)
+        refused: list[str] = []
+
+        def reply_during_a_move(credentials, **kwargs):
+            try:
+                switcher.move_account("2", "5")
+            except LockError as e:
+                refused.append(str(e))
+            return oauth.RefreshOutcome(_ROTATED, None)
+
+        with patch(
+            "claude_swap.oauth.try_refresh_oauth_credentials",
+            side_effect=reply_during_a_move,
+        ):
+            outcome = switcher.consume_backup_grant("2", self.EMAIL, _STORED)
+
+        assert len(refused) == 1 and "being refreshed" in refused[0]
+        assert outcome.error is None
+        assert switcher.read_account_credentials("2", self.EMAIL) == _ROTATED
+        assert switcher.list_unclaimed_credentials() == {}
+        assert "5" not in switcher._get_sequence_data()["accounts"]
+
+        # The refresh is over, so the retry the message asks for goes through.
+        switcher.move_account("2", "5")
+
+        assert switcher.read_account_credentials("5", self.EMAIL) == _ROTATED
+
+    def test_move_takes_along_a_refreshed_login_that_was_set_aside(
+        self, temp_home: Path, sample_sequence_data: dict
+    ):
+        switcher = self._switcher(sample_sequence_data)
+        self._set_aside(switcher)
+
+        switcher.move_account("2", "5")
+
+        assert switcher.read_account_credentials("5", self.EMAIL) == _ROTATED
+        assert switcher.list_unclaimed_credentials() == {}
+
+    def test_move_refuses_when_the_set_aside_login_cannot_be_read(
+        self, temp_home: Path, sample_sequence_data: dict, monkeypatch
+    ):
+        """Unreadable is not absent: a move now would carry the spent login
+        and leave the new one filed under a slot number nothing reads."""
+        switcher = self._switcher(sample_sequence_data)
+        self._set_aside(switcher)
+        monkeypatch.setattr(
+            switcher._store, "_read_unclaimed_credential", lambda entry_id: ("", True)
+        )
+
+        with pytest.raises(ConfigError, match="Nothing was changed"):
+            switcher.move_account("2", "5")
+
+        data = switcher._get_sequence_data()
+        assert "5" not in data["accounts"]
+        assert data["accounts"]["2"]["email"] == self.EMAIL
+        assert switcher.read_account_credentials("2", self.EMAIL) == _STORED
+        assert len(switcher.list_unclaimed_credentials()) == 1

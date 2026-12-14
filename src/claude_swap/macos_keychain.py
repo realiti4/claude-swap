@@ -15,10 +15,26 @@ The read/write/delete shapes mirror Claude Code's own implementation
 (``utils/secureStorage/macOsKeychainStorage.ts``):
 
 - ``set_password`` hex-encodes the value (``-X``) and pipes the command through
-  ``security -i`` (stdin) so the secret never appears in process argv (a
-  process-monitor / CrowdStrike concern). It falls back to argv only when the
-  command would overflow ``security -i``'s 4096-byte stdin line buffer, which
-  would otherwise truncate mid-argument and silently corrupt the entry.
+  ``security -i`` (stdin) so the secret never appears in process argv, which
+  other users of the machine and process monitors can read. A command that
+  would overflow ``security -i``'s 4096-byte stdin line buffer cannot go that
+  way: the line would be cut mid-argument and the entry corrupted. Such a value
+  (a credential of about 2 KB or more, typically one carrying MCP sign-ins) is
+  passed in argv. Claude Code's own write has the same fallback: the 2.1.345
+  binary carries the message "the credentials exceed the security -i stdin
+  limit; using argv". ``fits_stdin`` tells a caller beforehand which way a
+  value would go, so one that has another place for it can keep it off the
+  command line; the backup store does (see
+  ``CredentialStore._backup_fits_keychain``).
+
+  One in-process alternative was tried and dropped. Measured on macOS 27.2.1
+  with ad-hoc signed CPython 3.13.5 and 3.15.3:
+  ``SecKeychainItemModifyAttributesAndData`` on an item ``security`` created
+  returns success, and moves the item into the calling interpreter's own
+  partition. The next ``security find-generic-password -w`` then waits on a
+  permission dialog (securityd logs ``ACL partition mismatch: client
+  apple-tool: ACL ("cdhash:...")``), and Claude Code reads its login the same
+  way. Other Security.framework calls were not measured.
 - ``get_password`` uses ``find-generic-password ... -w`` and treats exit code 44
   as "not found" (returns ``None``); any *other* non-zero exit raises so callers
   can tell a genuine miss apart from a locked/denied/unavailable Keychain.
@@ -37,6 +53,8 @@ from __future__ import annotations
 
 import os
 import subprocess
+
+from claude_swap import spawn
 
 # ``security -i`` reads stdin with a 4096-byte fgets() buffer (BUFSIZ on darwin).
 # A command line longer than this is truncated mid-argument: it fails to write
@@ -62,6 +80,10 @@ _SECURITY = "/usr/bin/security"
 
 class KeychainError(Exception):
     """A ``security`` invocation failed for a reason other than "not found"."""
+
+
+class KeychainTimeout(KeychainError):
+    """A ``security`` invocation did not finish within its time limit."""
 
 
 # The exceptions a Keychain operation may raise that callers should treat as
@@ -104,23 +126,29 @@ def _quote(value: str) -> str:
     return f'"{escaped}"'
 
 
-def get_password(service: str, account: str) -> str | None:
+def get_password(
+    service: str, account: str, timeout: float | None = None
+) -> str | None:
     """Return the stored password, or ``None`` if no such item exists (rc 44).
 
     Raises :class:`KeychainError` on any other non-zero exit (locked / denied /
-    unavailable) or a timeout, so a genuine miss is not confused with a transient
-    failure.
+    unavailable) and :class:`KeychainTimeout` on a timeout, so a genuine miss is
+    not confused with a transient failure.
+
+    ``timeout`` replaces the default bound for a read that waits on a person
+    (see :func:`claude_swap.migrations.migrate_macos_keyring_to_security`).
     """
+    limit = _TIMEOUT if timeout is None else timeout
     try:
-        result = subprocess.run(
+        result = spawn.run(
             [_SECURITY, "find-generic-password", "-a", account, "-w", "-s", service],
             capture_output=True,
             text=True,
-            timeout=_TIMEOUT,
+            timeout=limit,
         )
     except subprocess.TimeoutExpired as e:
-        raise KeychainError(
-            f"security find-generic-password timed out after {_TIMEOUT}s"
+        raise KeychainTimeout(
+            f"security find-generic-password timed out after {limit}s"
         ) from e
     if result.returncode == 0:
         # `-w` prints the value followed by one newline; strip exactly that so
@@ -145,7 +173,7 @@ def item_exists(service: str, account: str) -> bool:
     capability cache (a timeout here means "couldn't tell", not "Keychain works").
     """
     try:
-        result = subprocess.run(
+        result = spawn.run(
             [_SECURITY, "find-generic-password", "-a", account, "-s", service],
             capture_output=True,
             text=True,
@@ -156,22 +184,38 @@ def item_exists(service: str, account: str) -> bool:
     return result.returncode == 0
 
 
-def set_password(service: str, account: str, password: str) -> None:
-    """Create or update a generic-password item (``-U``).
-
-    Prefers ``security -i`` stdin so the secret stays out of argv; falls back to
-    argv only for payloads that would overflow the stdin line buffer. Raises
-    :class:`KeychainError` on a non-zero exit or a timeout.
-    """
-    hex_value = password.encode("utf-8").hex()
+def _stdin_command(service: str, account: str, password: str) -> str | None:
+    """The line that hands this value to ``security -i``, or ``None`` when it
+    is longer than the tool's line buffer."""
     # `-X` passes the value as hex, avoiding any escaping issues for the secret.
     command = (
         f"add-generic-password -U -a {_quote(account)} -s {_quote(service)} "
-        f"-X {hex_value}\n"
+        f"-X {password.encode('utf-8').hex()}\n"
     )
+    if len(command.encode("utf-8")) > SECURITY_STDIN_LINE_LIMIT:
+        return None
+    return command
+
+
+def fits_stdin(service: str, account: str, password: str) -> bool:
+    """Whether :func:`set_password` sends this value through ``security -i``
+    stdin. ``False`` means it would be passed in argv, which other users of
+    the machine can read while the command runs."""
+    return _stdin_command(service, account, password) is not None
+
+
+def set_password(service: str, account: str, password: str) -> None:
+    """Create or update a generic-password item (``-U``).
+
+    Sends the value through ``security -i`` stdin when the command fits its
+    line buffer (:func:`fits_stdin`) and through argv otherwise. Raises
+    :class:`KeychainError` on a non-zero exit and :class:`KeychainTimeout` on a
+    timeout.
+    """
+    command = _stdin_command(service, account, password)
     try:
-        if len(command.encode("utf-8")) <= SECURITY_STDIN_LINE_LIMIT:
-            result = subprocess.run(
+        if command is not None:
+            result = spawn.run(
                 [_SECURITY, "-i"],
                 input=command,
                 capture_output=True,
@@ -182,19 +226,23 @@ def set_password(service: str, account: str, password: str) -> None:
             # Overflows the stdin line buffer; fall back to argv. Hex in argv is
             # recoverable by a determined observer but defeats naive plaintext-grep
             # rules, and the alternative — silent corruption — is strictly worse.
-            result = subprocess.run(
+            result = spawn.run(
                 [
                     _SECURITY, "add-generic-password", "-U",
-                    "-a", account, "-s", service, "-X", hex_value,
+                    "-a", account, "-s", service,
+                    "-X", password.encode("utf-8").hex(),
                 ],
                 capture_output=True,
                 text=True,
                 timeout=_TIMEOUT,
             )
-    except subprocess.TimeoutExpired as e:
-        raise KeychainError(
+    except subprocess.TimeoutExpired:
+        # Not chained: the timeout's own text is the command line, which in
+        # the argv branch holds the secret, and a logged traceback prints a
+        # chained exception in full.
+        raise KeychainTimeout(
             f"security add-generic-password timed out after {_TIMEOUT}s"
-        ) from e
+        ) from None
     if result.returncode != 0:
         raise KeychainError(
             f"security add-generic-password failed (rc={result.returncode}): "
@@ -205,17 +253,18 @@ def set_password(service: str, account: str, password: str) -> None:
 def delete_password(service: str, account: str) -> None:
     """Delete a generic-password item. rc 44 (already absent) counts as success.
 
-    Raises :class:`KeychainError` on any other non-zero exit or a timeout.
+    Raises :class:`KeychainError` on any other non-zero exit and
+    :class:`KeychainTimeout` on a timeout.
     """
     try:
-        result = subprocess.run(
+        result = spawn.run(
             [_SECURITY, "delete-generic-password", "-a", account, "-s", service],
             capture_output=True,
             text=True,
             timeout=_TIMEOUT,
         )
     except subprocess.TimeoutExpired as e:
-        raise KeychainError(
+        raise KeychainTimeout(
             f"security delete-generic-password timed out after {_TIMEOUT}s"
         ) from e
     if result.returncode in (0, _NOT_FOUND_RC):

@@ -9,9 +9,7 @@ from __future__ import annotations
 
 import json
 import math
-import os
 import sys
-import tempfile
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -22,7 +20,7 @@ from claude_swap.exceptions import (
     CredentialReadError,
     TransferError,
 )
-from claude_swap.fsutil import replace_with_retry
+from claude_swap.fsutil import atomic_write_text, read_text_with_retry
 from claude_swap.json_output import SCHEMA_VERSION as JSON_SCHEMA_VERSION
 from claude_swap.json_output import usage_from_json
 from claude_swap.models import Platform, get_timestamp, normalize_alias
@@ -57,6 +55,27 @@ def _parse_payload(text: str, label: str) -> dict:
     if not isinstance(parsed, dict):
         raise TransferError(f"{label} must be a JSON object")
     return parsed
+
+
+def _read_live_config(
+    switcher: ClaudeAccountSwitcher,
+) -> tuple[str | None, tuple[str, str] | None]:
+    """The live ``.claude.json`` text and the ``(email, organization_uuid)``
+    it names, from one read, so the text an export carries is the text that
+    was judged. ``(None, None)`` when the file is absent, unreadable or names
+    no account.
+    """
+    try:
+        text = read_text_with_retry(switcher._get_claude_config_path())
+        parsed = json.loads(text)
+    except (OSError, ValueError):
+        return None, None
+    triple = switcher._identity_triple_of(
+        parsed if isinstance(parsed, dict) else None
+    )
+    if triple is None:
+        return None, None
+    return text, triple[:2]
 
 
 def _validate_imported_account(switcher: ClaudeAccountSwitcher, account: dict) -> tuple[str, str]:
@@ -108,28 +127,20 @@ def _atomic_write_file(path: Path, content: str) -> None:
     the export payload carries live OAuth refresh tokens, and a write-then-
     chmod sequence leaves the temp file at the umask-derived default mode
     (typically world-readable) for the window between creation and the chmod
-    call. Same pattern as ``credentials.py``/``settings.py``/``migrations.py``.
+    call. The shared ``fsutil.atomic_write_text`` is that pattern.
+
+    ``follow_symlinks=False``: the destination is a path the user typed, often
+    under a shared directory such as ``/tmp``, and a symlink planted there by
+    another local user must not redirect an export full of refresh tokens onto
+    a file of their choosing. The rename replaces the link itself (in a sticky
+    directory a foreign entry makes that rename fail, which is the right
+    outcome).
     """
     if path.is_dir():
         raise TransferError(
             f"export destination must be a file path, not a directory: {path}"
         )
-    fd, tmp_path = tempfile.mkstemp(dir=str(path.parent), suffix=".tmp")
-    try:
-        os.write(fd, content.encode("utf-8"))
-        os.close(fd)
-        fd = -1
-        replace_with_retry(tmp_path, str(path))
-        if sys.platform != "win32":
-            os.chmod(str(path), 0o600)
-    except BaseException:
-        if fd >= 0:
-            os.close(fd)
-        try:
-            os.unlink(tmp_path)
-        except OSError:
-            pass
-        raise
+    atomic_write_text(path, content, follow_symlinks=False)
 
 
 def _slim_config(config_obj: dict, label: str) -> dict:
@@ -204,8 +215,19 @@ def export_accounts(
     else:
         target_nums = sorted(accounts_map.keys(), key=int)
 
-    # Identify the live active account (live vault has fresher tokens than backup)
-    current_identity = switcher._get_current_account()
+    # The slot whose login is live is exported from the live store, which
+    # holds fresher tokens than its backup. Which slot that is, the login
+    # says (switcher._active_slot); the config only names an account. The
+    # live login and the live config are each read once, here, so a switch
+    # landing while the slots are read cannot put another account's login or
+    # config into this slot's entry.
+    live_config_text, current_identity = _read_live_config(switcher)
+    active_num: str | None = None
+    live_login = None
+    if current_identity is not None:
+        active_num, live_login = switcher._active_slot(
+            sequence_data, current_identity, cached=False
+        )
 
     accounts_payload: list[dict[str, Any]] = []
     for num in target_nums:
@@ -213,24 +235,26 @@ def export_accounts(
         email = record.get("email", "")
         org_uuid = record.get("organizationUuid", "") or ""
 
-        is_active = (
-            current_identity is not None
-            and current_identity[0] == email
-            and current_identity[1] == org_uuid
-        )
+        is_active = num == active_num
+        # The live config goes with the live login only while it names the
+        # same account. Relabelled by another host, it describes that host's
+        # account, and this slot's own config is the one in its backup.
+        live_config = is_active and current_identity == (email, org_uuid)
 
         if is_active:
-            creds_text = switcher._read_credentials()
+            creds_text = (
+                live_login.value if live_login is not None
+                else switcher._read_credentials()
+            )
             if not creds_text:
                 raise CredentialReadError(
                     f"failed to read live credentials for active account {email}"
                 )
-            config_path = switcher._get_claude_config_path()
-            if not config_path.exists():
-                raise ConfigError("Claude config file not found")
-            config_text = config_path.read_text(encoding="utf-8")
         else:
             creds_text = switcher._read_account_credentials(num, email)
+        if live_config:
+            config_text = live_config_text
+        else:
             config_text = switcher._read_account_config(num, email)
             if not creds_text or not config_text:
                 if explicit_account:
@@ -252,7 +276,7 @@ def export_accounts(
         if not full:
             config_obj = _slim_config(config_obj, f"config for {email}")
 
-        # API-key accounts store the credential as a raw ``sk-ant-api…`` string,
+        # API-key accounts store the credential as a raw ``sk-ant-…`` string,
         # not OAuth JSON — carry it verbatim (and tag the kind) so the JSON parse
         # below doesn't choke and import can restore it as-is.
         is_api_key = looks_like_api_key(creds_text)
@@ -332,15 +356,41 @@ def import_accounts(
             (auto-heal, issue #136).
 
     Raises:
-        TransferError: malformed file, version mismatch, encrypted payload.
+        TransferError: unreadable source, malformed file, version mismatch,
+            encrypted payload.
     """
     if source == "-":
-        text = sys.stdin.read()
+        try:
+            text = sys.stdin.read()
+        except UnicodeDecodeError as e:
+            # ``cswap --export - | gpg -c > backup.gpg`` is a documented
+            # recipe, so the bytes on stdin are quite possibly that backup
+            # piped straight back in without being decrypted first.
+            raise TransferError(
+                "piped input is not UTF-8 text — decrypt an encrypted backup "
+                "first (e.g. gpg -d backup.gpg | cswap --import -)"
+            ) from e
     else:
         in_path = Path(source).expanduser()
         if not in_path.exists():
             raise TransferError(f"import file not found: {in_path}")
-        text = in_path.read_text(encoding="utf-8")
+        # A directory satisfies exists(), and letting the read discover it
+        # raises IsADirectoryError on POSIX but PermissionError on Windows;
+        # checking up front gives one message on both, and mirrors the
+        # destination guard in ``_atomic_write_file``.
+        if in_path.is_dir():
+            raise TransferError(
+                f"import source must be a file path, not a directory: {in_path}"
+            )
+        try:
+            text = in_path.read_text(encoding="utf-8")
+        except UnicodeDecodeError as e:
+            raise TransferError(
+                f"{in_path} is not UTF-8 text — if it is an encrypted backup, "
+                "decrypt it first (e.g. gpg -d backup.gpg | cswap --import -)"
+            ) from e
+        except OSError as e:
+            raise TransferError(f"could not read {in_path}: {e}") from e
 
     try:
         envelope = json.loads(text)
@@ -392,7 +442,8 @@ def import_accounts(
         if is_api_key:
             if not (isinstance(creds_obj, str) and looks_like_api_key(creds_obj)):
                 raise TransferError(
-                    f"API-key credentials for {email} must be a raw sk-ant-api… string"
+                    f"API-key credentials for {email} must be a raw sk-ant-… key "
+                    "(not an OAuth token)"
                 )
             creds_text = creds_obj.strip()
         else:
@@ -440,7 +491,7 @@ def import_accounts(
         )
 
     # Pass 2: writes. Validation is complete; remaining failures (disk I/O,
-    # keyring) are environmental and don't reflect on the file's integrity.
+    # Keychain) are environmental and don't reflect on the file's integrity.
     switcher._setup_directories()
     switcher._init_sequence_file()
 
@@ -640,10 +691,11 @@ def import_accounts(
     # path instead.
     identity = switcher._get_current_account()
     if identity is not None and final is not None:
-        live_slot = switcher._find_account_slot(final, identity[0], identity[1])
+        live_slot = switcher._active_slot(final, identity)[0]
         if live_slot is not None and live_slot in written_slots:
+            live_email = final["accounts"][live_slot].get("email") or identity[0]
             _eprint(
-                f"Note: {identity[0]} is your current live login — activate the "
+                f"Note: {live_email} is your current live login — activate the "
                 f"imported credentials with: cswap --switch-to {live_slot} --force"
             )
 
