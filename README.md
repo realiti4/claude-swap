@@ -8,7 +8,8 @@ Multi-account switcher for Claude Code. Easily switch between multiple Claude ac
 > **This is a fork of [realiti4/claude-swap](https://github.com/realiti4/claude-swap)**,
 > kept in sync with upstream, with these additions:
 > - **Auto-continue** (`cswap resume`): sessions a usage limit stopped carry
->   on by themselves as soon as an account switch lands or the limit resets
+>   on by themselves as soon as an account switch lands or the limit resets.
+>   Google Antigravity conversations too, after a model quota resets (`cswap agy`)
 > - **Pre-warming**: start idle accounts' 5-hour windows early, including the
 >   active account (`autoswitch.preWarmReserves` / `autoswitch.preWarmActive`)
 > - **Desktop notifications** on account switches and when every account is
@@ -219,6 +220,12 @@ Needs Claude Code 2.1.234+ on Windows (2.1.224+ elsewhere). Tested on Windows
 with Claude Code 2.1.314; the terminal UI and macOS/Linux are not tested yet.
 How it works, settings and caveats: [docs/AUTO-CONTINUE.md](./docs/AUTO-CONTINUE.md).
 
+Google Antigravity (the VS Code extension) gets the same: `cswap agy install`
+adds a small Antigravity plugin, and a conversation a model quota stopped
+carries on once that quota resets. `cswap agy usage` shows the quota. Tested on
+Windows with extension 1.14.0; see
+[docs/AUTO-CONTINUE.md](./docs/AUTO-CONTINUE.md#google-antigravity).
+
 ### Run multiple accounts at the same time (session mode)
 
 Launch Claude Code as a specific account in the current terminal only — every other terminal and the VS Code extension stay on your default account, so two accounts can work in parallel.
@@ -288,6 +295,7 @@ If the refresh token itself has died (auto-switch quarantines and reports such a
 cswap run 2                     # Run an account in this terminal only (session mode)
 cswap auto                      # Auto-switch when nearing rate limits (see above)
 cswap resume install            # Auto-continue sessions a usage limit stopped (see above)
+cswap agy install               # Same for Google Antigravity conversations (see above)
 cswap config                    # Show or edit settings (see Configuration below)
 cswap list                      # Show all accounts with 5h/7d usage and reset times
 cswap list --token-status       # Add source-labelled OAuth token diagnostics

@@ -1608,6 +1608,11 @@ def main() -> None:
     if argv and argv[0] == "resume":
         _resume_command(argv[1:])
         return
+    if argv and argv[0] == "agy":
+        from claude_swap.antigravity_cli import agy_command
+
+        agy_command(argv[1:])
+        return
     if argv and argv[0] == "map":
         _map_command(argv[1:])
         return
@@ -1677,6 +1682,7 @@ Commands:
   %(prog)s move <a> <slot>            assign an account to a slot (swaps if taken)
   %(prog)s auto                       auto-switch when nearing rate limits
   %(prog)s resume [install|status]    auto-continue sessions a usage limit stopped
+  %(prog)s agy [usage|install]        Google Antigravity quota and auto-continue
   %(prog)s config [set KEY VALUE]     show or change settings (settings.json)
   %(prog)s unclaimed [--purge ID]     list or drop stashed credential entries
   %(prog)s export <path>              export accounts

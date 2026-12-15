@@ -288,6 +288,90 @@ Tested on Windows 11 with Claude Code 2.1.314:
 Not tested yet: the interactive terminal UI's limit dialog, macOS and Linux.
 The unit tests cover the policy, the loop guard and the waiter.
 
+---
+
+## Google Antigravity
+
+The same idea works for conversations in Google Antigravity's VS Code
+extension. When a model quota stops a conversation, it carries on by itself
+once that quota resets.
+
+```bash
+cswap agy install    # once: writes and enables a small Antigravity plugin
+cswap agy usage      # quota per model group: 5-hour and weekly windows
+cswap agy status     # conversations waiting, continued, or left alone
+```
+
+Open Antigravity windows load the plugin on their next turn, so you don't
+need to restart.
+
+**How it decides.** Antigravity retries short quota waits itself. It stops
+for good when the wait is longer than 30 seconds, or when the quota is a
+daily or billing cap. Those are the stops this handles:
+
+- The plugin's Stop hook answers a turn that ended normally at once and does
+  nothing else. When a turn ended on an error, it records the conversation
+  and starts a background waiter.
+- The waiter reads the quota with `agy usage`. If a bucket in the model's
+  group ("Gemini Models", or "Claude and GPT models") is spent, it sleeps
+  until that bucket resets, plus `resume.slackSeconds`. If the error wasn't
+  about a quota, it leaves the conversation alone (`not-a-limit`).
+- It then sends `[claude-swap auto-continue] ...` to the conversation
+  through the Antigravity window that hosts it, and checks the transcript to
+  confirm the message landed. Antigravity shows it as a system message, not
+  as something you typed. The agent reads it and carries on.
+- If you carry on yourself first, the waiter stands down (`moved-on`).
+
+```bash
+cswap agy now <id>       # continue a waiting conversation now (id or a prefix)
+cswap agy cancel --all   # don't continue any of them
+cswap agy uninstall      # remove the plugin (config.json is snapshotted first)
+cswap agy status --json  # machine-readable
+```
+
+**Settings.** `resume.enabled` (so `cswap resume off` pauses both Claude Code
+and Antigravity), `resume.slackSeconds`, `resume.maxConsecutive`,
+`resume.notify` and `resume.maxWaitHours` apply. `resume.onSwitch` and
+`resume.switchOnStop` don't: claude-swap doesn't switch Antigravity accounts.
+
+**Caveats.**
+
+- **The computer has to be awake at the reset.** Sleep and Modern Standby
+  suspend the waiter. It picks up again after the computer wakes. Signing
+  out or rebooting ends it; the next quota stop, or `cswap agy status`,
+  starts a new one that picks up where it left off.
+- **Keep the conversation's window open.** The message goes through the
+  window that hosts the conversation. A message sent through any other
+  window moves the conversation into it and stops its background tasks. If
+  that window is closed, the waiter waits for a window that has the
+  conversation's folder open.
+- **Antigravity CLI conversations** (`agy` in a terminal) have no window to
+  deliver through. `cswap agy status` shows them as `unsupported`.
+- **Logs** go to `claude-swap.log`, on lines starting with `antigravity:`.
+
+**What has been tested.** These ran on Windows 11 with the Antigravity
+extension 1.14.0 and `agy` 1.5.30:
+
+- The installed hook command ran under Antigravity's hook runner on every
+  turn checked (3 of 3), from the plugin directory. It answered normal stops
+  with `{}` in 0.16-0.82 s, and found the hosting window from its own
+  process ancestry.
+- Six error stops, in two batches of three at once, ran on throwaway
+  conversations. Each went hook, record, waiter, message through the hosting
+  window, confirmation in the transcript, and the agent's reply. The error
+  itself was synthetic: a test wrapper rewrote the hook's payload.
+- Three more error stops on the current code went through `cswap agy arm`
+  with real waiters, and all three were continued. One of those waiters was
+  killed mid-wait twice, and `cswap agy status` restarted it each time.
+- One real quota stop in a live conversation (`HTTP 429 Individual quota
+  reached ... Resets in 48m6s`). It was recorded against "Gemini Models" with
+  a reset time within 30 seconds of the error's. The computer slept through
+  the reset. When the turn was re-run by hand, the waiter stood down
+  (`moved-on`).
+
+Not tested yet: a delivery after a real quota reset, reopening a closed
+window, and macOS and Linux.
+
 **Internals:** [HOW-IT-WORKS.md](./HOW-IT-WORKS.md) is the maintainer guide.
 It covers the design, the files on disk, the states, the Claude Code
 behaviours this depends on, how to re-run each live check, and

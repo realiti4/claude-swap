@@ -32,6 +32,9 @@ do I use it", see [AUTO-CONTINUE.md](./AUTO-CONTINUE.md),
 | `hooks.py` | Installs and removes claude-swap's `StopFailure` hook in Claude Code's `settings.json`. |
 | `resume.py` | The auto-continue engine: `arm` (hook handler), the readiness policy, the waiter. |
 | `resume_cli.py` | `cswap resume install / uninstall / status / now` output and one-shot actions. |
+| `antigravity.py` | Google Antigravity primitives: `agy usage` quota buckets, its windows (hubs), process ancestry, the transcript reader, `agentapi send-message`. |
+| `antigravity_resume.py` | Antigravity auto-continue: `arm` (the Stop hook's handler), the readiness policy, the waiter, and the plugin it installs (§4.13). |
+| `antigravity_cli.py` | `cswap agy usage / status / install / uninstall / now / cancel`. |
 | `cli.py` | Argument parsing and dispatch for every command. |
 | `notifications.py` | Desktop notifications (Windows toast, macOS banner, Linux notify-send). |
 | `tui/` | The `cswap` / `cswap watch` dashboard. |
@@ -60,6 +63,9 @@ The **backup dir** is `~/.claude-swap-backup` on Windows and macOS, and
 | `resume/<session-id>.force` | `cswap resume now` | Tells that session's waiter to go now. |
 | `resume/.records.lock` | `arm`, waiter | Serializes read-modify-writes of records. |
 | `resume/snapshots/claude-settings.<timestamp>.json` | `resume install/uninstall` | A copy of Claude Code's `settings.json` taken before each change. |
+| `antigravity/usage.json` | anything reading Antigravity quota | The last `agy usage` answer, reused for 60 s; `.usage.lock` serializes fetches. |
+| `antigravity/resume/<conversation-id>.json` | Antigravity `arm`, waiter, `agy now/cancel` | The Antigravity resume record (§4.13). `.waiter.lock`, `.force` and `.records.lock` play the same roles as under `resume/`. |
+| `antigravity/snapshots/config.<timestamp>.json` | `agy install/uninstall` | A copy of `~/.gemini/config/config.json` taken before each change. |
 
 These belong to Claude Code. claude-swap reads them and touches only the
 hook entry:
@@ -72,6 +78,17 @@ hook entry:
 | `~/.claude/projects/<project>/<session-id>.jsonl` | Session transcript: limit stops, prompts, delivered messages. |
 | `~/.claude.json` | `oauthAccount`: which account the live login is. |
 | `~/.claude/.credentials.json` | The live OAuth credential (Windows/Linux). |
+
+These belong to Google Antigravity. claude-swap writes only its own plugin
+directory and that plugin's entry in `config.json`:
+
+| Path | Used for |
+|---|---|
+| `~/.gemini/config/plugins/claude-swap/` | Our plugin: `plugin.json`, `hooks.json`, `hooks/stop.py`. |
+| `~/.gemini/config/config.json` | `plugins.claude-swap.enabled` (only our key is added or removed). |
+| `~/.gemini/antigravity/daemon/hub_<port>.json` | One per window's `agy --hub`: `pid`, `httpPort`, `csrfToken`. Files outlive their windows. |
+| `~/.gemini/antigravity/brain/<id>/.system_generated/logs/transcript*.jsonl` | Conversation steps: the stop, user turns, the delivered message. |
+| `~/.gemini/bin/agy` | The CLI: `agy usage --json`, `agy agentapi send-message`. |
 
 ---
 
@@ -649,6 +666,105 @@ Not detectable and therefore not modelled:
 | Need details | `grep "auto-continue" <backup dir>/claude-swap.log` |
 | Undo everything | `cswap resume uninstall`. To restore Claude Code's settings exactly, copy the newest file from `resume/snapshots/` back. |
 
+### 4.13 Google Antigravity
+
+The same arm → wait → deliver shape, on a different host. The user-facing
+side is in [AUTO-CONTINUE.md](./AUTO-CONTINUE.md#google-antigravity). Measured
+on Windows 11 with the extension 1.14.0 and `agy` 1.5.30 (2026-12-15).
+
+**Antigravity behaviours this relies on**
+
+- **Hooks.** A plugin's `hooks.json` declares hooks; a plugin is enabled by
+  `plugins.<name>.enabled` in `~/.gemini/config/config.json`, and open
+  windows load it on their next turn. `agy plugin install` failed on Windows
+  ("Access is denied" on a rename), so `cswap agy install` writes the
+  directory itself. Hooks run synchronously, inside the agent loop, through
+  `cmd /c` with the plugin directory as cwd, and must answer protojson
+  (`{}` is valid).
+- **The Stop payload** carries `conversationId`, `terminationReason`
+  (`NO_TOOL_CALL`, `ERROR`, ...), `error`, `modelName`, `transcriptPath` and
+  `workspacePaths`. Its environment has no window address or token, so the
+  hosting window is found by walking up the hook's process ancestry to an
+  `agy --hub` pid (depth 3 here).
+- **Quota stops.** A real one ended with `terminationReason: ERROR` and
+  `error` "transport error (ResourceExhausted, HTTP 429): Individual quota
+  reached ... Resets in 48m6s". `agy usage --json` reported the matching
+  bucket spent, with a reset time within 30 s of the error's. `agy`'s own
+  strings say it stops instead of retrying "when the delay is longer than
+  30 seconds or the quota is a daily or billing cap".
+- **Delivery.** `agy agentapi send-message <id> <text>`, with
+  `ANTIGRAVITY_LS_ADDRESS=127.0.0.1:<httpPort>` and
+  `ANTIGRAVITY_CSRF_TOKEN=<csrfToken>` from the window's `hub_<port>.json`,
+  adds a `SYSTEM_MESSAGE` step, and an idle conversation runs a new turn on
+  it. `--as-user` is refused outside Antigravity's own sidecars. Sending
+  through a window that doesn't host the conversation moves it there and
+  stops its background tasks ("server restart"), so `choose_hub` returns
+  None rather than guess.
+- **Windows are live only if their port answers.** A closed window's
+  `hub_<port>.json` stays on disk, and its pid stayed openable while another
+  process held a handle to it. `live_hubs` requires the pid *and* a connect
+  to `httpPort`. A running hub accepts in under 60 ms. Windows takes about a
+  second to refuse a closed loopback port, so only pids that look alive are
+  probed. `arm` skips the probe, since the hook's own hub is its ancestor.
+
+**Readiness (`evaluate`).** If a bucket in the model's group is spent, the
+waiter waits until the latest reset among the spent buckets, plus
+`resume.slackSeconds`. If no bucket is spent and the error doesn't look like
+a quota error, the state is `not-a-limit`. If it does look like one, the
+waiter waits 120 s and checks again. After the wait, a fresh reading with
+nothing spent means ready. Moved-on means a `USER_INPUT`, or a finished
+`PLANNER_RESPONSE`, after the stop step. Delivery is confirmed by our marker
+showing up as a `SYSTEM_MESSAGE` after the last step before sending, within
+90 s.
+
+**The waiter's own rules.**
+
+- It re-reads the `resume` settings every round, so `cswap resume off`
+  holds a waiter that is already waiting. `arm` starts a waiter even while
+  paused.
+- Past `resume.maxWaitHours` after the stop (8 days with no cap set) it
+  stops waiting (`timed-out`), whatever the reason. That includes `agy usage`
+  failing every time, for example when signed out.
+- It records the send (`lastResumeAt`) before it confirms. A stop that
+  arrives then, typically the continue running straight into the quota,
+  counts toward `resume.maxConsecutive`. When the waiter finishes and finds
+  a newer stop waiting, it takes that stop over instead of exiting.
+- A record with `lastResumeAt` whose message is already in the transcript
+  is marked `resumed` without sending again.
+- `reconcile_orphans` runs in `arm` and in `cswap agy status`. It finishes a
+  `waiting` record whose waiter died as `moved-on` if the conversation went
+  on, and otherwise starts a new waiter.
+- `antigravity/.usage.lock` is held across the `agy usage` call on purpose.
+  Waiters that wake at the same reset then make one call between them.
+  Only Antigravity waiters and `cswap agy usage` take this lock, so the
+  "no network under a lock" rule in architecture.md, which is about the
+  account locks, is not at stake.
+
+**Hook cost.** `hooks/stop.py` is stdlib-only and answers normal stops
+without starting claude-swap. For an `ERROR` stop it runs `cswap agy arm`,
+which takes about 50 ms itself. The interpreter and package start-up take
+the rest: 1-4 s measured, the high end with three stops at once.
+
+**How to re-check live.** Point the plugin's `hooks.json` command at a
+wrapper that, for one chosen throwaway conversation, rewrites
+`terminationReason` to `ERROR` and `error` to a quota message before it
+pipes the payload into the real `hooks/stop.py`. Send that conversation a
+message through its hub (`agy agentapi send-message`). Expect `cswap agy
+status` to show `waiting`, then `resumed` about 4 minutes later, and the
+agent to reply. Run `cswap agy install` afterwards to restore the hook
+command. Delete the throwaway conversations with
+`agy --app_data_dir=antigravity conversations clean <id>`. Without that flag
+it searches the CLI's data directory and answers "not found". It also leaves
+`brain/<id>/` behind.
+
+| Symptom | Check |
+|---|---|
+| A quota stop and no row in `cswap agy status` | `Plugin: installed, enabled`? Is the Python in the hook command still installed? `cswap agy install` re-pins it. |
+| `unsupported` | The conversation is from the Antigravity CLI: there's no window to deliver through. |
+| `waiting for an Antigravity window ...` | The hosting window is closed. Open the conversation's folder in Antigravity. |
+| `undelivered` | `agy agentapi send-message` failed, or the marker never showed up in the transcript. The detail names which. |
+| Need details | `grep "antigravity:" <backup dir>/claude-swap.log` |
+
 ---
 
 ## 5. Windows deployment notes (this machine)
@@ -719,8 +835,8 @@ After a sync, `cswap --version` still shows the old version and suggests
 editable install with upstream's PyPI release, which has no auto-continue.
 
 **Keep the fork small.** The fork's own code is the files listed under
-`[tool.ruff] include` in `pyproject.toml` (auto-continue, notifications, their
-tests), plus small, well-marked insertions in upstream files:
+`[tool.ruff] include` in `pyproject.toml` (auto-continue for Claude Code and
+Antigravity, notifications, their tests), plus small, well-marked insertions in upstream files:
 
 | Upstream file | Fork insertion |
 |---|---|
@@ -730,7 +846,7 @@ tests), plus small, well-marked insertions in upstream files:
 | `switcher.py` | `read_live_credentials`, `cached_usage_entry`, `account_number_for_identity` |
 | `process_detection.py` | `messaging_socket_path`, `name`, `proc_start` on `ClaudeSession` |
 | `transfer.py` | plaintext-export warning |
-| `cli.py` | `auto --notify`, `config apply-preset`, the `resume` group, `add --count` |
+| `cli.py` | `auto --notify`, `config apply-preset`, the `resume` group, `add --count`, the `agy` dispatch in `main()` and its help line |
 
 **Never reformat upstream files.** Upstream doesn't run ruff. The fork's lint
 (CI `lint` job) covers only fork-owned files. Reformatting upstream code was

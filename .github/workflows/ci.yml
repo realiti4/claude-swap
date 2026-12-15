@@ -30,7 +30,7 @@ jobs:
         run: uv run ruff format --check .
 
       - name: mypy (fork-owned modules)
-        run: uv run mypy src/claude_swap/hooks.py src/claude_swap/inbox.py src/claude_swap/notifications.py src/claude_swap/resume.py src/claude_swap/resume_cli.py src/claude_swap/transcript.py
+        run: uv run mypy src/claude_swap/antigravity.py src/claude_swap/antigravity_cli.py src/claude_swap/antigravity_resume.py src/claude_swap/hooks.py src/claude_swap/inbox.py src/claude_swap/notifications.py src/claude_swap/resume.py src/claude_swap/resume_cli.py src/claude_swap/transcript.py
 
   test:
     runs-on: ubuntu-latest
