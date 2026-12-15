@@ -43,7 +43,7 @@ import sys
 import time
 from dataclasses import dataclass, field
 from datetime import datetime
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 from claude_swap.locking import FileLock
 from claude_swap.process_detection import is_pid_alive
@@ -96,7 +96,8 @@ def app_dir_of(transcript_path: str | None) -> str:
     """The data dir name (``antigravity``, ``antigravity-cli``, ...) a
     transcript lives under: ``~/.gemini/<app>/brain/<id>/...``."""
     if transcript_path:
-        parts = Path(transcript_path).parts
+        # Splits on both separators, so the answer doesn't depend on this machine's.
+        parts = PureWindowsPath(transcript_path).parts
         for i, part in enumerate(parts):
             if part == "brain" and i > 0:
                 return parts[i - 1]

@@ -237,9 +237,18 @@ def test_choose_hub_prefers_the_hooks_hub_then_the_workspace():
     assert pick(None, []) is None
 
 
-def test_app_dir_comes_from_the_transcript_path():
-    p = "C:\\Users\\u\\.gemini\\antigravity-cli\\brain\\abc\\.system_generated\\logs\\t.jsonl"
-    assert agy.app_dir_of(p) == "antigravity-cli"
+@pytest.mark.parametrize(
+    "path",
+    [
+        "C:\\Users\\u\\.gemini\\antigravity-cli\\brain\\abc\\.system_generated\\logs\\t.jsonl",
+        "/home/u/.gemini/antigravity-cli/brain/abc/.system_generated/logs/t.jsonl",
+    ],
+)
+def test_app_dir_comes_from_the_transcript_path(path):
+    assert agy.app_dir_of(path) == "antigravity-cli"
+
+
+def test_app_dir_defaults_without_a_transcript_path():
     assert agy.app_dir_of(None) == "antigravity"
 
 
