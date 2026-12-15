@@ -847,6 +847,7 @@ Antigravity, notifications, their tests), plus small, well-marked insertions in 
 | `process_detection.py` | `messaging_socket_path`, `name`, `proc_start` on `ClaudeSession` |
 | `transfer.py` | plaintext-export warning |
 | `cli.py` | `auto --notify`, `config apply-preset`, the `resume` group, `add --count`, the `agy` dispatch in `main()` and its help line |
+| `tests/test_locking.py` | `CHILD_WAIT_S`, `_start_holder`; `_hold_lock_process` holds the lock until released instead of for a fixed time, and both concurrency tests assert the holder took it. Also suitable to send upstream as a fix |
 
 **Never reformat upstream files.** Upstream doesn't run ruff. The fork's lint
 (CI `lint` job) covers only fork-owned files. Reformatting upstream code was
