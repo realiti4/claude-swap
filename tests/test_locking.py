@@ -110,7 +110,10 @@ def _hold_lock_process(lock_path: str, ready_event, release_event, done_event):
 
 
 def _start_holder(lock_path: Path):
-    """Start a process holding ``lock_path``; its process and events."""
+    """Start a process that holds ``lock_path``.
+
+    Returns ``(process, ready_event, release_event, done_event)``.
+    """
     ready_event = multiprocessing.Event()
     release_event = multiprocessing.Event()
     done_event = multiprocessing.Event()
@@ -150,8 +153,11 @@ class TestFileLockConcurrency:
             assert ready_event.wait(timeout=CHILD_WAIT_S), "the holder never took the lock"
         finally:
             release_event.set()
-        assert done_event.wait(timeout=CHILD_WAIT_S)
-        p.join(timeout=CHILD_WAIT_S)
+            p.join(timeout=CHILD_WAIT_S)
+            if p.is_alive():
+                p.terminate()
+        assert done_event.is_set()
+        assert p.exitcode == 0
 
         # Now we should be able to acquire
         lock = FileLock(lock_path)
