@@ -6301,8 +6301,15 @@ class ClaudeAccountSwitcher:
                                 ),
                             )
                         if result.error is not None:
-                            # Transient (network) failure: backoff via store.
-                            return FetchRecord(error="refresh-failed")
+                            # Transient failure: backoff via store. A network
+                            # failure keeps its kind so callers can tell it
+                            # from a dead token.
+                            return FetchRecord(
+                                error=(
+                                    "network" if result.offline
+                                    else "refresh-failed"
+                                )
+                            )
                         working = result.credentials
                         posted = True
                         # Our own POST produced this lineage — self-attributed,
