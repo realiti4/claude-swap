@@ -76,6 +76,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import shutil
 import stat
 import subprocess
@@ -86,6 +87,7 @@ from pathlib import Path
 from claude_swap import oauth
 from claude_swap.exceptions import SignInError
 from claude_swap.locking import FileLock
+from claude_swap.models import Platform
 from claude_swap.session import (
     AUTH_OVERRIDE_ENV_VARS,
     delete_macos_keychain_entry,
@@ -195,11 +197,10 @@ def run(
         raise SignInError(
             "'claude' was not found on PATH. Install Claude Code first."
         )
-    lock = FileLock(backup_dir / ".signin.lock")
+    lock_path = backup_dir / ".signin.lock"
+    lock = FileLock(lock_path)
     if not lock.acquire(timeout=0):
-        raise SignInError(
-            "Another cswap login is in progress. Finish or cancel it first."
-        )
+        raise SignInError(_in_progress_message(lock_path))
     scratch = scratch_dir(backup_dir)
     try:
         if not _remove_scratch(scratch):
@@ -233,6 +234,29 @@ def run(
     finally:
         _remove_scratch(scratch)
         lock.release()
+
+
+def _in_progress_message(lock_path: Path) -> str:
+    """Where the sign-in that holds the lock can be finished or cancelled.
+
+    The lock is released when the process holding it ends, so a held lock is
+    a ``cswap login`` still waiting for its code in some terminal: on macOS
+    the menu bar's sign-in item opens one, and the TUI's runs in its own.
+    Ctrl+C there stops cswap and Claude Code's sign-in together. ``lsof``
+    names the process that has the lock file open; Windows has no
+    equivalent to point to.
+    """
+    platform = Platform.detect()
+    where = "the terminal it runs in"
+    if platform == Platform.MACOS:
+        where += " (one started from the menu bar runs in the window it opened)"
+    message = (
+        f"Another cswap login is in progress. Finish it, or press Ctrl+C in "
+        f"{where}."
+    )
+    if platform != Platform.WINDOWS:
+        message += f" To find it: lsof {shlex.quote(str(lock_path))}"
+    return message
 
 
 def _read_sign_in(scratch: Path) -> SignIn:
