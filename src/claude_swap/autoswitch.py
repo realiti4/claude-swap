@@ -776,6 +776,9 @@ class AutoSwitchEngine:
         # from the TUI should show a fresh decision now, not next interval).
         self._wake = threading.Event()
         self._unhealthy_ticks = 0
+        # Set once the network cause of an expired active token is logged;
+        # cleared when the outage ends so the next one is logged again.
+        self._network_outage_logged = False
         self._health_account: str | None = None
         # Both set per tick: a known-reset sleep target, and whether a BLOCKED
         # outcome is static enough (truly exhausted / no candidates) to wait
@@ -1293,6 +1296,7 @@ class AutoSwitchEngine:
         elif active_headroom is not None:
             self._unhealthy_ticks = 0
             self._idle_hold_since = None
+            self._network_outage_logged = False
             if below:
                 if settings.strategy != "consume-first" and not priority_mode:
                     self._emit(
@@ -1327,6 +1331,30 @@ class AutoSwitchEngine:
                 now = self.clock()
                 if self._idle_hold_since is None:
                     self._idle_hold_since = now
+                # The grace is anchored to the last network failure's
+                # backoff_until: a failure record alone writes it (a deferred
+                # pass leaves it), so repeated failures push the anchor and
+                # deferred passes cannot stretch the window.
+                if (
+                    active_entry is not None
+                    and active_entry.last_error == "network"
+                    and active_entry.backoff_until is not None
+                ):
+                    self._idle_hold_since = max(
+                        self._idle_hold_since,
+                        min(now, active_entry.backoff_until),
+                    )
+                    network = now - self._idle_hold_since <= IDLE_HOLD_MAX_S
+                else:
+                    network = False
+                if network and not self._network_outage_logged:
+                    self._network_outage_logged = True
+                    _logger.info(
+                        "Active token expired and the refresh could not "
+                        "reach the network; holding until it returns"
+                    )
+                elif not network:
+                    self._network_outage_logged = False
                 if now - self._idle_hold_since <= IDLE_HOLD_MAX_S:
                     self._unhealthy_ticks = 0
                     self._idle_hold_slow = True
@@ -1334,8 +1362,11 @@ class AutoSwitchEngine:
                         NoSwitchEvent(
                             reason="active-idle",
                             detail=(
-                                "token expired while Claude Code is idle; "
-                                "resumes on next use"
+                                "token expired and the refresh cannot reach "
+                                "the network; resumes when it returns"
+                                if network
+                                else "token expired while Claude Code is "
+                                "idle; resumes on next use"
                             ),
                         )
                     )
