@@ -25,12 +25,13 @@ import shlex
 import sys
 import threading
 import time
-from dataclasses import asdict, dataclass, fields
+from dataclasses import asdict, dataclass, fields, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import ClassVar
 
 from claude_swap import launch_agent, oauth, pace
+from claude_swap.codex_usage import read_codex_usage
 from claude_swap.exceptions import ClaudeSwitchError, CredentialReadError
 from claude_swap.fsutil import atomic_write_text
 from claude_swap.printer import warning
@@ -787,6 +788,32 @@ def account_cards(accounts: list, threshold: int, now: float | None = None) -> l
     return cards
 
 
+# ---- Codex (read-only: one login, nothing to switch to) ------------------------
+
+def codex_row(usage: dict | None) -> tuple | None:
+    """Codex's usage as an ``_adapt_snapshot`` row, so the account helpers draw it."""
+    if not isinstance(usage, dict):
+        return None
+    return (None, "codex", False, usage, usage, "Codex", False, usage.get("observed_at"), None, False)
+
+
+def codex_card(usage: dict | None, threshold: int, now: float | None = None) -> AccountCard | None:
+    """The Codex card: its plan windows as bars, its credit balance beside the name."""
+    row = codex_row(usage)
+    if row is None:
+        return None
+    card = account_cards([row], threshold, now)[0]
+    credits = usage.get("credits")
+    return replace(card, email=f"{credits:,.0f} credits" if isinstance(credits, float) else None)
+
+
+def codex_label(usage: dict | None, now: float | None = None) -> str | None:
+    """The Codex text row: ``Codex  7d 89% (5d 3h)``."""
+    if not isinstance(usage, dict):
+        return None
+    return f"Codex  {usage_summary(usage, now, usage.get('observed_at'))}"
+
+
 CARD_WIDTH = 260.0
 _CARD_MARGIN_X, _CARD_MARGIN_Y, _CARD_PAD = 6.0, 3.0, 10.0
 _CARD_HEADER_H, _CARD_NOTE_H, _CARD_WINDOW_H = 24.0, 16.0, 44.0
@@ -1284,6 +1311,11 @@ def run(switcher) -> int:
                     self.switcher._logger.debug("menubar snapshot failed", exc_info=True)
                     return
                 self._log_usage(snap)
+                try:
+                    snap["codex"] = read_codex_usage()
+                except Exception:
+                    self.switcher._logger.debug("menubar codex usage failed", exc_info=True)
+                    snap["codex"] = self.snapshot.get("codex")
                 self.snapshot = snap
                 self._snapshot_at = time.time()
                 self._dirty = True  # picked up by on_sync_tick on the main thread
@@ -1490,7 +1522,8 @@ def run(switcher) -> int:
             item = getattr(getattr(self, "_nsapp", None), "nsstatusitem", None)
             button = item.button() if item is not None else None
             if self.settings.title_style == "all":
-                cells = title_cells(self.snapshot["accounts"])
+                codex = codex_row(self.snapshot.get("codex"))
+                cells = title_cells(self.snapshot["accounts"] + ([codex] if codex else []))
                 text = format_all_title(cells)
                 image = None
                 if button is not None and cells:
@@ -1571,6 +1604,14 @@ def run(switcher) -> int:
                 account_items.append(item)
             if not account_items:
                 account_items.append(rumps.MenuItem("No managed accounts", callback=None))
+            codex = self.snapshot.get("codex")
+            if codex_label(codex):
+                codex_item = rumps.MenuItem(codex_label(codex), callback=None)
+                if cards is not None:
+                    self._set_card_view(
+                        codex_item, codex_card(codex, threshold or int(AutoSwitchSettings().threshold))
+                    )
+                account_items.append(codex_item)
 
             health_item = rumps.MenuItem(
                 health, callback=self.on_restart_engine if attention else None
