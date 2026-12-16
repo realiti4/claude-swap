@@ -15839,6 +15839,19 @@ class TestDisabledActiveReviewFindings:
         })
         assert harness.engine._network_outage_logged is False
 
+    def test_a_readable_weekly_capped_active_clears_the_network_line_flag(
+        self, harness
+    ):
+        """The weekly-capped arm outranks the readable-headroom arm that
+        clears `_network_outage_logged`, so it must clear it too."""
+        harness.engine._network_outage_logged = True
+        harness.switcher.set_account_weekly_cap("1", 50)
+        harness.tick_with_usage({
+            "1": {"five_hour": {"pct": 10.0}, "seven_day": {"pct": 60.0}},
+            "2": _usage(40), "3": _usage(10),
+        })
+        assert harness.engine._network_outage_logged is False
+
     def test_the_trigger_string_itself_is_pinned(self, harness):
         """Renaming the trigger to "at-limit" passed all 2248 tests.
 

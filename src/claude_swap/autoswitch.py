@@ -2826,6 +2826,8 @@ class AutoSwitchEngine:
             # cooldown and freshness sets, so it leaves now.
             self._unhealthy_ticks = 0
             self._idle_hold_since = None
+            if active_headroom is not None:
+                self._network_outage_logged = False
             trigger = "weekly-capped"
         elif (active_headroom is None or below) and _active_reading_blind(
             active_entry, self.clock()
