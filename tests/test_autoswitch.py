@@ -1613,8 +1613,8 @@ class TestAtLimitWallMarkOverridesTheActiveReading:
     def test_a_straggler_429_across_a_roll_does_not_strand_the_active_account(
         self, temp_home
     ):
-        """One host, an earlier date: the pin relayed a 429 on active slot 8 at
-        a time just before its stored 5h reset, 0.6 s after it. The mark ran the 5h
+        """One host: the pin relayed a 429 on active slot 8 that arrived 0.6 s
+        after its stored 5h reset (a straggler past the roll). The mark ran the 5h
         fallback, outlived the roll by hours, and the next tick moved to
         7 (7d full) and declared "all accounts exhausted" while 8 read 6%.
         Driven through the real `mark_at_limit` and store, then the engine's
@@ -2724,8 +2724,8 @@ class TestAdaptiveScheduler:
         Measured, the trim never salvaged the trust — the row is unknown at
         release either way (see
         `test_a_429_wait_is_the_deadline_plus_the_margin`) — while landing on
-        the deadline re-blocks 20 of 35 times for a fresh hour (re-measured
-        a past measurement; of 35, not 38 raw gaps — 3 are negative, not a uniform
+        the deadline re-blocks 20 of 35 times for a fresh hour (of 35,
+        not 38 raw gaps — 3 are negative, not a uniform
         mechanism (per-gap detail in the RETRY_AFTER_MARGIN_S comment),
         excluded from both numerator and denominator).
 
@@ -2779,7 +2779,7 @@ class TestAdaptiveScheduler:
         Seven requests inside one block, against a ~28-30/hour budget SHARED
         by every machine on the account, and the last retry lands at
         deadline+300s — inside the +2..887s band `RETRY_AFTER_MARGIN_S` exists
-        to clear (re-measured). Upstream spends two.
+        to clear. Upstream spends two.
 
         Every retry from #2 on is also un-pollable AND unknown, the exact state
         the clip was added to prevent: `record()` writes `lastGood`/`fetchedAt`
@@ -2807,7 +2807,7 @@ class TestAdaptiveScheduler:
         while h.clock.now - t0 < block_s and requests < 40:
             requests += 1
             # Retry-After counts down to a FIXED deadline: 40 of 41 measured
-            # blocks opened at exactly 3600 (re-measured) and every
+            # blocks opened at exactly 3600 and every
             # machine in an episode reported the same one.
             remaining = block_s - (h.clock.now - t0)
             st.record(
@@ -2835,7 +2835,7 @@ class TestAdaptiveScheduler:
         # exactly ON `RETRY_AFTER_FLOOR_CAP_S`, so the loop above passes
         # identically whether the PARK BOUND is applied or not — confirmed by
         # mutation (removing the PARK BOUND entirely still leaves this test
-        # green; re-measured: 9 tests in the full suite die
+        # green; 9 tests in the full suite die
         # without it, INCLUDING this test's own second assertion below — so
         # "and this was not that test" no longer holds; the loop above is
         # still one of the 9 that stays green without the bound, which is
@@ -2860,8 +2860,8 @@ class TestAdaptiveScheduler:
         avoid landing inside a window sized by the very margin under test.
 
         RETRY_AFTER_MARGIN_S is 900 because 20 of 35 measured lapses
-        re-blocked at +2s..+887s past their own deadline (re-measured
-        a past measurement; "of 35" not "of 38": 3 of the 38 raw gaps are negative
+        re-blocked at +2s..+887s past their own deadline ("of 35" not
+        "of 38": 3 of the 38 raw gaps are negative
         — not a uniform mechanism (per-gap detail in the
         RETRY_AFTER_MARGIN_S comment) — excluded from both numerator and
         denominator), each earning a fresh hour. So `(deadline, deadline +
@@ -2929,7 +2929,7 @@ class TestAdaptiveScheduler:
         `test_shortening_a_429_wait_cannot_move_when_the_row_goes_unknown` —
         and clipping to it only drops later waits onto (or short of) the
         server's deadline, which is the 21-of-36 re-block band this PR exists
-        to clear (re-measured 2026-08-03).
+        to clear.
 
         So the invariant is a constant again. The five-hour window here resets
         at +16000 and the ceiling would bind at +7200, both well inside the
@@ -7549,10 +7549,10 @@ class TestAllAboveHeadroomDoesNotFlap:
     point back within a poll or two. Measured live, four switches
     in 35 minutes, each buying one point and each costing a credential rewrite:
 
-        17:28  acct 1 (5% left) -> acct 2 (6%)
-        17:49  acct 2 (4% left) -> acct 1 (5%)
-        17:54  acct 1           -> acct 2
-        18:03  acct 2 (2% left) -> acct 1 (3%)
+        +0 min   acct 1 (5% left) -> acct 2 (6%)
+        +21 min  acct 2 (4% left) -> acct 1 (5%)
+        +26 min  acct 1           -> acct 2
+        +35 min  acct 2 (2% left) -> acct 1 (3%)
 
     The ordinary path uses ``hysteresis_pct`` (10 points), but that is
     unmeetable here by construction — everything is within a few points of its
@@ -15005,7 +15005,7 @@ class TestMessageErrorBurstMatchesTheExactRoute:
         assert server_errors == 5
 
 
-class TestT1313SettleWiring:
+class TestSettleWiring:
     """`_settle_login_restore` wired into the engine:
     a login for a different managed slot (N=2) than the roster's active
     account (A=1) must hold the tick at NO_ACTION -- and, once N's own
@@ -15204,13 +15204,13 @@ class TestT1313SettleWiring:
     def test_tick_write_suppressed_for_a_dry_run_engine(
         self, temp_home: Path,
     ):
-        """(correctness-pass item 4) A dry-run engine (a demoted one forces
+        """A dry-run engine (a demoted one forces
         `dry_run` True the same way) must never let its own settle calls
         write the live store, even for a fully valid, past-floor candidate
         -- it stays pending on disk for the live engine or a manual
         collect instead, and the suppressed WAITING (past the settle
         floor) must not arm the 1s recheck margin or spin `_next_delay` at
-        it (correctness-pass item 4's own WAITING) -- nothing would clear
+        it (that WAITING) -- nothing would clear
         it sooner, so arming it would spin every tick instead of the
         ordinary cadence for no gain."""
         h = EngineHarness(temp_home)
@@ -15321,7 +15321,7 @@ class TestT1313SettleWiring:
     def test_next_delay_rechecks_after_the_polls_own_collect_queues_a_settle(
         self, temp_home: Path, monkeypatch,
     ):
-        """(correctness-pass item 5) `_next_delay` checks `_settle_wait_until`
+        """`_next_delay` checks `_settle_wait_until`
         BEFORE calling `_respect_poll_plan` -- but `_respect_poll_plan`'s own
         collect (`usage_entries_by_account`, whose `_collect_usage_entries`
         runs `_resync_rotated_backup`'s no-drift adopt) can itself make a
@@ -15370,7 +15370,7 @@ class TestT1313SettleWiring:
     def test_next_delay_never_writes_once_stopped(
         self, temp_home: Path,
     ):
-        """(correctness-pass item 5's own recheck) `run_loop` calls
+        """`run_loop` calls
         `_next_delay` on the tick's own thread AFTER `tick()` has returned
         -- `stop()` (a successor's SIGTERM, or the TUI's toggle) can land
         in that gap and already have handed LIVE away by the time this
@@ -15390,7 +15390,7 @@ class TestT1313SettleWiring:
     def test_next_delay_recheck_swallows_a_raise(
         self, temp_home: Path,
     ):
-        """(correctness-pass item 5's own guard) The item 5 recheck
+        """The recheck
         calls `_settle_or_arm_wait` outside any try -- its settle's own
         pre-try reads (`_get_sequence_data()` on a torn `sequence.json`)
         can raise, and unguarded that would escape `_next_delay` into
@@ -15472,7 +15472,7 @@ class TestARefusedAccountIsBarredFromTheEnginesPick:
 
 
 class TestCacheAwareRules:
-    """the cache-aware strategy's pure rules. The pin calls them
+    """The cache-aware strategy's pure rules. The pin calls them
     in-process; the engine's own switching never reads the toggle."""
 
     DUE = dict(idle_s=3300, pings_since_request=0, ttl_s=3600,

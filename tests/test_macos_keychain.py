@@ -292,7 +292,7 @@ def test_keychain_account_name_no_user_env_avoids_legacy_default(monkeypatch):
 
 
 def test_item_modified_at_parses_a_captured_attribute_block():
-    """parsed against a REALISTIC captured
+    """Parsed against a REALISTIC captured
     ``security find-generic-password`` attribute block (no ``-w``), not a
     hand-built string that happens to satisfy the regex."""
     stdout = (

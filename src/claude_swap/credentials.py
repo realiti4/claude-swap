@@ -895,8 +895,8 @@ class CredentialStore:
         ``security``). ``refreshTokenExpiresAt`` is NOT this arm's test:
         the server re-mints it per-account from that account's own token
         TTL, so it is not ordered across two DIFFERENT logins (measured: a
-        one login carried an earlier stamp than one made at
-        a later one). File wins only when its mtime (floored to seconds) is
+        later login carried an earlier stamp than one made 91 s
+        before it). File wins only when its mtime (floored to seconds) is
         strictly later than ``kc_mdat``; ``kc_mdat is None`` is no evidence,
         so the Keychain keeps it, same as an unreadable file.
 
@@ -1736,8 +1736,8 @@ class CredentialStore:
     ) -> None:
         """One INFO line per (fingerprint, outcome) for every login the
         collect/resync/adopt path sees, whatever the outcome (the owner's
-        order: one login was reasoned about correctly at every
-        step and never once wrote down, so nothing outside a debugger could
+        order: the chain reasoned about a login correctly at every
+        step and never once wrote it down, so nothing outside a debugger could
         see why it was masked).
 
         Lives on the store (not the switcher) so this stash path -- a leaf
@@ -2559,7 +2559,7 @@ class CredentialStore:
             self._host._logger.warning(f"Could not read backup for retention: {e}")
             return
         if unreadable:
-            # WITHDRAWN (round 10): rounds 8 and 9 tried to salvage this path by
+            # WITHDRAWN: two earlier attempts tried to salvage this path by
             # checkpointing the INCOMING bytes as `.prev`. Both attempts shipped
             # a regression, each found by the next review:
             #

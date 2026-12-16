@@ -365,7 +365,7 @@ class TestMarkAtLimit:
         # The 5h wall rolled at t0 and the mark lands RESET_SLACK_S + 30 later:
         # the 429's own reset (``wall_until``) caps it to nothing.
         (100.0, 0.0, 40.0, None, RESET_SLACK_S + 30, 0.0, 0.0),
-        # the full 5h window rolled 0.6 s ago, a straggler 429. A 7d
+        # The full 5h window rolled 0.6 s ago, a straggler 429. A 7d
         # window at 40% that rolled 90 s ago cannot make the reading stale.
         (100.0, -0.6, 40.0, -90.0, 0.0, None, 0.0),
         # No full window: the earliest reset still ahead is the span, and a
@@ -652,7 +652,7 @@ class TestBackoff:
     def test_hour_scale_margin_clears_the_measured_re_block_band(self):
         # Honoring Retry-After *exactly* puts the retry on the deadline itself,
         # where the server is not reliably ready: measured over this machine's
-        # log (re-measured 2026-08-03, round 8, method in the
+        # log (method in the
         # RETRY_AFTER_MARGIN_S comment), 20 of 35 block lapses re-blocked
         # within 900s of their own deadline (+2s … +887s) and each cost a
         # fresh full hour, while the next one after that is +1004s. ("20 of
@@ -670,7 +670,7 @@ class TestBackoff:
 
     def test_a_short_accurate_block_is_not_inflated(self):
         # The re-block evidence is entirely hour-scale (40 of 41 blocks
-        # opened at exactly 3600, re-measured 2026-08-03), while short blocks
+        # opened at exactly 3600), while short blocks
         # were separately measured as accurate — Retry-After 300 meant a
         # 300s block. Inflating those on no
         # evidence is still wrong; the margin now stays off them by applying
@@ -694,8 +694,8 @@ class TestBackoff:
         # countdown to it — so what the server reports depends on WHEN we ask.
         # The budget is account-scoped, so a second machine polling into a block
         # another one opened sees only the remainder: that is the normal case,
-        # not an edge (34 of 75 observed 429s were mid-block, re-measured
-        # 2026-08-03, round 8, method in the RETRY_AFTER_MARGIN_S comment).
+        # not an edge (34 of 75 observed 429s were mid-block, method in the
+        # RETRY_AFTER_MARGIN_S comment).
         # A margin
         # computed as a FRACTION of the remainder shrinks toward zero as the
         # deadline nears — the 0.25 fraction this replaces made a 1800s
@@ -724,7 +724,7 @@ class TestBackoff:
         What it did do is drop the wait onto the deadline, which is where the
         measured evidence says we re-block 10 of 19 times for a fresh hour (as
         measured when this was derived — the re-block fraction has since
-        moved to 20 of 35, re-measured 2026-08-03, method corrected round 8;
+        moved to 20 of 35 under the corrected method;
         this episode model concerns the removed 429 trust-trim, out of the
         live path, and is not re-derived at the new fraction). Episode model
         on the original number, 3600 runs:
@@ -803,7 +803,7 @@ class TestBackoff:
         assert usage_store._failure_backoff_s(10_000, 90.0) == BACKOFF_CAP_S
 
     def test_measured_burst_block_honored_exactly(self):
-        # The real burst rule (measured 2026-07-06) sends Retry-After: 300 and
+        # The real burst rule (measured) sends Retry-After: 300 and
         # the block is exactly that long — honored as the floor, with no margin
         # added: 300 is under BACKOFF_CAP_S, where our own curve governs.
         assert usage_store._failure_backoff_s(1, 300.0) == pytest.approx(300.0)
@@ -2023,7 +2023,7 @@ class TestHeaderReading:
         # (`lastAttemptAt + CANDIDATE_MAX_INTERVAL_S`) lands AFTER the
         # replan's own `now + POST_SWITCH_REPLAN_DEFER_S` deadline, so a
         # header reading landing inside the window moves `nextPollAt` past
-        # that deadline instead of leaving it unmoved. Characterization only
+        # that deadline instead of leaving it unmoved. Characterization only.
         # This row's own state is correct either way — the defect
         # the review found was autoswitch.py's own predicate reading this
         # shape as a stuck defer, not this store method, so this need not
@@ -2151,7 +2151,7 @@ class TestHeaderReading:
         assert store.entries(IDENT)["1"] == before
 
     def test_skips_a_row_that_is_both_auth_struck_and_http_429(self, store, clock):
-        # the http-429 carve-out is scoped to the
+        # The http-429 carve-out is scoped to the
         # consecutiveFailures arm alone. A row that carries an auth strike
         # TOO must still refuse -- authDeadStrikes wins regardless of
         # lastError, or the strike-race doubt (_strike_is_suspected_race)
@@ -2176,7 +2176,7 @@ class TestHeaderReading:
         assert store.entries(IDENT)["1"] == before
 
     def test_records_over_a_live_http_429_backoff(self, store, clock):
-        # a 429 is the usage ENDPOINT's own shared budget, not a
+        # A 429 is the usage ENDPOINT's own shared budget, not a
         # signal about the account -- so unlike an arbitrary failure, a
         # reply header landing mid-block is a genuine current reading and
         # must not be refused. Measured incident: the
@@ -2936,7 +2936,7 @@ class TestAdopt:
 
 
 class TestSuspectDrop:
-    """a success whose window reads far below the prior reading while
+    """A success whose window reads far below the prior reading while
     that window's own reset is still ahead is held once, then believed."""
 
     @staticmethod

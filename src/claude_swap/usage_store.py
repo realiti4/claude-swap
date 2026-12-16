@@ -124,7 +124,7 @@ BACKOFF_CAP_S = 600.0
 BACKOFF_MAX_SHIFT = 32
 
 # The usage endpoint enforces a request budget on non-first-party
-# User-Agents (proven 2026-07-11: an idle token, polling alone trips it;
+# User-Agents (proven: an idle token, polling alone trips it;
 # poll_policy documents the measured shape — an hour-scale window, exact edge
 # algorithm undocumented). Nothing below depends on whether the budget is
 # scoped to the account/org or to the token — the wait comes from the
@@ -152,9 +152,9 @@ BACKOFF_MAX_SHIFT = 32
 #
 # Honoring it EXACTLY is not enough: the retry lands ON the deadline, where
 # the server is not reliably ready. Measured over this machine's whole log
-# (re-measured 2026-08-03, round 8 — the round-7 "21 of 36"/"2 of 38" figures
+# (the earlier "21 of 36"/"2 of 38" figures
 # do reproduce under the method below, on the OTHER of its two valid
-# readings; round 8 switched readings, see the METHOD paragraph below for
+# readings; the method below uses the other one, see the METHOD paragraph for
 # which and why the two differ; these figures age as the log grows —
 # re-derive rather than trust them verbatim, using the method below), 20 of
 # 35 lapses re-blocked within 900s
@@ -183,7 +183,7 @@ BACKOFF_MAX_SHIFT = 32
 # ``claude-swap.log`` lines "Usage fetch failed for account N: http-429,
 # retry-after Ks"; EXCLUDE K == 0 (the saturated-budget edge above, a
 # different rule from the burst block this margin is sized against — 439 such
-# lines in the 2026-08-03 log, and mixing them into the block counts is what
+# lines in that log, and mixing them into the block counts is what
 # produced the earlier wrong figures); group the remaining events per account
 # into blocks by clustering on the deadline ``ts + K`` (a new block opens when
 # the deadline jumps forward past a tolerance — stable for any tolerance from
@@ -207,7 +207,7 @@ BACKOFF_MAX_SHIFT = 32
 RETRY_AFTER_MARGIN_S = 900.0
 # Bounds Retry-After + MARGIN_S, so a pathological header still cannot park an
 # account for hours. Sized to clear the measured shape: 40 of 41 observed
-# blocks opened at exactly 3600 (re-measured 2026-08-03, method above), and
+# blocks opened at exactly 3600 (method above), and
 # 3600 + 900 = this. At an ask of exactly this value the margin is already
 # fully eaten, and beyond it the wait is SHORTER than the server asked — a
 # guaranteed 429, costing one request rather than a fresh hour (probing does
@@ -675,8 +675,8 @@ def _hold_suspect_drops(
 
     A drop (a window now absent or non-numeric reads as 0%) with the prior window's
     reset still ahead cannot be a reset, so it is held once as a bad answer
-    (one numeric 0% from the endpoint read as an idle account for two minutes,
-    a later date); once the reset has passed it is a genuine one and never held.
+    (one numeric 0% from the endpoint read as an idle account for two minutes);
+    once the reset has passed it is a genuine one and never held.
     A scoped drop beside a 7d that fell unheld, or that a header reading lowered
     first (``header_drop``, a mixed-vintage baseline), is a real reset: not held,
     but only for a scoped window the reading carries (an omitted one is held).
@@ -950,7 +950,7 @@ def _failure_backoff_s(
     # is why the bound is now its own unconditional statement below.
     if retry_after_s > BACKOFF_CAP_S and rate_limited:
         # THE MARGIN IS 429-ONLY. It was measured on usage-endpoint blocks.
-        # SINCE a later change, a failed row's stale data stays decision-trusted only
+        # A failed row's stale data stays decision-trusted only
         # to `fetched_at + poll_policy.POST_429_MIN_INTERVAL_S` (360s) on
         # EVERY arm — no window-reset component, and no separate wider
         # ceiling for the 429 arm (the old `RATE_LIMIT_TRUST_MAX_AGE_S` this
@@ -1003,7 +1003,7 @@ def _failure_backoff_s(
         asked = retry_after_s + RETRY_AFTER_MARGIN_S
     # PARK BOUND — every ask is capped, arm-specific
     # (`RETRY_AFTER_FLOOR_CAP_S` for 429, `TRUST_MAX_AGE_S` for non-429), but
-    # SINCE a later change neither cap is the ceiling decision trust actually uses any
+    # neither cap is the ceiling decision trust actually uses any
     # more — `entries()` caps a failed row's trust at
     # `poll_policy.POST_429_MIN_INTERVAL_S` (360s) on BOTH arms (see the
     # table above). This restores nothing about trust: `entries()` still
@@ -1029,10 +1029,10 @@ def _failure_backoff_s(
     # is un-pollable, a question with no single right answer across arms
     # (`test_each_arm_is_bounded_by_the_ceiling_its_own_trust_uses` pins
     # each PARK cap against its own arm's constant); unifying the DECISION
-    # TRUST ceiling across arms was a separate change (the
+    # TRUST ceiling across arms was a separate change (to
     # `poll_policy.POST_429_MIN_INTERVAL_S`), not this bound's job.
     #
-    # CORRECTED 2026-08-03 — the line above does NOT close the blind window
+    # CORRECTED: the line above does NOT close the blind window
     # in general, on either arm, and an earlier version of this comment
     # wrongly claimed it did ("a regression this PR introduced against
     # upstream/main ... the blind window was always 0"). That is false,
@@ -1083,9 +1083,9 @@ def _failure_backoff_s(
     # the 429 arm), since deleted; it was replaced with the single 360s
     # `poll_policy.POST_429_MIN_INTERVAL_S` ceiling the table above now uses.
     # The comparison and its numbers are kept as the historical record of
-    # round 8's finding, not as a description of current behaviour.
+    # that finding, not as a description of current behaviour.
     #
-    # CORRECTED 2026-08-03 (round 8) — the paragraph that used to sit here
+    # CORRECTED: the paragraph that used to sit here
     # said this is "PRE-EXISTING, not a regression this PR introduced",
     # backed by a byte-identical table against a real upstream/main
     # worktree. Both halves are true and together prove nothing about this
@@ -1117,7 +1117,7 @@ def _failure_backoff_s(
     # DECISION: left open in this PR, not closed, WITH the true 429 numbers
     # above (not the ones an earlier round of this comment cited).
     #
-    # CORRECTED 2026-08-03 (round 10) — this block used to defer the fix on
+    # CORRECTED: this block used to defer the fix on
     # the claim that it "needs `_failure_backoff_s` to know the row's age at
     # the moment it failed — a real signature change" that "ripples well
     # past this bound". That is false, measured: `record()` already computes
@@ -1160,7 +1160,7 @@ def _failure_backoff_s(
     # fired 35 of 180 offsets, salvaged 0). It only lands us on the deadline,
     # where 10 of 19 lapses re-block for a fresh hour (as measured when this
     # was derived — the re-block fraction has since moved to 20 of 35
-    # (re-measured 2026-08-03, method corrected round 8: see
+    # (measured again with the corrected method: see
     # RETRY_AFTER_MARGIN_S); the episode model below is not re-derived at the
     # new fraction, since it concerns the removed 429 trust-trim and is out
     # of the live path).

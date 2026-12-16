@@ -1304,7 +1304,7 @@ class AutoSwitchEngine:
         # longer than the normal interval.
         self._sleep_until_ts: float | None = None
         self._blocked_wait_long = False
-        # per-tick, set when `_settle_login_restore` answered WAITING
+        # Per-tick, set when `_settle_login_restore` answered WAITING
         # this tick -- the settle floor hasn't passed yet, so the next tick
         # should land just past it rather than on the ordinary cadence.
         self._settle_wait_until: float | None = None
@@ -1554,8 +1554,8 @@ class AutoSwitchEngine:
                 # and the slot stays barred with nothing said.
                 # THE ONE PREDICATE, shared with `_engine_quarantined` (the
                 # settle, which uses it with no engine ticking at all) --
-                # see `_fingerprint_unknown_recovered`'s own docstring
-                # for the full rule.
+                # see `_fingerprint_unknown_recovered`'s own
+                # docstring.
                 if self.switcher._fingerprint_unknown_recovered(
                     number, entry.get("at", "")
                 ):
@@ -1881,8 +1881,8 @@ class AutoSwitchEngine:
         call sites -- before ``current`` is read, and again after the
         collect pass, whose own resync can settle a login mid-pass without
         moving ``current_account_number()`` at all (see the second call
-        site's comment) -- and by ``_next_delay``'s own recheck (a
-        correctness-pass item 5), once the ordinary cadence is computed.
+        site's comment) -- and by ``_next_delay``'s own recheck,
+        once the ordinary cadence is computed.
 
         A suppressed WAITING (``self.dry_run``) is never armed: the write
         stays suppressed for as long as this engine runs, so nothing here
@@ -2058,7 +2058,7 @@ class AutoSwitchEngine:
         self._blocked_wait_long = False
         self._idle_hold_slow = False
         self._settle_wait_until = None
-        # a demoted engine forces
+        # A demoted engine forces
         # `dry_run` True the same way an explicit one does, so this one
         # flag covers both -- every settle call this tick and every one
         # `_resync_rotated_backup`'s own collect-path call makes must
@@ -2087,7 +2087,7 @@ class AutoSwitchEngine:
             else {}
         )
 
-        # settle before `current` is read -- a live login can be a
+        # Settle before `current` is read -- a live login can be a
         # different managed slot's own (already safely in its backup) while
         # the roster still names another account active. RESTORED puts the
         # roster's account back and WAITING means it's too soon to (Claude
@@ -2207,7 +2207,7 @@ class AutoSwitchEngine:
             weekly_threshold=settings.weekly_threshold,
             overloaded=is_overloaded,
         )
-        # the collect pass above can itself settle a login restore
+        # The collect pass above can itself settle a login restore
         # (`_resync_rotated_backup`'s no-drift return) mid-pass -- if the
         # live identity moved out from under `current` while collecting,
         # everything gathered above (`headroom`, `active_ref`) is keyed on
@@ -2215,7 +2215,7 @@ class AutoSwitchEngine:
         # from it.
         if self.switcher.current_account_number() != current:
             return TickOutcome.NO_ACTION
-        # the collect's own adopt can ALSO leave `current` unchanged
+        # The collect's own adopt can ALSO leave `current` unchanged
         # -- the live identity was already D's for the whole tick, and the
         # adopt only just gave D's backup the fingerprint the settle above
         # needed. The drift check above catches a MOVED identity, never a
@@ -4728,8 +4728,8 @@ class AutoSwitchEngine:
         switch rather than on the state lock, which ``_perform`` already holds
         and which callers reach through this method.
 
-        Never touches the switcher's write suppression (correctness-
-        pass item 4): that flag is thread-local, set only by this
+        Never touches the switcher's write suppression:
+        that flag is thread-local, set only by this
         engine's own tick on its own thread, so a stop landing on ANOTHER
         thread (the TUI, a SIGTERM handler outside the tick's own frame)
         used to clear it here ahead of ``_stop`` -- a tick already past
@@ -4858,7 +4858,7 @@ class AutoSwitchEngine:
             # resumes one slow tick after they do.
             return max(interval, NO_RESET_FALLBACK_S)
         elif outcome is TickOutcome.NO_ACTION and self._settle_wait_until is not None:
-            # the last settle said WAITING -- either the floor since
+            # The last settle said WAITING -- either the floor since
             # the live store's own write hasn't passed yet (armed at
             # write_time + floor + margin), or one of the TRANSIENT
             # refusals past the floor already (a lock held elsewhere, a

@@ -817,7 +817,7 @@ def test_adopting_a_keychain_login_syncs_the_stale_plaintext_file(
 def test_sync_stamps_the_mirror_file_to_the_keychains_own_mdat(
     temp_home: Path, mock_claude_config: Path, monkeypatch,
 ):
-    """the mirror's own mtime must not outrun the Keychain item
+    """The mirror's own mtime must not outrun the Keychain item
     it just copied -- left at "now" (write time), a ``/login`` landing
     mid-sync can still carry an mdat EARLIER than this write finishes,
     which would make the mirror look like the fresher login to
@@ -858,7 +858,7 @@ def test_sync_stamps_the_mirror_file_to_the_keychains_own_mdat(
 def test_sync_leaves_the_mirror_mtime_alone_when_the_write_fails(
     temp_home: Path, mock_claude_config: Path, monkeypatch,
 ):
-    """the re-read guard before the mtime stamp. If the mirror
+    """The re-read guard before the mtime stamp. If the mirror
     write failed (``_refresh_stale_credentials_file`` swallows the
     exception) or the file was replaced by another writer before this
     re-reads it, the bytes on disk no longer equal what was just written --
@@ -1207,7 +1207,7 @@ def test_resync_stashes_a_different_login_the_file_alone_held_before_overwriting
 def test_resync_does_not_re_stash_a_file_login_the_prev_generation_already_holds(
     temp_home: Path, mock_claude_config: Path, monkeypatch, caplog,
 ):
-    """the file's displaced login can be a copy ``_write_account_credentials``'s
+    """The file's displaced login can be a copy ``_write_account_credentials``'s
     own ``.prev`` retention JUST created (the account's own just-superseded
     generation, which the file happened to still be holding) -- a copy of it
     already exists durably, so stashing it a second time into the unclaimed

@@ -23601,7 +23601,7 @@ class TestActiveSlotStrikeParity:
         self, temp_home: Path, mock_claude_config: Path,
         sample_sequence_data: dict, caplog, differs_from_backup: bool,
     ):
-        """the "ignored: degraded read" line must not fire every
+        """The "ignored: degraded read" line must not fire every
         pass -- only when the live credential actually differs from the
         slot's own backup; the steady state (live already matches it) is
         not a detected login and must produce no line."""
@@ -26507,7 +26507,7 @@ class TestALoginLandsInItsOwnSlot:
         assert s._get_sequence_data()["activeAccountNumber"] == 2
 
 
-class TestT1313LoginRestore:
+class TestLoginRestore:
     """A ``/login`` for a DIFFERENT managed slot (N) is enrolment, never a
     switch -- the sibling class already pins that for ``activeAccountNumber``.
     This closes the axis that invariant leaves open: the live STORE and
@@ -26668,7 +26668,7 @@ class TestT1313LoginRestore:
         if condition == "quarantined":
             monkeypatch.setattr(s, "_slot_token_dead", lambda num, email: num == "2")
         elif condition == "quarantined_while_suppressed":
-            # the suppression gate used to sit ahead of every
+            # The suppression gate used to sit ahead of every
             # refusal below it (quarantined, expired, no usable stored
             # login) -- a suppressed engine short-circuited to WAITING
             # before ever reaching this one, instead of answering the same
@@ -26681,7 +26681,7 @@ class TestT1313LoginRestore:
             # The auto-switch engine's own ledger, not `_slot_token_dead`'s
             # (a different quarantine, e.g. an `identity-conflict` strike),
             # bound to A's OWN current backup fingerprint -- a stale entry
-            # must not block a restore forever.
+            # Must not block a restore forever.
             state_path = s.backup_dir / "autoswitch_state.json"
             state_path.write_text(json.dumps({"quarantine": {"2": {
                 "refreshTokenFingerprint": oauth.credential_fingerprint(
@@ -26698,7 +26698,7 @@ class TestT1313LoginRestore:
                 "refreshTokenFingerprint": "not-a-real-fingerprint",
             }}}))
         elif condition == "engine_quarantined_read_fails":
-            # the entry matches A's backup exactly as already read
+            # The entry matches A's backup exactly as already read
             # under the lock a few lines up -- but the OLD
             # `_engine_quarantined` re-read that same backup itself
             # (unlocked, via the plain reader) and that second read
@@ -26720,7 +26720,7 @@ class TestT1313LoginRestore:
 
             monkeypatch.setattr(s, "_read_account_credentials", _failing_read)
         elif condition == "engine_quarantined_fingerprint_unknown_recovered":
-            # a `fingerprintUnknown` entry
+            # A `fingerprintUnknown` entry
             # has no generation to compare against -- only the roster's own
             # re-add stamp (`added > at`) says the documented recovery
             # (`--add-account --slot N`) happened.
@@ -26735,7 +26735,7 @@ class TestT1313LoginRestore:
             data["accounts"]["2"]["added"] = "2099-01-01T00:00:00Z"
             s._write_json(s.sequence_file, data)
         elif condition == "engine_quarantined_fingerprint_unknown_not_recovered":
-            # The correctness-pass item 3 settle-side control: the
+            # The settle-side control: the
             # SAME `fingerprintUnknown` entry, but `added <= at` -- no
             # `--add-account --slot N` after the quarantine, so the entry
             # must still block the settle the same way it always did.
@@ -26757,8 +26757,8 @@ class TestT1313LoginRestore:
             # The re-check UNDER THE LOCK (switcher.py's "re-verify
             # D's OWN backup ... under the lock too"), not the unlocked
             # candidacy read a few lines above it in the source -- both now
-            # call `_read_account_credentials_ex` for D's pair (item 1
-            # moved the unlocked one onto it too), so patching that pair
+            # call `_read_account_credentials_ex` for D's pair (the unlocked
+            # one was moved onto it too), so patching that pair
             # unconditionally trips the FIRST (unlocked) call and the
             # locked re-check this row exists to prove never runs. D's
             # pair is call-counted: the first call is real (the unlocked
@@ -26819,7 +26819,7 @@ class TestT1313LoginRestore:
 
             monkeypatch.setattr(s._store, "_read_account_credentials", _unreadable_read)
         elif condition == "write_suppressed":
-            # a dry-run/demoted engine
+            # A dry-run/demoted engine
             # tick (or its own collect's no-drift resync) must never
             # perform the write, even for an otherwise fully valid
             # candidate -- it stays pending on disk for the live engine or
@@ -27159,7 +27159,7 @@ class TestLoginLineHelper:
     def test_the_adopted_outcome_line_is_driven_by_the_real_adopt_path(
         self, temp_home: Path, sample_sequence_data: dict, caplog,
     ):
-        """the tests above feed literal outcome strings straight
+        """The tests above feed literal outcome strings straight
         to the helper -- proving the dedup mechanism, never that the adopt
         chain actually PRODUCES that text. Drive two real outcomes (a
         healthy slot's own newer login, then the same bytes seen again)
@@ -27232,7 +27232,7 @@ class TestLoginLineHelper:
         self, temp_home: Path, mock_claude_config: Path,
         sample_sequence_data: dict, caplog, monkeypatch,
     ):
-        """the generic ``except Exception`` used to leave a
+        """The generic ``except Exception`` used to leave a
         detected login silently unlogged -- exactly the failure mode this
         whole logging chain exists to close."""
         import logging
@@ -27258,11 +27258,11 @@ class TestLoginLineHelper:
 
 
 class TestCrossLineageFreshnessIsWriteTimeNotRefreshLifetime:
-    """the file-vs-Keychain freshness arbitration
+    """The file-vs-Keychain freshness arbitration
     (``credentials._fresher_plaintext_login``) ordered two DIFFERENT logins
     by ``refreshTokenExpiresAt``, which the server does not order across
-    accounts (measured: one login carried an earlier stamp than
-    a later one). A plaintext file left holding another account's
+    accounts (measured: a later login carried an earlier stamp than
+    one made 91 s before it). A plaintext file left holding another account's
     bytes -- an earlier WRITE, but a later ``refreshTokenExpiresAt`` --
     masked a genuinely fresher Keychain login of the active account for
     every collect pass: the resync read the masked bytes, saw no drift from
@@ -27713,7 +27713,7 @@ class TestFailedReadingLosesToAFresherWorseReading:
 class TestLegacyWallMarkYieldsToAMeasuredReading:
     """A wall mark written before marks recorded their account (no
     `walledUuid`) can belong to another account's 429 (one host, slot 5,
-    a past incident: walled until a later time at 86% / 23%). Through the real
+    walled at 86% / 23%). Through the real
     selection path, such a slot is a candidate while its own good poll reads
     under the wall, and still is not one when the poll agrees with the mark
     or the mark carries the account that drew it."""
@@ -27811,7 +27811,7 @@ class TestSwitchPersistsTheAtLimitMark:
 
     @pytest.mark.parametrize("key", ["3", 3])
     def test_wall_until_caps_only_the_slot_it_names(self, temp_home, key):
-        # the pin passes each slot's own 429 reset; a slot it does not
+        # The pin passes each slot's own 429 reset; a slot it does not
         # name keeps the mark's own span.
         s = TestSwitchRefusedMarksTheAccountItLeft()._seed_three(temp_home)
         usage = TestSwitchRefusedMarksTheAccountItLeft.USAGE

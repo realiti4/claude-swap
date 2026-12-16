@@ -180,7 +180,7 @@ _LOCKSTEP_RESET_TOLERANCE_S = 5.0
 # an age note there would be permanent noise.
 _USAGE_AGE_NOTE_S = poll_policy.SERVE_TTL_S
 
-# minimum age of the live store's own write before
+# Minimum age of the live store's own write before
 # `_settle_login_restore` will act on it. Claude Code's `/login` writes the
 # credential and `~/.claude.json` non-atomically, so a settle attempted right
 # after the write is first observed may still be racing the rest of it.
@@ -189,7 +189,7 @@ LOGIN_RESTORE_SETTLE_FLOOR_S = 5.0
 # after a WAITING verdict, so the recheck lands just past the floor rather
 # than racing it again.
 LOGIN_RESTORE_RECHECK_MARGIN_S = 1.0
-# how long a TRANSIENT refusal (someone else's `.consume-*.lock`,
+# How long a TRANSIENT refusal (someone else's `.consume-*.lock`,
 # a backup read that failed this instant, contention on the settle's own
 # lock) may keep answering WAITING before it answers NONE instead, same as
 # every other refusal. Unbounded, a refusal that keeps recurring on N would
@@ -813,7 +813,7 @@ class ClaudeAccountSwitcher:
         from claude_swap.migrations import run_migrations
 
         run_migrations(self)
-        # set by `AutoSwitchEngine` (never
+        # Set by `AutoSwitchEngine` (never
         # by anything in this class) for as long as it is dry-run or
         # demoted, so `_settle_login_restore` answers WAITING instead of
         # writing -- the candidate stays pending on disk for the live
@@ -8244,7 +8244,7 @@ class ClaudeAccountSwitcher:
         ``revoke_claim``: a caller that holds no fetch claim on the row passes
         True, so an adopted login's clear also ends a rival's lease.
         """
-        # whether ownership of `creds` as `account_num`'s own login
+        # Whether ownership of `creds` as `account_num`'s own login
         # was ever settled (a fresh oracle match, or a memoized verdict) --
         # set right before the locked block below, which is unreachable any
         # other way. `except` below reads it so a raise BEFORE that point
@@ -8286,7 +8286,7 @@ class ClaudeAccountSwitcher:
                 # help from this bookkeeping field. NOT A LOGIN: no line --
                 # this is the steady state, not a detected login.
                 #
-                # this IS the shape a non-active `/login` settles
+                # This IS the shape a non-active `/login` settles
                 # into once its own slot's backup has adopted it -- cheap
                 # gate (one roster read, no Keychain/network call) before
                 # the stateless settle below re-derives and re-verifies
@@ -8554,7 +8554,7 @@ class ClaudeAccountSwitcher:
                 )
             self._fill_login_tier(account_num, email, live)
         except LockError:
-            # pre-probe (not `established`), attribution is a guess --
+            # Pre-probe (not `established`), attribution is a guess --
             # `slot`/`email`/`uuid` stay unknown, same as every other
             # pre-probe refusal above.
             self._store._log_detected_login(
@@ -8714,8 +8714,8 @@ class ClaudeAccountSwitcher:
         (:meth:`_target_config`, :meth:`_prepare_credentials_for_activation`,
         :meth:`_write_oauth_account_to_live_config`) and rolls back the same
         way. No probe, refresh, grant, roster write or disabled-flag write.
-        :attr:`_suppress_login_restore_write` (correctness-pass item
-        4, set only by :class:`AutoSwitchEngine`) still lets every refusal
+        :attr:`_suppress_login_restore_write` (set only by
+        :class:`AutoSwitchEngine`) still lets every refusal
         above run and answer the same NONE/WAITING a live engine would --
         it only turns the WRITE ITSELF into WAITING (gated right
         before it, not ahead of the refusals), so a dry-run/demoted engine
@@ -8750,7 +8750,7 @@ class ClaudeAccountSwitcher:
             return LoginRestoreOutcome.NONE
 
         # Computed here, ahead of the candidacy check below, so `_transient`
-        # has something to bound a
+        # Has something to bound a
         # transient failure there against too -- textually before its own
         # def, which is fine: a closure reads `write_time` at CALL time, and
         # every call below runs after this assignment.
@@ -8834,7 +8834,7 @@ class ClaudeAccountSwitcher:
                     or oauth.credential_fingerprint(live_now) != live_fp
                 ):
                     return LoginRestoreOutcome.NONE  # moved on since the read above
-                # re-verify D's OWN backup still holds this exact
+                # Re-verify D's OWN backup still holds this exact
                 # login, under the lock too. The unlocked read above is what
                 # made this a CANDIDATE at all, and it is stale the moment
                 # anything else (a second settle, a fresh `/login` racing
@@ -8899,7 +8899,7 @@ class ClaudeAccountSwitcher:
                             if config_path.exists() else None
                         )
                         if self._suppress_login_restore_write:
-                            # (correctness-pass item 4): a
+                            # Suppression: a
                             # dry-run/demoted engine tick, or its own
                             # collect's no-drift resync, must never
                             # perform THE WRITE -- gated here, right before
@@ -9282,8 +9282,8 @@ class ClaudeAccountSwitcher:
         }
         info_by_num = {str(info[0]): info for info in accounts_info}
         # Scoped-window models, passed through to `entries()` for call-site
-        # symmetry with `UsageStore.mark_at_limit` (a removed
-        # 429-stale trust bound that used to read per-model resets here —
+        # symmetry with `UsageStore.mark_at_limit` (a since-removed
+        # 429-stale trust bound used to read per-model resets here —
         # `entries()` no longer itself does anything with `models`; see its
         # own docstring).
         _threshold, _weekly_threshold, models = self._poll_policy_inputs()
@@ -9675,7 +9675,7 @@ class ClaudeAccountSwitcher:
                         # This slot's own record carries no uuid, so the
                         # branch above never ran — but the stash entry's OWN
                         # uuid can still resolve unambiguously to a
-                        # DIFFERENT slot (opus review, round 400 pass 2).
+                        # DIFFERENT slot.
                         # Only a POSITIVE claim on another slot refuses;
                         # `None` (ambiguous, or no uuid anywhere to
                         # resolve) leaves the address-only heal this branch
@@ -11382,7 +11382,7 @@ class ClaudeAccountSwitcher:
         if not self.sequence_file.exists():
             raise ConfigError("No accounts are managed yet")
 
-        # settle first. A caller here (notably the pin's 429 handler,
+        # Settle first. A caller here (notably the pin's 429 handler,
         # about the account a `/login` just displaced) is asking "should the
         # fleet move off the account now live" -- but when that live login
         # is a different managed slot's own, already safely in its backup,
