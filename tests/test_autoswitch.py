@@ -30,7 +30,7 @@ from claude_swap.autoswitch import (
     pct_label,
 )
 from claude_swap.json_output import USAGE_FOREIGN_CREDENTIAL, USAGE_TOKEN_EXPIRED
-from claude_swap.usage_store import FetchRecord, UsageEntry
+from claude_swap.usage_store import BACKOFF_CAP_S, FetchRecord, UsageEntry
 from claude_swap.models import Platform
 from claude_swap.settings import AutoSwitchSettings, settings_path
 from claude_swap.switcher import ClaudeAccountSwitcher
@@ -805,12 +805,12 @@ class TestIdleHold:
         assert harness.engine._idle_hold_since is None
 
     @staticmethod
-    def _expired_entries(last_error, attempt_at=None):
+    def _expired_entries(last_error, backoff_until=None):
         return {
             "1": UsageEntry(
                 sentinel=USAGE_TOKEN_EXPIRED,
                 last_error=last_error,
-                last_attempt_at=attempt_at,
+                backoff_until=backoff_until,
                 consecutive_failures=3,
             ),
             "2": UsageEntry(last_good=_usage(10), fetched_at=0.0, age_s=0.0),
@@ -819,7 +819,7 @@ class TestIdleHold:
 
     @classmethod
     def _outage(cls, harness):
-        # An outage keeps retrying, so each tick's row carries a new attempt.
+        # An outage keeps retrying, so each failure record pushes backoff_until.
         return cls._expired_entries("network", harness.clock.now)
 
     def test_backoff_cap_is_inside_the_network_hold_window(self):
@@ -861,11 +861,33 @@ class TestIdleHold:
     ):
         """The network is back and the refresh stays deferred: the old mark
         must not hold for ever."""
-        old = self._expired_entries("network", harness.clock.now)
-        harness.tick_with_entries(old)
-        harness.clock.advance(IDLE_HOLD_MAX_S + 1)
+        store = harness.switcher._usage_store
+        identities = {"1": ("a@example.com", "")}
+        # Before expiry the usage fetch failed for lack of network.
+        claims = store.reserve(["1"], identities, respect_plans=False)
+        store.record({"1": FetchRecord(error="network")}, identities, claims)
+        first = store.entries(identities)["1"]
+        harness.tick_with_entries({
+            **self._expired_entries("network"),
+            "1": replace(first, sentinel=USAGE_TOKEN_EXPIRED),
+        })
+        # Past the failure's own backoff and the hold cap.
+        harness.clock.advance(IDLE_HOLD_MAX_S + BACKOFF_CAP_S + 1)
+        # The network is back; the refresh defers each pass (reserve stamps
+        # lastAttemptAt, the sentinel record leaves lastError alone).
+        claims = store.reserve(["1"], identities, respect_plans=False)
+        store.record(
+            {"1": FetchRecord(sentinel=USAGE_TOKEN_EXPIRED)},
+            identities,
+            claims,
+        )
+        entry = store.entries(identities)["1"]
+        assert entry.last_error == "network"
+        entry = replace(entry, sentinel=USAGE_TOKEN_EXPIRED)
+        entries = self._expired_entries("network")
+        entries["1"] = entry
         with caplog.at_level("WARNING", logger="claude-swap"):
-            assert harness.tick_with_entries(old) is TickOutcome.NO_ACTION
+            assert harness.tick_with_entries(entries) is TickOutcome.NO_ACTION
         assert harness.engine._unhealthy_ticks == 1
         assert any(
             "dead refresh token" in r.getMessage() for r in caplog.records

@@ -1333,14 +1333,15 @@ class AutoSwitchEngine:
                     self._idle_hold_since = now
                 # Only a recent failure holds: a mark the store never
                 # clears (a deferred pass leaves it) must not outlive the
-                # outage. Retries come every BACKOFF_CAP_S at most, well
-                # inside IDLE_HOLD_MAX_S; store and engine share one clock.
+                # outage. backoff_until is written by failure records alone
+                # (a deferred pass restamps last_attempt_at, not this), and
+                # each retry during an outage pushes it forward by at most
+                # BACKOFF_CAP_S, well inside IDLE_HOLD_MAX_S.
                 network = (
                     active_entry is not None
                     and active_entry.last_error == "network"
-                    and active_entry.last_attempt_at is not None
-                    and 0 <= now - active_entry.last_attempt_at
-                    <= IDLE_HOLD_MAX_S
+                    and active_entry.backoff_until is not None
+                    and now - active_entry.backoff_until <= IDLE_HOLD_MAX_S
                 )
                 if network:
                     # The grace for any other failure starts when the
