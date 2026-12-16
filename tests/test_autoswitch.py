@@ -893,6 +893,45 @@ class TestIdleHold:
             "dead refresh token" in r.getMessage() for r in caplog.records
         )
 
+    def test_deferred_ticks_do_not_stretch_the_grace_past_the_failure(
+        self, harness, caplog
+    ):
+        """One network failure, then deferred passes every minute: the hold
+        ends IDLE_HOLD_MAX_S after the failure's backoff_until, not after a
+        second window counted from the last tick."""
+        store = harness.switcher._usage_store
+        identities = {"1": ("a@example.com", "")}
+        claims = store.reserve(["1"], identities, respect_plans=False)
+        store.record({"1": FetchRecord(error="network")}, identities, claims)
+        backoff_until = store.entries(identities)["1"].backoff_until
+        deadline = backoff_until + IDLE_HOLD_MAX_S
+
+        def deferred_tick():
+            claims = store.reserve(["1"], identities, respect_plans=False)
+            store.record(
+                {"1": FetchRecord(sentinel=USAGE_TOKEN_EXPIRED)},
+                identities,
+                claims,
+            )
+            entries = self._expired_entries("network")
+            entries["1"] = replace(
+                store.entries(identities)["1"], sentinel=USAGE_TOKEN_EXPIRED
+            )
+            return harness.tick_with_entries(entries)
+
+        with caplog.at_level("INFO", logger="claude-swap"):
+            assert deferred_tick() is TickOutcome.NO_ACTION
+            while harness.clock.now + 60 <= deadline:
+                harness.clock.advance(60)
+                assert deferred_tick() is TickOutcome.NO_ACTION
+                assert harness.engine._unhealthy_ticks == 0
+            harness.clock.advance(deadline - harness.clock.now + 1)
+            assert deferred_tick() is TickOutcome.NO_ACTION
+        assert harness.engine._unhealthy_ticks == 1
+        assert any(
+            "dead refresh token" in r.getMessage() for r in caplog.records
+        )
+
     def test_network_hold_restarts_the_grace_clock(self, harness):
         harness.tick_with_entries(self._outage(harness))
         harness.clock.advance(IDLE_HOLD_MAX_S + 1)

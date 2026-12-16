@@ -1331,22 +1331,22 @@ class AutoSwitchEngine:
                 now = self.clock()
                 if self._idle_hold_since is None:
                     self._idle_hold_since = now
-                # Only a recent failure holds: a mark the store never
-                # clears (a deferred pass leaves it) must not outlive the
-                # outage. backoff_until is written by failure records alone
-                # (a deferred pass restamps last_attempt_at, not this), and
-                # each retry during an outage pushes it forward by at most
-                # BACKOFF_CAP_S, well inside IDLE_HOLD_MAX_S.
-                network = (
+                # The grace is anchored to the last network failure's
+                # backoff_until: a failure record alone writes it (a deferred
+                # pass leaves it), so repeated failures push the anchor and
+                # deferred passes cannot stretch the window.
+                if (
                     active_entry is not None
                     and active_entry.last_error == "network"
                     and active_entry.backoff_until is not None
-                    and now - active_entry.backoff_until <= IDLE_HOLD_MAX_S
-                )
-                if network:
-                    # The grace for any other failure starts when the
-                    # network returns.
-                    self._idle_hold_since = now
+                ):
+                    self._idle_hold_since = max(
+                        self._idle_hold_since,
+                        min(now, active_entry.backoff_until),
+                    )
+                    network = now - self._idle_hold_since <= IDLE_HOLD_MAX_S
+                else:
+                    network = False
                 if network and not self._network_outage_logged:
                     self._network_outage_logged = True
                     _logger.info(
@@ -1355,7 +1355,7 @@ class AutoSwitchEngine:
                     )
                 elif not network:
                     self._network_outage_logged = False
-                if network or now - self._idle_hold_since <= IDLE_HOLD_MAX_S:
+                if now - self._idle_hold_since <= IDLE_HOLD_MAX_S:
                     self._unhealthy_ticks = 0
                     self._idle_hold_slow = True
                     self._emit(
