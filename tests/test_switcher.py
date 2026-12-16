@@ -8260,7 +8260,7 @@ class TestMacosKeychainFallback:
         assert "test@example.com" in out and "(active)" in out
         # The active row shows the intentional, actionable line — not the
         # misleading "no credentials" that prompted the re-login.
-        assert "keychain unavailable — locked or in use; try again" in out
+        assert "keychain unavailable. Try again" in out
 
     def test_active_write_falls_back_to_file_and_clears_stale_keychain(
         self, temp_home: Path, monkeypatch, block_real_keychain

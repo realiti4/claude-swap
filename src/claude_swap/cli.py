@@ -7,6 +7,7 @@ import contextlib
 import json
 import math
 import os
+import shutil
 import sys
 from datetime import datetime, timezone
 
@@ -2000,6 +2001,19 @@ def _menubar_service(args) -> int:
     return 0
 
 
+def _print_update_line(msg: str) -> None:
+    """The update notice on stderr, set off from the output above by a blank
+    line, and on a terminal by a rule as well."""
+    print(file=sys.stderr)
+    if sys.stderr.isatty():
+        from claude_swap import list_view
+
+        columns = shutil.get_terminal_size((100, 24)).columns
+        print(list_view.to_ansi(list_view.rule(columns)), file=sys.stderr)
+        print(file=sys.stderr)
+    print(muted(msg), file=sys.stderr)
+
+
 def main() -> None:
     """Main entry point for the CLI."""
     force_utf8_output()
@@ -2711,7 +2725,7 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
 
         msg = check_for_update(__version__)
         if msg:
-            print(f"\n{muted(msg)}", file=sys.stderr)
+            _print_update_line(msg)
 
 
 if __name__ == "__main__":

@@ -20,6 +20,8 @@ from __future__ import annotations
 
 import io
 import shutil
+import time
+from datetime import datetime
 from collections.abc import Iterable
 from dataclasses import dataclass
 
@@ -60,6 +62,9 @@ _ENTRYPOINT_TINTS = {
 # keeps its bars on a window of 80.
 ROW_BAR_MIN = 10
 
+# The countdown column, so the pace mark after it lines up: "(in 6d 17h)".
+_COUNTDOWN_W = 11
+
 _console: Console | None = None
 
 # The colour depth the Console renders at. "auto" lets Rich detect it (see
@@ -87,6 +92,12 @@ class BarLayout:
         """Bar cells: as many as the terminal leaves beside the widest label
         and tail, within ``ROW_BAR_MIN``..``BAR_MAX``."""
         return max(ROW_BAR_MIN, min(BAR_MAX, self._room))
+
+    @property
+    def plan_end(self) -> int:
+        """The column the figures of a bar row end at: where the account
+        header right-aligns its Active badge and plan."""
+        return self.indent + 2 + (self.label_width + 1) + 1 + self.bar_width + 1 + 4
 
     @property
     def fits(self) -> bool:
@@ -169,41 +180,69 @@ def countdown_style(row: UsageRow, palette: Palette) -> str:
     return palette.sev_ok if row.resets_in_s <= limit else "dim"
 
 
+def _tz_name(at: float) -> str:
+    """The local time zone's name at the epoch time ``at``: ``EST``, or
+    ``UTC+05:30`` where the system gives a long name."""
+    local = datetime.fromtimestamp(at).astimezone()
+    name = local.strftime("%Z")
+    if name.isascii() and 0 < len(name) <= 5:
+        return name
+    offset = local.strftime("%z")
+    return f"UTC{offset[:3]}:{offset[3:]}" if offset else "UTC"
+
+
+def _sentence(text: str) -> str:
+    """``text`` with its first letter capitalised, for the notes whose wording
+    the other views print in lower case."""
+    return text[:1].upper() + text[1:]
+
+
+def _reset_text(row: UsageRow, palette: Palette, prefix: str) -> Text:
+    """``Resets Dec 17 13:29 EST (in 1d 14h)``: the clock and zone, then the
+    countdown in brackets."""
+    countdown, clock = row.reset
+    zone = _tz_name(time.time() + row.resets_in_s) if row.resets_in_s is not None else _tz_name(time.time())
+    text = Text(f"{prefix} {clock:<12} {zone}", style=palette.muted)
+    if row.kind != "passed":
+        text.append(" (in ", style="dim")
+        text.append(countdown, style=countdown_style(row, palette))
+        text.append(")", style="dim")
+        text.append(" " * (_COUNTDOWN_W - len(countdown) - 5))
+    return text
+
+
 def _marker_style(marker: str, palette: Palette) -> str:
     return palette.sev_crit if "(!)" in marker else palette.sev_warn
 
 
-def _append_tail(text: Text, row: UsageRow, palette: Palette, stale: bool) -> None:
-    """Everything after the bar: figure, reset, countdown, marker."""
+def _append_tail(
+    text: Text, row: UsageRow, palette: Palette, stale: bool
+) -> None:
+    """Everything after the bar: figure, reset, spend, the pace mark."""
     pct_style = palette.severity(row.pct)
     if stale:
         pct_style = f"{pct_style} dim"
     if row.kind == "rejected":
-        text.append("rejected", style=palette.sev_crit)
+        text.append("Rejected", style=palette.sev_crit)
         if row.reset is not None:
-            countdown, clock = row.reset
-            text.append(f"   until {clock:<12}  ", style=palette.muted)
-            text.append(f"in {countdown}", style="dim")
+            text.append("   ")
+            text.append(_reset_text(row, palette, "Until"))
         return
     text.append(
         pct_text(row), style=pct_style if row.pct is not None else palette.muted
     )
     if row.kind == "passed":
-        clock = row.reset[1] if row.reset else ""
-        text.append(f"   {'reset':<6} {clock}", style=palette.muted)
+        if row.reset:
+            text.append("   ")
+            text.append(_reset_text(row, palette, "Reset"))
         return
     if row.reset is not None:
-        countdown, clock = row.reset
-        text.append(f"   resets {clock:<12}  ", style=palette.muted)
-        if row.kind == "spend":
-            text.append(row.amounts or "", style=palette.muted)
-            return
-        text.append(f"in {countdown}", style=countdown_style(row, palette))
-    elif row.kind == "spend":
+        text.append("   ")
+        text.append(_reset_text(row, palette, "Resets"))
+    if row.kind == "spend" and row.amounts:
         text.append(f"   {row.amounts}", style=palette.muted)
-        return
     if row.marker:
-        text.append(row.marker, style=_marker_style(row.marker, palette))
+        text.append(f"  ({_sentence(row.marker.strip(' ()'))})", style=_marker_style(row.marker, palette))
 
 
 def tail_width(row: UsageRow) -> int:
@@ -215,7 +254,7 @@ def tail_width(row: UsageRow) -> int:
 
 def usage_row_text(row: UsageRow, layout: BarLayout, *, stale: bool = False) -> Text:
     """One bar row, sans tree glyph:
-    ``7d:     ━━━━━━━━━╸──────────┃──   38%   resets Dec 7 03:59   in 6d 1h``."""
+    ``7d:     ━━━━━━━━━╸──────────╴ ──   38%   Resets Dec 7 03:59 EST (in 6d 1h)``."""
     palette = layout.palette
     text = Text()
     text.append(f"{row.label + ':':<{layout.label_width + 1}} ", style=palette.muted)
@@ -226,6 +265,7 @@ def usage_row_text(row: UsageRow, layout: BarLayout, *, stale: bool = False) -> 
             stale=stale,
             threshold=switch_line(row.label, layout.threshold, layout.weekly_threshold),
             palette=palette,
+            gap=True,
         )
     )
     text.append(" ")
@@ -280,39 +320,71 @@ def account_header(
     plan: dict | None,
     plan_age: str | None,
     usable_in: str | None = None,
+    plan_end: int | None = None,
 ) -> Text:
     """`` 1  mujo  mujo@example.com  [Org]   ACTIVE   · Ultra``: the number
     dim, the alias bold in the accent, the email muted (bold when there is
     no alias), the ACTIVE badge on the accent (``[ACTIVE]`` without colour).
     ``usable_in`` (``cswap list --usable-first``) ends the line with
-    ``· usable in 40m`` for an account at its limit."""
+    ``· Usable in 40m`` for an account at its limit.
+
+    With ``plan_end`` (the column the bar rows' figures end at) the badge and
+    the plan sit right-aligned there, over the figures, and the name is cut
+    with an ellipsis to the room left of them."""
+    name = Text()
+    if alias:
+        name.append(alias, style=f"bold {palette.accent}")
+        name.append(f"  {email}", style=palette.muted)
+    else:
+        name.append(email, style="bold")
+    if tag:
+        name.append(f"  [{tag}]", style="dim")
+    if disabled:
+        name.append("  (Disabled)", style=palette.muted)
+    badge = Text()
+    if active:
+        if printer.colors_enabled():
+            badge.append(" ACTIVE ", style=f"bold {palette.background} on {palette.accent}")
+        else:
+            badge.append("[ACTIVE]")
+    plan_text = Text()
+    if plan:
+        plan_text.append(subscription.plan_label(plan) or "", style=plan_style(plan, palette))
+        if plan_age:
+            plan_text.append(f" ({plan_age})", style="dim")
+    usable = Text(f"  · Usable in {usable_in}" if usable_in else "", style=palette.muted)
+
     text = Text()
     text.append(f"{num:>3}  ", style="dim")
-    if alias:
-        text.append(alias, style=f"bold {palette.accent}")
-        text.append(f"  {email}", style=palette.muted)
-    else:
-        text.append(email, style="bold")
-    if tag:
-        text.append(f"  [{tag}]", style="dim")
-    if active:
-        text.append("  ")
-        if printer.colors_enabled():
-            text.append(
-                " ACTIVE ", style=f"bold {palette.background} on {palette.accent}"
-            )
-        else:
-            text.append("[ACTIVE]")
-    if disabled:
-        text.append("  (disabled)", style=palette.muted)
-    if plan:
-        text.append("  · ", style=palette.muted)
-        text.append(subscription.plan_label(plan) or "", style=plan_style(plan, palette))
-        if plan_age:
-            text.append(f" ({plan_age})", style="dim")
-    if usable_in:
-        text.append(f"  · usable in {usable_in}", style=palette.muted)
+    if plan_end is None:
+        text.append(name)
+        if active:
+            text.append("  ")
+            text.append(badge)
+        if plan:
+            text.append("  · ", style=palette.muted)
+            text.append(plan_text)
+        text.append(usable)
+        return text
+    right = Text()
+    for part in (badge, plan_text):
+        if part.plain:
+            right.append("  " if right.plain else "")
+            right.append(part)
+    room = plan_end - cell_len(right.plain) - 5 - 2
+    if cell_len(name.plain) > room >= 8:
+        name.truncate(room, overflow="ellipsis")
+    text.append(name)
+    if right.plain:
+        text.append(" " * max(2, plan_end - cell_len(text.plain) - cell_len(right.plain)))
+        text.append(right)
+    text.append(usable)
     return text
+
+
+def rule(columns: int) -> Text:
+    """A dim line across the whole window that separates the sections."""
+    return Text("─" * columns, style="dim")
 
 
 def _instance_tint(label: str, palette: Palette) -> str:
@@ -373,4 +445,84 @@ def _instance_rows(
         text.append("  ")
         text.append(_count_text(counts, palette))
         out.append(text)
+    return out
+
+
+def _split_worktree(cwd: str) -> tuple[str, str | None]:
+    """``(repository, worktree)`` of a Claude Code worktree path, else
+    ``(cwd, None)``."""
+    repo, found, name = cwd.partition("/.claude/worktrees/")
+    return (repo, name) if found else (cwd, None)
+
+
+def _folder(path: str) -> str:
+    return path.rstrip("/").rpartition("/")[2] or path
+
+
+def _wrap_names(names: list[str], width: int) -> list[str]:
+    """``names`` joined by commas on as few lines as fit ``width``."""
+    lines: list[str] = []
+    for i, name in enumerate(names):
+        piece = name + ("," if i < len(names) - 1 else "")
+        if lines and cell_len(f"{lines[-1]} {piece}") <= width:
+            lines[-1] += f" {piece}"
+        else:
+            lines.append(piece)
+    return lines
+
+
+def session_lines(
+    sections: list[tuple[Text, dict[tuple[str, str], dict[str, int]]]],
+    palette: Palette,
+    columns: int,
+) -> list[Text]:
+    """The running sessions under their accounts: a heading per account, then
+    one row per entrypoint and repository, the worktrees (or the session
+    count) after the name; the full path is left out::
+
+          2  alex@example.com
+             ├ ● Desktop  webapp  fix-login-form, dark-mode
+             └ ● CLI      api     (2 sessions)
+    """
+    out: list[Text] = []
+    for heading, groups in sections:
+        rows: dict[tuple[str, str], dict] = {}
+        for (label, cwd), counts in groups.items():
+            repo, worktree = _split_worktree(cwd)
+            row = rows.setdefault(
+                (label, repo), {"name": _folder(repo), "trees": [], "sessions": 0, "ide": 0}
+            )
+            if worktree:
+                n = counts["sessions"]
+                row["trees"].append(worktree + (f" ×{n}" if n > 1 else ""))
+            else:
+                row["sessions"] += counts["sessions"]
+            row["ide"] += counts["ide"]
+        label_w = max(cell_len(label) for label, _repo in rows)
+        name_w = max(cell_len(row["name"]) for row in rows.values())
+        out.append(heading)
+        for index, ((label, _repo), row) in enumerate(rows.items()):
+            last = index == len(rows) - 1
+            lead = 5 + 2 + 2 + label_w + 2 + name_w + 2
+            names = _wrap_names(row["trees"], max(columns - lead, 20))
+            extra = _count_text({"sessions": row["sessions"], "ide": row["ide"]}, palette)
+            show_count = (row["sessions"] > 1 and not row["trees"]) or row["ide"]
+            tint = _instance_tint(label, palette)
+            for j in range(max(len(names), 1)):
+                text = Text(" " * 5)
+                text.append(("└" if last else "├") if j == 0 else ("" if last else "│"), style="dim")
+                text.append(" ")
+                if j == 0:
+                    text.append("● ", style=tint)
+                    text.append(f"{label:<{label_w}}  ", style=tint)
+                    text.append(f"{row['name']:<{name_w}}  ")
+                else:
+                    text.append(" " * (2 + label_w + 2 + name_w + 2))
+                if j < len(names):
+                    text.append(names[j], style=palette.muted)
+                if j == max(len(names), 1) - 1 and show_count:
+                    text.append(" " if names else "")
+                    text.append(extra)
+                text.rstrip()
+                out.append(text)
     return out

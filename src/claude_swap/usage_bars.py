@@ -181,8 +181,12 @@ def bar_cells(
     stale: bool = False,
     threshold: float | None = None,
     palette: Palette = Palette.DARK,
+    tick: str = BAR_TICK,
+    gap: bool = False,
 ) -> Text:
-    """Just the bar glyphs: severity-coloured fill, track, optional tick."""
+    """Just the bar glyphs: severity-coloured fill, track, optional ``tick``.
+    With ``gap`` the switch line is a half-cell break instead: the cell there
+    keeps only its left half."""
     text = Text()
     if pct is None:
         text.append(BAR_EMPTY * width, style=palette.track)
@@ -197,8 +201,11 @@ def bar_cells(
     color = palette.severity(pct)
     fill_style = f"{color} dim" if stale else color
     for i in range(width):
-        if tick_at is not None and i == tick_at:
-            text.append(BAR_TICK, style=palette.sev_warn)
+        if tick_at is not None and i == tick_at and gap:
+            filled = i < full
+            text.append(BAR_HALF if filled else "╴", style=fill_style if filled else palette.track)
+        elif tick_at is not None and i == tick_at:
+            text.append(tick, style=palette.sev_warn)
         elif i < full:
             text.append(BAR_FILLED, style=fill_style)
         elif i == full and half:

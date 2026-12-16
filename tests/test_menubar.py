@@ -871,7 +871,7 @@ def test_the_relogin_tooltip_names_the_account_to_sign_in_again():
     note = menubar._account_display_usage(
         UsageEntry(sentinel=USAGE_RELOGIN_REQUIRED), 4
     )
-    assert note.endswith("run: cswap login 4")
+    assert note.endswith("Run: cswap login 4")
     assert menubar.menu_note(note) == "re-login needed"
 
 
