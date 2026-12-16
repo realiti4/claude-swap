@@ -53,7 +53,7 @@ from pathlib import Path
 from typing import ClassVar
 
 from claude_swap import oauth, poll_policy
-from claude_swap.exceptions import ClaudeSwitchError
+from claude_swap.exceptions import ClaudeSwitchError, LockError
 from claude_swap.json_output import SCHEMA_VERSION, USAGE_TOKEN_EXPIRED
 from claude_swap.lines import (
     BindingWindow,
@@ -2340,12 +2340,12 @@ class AutoSwitchEngine:
         self.demoted_from_live = False
         # The errno that stopped us, when it was not contention. None means
         # the ordinary case: somebody else holds it.
-        self._live_lock_error: OSError | None = None
+        self._live_lock_error: OSError | LockError | None = None
         if not self.dry_run:
             lock = FileLock(switcher.backup_dir / LIVE_LOCK_FILENAME, timeout=0)
             try:
                 got = lock.acquire()
-            except OSError as exc:
+            except (OSError, LockError) as exc:
                 # `acquire()` CREATES the lock's directory and file, so an
                 # unwritable backup_dir raises here -- the same reason
                 # `_retry_live_promotion` guards the identical call. This one
@@ -2833,7 +2833,7 @@ class AutoSwitchEngine:
                     self._live_lock_error = None
                     self._demotion_announced = False
                 return
-        except OSError as exc:
+        except (OSError, LockError) as exc:
             # `acquire()` creates the lock's directory and file, so an
             # unwritable backup_dir raises — and this runs BEFORE `tick()`'s
             # try, whose "never raises" is cli.py's 0/1/2/3 exit contract.
@@ -3405,6 +3405,8 @@ class AutoSwitchEngine:
         if self.switcher.is_account_disabled(current):
             self._unhealthy_ticks = 0
             self._idle_hold_since = None
+            if active_headroom is not None:
+                self._network_outage_logged = False
             trigger = "disabled-active"
         elif active_capped is not None:
             # A CAP IS NOT A LINE: no strategy, cooldown, hysteresis or
@@ -3414,6 +3416,8 @@ class AutoSwitchEngine:
             # cooldown and freshness sets, so it leaves now.
             self._unhealthy_ticks = 0
             self._idle_hold_since = None
+            if active_headroom is not None:
+                self._network_outage_logged = False
             trigger = "weekly-capped"
         elif (active_headroom is None or below) and _active_reading_blind(
             active_entry, self.clock()
