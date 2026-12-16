@@ -4,18 +4,22 @@
 leaves behind what a real sign-in leaves: an `oauthAccount` in the scratch
 `.claude.json` and a credential in the scratch store.
 """
+import errno
 import io
 import json
 import os
+import re
+import shlex
 import sys
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
-from claude_swap import macos_keychain, signin
-from claude_swap.exceptions import SignInError
+from claude_swap import locking, macos_keychain, signin
+from claude_swap.exceptions import LockError, SignInError
 from claude_swap.locking import FileLock
+from claude_swap.models import Platform
 from claude_swap.session import keychain_service_name
 
 CREDS = json.dumps({"claudeAiOauth": {
@@ -234,16 +238,49 @@ def test_claude_code_missing_is_reported_before_anything_runs(monkeypatch, backu
     assert claude.calls == 0
 
 
-def test_a_second_sign_in_is_refused_while_one_is_running(monkeypatch, backup):
+@pytest.mark.parametrize(
+    "platform, names_menu_bar, names_lsof",
+    [
+        (Platform.MACOS, True, True),
+        (Platform.LINUX, False, True),
+        (Platform.WINDOWS, False, False),
+    ],
+)
+def test_a_second_sign_in_is_refused_and_told_where_the_first_one_runs(
+    monkeypatch, backup, platform, names_menu_bar, names_lsof
+):
+    monkeypatch.setattr(Platform, "detect", staticmethod(lambda: platform))
     claude = FakeClaude()
-    held = FileLock(backup / ".signin.lock")
+    lock_path = backup / ".signin.lock"
+    held = FileLock(lock_path)
     assert held.acquire(timeout=0)
     try:
-        with pytest.raises(SignInError, match="in progress"):
+        with pytest.raises(SignInError, match="in progress") as refused:
             _run(monkeypatch, backup, claude)
     finally:
         held.release()
 
+    message = str(refused.value)
+    assert "Ctrl+C" in message
+    assert ("menu bar" in message) is names_menu_bar
+    assert (f"lsof {shlex.quote(str(lock_path))}" in message) is names_lsof
+    assert claude.calls == 0
+
+
+def test_a_lock_that_cannot_be_taken_is_not_reported_as_another_sign_in(
+    monkeypatch, backup
+):
+    reason = os.strerror(errno.ENOLCK)
+
+    def no_locks(fd):
+        raise OSError(errno.ENOLCK, reason)
+
+    monkeypatch.setattr(locking, "_lock_nowait", no_locks)
+    claude = FakeClaude()
+    with pytest.raises(LockError, match=re.escape(reason)) as raised:
+        _run(monkeypatch, backup, claude)
+
+    assert "in progress" not in str(raised.value)
     assert claude.calls == 0
 
 
