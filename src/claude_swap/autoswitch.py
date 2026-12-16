@@ -1331,10 +1331,21 @@ class AutoSwitchEngine:
                 now = self.clock()
                 if self._idle_hold_since is None:
                     self._idle_hold_since = now
+                # Only a recent failure holds: a mark the store never
+                # clears (a deferred pass leaves it) must not outlive the
+                # outage. Retries come every BACKOFF_CAP_S at most, well
+                # inside IDLE_HOLD_MAX_S; store and engine share one clock.
                 network = (
                     active_entry is not None
                     and active_entry.last_error == "network"
+                    and active_entry.last_attempt_at is not None
+                    and 0 <= now - active_entry.last_attempt_at
+                    <= IDLE_HOLD_MAX_S
                 )
+                if network:
+                    # The grace for any other failure starts when the
+                    # network returns.
+                    self._idle_hold_since = now
                 if network and not self._network_outage_logged:
                     self._network_outage_logged = True
                     _logger.info(
@@ -1350,8 +1361,11 @@ class AutoSwitchEngine:
                         NoSwitchEvent(
                             reason="active-idle",
                             detail=(
-                                "token expired while Claude Code is idle; "
-                                "resumes on next use"
+                                "token expired and the refresh cannot reach "
+                                "the network; resumes when it returns"
+                                if network
+                                else "token expired while Claude Code is "
+                                "idle; resumes on next use"
                             ),
                         )
                     )
@@ -1366,7 +1380,6 @@ class AutoSwitchEngine:
                 )
             else:
                 self._idle_hold_since = None
-                self._network_outage_logged = False
             self._unhealthy_ticks += 1
             if self._unhealthy_ticks < settings.unhealthy_ticks:
                 self._emit(

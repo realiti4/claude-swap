@@ -6291,12 +6291,12 @@ class ClaudeAccountSwitcher:
                                 ),
                             )
                         if result.error is not None:
-                            # Transient failure: backoff via store. A POST that
-                            # never left keeps the network kind so callers can
-                            # tell it from a dead token.
+                            # Transient failure: backoff via store. A network
+                            # failure keeps its kind so callers can tell it
+                            # from a dead token.
                             return FetchRecord(
                                 error=(
-                                    "network" if result.not_sent
+                                    "network" if result.offline
                                     else "refresh-failed"
                                 )
                             )
