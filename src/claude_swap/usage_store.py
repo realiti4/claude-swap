@@ -154,8 +154,8 @@ BACKOFF_MAX_SHIFT = 32
 # the server is not reliably ready. Measured over this machine's whole log
 # (the earlier "21 of 36"/"2 of 38" figures
 # do reproduce under the method below, on the OTHER of its two valid
-# readings; the figures below use the second reading; see the METHOD paragraph
-# for why the two differ; these figures age as the log grows —
+# readings; the figures below use the OPENING-deadline reading, the earlier ones
+# the LAST-deadline reading (see METHOD for why); these figures age as the log grows —
 # re-derive rather than trust them verbatim, using the method below), 20 of
 # 35 lapses re-blocked within 900s
 # of their own deadline (+2s..+887s), each earning a fresh full hour; the
@@ -1073,7 +1073,7 @@ def _failure_backoff_s(
     # (3600) — the ask=4000/3600 rows show the SAME park (3600) as ask=5000
     # once the ask exceeds it. General form, both arms:
     # `blind = park - max(0, ceiling - age_at_fail)`, where `ceiling` is
-    # `poll_policy.POST_429_MIN_INTERVAL_S` (360) on BOTH arms since that bound was removed —
+    # `poll_policy.POST_429_MIN_INTERVAL_S` (360) on BOTH arms since that change —
     # so `blind` saturates at the full `park` once `age_at_fail >= ceiling`,
     # which now happens almost immediately (360s in) rather than needing the
     # park's own length (3600s or 4500s) to elapse first.
