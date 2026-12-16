@@ -7442,7 +7442,7 @@ class TestDynamicStrategy:
         no candidate is a warm alternation partner (none has ever been
         active) — so the engine now holds on account 2.
 
-        The premise is unchanged -- the fixture's five peers
+        The cold fallback leaves that premise unchanged -- the fixture's five peers
         (Fable 90/91/91/94%, headroom 10/9/9/6) are what the fallback now
         makes reachable AT ALL (none was ever active, so every one of them
         is cold), but every one of them is walled on the SAME Fable axis
@@ -7609,7 +7609,7 @@ class TestDynamicStrategy:
         """The at-limit escape's tier-0 key ranked two candidates
         purely by which recovers sooner, even when one of them (headroom 0,
         every window gone) cannot serve at all until then and the other
-        (headroom > 0) can serve right now. Measured live
+        (headroom > 0) can serve right now. Measured live:
         active spent on 5h, account 2
         at 5h 97%/7d 72% (3 points of real headroom, 5h resetting in 30
         minutes) lost to account 6 fully spent on its own 7d window (5h
@@ -8601,7 +8601,7 @@ class TestWarmthAndAlternation375:
         )
         assert h.active_number() == 2
 
-    def test_narrows_375s_own_motivating_fleet_once_dwell_is_satisfied(
+    def test_the_perishing_carve_out_narrows_375s_own_motivating_fleet_once_dwell_is_satisfied(
         self, temp_home
     ):
         """`TestOutcomeDigest375`'s motivating fleet (active headroom 22,

@@ -3320,7 +3320,7 @@ class AutoSwitchEngine:
             # `cold_ordered`, and still had to clear `SPENT_HEADROOM_PCT`
             # to reach either list at all.
             #
-            # `warm_ordered + cold_ordered`, warm first, so
+            # The list is `warm_ordered + cold_ordered`, warm first, so
             # a lapsed rotation (no partner has switched inside the TTL,
             # `warm_ordered` empty) restarts on a cold one rather than
             # holding forever -- `_is_warm` still decides which tier a
@@ -5343,7 +5343,7 @@ class AutoSwitchEngine:
                 #
                 # Under the at-limit wait every peer holds a sliver at most, so
                 # who returns first leads and room breaks the tie. `dynamic`
-                # keeps its tier in front: a FULL account (h <= 0) serves
+                # keeps its full-account tier in front: a FULL account (h <= 0) serves
                 # nothing until it resets, one at 0 < h serves now.
                 neg_room, reset = most_room(num, h)
                 key: tuple = (
