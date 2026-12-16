@@ -9073,7 +9073,7 @@ class ClaudeAccountSwitcher:
     def _record_manual_switch(
         self, manual_source: str | None, from_ref: dict | None, to_ref: dict | None
     ) -> None:
-        """Leave a hand switch's trace for the engine (T1850). Only a hand
+        """Leave a hand switch's trace for the engine. Only a hand
         caller names a ``manual_source``; the engine's own switches stamp for
         themselves under the state lock and record nothing here."""
         if manual_source:

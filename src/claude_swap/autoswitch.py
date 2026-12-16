@@ -169,7 +169,7 @@ HORIZON_HEADROOM_RATIO = 2.0
 # this much.
 SPENT_HEADROOM_PCT = 3.0
 
-# The wall of the primary (T3400), the soonest-resetting usable account: it is spent
+# The wall of the primary, the soonest-resetting usable account: it is spent
 # to a 1-point band and left at a 99% reading. Not 100: a departure at the limit is a
 # live 429 the pin relays as a 401, which kills subagents. Every other account keeps
 # SPENT_HEADROOM_PCT, and an account's own threshold replaces either.
@@ -371,7 +371,7 @@ def _cooldown_yields_to_the_wall(
 
     IT CANNOT FLAP, BY CONSTRUCTION, and that is the check the tests make
     rather than a scenario: outside the at-limit escape
-    (`dynamic_at_limit_escape`, T0938), landing requires `h >
+    (`dynamic_at_limit_escape`), landing requires `h >
     SPENT_HEADROOM_PCT` and this departure requires `h <=
     SPENT_HEADROOM_PCT` — the two conditions are disjoint, so the ordinary
     landing path can never pick the account just left. The escape itself
@@ -519,7 +519,7 @@ PERISH_SOON_S = 24 * 3600.0
 
 
 def _perish_then_room_key(usage: dict | str | None, headroom: float, now: float) -> tuple:
-    """Sort key (T3167, the replay's ``rank_new``): accounts whose 7d resets
+    """Sort key (the replay's ``rank_new``): accounts whose 7d resets
     within ``PERISH_SOON_S`` first, soonest first (use it or lose it); the rest
     by most headroom. An account reset to 0% and not used since reports no
     ``resets_at``: it sits in the second group at full headroom, so it ranks
@@ -543,7 +543,7 @@ def expiring_order(
     landing_cost: Callable[[str], float],
     now: float,
 ) -> list[str]:
-    """The primary (T3400), as a list of at most one account: the soonest-resetting
+    """The primary, as a list of at most one account: the soonest-resetting
     account whose 7d room is worth spending first, spent to ``PRIMARY_WALL_PCT``.
     ``accounts[0]`` is the active, the rest the admissible OAuth candidates. This runs the
     walk at no switch cost (``switch_cost`` 0): the engine's own primary is the walk
@@ -575,7 +575,7 @@ def _expiring_walk(
     that serves (``headroom`` over that wall on every window). A reset's distance is no
     test, and neither is what a cold landing costs against the room: only a cold
     landing the 5h window cannot absorb waits for its roll, since it would wall that
-    window on arrival. A switch is not free either (T3733): an account other than the
+    window on arrival. A switch is not free either: an account other than the
     active (``accounts[0]``) is the primary only when its room exceeds ``switch_cost``
     (Ultra points), and when none does the first with room is, as before.
     """
@@ -664,7 +664,7 @@ def _plan_note(
 def _stay_progress(
     saved: object, account: str, since: float | None, levels: dict[str, float]
 ) -> dict:
-    """The tracker of the active's stay after this tick's reading (T3167).
+    """The tracker of the active's stay after this tick's reading.
 
     ``anchor`` is the binding window's level at the landing (or at the last
     window roll), ``rise`` the points spent before that roll, ``ran`` whether
@@ -744,7 +744,7 @@ def _rank_dynamic_candidates(
 ) -> tuple[list[str], list[str]]:
     """WARM-tiered candidates for a `dynamic` proactive/alternation switch
     (#375 item 3), each tier by `_perish_then_room_key` (a 7d reset within a
-    day first, the rest by most headroom; T3167), never the
+    day first, the rest by most headroom), never the
     hysteresis-margin key `best` uses, since a wall is coming either way and
     the question is only which account serves it, same reasoning
     `_rank_candidates_pass`'s at-limit escape already applies. EVERY
@@ -877,7 +877,7 @@ def _clears_landing_floor(
     """The time-only alternation's landing floor (``alternation_chunk_pct`` 0): a warm
     candidate keeps the cold cost's worth of headroom, a cold one strictly more than
     ``SPENT_HEADROOM_PCT`` after paying it. A candidate whose 7d resets before the active's
-    is waived on that window alone (T0758, T1850): its other windows still clear it."""
+    is waived on that window alone: its other windows still clear it."""
     h = floor_headroom.get(n, 0.0)
     if _perishes_before_active(usage.get(n), usage.get(current), now):
         windows = oauth.relevant_windows(usage.get(n), models)
@@ -900,7 +900,7 @@ def primary_warm_turn(
     now: float,
     handoff_s: float | None = None,
 ) -> tuple[str | None, list[str]]:
-    """``(pair, admitted)`` for an active that is the primary (T3400); the tick calls it (the
+    """``(pair, admitted)`` for an active that is the primary; the tick calls it (the
     "Next best" panel names the primary through `dynamic_expiring_walk` and does not read
     the warm turn). ``rotation`` is `_rotation_order`'s, ``floor_headroom`` and ``models`` its
     axis. The partners are those the tick admits: the percent step's room cut
@@ -910,7 +910,7 @@ def primary_warm_turn(
     primary holds), else the pair then the other partners in rotation order, which are
     fallbacks for a pair that cannot be landed on. A cold pair is due at once.
 
-    ``handoff_s`` (T3733) is the seconds until the primary hands off, as `_handoff_s` predicts
+    ``handoff_s`` is the seconds until the primary hands off, as `_handoff_s` predicts
     it: from the 7d reset and the 7d room at the fleet's rate only. Past two cache TTLs no
     turn is due, cold pair or not, since a turn that far ahead pays its cache rewrite for a
     cache that lapses again before the hand-off; the primary holds and the first turn is
@@ -951,7 +951,7 @@ def _rotation_order(
     now: float,
 ) -> list[str]:
     """The order `dynamic-healthy` rotates its landing in, before any admission. The
-    percent step (T3167, the default) ranks warm and cold in one list by
+    percent step (the default) ranks warm and cold in one list by
     `_perish_then_room_key`; the time-only alternation (``alternation_chunk_pct``
     0) lists warm before cold."""
     if settings.alternation_chunk_pct <= 0:
@@ -1602,7 +1602,7 @@ class AllExhaustedEvent(AutoSwitchEvent):
     # gate: every candidate was read, and the consumer separately requires
     # that one of them still holds room.
     deliberate_wait: bool = False
-    # T0938: the account `earliest_reset_at` is timing, an account_ref shape
+    # The account `earliest_reset_at` is timing, an account_ref shape
     # (`_ref`) like `active`/`from_ref`/`to_ref` elsewhere -- `_earliest_
     # recovery` takes the minimum over EVERY account, active included, so
     # without this `human()` had no way to say whether the wait it announced
@@ -1742,7 +1742,7 @@ def _perishes_before_active(
     now: float,
 ) -> bool:
     """Whether a candidate's 7-day window resets sooner than the active's own
-    (T0758): the active's own headroom will still be there next tick, but a
+    The active's own headroom will still be there next tick, but a
     candidate's window that resets first expires whatever it is not spent
     on. Both read through `_seven_day_reset_ts`. A None (unknown or already
     past) CANDIDATE reset is never "sooner" -- it sorts to +inf like the
@@ -2121,7 +2121,7 @@ def record_manual_switch(
     from_ref: dict | None,
     to_ref: dict | None,
 ) -> None:
-    """A hand switch leaves the engine's trace (T1850): a decisions-log line
+    """A hand switch leaves the engine's trace: a decisions-log line
     (when ``decision_log`` is on) and, for a real move, ``lastActiveAt`` for
     BOTH accounts at the hand's own time. Without it the dwell clock reads the
     engine's stale stamp on the account the owner just chose, and alternation
@@ -2169,7 +2169,7 @@ def record_manual_switch(
 def record_limit_switch(
     switcher: ClaudeAccountSwitcher, to_ref: dict | None, trigger: str = "at-limit"
 ) -> None:
-    """The pin's 429 wall switch leaves its trace (T3344): it calls ``switch()``
+    """The pin's 429 wall switch leaves its trace: it calls ``switch()``
     with no ``manual_source``, so without this ``last_engine_switch`` keeps
     answering with the engine's older switch. Only ``lastLimitSwitchAt``,
     ``lastLimitSwitchTo`` and ``lastLimitSwitchTrigger`` (the pin's own trigger,
@@ -3223,7 +3223,7 @@ class AutoSwitchEngine:
             walled escape does not return to the account left under `active-stale`
             until it is read; at the wall `_dynamic_rank` and the at-limit escape
             rule), the primary's walk over them, and the wall the active leaves at.
-            T3400: the primary, the soonest-resetting usable account, is spent to
+            The primary, the soonest-resetting usable account, is spent to
             `PRIMARY_WALL_PCT` and the wall is that while it is the active, so the
             classification below leaves it at a 99% reading. `_bars` stays the
             owner's thresholds (it also feeds the poll cadence)."""
@@ -3540,7 +3540,7 @@ class AutoSwitchEngine:
                 )
                 return TickOutcome.NO_ACTION
             trigger = "failover"
-            # T3500: a failover has not read the active, so it holds rather than land
+            # A failover has not read the active, so it holds rather than land
             # over a line, a peer's strategy bar (97 under `dynamic`) included. A peer
             # spent on 5h/7d is left to the ranking's "at its limit" refusal, so an
             # exhausted fleet is still reported as one (read unmodeled: `dynamic`'s
@@ -3661,7 +3661,7 @@ class AutoSwitchEngine:
                 bar_active = False
             return ordered, bar_active
 
-        # T3310, T3400: a switch to the primary is logged `expiring-window` while every
+        # A switch to the primary is logged `expiring-window` while every
         # gate downstream keeps reading `alternation` (or `proactive`).
         logged_trigger: str | None = None
 
@@ -3825,7 +3825,7 @@ class AutoSwitchEngine:
                 )
                 floor_headroom = unmodeled
                 model_window_dropped = True
-            # T3167: with `alternation_chunk_pct` > 0 (the default) the percent
+            # With `alternation_chunk_pct` > 0 (the default) the percent
             # step below decides WHEN and over WHICH list (warm and cold in
             # one, no perishing waiver); everything here describes the
             # time-only arm (`alternationChunkPct` 0).
@@ -3861,10 +3861,10 @@ class AutoSwitchEngine:
             # list, shared with `dynamic_ordered` below, so the fallback
             # past an untrustworthy top pick lands under the same bar.
             #
-            # T0758: the floor prices a switch against headroom that will
+            # The floor prices a switch against headroom that will
             # still be there later -- false for a candidate whose 7-day
             # window resets BEFORE the active's, since its remaining room
-            # expires unspent regardless. T1850: false for THAT WINDOW
+            # expires unspent regardless. False for THAT WINDOW
             # ONLY. A perishing candidate is waived on its 7-day headroom
             # and no other: its 5h and pinned-model-window headroom (every
             # window but the 7d, read on the axis `floor_headroom` is on)
@@ -3875,7 +3875,7 @@ class AutoSwitchEngine:
             # `cold_ordered`, and still had to clear `SPENT_HEADROOM_PCT`
             # to reach either list at all.
             #
-            # T0758 follow-up: `warm_ordered + cold_ordered`, warm first, so
+            # The list is `warm_ordered + cold_ordered`, warm first, so
             # a lapsed rotation (no partner has switched inside the TTL,
             # `warm_ordered` empty) restarts on a cold one rather than
             # holding forever -- `_is_warm` still decides which tier a
@@ -3912,7 +3912,7 @@ class AutoSwitchEngine:
             since = last_active_at.get(current)
             rotation_due = since is not None and now - since >= settings.alternation_chunk_seconds
             if settings.alternation_chunk_pct > 0:
-                # T3167: the step replaces the dwell timer (and, with it, the
+                # The step replaces the dwell timer (and, with it, the
                 # warm-before-cold split and the perishing waiver below).
                 alternation_admissible, rotation_due = self._step_alternation(
                     state=state, usage=usage, current=current, since=since, now=now,
@@ -3922,7 +3922,7 @@ class AutoSwitchEngine:
                     active_headroom=active_headroom, cold_cost=_cold_cost,
                 )
             partner = next(iter(alternation_admissible), None)
-            # T3400: the active is the primary. The step and the dwell no longer move it:
+            # The active is the primary. The step and the dwell no longer move it:
             # one partner (`primary_warm_turn`) takes a turn when its cache would lapse before
             # the next one (a cold one, never warmed or past the TTL, is due now); one that
             # cannot be landed on passes the turn to the next, which then becomes the pair.
@@ -3979,19 +3979,19 @@ class AutoSwitchEngine:
                 dynamic_ordered = escapees
             elif not alternation_admissible or not rotation_due:
                 # One label per story (item 5): a warm partner not yet
-                # dwelt on, or a cold one below the floor. T0758:
+                # dwelt on, or a cold one below the floor.
                 # `partner is not None` (a perishing candidate, or now
-                # T0807, a cold one the floor alone already admits) reads
+                # a cold one the floor alone already admits) reads
                 # the same as a warm partner here -- held by dwell, not by
                 # the floor -- or `below-floor` would blame a bar that
                 # already admitted it. Nothing can clear
                 # `_clears_the_landing_floor` while `partner is None`
-                # (T0807 dropped the giveback ceiling that used to let a
+                # (the giveback ceiling that used to let a
                 # floor-clearing candidate fall through here as `cold`),
                 # so `below-floor` alone covers every cold candidate left
                 # in this branch.
                 #
-                # T3167: in step mode a tick the step does not yet call for
+                # In step mode a tick the step does not yet call for
                 # returns no partner at all, so the chain above would blame the
                 # floor for what the step holds: `below-threshold`, the
                 # watcher's quiet label for a hold by design.
@@ -5557,7 +5557,7 @@ class AutoSwitchEngine:
             # zero here: `at-limit` is set only when the active is at zero.
             and best_candidate_headroom <= SPENT_HEADROOM_PCT
         )
-        # T0938: `dynamic`'s own landing bar (below) exists to keep a
+        # `dynamic`'s own landing bar (below) exists to keep a
         # PROACTIVE move off a still-walled candidate — it has no business
         # gating the at-limit escape, which is choosing WHERE to be stuck,
         # not whether to move at all. Scoped to exactly the case
@@ -5655,7 +5655,7 @@ class AutoSwitchEngine:
                 # spent one is admitted whenever it returns (the all-above
                 # key below orders them soonest return first).
                 #
-                # NEVER ON FAILOVER (T3500): the active was not read, so there is
+                # NEVER ON FAILOVER: the active was not read, so there is
                 # no provable return to beat, and the 5h/7d retry's unmodeled
                 # reading of a header-probe active can still show one.
                 if not (
@@ -5713,7 +5713,7 @@ class AutoSwitchEngine:
                 # lines would re-trigger on the very next tick. At-limit and failover
                 # are escapes that skip this whole block — any account with real
                 # headroom beats a blocked or dead one. Failover's over-line candidates
-                # with room were already cut at selection (T3500).
+                # with room were already cut at selection.
                 #
                 # AT-LIMIT ONLY WHEN `about_to_wall` IS FALSE ON THIS AXIS.
                 # `about_to_wall` is axis-local (computed from the
@@ -5732,7 +5732,7 @@ class AutoSwitchEngine:
                 # with no room on the axis this pass ranks by, even when
                 # every account is above the threshold — UNLESS the active
                 # itself is genuinely walled (`dynamic_at_limit_escape`,
-                # T0938): there "recovers soonest" is not a future
+                # there "recovers soonest" is not a future
                 # optimisation, it is the only question left, the same one
                 # `best`/`consume-first`'s own at-limit escape below already
                 # answers on a spent active. The `all_above` escape below
@@ -5867,7 +5867,7 @@ class AutoSwitchEngine:
                 #
                 # Under the at-limit wait every peer holds a sliver at most, so
                 # who returns first leads and room breaks the tie. `dynamic`
-                # keeps its T1083 tier in front: a FULL account (h <= 0) serves
+                # keeps its full-account tier in front: a FULL account (h <= 0) serves
                 # nothing until it resets, one at 0 < h serves now.
                 neg_room, reset = most_room(num, h)
                 key: tuple = (
@@ -6512,7 +6512,7 @@ class AutoSwitchEngine:
         active_headroom: float,
         cold_cost: Callable[[str], float],
     ) -> tuple[list[str], bool]:
-        """`dynamic`'s percent step (T3167): ``(ordered, ready)``, the targets a
+        """`dynamic`'s percent step: ``(ordered, ready)``, the targets a
         rotation may land on and whether it should happen now.
 
         The step is measured on the active's 5h/7d windows (the replay's

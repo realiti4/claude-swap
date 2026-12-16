@@ -105,7 +105,7 @@ class AutoSwitchSettings:
     # 19-session fleet). The Ultra (Max 20x) figure; a Max 5x account pays 4x it.
     cold_switch_cost_pct: float = 20.0
     # `dynamic` only: the 7d room (Ultra points) a candidate needs to be the primary over
-    # staying put. The cost of one REAL switch (a change of primary), measured on lmd42
+    # staying put. The cost of one REAL switch (a change of primary), measured on one host
     # 2026-11-09..12-08 as cache-rewrite excess: ~7.5 M ieq a switch (6.1 M when the target
     # was touched in the hour before, 9.4 M cold), against ~7.7 M ieq per 7d Ultra point,
     # so about 1 point. 7.5 M is the switch, 7.7 M the point. The audit's ~1.05 M ieq a

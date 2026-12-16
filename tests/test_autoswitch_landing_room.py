@@ -569,7 +569,7 @@ class TestFailoverNeverLandsOverTheLine:
     under `dynamic`, whatever window and whatever weekly line). Measured 2026-11-16:
     a host egress loss read the active as `usage unknown (network)` for three ticks,
     the first peer to read again sat at 7d 99% with no threshold of its own, and the
-    engine moved onto it. The veto is the candidate-selection one (T3465)."""
+    engine moved onto it. The veto is the candidate-selection one."""
 
     def test_a_blind_active_holds_when_the_only_readable_peer_is_over_the_dynamic_bar(
         self, temp_home
@@ -588,7 +588,7 @@ class TestFailoverNeverLandsOverTheLine:
 
     def test_the_other_peers_being_unreadable_does_not_open_it(self, temp_home):
         # The incident's shape: one peer reads (over), the rest stay unreadable. That
-        # exit is `no-comparison`, as T3465 pins it (every_hold_names_a_vetoed_peer).
+        # exit is `no-comparison`, as every_hold_names_a_vetoed_peer pins it.
         h = _fleet(temp_home, 3, strategy="dynamic", threshold=90.0)
         outcome = _fail_over(h, {"1": None, "2": _usage7(10, 99, _R_LATER), "3": None})
         _held_in_place(h, outcome, "Account-2 (line 97%)", reason="no-comparison")

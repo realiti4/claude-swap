@@ -2691,7 +2691,7 @@ class TestPanelOrderIsTheEnginesOrder:
     def test_an_active_at_97_is_walled_unless_it_is_the_primary(
         self, active_resets_in, trigger
     ):
-        """T3400: the soonest reset is spent to 99%, so the panel's trigger for an active
+        """The soonest reset is spent to 99%, so the panel's trigger for an active
         at 97% (5h) reads healthy while it is that account, as the tick does."""
         def entry(five, secs):
             return UsageEntry(
@@ -2738,7 +2738,7 @@ class TestPanelOrderIsTheEnginesOrder:
         ids=["the-active-is-the-primary", "a-partner-is-the-primary"],
     )
     def test_dynamic_prints_no_plan_line(self, active_resets_in):
-        """T3440: the engine's hold line (`_plan_note`: points to 99%, share of turns, the
+        """The engine's hold line (`_plan_note`: points to 99%, share of turns, the
         partner kept warm) stays in its decisions log; the panel never prints it."""
         now = time.time()
         rendered = _autoview_text(
@@ -4981,7 +4981,7 @@ class TestUnswitchableRowsAreListed:
             self._acct("7", "active@x.com", switchable=True, last_good={
                 "five_hour": {"pct": 5.0}, "seven_day": {"pct": 98.0},
             }),
-            # T3400: 5h 85 keeps close from being the primary (a cold landing costs 20),
+            # 5h 85 keeps close from being the primary (a cold landing costs 20),
             # and far has no reset known, so neither is pulled ahead of the partition.
             self._acct("4", "close@x.com", switchable=True, last_good={
                 "five_hour": {"pct": 85.0}, "seven_day": {

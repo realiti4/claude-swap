@@ -1,4 +1,4 @@
-"""T3167: `dynamic` alternates on a PERCENT step of the active's binding
+"""`dynamic` alternates on a PERCENT step of the active's binding
 window (`autoswitch.alternationChunkPct`), warms cold accounts early, ranks a
 reset-from-full account first, and charges a cold landing to the window the
 account really has.
@@ -51,7 +51,7 @@ def _capture(name: str, seven: float | None = None) -> dict:
             window["resets_at"] = (datetime.now(timezone.utc) + timedelta(days=3)).isoformat()
     usage = oauth.build_usage_result(raw)
     assert usage is not None and "five_hour" not in usage
-    usage["seven_day"].pop("resets_at", None)  # T3400: a known reset makes the account the primary
+    usage["seven_day"].pop("resets_at", None)  # a known reset makes the account the primary
     if seven is not None:
         usage["seven_day"]["pct"] = seven
     return usage
@@ -247,7 +247,7 @@ def test_an_account_without_room_for_the_step_is_not_admissible_even_warm(temp_h
 
 
 def test_a_zero_percent_account_with_no_reset_is_not_the_primary(temp_home):
-    """T3400: the primary is the soonest reset there is. 3, reset-from-full, has
+    """The primary is the soonest reset there is. 3, reset-from-full, has
     none, so 2 (3 days out, headroom 20) is landed on before it, as `expiring-window`."""
     h = _harness(temp_home)
     now = h.clock.now + 360.0
@@ -323,7 +323,7 @@ def test_the_cost_is_the_ultra_figure_and_four_times_that_on_max_5x():
         # 20 points of room: warm clears 18.2, cold does not clear 18.2 + 3
         (_capture("usage_removed_5h_slot7.json", 80.0), True, 80.0, True),
         (_capture("usage_removed_5h_slot7.json", 80.0), False, 80.0, False),
-        # the default cost is 4.5 7d-points: T3113's case, 15 - 4.5 clears the wall
+        # the default cost is 4.5 7d-points: 15 - 4.5 clears the wall
         (_capture("usage_removed_5h_slot7.json", 85.0), False, 20.0, True),
         # the same 7d room behind a live 5h window keeps today's refusal
         (_u(10.0, 85.0), False, 20.0, False),

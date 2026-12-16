@@ -793,7 +793,7 @@ class TestWeeklyThreshold:
 
 
 class TestAlternationChunkPct:
-    """T3167: `autoswitch.alternationChunkPct`, the percent step `dynamic`
+    """`autoswitch.alternationChunkPct`, the percent step `dynamic`
     alternates on. 20 by default (the replay's winner; the order's 3 never
     passed the acceptance), 0 turns the step off (time-only alternation)."""
 
@@ -816,7 +816,7 @@ class TestAlternationChunkPct:
 
 
 class TestSwitchCostPct:
-    """T3733: `autoswitch.switchCostPct`, the 7d room a candidate needs to be worth a real
+    """`autoswitch.switchCostPct`, the 7d room a candidate needs to be worth a real
     switch (the cache rewrite, ~1 Ultra point). 0 prices nothing."""
 
     def test_default_and_zero_disables(self, tmp_path: Path):

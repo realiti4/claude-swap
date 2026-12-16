@@ -2214,7 +2214,7 @@ class TestAdaptiveScheduler:
     ):
         # Not a 429: nothing says the account is merely being throttled, so
         # the failover escape keeps its landing rule (any account under its
-        # own line, T3500), here 2 points of room, short of the hysteresis a
+        # own line), here 2 points of room, short of the hysteresis a
         # verified landing needs.
         h = self._harness(temp_home, monkeypatch, accounts=2, unhealthy_ticks=1)
         counts: dict[str, int] = {}
@@ -6604,7 +6604,7 @@ class TestAModelWindowIsNotABlackout:
         assert "full" not in text, text
 
     def test_the_poll_payload_carries_switch_bar(self):
-        """T0815: `switch_bar` already drives `human()`/`_describe()` (the
+        """`switch_bar` already drives `human()`/`_describe()` (the
         test above) but `_fields()` never put it in the JSON payload a
         consumer reads -- so a client rendering the poll never learned the
         dynamic bar differs from `threshold`. Additive field."""
@@ -6925,7 +6925,7 @@ class TestDynamicStrategy:
     room on the axis in force — even when every account is above the
     threshold, where the pre-existing ``all_above`` recovery-axis escape
     otherwise admits one on a "recovers soonest" basis alone. One
-    exception (T0938): when the ACTIVE is itself genuinely walled
+    exception: when the ACTIVE is itself genuinely walled
     (``about_to_wall``) on an ``at-limit`` trigger, the escape
     (``dynamic_at_limit_escape``) does bypass that landing rule, ranked by
     soonest recovery — "choosing WHERE to be stuck" rather than "landing
@@ -7446,7 +7446,7 @@ class TestDynamicStrategy:
         seeded, so it reads `None` for the whole test -- no switch ever
         fires here to set it).
 
-        T0807 re-pin: before the cold fallback, a bar-clearing cold entry
+        Before the cold fallback, a bar-clearing cold entry
         could only enter `alternation_admissible` through the perishing
         exemption (account 7's 7-day reset is 100h out, well after
         account 5's ~14h, so that exemption never applied either) -- so
@@ -7483,7 +7483,7 @@ class TestDynamicStrategy:
             "10% Fable headroom must stand, not be widened to 38"
         )
 
-        _xw_stamp(h, **{"7": 120.0})  # T3400: a cold partner's turn is due at once; 7 is warm
+        _xw_stamp(h, **{"7": 120.0})  # a cold partner's turn is due at once; 7 is warm
         switches = 0
         reasons = []
         for _ in range(10):
@@ -7502,7 +7502,7 @@ class TestDynamicStrategy:
             "7's later-resetting weekly window must not admit it either"
         )
         assert h.active_number() == 5
-        # T0807: every hold reads as `below-threshold` (#375: `dynamic`'s
+        # Every hold reads as `below-threshold` (#375: `dynamic`'s
         # proactive arm needs `about_to_wall` (SPENT_HEADROOM_PCT=3.0),
         # and account 5's headroom (10, no longer widened by this round's
         # fix) is nowhere near it either; account 7 is a real admissible
@@ -7521,7 +7521,7 @@ class TestDynamicStrategy:
         no candidate is a warm alternation partner (none has ever been
         active) — so the engine now holds on account 2.
 
-        T0807: re-pinned, premise unchanged -- the fixture's five peers
+        The cold fallback leaves that premise unchanged -- the fixture's five peers
         (Fable 90/91/91/94%, headroom 10/9/9/6) are what the fallback now
         makes reachable AT ALL (none was ever active, so every one of them
         is cold), but every one of them is walled on the SAME Fable axis
@@ -7530,7 +7530,7 @@ class TestDynamicStrategy:
         clears the floor, so the hold survives unchanged."""
         h = self._owner_harness(temp_home, active_num=2)
         fleet_usage = self._owner_fleet(h.clock.now)
-        # T3400: an account with a known reset is the primary and is landed on whatever
+        # An account with a known reset is the primary and is landed on whatever
         # the floor says; with none known this stays the floor's hold.
         for num in ("1", "3", "4", "5"):
             del fleet_usage[num]["seven_day"]["resets_at"]
@@ -7538,7 +7538,7 @@ class TestDynamicStrategy:
         assert outcome is TickOutcome.NO_ACTION, (
             f"got {outcome} — account 2's headroom (6) is not "
             "`about_to_wall`, and no peer clears the 20-point floor, so "
-            "#375/T0807's `dynamic` must not move"
+            "#375's `dynamic` must not move"
         )
         assert h.active_number() == 2
 
@@ -7625,7 +7625,7 @@ class TestDynamicStrategy:
     def test_the_wall_is_taken_on_the_account_that_lifts_first_under_dynamic(
         self, temp_home
     ):
-        """T0938 item 1, `dynamic` twin of
+        """`dynamic` twin of
         `TestDecisionTable.test_the_wall_is_taken_on_the_account_that_lifts_first`.
 
         The owner's live case: both accounts spent (97-100% used), and
@@ -7685,11 +7685,11 @@ class TestDynamicStrategy:
     def test_a_peer_with_real_headroom_beats_a_fully_spent_one_under_dynamic(
         self, temp_home
     ):
-        """T1083: the at-limit escape's tier-0 key ranked two candidates
+        """The at-limit escape's tier-0 key ranked two candidates
         purely by which recovers sooner, even when one of them (headroom 0,
         every window gone) cannot serve at all until then and the other
         (headroom > 0) can serve right now. Measured live
-        (task-T1084/usage-poll-hypothesis.md): active spent on 5h, account 2
+        active spent on 5h, account 2
         at 5h 97%/7d 72% (3 points of real headroom, 5h resetting in 30
         minutes) lost to account 6 fully spent on its own 7d window (5h
         0%/7d 100%, resetting in 10 minutes) purely because 10 minutes beats
@@ -7725,11 +7725,11 @@ class TestDynamicStrategy:
     def test_the_soonest_reset_wins_among_several_walled_candidates_under_dynamic(
         self, temp_home
     ):
-        """T0938 item 1, three-account version of the test above: with a
+        """Three-account version of the test above: with a
         SINGLE walled candidate, that test only ever exercises the at-limit
         escape's landing-gate bypass, never the tiered KEY (~3853) that
         chooses BETWEEN two such candidates. Active, X and Y are all fully
-        spent (headroom 0, T1083: a peer with any real headroom left now
+        spent (headroom 0: a peer with any real headroom left now
         wins outright regardless of reset order, so this stays the "which
         of several FULL peers" case) -- but Y's 5h window resets in ten
         minutes against X's two hours. Among equally full peers the
@@ -7772,7 +7772,7 @@ class TestWarmthAndAlternation375:
     """
 
     def _harness(self, temp_home, **kwargs):
-        # The percent step (T3167, tests/test_alternation_step.py) is off here:
+        # The percent step (tests/test_alternation_step.py) is off here:
         # this class pins the time-only alternation `alternationChunkPct` 0 keeps.
         kwargs.setdefault("alternation_chunk_pct", 0.0)
         h = EngineHarness(temp_home, strategy="dynamic", **kwargs)
@@ -7831,7 +7831,7 @@ class TestWarmthAndAlternation375:
         """Active not `about_to_wall` -- clearing the floor is not enough
         on its own to switch.
 
-        T0807 re-pin: account 2 clears the landing floor now (20 --
+        Account 2 clears the landing floor now (20 --
         headroom 50 against the active's 22), so it is a genuine
         admissible partner (`partner is not None`), not merely a cold
         entry the old reason-classifier noticed in passing. `since` is
@@ -7937,7 +7937,7 @@ class TestWarmthAndAlternation375:
             "2": _usage7(96.0, 0.0, _iso_at(now + 3600)),
             # cold, headroom 4 -- below the 20 floor, resets in 1h
             "3": _usage(50.0),
-            # cold, headroom 50 -- clears the floor, no reset known (T3400: a known reset
+            # cold, headroom 50 -- clears the floor, no reset known (a known reset
             # would make it the primary, landed on whatever the floor says)
         })
         assert outcome is TickOutcome.SWITCHED
@@ -8035,7 +8035,7 @@ class TestWarmthAndAlternation375:
         """m3: pin `_is_warm`'s `<`, not `<=` -- exactly `now - ttl` reads
         cold. A mutant flipping the comparison must fail this.
 
-        T0807: cold is no longer unreachable (the fallback admits it once
+        Cold is no longer unreachable (the fallback admits it once
         it clears the floor), so admission alone can no longer tell warm
         from cold here -- `_is_warm`'s boundary now decides PREFERENCE:
         account 3, genuinely cold (never active) but holding MORE
@@ -8069,7 +8069,7 @@ class TestWarmthAndAlternation375:
         """m3's other half: one second inside the boundary must still be
         warm -- pins the same `<` from the other side.
 
-        T0807: account 3, genuinely cold (never active) and holding MORE
+        Account 3, genuinely cold (never active) and holding MORE
         headroom than account 2, is added so the pin is on PREFERENCE, not
         admission -- account 2 (warm) must still win the pick over a
         richer cold rival, or `warm_ordered`'s priority is broken."""
@@ -8094,10 +8094,10 @@ class TestWarmthAndAlternation375:
             "over a cold rival with more headroom"
         )
 
-    # -- T0807: a lapsed rotation restarts on a cold partner --------------
+    # -- a lapsed rotation restarts on a cold partner ---------------------
 
     def test_bootstrap_alternation_restarts_on_a_cold_partner(self, temp_home):
-        """T0807: `alternation_admissible` used to be warm-only (plus the
+        """`alternation_admissible` used to be warm-only (plus the
         perishing exemption), so a peer that has NEVER been active -- no
         `last_active_at` entry at all, permanently cold -- was unreachable
         by alternation no matter how much real headroom it carried; once
@@ -8159,7 +8159,7 @@ class TestWarmthAndAlternation375:
         switch fires at the chunk boundary regardless of the cold
         fallback.
 
-        T0807: driven at the owner's 2026-09-19 wide-headroom-gap shape
+        Driven at the owner's 2026-09-19 wide-headroom-gap shape
         (77 vs 28) that dropping `ALTERNATION_MAX_GIVEBACK_PCT` newly
         admits under `dynamic`, to prove `best` still never alternates
         there."""
@@ -8178,7 +8178,7 @@ class TestWarmthAndAlternation375:
     def test_cold_partner_at_the_bare_floor_is_not_worth_the_rewrite_cost(
         self, temp_home
     ):
-        """Correctness review of T0807: a cold landing pays the real
+        """Correctness review: a cold landing pays the real
         re-write cost -- `cold_switch_cost_pct` IS that measured cost
         (settings.py's own docstring, ~19 5h-points) -- so a candidate
         admitted at the bare floor (20) would arrive almost spent, a real
@@ -8442,7 +8442,7 @@ class TestWarmthAndAlternation375:
     ):
         """The owner, 2026-09-19, from the live TUI: periodic cache-warm
         rotation was not happening -- five accounts sat at 5h 0% while
-        one stayed active throughout. Measured on lmd42 against the
+        one stayed active throughout. Measured on one host against the
         shipped ref: a warm partner at headroom 28 against an active at
         headroom 77 (dwell elapsed) was refused 38 consecutive ticks,
         all reading `no switch: below-threshold`, on the since-removed
@@ -8549,7 +8549,7 @@ class TestWarmthAndAlternation375:
         assert sw.trigger == "alternation", sw.trigger
         assert h.active_number() == 2
 
-    # -- item 5 (T0758): a perishing window is exempt from the floor,
+    # -- item 5: a perishing window is exempt from the floor,
     # and from warm-only sourcing -----------------------------------------
 
     def test_the_owners_row_a_perishing_candidate_is_taken_over_a_distant_reset(
@@ -8578,7 +8578,7 @@ class TestWarmthAndAlternation375:
             "cold and below the ordinary floor"
         )
         sw = next(e for e in h.events if isinstance(e, SwitchEvent))
-        assert sw.trigger == "expiring-window", sw.trigger  # T3400: the primary
+        assert sw.trigger == "expiring-window", sw.trigger  # the primary
         assert h.active_number() == 2
 
     def test_control_the_floor_still_binds_when_the_candidates_reset_is_later(
@@ -8629,7 +8629,7 @@ class TestWarmthAndAlternation375:
         )
         assert h.active_number() == 2
 
-    # -- T1850: a hand switch is recorded and restarts the dwell ----------
+    # -- a hand switch is recorded and restarts the dwell -----------------
 
     def test_t1850_a_hand_switch_restarts_the_dwell_and_logs_itself(self, temp_home):
         """Owner trace 2026-10-05: the engine stamped #5 at T, the owner
@@ -9670,7 +9670,7 @@ class TestPhase2RefetchKeepsTheDynamicModelBasis:
 
         h.clock.advance(301.0)  # past cooldown_seconds (default 300)
         out2 = h.tick_with_usage({
-            "1": acct(20, 5, 97, 50),   # model-gated headroom 3.0; resets after 2 (T3400)
+            "1": acct(20, 5, 97, 50),   # model-gated headroom 3.0; resets after 2
             "2": acct(92, 20, 90, 30),  # holds real headroom, well over 3
         })
         assert out2 is TickOutcome.NO_ACTION, (
@@ -9816,7 +9816,7 @@ class TestEveryAccountAboveThreshold:
         assert h.active_number() == 3
 
     def test_a_failover_holds_when_every_candidate_is_above(self, temp_home):
-        """Failover cannot read the active, and never lands over a line (T3500),
+        """Failover cannot read the active, and never lands over a line,
         every candidate above included: the room ranking above is the at-limit
         escape's, and a failover holds."""
         h = self._fleet(temp_home, 3, strategy="consume-first")
@@ -17356,7 +17356,7 @@ class TestASpendOnlyAccountNeverDisarmsTheBlackoutPredicate:
     def _u(five_h, seven_d, fable, days_out=3):
         now = 1_000_000.0
         seven = {"pct": seven_d}
-        if days_out is not None:  # T3400: with none known the account is not the primary
+        if days_out is not None:  # with none known the account is not the primary
             seven["resets_at"] = _iso_at(now + days_out * 86400)
         return {
             "five_hour": {"pct": five_h},
@@ -17694,7 +17694,7 @@ class TestPerAccountSwitchThreshold:
         assert outcome is TickOutcome.SWITCHED
         assert h.active_number() == 2
 
-    @pytest.mark.parametrize("strategy", ["consume-first", "dynamic"])  # T3400: dynamic too
+    @pytest.mark.parametrize("strategy", ["consume-first", "dynamic"])  # dynamic too
     def test_the_soonest_reset_ordering(self, temp_home, strategy):
         h = self._harness(temp_home, strategy)
         self._set(h, 1, 80.0)
@@ -18775,7 +18775,7 @@ def test_last_engine_switch_drops_a_malformed_entry_and_never_raises(tmp_path, r
     assert last_engine_switch(tmp_path) == expected
 
 
-# -- an expiring 7d window pulls the switch (T3310) --------------------------
+# -- an expiring 7d window pulls the switch ---------------------------------
 
 _H = 3600.0
 _D = 24 * _H
@@ -19054,7 +19054,7 @@ class TestAnExpiringWindowPullsTheSwitch:
 
 
 class TestThePrimaryIsSpentToItsWall:
-    """T3400: the soonest-resetting usable account is the engine's default landing and
+    """The soonest-resetting usable account is the engine's default landing and
     is spent to a 1-point band (leave at a 99% reading, `proactive`); one partner gets a
     short warm turn inside the cache TTL. Partners keep the 97% line."""
 
@@ -19214,7 +19214,7 @@ class TestThePrimaryIsSpentToItsWall:
 
     @staticmethod
     def _primary_active(h, partners: dict) -> dict:
-        """1 is the primary (7d 40%, resets in 1 h, inside two TTLs: T3733 holds a warm turn
+        """1 is the primary (7d 40%, resets in 1 h, inside two TTLs: the switch cost holds a warm turn
         that is further from the hand-off); ``partners``: number -> (7d %, reset)."""
         fleet = {"1": _xw(h, 10.0, 40.0, 1 * _H), "4": _xw(h, 100.0, 100.0, 6.9 * _D)}
         fleet.update({n: _xw(h, 10.0, pct, left) for n, (pct, left) in partners.items()})
@@ -19515,7 +19515,7 @@ def _sc_walk(usage: dict, headroom: dict, plans: dict | None = None, **settings)
 
 
 class TestTheSwitchCostIsPricedInTheWalk:
-    """T3733: a real switch (a change of primary) rewrites the cache: measured on lmd42,
+    """A real switch (a change of primary) rewrites the cache: measured on one host,
     2026-11-09..12-08, ~7.5 M input-equivalent tokens a switch (6.1 M when the target was
     touched in the hour before, 9.4 M cold) against ~7.7 M per 7d Ultra point, so about one
     point (`switchCostPct`). A candidate is the primary only when its room exceeds that."""
