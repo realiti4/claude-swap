@@ -261,7 +261,7 @@ def _corroborating_daemon_port(_switcher, timeout: float = 1.0):
     except (KeyError, TypeError, ValueError):
         port = 0
     in_range = 0 < port <= 65535
-    # ESRCH is also what a live daemon in ANOTHER pid namespace reads as (lmd42:
+    # ESRCH is also what a live daemon in ANOTHER pid namespace reads as (the
     # pin on the host, sessions in a container): its own /health is the witness.
     if not _pid_is_alive(pid) and not (in_range and _health_pid(port, timeout) == pid):
         return None

@@ -6706,7 +6706,7 @@ class TestADaemonRecordCorroboratesAOneShotProbe:
 
     @contextlib.contextmanager
     def _across_a_pid_namespace(self, tmp_path, monkeypatch, health):
-        """The lmd42 shape: the daemon's pid is invisible here
+        """The cross-namespace shape: the daemon's pid is invisible here
         (`_pid_is_alive` says dead, on every OS) while its port serves
         `/health` as `health` (None: nothing serves). One missed connect is
         simulated with `_port_answers`. Yields (switcher, config path,
@@ -6754,7 +6754,7 @@ class TestADaemonRecordCorroboratesAOneShotProbe:
     def test_a_pid_this_namespace_cannot_see_is_alive_when_health_names_it(
         self, tmp_path, monkeypatch
     ):
-        """T2938, the defect: ESRCH on the recorded pid is not proof of death
+        """The defect: ESRCH on the recorded pid is not proof of death
         while the recorded port's /health answers as that pid."""
         from claude_swap import pin
 
@@ -6767,7 +6767,7 @@ class TestADaemonRecordCorroboratesAOneShotProbe:
     def test_ensure_leaves_the_env_wired_when_health_names_the_recorded_pid(
         self, tmp_path, monkeypatch
     ):
-        """T2938, end to end: `--ensure` must not strip the wiring of a
+        """End to end: `--ensure` must not strip the wiring of a
         daemon in another pid namespace that answers as its recorded pid."""
         from claude_swap import pin
 
@@ -6796,7 +6796,7 @@ class TestADaemonRecordCorroboratesAOneShotProbe:
     def test_an_unseen_pid_is_dead_when_health_does_not_name_it(
         self, tmp_path, monkeypatch, health
     ):
-        """T2938, the old verdict stands: no /health answer as the recorded
+        """The old verdict stands: no /health answer as the recorded
         pid means the ESRCH is read as death and the wiring is condemned."""
         from claude_swap import pin
 
@@ -13417,7 +13417,7 @@ class TestAPinKeepsItsIdsOutOfSlotBackups:
         assert self._ids(sw._read_account_credentials("11", "b@example.com")) == {}, (
             "DEFECT: the pin's stamped ids went into another account's backup")
         assert sw._read_account_credentials("1", "test@example.com") == slot1
-        # The live credential's ids are #199's to keep (T3756), not asserted here.
+        # The live credential's ids are #199's to keep, not asserted here.
         assert json.loads(mock_claude_config.read_text())["oauthAccount"][
             "accountUuid"] == "test-uuid-1234"
 
