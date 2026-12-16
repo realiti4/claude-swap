@@ -13149,6 +13149,34 @@ class TestDisabledActiveReviewFindings:
         })
         assert harness.engine._network_outage_logged is False
 
+    def test_a_readable_overloaded_active_clears_the_network_line_flag(
+        self, harness, tmp_path, monkeypatch
+    ):
+        """Same gap as the disabled arm, for `overloaded`."""
+        trace = tmp_path / "trace.log"
+        trace.write_bytes(b"")
+        monkeypatch.setattr(autoswitch, "_trace_path", lambda switcher: trace)
+        harness.engine.settings = replace(harness.engine.settings, strategy="best")
+        entries = {
+            n: _entry_for(v, harness.clock.now)
+            for n, v in {
+                "1": _usage(10.0), "2": _usage(10.0), "3": _usage(10.0),
+            }.items()
+        }
+        with patch.object(
+            harness.switcher, "usage_entries_by_account", return_value=entries
+        ):
+            harness.engine.tick()               # baseline tick, arms the trace
+            harness.engine._network_outage_logged = True
+            trace.write_bytes(
+                b"".join(_trace_line(s) for s in [529, 529, 529, 200, 200])
+            )
+            harness.engine.tick()
+        assert [e.trigger for e in harness.events if e.kind == "switch"] == [
+            "overloaded"
+        ]
+        assert harness.engine._network_outage_logged is False
+
     def test_the_trigger_string_itself_is_pinned(self, harness):
         """Renaming the trigger to "at-limit" passed all 2248 tests.
 

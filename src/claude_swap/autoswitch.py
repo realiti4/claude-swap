@@ -2313,6 +2313,8 @@ class AutoSwitchEngine:
             # honouring what it reports right now, whatever it says.
             self._unhealthy_ticks = 0
             self._idle_hold_since = None
+            if active_headroom is not None:
+                self._network_outage_logged = False
             trigger = "overloaded"
             overload_detail = f"{window_errors}/{window_calls} 5xx on /v1/messages"
         elif (active_headroom is None or below) and _active_reading_blind(
