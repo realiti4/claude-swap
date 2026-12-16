@@ -8750,7 +8750,7 @@ class ClaudeAccountSwitcher:
             return LoginRestoreOutcome.NONE
 
         # Computed here, ahead of the candidacy check below, so `_transient`
-        # Has something to bound a
+        # has something to bound a
         # transient failure there against too -- textually before its own
         # def, which is fine: a closure reads `write_time` at CALL time, and
         # every call below runs after this assignment.

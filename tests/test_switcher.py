@@ -26681,7 +26681,7 @@ class TestLoginRestore:
             # The auto-switch engine's own ledger, not `_slot_token_dead`'s
             # (a different quarantine, e.g. an `identity-conflict` strike),
             # bound to A's OWN current backup fingerprint -- a stale entry
-            # Must not block a restore forever.
+            # must not block a restore forever.
             state_path = s.backup_dir / "autoswitch_state.json"
             state_path.write_text(json.dumps({"quarantine": {"2": {
                 "refreshTokenFingerprint": oauth.credential_fingerprint(
