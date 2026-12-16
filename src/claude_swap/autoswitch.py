@@ -1741,7 +1741,7 @@ def _perishes_before_active(
     active_usage: dict | str | None,
     now: float,
 ) -> bool:
-    """Whether a candidate's 7-day window resets sooner than the active's own
+    """Whether a candidate's 7-day window resets sooner than the active's own.
     The active's own headroom will still be there next tick, but a
     candidate's window that resets first expires whatever it is not spent
     on. Both read through `_seven_day_reset_ts`. A None (unknown or already
@@ -3980,14 +3980,14 @@ class AutoSwitchEngine:
             elif not alternation_admissible or not rotation_due:
                 # One label per story (item 5): a warm partner not yet
                 # dwelt on, or a cold one below the floor.
-                # `partner is not None` (a perishing candidate, or now
+                # `partner is not None` (a perishing candidate, or
                 # a cold one the floor alone already admits) reads
                 # the same as a warm partner here -- held by dwell, not by
                 # the floor -- or `below-floor` would blame a bar that
                 # already admitted it. Nothing can clear
                 # `_clears_the_landing_floor` while `partner is None`
                 # (the giveback ceiling that used to let a
-                # floor-clearing candidate fall through here as `cold`),
+                # floor-clearing candidate fall through here as `cold` is gone),
                 # so `below-floor` alone covers every cold candidate left
                 # in this branch.
                 #
@@ -5731,7 +5731,7 @@ class AutoSwitchEngine:
                 # THE LANDING RULE (dynamic only): never admit a candidate
                 # with no room on the axis this pass ranks by, even when
                 # every account is above the threshold — UNLESS the active
-                # itself is genuinely walled (`dynamic_at_limit_escape`,
+                # itself is genuinely walled (`dynamic_at_limit_escape`):
                 # there "recovers soonest" is not a future
                 # optimisation, it is the only question left, the same one
                 # `best`/`consume-first`'s own at-limit escape below already

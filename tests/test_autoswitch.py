@@ -2627,8 +2627,8 @@ class TestAdaptiveScheduler:
         Measured, the trim never salvaged the trust — the row is unknown at
         release either way (see
         `test_a_429_wait_is_the_deadline_plus_the_margin`) — while landing on
-        the deadline re-blocks 20 of 35 times for a fresh hour (re-measured
-        2026-08-03; of 35, not 38 raw gaps — 3 are negative, not a uniform
+        the deadline re-blocks 20 of 35 times for a fresh hour (of 35,
+        not 38 raw gaps — 3 are negative, not a uniform
         mechanism (per-gap detail in the RETRY_AFTER_MARGIN_S comment),
         excluded from both numerator and denominator).
 
@@ -2682,7 +2682,7 @@ class TestAdaptiveScheduler:
         Seven requests inside one block, against a ~28-30/hour budget SHARED
         by every machine on the account, and the last retry lands at
         deadline+300s — inside the +2..887s band `RETRY_AFTER_MARGIN_S` exists
-        to clear (re-measured 2026-08-03). Upstream spends two.
+        to clear. Upstream spends two.
 
         Every retry from #2 on is also un-pollable AND unknown, the exact state
         the clip was added to prevent: `record()` writes `lastGood`/`fetchedAt`
@@ -2710,7 +2710,7 @@ class TestAdaptiveScheduler:
         while h.clock.now - t0 < block_s and requests < 40:
             requests += 1
             # Retry-After counts down to a FIXED deadline: 40 of 41 measured
-            # blocks opened at exactly 3600 (re-measured 2026-08-03) and every
+            # blocks opened at exactly 3600 and every
             # machine in an episode reported the same one.
             remaining = block_s - (h.clock.now - t0)
             st.record(
@@ -2738,7 +2738,7 @@ class TestAdaptiveScheduler:
         # exactly ON `RETRY_AFTER_FLOOR_CAP_S`, so the loop above passes
         # identically whether the PARK BOUND is applied or not — confirmed by
         # mutation (removing the PARK BOUND entirely still leaves this test
-        # green; re-measured 2026-08-03: 9 tests in the full suite die
+        # green; 9 tests in the full suite die
         # without it, INCLUDING this test's own second assertion below — so
         # "and this was not that test" no longer holds; the loop above is
         # still one of the 9 that stays green without the bound, which is
@@ -2763,8 +2763,8 @@ class TestAdaptiveScheduler:
         avoid landing inside a window sized by the very margin under test.
 
         RETRY_AFTER_MARGIN_S is 900 because 20 of 35 measured lapses
-        re-blocked at +2s..+887s past their own deadline (re-measured
-        2026-08-03; "of 35" not "of 38": 3 of the 38 raw gaps are negative
+        re-blocked at +2s..+887s past their own deadline ("of 35" not
+        "of 38": 3 of the 38 raw gaps are negative
         — not a uniform mechanism (per-gap detail in the
         RETRY_AFTER_MARGIN_S comment) — excluded from both numerator and
         denominator), each earning a fresh hour. So `(deadline, deadline +
@@ -2832,7 +2832,7 @@ class TestAdaptiveScheduler:
         `test_shortening_a_429_wait_cannot_move_when_the_row_goes_unknown` —
         and clipping to it only drops later waits onto (or short of) the
         server's deadline, which is the 21-of-36 re-block band this PR exists
-        to clear (re-measured 2026-08-03).
+        to clear.
 
         So the invariant is a constant again. The five-hour window here resets
         at +16000 and the ceiling would bind at +7200, both well inside the
@@ -7688,7 +7688,7 @@ class TestDynamicStrategy:
         """The at-limit escape's tier-0 key ranked two candidates
         purely by which recovers sooner, even when one of them (headroom 0,
         every window gone) cannot serve at all until then and the other
-        (headroom > 0) can serve right now. Measured live
+        (headroom > 0) can serve right now. Measured live:
         active spent on 5h, account 2
         at 5h 97%/7d 72% (3 points of real headroom, 5h resetting in 30
         minutes) lost to account 6 fully spent on its own 7d window (5h
@@ -8631,7 +8631,7 @@ class TestWarmthAndAlternation375:
 
     # -- a hand switch is recorded and restarts the dwell -----------------
 
-    def test_t1850_a_hand_switch_restarts_the_dwell_and_logs_itself(self, temp_home):
+    def test_a_hand_switch_restarts_the_dwell_and_logs_itself(self, temp_home):
         """Owner trace 2026-10-05: the engine stamped #5 at T, the owner
         switched 2 -> 5 by hand at T+270 s (nothing stamped), and the dwell
         read the engine's stale T (662 s), moving the owner off their
@@ -8690,7 +8690,7 @@ class TestWarmthAndAlternation375:
         assert h.tick_with_usage(usage) is TickOutcome.SWITCHED
         assert last_engine_switch(backup) == (str(h.active_number()), "alternation")
 
-    def test_t1850_a_hand_record_is_opt_in_and_never_the_engines(self, temp_home):
+    def test_a_hand_record_is_opt_in_and_never_the_engines(self, temp_home):
         """Controls: the engine's own call (no `manual_source`) writes no hand line
         and stamps nothing of its own accord; decisionLog off keeps the file
         away but the stamp still lands; an already-active hand Enter logs
@@ -9759,7 +9759,7 @@ class TestEveryAccountAboveThreshold:
         assert harness.active_number() == 2
 
     def test_the_measured_late_switch_lands_on_the_most_room(self, temp_home):
-        """2026-10-16 13:24:02, threshold 80, transcribed from the journal.
+        """A real journal transcription, threshold 80.
 
         Account 53 at 90% (weekly-bound) moved to account 51, whose five-hour
         window read 99% and reset first, while account 37 sat at 81%. Account
@@ -10310,13 +10310,13 @@ class TestAllAboveHeadroomDoesNotFlap:
 
     The first cut required only *strictly more* headroom, which is no margin
     at all: one point is enough to move, and the account we move to burns that
-    point back within a poll or two. Measured live on 2026-07-30, four switches
+    point back within a poll or two. Measured live, four switches
     in 35 minutes, each buying one point and each costing a credential rewrite:
 
-        17:28  acct 1 (5% left) -> acct 2 (6%)
-        17:49  acct 2 (4% left) -> acct 1 (5%)
-        17:54  acct 1           -> acct 2
-        18:03  acct 2 (2% left) -> acct 1 (3%)
+        +0 min   acct 1 (5% left) -> acct 2 (6%)
+        +21 min  acct 2 (4% left) -> acct 1 (5%)
+        +26 min  acct 1           -> acct 2
+        +35 min  acct 2 (2% left) -> acct 1 (3%)
 
     The ordinary path uses ``hysteresis_pct`` (10 points), but that is
     unmeetable here by construction — everything is within a few points of its

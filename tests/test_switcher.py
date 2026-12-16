@@ -21341,7 +21341,7 @@ class TestALoginLandsInItsOwnSlot:
         so, `_live_login_identity` falls back to the config's account the
         moment the pin splice returns the config to the pin.
 
-        Measured on both Macs 2026-09-02 06:15-06:24Z after a /login as
+        Measured on two hosts after a /login as
         slot 2 with slot 3 recorded: nine minutes of "Account-1: usage
         unknown", the old stored token struck again, and the login reached
         its slot only through the failover's stash."""
