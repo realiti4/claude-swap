@@ -1578,7 +1578,7 @@ class TestDecisionTable:
 
 
 class TestAtLimitWallMarkOverridesTheActiveReading:
-    """Rule 2 (T1102): `UsageStore.mark_at_limit`'s wall mark makes
+    """Rule 2: `UsageStore.mark_at_limit`'s wall mark makes
     `decision_value()` report the active account full for decisions
     regardless of a fresh poll, so autoswitch does not hold it as healthy --
     proven through the real tick (`entry.decision_value()` is what the
@@ -1613,9 +1613,9 @@ class TestAtLimitWallMarkOverridesTheActiveReading:
     def test_a_straggler_429_across_a_roll_does_not_strand_the_active_account(
         self, temp_home
     ):
-        """lmd42, 2026-10-16: the pin relayed a 429 on active slot 8 at
-        15:59:59.6Z, 0.6 s after its stored 5h reset. The mark ran the 5h
-        fallback, outlived the roll by hours, and the 16:00:59 tick moved to
+        """One host, an earlier date: the pin relayed a 429 on active slot 8 at
+        a time just before its stored 5h reset, 0.6 s after it. The mark ran the 5h
+        fallback, outlived the roll by hours, and the next tick moved to
         7 (7d full) and declared "all accounts exhausted" while 8 read 6%.
         Driven through the real `mark_at_limit` and store, then the engine's
         own wake instant (reset + RESET_SLACK_S). Slots 6 and 11 are disabled.
@@ -2097,7 +2097,7 @@ class TestAdaptiveScheduler:
         # so a free header reading gets a chance to land first — but the
         # engine's own tick must not honor that same deferral when the
         # slot's reading was ALREADY older than ACTIVE_MAX_INTERVAL_S at
-        # switch time: T1102's rule (a reading past its floor never gates
+        # switch time: the rule (a reading past its floor never gates
         # the active as healthy) holds inside the window too.
         h = self._harness(temp_home, monkeypatch, accounts=2)
         usage = {"1": _usage(50), "2": _usage(20)}
@@ -2151,7 +2151,7 @@ class TestAdaptiveScheduler:
         # keep arriving on their own. `stale_active_plan` must not mistake
         # that steady header-fed cadence for the stuck shape, or the engine
         # re-fetches every ~360s instead of the ~600s these readings are
-        # meant to buy (T1231).
+        # meant to buy.
         h = self._harness(temp_home, monkeypatch, accounts=2)
         usage = {"1": _usage(50), "2": _usage(20)}
         counts: dict[str, int] = {}
@@ -2403,7 +2403,7 @@ class TestAdaptiveScheduler:
     def test_a_blind_active_with_every_peer_spent_reads_them_on_their_plan_only(
         self, temp_home, monkeypatch
     ):
-        # The lmd42 shape through the real store: the active is refused (429)
+        # The real-fleet shape through the real store: the active is refused (429)
         # and both peers are spent. Past the count the landing read ignores
         # poll plans, so each tick used to re-read both peers about every
         # SERVE_TTL_S, a refresh-spending fetch apiece. They are read on the
@@ -2725,7 +2725,7 @@ class TestAdaptiveScheduler:
         release either way (see
         `test_a_429_wait_is_the_deadline_plus_the_margin`) — while landing on
         the deadline re-blocks 20 of 35 times for a fresh hour (re-measured
-        2026-08-03; of 35, not 38 raw gaps — 3 are negative, not a uniform
+        a past measurement; of 35, not 38 raw gaps — 3 are negative, not a uniform
         mechanism (per-gap detail in the RETRY_AFTER_MARGIN_S comment),
         excluded from both numerator and denominator).
 
@@ -2779,7 +2779,7 @@ class TestAdaptiveScheduler:
         Seven requests inside one block, against a ~28-30/hour budget SHARED
         by every machine on the account, and the last retry lands at
         deadline+300s — inside the +2..887s band `RETRY_AFTER_MARGIN_S` exists
-        to clear (re-measured 2026-08-03). Upstream spends two.
+        to clear (re-measured). Upstream spends two.
 
         Every retry from #2 on is also un-pollable AND unknown, the exact state
         the clip was added to prevent: `record()` writes `lastGood`/`fetchedAt`
@@ -2807,7 +2807,7 @@ class TestAdaptiveScheduler:
         while h.clock.now - t0 < block_s and requests < 40:
             requests += 1
             # Retry-After counts down to a FIXED deadline: 40 of 41 measured
-            # blocks opened at exactly 3600 (re-measured 2026-08-03) and every
+            # blocks opened at exactly 3600 (re-measured) and every
             # machine in an episode reported the same one.
             remaining = block_s - (h.clock.now - t0)
             st.record(
@@ -2835,7 +2835,7 @@ class TestAdaptiveScheduler:
         # exactly ON `RETRY_AFTER_FLOOR_CAP_S`, so the loop above passes
         # identically whether the PARK BOUND is applied or not — confirmed by
         # mutation (removing the PARK BOUND entirely still leaves this test
-        # green; re-measured 2026-08-03: 9 tests in the full suite die
+        # green; re-measured: 9 tests in the full suite die
         # without it, INCLUDING this test's own second assertion below — so
         # "and this was not that test" no longer holds; the loop above is
         # still one of the 9 that stays green without the bound, which is
@@ -2861,7 +2861,7 @@ class TestAdaptiveScheduler:
 
         RETRY_AFTER_MARGIN_S is 900 because 20 of 35 measured lapses
         re-blocked at +2s..+887s past their own deadline (re-measured
-        2026-08-03; "of 35" not "of 38": 3 of the 38 raw gaps are negative
+        a past measurement; "of 35" not "of 38": 3 of the 38 raw gaps are negative
         — not a uniform mechanism (per-gap detail in the
         RETRY_AFTER_MARGIN_S comment) — excluded from both numerator and
         denominator), each earning a fresh hour. So `(deadline, deadline +
@@ -7030,7 +7030,7 @@ class TestEveryAccountAboveThreshold:
         assert harness.active_number() == 2
 
     def test_the_measured_late_switch_lands_on_the_most_room(self, temp_home):
-        """2026-10-16 13:24:02, threshold 80, transcribed from the journal.
+        """A real journal transcription, threshold 80.
 
         Account 53 at 90% (weekly-bound) moved to account 51, whose five-hour
         window read 99% and reset first, while account 37 sat at 81%. Account
@@ -7546,7 +7546,7 @@ class TestAllAboveHeadroomDoesNotFlap:
 
     The first cut required only *strictly more* headroom, which is no margin
     at all: one point is enough to move, and the account we move to burns that
-    point back within a poll or two. Measured live on 2026-07-30, four switches
+    point back within a poll or two. Measured live, four switches
     in 35 minutes, each buying one point and each costing a credential rewrite:
 
         17:28  acct 1 (5% left) -> acct 2 (6%)
@@ -13956,7 +13956,7 @@ class TestTheDeliberateWaitNamesTheResetItIsWaitingFor:
 
 
 class TestActiveUnknownIsNotReportedAsAnExhaustedFleet:
-    """lmd42, 2026-09-28: the active row went blind under a live usage-
+    """One host: the active row went blind under a live usage-
     endpoint 429 backoff (record_header_reading's now-lifted refusal,
     usage_store.py) while its last real reading held 59% headroom. Every
     candidate genuinely was spent, and the engine reported `all accounts
@@ -14161,7 +14161,7 @@ class TestActiveUnknownIsNotReportedAsAnExhaustedFleet:
     def test_a_429_blind_active_with_every_peer_spent_waits_for_the_earliest_reset(
         self, harness, shape
     ):
-        """The lmd42 shape under #620: the active's refresh is refused (429)
+        """The same shape under #620: the active's refresh is refused (429)
         and every peer is spent, so no measured landing has room. It stays on
         `no-verified-target` without claiming exhaustion, and it waits as the
         all-exhausted case does: to the earliest reset, never at the ordinary
@@ -15006,7 +15006,7 @@ class TestMessageErrorBurstMatchesTheExactRoute:
 
 
 class TestT1313SettleWiring:
-    """`_settle_login_restore` wired into the engine (T1313 call sites b/c):
+    """`_settle_login_restore` wired into the engine:
     a login for a different managed slot (N=2) than the roster's active
     account (A=1) must hold the tick at NO_ACTION -- and, once N's own
     backup already holds it, `tick()` itself is the collect pass that puts
@@ -15172,7 +15172,7 @@ class TestT1313SettleWiring:
     def test_tick_never_performs_while_a_consume_lock_is_held(
         self, temp_home: Path,
     ):
-        """A TRANSIENT settle refusal (T1313) -- someone else holds A's own
+        """A TRANSIENT settle refusal -- someone else holds A's own
         `.consume-{A}.lock` -- must hold the tick at NO_ACTION, never fall
         through to an ordinary candidate search that could switch away from
         a disabled N."""
@@ -15236,13 +15236,13 @@ class TestT1313SettleWiring:
     def test_stop_never_clears_the_write_suppression(
         self, temp_home: Path,
     ):
-        """(the prior fix's own race, T1448) `stop()` used to clear
+        """(the prior fix's own race) `stop()` used to clear
         `_suppress_login_restore_write` on the switcher, but that ran on
         the CALLER's thread, ahead of `_stop`: a stop landing after
         `_tick_inner`'s/`_next_delay`'s own `_stop` gates but before
         `_settle_login_restore`'s flag read then read False and restored.
 
-        The flag is thread-local now (T1448): set only by this engine's
+        The flag is thread-local now: set only by this engine's
         own tick, on its own thread, so `stop()` never needs to touch it
         at all, and a settle on ANOTHER thread (a manual collect, a
         freshly promoted LIVE engine, a user-initiated `switch()`) is
@@ -15280,7 +15280,7 @@ class TestT1313SettleWiring:
     def test_run_loop_clears_the_write_suppression_on_a_reused_thread(
         self, temp_home: Path,
     ):
-        """(T1448) The flag is thread-local, so `stop()` (the sibling test
+        """The flag is thread-local, so `stop()` (the sibling test
         above) correctly never touches it -- but the TUI's worker threads
         all come from Textual's one shared default executor
         (`run_in_executor(None, ...)`): a stopped engine's own thread is
@@ -15390,7 +15390,7 @@ class TestT1313SettleWiring:
     def test_next_delay_recheck_swallows_a_raise(
         self, temp_home: Path,
     ):
-        """(correctness-pass item 5's own guard, T1448) The item 5 recheck
+        """(correctness-pass item 5's own guard) The item 5 recheck
         calls `_settle_or_arm_wait` outside any try -- its settle's own
         pre-try reads (`_get_sequence_data()` on a torn `sequence.json`)
         can raise, and unguarded that would escape `_next_delay` into
@@ -15472,7 +15472,7 @@ class TestARefusedAccountIsBarredFromTheEnginesPick:
 
 
 class TestCacheAwareRules:
-    """T2612: the cache-aware strategy's pure rules. The pin calls them
+    """the cache-aware strategy's pure rules. The pin calls them
     in-process; the engine's own switching never reads the toggle."""
 
     DUE = dict(idle_s=3300, pings_since_request=0, ttl_s=3600,

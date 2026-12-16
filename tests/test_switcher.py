@@ -1234,7 +1234,7 @@ class TestActiveSlotFromLogin:
         self, temp_home, sample_sequence_data,
         live_stamp, live_expires_at, slot_1_stamp, adopted,
     ):
-        """T3698's loss shape end to end: slot 2's rotated login, no ids, held by
+        """The loss shape end to end: slot 2's rotated login, no ids, held by
         no backup, under a config naming slot 1. The label is not evidence, so
         once slot 2's backup is dead the row goes to slot 2 when its stamp is
         slot 2's lineage and the later generation, and to no other slot. A pass
@@ -5592,7 +5592,7 @@ class TestActiveAccountRefresh:
         how, sentinel
     ):
         """Control: the live token is genuinely expired, so it has no valid
-        token pair to attribute and must never reach the resync (T1537 m1).
+        token pair to attribute and must never reach the resync.
         A backoff leaves the sentinel branch to report it; a hold exempts
         the sentinel (the held reading, not this token's expiry, is what
         the row reports)."""
@@ -13363,7 +13363,7 @@ class TestProvenanceGuard:
     ):
         """The live login still holds the tier Claude Code saved under a pin
         (source "profile"), on the slot's own lineage. The switch-away copies
-        those bytes into the slot, then fills the slot's own tier (T3674)."""
+        those bytes into the slot, then fills the slot's own tier."""
         switcher, creds_store, configs_store = self._setup_two_accounts(
             temp_home, sample_sequence_data,
         )
@@ -15896,7 +15896,7 @@ class TestLockstepUsageDetection:
 class TestListPayloadWalledProjection:
     """``--list --json``'s decision-grade projection for a walled row must
     keep both of ``decision_value()``'s other gates, not just drop the
-    synthetic reading (T1537 finding I): a sentinel still wins, and a stale
+    synthetic reading: a sentinel still wins, and a stale
     reading with no trust extension still reports unavailable."""
 
     def _switcher(self, temp_home, sample_sequence_data):
@@ -16007,7 +16007,7 @@ class TestStashAndRetentionStore:
     def test_prev_retention_skips_only_a_tier_only_rewrite(self, temp_home):
         """One refresh token across generations: a rewrite that changes only the
         tier keys keeps `.prev`; a new access token (or any other field) is a
-        new generation and retains the replaced bytes (T3674)."""
+        new generation and retains the replaced bytes."""
         store = self._switcher(temp_home)._store
 
         def blob(access="at-1", **extra):
@@ -19145,7 +19145,7 @@ class TestConsumeGate:
     ):
         """Under a pin Claude Code's /login saves the PINNED account's tier
         (source "profile"). The refresh carries it forward, so the gate asks
-        the slot's own profile and the backup ends at its own tier (T3674)."""
+        the slot's own profile and the backup ends at its own tier."""
         s = self._switcher(sample_sequence_data)
         s._write_account_credentials(
             "1", "test@example.com", self._with_tier(self._OLD, "profile"))
@@ -19671,7 +19671,7 @@ class TestConsumeGate:
         all. So a lineage some OTHER code path already proved foreign under
         this slot's identity (an oracle probe from the active-path drift
         resync, say) could still be POSTed here and its one-time grant
-        burned. This is the shape behind the 2026-09-07 forced-relogin
+        burned. This is the shape behind a past forced-relogin
         incident: a different writer bug landed account 6's live bytes in
         slot 1's backup, and the consume gate had no bytes gate to catch a
         lineage already known not to be this slot's."""
@@ -23601,7 +23601,7 @@ class TestActiveSlotStrikeParity:
         self, temp_home: Path, mock_claude_config: Path,
         sample_sequence_data: dict, caplog, differs_from_backup: bool,
     ):
-        """T1312 [m]: the "ignored: degraded read" line must not fire every
+        """the "ignored: degraded read" line must not fire every
         pass -- only when the live credential actually differs from the
         slot's own backup; the steady state (live already matches it) is
         not a detected login and must produce no line."""
@@ -25332,7 +25332,7 @@ class TestALoginLandsInItsOwnSlot:
     gets the answer, compares it to ONE slot, and when it does not match it
     logs "foreign credential under a stale config" and DISCARDS the answer.
 
-    Measured on the personal mac: the owner ran `/login` and signed in as
+    Measured on one host: the owner ran `/login` and signed in as
     slot 5 while slot 1 was active. A switch to slot 5 then stashed that
     credential as foreign and installed slot 5's stored one — which was dead
     — one log line later. The stash was proven to be slot 5's own credential
@@ -25463,7 +25463,7 @@ class TestALoginLandsInItsOwnSlot:
     ):
         """The slot's own newer login, saved by Claude Code under a pin with
         the pinned account's tier (source "profile"): the resync stores it and
-        fills the slot's own tier past both locks (T3674)."""
+        fills the slot's own tier past both locks."""
         accs = sample_sequence_data["accounts"]
         accs["2"].update(email="b@example.com", uuid="u-2",
                          organizationUuid="o-2")
@@ -26281,7 +26281,7 @@ class TestALoginLandsInItsOwnSlot:
         to move the fleet, and the earlier fix that made the roster follow
         it here is exactly how a live cross-wire incident was created.
 
-        Measured on both Macs 2026-09-02 06:15-06:24Z after a /login as
+        Measured on two hosts after a /login as
         slot 2 with slot 3 recorded: nine minutes of "Account-1: usage
         unknown", the old stored token struck again, and the login reached
         its slot only through the failover's stash. That healed the
@@ -26352,7 +26352,7 @@ class TestALoginLandsInItsOwnSlot:
         """A LATER LOGIN DOES NOT WAIT FOR THE SLOT TO DIE, the rule the
         switch-time heal (`_adopt_into_dead_slot`) already applies.
 
-        Measured 2026-09-02 06:15Z on the work Mac: the /login's first pass
+        Measured on one host: the /login's first pass
         cleared slot 2's strike because the live credential was fresh, which
         made the slot look healthy, which made this refuse, which let the old
         stored token strike again two minutes later."""
@@ -26668,7 +26668,7 @@ class TestT1313LoginRestore:
         if condition == "quarantined":
             monkeypatch.setattr(s, "_slot_token_dead", lambda num, email: num == "2")
         elif condition == "quarantined_while_suppressed":
-            # T1448: the suppression gate used to sit ahead of every
+            # the suppression gate used to sit ahead of every
             # refusal below it (quarantined, expired, no usable stored
             # login) -- a suppressed engine short-circuited to WAITING
             # before ever reaching this one, instead of answering the same
@@ -26681,7 +26681,7 @@ class TestT1313LoginRestore:
             # The auto-switch engine's own ledger, not `_slot_token_dead`'s
             # (a different quarantine, e.g. an `identity-conflict` strike),
             # bound to A's OWN current backup fingerprint -- a stale entry
-            # (T1313) must not block a restore forever.
+            # must not block a restore forever.
             state_path = s.backup_dir / "autoswitch_state.json"
             state_path.write_text(json.dumps({"quarantine": {"2": {
                 "refreshTokenFingerprint": oauth.credential_fingerprint(
@@ -26698,7 +26698,7 @@ class TestT1313LoginRestore:
                 "refreshTokenFingerprint": "not-a-real-fingerprint",
             }}}))
         elif condition == "engine_quarantined_read_fails":
-            # T1313: the entry matches A's backup exactly as already read
+            # the entry matches A's backup exactly as already read
             # under the lock a few lines up -- but the OLD
             # `_engine_quarantined` re-read that same backup itself
             # (unlocked, via the plain reader) and that second read
@@ -26720,7 +26720,7 @@ class TestT1313LoginRestore:
 
             monkeypatch.setattr(s, "_read_account_credentials", _failing_read)
         elif condition == "engine_quarantined_fingerprint_unknown_recovered":
-            # T1313 (correctness-pass item 3): a `fingerprintUnknown` entry
+            # a `fingerprintUnknown` entry
             # has no generation to compare against -- only the roster's own
             # re-add stamp (`added > at`) says the documented recovery
             # (`--add-account --slot N`) happened.
@@ -26735,7 +26735,7 @@ class TestT1313LoginRestore:
             data["accounts"]["2"]["added"] = "2099-01-01T00:00:00Z"
             s._write_json(s.sequence_file, data)
         elif condition == "engine_quarantined_fingerprint_unknown_not_recovered":
-            # T1313 (correctness-pass item 3)'s own settle-side control: the
+            # The correctness-pass item 3 settle-side control: the
             # SAME `fingerprintUnknown` entry, but `added <= at` -- no
             # `--add-account --slot N` after the quarantine, so the entry
             # must still block the settle the same way it always did.
@@ -26754,7 +26754,7 @@ class TestT1313LoginRestore:
         elif condition in (
             "d_backup_changed_meanwhile", "d_backup_unreadable", "backup_unreadable",
         ):
-            # The re-check UNDER THE LOCK (switcher.py's "T1313: re-verify
+            # The re-check UNDER THE LOCK (switcher.py's "re-verify
             # D's OWN backup ... under the lock too"), not the unlocked
             # candidacy read a few lines above it in the source -- both now
             # call `_read_account_credentials_ex` for D's pair (item 1
@@ -26819,7 +26819,7 @@ class TestT1313LoginRestore:
 
             monkeypatch.setattr(s._store, "_read_account_credentials", _unreadable_read)
         elif condition == "write_suppressed":
-            # T1313 (correctness-pass item 4): a dry-run/demoted engine
+            # a dry-run/demoted engine
             # tick (or its own collect's no-drift resync) must never
             # perform the write, even for an otherwise fully valid
             # candidate -- it stays pending on disk for the live engine or
@@ -26857,7 +26857,7 @@ class TestT1313LoginRestore:
         finally:
             if held_lock is not None:
                 held_lock.release()
-        # The three TRANSIENT refusals (T1313) answer WAITING within the
+        # The three TRANSIENT refusals answer WAITING within the
         # bound; "engine_quarantined_stale" is the positive control --
         # a quarantine entry that plainly does not name A's backup must
         # not block a legitimate restore; everything else, including the
@@ -26892,7 +26892,7 @@ class TestT1313LoginRestore:
     def test_with_active_verdict_carries_write_suppression_across_threads(
         self, temp_home: Path, sample_sequence_data: dict,
     ):
-        """(T1448) `_with_active_verdict` already carries THIS thread's
+        """ `_with_active_verdict` already carries THIS thread's
         active-read verdict across a `ThreadPoolExecutor` worker boundary
         -- a plain thread-local does not cross it on its own. The write-
         suppression flag needs the identical carry: `_run_usage_fetches`
@@ -27007,7 +27007,7 @@ class TestT1313LoginRestore:
     ):
         """A `/login`'s two writes (Keychain, plaintext fallback) can each
         lag the other -- the settle floor must wait out BOTH, so this reads
-        the LATER of the two, never one alone (T1313)."""
+        the LATER of the two, never one alone."""
         s = ClaudeAccountSwitcher()
         s.platform = Platform.MACOS
         s._setup_directories()
@@ -27122,7 +27122,7 @@ class TestLoginLineHelper:
     def test_fp_field_is_the_digest_not_the_prefixed_string(
         self, temp_home: Path, caplog,
     ):
-        """T1312 [C]: ``credential_fingerprint`` returns ``"sha256:<hex>"``
+        """``credential_fingerprint`` returns ``"sha256:<hex>"``
         or ``"sha256-full:<hex>"``. Slicing THAT string to 8 characters
         (the field's old implementation) took mostly the prefix's own
         letters, not the digest. The displayed ``fp=`` field must be 8 hex
@@ -27159,7 +27159,7 @@ class TestLoginLineHelper:
     def test_the_adopted_outcome_line_is_driven_by_the_real_adopt_path(
         self, temp_home: Path, sample_sequence_data: dict, caplog,
     ):
-        """T1312 [I]: the tests above feed literal outcome strings straight
+        """the tests above feed literal outcome strings straight
         to the helper -- proving the dedup mechanism, never that the adopt
         chain actually PRODUCES that text. Drive two real outcomes (a
         healthy slot's own newer login, then the same bytes seen again)
@@ -27232,7 +27232,7 @@ class TestLoginLineHelper:
         self, temp_home: Path, mock_claude_config: Path,
         sample_sequence_data: dict, caplog, monkeypatch,
     ):
-        """T1312 [I]: the generic ``except Exception`` used to leave a
+        """the generic ``except Exception`` used to leave a
         detected login silently unlogged -- exactly the failure mode this
         whole logging chain exists to close."""
         import logging
@@ -27258,11 +27258,11 @@ class TestLoginLineHelper:
 
 
 class TestCrossLineageFreshnessIsWriteTimeNotRefreshLifetime:
-    """T1312 root cause: the file-vs-Keychain freshness arbitration
+    """the file-vs-Keychain freshness arbitration
     (``credentials._fresher_plaintext_login``) ordered two DIFFERENT logins
     by ``refreshTokenExpiresAt``, which the server does not order across
-    accounts (measured: a login at 00:55:59 carried an earlier stamp than
-    one made at 00:54:28). A plaintext file left holding another account's
+    accounts (measured: one login carried an earlier stamp than
+    a later one). A plaintext file left holding another account's
     bytes -- an earlier WRITE, but a later ``refreshTokenExpiresAt`` --
     masked a genuinely fresher Keychain login of the active account for
     every collect pass: the resync read the masked bytes, saw no drift from
@@ -27630,7 +27630,7 @@ class TestSwitchOffAtLimitAccount:
 
 
 class TestFailedReadingLosesToAFresherWorseReading:
-    """Rule 1 (T1102): `entries()`/`decision_value()` cap a failed row's
+    """Rule 1: `entries()`/`decision_value()` cap a failed row's
     trust at `poll_policy.POST_429_MIN_INTERVAL_S`, so a stale 429-frozen
     reading with nominally MORE headroom must not beat a fresher reading with
     less. Driven through the real selection path, `_select_best_switchable`,
@@ -27712,8 +27712,8 @@ class TestFailedReadingLosesToAFresherWorseReading:
 
 class TestLegacyWallMarkYieldsToAMeasuredReading:
     """A wall mark written before marks recorded their account (no
-    `walledUuid`) can belong to another account's 429 (lmd42 slot 5,
-    2026-10-05: walled until 07:30Z at 86% / 23%). Through the real
+    `walledUuid`) can belong to another account's 429 (one host, slot 5,
+    a past incident: walled until a later time at 86% / 23%). Through the real
     selection path, such a slot is a candidate while its own good poll reads
     under the wall, and still is not one when the poll agrees with the mark
     or the mark carries the account that drew it."""
@@ -27751,7 +27751,7 @@ class TestLegacyWallMarkYieldsToAMeasuredReading:
 
 
 class TestSwitchPersistsTheAtLimitMark:
-    """Rule 2 (T1102) wiring, interface updated for I3 (pass 2): `switch(
+    """Rule 2 wiring, interface updated for I3 (pass 2): `switch(
     current_at_limit=True, exclude={...})` calls `UsageStore.mark_at_limit`
     on every slot the CALLER named in `exclude` through the real store --
     not just zero this one selection (`_select_best_switchable`'s existing
@@ -27811,7 +27811,7 @@ class TestSwitchPersistsTheAtLimitMark:
 
     @pytest.mark.parametrize("key", ["3", 3])
     def test_wall_until_caps_only_the_slot_it_names(self, temp_home, key):
-        # T2571: the pin passes each slot's own 429 reset; a slot it does not
+        # the pin passes each slot's own 429 reset; a slot it does not
         # name keeps the mark's own span.
         s = TestSwitchRefusedMarksTheAccountItLeft()._seed_three(temp_home)
         usage = TestSwitchRefusedMarksTheAccountItLeft.USAGE
@@ -29028,7 +29028,7 @@ def test_login_adopt_rederives_the_tier_claude_code_wrote_under_a_pin(
 ):
     """The /login's bytes carry the PINNED account's tier (source "profile").
     The adopt stores them in the owner's slot, then fills that slot's own tier
-    from its own profile with no lock held (T3674)."""
+    from its own profile with no lock held."""
     from claude_swap.locking import FileLock
 
     sample_sequence_data["accounts"]["1"].update(

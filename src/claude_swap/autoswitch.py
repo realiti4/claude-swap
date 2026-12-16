@@ -1065,8 +1065,8 @@ def cache_aware_active(settings: AutoSwitchSettings) -> bool:
     return settings.strategy == "dynamic" and settings.cache_aware
 
 
-# Keep-alive gate (T2612 design note, section 1, measured over 7 days of
-# lmd42 main-thread rows). A ping extends a cache by one TTL for ~0.05 of a
+# Keep-alive gate (measured over 7 days of
+# main-thread rows on one host). A ping extends a cache by one TTL for ~0.05 of a
 # full read, so it pays only where a return is likely enough.
 KEEPALIVE_MIN_TTL_S = 3600.0  # only the 1 h tier; the 5 min tier's r/w is 4%, unmeasured
 KEEPALIVE_IDLE_S = 3300.0  # 55 min: late enough to be a real idle, early enough to beat the 60 min expiry
@@ -1304,7 +1304,7 @@ class AutoSwitchEngine:
         # longer than the normal interval.
         self._sleep_until_ts: float | None = None
         self._blocked_wait_long = False
-        # T1313: per-tick, set when `_settle_login_restore` answered WAITING
+        # per-tick, set when `_settle_login_restore` answered WAITING
         # this tick -- the settle floor hasn't passed yet, so the next tick
         # should land just past it rather than on the ordinary cadence.
         self._settle_wait_until: float | None = None
@@ -1555,7 +1555,7 @@ class AutoSwitchEngine:
                 # THE ONE PREDICATE, shared with `_engine_quarantined` (the
                 # settle, which uses it with no engine ticking at all) --
                 # see `_fingerprint_unknown_recovered`'s own docstring
-                # (T1313).
+                # for the full rule.
                 if self.switcher._fingerprint_unknown_recovered(
                     number, entry.get("at", "")
                 ):
@@ -1878,10 +1878,10 @@ class AutoSwitchEngine:
     def _settle_or_arm_wait(self) -> LoginRestoreOutcome:
         """Call ``_settle_login_restore()`` and, on WAITING, arm the recheck
         delay ``_next_delay`` reads. Shared by both of ``_tick_inner``'s own
-        call sites (T1313) -- before ``current`` is read, and again after the
+        call sites -- before ``current`` is read, and again after the
         collect pass, whose own resync can settle a login mid-pass without
         moving ``current_account_number()`` at all (see the second call
-        site's comment) -- and by ``_next_delay``'s own recheck (T1313
+        site's comment) -- and by ``_next_delay``'s own recheck (a
         correctness-pass item 5), once the ordinary cadence is computed.
 
         A suppressed WAITING (``self.dry_run``) is never armed: the write
@@ -2058,7 +2058,7 @@ class AutoSwitchEngine:
         self._blocked_wait_long = False
         self._idle_hold_slow = False
         self._settle_wait_until = None
-        # T1313 (correctness-pass item 4): a demoted engine forces
+        # a demoted engine forces
         # `dry_run` True the same way an explicit one does, so this one
         # flag covers both -- every settle call this tick and every one
         # `_resync_rotated_backup`'s own collect-path call makes must
@@ -2087,7 +2087,7 @@ class AutoSwitchEngine:
             else {}
         )
 
-        # T1313: settle before `current` is read -- a live login can be a
+        # settle before `current` is read -- a live login can be a
         # different managed slot's own (already safely in its backup) while
         # the roster still names another account active. RESTORED puts the
         # roster's account back and WAITING means it's too soon to (Claude
@@ -2207,7 +2207,7 @@ class AutoSwitchEngine:
             weekly_threshold=settings.weekly_threshold,
             overloaded=is_overloaded,
         )
-        # T1313: the collect pass above can itself settle a login restore
+        # the collect pass above can itself settle a login restore
         # (`_resync_rotated_backup`'s no-drift return) mid-pass -- if the
         # live identity moved out from under `current` while collecting,
         # everything gathered above (`headroom`, `active_ref`) is keyed on
@@ -2215,7 +2215,7 @@ class AutoSwitchEngine:
         # from it.
         if self.switcher.current_account_number() != current:
             return TickOutcome.NO_ACTION
-        # T1313: the collect's own adopt can ALSO leave `current` unchanged
+        # the collect's own adopt can ALSO leave `current` unchanged
         # -- the live identity was already D's for the whole tick, and the
         # adopt only just gave D's backup the fingerprint the settle above
         # needed. The drift check above catches a MOVED identity, never a
@@ -2908,8 +2908,8 @@ class AutoSwitchEngine:
             # put `trigger` on the failover path in the first place). Its own
             # last real reading is the only fact this tick has for it — while
             # that reading was healthy and recent, reporting "all accounts
-            # exhausted" claims a fleet state nobody measured (lmd42,
-            # 2026-09-28: the active held 59% headroom at its last read,
+            # exhausted" claims a fleet state nobody measured (one host,
+            # observed: the active held 59% headroom at its last read,
             # unseen for ~70 minutes under a live usage-endpoint 429).
             #
             # Checked HERE, after both wait flags above are armed, so a hold
@@ -4211,13 +4211,13 @@ class AutoSwitchEngine:
         # moment to be beaten by a free header reading (see poll_policy.py);
         # the engine's own scheduled cadence must not honor it, or a reading
         # already stale at switch time stays decision-trusted for the whole
-        # window (T1102). `record_header_reading` pushes `nextPollAt` out the
+        # window. `record_header_reading` pushes `nextPollAt` out the
         # same way (to `lastAttemptAt + CANDIDATE_MAX_INTERVAL_S`; a row never
         # attempted keeps a plan in place, and with none is given `now`), but that
         # is the intended cadence for a row fed by free readings, not a stuck
         # defer, so the `next_poll_at - now <= POST_SWITCH_REPLAN_DEFER_S`
         # check below keeps this scoped to a plan still inside the post-switch
-        # window instead of firing on every header-fed active slot (T1231).
+        # window instead of firing on every header-fed active slot.
         # The trade, stated outright: outside this window (`next_poll_at -
         # now > POST_SWITCH_REPLAN_DEFER_S`), a header-fed reading can decide
         # for the active slot until `nextPollAt` (`lastAttemptAt +
@@ -4728,8 +4728,8 @@ class AutoSwitchEngine:
         switch rather than on the state lock, which ``_perform`` already holds
         and which callers reach through this method.
 
-        Never touches the switcher's write suppression (T1313 correctness-
-        pass item 4): that flag is thread-local (T1448), set only by this
+        Never touches the switcher's write suppression (correctness-
+        pass item 4): that flag is thread-local, set only by this
         engine's own tick on its own thread, so a stop landing on ANOTHER
         thread (the TUI, a SIGTERM handler outside the tick's own frame)
         used to clear it here ahead of ``_stop`` -- a tick already past
@@ -4737,7 +4737,7 @@ class AutoSwitchEngine:
         at ``_settle_login_restore``'s own flag read then read False and
         wrote. Left to clear itself: ``_tick_inner`` sets it fresh every
         tick to ``self.dry_run``, and ``run_loop``'s own ``finally`` clears
-        it unconditionally on every exit path (T1448), this ``stop()``'d
+        it unconditionally on every exit path, this ``stop()``'d
         one included -- the thread this engine last ticked on is not
         retired, the TUI hands it straight to the next refresh or
         user-initiated switch through the one shared executor pool, and a
@@ -4858,7 +4858,7 @@ class AutoSwitchEngine:
             # resumes one slow tick after they do.
             return max(interval, NO_RESET_FALLBACK_S)
         elif outcome is TickOutcome.NO_ACTION and self._settle_wait_until is not None:
-            # T1313: the last settle said WAITING -- either the floor since
+            # the last settle said WAITING -- either the floor since
             # the live store's own write hasn't passed yet (armed at
             # write_time + floor + margin), or one of the TRANSIENT
             # refusals past the floor already (a lock held elsewhere, a
@@ -4874,7 +4874,7 @@ class AutoSwitchEngine:
             return min(max(self._settle_wait_until - time.time(), 0.1), interval)
         # ±10% jitter so multiple machines don't synchronize their API hits.
         delay = self._respect_poll_plan(interval * (0.9 + 0.2 * random.random()))
-        # T1313 (correctness-pass item 5): `_respect_poll_plan`'s own
+        # `_respect_poll_plan`'s own
         # collect (`usage_entries_by_account` -> `_resync_rotated_backup`'s
         # no-drift adopt) can itself make a restore pending ON DISK, with
         # no signal reaching `_settle_wait_until` above -- that check ran

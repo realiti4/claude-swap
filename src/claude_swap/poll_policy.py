@@ -111,7 +111,7 @@ CANDIDATE_MAX_INTERVAL_S = 600.0
 # plan in place, and with none is given ``now``, i.e. due), so once the last endpoint
 # attempt is already >= 570s old that floor lands at or before this window's
 # own deadline and the deferred poll fires on schedule regardless. Measured
-# 2026-09-24 (T1231, on T1178's analyzer): with header readings already
+# Measured (on an earlier analyzer): with header readings already
 # wired in, slot 6 still logged 8 usage-endpoint attempts in one hour
 # against a target of at most 6, traced to the statusline's own fetch
 # landing 0.55s after the switch.
@@ -150,7 +150,7 @@ JITTER_FRAC = 0.1
 # eligibility outright (``usage_store._row_eligible``), independent of and in
 # addition to every cadence/backoff decision above, so no caller (forced or
 # scheduled) can push a burst past what the endpoint itself allows. Measured
-# 2026-09-23: probe3 (see the module docstring) admitted 30 from a rested
+# Probe3 (see the module docstring) admitted 30 from a rested
 # identity; 27-32 per host per trailing hour read clean over the same window
 # in the live fleet's logs. The steady scheduled cadence runs ~18/h on the
 # active account, so this only binds during a burst (switch flapping,

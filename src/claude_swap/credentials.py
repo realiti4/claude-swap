@@ -533,7 +533,7 @@ class CredentialStore:
         # taken inside _pin_file_mode itself, so callers can hold it across it.
         self._pin_lock = threading.Lock()
         self._last_active_credentials_backend: str | None = None
-        # T1312's audit trail: one INFO "login:" line per (fingerprint,
+        # The audit trail: one INFO "login:" line per (fingerprint,
         # outcome) the collect/resync path sees, so a masked login is never
         # silent again. Bounded so the 3s TUI tick's repeats of an unchanged
         # verdict can't grow this without limit; a full clear rather than an
@@ -895,8 +895,8 @@ class CredentialStore:
         ``security``). ``refreshTokenExpiresAt`` is NOT this arm's test:
         the server re-mints it per-account from that account's own token
         TTL, so it is not ordered across two DIFFERENT logins (measured: a
-        login at 00:55:59 carried an earlier stamp than one made at
-        00:54:28). File wins only when its mtime (floored to seconds) is
+        one login carried an earlier stamp than one made at
+        a later one). File wins only when its mtime (floored to seconds) is
         strictly later than ``kc_mdat``; ``kc_mdat is None`` is no evidence,
         so the Keychain keeps it, same as an unreadable file.
 
@@ -1736,7 +1736,7 @@ class CredentialStore:
     ) -> None:
         """One INFO line per (fingerprint, outcome) for every login the
         collect/resync/adopt path sees, whatever the outcome (the owner's
-        order: T1312 was a login the chain reasoned about correctly at every
+        order: one login was reasoned about correctly at every
         step and never once wrote down, so nothing outside a debugger could
         see why it was masked).
 
@@ -1788,7 +1788,7 @@ class CredentialStore:
         """After an ``add_account`` adopt, bring an existing plaintext file to
         the adopted generation.
 
-        ``email`` (added for T1312's stash-dedup check below) is best-effort:
+        ``email`` (added for the stash-dedup check below) is best-effort:
         every real caller has it in hand from the same write this syncs
         after, but an old call site cannot be made to raise over a debug
         line -- an empty string just skips that one check, same as an
@@ -1912,7 +1912,7 @@ class CredentialStore:
                             "fingerprint": oauth.credential_fingerprint(current),
                         },
                     )
-                    # T1312: `slot`/`email` name the login that DISPLACED
+                    # `slot`/`email` name the login that DISPLACED
                     # `current`, never `current`'s own owner -- its identity
                     # was never established, only its lineage compared, so
                     # attributing it to `slot` would misattribute a login

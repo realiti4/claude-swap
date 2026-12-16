@@ -120,7 +120,7 @@ def test_the_adopt_sync_writes_the_file_without_ids_and_still_stamps_the_mirror(
     s._store._sync_active_credentials_file_to_adopted_login(adopted, slot="1", email=EMAIL)
 
     assert json.loads(live.read_text(encoding="utf-8")) == _login(access="sk-new")
-    assert live.stat().st_mtime == pytest.approx(mdat, abs=1), "the T1312 mdat stamp was skipped"
+    assert live.stat().st_mtime == pytest.approx(mdat, abs=1), "the mdat stamp was skipped"
 
     writes = []
     monkeypatch.setattr(s._store, "_write_active_credentials_file", writes.append)

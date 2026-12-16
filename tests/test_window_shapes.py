@@ -6,9 +6,9 @@ null or an absent key) is "no running 5h window" and must neither bind a
 decision, be drawn as a bar, nor be synthesized as full by a 429 wall.
 
 Shapes ``live``, ``idle`` and ``removed`` are real captures. ``live`` and
-``idle`` (2026-10-30) are trimmed to the keys the parser reads: a running-5h
+``idle`` are trimmed to the keys the parser reads: a running-5h
 account (10% / 29%) and a weekly-walled one (7d 100%) with an idle 5h.
-``removed`` (slot 8, 2026-10-31) is the raw body of an account whose 5h limit
+``removed`` (slot 8) is the raw body of an account whose 5h limit
 was removed: ``five_hour`` null AND no ``session`` entry in ``limits``, 7d 97%.
 So ``null`` is MEASURED; the ``null`` shape stays too, as the same value on the
 walled body. ``withheld`` is the running capture with its reset left out.

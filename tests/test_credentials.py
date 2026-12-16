@@ -824,7 +824,7 @@ class TestTheTwoLiveStoresCanDisagreeAndTheFRESHERWins:
         # THE MEASURED CASE: the file holds the login just made, whose
         # stamp is also later.
         (1_000, 9_000),
-        # T1312 [C]: stamps are not ordered ACROSS accounts (a later login
+        # stamps are not ordered ACROSS accounts (a later login
         # can carry an EARLIER `refreshTokenExpiresAt`), so the file must
         # still win on mtime evidence alone even with the earlier stamp --
         # the old code's direction gate (file wins only when ITS stamp is
@@ -849,7 +849,7 @@ class TestTheTwoLiveStoresCanDisagreeAndTheFRESHERWins:
     def test_CONTROL_refreshTokenExpiresAt_alone_no_longer_orders_different_logins(
         self, tmp_path, monkeypatch
     ):
-        """T1312: the server does not order two DIFFERENT logins'
+        """the server does not order two DIFFERENT logins'
         ``refreshTokenExpiresAt`` (each account's own token TTL sets it), so
         a later stamp alone must not win the cross-lineage arm — only a
         later WRITE (``mdat``) does. Same bytes as the measured case above,
@@ -868,7 +868,7 @@ class TestTheTwoLiveStoresCanDisagreeAndTheFRESHERWins:
         # THE ORDINARY CASE: same expiresAt on both sides, refresh stamps
         # only a few thousand ms apart.
         (9_999_999_999_000, 9_000, 9_999_999_999_000, 1_000),
-        # T1312: a YEAR-older file login (refreshTokenExpiresAt far outside
+        # a YEAR-older file login (refreshTokenExpiresAt far outside
         # the same-lineage jitter) must not win even when its expiresAt is
         # LATER than the Keychain's -- that stamp does not order two
         # different logins, and this gap is nowhere near the same-lineage
@@ -880,7 +880,7 @@ class TestTheTwoLiveStoresCanDisagreeAndTheFRESHERWins:
         self, tmp_path, monkeypatch, kc_exp, kc_refresh, fl_exp, fl_refresh,
     ):
         """CC writes rotations to the Keychain on macOS, so a stale file
-        must not win. T1312: the direction of the stamp gap is not
+        must not win. the direction of the stamp gap is not
         evidence either way -- both stamps are dated and outside the
         jitter, so mtime vs ``kc_mdat`` decides, whatever ``expiresAt``
         says. ``kc_mdat`` is LATER than the file's own mtime here (the
@@ -984,7 +984,7 @@ class TestTheTwoLiveStoresCanDisagreeAndTheFRESHERWins:
     def test_a_same_lineage_pair_is_never_decided_by_mtime_vs_mdat(
         self, tmp_path, monkeypatch
     ):
-        """T1312 regression: the mtime-vs-``mdat`` (cross-lineage) rule must
+        """the mtime-vs-``mdat`` (cross-lineage) rule must
         never even be CONSULTED for a same-lineage pair, whatever the
         mtimes say. The file here is written by this very test (so its
         mtime is "now", far later than the stale ``kc_mdat`` below) and
@@ -1049,7 +1049,7 @@ class TestTheTwoLiveStoresCanDisagreeAndTheFRESHERWins:
 
 
 class TestMdatLookupIsPinnedToTheServingService:
-    """T1312 [m]: ``_active_oauth_keychain_mdat`` must read the ``mdat`` of
+    """``_active_oauth_keychain_mdat`` must read the ``mdat`` of
     the EXACT service ``_read_active_oauth_keychain`` served its value
     from -- a second, independent scan of the same try-order could stop at
     a different service than the one that produced the value."""

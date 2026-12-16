@@ -138,7 +138,7 @@ class TestExtendedTrust:
     cadence, a live fetch lease).
 
     A row whose last poll attempt FAILED is capped at POST_429_MIN_INTERVAL_S
-    instead (T1102), whatever the error kind, Retry-After, backoff state or a
+    instead, whatever the error kind, Retry-After, backoff state or a
     window's own reset says: a reading the poller could not refresh must go
     unknown quickly, not stay trusted on a stale percentage. This replaces
     the old rule (commits 64840952, dd5c9ac1) that extended a 429's trust to
@@ -255,7 +255,7 @@ class TestExtendedTrust:
 
 
 class TestMarkAtLimit:
-    """Rule 2 (T1102): an out-of-band at-limit signal the poller cannot see
+    """Rule 2: an out-of-band at-limit signal the poller cannot see
     (the pin's own 429 on /v1/messages, via UsageStore.mark_at_limit) makes
     decision_value() report the slot full until a persisted deadline, whatever
     a poll taken meanwhile says."""
@@ -336,7 +336,7 @@ class TestMarkAtLimit:
         assert not store.entries(IDENT)["1"].walled
 
     @pytest.mark.parametrize("reset_ahead,walled", [
-        (-0.6, False),  # lmd42 slot 8, 2026-10-16: a straggler 429, 0.6 s past the roll
+        (-0.6, False),  # slot 8: a straggler 429, 0.6 s past the roll
         (0.0, False),
         (-(RESET_SLACK_S + 1.0), True),  # a reading stale long before the 429
     ])
@@ -353,7 +353,7 @@ class TestMarkAtLimit:
 
     @pytest.mark.parametrize(
         "five_pct,five_ahead,seven_pct,seven_ahead,late,wall_until,span", [
-        # T2571: 5h is the wall (100%, 3 h out); a 7d window at 40% rolled
+        # 5h is the wall (100%, 3 h out); a 7d window at 40% rolled
         # 30 s ago says nothing about it, nor does one rolled 90 s ago.
         (100.0, 3 * 3600.0, 40.0, -30.0, 0.0, None, 3 * 3600.0),
         (100.0, 3 * 3600.0, 40.0, -90.0, 0.0, None, 3 * 3600.0),
@@ -365,7 +365,7 @@ class TestMarkAtLimit:
         # The 5h wall rolled at t0 and the mark lands RESET_SLACK_S + 30 later:
         # the 429's own reset (``wall_until``) caps it to nothing.
         (100.0, 0.0, 40.0, None, RESET_SLACK_S + 30, 0.0, 0.0),
-        # T2569: the full 5h window rolled 0.6 s ago, a straggler 429. A 7d
+        # the full 5h window rolled 0.6 s ago, a straggler 429. A 7d
         # window at 40% that rolled 90 s ago cannot make the reading stale.
         (100.0, -0.6, 40.0, -90.0, 0.0, None, 0.0),
         # No full window: the earliest reset still ahead is the span, and a
@@ -440,7 +440,7 @@ class TestWallMarkIdentity:
 
     A = ("a@x.com", "org-a")
     B = ("b@x.com", "org-b")
-    # The shape of lmd42's slot 5 row on 2026-10-05: a good poll reading
+    # The shape of a past slot 5 row: a good poll reading
     # every window under 100% and a mark that still has 70 min to run.
     UNDER = {
         "five_hour": {"pct": 86.0},
@@ -762,7 +762,7 @@ class TestBackoff:
 
         Pins the PARK duration alone, against the constants `_failure_backoff_s`
         itself is built from — not `entries()`'s decision trust, which a failed
-        row (T1102) now caps at `poll_policy.POST_429_MIN_INTERVAL_S` (360s)
+        row now caps at `poll_policy.POST_429_MIN_INTERVAL_S` (360s)
         regardless of arm, well inside this park cap. The 429 arm's own park
         cap (`RETRY_AFTER_FLOOR_CAP_S`, 4500s) is pinned by
         `test_the_floor_cap_is_the_measured_block_plus_the_margin` — there is
@@ -2024,7 +2024,7 @@ class TestHeaderReading:
         # replan's own `now + POST_SWITCH_REPLAN_DEFER_S` deadline, so a
         # header reading landing inside the window moves `nextPollAt` past
         # that deadline instead of leaving it unmoved. Characterization only
-        # (T1231): this row's own state is correct either way — the defect
+        # This row's own state is correct either way — the defect
         # the review found was autoswitch.py's own predicate reading this
         # shape as a stuck defer, not this store method, so this need not
         # (and does not) read differently before that fix.
@@ -2151,7 +2151,7 @@ class TestHeaderReading:
         assert store.entries(IDENT)["1"] == before
 
     def test_skips_a_row_that_is_both_auth_struck_and_http_429(self, store, clock):
-        # T1514 [m5]: the http-429 carve-out is scoped to the
+        # the http-429 carve-out is scoped to the
         # consecutiveFailures arm alone. A row that carries an auth strike
         # TOO must still refuse -- authDeadStrikes wins regardless of
         # lastError, or the strike-race doubt (_strike_is_suspected_race)
@@ -2176,10 +2176,10 @@ class TestHeaderReading:
         assert store.entries(IDENT)["1"] == before
 
     def test_records_over_a_live_http_429_backoff(self, store, clock):
-        # T1514: a 429 is the usage ENDPOINT's own shared budget, not a
+        # a 429 is the usage ENDPOINT's own shared budget, not a
         # signal about the account -- so unlike an arbitrary failure, a
         # reply header landing mid-block is a genuine current reading and
-        # must not be refused. Measured incident (lmd42, 2026-09-28): the
+        # must not be refused. Measured incident: the
         # refusal held here left the active row blind for ~4140s of its
         # backoff, climbing 41% -> 100% unseen.
         store.record(
@@ -2936,7 +2936,7 @@ class TestAdopt:
 
 
 class TestSuspectDrop:
-    """T2872: a success whose window reads far below the prior reading while
+    """a success whose window reads far below the prior reading while
     that window's own reset is still ahead is held once, then believed."""
 
     @staticmethod

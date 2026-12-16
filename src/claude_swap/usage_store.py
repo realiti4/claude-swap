@@ -676,7 +676,7 @@ def _hold_suspect_drops(
     A drop (a window now absent or non-numeric reads as 0%) with the prior window's
     reset still ahead cannot be a reset, so it is held once as a bad answer
     (one numeric 0% from the endpoint read as an idle account for two minutes,
-    2026-10-22); once the reset has passed it is a genuine one and never held.
+    a later date); once the reset has passed it is a genuine one and never held.
     A scoped drop beside a 7d that fell unheld, or that a header reading lowered
     first (``header_drop``, a mixed-vintage baseline), is a real reset: not held,
     but only for a scoped window the reading carries (an omitted one is held).
@@ -758,7 +758,7 @@ def _header_pct(headers: Mapping[str, str], key: str) -> float | None:
     The header itself is a 0-1 FRACTION, clamped — confirmed against Claude
     Code 2.1.281's own parser (``Math.max(0, Math.min(1, Number(raw)))``,
     then rendered for display as ``Math.round(utilization*100)``), matching
-    a 2026-07-28 probe that read ``0.12`` off a live reply. None when the
+    an earlier probe that read ``0.12`` off a live reply. None when the
     header is absent or not a number.
     """
     raw = headers.get(key)
@@ -800,7 +800,7 @@ def _legacy_wall_is_contradicted(
 
     A mark written before marks recorded their account (no ``walledUuid``)
     can be another account's 429, attributed to this slot by a wall memo
-    keyed on the slot number (lmd42 slot 5, 2026-10-05). It records no write
+    keyed on the slot number (one host, one slot). It records no write
     time and no account, so nothing but the row's own measurement can answer
     for it. A window the reading lacks is not a window at the wall, and a
     failed last poll is not a measurement, so neither voids the mark.
@@ -950,7 +950,7 @@ def _failure_backoff_s(
     # is why the bound is now its own unconditional statement below.
     if retry_after_s > BACKOFF_CAP_S and rate_limited:
         # THE MARGIN IS 429-ONLY. It was measured on usage-endpoint blocks.
-        # SINCE T1102, a failed row's stale data stays decision-trusted only
+        # SINCE a later change, a failed row's stale data stays decision-trusted only
         # to `fetched_at + poll_policy.POST_429_MIN_INTERVAL_S` (360s) on
         # EVERY arm — no window-reset component, and no separate wider
         # ceiling for the 429 arm (the old `RATE_LIMIT_TRUST_MAX_AGE_S` this
@@ -971,7 +971,7 @@ def _failure_backoff_s(
         #     block 2  wait [ 4500,  9000]  trust ends   360  blind   4500s (whole block)
         #     block 3  wait [ 9000, 13500]  trust ends   360  blind   4500s (whole block)
         #
-        # record_header_reading (T1514) is the one exception: a reply header
+        # record_header_reading is the one exception: a reply header
         # can refresh `fetchedAt` on an http-429 row mid-block without a
         # `record()` success, shortening these figures when the pin's own
         # traffic supplies one.
@@ -1003,7 +1003,7 @@ def _failure_backoff_s(
         asked = retry_after_s + RETRY_AFTER_MARGIN_S
     # PARK BOUND — every ask is capped, arm-specific
     # (`RETRY_AFTER_FLOOR_CAP_S` for 429, `TRUST_MAX_AGE_S` for non-429), but
-    # SINCE T1102 neither cap is the ceiling decision trust actually uses any
+    # SINCE a later change neither cap is the ceiling decision trust actually uses any
     # more — `entries()` caps a failed row's trust at
     # `poll_policy.POST_429_MIN_INTERVAL_S` (360s) on BOTH arms (see the
     # table above). This restores nothing about trust: `entries()` still
@@ -1029,7 +1029,7 @@ def _failure_backoff_s(
     # is un-pollable, a question with no single right answer across arms
     # (`test_each_arm_is_bounded_by_the_ceiling_its_own_trust_uses` pins
     # each PARK cap against its own arm's constant); unifying the DECISION
-    # TRUST ceiling across arms was a separate change (T1102,
+    # TRUST ceiling across arms was a separate change (the
     # `poll_policy.POST_429_MIN_INTERVAL_S`), not this bound's job.
     #
     # CORRECTED 2026-08-03 — the line above does NOT close the blind window
@@ -1043,11 +1043,11 @@ def _failure_backoff_s(
     # actually uses. Those agree only when the row was already fresh (age 0)
     # at the moment it failed.
     #
-    # UPDATED FOR T1102 — before T1102 the non-429 arm's park cap
+    # UPDATED: before that change the non-429 arm's park cap
     # (TRUST_MAX_AGE_S) happened to equal the decision-trust ceiling
     # `entries()` checked against (also TRUST_MAX_AGE_S then), so on that arm
     # alone the gap reduced to the row's age at failure, an ARM-SPECIFIC
-    # coincidence. T1102 collapsed decision trust to
+    # coincidence. That change collapsed decision trust to
     # `poll_policy.POST_429_MIN_INTERVAL_S` (360s) on BOTH arms, so neither
     # arm's park cap equals its trust ceiling any more and that coincidence
     # is gone — every table below now shows a much larger blind window from
@@ -1073,14 +1073,14 @@ def _failure_backoff_s(
     # (3600) — the ask=4000/3600 rows show the SAME park (3600) as ask=5000
     # once the ask exceeds it. General form, both arms:
     # `blind = park - max(0, ceiling - age_at_fail)`, where `ceiling` is
-    # `poll_policy.POST_429_MIN_INTERVAL_S` (360) on BOTH arms since T1102 —
+    # `poll_policy.POST_429_MIN_INTERVAL_S` (360) on BOTH arms since then —
     # so `blind` saturates at the full `park` once `age_at_fail >= ceiling`,
     # which now happens almost immediately (360s in) rather than needing the
     # park's own length (3600s or 4500s) to elapse first.
     #
-    # SUPERSEDED BY T1102 (2026-09-23) — the table below was measured against
+    # SUPERSEDED — the table below was measured against
     # the trust ceiling then current (`RATE_LIMIT_TRUST_MAX_AGE_S`, 7200s on
-    # the 429 arm), since deleted; T1102 replaced it with the single 360s
+    # the 429 arm), since deleted; it was replaced with the single 360s
     # `poll_policy.POST_429_MIN_INTERVAL_S` ceiling the table above now uses.
     # The comparison and its numbers are kept as the historical record of
     # round 8's finding, not as a description of current behaviour.
@@ -1184,7 +1184,7 @@ def _failure_backoff_s(
     # And the wait cannot move the deadline it was clipping against.
     # `entries()` decides trust from `lastGood`/`fetchedAt`, which `record()`
     # writes in the SUCCESS branch only — a 429 refreshes neither (unless a
-    # header reading lands one, record_header_reading, T1514). So the
+    # header reading lands one, record_header_reading). So the
     # instant the row goes unknown is fixed by the last successful fetch, and a
     # shorter wait only samples that same instant more often, one request each.
     # Un-pollable and unknown are independent axes; the previous round treated
@@ -1777,9 +1777,9 @@ class UsageStore:
             full = [ts for pct, ts in windows if pct >= 100.0]
             ahead = min([ts for _, ts in windows if ts > now] + [fallback])
             rolled = [ts for _, ts in windows if now - RESET_SLACK_S < ts <= now]
-            if full and max(full) > now:  # the wall is still ahead (T2571)
+            if full and max(full) > now:  # the wall is still ahead
                 until = ahead
-            elif full:  # it just rolled: a straggler (T2569); long ago: stale
+            elif full:  # it just rolled: a straggler; long ago: stale
                 until = min((ts for ts in full if ts > now - RESET_SLACK_S), default=fallback)
             else:
                 until = min(rolled) if rolled else ahead

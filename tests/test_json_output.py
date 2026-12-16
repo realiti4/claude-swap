@@ -382,7 +382,7 @@ class TestListJson:
         With the refetch failing, staleness past STALE_OK_S is deliberate
         (stale-on-error) and stays decision-grade — but a script keying on
         usageStatus == "ok" must never act on arbitrarily old data: past
-        poll_policy.POST_429_MIN_INTERVAL_S (T1102: a failed row's trust is
+        poll_policy.POST_429_MIN_INTERVAL_S (a failed row's trust is
         capped there, not at the much longer TRUST_MAX_AGE_S) the row reports
         unavailable even though the human view still shows the last-seen
         numbers with age.
@@ -650,7 +650,7 @@ class TestStatusJson:
         """status --json must use the same decision-grade projection as
         list --json: a walled row's synthetic full reading (built only for
         the switch decision) must never surface as "ok" from either
-        payload (T1537 m2)."""
+        payload."""
         from claude_swap.usage_store import UsageEntry
 
         sample_sequence_data["accounts"]["1"]["email"] = "test@example.com"

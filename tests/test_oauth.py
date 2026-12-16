@@ -906,7 +906,7 @@ class TestTryRefreshOAuthCredentials:
          {"subscriptionType": "max", "rateLimitTier": "default_claude_max_20x",
           "subscriptionTypeSource": "sign_in"}),
         # CC's own profile writer under a pin saves the PINNED account's tier
-        # (T3674): "profile" is never trusted as the slot's own, tier or not.
+        # "profile" is never trusted as the slot's own, tier or not.
         ({"subscriptionType": "max", "rateLimitTier": "default_claude_max_20x",
           "subscriptionTypeSource": "profile"},
          {"account": {"uuid": "u"}, "organization": {
