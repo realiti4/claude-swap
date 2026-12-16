@@ -1,4 +1,4 @@
-"""T3167: the percent alternation step on a mixed fleet, from the pairwise model
+"""The percent alternation step on a mixed fleet, from the pairwise model
 `tests/pict/autoswitch_mixed_fleet.pict`.
 
 One due active (5h 40%, a step of 20 spent) and two candidates. Candidate 2 takes

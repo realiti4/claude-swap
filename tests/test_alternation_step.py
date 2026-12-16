@@ -1,4 +1,4 @@
-"""T3167: `dynamic` alternates on a PERCENT step of the active's binding
+"""`dynamic` alternates on a PERCENT step of the active's binding
 window (`autoswitch.alternationChunkPct`), warms cold accounts early, ranks a
 reset-from-full account first, and charges a cold landing to the window the
 account really has.
@@ -328,7 +328,7 @@ def test_the_cost_is_the_ultra_figure_and_four_times_that_on_max_5x():
         # 20 points of room: warm clears 18.2, cold does not clear 18.2 + 3
         (_capture("usage_removed_5h_slot7.json", 80.0), True, 80.0, True),
         (_capture("usage_removed_5h_slot7.json", 80.0), False, 80.0, False),
-        # the default cost is 4.5 7d-points: T3113's case, 15 - 4.5 clears the wall
+        # the default cost is 4.5 7d-points: 15 - 4.5 clears the wall
         (_capture("usage_removed_5h_slot7.json", 85.0), False, 20.0, True),
         # the same 7d room behind a live 5h window keeps today's refusal
         (_u(10.0, 85.0), False, 20.0, False),

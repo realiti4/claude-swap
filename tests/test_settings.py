@@ -793,7 +793,7 @@ class TestWeeklyThreshold:
 
 
 class TestAlternationChunkPct:
-    """T3167: `autoswitch.alternationChunkPct`, the percent step `dynamic`
+    """`autoswitch.alternationChunkPct`, the percent step `dynamic`
     alternates on. 20 by default (the replay's winner; the order's 3 never
     passed the acceptance), 0 turns the step off (time-only alternation)."""
 
