@@ -2876,7 +2876,17 @@ class ClaudeAccountSwitcher:
         consume_lock = FileLock(
             self.credentials_dir / f".consume-{account_num}.lock"
         )
-        if not consume_lock.acquire():
+        try:
+            free = consume_lock.acquire()
+        except LockError as e:
+            # The lock cannot be taken at all, not held by another gate.
+            # Nothing is consumed yet, and callers run in the never-raises
+            # collect pass: defer as the slot lock's LockError below does.
+            self._logger.warning(
+                "Deferring account %s's backup refresh: %s", account_num, e
+            )
+            return oauth.RefreshOutcome(None, "transient")
+        if not free:
             self._logger.info(
                 "Another consume is in flight for account %s; deferring to "
                 "the next pass.", account_num,
