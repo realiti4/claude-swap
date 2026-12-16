@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import multiprocessing
+import os
+import re
 import threading
 import time
 from pathlib import Path
@@ -114,6 +117,53 @@ class TestFileLock:
         lock.acquire(timeout=1.0)
         lock.release()
         lock.release()  # Should not raise
+
+    def test_a_lock_that_cannot_be_taken_raises_at_once_with_its_reason(
+        self, tmp_path: Path, monkeypatch
+    ):
+        """A failure that is not contention is not waited out or disguised.
+
+        Reported as a held lock, it read as "another instance may be running"
+        after the whole timeout, or "another cswap login is in progress"
+        (#704), with nobody holding anything.
+        """
+        lock_path = tmp_path / ".lock"
+        reason = os.strerror(errno.ENOLCK)
+        attempts = []
+
+        def no_locks(fd):
+            attempts.append(fd)
+            raise OSError(errno.ENOLCK, reason)
+
+        monkeypatch.setattr(locking, "_lock_nowait", no_locks)
+
+        lock = FileLock(lock_path)
+        with pytest.raises(LockError) as raised:
+            lock.acquire(timeout=5.0)
+        assert len(attempts) == 1, "retried a lock that cannot be taken"
+        assert str(lock_path) in str(raised.value)
+        assert reason in str(raised.value)
+        assert lock._lock_file is None, "the lock file was left open"
+
+        with pytest.raises(LockError, match=re.escape(reason)):
+            with FileLock(lock_path):
+                pass
+
+    @pytest.mark.parametrize("name", ["EAGAIN", "EWOULDBLOCK", "EACCES"])
+    def test_every_platforms_contention_errno_is_waited_out(
+        self, tmp_path: Path, monkeypatch, name
+    ):
+        """flock(2) reports a held lock as EWOULDBLOCK/EAGAIN, msvcrt as
+        EACCES. Each must read as held on every system, whichever one runs
+        the suite."""
+        def held(fd):
+            raise OSError(getattr(errno, name), os.strerror(getattr(errno, name)))
+
+        monkeypatch.setattr(locking, "_lock_nowait", held)
+
+        lock = FileLock(tmp_path / ".lock")
+        assert lock.acquire(timeout=0) is False
+        assert lock._lock_file is None
 
 
 def _hold_lock_process(lock_path: str, duration: float, ready_event, done_event):

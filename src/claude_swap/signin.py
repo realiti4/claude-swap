@@ -191,6 +191,8 @@ def run(
     Raises:
         SignInError: Claude Code is missing, another sign-in is running, the
             sign-in failed, or it left no usable login behind.
+        LockError: The sign-in lock could not be taken for another reason;
+            it names the file and the reason.
     """
     claude_bin = shutil.which("claude")
     if not claude_bin:

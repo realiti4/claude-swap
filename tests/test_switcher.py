@@ -13593,6 +13593,31 @@ class TestConsumeGateLockFailures:
         post.assert_not_called()          # nothing consumed
         assert out.error == "transient"   # clean defer, no raise
 
+    def test_a_consume_lock_that_cannot_be_taken_is_transient(
+        self, temp_home: Path, sample_sequence_data: dict, monkeypatch
+    ):
+        """The consume lock failing outright, not held by another gate.
+
+        Not `consume-busy` then, and no raise either: nothing is consumed and
+        the gate's callers run in the never-raises collect pass.
+        """
+        s = self._switcher(sample_sequence_data)
+        s._write_account_credentials("1", "test@example.com", self._OLD)
+
+        from claude_swap.locking import FileLock as real_lock
+
+        class ConsumeLockBroken(real_lock):
+            def acquire(self, timeout=None):
+                if ".consume-" in str(self.lock_path):
+                    raise LockError(f"Could not lock {self.lock_path}: broken")
+                return super().acquire(timeout)
+
+        monkeypatch.setattr("claude_swap.switcher.FileLock", ConsumeLockBroken)
+        with patch("claude_swap.oauth.try_refresh_oauth_credentials") as post:
+            out = s.consume_backup_grant("1", "test@example.com", self._OLD)
+        post.assert_not_called()
+        assert out.error == "transient"
+
     def test_lock_failure_after_post_stashes_successor(
         self, temp_home: Path, sample_sequence_data: dict, monkeypatch
     ):
