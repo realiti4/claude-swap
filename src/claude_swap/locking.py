@@ -17,12 +17,17 @@ else:
 from claude_swap.exceptions import LockError
 
 # What a lock attempt that does not wait fails with while another holder has
-# the lock: EWOULDBLOCK from flock(2), which is EAGAIN on Linux and macOS, and
-# EACCES from msvcrt.locking on Windows (the errno filelock 3.12 reads as
-# "already locked" there; the contention tests in tests/test_locking.py run on
-# Windows CI). Any other error means the lock cannot be taken at all, which
-# waiting does not change.
-_HELD_ERRNOS = frozenset({errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES})
+# the lock. flock(2) documents EWOULDBLOCK, which is EAGAIN on Linux and
+# macOS. msvcrt.locking gives EACCES on Windows: the errno filelock 3.12 reads
+# as "already locked" there, and the contention tests in tests/test_locking.py
+# hold real locks on Windows CI. Any other error, including the other
+# platform's code, means the lock cannot be taken at all, which waiting does
+# not change.
+_HELD_ERRNOS = (
+    frozenset({errno.EACCES})
+    if sys.platform == "win32"
+    else frozenset({errno.EAGAIN, errno.EWOULDBLOCK})
+)
 
 
 def _lock_nowait(fd: int) -> None:

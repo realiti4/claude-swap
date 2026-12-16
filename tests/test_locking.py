@@ -7,6 +7,7 @@ import errno
 import multiprocessing
 import os
 import re
+import sys
 import threading
 import time
 from pathlib import Path
@@ -149,20 +150,33 @@ class TestFileLock:
             with FileLock(lock_path):
                 pass
 
-    @pytest.mark.parametrize("name", ["EAGAIN", "EWOULDBLOCK", "EACCES"])
-    def test_every_platforms_contention_errno_is_waited_out(
-        self, tmp_path: Path, monkeypatch, name
+    @pytest.mark.parametrize(
+        "name, held",
+        [
+            ("EAGAIN", sys.platform != "win32"),
+            ("EWOULDBLOCK", sys.platform != "win32"),
+            ("EACCES", sys.platform == "win32"),
+        ],
+    )
+    def test_only_this_platforms_contention_errno_reads_as_held(
+        self, tmp_path: Path, monkeypatch, name, held
     ):
         """flock(2) reports a held lock as EWOULDBLOCK/EAGAIN, msvcrt as
-        EACCES. Each must read as held on every system, whichever one runs
-        the suite."""
-        def held(fd):
-            raise OSError(getattr(errno, name), os.strerror(getattr(errno, name)))
+        EACCES. Each is waited out on its own platform only: on the other
+        one it means something else, which is raised."""
+        code = getattr(errno, name)
 
-        monkeypatch.setattr(locking, "_lock_nowait", held)
+        def fails(fd):
+            raise OSError(code, os.strerror(code))
+
+        monkeypatch.setattr(locking, "_lock_nowait", fails)
 
         lock = FileLock(tmp_path / ".lock")
-        assert lock.acquire(timeout=0) is False
+        if held:
+            assert lock.acquire(timeout=0) is False
+        else:
+            with pytest.raises(LockError, match=re.escape(os.strerror(code))):
+                lock.acquire(timeout=0)
         assert lock._lock_file is None
 
 
