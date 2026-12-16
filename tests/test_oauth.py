@@ -7,6 +7,7 @@ import hashlib
 import json
 import logging
 import os
+import socket
 import ssl
 import urllib.error
 from datetime import datetime, timezone
@@ -817,6 +818,25 @@ class TestTryRefreshOAuthCredentials:
         ):
             outcome = oauth.try_refresh_oauth_credentials(self._make_credentials())
         assert outcome.error == "transient"
+
+    @pytest.mark.parametrize(
+        "failure, not_sent",
+        [
+            (urllib.error.URLError("dns"), True),
+            (urllib.error.URLError(socket.gaierror()), True),
+            (urllib.error.URLError(ConnectionRefusedError()), True),
+            (urllib.error.URLError(ssl.SSLCertVerificationError()), False),
+            (urllib.error.URLError(TimeoutError()), False),
+            (TimeoutError("timed out"), False),
+        ],
+    )
+    def test_only_a_request_that_never_left_is_marked_not_sent(
+        self, failure, not_sent
+    ):
+        with patch("claude_swap.oauth.urllib.request.urlopen", side_effect=failure):
+            outcome = oauth.try_refresh_oauth_credentials(self._make_credentials())
+        assert outcome.error == "transient"
+        assert outcome.not_sent is not_sent
 
     def test_no_reply_is_logged_with_the_generation(self, caplog):
         """A refresh that got no reply may still have been consumed server-side,

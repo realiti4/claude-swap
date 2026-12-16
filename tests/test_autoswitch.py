@@ -804,6 +804,59 @@ class TestIdleHold:
         assert harness.engine._unhealthy_ticks == 1
         assert harness.engine._idle_hold_since is None
 
+    @staticmethod
+    def _expired_entries(last_error):
+        return {
+            "1": UsageEntry(
+                sentinel=USAGE_TOKEN_EXPIRED,
+                last_error=last_error,
+                consecutive_failures=3,
+            ),
+            "2": UsageEntry(last_good=_usage(10), fetched_at=0.0, age_s=0.0),
+            "3": UsageEntry(last_good=_usage(20), fetched_at=0.0, age_s=0.0),
+        }
+
+    def test_network_cause_keeps_holding_past_the_cap(self, harness, caplog):
+        """A refresh that failed for lack of network is not a dead token:
+        no unhealthy count, no dead-token line, the cause named once."""
+        entries = self._expired_entries("network")
+        with caplog.at_level("INFO", logger="claude-swap"):
+            harness.tick_with_entries(entries)
+            harness.clock.advance(IDLE_HOLD_MAX_S + 1)
+            for _ in range(5):
+                assert harness.tick_with_entries(entries) is TickOutcome.NO_ACTION
+                harness.clock.advance(60)
+        assert harness.engine._unhealthy_ticks == 0
+        assert harness.active_number() == 1
+        text = [r.getMessage() for r in caplog.records]
+        assert not any("dead refresh token" in t for t in text)
+        assert sum("network" in t for t in text) == 1
+
+    def test_network_line_returns_for_a_new_outage(self, harness, caplog):
+        entries = self._expired_entries("network")
+        healthy = {"1": _usage(50), "2": _usage(10), "3": _usage(20)}
+        with caplog.at_level("INFO", logger="claude-swap"):
+            harness.tick_with_entries(entries)
+            harness.clock.advance(IDLE_HOLD_MAX_S + 1)
+            harness.tick_with_entries(entries)
+            harness.tick_with_usage(healthy)
+            harness.tick_with_entries(entries)
+            harness.clock.advance(IDLE_HOLD_MAX_S + 1)
+            harness.tick_with_entries(entries)
+        text = [r.getMessage() for r in caplog.records]
+        assert sum("network" in t for t in text) == 2
+
+    def test_dead_grant_past_the_cap_still_counts_and_logs(self, harness, caplog):
+        entries = self._expired_entries("invalid_grant")
+        with caplog.at_level("INFO", logger="claude-swap"):
+            harness.tick_with_entries(entries)
+            harness.clock.advance(IDLE_HOLD_MAX_S + 1)
+            harness.tick_with_entries(entries)
+        assert harness.engine._unhealthy_ticks == 1
+        assert any(
+            "dead refresh token" in r.getMessage() for r in caplog.records
+        )
+
     def test_foreign_credential_sentinel_fails_over_instead_of_holding(
         self, harness
     ):

@@ -353,6 +353,11 @@ class RefreshOutcome:
     # tell the user what to do next must not promise a stash that never
     # happened.
     stashed: bool = False
+    # A ``transient`` whose request never left this machine (name lookup,
+    # refused connect): the network is down, the token is not shown dead.
+    # A timeout or a TLS refusal is not marked, since it may have reached
+    # the server.
+    not_sent: bool = False
 
 
 def try_refresh_oauth_credentials(
@@ -467,6 +472,10 @@ def try_refresh_oauth_credentials(
             # Nothing reached the server, so no grant can have been spent.
             # The ordinary offline case; it stays quiet.
             _logger.debug("OAuth refresh not sent: %s", what)
+            return RefreshOutcome(
+                None, "transient",
+                not_sent=not isinstance(reason, ssl.SSLCertVerificationError),
+            )
         else:
             # A timeout or a reset here can be the connect or the write, and
             # the exception does not say which. INFO, because the default log
