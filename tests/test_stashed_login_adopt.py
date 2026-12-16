@@ -564,6 +564,19 @@ class TestTheAdoptIsASlotMutation:
         finally:
             held.release()
 
+    def test_it_stands_down_when_the_slot_lock_cannot_be_taken(
+            self, switcher, monkeypatch):
+        """`acquire` raises `LockError` for a lock that cannot be taken at
+        all (not contention); a display refresh must stand down, not fail."""
+        from claude_swap.exceptions import LockError
+
+        def broken(self, *a, **kw):
+            raise LockError("Could not lock: no locks available")
+
+        monkeypatch.setattr(FileLock, "acquire", broken)
+        assert switcher._adopt_stashed_login_for_slot(
+            "2", "owner@example.com") is False
+
     def test_it_adopts_once_the_lock_is_free(self, switcher):
         """THE CONTROL. Without it the assertion above passes for a build whose
         adopt never writes at all."""
