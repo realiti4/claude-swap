@@ -11570,6 +11570,59 @@ class TestLiveLock:
         finally:
             demoted.stop()
 
+    def test_a_lock_that_cannot_be_taken_demotes_at_construction(self, harness):
+        """`acquire` raises `LockError` (not OSError) when flock fails for a
+        reason other than another holder; the constructor must demote and name
+        the cause instead of raising."""
+        import errno as _errno
+
+        from claude_swap.exceptions import LockError
+        from claude_swap.locking import FileLock
+
+        real_acquire = FileLock.acquire
+
+        def broken(self, *a, **kw):
+            raise LockError(f"Could not lock {self.lock_path}: {_errno.ENOLCK}")
+
+        FileLock.acquire = broken
+        try:
+            engine = harness._make_engine(dry_run=False)
+        finally:
+            FileLock.acquire = real_acquire
+        try:
+            assert engine.demoted_from_live and engine.dry_run
+            assert isinstance(engine._live_lock_error, LockError)
+            engine._announce_demotion()
+            said = [getattr(e, "message", "") for e in harness.events]
+            assert any("could not be taken" in m for m in said), said
+            assert not any("another LIVE" in m for m in said), said
+        finally:
+            engine.stop()
+
+    def test_a_retry_whose_lock_cannot_be_taken_never_raises(self, harness):
+        import errno as _errno
+
+        from claude_swap.exceptions import LockError
+        from claude_swap.locking import FileLock
+
+        demoted = harness._make_engine(dry_run=False)
+        try:
+            assert demoted.demoted_from_live, "premise: the harness holds LIVE"
+            real_acquire = FileLock.acquire
+
+            def broken(self, *a, **kw):
+                raise LockError(f"Could not lock: {_errno.ENOLCK}")
+
+            FileLock.acquire = broken
+            try:
+                demoted._retry_live_promotion()
+            finally:
+                FileLock.acquire = real_acquire
+            assert isinstance(demoted._live_lock_error, LockError)
+            assert demoted.demoted_from_live
+        finally:
+            demoted.stop()
+
     def test_a_stop_one_statement_later_does_not_strand_the_lock(
         self, harness
     ):
@@ -13883,6 +13936,18 @@ class TestDisabledActiveReviewFindings:
             f"fetch sets were {fetch_sets}"
         )
         assert outcome is TickOutcome.SWITCHED
+
+    def test_a_readable_disabled_active_clears_the_network_line_flag(
+        self, harness
+    ):
+        """The disabled arm outranks the readable-headroom arm that clears
+        `_network_outage_logged`, so it must clear it too."""
+        harness.engine._network_outage_logged = True
+        harness.switcher.set_account_disabled("1", True)
+        harness.tick_with_usage({
+            "1": _usage(50), "2": _usage(40), "3": _usage(10),
+        })
+        assert harness.engine._network_outage_logged is False
 
     def test_the_trigger_string_itself_is_pinned(self, harness):
         """Renaming the trigger to "at-limit" passed all 2248 tests.
