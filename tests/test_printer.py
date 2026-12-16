@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import argparse
+import os
 import sys
 from io import StringIO
 
@@ -240,6 +242,7 @@ class TestColourEnvDoesNotLeakIntoTests:
         with pytest.MonkeyPatch.context() as mp:
             mp.setenv("FORCE_COLOR", "3")
             mp.setenv("NO_COLOR", "1")
+            mp.setenv("PYTHON_COLORS", "1")
             yield
 
     def test_styled_output_is_plain(self, monkeypatch):
@@ -280,6 +283,19 @@ class TestColourEnvDoesNotLeakIntoTests:
         monkeypatch.setenv("TERM", "xterm-256color")
         monkeypatch.setattr(sys.stdout, "isatty", lambda: True, raising=False)
         assert printer.colors_enabled() is True
+
+    def test_python_colors_is_scrubbed(self):
+        """Guards the PYTHON_COLORS scrub, which the tests above cannot see.
+
+        ``printer`` ignores the variable, so only the interpreter's own
+        colouring (argparse help on Python 3.14+) reacts to it. The
+        environment check runs on every supported Python, the help check
+        only where argparse can colour at all.
+        """
+        assert "PYTHON_COLORS" not in os.environ
+        if sys.version_info >= (3, 14):
+            help_text = argparse.ArgumentParser(prog="cswap").format_help()
+            assert "\x1b[" not in help_text
 
 
 class TestEntryAssertionsCatchAPoisonedGlobal:

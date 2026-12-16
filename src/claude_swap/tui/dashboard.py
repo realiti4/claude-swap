@@ -86,6 +86,7 @@ class DashboardScreen(Screen):
 
     def _add_entries(self) -> MenuEntries:
         return [
+            ("Sign in to another account…", "add-signin"),
             ("From current Claude Code login", "add-login"),
             ("From a setup-token / API key…", "add-token"),
             _BACK,
@@ -96,7 +97,7 @@ class DashboardScreen(Screen):
         entries: MenuEntries = [
             (
                 f"{acc.number}  {f'{acc.alias} ({acc.email})' if acc.alias else acc.email}"
-                f"  [{acc.display_tag}]",
+                + (f"  [{acc.display_tag}]" if self.app.tag_shown(acc) else ""),
                 f"remove:{acc.number}",
             )
             for acc in (snap.accounts if snap else ())
@@ -161,6 +162,7 @@ class DashboardScreen(Screen):
             "switch": self.action_open_switch,
             "watch": app.action_open_watch,
             "auto": app.action_open_auto,
+            "add-signin": app.action_add_signin,
             "add-login": app.action_add_current,
             "add-token": app.action_add_token,
             "quit": app.exit,

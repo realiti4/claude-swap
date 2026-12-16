@@ -10,6 +10,7 @@ function bodies run against a fake process.)
 from __future__ import annotations
 
 import subprocess
+import traceback
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -54,6 +55,25 @@ def test_get_password_raises_on_other_nonzero():
         run.return_value = _completed(51, stderr="boom")
         with pytest.raises(macos_keychain.KeychainError):
             macos_keychain.get_password("svc", "acct")
+
+
+def test_get_password_bounds_the_read_with_the_default_timeout():
+    with patch("claude_swap.macos_keychain.subprocess.run") as run:
+        run.return_value = _completed(0, stdout="the-secret\n")
+        macos_keychain.get_password("svc", "acct")
+        assert run.call_args.kwargs["timeout"] == macos_keychain._TIMEOUT
+
+
+def test_get_password_timeout_argument_replaces_the_default():
+    with patch("claude_swap.macos_keychain.subprocess.run") as run:
+        run.return_value = _completed(0, stdout="the-secret\n")
+        macos_keychain.get_password("svc", "acct", timeout=60.0)
+        assert run.call_args.kwargs["timeout"] == 60.0
+
+    expired = subprocess.TimeoutExpired(cmd="security", timeout=60)
+    with patch("claude_swap.macos_keychain.subprocess.run", side_effect=expired):
+        with pytest.raises(macos_keychain.KeychainTimeout, match="after 60.0s"):
+            macos_keychain.get_password("svc", "acct", timeout=60.0)
 
 
 # ---------------------------------------------------------------------------
@@ -111,6 +131,35 @@ def test_set_password_large_payload_falls_back_to_argv():
         # Hex value passed as a raw list element (no shell, no quoting).
         assert big.encode().hex() in args
         assert "acct" in args and "svc" in args
+
+
+def _longest_stdin_value(service: str, account: str) -> str:
+    """The longest value whose command still fits ``security -i``'s line buffer."""
+    frame = f'add-generic-password -U -a "{account}" -s "{service}" -X \n'
+    return "x" * ((macos_keychain.SECURITY_STDIN_LINE_LIMIT - len(frame)) // 2)
+
+
+def test_fits_stdin_ends_exactly_where_set_password_turns_to_argv():
+    service, account = "claude-swap", "account-1-a@example.com"
+    longest = _longest_stdin_value(service, account)
+    assert macos_keychain.fits_stdin(service, account, longest)
+    assert not macos_keychain.fits_stdin(service, account, longest + "x")
+
+    with patch("claude_swap.macos_keychain.subprocess.run") as run:
+        run.return_value = _completed(0)
+        macos_keychain.set_password(service, account, longest)
+        assert run.call_args.args[0] == ["/usr/bin/security", "-i"]
+        macos_keychain.set_password(service, account, longest + "x")
+        assert run.call_args.args[0][:2] == ["/usr/bin/security", "add-generic-password"]
+
+
+def test_fits_stdin_counts_the_account_and_the_encoded_bytes():
+    service, account = "claude-swap", "account-1-a@example.com"
+    longest = _longest_stdin_value(service, account)
+    # A longer account name leaves less room on the line.
+    assert not macos_keychain.fits_stdin(service, account + "-longer", longest)
+    # One character, two UTF-8 bytes, four hex digits.
+    assert not macos_keychain.fits_stdin(service, account, longest[:-1] + "é")
 
 
 def test_set_password_raises_on_nonzero():
@@ -176,8 +225,26 @@ def test_calls_pass_timeout_to_subprocess():
 def test_timeout_becomes_keychain_error(fn, args):
     timeout = subprocess.TimeoutExpired(cmd="security", timeout=5)
     with patch("claude_swap.macos_keychain.subprocess.run", side_effect=timeout):
-        with pytest.raises(macos_keychain.KeychainError):
+        # KeychainTimeout is a KeychainError, so the file-fallback handlers that
+        # catch KEYCHAIN_ERRORS keep treating a timeout as "Keychain unusable".
+        with pytest.raises(macos_keychain.KeychainTimeout) as raised:
             getattr(macos_keychain, fn)(*args)
+    assert isinstance(raised.value, macos_keychain.KeychainError)
+
+
+def test_set_password_timeout_keeps_the_command_line_out_of_a_traceback():
+    # The argv branch: the command line that timed out holds the secret as hex.
+    big = "x" * macos_keychain.SECURITY_STDIN_LINE_LIMIT
+
+    def timed_out(args, **kwargs):
+        raise subprocess.TimeoutExpired(cmd=args, timeout=5)
+
+    with patch("claude_swap.macos_keychain.subprocess.run", side_effect=timed_out):
+        with pytest.raises(macos_keychain.KeychainTimeout) as raised:
+            macos_keychain.set_password("svc", "acct", big)
+    rendered = "".join(traceback.format_exception(raised.value))
+    assert "timed out after" in rendered
+    assert big.encode().hex() not in rendered
 
 
 def test_item_exists_stays_false_on_timeout_and_missing_binary():
