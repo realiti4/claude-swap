@@ -58,8 +58,8 @@ _ENTRYPOINT_TINTS = {
 
 # The shortest bar of this layout. Two cells under ``usage_bars.BAR_MIN``,
 # the floor of the TUI card, so that the widest usual block (a five-letter
-# label, a countdown in days and "(ahead of pace)") needs 79 columns and
-# keeps its bars on a window of 80.
+# label, a countdown in days and "(ahead of pace)") needs 77 columns in
+# ``cswap list`` and keeps its bars on a window of 80.
 ROW_BAR_MIN = 10
 
 # The countdown column, so the pace mark after it lines up: "(in 6d 17h)".
@@ -77,7 +77,9 @@ class BarLayout:
     """What the bar rows of one view need: the palette, the terminal width,
     the columns before each row's tree glyph, the auto-switch lines, and the
     widest label and widest tail (everything after the bar) of all the rows
-    the view shows, so every account's bars share one column and one width."""
+    the view shows, so every account's bars share one column and one width.
+    With ``reset_header`` the view names the reset column once, in its heading
+    (``list_heading``), and the rows leave the word out."""
 
     palette: Palette
     columns: int
@@ -86,6 +88,7 @@ class BarLayout:
     weekly_threshold: float | None
     label_width: int
     tail_width: int
+    reset_header: bool = False
 
     @property
     def bar_width(self) -> int:
@@ -119,6 +122,8 @@ def make_layout(
     weekly_threshold: float | None,
     labels: Iterable[str],
     tails: Iterable[int],
+    *,
+    reset_header: bool = False,
 ) -> BarLayout:
     """A ``BarLayout`` for the current terminal and CLI theme, fitted to the
     labels and tail widths (``tail_width``) of the rows the view shows.
@@ -137,6 +142,7 @@ def make_layout(
         weekly_threshold=weekly_threshold,
         label_width=max((len(label) for label in labels), default=0),
         tail_width=max(tails, default=0),
+        reset_header=reset_header,
     )
 
 
@@ -199,10 +205,10 @@ def _sentence(text: str) -> str:
 
 def _reset_text(row: UsageRow, palette: Palette, prefix: str) -> Text:
     """``Resets Dec 17 13:29 EST (in 1d 14h)``: the clock and zone, then the
-    countdown in brackets."""
+    countdown in brackets. An empty ``prefix`` leaves the word out."""
     countdown, clock = row.reset
     zone = _tz_name(time.time() + row.resets_in_s) if row.resets_in_s is not None else _tz_name(time.time())
-    text = Text(f"{prefix} {clock:<12} {zone}", style=palette.muted)
+    text = Text(f"{prefix} {clock:<12} {zone}".lstrip(), style=palette.muted)
     if row.kind != "passed":
         text.append(" (in ", style="dim")
         text.append(countdown, style=countdown_style(row, palette))
@@ -216,9 +222,11 @@ def _marker_style(marker: str, palette: Palette) -> str:
 
 
 def _append_tail(
-    text: Text, row: UsageRow, palette: Palette, stale: bool
+    text: Text, row: UsageRow, palette: Palette, stale: bool, reset_header: bool
 ) -> None:
-    """Everything after the bar: figure, reset, spend, the pace mark."""
+    """Everything after the bar: figure, reset, spend, the pace mark. Under a
+    ``reset_header`` an upcoming reset drops its word. A passed reset and a
+    rejection's end keep theirs, since the heading does not describe them."""
     pct_style = palette.severity(row.pct)
     if stale:
         pct_style = f"{pct_style} dim"
@@ -238,17 +246,17 @@ def _append_tail(
         return
     if row.reset is not None:
         text.append("   ")
-        text.append(_reset_text(row, palette, "Resets"))
+        text.append(_reset_text(row, palette, "" if reset_header else "Resets"))
     if row.kind == "spend" and row.amounts:
         text.append(f"   {row.amounts}", style=palette.muted)
     if row.marker:
         text.append(f"  ({_sentence(row.marker.strip(' ()'))})", style=_marker_style(row.marker, palette))
 
 
-def tail_width(row: UsageRow) -> int:
+def tail_width(row: UsageRow, *, reset_header: bool = False) -> int:
     """Columns the row takes after its bar (``_append_tail``)."""
     text = Text()
-    _append_tail(text, row, Palette.DARK, False)
+    _append_tail(text, row, Palette.DARK, False, reset_header)
     return cell_len(text.plain)
 
 
@@ -269,7 +277,18 @@ def usage_row_text(row: UsageRow, layout: BarLayout, *, stale: bool = False) -> 
         )
     )
     text.append(" ")
-    _append_tail(text, row, palette, stale)
+    _append_tail(text, row, palette, stale, layout.reset_header)
+    return text
+
+
+def list_heading(title: str, layout: BarLayout) -> Text:
+    """The first line of ``cswap list``: the title, and with ``reset_header``
+    the name of the reset column over the clocks."""
+    text = Text(title, style="bold")
+    if layout.reset_header:
+        # The clocks start three columns after the figures.
+        text.append(" " * (layout.plan_end + 3 - cell_len(title)))
+        text.append("Resets", style=f"not bold {layout.palette.muted}")
     return text
 
 

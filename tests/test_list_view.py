@@ -128,6 +128,23 @@ class TestResetColumn:
         (line,) = self._rows(_row("7d", 5.0, 3 * DAY))
         assert re.search(r"Resets Dec 20 09:59 \S+ \(in 3d 0h\)", line)
 
+    def test_a_reset_header_takes_the_word_out_of_the_rows(self):
+        printer._colors_enabled = False
+        layout = _layout(reset_header=True)
+        line = "     ├ " + list_view.usage_row_text(_row("7d", 5.0, 3 * DAY), layout).plain
+        heading = list_view.list_heading("Accounts:", layout).plain
+        assert "Reset" not in line
+        assert heading.startswith("Accounts: ") and heading.endswith("Resets")
+        assert heading.index("Resets") == line.index("Dec 20 09:59")
+
+    def test_a_passed_reset_and_a_rejection_keep_their_word(self):
+        printer._colors_enabled = False
+        layout = _layout(reset_header=True)
+        passed = UsageRow("5h", "passed", None, ("", "Dec 14 09:59"), -60.0)
+        rejected = UsageRow("5h", "rejected", None, ("3d 0h", "Dec 20 09:59"), 3 * DAY)
+        assert "Reset Dec 14" in list_view.usage_row_text(passed, layout).plain
+        assert "Until Dec 20" in list_view.usage_row_text(rejected, layout).plain
+
     def test_the_pace_mark_follows_the_reset_in_sentence_case(self):
         row = UsageRow("7d", "window", 60.0, ("3d 0h", "Dec 20 09:59"), 3 * DAY, "  (ahead of pace)")
         (line,) = self._rows(row)
@@ -157,7 +174,7 @@ def test_the_update_line_is_set_off_by_a_rule_only_on_a_terminal(monkeypatch, ca
     assert "──" not in capsys.readouterr().err
 
 
-class TestHeader:
+class TestHeaderColumn:
     def _header(self, email="alex@example.com", *, active=True, plan_end=60, **kwargs):
         printer._colors_enabled = False
         return list_view.account_header(
@@ -475,7 +492,17 @@ class TestListAccounts:
         assert "\x1b[" not in out
         assert "  1  test@example.com" in out and "[ACTIVE]" in out
         assert BAR_FILLED in out  # the fill
-        assert "Resets" in out and "(in " in out
+        assert out.count("Resets") == 1 and "(in " in out
+        assert out.splitlines()[0].startswith("Accounts: ")
+        assert out.splitlines()[0].endswith("Resets")
+
+    def test_the_heading_names_no_reset_column_without_a_reset(
+        self, seeded, capsys, monkeypatch
+    ):
+        printer._colors_enabled = False
+        entries = {n: UsageEntry(sentinel=USAGE_API_KEY) for n in ("1", "2")}
+        out = _list_output(seeded, entries, monkeypatch, capsys, terminal=True)
+        assert out.splitlines()[0] == "Accounts:"
 
     def test_terminal_with_colour_paints_the_severity(
         self, seeded, capsys, monkeypatch
@@ -545,7 +572,7 @@ class TestStatus:
 
 def _ahead_of_pace() -> dict:
     """The widest usual block: a long countdown and "(ahead of pace)" on the
-    7d and Fable rows, which needs 84 columns with the shortest bar."""
+    7d and Fable rows, which needs 77 columns with the shortest bar."""
     week = 5 * DAY + 23 * 3600
     return {
         "five_hour": {"pct": 34.0, "resets_at": _iso_in(7200)},
@@ -568,15 +595,15 @@ def _list_output(
 
 
 class TestNarrowWindow:
-    def test_the_widest_block_needs_84_columns(self, monkeypatch):
+    def test_the_widest_block_needs_77_columns(self, monkeypatch):
         entry = UsageEntry(last_good=_ahead_of_pace(), fetched_at=time.time(), age_s=0)
-        labels, tails = _bar_row_widths(entry, None)
-        monkeypatch.setenv("COLUMNS", "84")
+        labels, tails = _bar_row_widths(entry, None, reset_header=True)
+        monkeypatch.setenv("COLUMNS", "77")
         assert list_view.make_layout(5, 90.0, None, labels, tails).fits
-        monkeypatch.setenv("COLUMNS", "83")
+        monkeypatch.setenv("COLUMNS", "76")
         assert not list_view.make_layout(5, 90.0, None, labels, tails).fits
 
-    @pytest.mark.parametrize("columns", [83, 60])
+    @pytest.mark.parametrize("columns", [76, 60])
     def test_list_prints_the_plain_layout_when_a_row_would_wrap(
         self, seeded, capsys, monkeypatch, columns
     ):
@@ -591,11 +618,11 @@ class TestNarrowWindow:
         assert "(ahead of pace)" in plain
         assert narrow == plain
 
-    def test_list_keeps_the_bars_at_84_columns_with_the_widest_block(
+    def test_list_keeps_the_bars_at_77_columns_with_the_widest_block(
         self, seeded, capsys, monkeypatch
     ):
         printer._colors_enabled = False
-        monkeypatch.setenv("COLUMNS", "84")
+        monkeypatch.setenv("COLUMNS", "77")
         entries = {
             "1": UsageEntry(last_good=_ahead_of_pace(), fetched_at=time.time(), age_s=0),
             "2": UsageEntry(last_good=_measured(80.0, 20.0), fetched_at=time.time(), age_s=0),
@@ -603,7 +630,7 @@ class TestNarrowWindow:
         out = _list_output(seeded, entries, monkeypatch, capsys, terminal=True)
         assert BAR_FILLED in out
         assert "Resets" in out
-        assert [line for line in out.splitlines() if len(line) > 84] == []
+        assert [line for line in out.splitlines() if len(line) > 77] == []
 
     def _status(self, seeded, capsys, monkeypatch, columns: int, terminal: bool) -> str:
         monkeypatch.setattr(printer, "stdout_is_terminal", lambda: terminal)
