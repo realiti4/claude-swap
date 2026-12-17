@@ -1079,7 +1079,7 @@ def _failure_backoff_s(
     # park's own length (3600s or 4500s) to elapse first.
     #
     # The table below compares parks under a 7200s trust ceiling on the
-    # 429 arm (`RATE_LIMIT_TRUST_MAX_AGE_S`), not under the single 360s
+    # 429 arm, not under the single 360s
     # `poll_policy.POST_429_MIN_INTERVAL_S` ceiling that the table above
     # uses. No 7200s ceiling applies in the code, so the numbers in the
     # table below do not describe current behaviour. Read them only as a

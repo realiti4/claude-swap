@@ -11759,9 +11759,9 @@ class ClaudeAccountSwitcher:
         # slot's stored backup may be stale or absent without blocking us.
         #
         # Every strategy anchors on the live account (current_num), not the
-        # recorded activeAccountNumber: only an explicit switch moves that
-        # field (no automatic credential refresh
-        # or login adoption resyncs it), so a bare
+        # recorded activeAccountNumber: only an explicit command (switch, add,
+        # slot swap or move, or an import into an unset one) moves that field (no
+        # automatic credential refresh or login adoption resyncs it), so a bare
         # `/login`, or a login adopted into another managed slot, leaves it
         # stale exactly like the usage-aware drift case below. Anchoring
         # plain rotation on the stale field then skips the live login's true
