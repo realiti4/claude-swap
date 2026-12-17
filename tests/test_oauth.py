@@ -46,7 +46,7 @@ class TestExtractOauthData:
         assert oauth.extract_oauth_data("not-json") is None
 
     def test_json_null_does_not_raise(self):
-        """minor: valid JSON decoding to a non-dict (`null`, a bare string,
+        """Valid JSON decoding to a non-dict (`null`, a bare string,
         a list) makes `data.get(...)` raise AttributeError — a backup
         decoding to one of these must not raise out of a read path, same
         as `extract_access_token` already guards.

@@ -11753,7 +11753,7 @@ class TestStashAndRetentionStore:
         write needs a ``failed`` list: without one, "could not read" (a transient
         Keychain denial) is indistinguishable from "genuinely absent" —
         exactly the denied-read-as-absent class guarded for a plain read, here
-        guarding a WRITE. A fresh login that lands mid-sweep and is then
+        ahead of a WRITE. A fresh login that lands mid-sweep and is then
         masked by one denied re-read must still survive.
         """
         switcher = self._switcher(temp_home)
@@ -11906,7 +11906,7 @@ class TestStashAndRetentionStore:
     def test_renumber_fallback_does_not_swallow_a_missing_get_sequence_data(
         self, temp_home,
     ):
-        """minor: the roster read used to be one ``try/except (ConfigError,
+        """The roster read used to be one ``try/except (ConfigError,
         AttributeError)`` around both the ``_get_sequence_data()`` call AND
         the shape-parsing below it. That also caught an ``AttributeError``
         from the ATTRIBUTE LOOKUP itself (a renamed/removed method, or a
@@ -11937,7 +11937,7 @@ class TestStashAndRetentionStore:
     def test_credential_generation_does_not_swallow_a_bug_inside_extract_oauth_data(
         self, temp_home,
     ):
-        """minor: ``_credential_generation`` caught ``AttributeError`` around
+        """``_credential_generation`` caught ``AttributeError`` around
         the WHOLE call to ``oauth.extract_oauth_data``, but that function
         returns dict-or-None and never raises it — the only remaining effect
         was to swallow an ``AttributeError`` raised by a bug INSIDE it,
