@@ -10013,7 +10013,7 @@ class ClaudeAccountSwitcher:
             # roster read is `strict=True`; `TypeError`/`AttributeError`
             # because a file can parse as valid JSON and still be the wrong
             # SHAPE (`{"accounts": "x"}`), and enumerating those one at a time
-            # is how the previous two rounds each found the next one.
+            # is how each fix finds only the next one.
             # `ValueError` because `UnicodeDecodeError` (an undecodable
             # `.unclaimed-*.enc`) is one, and an unswept row must not take
             # this stash down with it. The `exc_info` below keeps a genuine

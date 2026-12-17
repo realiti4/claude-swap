@@ -953,8 +953,8 @@ def _failure_backoff_s(
     # round 6 was written to remove, and on the 429 arm this PR makes it
     # worse than upstream, not merely pre-existing.
     #
-    # DECISION: left open in this PR, not closed, WITH the true 429 numbers
-    # above (not the ones an earlier round of this comment cited).
+    # DECISION: left open in this PR, not closed, WITH the 429 numbers
+    # above.
     #
     # CORRECTED 2026-08-03 (round 10) — this block used to defer the fix on
     # the claim that it "needs `_failure_backoff_s` to know the row's age at
@@ -971,8 +971,8 @@ def _failure_backoff_s(
     #   call-site clamp min(now+wait, fetchedAt+ceiling)  :  park 3600s  blind    0s
     #   _failure_backoff_s signature UNCHANGED             :  4500s still returned
     #
-    # The real reason to keep this open is the one below, not the signature
-    # claim: that call-site clamp is the SAME trim NO TRUST TRIM AGAINST THE
+    # The real reason to keep this open is the one below, not a signature
+    # change: that call-site clamp is the SAME trim NO TRUST TRIM AGAINST THE
     # SERVER'S DEADLINE (a few lines down) spent a full section arguing
     # against removing — it bounds `backoffUntil` against
     # `fetchedAt + ceiling`, exactly the quantity that section calls a no-op-

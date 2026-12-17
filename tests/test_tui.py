@@ -2082,7 +2082,7 @@ class _ContendedFakeEngine:
     ``_retry_live_promotion`` succeeding once the holder exits: flips
     ``dry_run``/``demoted_from_live`` and emits the same event kind
     (``config-warning``) the real method does, with NO further human action
-    -- exactly what I1 is about.
+    -- exactly what the contended-start tests pin.
     """
 
     instances: list["_ContendedFakeEngine"] = []

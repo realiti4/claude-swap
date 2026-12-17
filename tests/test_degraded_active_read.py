@@ -1,4 +1,4 @@
-"""R11 CRITICAL: is the collector's own ACTIVE read a third collapse site?
+"""Is the collector's own ACTIVE read a third collapse site?
 
 `_build_accounts_info:3188` does `creds = active.value or ""` and records
 `_active_read_degraded`, but the quarantine scan passes those bytes to
@@ -118,7 +118,7 @@ def test_post_fetch_call_site_is_guarded_too(degraded):
         # not CONDEMN", and both answers satisfy it. `False` was the stronger
         # claim, and it was wrong: it is the caller's strike-CLEAR branch, so
         # asserting it here demanded that a degraded read CONFIRM a heal it
-        # never observed — the round-13 I-2 defect, pinned as correct.
+        # never observed, which pins a false heal as correct.
         # A backup diverging from the struck generation is evidence about the
         # BACKUP; the live bytes went unread, so nothing witnessed the heal.
         assert verdict is None, (
@@ -300,15 +300,15 @@ class TestTheDegradedFlagIsPerPassNotPerObject:
 
 
 class TestADegradedReadNeverCONFIRMSaSlotHEALED:
-    """R13 I-2: the round-11 guard's docstring says a degraded read "falls
-    through to the same backup-fallback/``None`` machinery already used for an
-    unreadable backup". It does not. ``None`` arises ONLY when the backup is
+    """A degraded read does not simply fall through to the
+    backup-fallback/``None`` machinery already used for an
+    unreadable backup: ``None`` arises ONLY when the backup is
     UNREADABLE; a READABLE but DIVERGENT backup returns hard ``False``.
 
     ``False`` is the caller's strike-CLEAR branch. A strike bound to the LIVE
     generation (``refresh_input = live``) is erased 1 -> 0 and persisted, the
     slot is reservable again once backoff lapses, the dead token is re-POSTed,
-    and the user never sees the re-login prompt. That is round 8's regression
+    and the user never sees the re-login prompt. That is the silent heal of a dead slot
     in the one shape the guard cannot observe.
 
     Three rows at the method, identical except the backup.
@@ -320,7 +320,7 @@ class TestADegradedReadNeverCONFIRMSaSlotHEALED:
         entry = UsageEntry(auth_dead_strikes=1,
                            struck_fingerprint=oauth.credential_fingerprint(OLD))
         # `stored` defaults to OLD: a degraded read serving the STRUCK
-        # generation, the shape the round-11 guard refuses to compare.
+        # generation, the shape the guard refuses to compare.
         return ClaudeAccountSwitcher._entry_token_dead(
             s, entry, "2", "b@example.com", stored, True, degraded,
         )
@@ -376,7 +376,7 @@ class TestADegradedReadNeverCONFIRMSaSlotHEALED:
         )
 
     def test_a_HEALTHY_read_still_clears_on_a_divergent_backup(self):
-        """CONTROL, and the invariant the round-9/10 tests pin: ``None`` must
+        """CONTROL, and the invariant the neighbouring tests pin: ``None`` must
         NOT widen into the non-degraded path. There the live bytes WERE
         compared (`stored=NEW`, and it did not match), so a divergent backup
         really does mean every stored source has moved on — a genuine heal
@@ -385,8 +385,8 @@ class TestADegradedReadNeverCONFIRMSaSlotHEALED:
 
     def test_a_HEALTHY_read_with_an_ABSENT_backup_still_clears(self):
         """CONTROL for the widening above: this is exactly
-        `test_active_strike_healed_by_absent_backup_not_unreadable`'s shape
-        (round 9/10). ``None`` must not reach it."""
+        `test_active_strike_healed_by_absent_backup_not_unreadable`'s shape.
+        ``None`` must not reach it."""
         assert self._verdict("", False, degraded=False, stored=NEW) is False
 
     def test_an_unstruck_row_is_still_never_ambiguous(self):
@@ -446,7 +446,7 @@ class TestTheCollectorHoldsTheStrikeOnADivergentBackup:
         self, temp_home: Path, mock_claude_config: Path,
         sample_sequence_data: dict, monkeypatch,
     ):
-        """The user-visible guarantee I-2 restores, and the reason holding the
+        """The user-visible guarantee the hold gives, and the reason holding the
         strike matters beyond bookkeeping.
 
         Every surface that warns about a dead credential keys on
