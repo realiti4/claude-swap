@@ -1156,9 +1156,9 @@ class TestSwapUnreadableSourceIsNotAbsent:
         """The opening line is emitted before anything is decided.
 
         With `wrote_backups=False` and no moves, every step below it is
-        skipped — the reverse, the restores, the cleanup and the purge — and
-        the log still reads "restoring both slots". This PR opens by listing
-        three pieces of text that told the user the opposite of what happened.
+        skipped (the reverse, the restores, the cleanup and the purge), so
+        the opening line must not read "restoring both slots": that would
+        tell the user the opposite of what happens.
         """
         switcher = ClaudeAccountSwitcher()
         self._write(switcher, sample_sequence_data_with_org)
@@ -1234,12 +1234,12 @@ class TestSwapUnreadableSourceIsNotAbsent:
     def test_a_profile_only_rollback_does_not_say_it_restored_the_slots(
         self, temp_home: Path, sample_sequence_data_with_org: dict, caplog
     ):
-        """The announcement had three states and only said two.
+        """The rollback has three states, and the opening line names none.
 
-        `bool(moved) or wrote_backups` reads as "restoring both slots" when a
-        rename landed and no credential write ever ran -- the fourth instance
-        of the class this change opens by naming. The existing case covers
-        only the `(False, [])` corner, where the text is already right.
+        `bool(moved) or wrote_backups` is true when a rename lands and no
+        credential write runs, so an opening line gated on it would read
+        "restoring both slots" after no credential write. The existing case
+        covers only the `(False, [])` corner.
         """
         import logging
 
@@ -1329,18 +1329,18 @@ class TestSwapUnreadableSourceIsNotAbsent:
     ):
         """Two reads of one value can disagree, and the disagreement strands.
 
-        The purge used to probe the stored credential itself and then let
-        `_retain_previous_backup` read it again a moment later. Deny only the
+        A purge that probes the stored credential itself and then lets
+        `_retain_previous_backup` read it again has two answers. Deny only the
         probe -- an unreadable Keychain that clears between the two calls is
-        the ordinary way -- and `displaced` stays empty while a `.prev` IS
-        written. Nothing then purges a retained generation that holds the
+        the ordinary way -- and `displaced` would stay empty while a `.prev`
+        IS written. Nothing then purges a retained generation that holds the
         other slot's half-written material, which is the state
         `delete_previous_backup` exists to remove.
 
         One email, so the restore keys and the forward keys coincide and the
         retained generation really is contamination; failure at the COMMIT, so
         all four forward writes landed. The store's retention verdict is the
-        only reader now, so there is no second answer to disagree with.
+        only reader, so there is no second answer to disagree with.
         """
         switcher = ClaudeAccountSwitcher()
         self._write(switcher, sample_sequence_data_with_org)
@@ -1542,12 +1542,12 @@ class TestTheReverseCanFailAndTheSkipMustSeeIt:
     """`_swap_session_dirs` swallows `OSError` by design, so the rollback's
     reverse can put back FEWER profiles than the forward move took.
 
-    The value-equal skip then finds both backups already holding their
-    originals, writes nothing, and `_post_backup_write` never invalidates the
-    profiles that are still crossed -- so both slots keep serving each other's
-    session token, live, with no warning that says so. Base was clean here
-    only because its unconditional restore write masked it; this branch
-    removed the masking without replacing it.
+    A value-equal skip alone would find both backups already holding their
+    originals, write nothing, and `_post_backup_write` would never invalidate
+    the profiles that are still crossed -- so both slots would keep serving
+    each other's session token, live. So for a key in `crossed_keys` the
+    rollback forces the restore write and then calls `_post_backup_write` on
+    the other slot, under whose key the profile sits.
     """
 
     def _seed(self, switcher, data):
@@ -1695,11 +1695,11 @@ class TestTheRollbackSummaryReportsWhatRan:
     """`wrote_backups` is armed one statement BEFORE the first write, so
     "armed" and "wrote something" are different claims.
 
-    The old opening line made the second claim from the first fact: with both
-    credential restores skipped it still said "restoring both slots", and the
-    reversal line fired before a reverse that then moved nothing. Both are
-    reachable, and the existing cases only assert a string is ABSENT -- which
-    a rewording satisfies without making the text true.
+    An opening line that makes the second claim from the first fact would say
+    "restoring both slots" with both credential restores skipped, and a
+    reversal line logged before the reverse would announce one that moves
+    nothing. An assert that a string is ABSENT is satisfied by a rewording
+    that leaves the text false, so the case also requires the summary.
     """
 
     def test_a_rollback_that_restored_nothing_says_so(
@@ -1774,13 +1774,13 @@ class TestTheRollbackDecidesPerKey:
     def test_a_reverse_that_moved_nothing_does_not_announce_one(
         self, temp_home: Path, sample_sequence_data_with_org: dict, caplog
     ):
-        """`if undone:` had no witness — announcing a reversal that never ran.
+        """`if undone:` keeps a reversal that never ran from being announced.
 
-        The guard exists because the line fired before a reverse that then put
-        nothing back. Mutating it to `if True:` was measured green on this
-        branch and on the integrated tree; the existing case cannot see it
-        because it runs with `moved == []`, so the outer `if moved:` short
-        circuits and its negative assert can never fail from this guard.
+        The guard keeps the line from firing after a reverse that puts
+        nothing back. A case that runs with `moved == []` cannot witness it:
+        the outer `if moved:` short circuits, so its negative assert can
+        never fail from this guard. This case seeds a non-empty `moved` and
+        stubs the reverse to put nothing back.
         """
         import logging
 
@@ -2324,10 +2324,10 @@ class TestTheRollbackDecidesPerKey:
             "premise: the credential was dropped after all, so there is no "
             "unrecorded state for this to report"
         )
-        # THE EXCLUSIVE FRAGMENT. Both halves of the old disjunction appear
-        # verbatim in the sibling ERROR one function up, which fires on the
-        # HOME profile -- and the two faults co-occur, because one denied
-        # parent directory produces both. Only "crossed" names this arm.
+        # THE EXCLUSIVE FRAGMENT. The sibling ERROR one function up fires on
+        # the HOME profile and words the same fault without "crossed" -- and
+        # the two faults co-occur, because one denied parent directory
+        # produces both. Only "crossed" names this arm.
         assert "crossed session profile" in said, (
             "the crossed profile kept its superseded credential AND got no "
             f"marker, and nothing said so: {said!r}"
@@ -2709,13 +2709,13 @@ class TestTheRollbackDecidesPerKey:
     def test_a_crossed_profile_the_marker_DID_reach_is_not_reported(
         self, temp_home: Path, sample_sequence_data_with_org: dict
     ):
-        """THE OTHER HALF OF THE GUARD, which nothing exercised.
+        """THE OTHER HALF OF THE GUARD: the marker lands.
 
         The case above pins that the ERROR fires when the marker is denied.
-        Nothing pinned that it stays quiet when the marker lands: dropping the
-        `if not` so it fires on both outcomes left the whole suite green on
-        this branch and on the integrated tree. An operator who sees this
-        line on every contained rollback stops reading it.
+        This one pins the other outcome: it stays quiet when the marker
+        lands. With the `if not` condition removed the ERROR fires on both
+        outcomes, and an operator who sees this line on every contained
+        rollback stops reading it.
         """
         switcher = ClaudeAccountSwitcher()
         self._write(switcher, sample_sequence_data_with_org)

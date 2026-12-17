@@ -11284,7 +11284,7 @@ class TestStashAndRetentionStore:
         """CONTROL: a repeat read of the same unbacked slot, roster
         unchanged, must not re-probe the sweep's candidate slots again —
         the cache exists to bound the per-slot backend cost (a `security`
-        spawn each on macOS), and it must survive this fix untouched."""
+        spawn each on macOS), so a repeat read must hit it."""
         switcher = self._switcher(temp_home)
         store = switcher._store
         switcher._write_json(
@@ -11392,8 +11392,8 @@ class TestStashAndRetentionStore:
         minimum fixture that separates all four wrong implementations from
         the correct one: with only two leftovers, "newest" and "first
         found"/"lowest slot" can coincide, letting `candidates[0]` or
-        `min(by slot)` pass by accident (as this fixture once did — see the
-        mutation note below).
+        `min(by slot)` pass by accident (see the mutation check in the
+        assertion message below).
         """
         switcher = self._switcher(temp_home)
         store = switcher._store
@@ -11512,11 +11512,11 @@ class TestStashAndRetentionStore:
     ):
         """A read taken to VERIFY a slot's lineage (``_in_attribution_read``)
         must not converge-write: the write it would make re-enters the write
-        path that asked for the read in the first place. This flag has no
-        setter on this branch alone (nothing sets it here); it exists so a
-        merge with the write path's own attribution guard can set it around
-        the verification read without reopening the recursion the sibling
-        test above already closed.
+        path that asked for the read in the first place. Nothing under src
+        sets the flag, so this test sets it by hand. It is there for a
+        write-path attribution guard to set around its verification read, so
+        that read does not reopen the recursion the sibling test above
+        closes.
         """
         switcher = self._switcher(temp_home)
         store = switcher._store
@@ -11565,12 +11565,12 @@ class TestStashAndRetentionStore:
 
     @pytest.mark.skipif(
         not hasattr(CredentialStore, "_check_attribution"),
-        reason="the write-time attribution guard is #210's; only real once merged",
+        reason="needs a write-time attribution guard (_check_attribution)",
     )
     def test_a_guarded_write_into_a_renumbered_slot_does_not_recurse(
         self, temp_home, caplog,
     ):
-        """CRITICAL — the one path the two branches never exercise apart: a
+        """CRITICAL: the path where the sweep and a write guard meet. It is a
         REAL guarded write (``_write_account_credentials``, not a hand-set
         ``_in_attribution_read``) into a slot the roster claims but that is
         genuinely empty, with the real backup sitting under a sibling slot
@@ -11906,11 +11906,11 @@ class TestStashAndRetentionStore:
     def test_renumber_fallback_does_not_swallow_a_missing_get_sequence_data(
         self, temp_home,
     ):
-        """The roster read used to be one ``try/except (ConfigError,
+        """One ``try/except (ConfigError,
         AttributeError)`` around both the ``_get_sequence_data()`` call AND
-        the shape-parsing below it. That also caught an ``AttributeError``
+        the shape-parsing below it would also catch an ``AttributeError``
         from the ATTRIBUTE LOOKUP itself (a renamed/removed method, or a
-        host double lacking it) and returned ``""``, indistinguishable from
+        host double lacking it) and return ``""``, indistinguishable from
         a torn roster. Only the shape-parsing AttributeError (a malformed
         ``"accounts"``) should read as "no fallback available"; a missing
         method must raise loudly.
