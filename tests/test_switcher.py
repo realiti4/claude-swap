@@ -7460,15 +7460,15 @@ class TestSwitchSkipsBrokenSlots:
     def test_the_activation_path_refreshes_the_policy_cache_too(
         self, temp_home: Path, monkeypatch
     ):
-        """THE OTHER SWITCH PATH, which had no witness and lost the refresh.
+        """THE OTHER SWITCH PATH: the exit that returns from inside the lock.
 
-        `_perform_switch` has two exits. The ordinary rotation falls out of the
-        lock block; the direct-activation branch -- `force_activate`, a fresh
-        machine with no live login, post-import, or a live login cswap does not
-        manage -- returns from INSIDE it. A refresh placed after the lock is
-        reached by the first and not the second, and every existing policy test
-        drives `s.switch()` with a roster-matching live login, so all of them
-        take the first.
+        `_perform_switch_locked` has two exits. The ordinary rotation falls out
+        of the lock block; the direct-activation branch (`force_activate`, a
+        fresh machine with no live login, post-import, or a live login cswap
+        does not manage) returns from INSIDE it. A refresh placed after the lock
+        is reached by the first and not the second, and a policy test that
+        drives `s.switch()` with a roster-matching live login takes the first,
+        so it cannot see that.
 
         That gap is not a corner: activation is what runs right after
         `cswap --import` on a new machine, which is precisely when
@@ -7742,10 +7742,9 @@ class TestThePolicyFetchReadsTheLiveStore:
         monkeypatch.setattr(switcher_mod, "fetch_policy_limits", _spy)
         s._refresh_policy_cache()
         assert seen, "premise: the refresh never called the seam at all"
-        # BOUND TO THE SIGNATURE, not read off `kwargs`. Collapsing to `{}`
-        # whenever a positional was passed made the budget assertion below
-        # report clean about a call it had not looked at: `timeout_s` handed
-        # over positionally is not in an empty dict either.
+        # BOUND TO THE SIGNATURE, not read off `kwargs`: a `timeout_s` handed
+        # over positionally is not in `kwargs`, so the budget assertion below
+        # would pass on a call that overrides the budget.
         import inspect
 
         got = inspect.signature(real_fetch).bind_partial(
@@ -7755,11 +7754,10 @@ class TestThePolicyFetchReadsTheLiveStore:
             "the refresh called the seam without its switcher, so on a "
             f"keychain-only host the fetch has no token to ask with: {seen}"
         )
-        # THE BUDGET TOO. Adding `timeout_s=...` at the call site left the
-        # suite byte-identical: the seam's own case pins its DEFAULT, and every
-        # stub here takes `**kwargs`, so nothing read what the call site
-        # passes. That budget bounds the switch tail the auto engine drives
-        # right before a lockout.
+        # THE BUDGET TOO. The seam's own case pins its DEFAULT, and the stubs
+        # that drive a switch take `**kwargs`, so this assertion is what reads
+        # the call site's arguments. That budget bounds the switch tail the auto
+        # engine drives right before a lockout.
         assert "timeout_s" not in got, (
             f"the call site overrode the seam's own budget: {got['timeout_s']}"
         )
@@ -7830,7 +7828,7 @@ class TestThePolicyFetchIsBudgeted:
         # "simplifies" the constant back to the fetch's own default.
         assert seen["timeout"] == sw._POLICY_FETCH_BUDGET_S
         assert seen["timeout"] < 10.0, (
-            "the switch transaction must be tighter than urlopen's default")
+            "the switch tail must be bounded tighter than the fetch's own default")
 
     def test_an_explicit_budget_still_wins(self, tmp_path, monkeypatch):
         """The seam keeps its parameter, so a caller that knows better can say
@@ -7862,9 +7860,9 @@ class TestThePolicyFetchIsBudgeted:
 
         # AND THE OTHER WAY THE TOKEN IS MISSING. The line above covers the
         # absent FILE, which the `except` handles; a file that parses and
-        # carries no accessToken is the `if not token` branch, and deleting
-        # that guard left the suite byte-identical. The cost is one pointless
-        # `Bearer None` request inside the switch transaction.
+        # carries no accessToken is the `if not token` branch, and this case
+        # covers that guard. Without the guard, the tail of a switch makes one
+        # pointless `Bearer None` request.
         empty = tmp_path / "tokenless.json"
         empty.write_text(json.dumps({"claudeAiOauth": {}}))
         monkeypatch.setattr(sw, "get_credentials_path", lambda: empty)
