@@ -1121,7 +1121,7 @@ class ClaudeAccountSwitcher:
         never a network call.
 
         Reads each peer with ``_read_account_credentials_direct`` -- this
-        slot's own key, never a merge partner's renumber-fallback sweep for
+        slot's own key, never a renumber-fallback sweep for
         the same email under a different slot (see
         ``_check_attribution``'s docstring) -- and refuses on a peer whose
         backup could not be read at all, the same fail-closed rule
@@ -10085,7 +10085,7 @@ class ClaudeAccountSwitcher:
                     # the live bytes can be another slot's refresh token, and a
                     # refresh grant is single-use at the server, so a background
                     # credential consumer that spends it from this slot's backup
-                    # can force a re-login. They are therefore not backed into
+                    # can force a re-login. The live bytes are therefore never written to
                     # the outgoing slot's backup: the identity oracle is
                     # advisory, and its failure only narrows what gets written.
                     # Same as the sibling foreign/alien
