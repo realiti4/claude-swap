@@ -1083,12 +1083,20 @@ def ledger_for(backup_root: Path) -> Ledger:
 
 
 def human(n: int | float) -> str:
-    """Short token count: 1234567 -> "1.2M", 45200 -> "45.2k", 812 -> "812"."""
+    """Return a short token count: 2900000000 -> "2.9G", 812 -> "812".
+
+    1234567 reads "1.2M" and 45200 "45.2k". The unit is picked after
+    rounding, so 999950 reads "1.0M", not "1000.0k", and a figure stays
+    within six characters below 999.95G.
+    """
     n = float(n)
-    for suffix, divisor in (("M", 1e6), ("k", 1e3)):
-        if n >= divisor:
-            return f"{n / divisor:.1f}{suffix}"
-    return f"{n:.0f}"
+    if round(n) < 1000:
+        return f"{n:.0f}"
+    for suffix, divisor in (("k", 1e3), ("M", 1e6)):
+        scaled = round(n / divisor, 1)
+        if scaled < 1000:
+            return f"{scaled:.1f}{suffix}"
+    return f"{n / 1e9:.1f}G"
 
 
 def short_model(model: str | None) -> str:
