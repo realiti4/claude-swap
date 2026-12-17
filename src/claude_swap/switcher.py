@@ -908,7 +908,7 @@ class ClaudeAccountSwitcher:
             tmp.write_text(json.dumps(doc), encoding="utf-8")
             # CARRY THE MODE OVER, do not mint one. This is Claude Code's file,
             # not ours; `os.replace` publishes the TEMP file's mode, so a fresh
-            # temp under an 022 umask silently widened a 0600 document to 0644.
+            # temp under an 022 umask would silently widen a 0600 document to 0644.
             # Preserving what is there invents no policy for another program's
             # file, and a file that does not exist yet has no mode to keep.
             try:
@@ -10522,8 +10522,8 @@ class ClaudeAccountSwitcher:
         body either: that body has TWO exits, and the direct-activation branch
         (`force_activate`, a fresh machine, post-import, an unmanaged live
         login) returns from inside the lock scope. A tail call reaches the
-        ordinary rotation only, and no test could see the difference because
-        every policy test drives a roster-matching live login.
+        ordinary rotation only. A test that drives a roster-matching live
+        login takes that exit, so it cannot see the difference.
 
         Deliberately NOT `try`/`finally`: a switch that raised has rolled back,
         and refreshing then writes a policy answer for an account the machine

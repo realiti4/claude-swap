@@ -3500,14 +3500,13 @@ class TestTheSslContextCacheHasACeiling:
 
 @pytest.mark.no_policy_limits_fake
 class TestThePolicyFetchActuallyCarriesItsBudget:
-    """THE ONLY LINE THAT DELIVERS THE BUDGET HAD NO WITNESS.
+    """THE ONE LINE THAT DELIVERS THE BUDGET.
 
-    `_perform_switch` blocks on this fetch between writing the credential and
-    writing `activeAccountNumber`, so the timeout bounds a window where the
-    two disagree. The seam and the call site are both tested -- but reverting
-    `timeout=timeout_s` to a literal left the whole suite byte-identical,
-    because those tests spy on `fetch_policy_limits` itself and never on what
-    it hands `urlopen`. A seam that passes 2.0 to a function that ignores it
+    `_perform_switch` blocks on this fetch after its locked body returns, so
+    the timeout bounds the tail of a switch. The seam and the call site have
+    their own tests, but those spy on `fetch_policy_limits` itself and never
+    on what it hands `urlopen`, so a literal in place of `timeout=timeout_s`
+    passes all of them. A seam that passes 2.0 to a function that ignores it
     is a budget in name only.
     """
 
