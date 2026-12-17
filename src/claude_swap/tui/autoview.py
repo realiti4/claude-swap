@@ -861,8 +861,8 @@ class AutoScreen(Screen):
                     )
                     pct_text = f"{wpct:.0f}%"
                     usage.append(sep, style=palette.muted)
-                    # Label right-aligned so the `:` shares a column (owner,
-                    # 2026-09-15); pct right-aligned so the `%` does.
+                    # Label right-aligned so the `:` shares a column;
+                    # pct right-aligned so the `%` does.
                     usage.append(
                         " " * (label_w - cell_len(label_text)) + label_text
                         + " " * (pct_w - cell_len(pct_text)),

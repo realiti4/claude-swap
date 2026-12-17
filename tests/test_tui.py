@@ -3015,7 +3015,7 @@ class TestUnswitchableRowsAreListed:
         """`7d(⟳6d20h):100%` against `7d:94%` used to push the percent out of
         its column, and a row without a Fable window reserved nothing for it.
         Each window is one column: its label text right-aligned to the widest
-        label (the owner's 2026-09-15 rule: the `:` sits in one column), its
+        label (so the `:` sits in one column), its
         pct right-aligned to the widest pct, so the `:` and the `%` of a given
         window end in the same string column on every row, whatever the
         other windows carry."""
