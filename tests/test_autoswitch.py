@@ -30,6 +30,7 @@ from claude_swap.autoswitch import (
     UnquarantineEvent,
     pct_label,
 )
+from claude_swap.exceptions import ConfigError
 from claude_swap.json_output import USAGE_FOREIGN_CREDENTIAL, USAGE_TOKEN_EXPIRED
 from claude_swap.usage_store import BACKOFF_CAP_S, FetchRecord, UsageEntry
 from claude_swap.models import Platform
@@ -8235,3 +8236,43 @@ class TestLapsedLoginHeldOutOfRotation:
         self._login_ends(harness, 2, "b@example.com", -1)
         harness.switcher.switch_to("2")
         assert harness.active_number() == 2
+
+    @pytest.mark.parametrize("strategy", [None, "next-available", "best"])
+    def test_manual_rotation_passes_over_a_lapsed_slot(
+        self, harness, capsys, strategy
+    ):
+        self._login_ends(harness, 2, "b@example.com", -1)
+        with patch.object(harness.switcher, "_usage_by_account", return_value={
+            "1": _usage(90.0), "2": _usage(0.0), "3": _usage(50.0)
+        }):
+            harness.switcher.switch(strategy=strategy)
+        assert harness.active_number() == 3
+        assert "run cswap login 2" in capsys.readouterr().out
+
+    def test_rotation_with_only_lapsed_targets_stays_and_names_login(
+        self, harness, capsys
+    ):
+        self._login_ends(harness, 2, "b@example.com", -1)
+        self._login_ends(harness, 3, "c@example.com", -1)
+        harness.switcher.switch()
+        assert harness.active_number() == 1
+        assert "cswap login <number>" in capsys.readouterr().out
+
+    def test_the_live_slot_is_not_dropped_for_its_stored_end(self, harness):
+        self._login_ends(harness, 1, "a@example.com", -1)
+        assert harness.switcher.switchable_account_numbers() == ["1", "2", "3"]
+
+    @pytest.mark.parametrize("ended", [(1,), (1, 2, 3)])
+    def test_with_no_live_login_a_lapsed_slot_is_not_activated(
+        self, harness, temp_home, ended
+    ):
+        for num, email in enumerate(("a", "b", "c"), start=1):
+            if num in ended:
+                self._login_ends(harness, num, f"{email}@example.com", -1)
+        (temp_home / ".claude.json").unlink()
+        if len(ended) == 3:
+            with pytest.raises(ConfigError, match="cswap login"):
+                harness.switcher.switch()
+        else:
+            harness.switcher.switch()
+            assert harness.active_number() == 2
