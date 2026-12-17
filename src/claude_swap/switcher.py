@@ -1260,19 +1260,22 @@ class ClaudeAccountSwitcher:
         be activated without re-adding the account. Tolerates stale sequence
         entries that reference a removed account record.
         """
+        return bool(self._switchable_credentials(account_num))
+
+    def _switchable_credentials(self, account_num: str) -> str:
+        """The stored credentials of a switchable slot, else ``""``."""
         data = self._get_sequence_data() or {}
         record = data.get("accounts", {}).get(str(account_num))
         if not record:
-            return False
+            return ""
         email = record.get("email", "")
         # Eligibility only (the snapshot's `switchable` flag, rotation
         # candidates): served from the display read cache. Every activation
         # path re-reads the backup fresh before using it.
-        if not self._read_account_credentials(str(account_num), email, cached=True):
-            return False
-        if not self._read_account_config(str(account_num), email):
-            return False
-        return True
+        creds = self._read_account_credentials(str(account_num), email, cached=True)
+        if not creds or not self._read_account_config(str(account_num), email):
+            return ""
+        return creds
 
     def _write_account_config(
         self, account_num: str, email: str, config: str
@@ -2411,16 +2414,19 @@ class ClaudeAccountSwitcher:
     def switchable_account_numbers(self) -> list[str]:
         """Account numbers in rotation order eligible for automatic selection.
 
-        Excludes slots without usable stored backups and slots the user has
-        disabled (``cswap disable``). Disabled slots stay managed and remain
-        valid explicit ``cswap switch <num|email>`` targets — they are only
-        held out of automatic rotation and the usage-aware strategies.
+        Excludes slots without usable stored backups, slots whose stored login
+        has passed its end and slots the user has disabled (``cswap disable``).
+        Disabled slots stay managed and remain valid explicit
+        ``cswap switch <num|email>`` targets — they are only held out of
+        automatic rotation and the usage-aware strategies.
         """
         data = self._get_sequence_data() or {}
+        now = time.time()
         return [
             str(num)
             for num in data.get("sequence", [])
-            if self._account_is_switchable(str(num))
+            if (creds := self._switchable_credentials(str(num)))
+            and (oauth.login_expires_at_epoch(creds) or math.inf) > now
             and not self._disabled_from_data(data, str(num))
         ]
 
@@ -7946,9 +7952,9 @@ class ClaudeAccountSwitcher:
         org_name = acct.get("organizationName", "") or ""
         org_uuid = acct.get("organizationUuid", "") or ""
         alias = acct.get("alias", "") or ""
-        entry, _login_expires_at = self._active_account_usage(
-            account_num, email, org_uuid, live
-        )
+        if live is None:
+            live = self._read_active_credentials()
+        entry, _ = self._active_account_usage(account_num, email, org_uuid, live)
         # Decision-grade projection, same rule as the --list payload: stale
         # beyond STALE_OK_S reports unavailable, not "ok" with old numbers.
         status, usage = usage_fields(entry.decision_value(), entry.fetched_at)
@@ -7964,6 +7970,9 @@ class ClaudeAccountSwitcher:
         }
         if alias:
             active["alias"] = alias
+        login_expires_at = oauth.login_expires_at_iso(live.value or "")
+        if login_expires_at:
+            active["loginExpiresAt"] = login_expires_at
         if usage is not None:
             active.update(usage_freshness_fields(entry.fetched_at, entry.age_s))
         else:

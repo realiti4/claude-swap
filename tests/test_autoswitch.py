@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import threading
+import time
 from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
@@ -8199,3 +8200,38 @@ class TestHeaderProbeReadings:
         })
         assert outcome is TickOutcome.SWITCHED
         assert h.active_number() == 3
+
+
+class TestLapsedLoginHeldOutOfRotation:
+    """A stored login past its ``refreshTokenExpiresAt`` mints nothing."""
+
+    @staticmethod
+    def _login_ends(harness: EngineHarness, num: int, email: str, days: float) -> None:
+        harness.switcher._write_account_credentials(
+            str(num),
+            email,
+            json.dumps({"claudeAiOauth": {
+                "accessToken": f"sk-{num}",
+                "refreshToken": f"rt-{num}",
+                "refreshTokenExpiresAt": int((time.time() + days * 86400) * 1000),
+            }}),
+        )
+
+    def test_a_lapsed_slot_is_not_switchable_and_a_later_end_is(self, harness):
+        self._login_ends(harness, 2, "b@example.com", -1)
+        self._login_ends(harness, 3, "c@example.com", 4)
+        # Slot 1 records no end at all: unknown stays switchable.
+        assert harness.switcher.switchable_account_numbers() == ["1", "3"]
+
+    def test_the_engine_passes_over_a_lapsed_slot(self, harness):
+        self._login_ends(harness, 2, "b@example.com", -1)
+        outcome = harness.tick_with_usage(
+            {"1": _usage(99.0), "2": _usage(0.0), "3": _usage(50.0)}
+        )
+        assert outcome == TickOutcome.SWITCHED
+        assert harness.active_number() == 3
+
+    def test_an_explicit_switch_to_a_lapsed_slot_is_still_accepted(self, harness):
+        self._login_ends(harness, 2, "b@example.com", -1)
+        harness.switcher.switch_to("2")
+        assert harness.active_number() == 2

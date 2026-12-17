@@ -975,3 +975,33 @@ class TestUsageFromJson:
 
         with pytest.raises(ValueError):
             usage_from_json(usage)
+
+
+class TestStatusJsonLoginExpiry:
+    @pytest.mark.parametrize("days,flagged", [(4, True), (30, False), (None, False)])
+    def test_login_end_of_the_active_slot(
+        self, temp_home: Path, mock_claude_config: Path,
+        sample_sequence_data: dict, days, flagged,
+    ):
+        sample_sequence_data["accounts"]["1"]["email"] = "test@example.com"
+        blob = {"accessToken": "sk-active"}
+        if days is not None:
+            # Thirty seconds spare, so the countdown still reads whole days.
+            blob["refreshTokenExpiresAt"] = int((time.time() + days * 86400 + 30) * 1000)
+        creds = json.dumps({"claudeAiOauth": blob})
+
+        switcher = ClaudeAccountSwitcher()
+        switcher._setup_directories()
+        switcher._write_json(switcher.sequence_file, sample_sequence_data)
+        with patch.object(switcher, "_read_active_credentials",
+                          return_value=ActiveCredentials(creds, False)), \
+             patch("claude_swap.oauth.try_fetch_usage_for_account",
+                   return_value=oauth.UsageOutcome(None)):
+            active = switcher.status(json_output=True)["active"]
+
+        assert active.get("loginExpiresAt") == oauth.login_expires_at_iso(creds)
+        note = oauth.format_login_expiry(
+            oauth.login_expires_at_epoch(creds), False
+        )
+        assert (note or "").startswith("re-login in 4d ") is flagged
+        assert ("loginExpiresAt" in active) is (days is not None)
