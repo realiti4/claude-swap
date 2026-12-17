@@ -5527,7 +5527,7 @@ class TestRecoveryNeverWritesAnotherSlotLive:
 
     def test_a_recorded_active_slot_of_none_permits_the_write(self):
         """No roster active slot at all (a fresh machine) is absence of
-        evidence, never a refusal -- the pre-fix behavior for this case."""
+        evidence, never a refusal."""
         switcher = ClaudeAccountSwitcher()
         with patch.object(
             switcher, "_get_sequence_data", return_value={"activeAccountNumber": None},
@@ -8181,12 +8181,12 @@ class TestSwitchSkipsBrokenSlots:
         Claude Code caches `GET /api/claude_code/policy_limits` in
         `<config home>/policy-limits.json`; `/remote-control` resolves
         `Ms('allow_remote_control')` -> `Hcd()` -> that file. The fetch carries
-        whatever account is ACTIVE, the file is machine-wide, and nothing
-        rewrote it when the account changed — so one account's restrictions
-        gated every session on the machine, including accounts with no such
-        restriction.
+        whatever account is ACTIVE, the file is machine-wide, and the account
+        change itself does not rewrite it, so one account's restrictions
+        can gate every session on the machine, including accounts with no
+        such restriction.
 
-        AND DELETING IT IS NOT THE FIX, which the first cut of this got wrong.
+        AND DELETING IT IS NOT THE FIX.
         Read out of the binary:
 
             function Ms(e){ let t=Hcd()
@@ -11428,7 +11428,7 @@ class TestProvenanceGuard:
                 p.stop()
         assert creds_store[("1", "test@example.com")] == self._A1_BACKUP
         assert creds_store[("2", "account2@example.com")] == a2_backup
-        # No orphan key either: the arm no longer writes a slot at all, so
+        # No orphan key either: the arm writes no slot at all, so
         # there is nothing under the identity file's claimed email for
         # slot 2 to have landed on.
         assert ("2", "test@example.com") not in creds_store
@@ -11463,7 +11463,7 @@ class TestProvenanceGuard:
         own-family fast path unreachable and the classifier falls through to
         "unresolved", stashing the freshly rotated token as unclaimed
         instead of landing it in slot 2 — the same re-login-forcing outcome
-        this PR exists to prevent, reached one branch over."""
+        this classification exists to prevent, reached one branch over."""
         sample_sequence_data["activeAccountNumber"] = 2
         switcher, creds_store, configs_store = self._setup_two_accounts(
             temp_home, sample_sequence_data,
@@ -18177,8 +18177,8 @@ class TestTheLiveCredentialIsReadThroughTheStore:
         That case calls `fetch_policy_limits(switcher=s)` itself, so it stays
         green when the argument is dropped here -- and every stub in this file
         takes `**kwargs`, so a no-arg call is accepted everywhere. Dropping it
-        is the revert the comment at that line used to invite, and it silently
-        restores the keychain-only outage the seam was widened to fix.
+        silently restores the keychain-only outage that the
+        seam is widened to fix.
         """
         from claude_swap import pin as pin_mod
         from claude_swap import switcher as switcher_mod
@@ -18243,14 +18243,14 @@ class TestTheLiveCredentialIsReadThroughTheStore:
     def test_a_rotated_pair_of_the_same_lineage_is_still_this_slot(
         self, temp_home: Path, monkeypatch
     ):
-        """Claude Code's refresh rotates BOTH tokens. Before this, the
-        rotated pair matched neither stored token, `_live_credential_is`
-        answered False, and `_live_login_identity` fell back to the config
-        identity: the pin's splice, slot 1. Every reader then believed the
-        login had moved to the pinned account, the resync refused to save
-        the rotation into its slot, the collector POSTed the slot's stale
-        refresh token and the endpoint answered invalid_grant for a lineage
-        that was alive in the live store. The refresh-token lifetime is the
+        """Claude Code's refresh rotates BOTH tokens. A comparison on the
+        tokens alone answers False for the rotated pair, so
+        `_live_login_identity` falls back to the config identity: the pin's
+        splice, slot 1. Every reader then believes the login moved to the
+        pinned account, the resync refuses to save the rotation into its
+        slot, the collector POSTs the slot's stale refresh token and the
+        endpoint answers invalid_grant for a lineage that is alive in the
+        live store. The refresh-token lifetime is the
         stamp a rotation keeps."""
         s = self._switcher(temp_home)
         live = json.dumps({"claudeAiOauth": {
@@ -18447,8 +18447,8 @@ class TestLiveLoginIdentityNeverAnswersUnattributedAsThePin:
     ):
         """The overwhelmingly common case: nothing was ever pinned. Both
         witnesses agree, and the honest config identity ships unchanged --
-        with no detour through the oracle, which the deleted-feature version
-        of this test could not tell from a correct one."""
+        with no detour through the
+        oracle."""
         from claude_swap import pin as _pin
 
         s = self._switcher(temp_home)
@@ -18697,14 +18697,14 @@ class TestUnattributedLiveLoginSurvivesADoubleWithNoProvenanceWarned:
 
 class TestAWitnessGapWithARealMarkerStillAttributesTheBackup:
     """Routing "not pinned but wiring present" through the oracle-or-None
-    fallback (`_unattributed_live_login`) left `current_identity=None`
-    whenever the oracle could not answer (offline, an expired token, a
+    fallback (`_unattributed_live_login`) leaves `current_identity=None`
+    whenever the oracle cannot answer (offline, an expired token, a
     timeout -- failures are never memoized). `None` sends the switch down
     the no-backup direct-activation path, which SKIPS the back-up-current
     step, so the outgoing slot's stored backup goes stale (its rotation
     unrecorded) rather than updated.
 
-    The fix reuses the mechanism this PR already built for a genuine splice:
+    This case reuses the mechanism for a genuine splice:
     the recorded slot plus a local byte/lineage compare, oracle only as a
     tie-breaker, and the recorded slot standing when the oracle cannot say.
     No pin, no `_wiring_present` stub -- the REAL sidecar receipt on disk,
@@ -18809,7 +18809,7 @@ class TestAWitnessGapWithARealMarkerStillAttributesTheBackup:
         with patch.object(switcher, "list_accounts"):
             result = switcher._perform_switch("3", emit_output=False)
 
-        # No longer fail-open: an unverifiable divergence is stashed, never
+        # Fail-closed: an unverifiable divergence is stashed, never
         # backed into the outgoing slot -- the direct-activation path was
         # correctly NOT taken (this is the ordinary rotation path, proven
         # by `from` below), but the divergent live bytes are unclaimed
@@ -19023,9 +19023,9 @@ class TestThePolicyFetchIsBudgeted:
 
     The one call sits in `_perform_switch`, which wraps the locked body and
     runs after it returns -- policy is network I/O and the body holds Claude
-    Code's own locks. So this budget no longer narrows a
-    credentials-vs-roster window; that window closed when the call moved out.
-    What it still bounds is the tail of `cswap switch` itself, on the path the
+    Code's own locks. So this budget narrows no
+    credentials-vs-roster window, since the call is outside that body.
+    What it bounds is the tail of `cswap switch` itself, on the path the
     autoswitch engine drives right before a lockout, where `urlopen`'s 10s
     default is the whole delay a user waits through for a cache refresh that
     fails open anyway.

@@ -410,11 +410,11 @@ class AutoScreen(Screen):
             # off whichever branch happened to run.
             if pin.account_is_pinned(pinned_identity, acc.email, acc.org_uuid):
                 entry.append("  · ", style=palette.muted)
-                # SET IS NOT APPLYING. This badge used to be lit by
-                # the pin's presence alone, so it stayed green while the daemon
-                # could not mint the pinned token and every request went out
-                # unpinned, with the statusline and the coherence check
-                # agreeing with it. `False` is the
+                # SET IS NOT APPLYING. The pin's presence does not say
+                # whether the daemon can mint the pinned token; while it
+                # cannot, requests go out unpinned. So the badge also asks
+                # `pin_applying`.
+                # `False` is the
                 # only value worth shouting about; `None` means "could not
                 # tell" and must read as healthy here, same rule as
                 # `pin_is_broken`.

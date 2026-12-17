@@ -1862,7 +1862,7 @@ def _pin_ca_fingerprint():
     None when there is no pin at all -- a real key, not an error.
     """
     # THROUGH THE SEAM. `pin.ca_path_for_trust` already returns None for
-    # "cannot ask", so the guard that used to live here is the seam's now.
+    # "cannot ask", so this site needs no guard of its own.
     from claude_swap import pin as _pin
 
     ca = _pin.ca_path_for_trust()

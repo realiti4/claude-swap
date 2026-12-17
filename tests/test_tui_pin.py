@@ -1,10 +1,10 @@
 """The pin's TUI surface: the Cloud menu, its badge, and the dispatch.
 
-SEPARATE FROM test_tui.py ON PURPOSE. Both this branch and the autoswitch work
-grow that file at the tail, and appending a class to the same end of the same
-file conflicts even where the content never overlaps, only the
+SEPARATE FROM test_tui.py ON PURPOSE. Appending classes to the
+tail of that file from two independent changes conflicts even where
+the content never overlaps, only the
 position. A file per feature drops that collision surface to zero, and neither
-branch has to know what the other appended.
+change has to know what the other appended.
 
 The shared fixtures stay where they are; this imports them.
 """
@@ -268,7 +268,7 @@ class TestThePinTuiSurface:
         """The TUI must not re-implement the verdict, and must filter on the
         SAME fact the CLI refuses on.
 
-        VERDICT. A fix on the CLI whose sibling here keeps the old behaviour.
+        VERDICT. A second copy here lets the CLI and the TUI decide differently.
         `_apply_pin` therefore delegates to `pin.set_pin` and only adds the note
         it alone can produce. `num` is asserted too: passing the slot the TUI
         already has is what keeps a duplicate email from bypassing the API-key
@@ -455,8 +455,8 @@ class TestThePinBadgeDoesNotOverstate:
         """The stub above is only honest while the real seam still exists.
 
         A fake that has drifted from the thing it stands in for passes forever
-        and proves nothing — the failure mode this repo has already paid for.
-        So where the extra IS installed, assert the function this feature calls
+        and proves nothing. So where the extra IS installed,
+        assert the function this feature calls
         is really there. Where it is not, there is nothing to drift from and
         the check is correctly silent — not skipped for convenience.
         """
@@ -486,7 +486,7 @@ class TestThePinBadgeDoesNotOverstate:
 class TestTheSwitchScreenBadgeIsResolvedOncePerSnapshot:
     """The switch screen's cards carry the ○ cloud badge, and had NO test.
 
-    `AccountCard.render` used to call `pin.pinned_email` itself. `render()` is
+    `AccountCard.render` must not ask the pin itself. `render()` is
     per-widget and off the poll — it fires on every repaint, resize and reflow
     — so N accounts cost N package resolutions per FRAME (450us each with the
     extra absent, the majority case). Steady state that is 0.15% of a 3s tick;
@@ -513,9 +513,9 @@ class TestTheSwitchScreenBadgeIsResolvedOncePerSnapshot:
         fake = FakeSwitcher(accounts, tmp_path)
 
         calls = []
-        # THE COMPOSITE SEAM. The badge asks `pinned_identity` now: an email
-        # alone lights every slot sharing that address, so stubbing the old
-        # seam here would leave this case measuring nothing.
+        # THE COMPOSITE SEAM. The badge asks `pinned_identity`: an email
+        # alone lights every slot sharing that address, so stubbing an
+        # email seam here leaves this case measuring nothing.
         monkeypatch.setattr(
             _dash.pin, "pinned_identity",
             lambda _sw: calls.append(1) or ("two@e.com", ""),
@@ -539,8 +539,8 @@ class TestTheSwitchScreenBadgeIsResolvedOncePerSnapshot:
             )
 
             # NOW THE REGRESSION GUARD. Repaint every card without a new
-            # snapshot: the old code asked the pin once per render, so this
-            # count grew with frames rather than with snapshots.
+            # snapshot: a pin asked once per render makes this
+            # count grow with frames rather than with snapshots.
             before = len(calls)
             for card in cards.values():
                 for _ in range(5):
@@ -719,11 +719,11 @@ class TestTheStrandedWiringIsRemovableFromTheTui:
     ):
         """The SUBSCRIPTION, not just the method it calls.
 
-        `refresh_root_menu` had a direct-call test, so its logic was covered —
-        but nothing asserted that anything FIRES it. The old assertion grepped
-        `on_mount`'s source for the name, which a comment satisfies:
+        `refresh_root_menu` has a direct-call test, so its logic is covered,
+        but that does not assert that anything FIRES it. An assertion that
+        greps `on_mount`'s source for the name is satisfied by a comment:
         deleting `self.watch(self.app, "snapshot", ...)` and leaving the name
-        in a comment kept the whole suite green, while the pin row could no
+        in a comment passes it, while the pin row can no
         longer appear on a mid-session install. That is the exact behaviour the
         test names.
 

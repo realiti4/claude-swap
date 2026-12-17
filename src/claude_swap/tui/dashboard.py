@@ -171,12 +171,12 @@ class DashboardScreen(Screen):
                     # wiring and keep it, deliberately — the wiring is what
                     # strands a launch and the record is not. So "record, no
                     # wiring" is not a corner case, it is where every one of
-                    # those paths lands, and this gate hid the row there while
-                    # the record still named an account that re-pins live the
+                    # those paths lands, and the row must stay visible there:
+                    # the record names an account that re-pins live the
                     # moment anything reinstalls the package. The leaf gate in
                     # `_pin_entries` already asks all three and says why: a
                     # gate must ask what the ACTION asks, or it hides work
-                    # that exists. This was the sibling that did not.
+                    # that exists. So this gate asks all three as well.
                     or pin._pinned_email_now(self.app.switcher) is not None
                 )
                 else []
@@ -440,7 +440,7 @@ class DashboardScreen(Screen):
                     return
             snap = app.snapshot
             # THE VERDICT COMES FROM pin.py, not from a second copy here: one
-            # decision implemented twice is how this branch and the CLI drift
+            # decision implemented twice is how the TUI and the CLI drift
             # apart. Implemented once, both sides render the result.
             #
             # THROUGH _start_action, like every sibling action in this file.
@@ -537,7 +537,7 @@ class AccountListScreen(Screen):
         listview = self.query_one("#accounts", ListView)
         numbers = [acc.number for acc in snap.accounts]
         # ONCE PER SNAPSHOT, not once per card per repaint. `AccountCard.render`
-        # used to ask `pin.pinned_email` itself, which is per-widget and off the
+        # does not ask the pin itself, because `render()` is per-widget and off the
         # poll — see that class for the measurement. This is the only place that
         # knows a new snapshot has arrived, so it is where the question belongs.
         pinned_identity = pin.pinned_identity(self.app.switcher)

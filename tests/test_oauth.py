@@ -3017,8 +3017,8 @@ class TestThePinAwareContextAddsTheCaAndNeverReplacesTheStore:
         This pins that the context builder ADDS: it hands back the DEFAULT
         context, with our CA loaded into it.
 
-        A CERT COUNT CANNOT ASK THIS QUESTION, and the first version of this
-        test tried. `assert len(ctx.get_ca_certs()) > 20` was wrong twice over:
+        A CERT COUNT CANNOT ASK THIS QUESTION. An
+        `assert len(ctx.get_ca_certs()) > 20` is wrong twice over:
 
           - `get_ca_certs()` reports only certs loaded from a *cafile*. Roots
             that arrive from a *capath* directory load lazily and never appear,
@@ -3085,10 +3085,10 @@ class TestThePinAwareContextAddsTheCaAndNeverReplacesTheStore:
             "roots were replaced, which is SSL_CERT_FILE's bug rebuilt in code")
         assert spy.loaded == ["/somewhere/pin-proxy/ca.pem"], spy.loaded
 
-        # THE CONTROL, and it is the case that runs on every machine WITHOUT a
-        # pin — including CI, where `cswap_pin` is not importable at all. The
-        # first version of this test had no control and asserted the CA was
-        # always added, so it failed in CI for the correct behaviour: with no
+        # THE CONTROL: the case of a machine WITHOUT a
+        # pin, simulated here with a None CA path. An
+        # assertion that the CA is always added
+        # fails there for correct behaviour: with no
         # pin there is nothing to add, and adding nothing is right.
         spy, ctx = build(None)
         assert ctx is spy, "no pin must still yield the untouched default context"
@@ -3418,8 +3418,8 @@ class TestEveryPinRoutedCallCarriesThePinAwareContext:
             "fetch_policy_limits did not pass the pin-aware context")
 
     def test_the_token_refresh_needs_no_pin_ca(self):
-        """THE ONE SITE THAT DOES NOT NEED IT, and the docstring used to name
-        it as though it did.
+        """THE ONE SITE THAT DOES NOT NEED IT: the token refresh, which
+        goes to a host that the pin does not re-sign.
 
         The helper is only necessary where the pin MITMs the host. It MITMs
         `UPSTREAM_HOST` and blind-tunnels everything else, so a call to a

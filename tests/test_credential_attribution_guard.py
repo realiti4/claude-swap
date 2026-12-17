@@ -75,9 +75,9 @@ class _Host:
         self._logger = logging.getLogger("test")
 
     def _get_sequence_data(self) -> dict | None:
-        # Inert on this branch alone (nothing here reaches the
-        # renumber-fallback read that calls it); needed once PR 286's
-        # reader merges, which the roster entry below reviews.
+        # Inert: ``CredentialStore`` does not call this. It is here for a
+        # renumber-fallback read of the roster, and the roster entry below
+        # reviews that read's write.
         return {"accounts": {}}
 
 
@@ -178,11 +178,11 @@ class TestAttributionGuardRefusesUnattributedCrossIdentityWrite:
     ):
         """UNREADABLE must refuse like a mismatch, not permit like absent.
 
-        The plain read the guard used to call returns ``""`` for a populated
+        The plain read returns ``""`` for a populated
         slot it merely could not read (permission denied, EIO) exactly as it
         does for a genuinely empty slot — so on any host where a process
         cannot read its own Keychain (ssh/launchd on macOS)
-        the guard was silently off for every such write, precisely where
+        a guard that trusts it is silently off for every such write, precisely where
         the incident it exists for lives."""
         store = CredentialStore(_Host(tmp_path))
         store._write_account_credentials("1", "test@example.com", ACCOUNT_1_BACKUP)
@@ -199,23 +199,23 @@ class TestAttributionGuardRefusesUnattributedCrossIdentityWrite:
     def test_the_verification_read_is_marked_for_a_merge_partner_to_see(
         self, tmp_path,
     ):
-        """PR 286's renumber-fallback read (``_read_account_credentials``,
-        which this guard's own verification read no longer reaches -- see
-        ``_check_attribution``'s docstring) mirrors a same-email backup it
-        finds under another slot number back under the slot it was asked
-        for -- a write of its own. The guard's own read now goes through
-        ``_read_account_credentials_direct``, which stays a leaf read and
-        never reaches that mirror-write, so the mark below is defense in
-        depth rather than the only thing standing between the two PRs and
-        recursion.
+        """The guard marks its own verification read as verification only,
+        through ``CredentialStore._in_attribution_read``: a read that
+        writes under the slot it was asked for (a renumber fallback
+        mirroring a same-email backup from another slot number) can
+        skip that write while the flag is set.
 
-        ``CredentialStore._in_attribution_read`` (PR 286's own suppression
-        flag, defined on ITS branch: ``False`` unless a caller marks a read
-        as verification-only) is the merge partner's half of the fix; this
-        half is marking the guard's read as exactly that, so the two halves
-        only do anything once both are present. Nothing on this branch reads
-        the flag today -- this spies on it directly, the only way to pin the
-        contract from this side alone.
+        The guard's own read goes through
+        ``_read_account_credentials_direct``, which is a leaf read with
+        no mirror write, so the mark is defense in depth.
+
+        Nothing in this package acts on the flag. The guard sets it
+        around its read and restores what it found, and a reader with a
+        converge write is the other half: the two only do anything
+        together. This
+        test spies on the flag
+        directly, which pins the contract from this side
+        alone.
         """
         store = CredentialStore(_Host(tmp_path))
         store._write_account_credentials("1", "test@example.com", ACCOUNT_1_BACKUP)
@@ -256,11 +256,11 @@ class TestAttributionGuardRefusesUnattributedCrossIdentityWrite:
 
     def test_the_marks_restore_does_not_clobber_an_outer_holder(self, tmp_path):
         """The mark's ``finally`` must restore whatever it found, not a
-        literal ``False``. Not live with the single setter this branch ships
-        today, but the moment a second one nests (a merge partner's own read
-        setting the same flag around a call that reaches this guard again)
-        the inner ``finally`` unmarks the OUTER holder early, and the
-        converge write it exists to suppress fires for the rest of the outer
+        literal ``False``. The guard is the one setter in this package, but when
+        a second one nests (a reader setting the same flag around a call that
+        reaches this guard again) an inner ``finally`` that writes ``False``
+        unmarks the OUTER holder early, and the converge write the flag
+        suppresses fires for the rest of the outer
         read."""
         store = CredentialStore(_Host(tmp_path))
         store._write_account_credentials("1", "test@example.com", ACCOUNT_1_BACKUP)
@@ -282,9 +282,9 @@ class TestAttributionGuardReadsOnlyThisSlotsOwnKey:
     def test_a_same_email_leftover_under_another_slot_does_not_block_an_empty_slots_first_write(
         self, tmp_path, monkeypatch,
     ):
-        """PR 286's renumber-fallback sweep (folded into
-        ``_read_account_credentials`` once that PR merges, not present on
-        this branch) can answer a DIFFERENT slot's leftover credential for
+        """A renumber-fallback sweep in the read wrapper
+        (``_read_account_credentials``) answers with
+        a DIFFERENT slot's leftover credential for
         the same email. The guard's own verification read must ask "is
         THIS slot's own key populated" (``_read_account_credentials_direct``),
         never the sweep-carrying wrapper — or a leftover parked under
@@ -292,9 +292,9 @@ class TestAttributionGuardReadsOnlyThisSlotsOwnKey:
         populated, and the guard wrongly raises "Refusing cross-identity
         write" against the contract that an empty slot is always allowed.
 
-        The sweep itself ships on PR 286's branch, not this one, so it is
+        The sweep is not in this package, so it is
         simulated here by monkeypatching the wrapper
-        (``_read_account_credentials``) to answer as it would: nothing
+        (``_read_account_credentials``) to answer as one does: nothing
         under slot 3's own key, but a leftover under a different slot for
         this email.
         """
@@ -458,21 +458,21 @@ EXPECTED_WRITE_SITE_ROSTER: dict[tuple[str, str], int] = {
 # independent writers, so they are excluded from the roster above.
 _WRAPPER_BODIES = {"_write_account_credentials", "write_account_credentials"}
 
-# Reviewed: PR 286 adds ONE new call into the
-# write chokepoint, in a module #210 does not touch, so it cannot go in
-# EXPECTED_WRITE_SITE_ROSTER above — that roster must match exactly on THIS branch,
-# where the site does not exist. Reviewed here so the review happens ONCE, in the PR
-# that owns the guard, instead of refusing every rebuild.
+# Reviewed ahead of the code: a renumber-converge read and a bare-login heal
+# add calls into the write chokepoint that this package does not have, so they
+# cannot go in EXPECTED_WRITE_SITE_ROSTER above, which must match the package
+# exactly. Reviewed here so the review happens ONCE, beside
+# the guard that these calls go through.
 #
-#   credentials.py::_read_account_credentials — PR 286's converge write: after a bare
+#   credentials.py::_read_account_credentials: the converge write: after a bare
 #   renumber it mirrors the newest-generation backup found under another slot number
 #   back under this account's own number (same email, confirmed against the roster;
 #   the source slot is never deleted). NOT admitted with attributed=True: it is a write
-#   taken from inside a read that the write path's own verification reaches, so PR 286
-#   suppresses it for a verification read (CredentialStore._in_attribution_read).
+#   taken from inside a read that the write path's own verification reaches, so it
+#   must be suppressed for a verification read (CredentialStore._in_attribution_read).
 #
 #   switcher.py::_register_login_as_new_slot/_adopt_login_into_owner/
-#   _adopt_stashed_login_for_slot/_adopt_into_dead_slot — PR 199's bare-login-heals-
+#   _adopt_stashed_login_for_slot/_adopt_into_dead_slot: the bare-login-heals-
 #   its-slot engine tick, in functions of its own. Each writes only after
 #   independently matching the live login's identity against the roster (the
 #   `attributed=True` comment at each call site names which read established it) —
@@ -485,7 +485,7 @@ CROSS_PR_WRITE_SITES: dict[tuple[str, str], int] = {
     ("switcher.py", "_adopt_into_dead_slot"): 1,
 }
 
-# A SECOND call PR 199 adds inside a function the roster above DOES list
+# A SECOND call reviewed ahead of the code, in a function the roster above DOES list
 # (_fetch_active_usage, reviewed at count 2 above): the retry six lines below its
 # sibling write, both already carrying attributed=True (see switcher.py). Keyed
 # separately from CROSS_PR_WRITE_SITES, which is asserted disjoint from the
@@ -535,7 +535,7 @@ class TestWriteSiteRosterIsReviewed:
         admissible = [EXPECTED_WRITE_SITE_ROSTER]
         # CROSS_PR_WRITE_SITES is admissible only where the suppression it
         # names (CredentialStore._in_attribution_read) actually exists — on
-        # #210 alone the flag is absent and that site cannot appear for real;
+        # a class without that flag has no site of that kind, and
         # widening the roster unconditionally would admit it anyway.
         if hasattr(CredentialStore, "_in_attribution_read"):
             merged = dict(

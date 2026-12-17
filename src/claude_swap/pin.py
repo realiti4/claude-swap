@@ -184,7 +184,7 @@ def _pid_is_alive(pid: int) -> bool:
 
 
 # Sentinel: the record corroborates SOMETHING but not a single port, so the
-# whole machine is spared -- the old, more conservative default whenever a
+# whole machine is spared -- the conservative default whenever a
 # caller cannot narrow. Distinct from `None` (nothing to protect at all).
 _SPARE_ALL = object()
 
@@ -209,7 +209,7 @@ def _corroborating_daemon_port(_switcher, timeout: float = 1.0):
     record at all, or a pid dead here that /health does not answer as) --
     freely condemn. Returns `_SPARE_ALL` when a record exists but cannot be
     narrowed to one port (unreadable, no usable pid, or an alive pid with no
-    valid port) -- the old, conservative machine-wide spare. Otherwise the
+    valid port) -- the conservative machine-wide spare. Otherwise the
     port a confirmed-alive daemon actually serves.
 
     PID REUSE AFTER A REBOOT (a surviving record naming a pid the OS later
@@ -309,7 +309,7 @@ def _dead_wired_configs(_switcher, connect_timeout: float = 2.0) -> list:
         # THE SPARE MUST NOT BE MACHINE-WIDE EITHER: one recorded pid alive
         # says nothing about a config wired to a DIFFERENT port. Narrowed to
         # the port the record actually names; an unreadable/portless record
-        # keeps the old, more conservative machine-wide spare (`_SPARE_ALL`).
+        # keeps the conservative machine-wide spare (`_SPARE_ALL`).
         rec_port = _corroborating_daemon_port(_switcher, connect_timeout)
         if rec_port is _SPARE_ALL:
             return []
@@ -726,9 +726,9 @@ def _read_ledger(config_path) -> dict:
 
     ``{}`` rather than ``None``: ABSENT and UNREADABLE answer every question a
     caller asks the same way an empty dict does — ``_WIRE_MARK in {}`` is
-    False and ``{}.get()`` is None — so both readers were re-testing for a
-    distinction neither of them made. Verified equivalent across all 56
-    sidecar/config pairs before the change.
+    False and ``{}.get()`` is None, so neither reader has a reason to
+    test for a distinction
+    between the two.
 
     What still differs, and must, is ``{_WIRE_MARK: []}``: that is `--clear`'s
     receipt, it answers FOR THE SIDECAR, and it carries what that clear
@@ -1099,9 +1099,9 @@ def identity_move_is_not_a_login(switcher, before, now) -> bool:
 
     In the seam, not on the switcher: a second `def` of this name on
     `ClaudeAccountSwitcher` is a redefinition, not an overlay, and which body
-    survives depends on the order two branches merge. Measured -- an upstream
-    branch carrying a `return False` stub silently won over this branch's real
-    body, each green alone.
+    survives depends on the order two branches merge: a `return False` stub
+    defined later silently wins over the real body, while each branch passes
+    its own tests.
 
     Under a pin the field has a second writer: the switch splices the pinned
     identity in, and the daemon's carry writes the account now signed in, so it
@@ -1686,9 +1686,9 @@ def _clear_pin_record(switcher, everywhere: bool = False) -> None:
 # displaced and touches nothing else.
 #
 # The env block cannot move: Claude Code reads it at boot, so that file IS the
-# interface. The receipt can, and did -- it is bookkeeping only cswap reads,
+# interface. The receipt can move: it is bookkeeping only cswap reads,
 # while `.claude.json` is the user's file. READ BOTH, WRITE NEW: a cswap-pin
-# older than this change still writes the config key and must keep working, so
+# that keeps the receipt in the config key must keep working, so
 # this is two readers and one writer, not a migration with a cutover.
 
 
@@ -1960,7 +1960,7 @@ def clear_pin(switcher, everywhere: bool = False) -> tuple[bool, str]:
         # receipt above. The pin is gone and nothing dials a dead port, but a
         # config still names the ex-pin, so Claude Code keeps making sessions
         # owned by an account nothing is pinned to -- the state the un-splice
-        # exists to prevent, reported until now as a plain success.
+        # exists to prevent, so it is not reported as a plain success.
         #
         # NOT GATED ON THE AMBIGUITY DECLINE. Every route that leaves the
         # splice ends here, including the one where `_live_login_for_config`

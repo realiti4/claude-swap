@@ -301,10 +301,10 @@ def account_card_text(
         if pin_is_broken(acc):
             # The pin is FAIL-OPEN: an account that cannot mint a bearer sends
             # RC and Artifacts back to whichever account is active, silently.
-            # The account's own row already says "re-login needed", but the
-            # cloud marker looked healthy right next to it — so the one place
-            # that claims "your claude.ai side lives here" was the one place
-            # not admitting it no longer does.
+            # The account's own row says "re-login needed"; the cloud marker
+            # beside it says "(not applying)", so the one place that claims
+            # "your claude.ai side lives here" also says when that does
+            # not hold.
             text.append(" (not applying)", style=f"bold {palette.sev_crit}")
     if acc.disabled:
         text.append("   (disabled)", style=palette.muted)
@@ -502,12 +502,12 @@ class AccountsPanel(Static):
     def _resolve_and_refresh(self) -> None:
         """Ask the pin ONCE per snapshot, like AccountCard's owner does.
 
-        `render()` used to ask it. That is one call per repaint rather than
-        the N `AccountCard` was making, so the arithmetic is milder — but the
-        argument in that class's docstring is about WHEN `render()` fires, not
-        how many widgets fire it: resize and reflow, not the 3s poll. This
-        widget already watched `snapshot`, so the answer had a place to live
-        and simply was not put there.
+        `render()` does not ask it. It is one widget, but the argument in
+        `AccountCard`'s docstring is about WHEN `render()` fires, not how
+        many widgets fire it: resize and reflow, not the 3s poll. This
+        widget watches `snapshot`, so the answer lives there:
+        this method asks once per snapshot, and
+        `render()` reads what it stored.
         """
         self._pinned_identity = pin.pinned_identity(self.app.switcher)
         self.refresh(layout=True)
@@ -577,8 +577,8 @@ class AccountsPanel(Static):
 class AccountCard(Static):
     """One account rendered full-size (used by the switch screen's list).
 
-    ``cloud_pinned`` IS HANDED IN, not asked for. This used to call
-    ``pin.pinned_identity`` from ``render()``, which is per-widget and not on the
+    ``cloud_pinned`` IS HANDED IN, not asked for. A call to
+    ``pin.pinned_identity`` from ``render()`` is per-widget and not on the
     poll: it fires on every repaint, resize and reflow, so N accounts cost N
     package resolutions per frame (measured 450us each with the extra absent,
     the majority case). Steady state that is 0.15% of a 3s tick and would not

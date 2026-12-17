@@ -923,13 +923,13 @@ class TestDashboard:
             assert "7d" not in mini_part
 
     async def test_menu_is_default_navigation_and_nests(self, tmp_path, monkeypatch):
-        # SAY WHICH WORLD THIS IS, rather than inherit it. The list below used
-        # to carry the comment "no pin-menu: the extra is not installed in
-        # CI" — an assertion whose expected value was decided by what happened
-        # to be on sys.path. Adding `claude-swap[pin]` to the dev group (so
-        # the peer contract could be tested at all) flipped it, and the
-        # navigation behaviour this test is actually about did not change one
-        # bit. Pinned to the no-pin shape: the pin row's own behaviour is
+        # SAY WHICH WORLD THIS IS, rather than inherit it. An expected
+        # list without this pin is decided by what
+        # happens to be on sys.path: the dev group carries
+        # `claude-swap[pin]`, so the peer contract
+        # can be tested, and the navigation behaviour
+        # this test is about does not depend on it.
+        # Pinned to the no-pin shape: the pin row's own behaviour is
         # covered in test_tui_pin.py, and one extra row would only pad the
         # indices the presses below depend on.
         from claude_swap import pin

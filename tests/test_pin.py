@@ -52,13 +52,13 @@ def _fast_default_lock_timeout(monkeypatch):
 def _pinwiring():
     """The module the wiring helpers actually live in: `claude_swap.pin`.
 
-    They spent one commit in `cswap_pin.wiring` and came back. The detectors
-    -- `_certdir`, `_port_of_config`, `_port_answers`, `_dead_wired_configs` --
-    decide WHETHER `clear_wiring` runs, and `clear_wiring` is in cswap
-    precisely because the case it exists for is the package being gone. With
-    the detectors in the package they answered "nothing is wired" without it,
-    so the remover became unreachable and `serving_port` raised a TypeError on
-    a `None / "proxy.json"`.
+    The detectors -- `_certdir`, `_port_of_config`,
+    `_port_answers`, `_dead_wired_configs` --
+    decide WHETHER `clear_wiring` runs, and
+    `clear_wiring` is in cswap precisely because
+    the case it exists for is the package being
+    gone, so the detectors live beside it and
+    answer without the package.
 
     Kept as an indirection rather than inlined because the point it makes is
     still live: patch the module production actually calls, not a forwarder.
@@ -791,11 +791,11 @@ class TestLaunchIsNeverBlocked:
         # real connect.
         # ON `_dead_wired_configs`, which is what this site now asks. It is
         # the question this site asks, and the same probe, so the budget
-        # under test is unchanged. A `_wiring_is_stale` predicate used to hold
-        # the same answer one bool wide; it was deleted once every call site
-        # moved here, so spying on it would now patch a name that is gone.
-        # (Older prose in this file still names it — that is history, and the
-        # absence of any `src/` reference is what makes it readable as such.)
+        # under test is unchanged. The list is
+        # the staleness verdict: it is empty exactly
+        # when no wired config's own port is dead,
+        # so one spy on this name sees the probe
+        # budget that this site passes.
         real_dead = pin._dead_wired_configs
 
         def _dead_spy(switcher, connect_timeout=2.0):
@@ -826,10 +826,10 @@ class TestLaunchIsNeverBlocked:
             f"whose sibling in wire_launch_env already pays "
             f"{pin._LAUNCH_PROBE_S}s"
         )
-        # 2.0 is not an arbitrary ceiling: it is the probe default this site
-        # used to inherit. Windows CI failed here at exactly 2.5s (0.5 lock +
-        # 2.0 probe) on a port that Linux refuses instantly, which is what a
-        # black-holed port costs everywhere.
+        # 2.0 is not an arbitrary ceiling: it is the probe default a site
+        # inherits when it passes no budget. A black-holed port then costs
+        # 2.5s (0.5 lock + 2.0 probe), where a port that is refused
+        # instantly costs next to nothing.
         assert elapsed < 2.0, f"the launch hook blocked for {elapsed:.1f}s"
         # AND ONLY THE DEAD ONES. The machine-wide clear this replaced took a
         # live config down with a dead sibling; `only=None` here would mean
@@ -1093,10 +1093,10 @@ class TestTheWiringCanAlwaysBeRemoved:
     ):
         """Same removal, receipt in its NEW home.
 
-        `_cswapPinWiredKeys` / `…Saved` moved out of `.claude.json` into the
+        `_cswapPinWiredKeys` / `…Saved` live outside `.claude.json`, in the
         account store: the `env` block is Claude Code's boot interface and
         cannot move, but the bookkeeping is cswap's own and does not belong in
-        the user's file. `_wired` above builds the OLD shape, so every other
+        the user's file. `_wired` above builds the config-key shape, so every other
         test here exercises the fallback; this one is the forward path.
 
         It is the same load-bearing property as `test_clear_wiring_works_
@@ -1282,9 +1282,9 @@ class TestTheWiringCanAlwaysBeRemoved:
         rewrite the sidecar still sees a survivor and answers "could not be
         removed — re-run" over a machine whose launches are already fine.
 
-        `clear_pin` was moved to `env_keys_survive` for exactly this, with the
-        reasoning spelled out at its call site. Leaving `heal` on the marker is
-        the sibling call site left behind — this branch's recurring failure —
+        `clear_pin` asks `env_keys_survive` for exactly this, with the
+        reasoning spelled out at its call site. A `heal` on the marker is
+        the sibling call site left behind,
         and `heal` is the worse one to leave, since its own docstring makes
         the loudest claim about not reporting a fault that is not there.
 
@@ -1347,8 +1347,8 @@ class TestTheWiringCanAlwaysBeRemoved:
         Asserted through `_saved_of`, because that is where the two answers
         actually diverge. Measured on every sidecar/config pair: with a usable
         config marker both receipts agree, and a test written that way passes
-        even with absence and a clear treated identically (my first version
-        did). The difference shows only in what gets RESTORED — a clear's
+        even with absence and a clear treated identically.
+        The difference shows only in what gets RESTORED: a clear's
         receipt carries displaced values, and absence carries nothing.
         """
         import claude_swap.paths as paths
@@ -1576,35 +1576,35 @@ class TestTheWiringCanAlwaysBeRemoved:
         """Only the session lock held, at a tenth of the production budget
         (``_LAUNCH_LOCK_BUDGET_S = 0.5``, with the retry step a tenth too):
         `clear_wiring`
-        returned False with BOTH configs still wired. The first path waited
-        the WHOLE budget on a lock nobody released, so `left <= 0` by the
-        time the loop reached the second path — free the entire time — and
-        it was `continue`d without ever being tried.
+        must still try BOTH configs. A first path that waits
+        the WHOLE budget on a lock nobody releases leaves `left <= 0` by the
+        time the loop reaches the second path, free the entire time, which
+        is then `continue`d without ever being tried.
 
-        ASSERTS THE OBSERVABLE PROPERTY, not a wall clock. A prior version of
-        this test asserted `elapsed < BUDGET_S * 2` at an inflated 3.0s
-        test-only budget. Two facts killed that version: deleting
-        its `elapsed` assertion changed nothing (the mutant this test names,
-        `share = left / (len(paths) - i)` -> `share = left`, survives it and
-        is killed by a different test), and starvation is directly
-        observable as "path 2 was never attempted" — so assert that,
+        ASSERTS THE OBSERVABLE PROPERTY, not a wall clock. The mutant
+        this test names is
+        `share = left / (len(paths) - i)` -> `share = left`, which
+        starves the second path. Starvation is directly
+        observable as "path 2 was
+        never attempted", so this asserts that,
         via a recording wrapper around
         ``claude_swap.claude_locks.proper_lockfile`` that records every
-        ``lock_dir`` it is asked to acquire.
+        ``lock_dir`` it is asked
+        to acquire.
 
         Runs at a tenth of `_LAUNCH_LOCK_BUDGET_S`, against a retry step a
         tenth as long (the autouse fixture): the fair-share arithmetic under
         test has no unit, so the ratio is what ships.
 
-        WHAT THIS DOES NOT ASSERT IS ELAPSED TIME, and the earlier wording
-        here claimed it could, on the strength of a clamp in
-        `proper_lockfile` that this branch does not carry (it is core cswap's,
-        and was reverted out on purpose). `claude_locks` still checks its
-        deadline and then sleeps 0.25-0.5s unclamped, so a single jittered
-        sleep can swallow a 0.5s budget whole and no timing assertion here
-        would be stable. Starvation is directly observable instead — "path 2
-        was never attempted" — which is what the recording wrapper below
-        asserts and what actually kills the mutant.
+        WHAT THIS DOES NOT ASSERT IS ELAPSED TIME. A wall-clock bar
+        measures the host's scheduling too, and says nothing about
+        which paths were tried. `proper_lockfile` clamps its retry
+        sleep to the budget through `_nap`, and the
+        property here needs no clock: "path 2
+        was never attempted"
+        is what the recording wrapper below
+        checks, and it is what
+        kills the mutant.
         """
         from contextlib import contextmanager
 
@@ -1678,17 +1678,17 @@ class TestTheWiringCanAlwaysBeRemoved:
     ):
         """The UNTIMED call (``clear_wiring(sw)``, no explicit ``timeout``)
         resolves ``DEFAULT_TIMEOUT_S`` itself, and that is a TOTAL for all the
-        configs: with ``timeout = DEFAULT_TIMEOUT_S * len(paths)`` two held
-        locks froze it for 2x the default (18.03s against 9.29s), the multiple
-        of the configs the shared-deadline comment says this was added to fix.
-
+        configs: a ``timeout = DEFAULT_TIMEOUT_S * len(paths)`` lets two held
+        locks freeze it for 2x the default, the multiple
+        of the configs that the shared deadline
+        exists to prevent.
         Every other test here passes an explicit ``timeout``, so none of them
         exercises that branch.
 
         WHAT IS ASSERTED IS THE ALLOWANCE HANDED TO THE FIRST LOCK, never the
         elapsed wall time: with two paths the fair share is half the total,
-        and the doubled total hands over all of it. A wall-time bar failed on
-        a Windows CI runner (0.83s against 0.65s) on unchanged code.
+        and the doubled total hands over all of it. A wall-time bar also
+        measures the runner, not this code.
         """
         import claude_swap.claude_locks as claude_locks
         import claude_swap.paths as paths
@@ -1970,15 +1970,15 @@ class TestClearReachesBothConfigsWithTheExtraINSTALLED:
 
 
 class TestTheTuiSurfaceSurvivesTheSplit:
-    """The pin has a TUI half, and the split dropped it once already.
+    """The pin has a TUI half, and a CLI check cannot see it.
 
-    The old in-tree pin wired three files — dashboard.py (menu row + submenu +
+    The pin's TUI surface is in three files: dashboard.py (menu row + submenu +
     action), widgets.py (the ○ cloud badge), autoview.py (the same badge on
-    the auto view). The first cut of this seam carried the CLI and launch
-    paths and none of that, and every check stayed green: the CLI probe
-    passed, the daemon answered, and the running TUIs were serving code they
-    had exec'd 16 hours before the cutover, so the badge was still on screen.
-    A human looking at the screen is what caught it.
+    the auto view). A check that exercises the CLI and launch
+    paths says nothing about any of the three, so each
+    has to be asserted on its own, where a user
+    would see it.
+
 
     These assert the surface exists at all. A check that exercises only one
     surface reports the other as healthy.
@@ -2008,11 +2008,11 @@ class TestTheTuiSurfaceSurvivesTheSplit:
             import sys
             sys.path.insert(0, {src!r})
             # THE PREMISE HAS TO HOLD WHETHER OR NOT THE EXTRA IS INSTALLED.
-            # This asserted "not resolvable" and then installed a fake — true
-            # only while cswap-pin was absent from every environment, which
-            # stopped being true when `claude-swap[pin]` joined the dev group
-            # so the peer contract could be tested at all. An INSTALLED
-            # package broke the premise, not the behaviour.
+            # Asserting "not resolvable" and then installing a fake holds
+            # only where cswap-pin is absent, and the
+            # dev group carries `claude-swap[pin]`
+            # so the peer contract can be tested. An INSTALLED
+            # package breaks that premise, not the behaviour.
             #
             # Refuse the real one until the "install" lands; after that the
             # late directory sits at sys.path[0] and wins on its own, so what
@@ -2202,13 +2202,13 @@ class TestTheTuiSurfaceSurvivesTheSplit:
         the full card and the minimised line. Losing it from one is the half
         that reads as healthy.
 
-        RENDERED TEXT, not signatures and not source text. The previous version
-        asserted `"cloud_pinned" in inspect.signature(...)` plus
-        `"○ cloud" in inspect.getsource(...)`, and both are satisfiable with
-        the feature gone: a parameter can exist and be ignored, and the glyph
-        also appears in a comment: with the minimised renderer's
-        badge block changed to `if False and cloud_pinned:`, the whole TUI
-        suite stayed green.
+        RENDERED TEXT, not signatures and not source text. A
+        `"cloud_pinned" in inspect.signature(...)` check plus a
+        `"○ cloud" in inspect.getsource(...)` check are both satisfiable
+        with the feature gone: a parameter can exist and be ignored, and
+        the glyph also appears in a comment, so neither
+        sees a minimised renderer whose badge block is
+        `if False and cloud_pinned:`.
         """
         from claude_swap.tui.widgets import account_card_text, mini_account_text
         from tests.test_tui import make_account
@@ -2321,14 +2321,14 @@ class TestAMidSessionInstallNeedsNoRestart:
     every TUI render (AccountsPanel, AccountCard, dashboard._root_entries) —
     not just on the poll.
 
-    It used to memoise behind a 1.0s TTL, which cost a module-level cache, a
-    ``global``, and an autouse conftest fixture to reset between tests. What
-    it bought, measured: 185us per uncached call, 6 calls per render tick with
-    3 accounts and 13 with 10 — 1.11ms and 2.40ms against a POLL_INTERVAL_S of
-    3000ms, i.e. 0.04-0.08% of one tick. The state was not worth 0.08%.
+    No memo is required. A TTL memo costs a module-level cache, a
+    ``global``, and a fixture to reset between tests. What
+    it buys: 185us per uncached call, 6 calls per render tick with
+    3 accounts and 13 with 10, that is 1.11ms and 2.40ms against a POLL_INTERVAL_S of
+    3000ms, i.e. 0.04-0.08% of one tick. That state is not worth 0.08%.
 
-    What actually has to hold is the USER-VISIBLE contract the TTL existed to
-    protect: installing the extra while the TUI is open must be seen without a
+    What actually has to hold is the USER-VISIBLE contract that any memo
+    must keep: installing the extra while the TUI is open must be seen without a
     restart. That is asserted directly here, so it stays covered no matter how
     the resolution is (or is not) memoised.
     """
@@ -2668,14 +2668,14 @@ class TestPurgeDoesNotStrandTheWiring:
     def test_the_advice_names_what_is_ACTUALLY_in_the_file(
         self, tmp_path, monkeypatch
     ):
-        """SIDECAR-ERA WIRING, and the advice was written for the old shape.
+        """SIDECAR-ERA WIRING, where the receipt keys are not in the config.
 
         `_wire_mark_of` reads the receipt from the config OR the sidecar, so a
         wiring the CURRENT pin wrote — receipt in
         `<backup>/pin-wiring/<sha>.json`, nothing but env vars in the config —
-        counts as wired. When the unwire then fails, purge tells the user to
-        delete `"_cswapPinWiredKeys"` from that config: a key which is not in
-        it, and never was.
+        counts as wired. When the unwire then fails, advice to
+        delete `"_cswapPinWiredKeys"` from that config names a key which is
+        not in it.
 
         Naming a key the user cannot find is worse than naming none, because
         the rmtree below is about to delete the sidecar — the only record of
@@ -2701,7 +2701,7 @@ class TestPurgeDoesNotStrandTheWiring:
             "_cswapPinWiredKeysSaved": {"HTTPS_PROXY": "http://127.0.0.1:9901"},
         }))
         assert "_cswapPinWiredKeys" not in cfg.read_text(), (
-            "fixture put the receipt in the config — that is the OLD shape, "
+            "fixture put the receipt in the config: that is the config-key shape, "
             "and the advice under test happens to be correct for it"
         )
 
@@ -3807,13 +3807,13 @@ class TestCswapKeepsTheHooksThePinReads:
 class TestAFailedClearIsNotReportedAsSuccess:
     """`--clear` must not say "Unpinned" while the pin survives.
 
-    The failure is silent by construction: the success message was gated on
+    The failure is silent by construction: a success message gated on
     clear_wiring(), which reports on the .claude.json wiring and never on the
-    pin itself, so every way of failing printed "Unpinned" over a live pin.
+    pin itself, prints "Unpinned" over a live pin however the pin clear fails.
 
     The pin record is cswap's OWN file, so these drive it through that file
-    rather than through a stubbed package. That is the point of the fix: an
-    earlier version asked the package "is it still pinned", which cannot answer
+    rather than through a stubbed package. That is the point: asking
+    the package "is it still pinned" cannot answer
     when the package is the thing that is broken.
     """
 
@@ -3940,19 +3940,19 @@ class TestTheExtraIsGatedByOneFloorOnly:
     def test_the_extra_floor_matches_what_the_lockfile_resolved(self):
         """The floor exists, and it agrees with `uv.lock`.
 
-        THE FLOOR CAME BACK, deliberately. This test used to assert the extra
-        named no version at all, on the argument that a constant somebody has
-        to remember to raise goes stale — measured: `cswap-pin>=0.1.3` sat
-        unchanged through THIRTY-SIX releases, so `uv tool install
-        'claude-swap[pin]'` resolved a pin from before the port handdown, the
-        chain walk and the launch hook while every install looked fine.
+        THE EXTRA NAMES A FLOOR, deliberately. A
+        floor is a constant that somebody has to
+        remember to raise: one that stays put lets
+        `uv tool install 'claude-swap[pin]'`
+        resolve a pin that lacks what this code
+        calls, while every install looks fine.
 
-        That argument reasoned as though cswap-pin were somebody else's
-        package. It is ours. The 0.1.3 failure happened because nobody raised
-        it, not because floors are wrong, and dropping the floor did not fix
-        the underlying problem — it moved it into the lockfile, where
-        `uv.lock` quietly held cswap-pin 0.1.37, thirty-one releases behind,
-        with a requirement that looked satisfied.
+        cswap-pin is this project's own package,
+        so raising the floor with each API this
+        code requires is this project's job.
+        The lockfile is no substitute: `uv.lock`
+        holds whatever version it last resolved,
+        and a requirement with no floor accepts it.
 
         SO THE INVARIANT IS AGREEMENT, not a magic number. The floor must
         equal the version the lock actually resolved. That catches the two
@@ -4169,7 +4169,7 @@ class TestTheVerdictIsSharedNotDuplicated:
     """clear_pin/set_pin are the one place the outcome is decided.
 
     One decision implemented twice diverges: a fix lands on the CLI and the
-    TUI's sibling call site kept the old behaviour. These assert the shared
+    TUI's sibling call site does not get it. These assert the shared
     functions themselves, so a future divergence needs someone to write a
     second copy rather than to forget a line.
     """
@@ -4224,13 +4224,13 @@ class TestTheVerdictIsSharedNotDuplicated:
         is what catches that peer too, on the reasoning that advice which
         "never converges (run 2 is identical)" is worse than useless.
 
-        Measured against this code before the fix:
-            run 1: False 'Could not remove the pin — re-run once it frees up'
-                   record: a@b.c
-            run 2: False 'Could not remove the pin — re-run once it frees up'
-                   record: a@b.c
-
-        Identical forever, and the record is cswap's OWN file the whole time.
+        A peer that clears nothing and returns, with no fallback to follow
+        it, answers every run with the same
+        "Could not remove the pin; re-run once it frees up",
+        and the record never moves: the answer is
+        identical on run 1 and on run 2,
+        while the record
+        is cswap's OWN file the whole time.
         A released peer that no-ops on `apply_pin(sw, None, None)` — an older
         one, or one whose pin backend is disabled — leaves the user unable to
         unpin by any documented means.
@@ -4381,12 +4381,12 @@ class TestTheLockProbeActuallyProbes:
     call, never runs under test. Inverting both returns (True<->False) left
     the suite at 150 passed.
 
-    THE HOST'S, NOT THE PACKAGE'S -- unlike everything else `_pinwiring()`
-    reaches. `_config_lock_is_free` stayed in cswap because `wire_launch_env`
-    stayed, and the package's copy was deleted as a duplicate. Aiming these at
-    `_pinwiring()` made them AttributeError against the paired code while the
-    suite stayed green against an older released wheel that still had it, and
-    left the copy production actually calls untested.
+    THE COPY PRODUCTION CALLS.
+    `_config_lock_is_free` is defined in
+    `claude_swap.pin`, the module of
+    `wire_launch_env`, so this drives
+    it there, on the function
+    production runs.
 
     Drives the REAL function against a real lock directory in `tmp_path`, no
     monkeypatch of `_config_lock_is_free` itself. `get_global_config_path` is
@@ -4834,7 +4834,7 @@ class TestHealADeadPin:
         caught exception anywhere. With this fixture (own config
         resolvable via `CLAUDE_CONFIG_DIR` and wired to a genuinely dead
         port; `Path.home()` raising for the OTHER, unresolvable config):
-        `heal` no longer falls back to "Could not heal" at all — it
+        `heal` does not fall back to "Could not heal" at all: it
         genuinely clears the resolvable config's stale wiring, exactly as it
         would with a resolvable default config that simply names nothing.
         The regression this test catches: reverting EITHER guard (the one
@@ -4873,14 +4873,14 @@ class TestHealADeadPin:
 
         seen = {}
 
-        # NO DEFAULTS FOR THE FLAGS. A stub that defaults every keyword accepts
-        # a CLI which has stopped passing one, and this case's whole subject is
-        # that the flag reaches `run`. Requiring them means the day a flag stops
-        # being forwarded, this fails on the signature rather than passing on a
-        # default that happens to match. (Measured the other way: adding
-        # `get_certdir` to the CLI made the old stub raise TypeError, the CLI
-        # caught it, and the case failed as `exit 1` — a real signal, but for
-        # the wrong reason and in the wrong place.)
+        # NO DEFAULTS FOR THE FLAGS. A stub that
+        # defaults every keyword accepts a CLI which
+        # has stopped passing one, and this case's
+        # whole subject is that the flag reaches `run`.
+        # Requiring them means the day a flag stops
+        # being forwarded, this fails on the signature
+        # rather than passing on a default that
+        # happens to match.
         def _run(switcher, account, *, clear, heal_only, get_port, get_certdir,
                  set_port, ensure, state, print_shell_prefix_path, everywhere,
                  desktop, connectors):
@@ -4943,15 +4943,15 @@ class TestHealADeadPin:
         # failure said nothing. It fires only if the real `run` reaches `heal`.
         # The failure actually seen was all three of these at once: exit 0,
         # `seen` empty, AND the tripwire silent — so `pin_run` was NEITHER the
-        # patched stub NOR the real function. The old message asserted the
-        # symptom and left that fact unrecorded.
+        # patched stub NOR the real function, which a message naming only the
+        # symptom leaves unrecorded.
         #
         # WHAT THE CAPTURED RUNS ACTUALLY PROVED, and it is the fact that moves
         # this from "flaky" to a two-way question. 4 failures in 32 full-suite
         # runs, and in EVERY ONE of the three kept captures stdout carried
         # `Nothing to heal`. That string has ONE source, `_nothing_to_heal`,
         # reachable only through `heal` — so the REAL `run` ran AND the REAL
-        # `heal` ran, while both were patched. The old tripwire could not see
+        # `heal` ran, while both were patched. The tripwire above cannot see
         # it: it only fires if the real `run` reaches a `heal` that is still
         # the raising stub.
         #
@@ -5180,9 +5180,9 @@ class TestHealADeadPin:
         the next `--set_port` — the kind of loss nobody notices until the
         setting they set has quietly gone.
 
-        Untested here until the package's own dead writer was removed: the
-        read-modify-write was asserted against THAT one, so the writer that
-        actually runs had the property and nothing checking it.
+        This checks the read-modify-write on the
+        writer that actually runs, through the
+        `--set_port` path.
         """
         import types
 
@@ -5706,25 +5706,25 @@ class TestHealNeverTearsDownAServingPin:
         """THE SIBLING CALL SITE, and it is the worse of the two.
 
         `heal` and `run(ensure=True)` both ask a MACHINE-WIDE verdict — is
-        any wired config's own port dead — and both used to answer it with
-        `clear_wiring`,
-        a machine-wide ACT. Fixing only `heal` would leave the
+        any wired config's own port dead, while `clear_wiring` with no
+        `only` is
+        a machine-wide ACT. Guarding only `heal` leaves the
         identical defect on the path that runs from an rc hook before EVERY
         hand-launched `claude`, where it is worse in two ways: nothing calls
         `impl.heal` afterwards to re-wire what it stripped, and every launch
         pays it again.
 
-        Kept beside its sibling on purpose. The two guards drifting apart is
-        exactly how this was missed the first time — the grep for
+        Kept beside its sibling on purpose. The two guards can drift apart:
+        a grep for
         `clear_wiring(` finds both, a reading of one diff finds one.
 
         THE DEAD CONFIG'S LOCK IS HELD, and that is what makes this test reach
         the branch rather than describe it. Without contention `heal` runs
         FIRST inside the same `--ensure` call, clears the dead config itself,
-        and the verdict is empty by the time the branch below it is asked —
-        so a version of this test with no lock passes against the unfixed code
-        and
-        proves nothing. With the lock held, `heal` cannot clear it, the
+        and the verdict is empty by the time the branch below it is asked,
+        so the test with no lock never reaches that branch
+        and proves nothing. With the lock held, `heal` cannot clear it, the
+        verdict is still stale, and the machine-wide clear below it reaches
         verdict is still stale, and the machine-wide clear below it reaches
         the config whose lock is FREE: the live one. That is not a contrived
         state — the file documents Claude Code holding `.claude.json.lock`
@@ -5780,22 +5780,22 @@ class TestHealNeverTearsDownAServingPin:
     def test_every_clear_wiring_call_site_narrows_to_the_dead_set(self):
         """THE GUARD FOR THE MISS ITSELF, not for a fourth call site.
 
-        This defect had THREE call sites, and the first fix reached one of
-        them, `heal`, the easy one to stop at. A
-        `grep` for `clear_wiring(` then found `run(ensure=True)`; a `grep` for
-        `_wiring_is_stale(` found a third, `wire_launch_env`, which the first
-        grep had missed because it did not spell the call the same way. Two
-        greps, two more sites, both with the identical defect on the LAUNCH
-        path.
+        This defect, a machine-wide act on a
+        per-config verdict, fits every `clear_wiring`
+        caller: `heal`, `run(ensure=True)` and
+        `wire_launch_env` alike. Those
+        are separate call sites, spelled
+        differently, on the heal
+        and LAUNCH paths.
 
         Writing a third near-identical behavioural test would guard the site
         that exists today. This guards the RULE, so a fourth site cannot be
         added without either passing `only=` or deliberately deleting this.
 
-        `clear_pin` is the one exemption and it is the whole point of the
-        default: the user asked to be unpinned, so every wired config must go.
-        Narrowing THERE would restore the stranding `clear_wiring` was moved
-        into this repo to prevent.
+        `clear_pin` is the one exemption and it is the whole
+        point of the default: the user asked to be
+        unpinned, so every wired
+        config must go.
         """
         import ast
         import inspect
@@ -6373,10 +6373,10 @@ class TestAWiringWeCannotReadIsNotAWiringThatIsDead:
             monkeypatch.setattr(paths, "get_global_config_path", lambda: bad)
             monkeypatch.setattr(paths, "get_default_global_config_path", lambda: good)
             # BOTH ARMS, because `heal` has a serving exit on each and they are
-            # the sibling call sites this branch keeps being bitten by: fixing
+            # sibling call sites: fixing
             # the one a test happens to reach leaves the other saying "Nothing
-            # to heal". Measured — with only the no-package arm, reverting the
-            # package-present exit killed nothing.
+            # to heal", so each arm needs its own case: the no-package
+            # arm alone does not reach the package-present exit.
             if with_package:
                 monkeypatch.setattr(
                     pin, "_live_impl",
@@ -6685,7 +6685,7 @@ class TestADaemonRecordCorroboratesAOneShotProbe:
     ):
         """`_wired_daemon_port` returns None for a record with an alive
         pid but a missing/out-of-range port, and `_dead_wired_configs` falls
-        back to the old, machine-wide spare (`[]`) rather than narrowing to
+        back to the machine-wide spare (`[]`) rather than narrowing to
         nothing and condemning. That fallback is the deliberate fail-closed
         direction -- deleting a live wiring is the destructive one -- and
         was untested, so a future edit could narrow it silently."""
@@ -6796,8 +6796,8 @@ class TestADaemonRecordCorroboratesAOneShotProbe:
     def test_an_unseen_pid_is_dead_when_health_does_not_name_it(
         self, tmp_path, monkeypatch, health
     ):
-        """The old verdict stands: no /health answer as the recorded
-        pid means the ESRCH is read as death and the wiring is condemned."""
+        """With no /health answer as the recorded pid, the ESRCH is
+        read as death and the wiring is condemned."""
         from claude_swap import pin
 
         with self._across_a_pid_namespace(tmp_path, monkeypatch, health) as (
@@ -7018,29 +7018,29 @@ class TestPidIsAliveIsRangeChecked:
 
 
 class TestTheDeadPortCanBeInTheOtherConfig:
-    """`_wiring_is_stale` short-circuited False whenever THIS process's OWN
-    config (what the per-config read, `_wired_port_of`, used, since deleted
-    as dead code) named no port, even when a DIFFERENT, genuinely
-    wired config named a port nothing serves. `_wiring_is_stale` gates a
-    WHOLE-MACHINE action (`clear_wiring` clears every config carrying the
-    marker), so bailing out on "my own config has no opinion" made a dead
-    wiring in the OTHER config permanently unreachable. The Background note
-    makes this the COMMON case, not a corner one: the process that heals is
-    normally the one whose own config is unwired.
+    """A dead wiring in the OTHER config must be reachable: the verdict of
+    `_dead_wired_configs` reads every config, not
+    only THIS process's own.
 
-    (real path getters, no monkeypatching of pin internals, package
-    uninstalled) — session config (this process's own) unwired, default
-    config (~/.claude.json) wired to a dead port:
+    The process that heals is normally the one whose
+    own config is unwired, so a verdict that stops at
+    "my own config names no port" leaves a dead
+    wiring in the other config in place.
 
-        _wired_ports          [dead-port]
-        _wired_port_of        None      (the per-config read, since deleted)
-        _wiring_is_stale      False    <- "do not touch"
-        heal()                (False, 'Nothing to heal')
-        ~/.claude.json after  DEAD PORT SURVIVES
+    The shape these tests build, on the real path
+    getters: the session config (this process's own)
+    unwired, and the default config
+    (~/.claude.json) wired to a dead port.
 
-    Before that per-config read was narrowed to one file, the result was
-    True / (True, 'Removed a cloud pin wiring…') / {} for
-    the same scenario.
+        _dead_wired_configs   lists the default config
+        heal()                clears its wiring
+
+    A live port in the other config is the other
+    direction: nothing is stale then, and
+    `_dead_wired_configs` is empty.
+
+    Each direction has its own case below, and
+    none of them needs the pin package.
     """
 
     def _sw(self, tmp_path):
@@ -7129,24 +7129,24 @@ class TestTheDeadPortCanBeInTheOtherConfig:
 
 
 class TestTheGuardIsPerConfigNotPerMachine:
-    """Originally a unit-test class for `_wired_port_of`'s own per-config
-    contract (it once was `next(iter(_wired_ports()), None)`, which returned
-    the first port found on the MACHINE rather than the port of the config
-    being judged). `_wired_port_of` had zero production callers — its only
-    consumers were three assertions in this file — and mutating it to
-    `return None` unconditionally survived the whole suite; it was deleted
-    as dead code. The remaining test below exercises
-    `_wiring_is_stale` directly instead, which is what actually matters in
-    production and does not need the deleted helper to pin its behaviour.
+    """A portless config does not mask a dead port in another config.
 
-    `_wiring_is_stale`'s own short-circuit was deliberately made
-    per-MACHINE: `_wiring_is_stale` gated a
-    whole-machine `clear_wiring`, and bailing out on "MY config has no port"
-    would leave a dead port sitting in the OTHER config permanently unreachable:
-    see `TestTheDeadPortCanBeInTheOtherConfig`. The test below must not assert
-    the opposite (that a dead default must NOT make a portless session's
-    wiring look stale); the per-machine short-circuit makes that
-    assertion false.
+    `_dead_wired_configs` lists every wired config
+    whose own port is not answering. A config whose
+    wiring names no port adds nothing to that list
+    and takes nothing from it.
+
+    So a dead default beside a portless session
+    config is listed all the same, and the
+    verdict for the machine is stale.
+
+    The test below drives `_dead_wired_configs`
+    directly, on two real config files: one with
+    the marker and no port, one with the marker
+    and a port that nothing serves.
+
+    It asserts that the verdict is not empty: the
+    dead port stays reachable.
     """
 
     def _wired_no_port(self, tmp_path, name):
@@ -7157,10 +7157,10 @@ class TestTheGuardIsPerConfigNotPerMachine:
         The marker list must be NON-EMPTY: `_wire_mark_of` returns None for
         an empty list BY DESIGN, so `"_cswapPinWiredKeys": []` is not wired
         at all — this config would not even satisfy `_wiring_present`, which
-        makes it a config the caller would never look at twice, not the
-        "carries the marker, no readable port" shape this fixture claims to
-        build. (Fixed here — an earlier version wrote `[]` and every test
-        built on it was asserting on a config that was silently unwired.)
+        at all: this config would not even satisfy `_wiring_present`,
+        which makes it a config the caller would
+        never look at twice, not the "carries the marker,
+        no readable port" shape this fixture claims to build.
 
         No HTTPS_PROXY value: neither predicate under test reads it, so a
         port in there would describe a proxy nothing asks about."""
@@ -7872,13 +7872,13 @@ class TestEveryCallSiteRecordsAnUnresolvableGetter:
         # with nothing wired, `_wiring_is_stale` is False and `heal` never
         # calls `clear_wiring` at all, so the assertion below was never once
         # applied to the call site whose level it was written to pin.
-        # THE TWO WAYS THIS FILTER GOES EMPTY ARE DIFFERENT BUGS and it used
-        # to name only one. "never reached them" is the vacuous-fixture case
+        # THE TWO WAYS THIS FILTER GOES EMPTY ARE DIFFERENT BUGS, and the
+        # message names both. "never reached them" is the vacuous-fixture case
         # this assertion exists for. But add ONE frame between a call site and
         # `_log_unresolvable`'s `log` call and `stacklevel=2` names the
         # wrapper instead of the caller: every record still fires, the filter
-        # still empties, and the old message sent the reader looking for a
-        # fixture fault that is not there. With that frame added:
+        # still empties, and a message naming only the first sends the reader
+        # looking for a fixture fault that is not there. With that frame added:
         # `Origins seen: ['_log_unresolvable']` — the emitter itself, which
         # `stacklevel` exists to keep OUT of `funcName`.
         emitted = [r for r in records if "could not be resolved" in r.getMessage()]
@@ -7945,13 +7945,13 @@ class TestEveryCallSiteRecordsAnUnresolvableGetter:
 
         The unwired tick above cannot see this: it never reaches
         `clear_wiring`. Harden its fixture with a wiring — a natural
-        improvement — and the level-only assertion went red on this branch's own
+        improvement, and a level-only assertion goes red on `clear_wiring`'s own
         intended WARNING, which reads as "the WARNING is wrong" and invites
         the all-DEBUG regression back.
 
         BOTH REMOVABILITIES, because the count is not the same on the two and
-        the version of this test that ran only the removable one asserted
-        something FALSE about the other. `clear_wiring` has two WARNING sites
+        an assertion written from the removable one alone is FALSE
+        about the other. `clear_wiring` has two WARNING sites
         now — the getter at the top and the lock at the bottom — and on an
         unremovable wiring they BOTH fire on the same tick. One
         tick, no HOME:
@@ -7959,8 +7959,8 @@ class TestEveryCallSiteRecordsAnUnresolvableGetter:
             REMOVABLE     [('clear_wiring', 'WARNING')]
             UNREMOVABLE   [('clear_wiring', 'WARNING'), ('clear_wiring', 'WARNING')]
 
-        so the old `== [("clear_wiring", WARNING)]` equality was False on the
-        second — passing only because the fixture made the removal succeed,
+        so an `== [("clear_wiring", WARNING)]` equality is False on the
+        second, and passes only where the removal succeeds,
         which is the shape where the stranding cannot happen.
         """
         import logging
@@ -7993,7 +7993,7 @@ class TestEveryCallSiteRecordsAnUnresolvableGetter:
         # and survives the filter. Origin is the only axis that separates
         # them, which is why this asserts on `funcName`.
         #
-        # AND `funcName` ALONE IS NO LONGER ENOUGH. Both of `clear_wiring`'s
+        # AND `funcName` ALONE IS NOT ENOUGH. Both of `clear_wiring`'s
         # WARNINGs are lexically inside it, so both report
         # `funcName == "clear_wiring"` and an equality on that axis cannot
         # tell the getter site from the lock site — it can only count them.
@@ -8144,22 +8144,22 @@ class TestTheWarningDoesNotFireOnEveryTick:
     `PermissionError` from `get_default_global_config_path`), counting lines
     in the actual rotating log:
 
-        tick   before this fix   after adding it to all three call sites
+        tick   from `clear_wiring`   from all three call sites
         1      0                 1
         2      0                 2
         6      0                 6
 
-    The direction is inverted from what the fix claimed. Before, the warning
-    was reachable only from `clear_wiring`, which `heal` calls only when
-    `_wiring_is_stale` — false once the wiring is gone, so it logged once and
-    never again. Adding it to `_wiring_present` and `_wired_ports`, which run
-    on EVERY tick unconditionally, turned "1 line ever" into "1 line per
-    tick": ~4.2MB/day at 98 bytes, overwriting the whole 4MB rotating history
-    every ~22.7h. That is the damage the comment claimed to prevent, newly
-    created by the code that claimed it.
+    A WARNING in `clear_wiring` alone is reached only while a wiring is
+    stale, so it stops once the wiring is gone. A WARNING in
+    `_wiring_present` or `_wired_ports`, which run
+    on EVERY tick, is 1 line per tick:
+    ~4.2MB/day at 98 bytes, overwriting the
+    whole 4MB rotating history
+    every ~22.7h. That is the damage
+    a per-tick WARNING does.
 
-    Observability on those two getters is still worth having — they were
-    swallowing the raise silently. It belongs at DEBUG, which the rotating
+    Observability on those two getters is still worth having: without it they
+    swallow the raise silently. It belongs at DEBUG, which the rotating
     handler does not record by default, so the record exists for anyone who
     turns it up and costs nothing per tick.
     """
@@ -8199,8 +8199,8 @@ class TestTheWarningDoesNotFireOnEveryTick:
         )
 
     def test_the_record_still_exists_at_debug(self, tmp_path, monkeypatch, caplog):
-        """Silence was the original defect. The getter's failure must still be
-        recoverable by anyone who turns the level up."""
+        """The getter's failure is not silent: it must be recoverable by
+        anyone who turns the level up."""
         import logging
         import types
 
@@ -8294,10 +8294,10 @@ class TestTheLockFailureThatStrandsTheWiringIsNamed:
     """`heal` says "could not be removed" and nothing anywhere says WHICH
     config or WHY.
 
-    It used to say "(the config is locked)", which was worse than vague: on
-    the `0o500` shape below the cause is `PermissionError`, and the advice
-    that followed could never come true. That claim is gone; the message now
-    names the condition and points at `--debug`. What this class guards is
+    The message names the condition, not a cause: "(the config is locked)" is
+    false on the `0o500` shape below, where the cause is `PermissionError`.
+    So it names the condition and points at
+    `--debug`. What this class guards is
     the other half — that the WARNING carrying the real exception exists at
     all, since the console handler only appears under that flag.
 
@@ -8306,13 +8306,13 @@ class TestTheLockFailureThatStrandsTheWiringIsNamed:
     `get_default_global_config_path` — a DIFFERENT config from the stuck one,
     which resolves fine through `get_global_config_path`. On the
     flagship shape the comments cite (read-only config dir, HOME perfectly
-    resolvable): five `heal` ticks, the "could not be removed" message every
-    time, ZERO log records at any level, and the swallowed cause was
-    `PermissionError: [Errno 13] ... '<session>/.claude.json.lock'`.
+    resolvable), without that record five `heal` ticks say "could not be
+    removed" every time, with ZERO log records at any level, while the
+    swallowed cause is `PermissionError`.
 
-    So the case the WARNING was kept for was the one case the WARNING could
-    not reach. `clear_wiring`'s `except Exception: continue` around the lock
-    is where that fact dies.
+    So that is the case the WARNING must reach. `clear_wiring`'s
+    `except Exception` around the lock is where
+    that fact is caught, so the record is written there.
 
     KEYED ON ORIGIN, as the other guards are, but NOT because `funcName`
     is the only axis that can tell the call sites apart:
@@ -8677,7 +8677,7 @@ class TestTheCertdirPathHasOneSpelling:
             if isinstance(n, ast.Constant) and n.value == "pin-proxy"
             and id(n) not in docstrings
         ]
-        # ZERO AND TWO ARE DIFFERENT FAILURES and used to read the same. Zero
+        # ZERO AND TWO ARE DIFFERENT FAILURES with different messages. Zero
         # means the spelling left this file — the guard is looking at the
         # wrong subject and proves nothing; two means the drift it exists for.
         assert spellings, (
@@ -8912,14 +8912,14 @@ class TestAddAccountWillNotRecordASplicedIdentity:
 
         # THE SHIPPED CONDITION, lifted and EVALUATED. A copy of the condition
         # restated in the test proves only that the copy agrees with itself —
-        # which is how the version this replaces stayed green on the bug.
+        # and can stay green while the shipped one is wrong.
         #
-        # THE TWO SIDES SWAPPED NAMES when the guard was hoisted above both
-        # paths: `current_email`/`current_org_uuid` are now the LITERAL config
-        # triple and `live_login` is the un-spliced answer, where before it was
-        # the other way round. The question is unchanged — do the identity file
-        # and the live login name the same (email, org) — so this case follows
-        # the condition rather than the names.
+        # WHAT THE SIDES ARE: `current_email`/`current_org_uuid`
+        # are the config's triple, or the login the oracle resolved,
+        # and `live_login` is the un-spliced answer. The question is whether
+        # the identity file and the live login name the same (email, org),
+        # so this case follows the condition
+        # rather than the names.
         cond = guard[guard.rindex("if live_login"):]
         cond = cond[len("if "):cond.index(":\n")].replace("\n", " ")
         assert "current_org_uuid" in cond and "live_login" in cond, (
@@ -9122,7 +9122,7 @@ class TestAnArchivedConfigNamesItsOwnSlot:
         as the bridge owner. Claude Code identifies an account by
         `accountUuid`; an identity without one is not the same identity.
 
-        Measured before the fix, with NO pin involved:
+        Synthesised from the roster alone, with NO pin involved:
             in : emailAddress, accountUuid, organizationUuid,
                  organizationName, organizationRole, displayName
             out: emailAddress, organizationUuid
@@ -9344,10 +9344,10 @@ class TestNothingReDerivesTheActiveSlotFromTheIdentityFile:
 
         assert sw.current_account_number() == "5", "precondition"
 
-        # THE PRODUCTION SOURCE, not a copy of it. An earlier version of this
-        # test re-ran the two lines itself and therefore asserted what the
-        # TEST did — it stayed red after the fix landed, because the code it
-        # was checking lived in the test file.
+        # THE PRODUCTION SOURCE, not a copy of it. A test that re-runs
+        # the two lines itself asserts what the
+        # TEST does, whatever the code
+        # in production says.
         data = sw._get_sequence_data() or {}
         identity = sw._live_login_identity()
         active_num = sw._find_account_slot(data, *identity)
@@ -10206,10 +10206,10 @@ class TestTheUnspliceOnAnAmbiguousAddress:
         """DEFECT, direction one: the un-splice declines its own writer.
 
         The config here carries exactly what the splice wrote for the pinned
-        slot, so `--clear` must un-splice it. It declined instead, leaving
-        `~/.claude.json` naming the ex-pin while reporting success -- which is
-        the whole defect this function was added to fix, unfixed on this
-        roster.
+        slot, so `--clear` must un-splice it. Declining leaves
+        `~/.claude.json` naming the ex-pin, which is
+        the defect this function
+        exists to prevent.
         """
         from claude_swap import pin
 
@@ -10420,7 +10420,7 @@ class TestTheUnspliceOnAnAmbiguousAddress:
             {"emailAddress": "cloud@example.com", "organizationUuid": "org-B"},
             ("cloud@example.com", "org-B"),
         ), ("DEFECT: an unreadable roster was treated as an ambiguous "
-            "address, so the un-splice declined a config it used to fix")
+            "address, so the un-splice declined a config it must fix")
 
     def test_the_address_gate_ignores_case(self):
         """The gate is deliberately looser than the guard beneath it.
@@ -10656,10 +10656,10 @@ class TestAnUnreadableConfigIsNotACleanOne:
     stranded user gets. A config that cannot be read still has its env block,
     and "I could not open it" rendering as "it is clean" sends them away.
 
-    THIS PINS THE CONTRACT ITSELF. Restore the
-    old `{}`-on-unreadable body under an autouse fixture and the rest of the
-    suite comes back identical. This branch is
-    the whole reason the return type moved from `{}` to None.
+    THIS PINS THE CONTRACT ITSELF: an
+    unreadable config reads as None, never as the
+    `{}` that a config with no env block gives, and
+    that difference is why the return type is not plain `dict`.
     """
 
     @staticmethod
@@ -10709,14 +10709,14 @@ class TestAnUnreadableConfigIsNotACleanOne:
 
 
 class TestTheLaunchCarriesTheOwnerFieldToThePackage:
-    """THE CARRY ITSELF HAD NO WITNESS, which is the defect it was written to
-    fix arriving in the fix.
+    """THE CARRY ITSELF NEEDS A WITNESS: a
+    fake whose `heal` takes the identity.
 
-    Every fake impl in this file declares `heal(self, backup_dir)`, so the
-    signature probe answered False for all of them and the `identity=` call --
-    the only new production line -- was never executed by any test. A typo in
-    the keyword, a wrong argument, or deleting the carry outright all shipped
-    green.
+    A fake impl that declares `heal(self, backup_dir)` makes the
+    signature probe answer False, so the `identity=` call
+    is never executed through it: a typo in
+    the keyword, a wrong argument, or deleting the carry outright all pass
+    such a fake.
 
     Both shapes are driven here because the probe has two jobs: hand the
     identity to a package that takes it, and stay positional for one that does
@@ -11449,9 +11449,9 @@ class TestTheSwingIsNotADriftEvent:
 class TestTheSeamIsSubstitutableForAnUpstreamStub:
     """The call site must not know which body it got.
 
-    Upstream carries a stub that always returns False (nothing else writes the
-    field there, so a change IS a login and the refusal is correct). This
-    branch overlays the real one. For that to be a safe substitution the
+    A stub that always returns False fits a tree where nothing but a login
+    writes the field (a change IS a login and the refusal is correct);
+    `claude_swap.pin` holds the real one. For that to be a safe substitution the
     signature has to be positional and BOTH samples have to tolerate `None` --
     `_get_current_identity_triple` returns None when the config is missing,
     unreadable, or carries no email, so the guard can hand this a None on
@@ -12102,7 +12102,7 @@ class TestAddAccountRefusesASplicedIdentity:
             sw.add_account()
 
     def test_the_refusal_covers_the_refresh_in_place_path_too(self):
-        """The path the old placement missed. `_account_exists` is the FIRST
+        """The in-place path. `_account_exists` is the FIRST
         thing on it, so a build whose guard sits at the `oauthAccount` read
         raises the sentinel here instead of refusing."""
         import pytest
@@ -12301,12 +12301,12 @@ class TestAddAccountUnderAWitnessGapRegistersTheLogin:
     roster's active slot is still 2 and the pin record is unreadable (the
     ~2.5 min mint window, or the persistent clear-ordering state).
 
-    `_config_names_the_pin` used to ask only the record, so a witness gap
-    (record silent, wiring still present) left `add_account`'s first guard
-    unfired; `current_email`/`current_org_uuid` stayed the config's own
+    A `_config_names_the_pin` that asks only the record leaves, on a witness
+    gap (record silent, wiring still present), `add_account`'s first guard
+    unfired; `current_email`/`current_org_uuid` stay the config's own
     (honest) values and `_live_login_identity()` -- which DOES treat a gap
-    as a splice -- resolved through the recorded slot instead, so the second
-    guard compared the honest login against a different account and refused
+    as a splice -- resolves through the recorded slot instead, so the second
+    guard compares the honest login against a different account and refuses
     with the "pin is rewriting" message: a message that blames the pin for
     a plain `/login` it never touched.
     """
@@ -12616,8 +12616,8 @@ class TestRemovingThePinnedAccountClearsThePin:
     ):
         """A machine with no RECORD has nothing to clear, extra or not.
 
-        This used to gate on `is_available()`, which turned the whole fix off
-        on the one machine where a leftover record has nothing else to remove
+        The gate is the record, not `is_available()`. Without the package
+        a leftover record has nothing else to remove
         it: `_pinned_email_now` reads cswap's OWN settings.json, and
         `clear_pin` swallows the package failure and clears that file itself
         ("this command must work when the pin does not"). So the record, not
@@ -12709,7 +12709,7 @@ class TestTheDegradedCauseOutranksThePinOne:
     pin now gone as well.
 
     `_refuse_degraded_capture` already owns the sentence that names the real
-    cause. This branch always raises, so asking it first costs no second read
+    cause. This path always raises, so asking it first costs no second read
     of anything.
     """
 
@@ -13417,7 +13417,7 @@ class TestAPinKeepsItsIdsOutOfSlotBackups:
         assert self._ids(sw._read_account_credentials("11", "b@example.com")) == {}, (
             "DEFECT: the pin's stamped ids went into another account's backup")
         assert sw._read_account_credentials("1", "test@example.com") == slot1
-        # The live credential's ids are #199's to keep, not asserted here.
+        # The live credential's ids are not asserted here.
         assert json.loads(mock_claude_config.read_text())["oauthAccount"][
             "accountUuid"] == "test-uuid-1234"
 

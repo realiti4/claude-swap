@@ -29,9 +29,9 @@ classifiers = [
 
 [project.optional-dependencies]
 menubar = ["rumps>=0.4.0"]
-# A CORRECTNESS FLOOR, not a freshness one: below it, this branch's
+# A CORRECTNESS FLOOR, not a freshness one: below it, the
 # `apply_pin(identity=...)` is a TypeError at the call rather than a degraded
-# feature. Raise it for each API this branch requires OUTRIGHT, and name the
+# feature. Raise it for each API claude-swap requires OUTRIGHT, and name the
 # error the old version actually raises. `heal(identity=...)` is deliberately
 # NOT covered -- the caller probes the installed signature and falls back to
 # the positional form -- so do not raise the floor for it and do not delete

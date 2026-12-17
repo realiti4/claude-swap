@@ -101,7 +101,7 @@ def _post_call_sites(path: Path) -> list[tuple[str | None, int, bool]]:
 #   caller passes that pair today (`switcher.py`'s sole `is_active=False`
 #   caller passes `refresh_via=self.consume_backup_grant`, which routes
 #   through the guarded chokepoint instead). Genuinely unreachable residue,
-#   named rather than chased. (#644 removed the pre-fetch call.)
+#   named rather than chased.
 #
 #   switcher.py::_consume_backup_grant_locked — the consume gate's own POST.
 #   Guarded: `condemned=` checks this slot's `_probe_verdicts` for the exact
