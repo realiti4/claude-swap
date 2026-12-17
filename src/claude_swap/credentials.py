@@ -1699,7 +1699,7 @@ class CredentialStore:
         # ran. Never clobber something that landed with an equally-or-more
         # current generation than what the sweep found.
         #
-        # C1: a `failed` list is required here — without one, a transient
+        # A `failed` list is required here: without one, a transient
         # read denial (a locked Keychain) comes back indistinguishable from
         # "nothing there" and this write proceeds anyway, clobbering the
         # fresh material this re-read exists to protect.

@@ -11750,9 +11750,9 @@ class TestStashAndRetentionStore:
         self, temp_home,
     ):
         """CRITICAL: the re-read of ``account_num`` right before the mirror
-        write passes NO ``failed`` list, so "could not read" (a transient
+        write needs a ``failed`` list: without one, "could not read" (a transient
         Keychain denial) is indistinguishable from "genuinely absent" —
-        exactly the C1 class this file already fixed for a plain read, now
+        exactly the denied-read-as-absent class guarded for a plain read, here
         guarding a WRITE. A fresh login that lands mid-sweep and is then
         masked by one denied re-read must still survive.
         """
@@ -11860,12 +11860,12 @@ class TestStashAndRetentionStore:
         )
 
     def test_renumber_fallback_survives_a_malformed_roster_shape(self, temp_home):
-        """minor, same class as C1: ``_get_sequence_data`` (``_read_json``)
+        """Reading the roster (``_get_sequence_data``, ``_read_json``)
         validates only that the top-level payload is a dict — ``"accounts"``
         being a list, or an account entry being a bare string instead of a
         dict, is valid JSON that still isn't the shape this fallback
-        assumes. ``.items()``/``.get()`` on the wrong shape raised
-        ``AttributeError`` out of a read path exactly like the
+        assumes. ``.items()``/``.get()`` on the wrong shape must not raise
+        ``AttributeError`` out of a read path, exactly like the
         ``ConfigError`` case above.
         """
         switcher = self._switcher(temp_home)
@@ -11885,8 +11885,8 @@ class TestStashAndRetentionStore:
     def test_renumber_fallback_never_raises_on_a_non_digit_roster_key(
         self, temp_home,
     ):
-        """minor, same class as C1: the bound computation's `int(account_num)`
-        was unguarded even though the roster comprehension six lines below
+        """The bound computation's `int(account_num)`
+        needs a guard, just as the comprehension inside that computation
         guards its own `int(n)` with `isdigit()`. A non-digit roster key
         must not raise out of a read path."""
         switcher = self._switcher(temp_home)
