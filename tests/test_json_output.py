@@ -1000,3 +1000,29 @@ class TestStatusJsonLoginExpiry:
 
         assert active.get("loginExpiresAt") == oauth.login_expires_at_iso(creds)
         assert ("loginExpiresAt" in active) is (days is not None)
+
+    @pytest.mark.parametrize("stamp", [10**20, 10**400])
+    def test_a_stamp_no_date_can_hold_reads_as_unknown(
+        self, temp_home: Path, mock_claude_config: Path,
+        sample_sequence_data: dict, stamp,
+    ):
+        sample_sequence_data["accounts"]["1"]["email"] = "test@example.com"
+        creds = json.dumps({"claudeAiOauth": {
+            "accessToken": "sk-active", "refreshTokenExpiresAt": stamp,
+        }})
+
+        switcher = ClaudeAccountSwitcher()
+        switcher._setup_directories()
+        switcher._write_json(switcher.sequence_file, sample_sequence_data)
+        for num, info in sample_sequence_data["accounts"].items():
+            switcher._write_account_credentials(num, info["email"], creds)
+            switcher._write_account_config(num, info["email"], "{}")
+        with patch.object(switcher, "_read_active_credentials",
+                          return_value=ActiveCredentials(creds, False)), \
+             patch("claude_swap.oauth.try_fetch_usage_for_account",
+                   return_value=oauth.UsageOutcome(None)):
+            active = switcher.status(json_output=True)["active"]
+
+        assert "loginExpiresAt" not in active
+        assert oauth.login_expires_at_epoch(creds) is None
+        assert "1" in switcher.switchable_account_numbers()
