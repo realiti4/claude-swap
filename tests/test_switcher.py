@@ -18243,15 +18243,15 @@ class TestTheLiveCredentialIsReadThroughTheStore:
     def test_a_rotated_pair_of_the_same_lineage_is_still_this_slot(
         self, temp_home: Path, monkeypatch
     ):
-        """Claude Code's refresh rotates BOTH tokens. A comparison on the
-        tokens alone answers False for the rotated pair, so
-        `_live_login_identity` falls back to the config identity: the pin's
-        splice, slot 1. Every reader then believes the login moved to the
-        pinned account, the resync refuses to save the rotation into its
-        slot, the collector POSTs the slot's stale refresh token and the
-        endpoint answers invalid_grant for a lineage that is alive in the
-        live store. The refresh-token lifetime is the
-        stamp a rotation keeps."""
+        """Claude Code's refresh rotates BOTH
+        tokens, so neither stored token matches
+        the rotated pair.
+        `refreshTokenExpiresAt` is the stamp a
+        rotation keeps, to within
+        `_LINEAGE_STAMP_JITTER_MS`, so the
+        answer is still True. A False here would
+        send `_live_login_identity` to the
+        oracle for a login that never moved."""
         s = self._switcher(temp_home)
         live = json.dumps({"claudeAiOauth": {
             "refreshToken": "rt-2", "accessToken": "at-2",

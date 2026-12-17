@@ -923,8 +923,8 @@ class TestDashboard:
             assert "7d" not in mini_part
 
     async def test_menu_is_default_navigation_and_nests(self, tmp_path, monkeypatch):
-        # SAY WHICH WORLD THIS IS, rather than inherit it. An expected
-        # list without this pin is decided by what
+        # SAY WHICH WORLD THIS IS, rather than inherit it. An expected list
+        # that does not fix `is_available` is decided by what
         # happens to be on sys.path: the dev group carries
         # `claude-swap[pin]`, so the peer contract
         # can be tested, and the navigation behaviour

@@ -29,7 +29,7 @@ classifiers = [
 
 [project.optional-dependencies]
 menubar = ["rumps>=0.4.0"]
-# A CORRECTNESS FLOOR, not a freshness one: below it, the
+# A CORRECTNESS FLOOR, not a freshness one: below it,
 # `apply_pin(identity=...)` is a TypeError at the call rather than a degraded
 # feature. Raise it for each API claude-swap requires OUTRIGHT, and name the
 # error the old version actually raises. `heal(identity=...)` is deliberately

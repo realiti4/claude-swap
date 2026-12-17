@@ -481,13 +481,13 @@ class DashboardScreen(Screen):
             # of failure as a raising apply_pin, one menu level up. Selecting
             # a row that says nothing should do nothing.
             #
-            # THE FIRST FIX WAS `elif action_id in actions`, which silences
-            # every unknown id rather than the one that is meant to be inert:
-            # rename a key in `_root_entries` and the row goes permanently
-            # dead with no exception, no notify and nothing in any log. That
-            # is a special case repaired by widening shared infrastructure,
-            # and the KeyError it removed is the only thing that would have
-            # surfaced the typo.
+            # NOT `elif action_id in actions`: that
+            # silences every unknown id rather than the
+            # one meant to be inert. Rename a key in
+            # `_root_entries` and the row goes dead with
+            # no exception, no notify and nothing in any
+            # log. The KeyError below is what surfaces the
+            # typo.
             pass
         else:
             actions[action_id]()

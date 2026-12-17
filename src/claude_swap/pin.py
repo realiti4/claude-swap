@@ -731,8 +731,8 @@ def _read_ledger(config_path) -> dict:
     between the two.
 
     What still differs, and must, is ``{_WIRE_MARK: []}``: that is `--clear`'s
-    receipt, it answers FOR THE SIDECAR, and it carries what that clear
-    displaced. Absence carries nothing.
+    receipt, and it answers FOR THE SIDECAR: a config with no marker of its own
+    reads as not wired. Absence answers nothing.
     """
     # RESOLVING THE PATH IS ITSELF A RAISING CALL — `_ledger_path` goes through
     # `get_backup_root()`, which raises with no HOME. A receipt whose PATH
@@ -823,10 +823,10 @@ def _log_unresolvable(get, exc: BaseException, level: int = logging.DEBUG) -> No
     _logger.log(level, "%s could not be resolved: %s", get.__name__, exc, stacklevel=3)
 
 
-# THE ABSENCE MESSAGE STAYS HERE. It tells a user how to install the package,
-# so it is the one thing that must read correctly when the package is missing —
-# the same contract as `clear_wiring` and `wire_launch_env`. I moved it with
-# the wiring closure and two guards caught it by name.
+# THE ABSENCE MESSAGE STAYS HERE. It tells a user how to install the
+# package, so it is the one thing that must read correctly when the
+# package is missing —
+# the same contract as `clear_wiring` and `wire_launch_env`.
 
 
 def _install_hint() -> str:
@@ -987,11 +987,11 @@ def _live_impl() -> ModuleType | None:
     directory by mtime, so an install landing inside the same mtime tick stays
     invisible without it.
 
-    NOT MEMOISED, deliberately. A 1.0s TTL lived here and made the case it was
-    meant to protect worse: an install landing inside the window stayed
-    invisible until it expired. Measured, an uncached call is 185us against a
-    3000ms poll interval. Cache it when a measurement shows a tick that
-    matters, not because the shape looks expensive.
+    NOT MEMOISED, deliberately. Under a TTL an install landing inside
+    the window stays invisible until it expires. Measured, an uncached
+    call is 185us against a 3000ms poll interval. Cache it when a
+    measurement shows a tick that matters, not because the shape looks
+    expensive.
     """
     import importlib
 
@@ -2034,19 +2034,19 @@ def _wired_port_is_serving(_switcher, connect_timeout: float = 2.0) -> bool:
 def _nothing_to_heal(switcher) -> tuple[bool, str]:
     """The healthy verdict — unless a wired config cannot be read at all.
 
-    THREE EXITS SAID "Nothing to heal" AND ONLY ONE OF THEM ASKED. A config
+    EVERY "Nothing to heal" EXIT OF `heal` RETURNS THROUGH HERE. A config
     carrying the marker with no readable `CSWAP_PIN_PORT` is deliberately not
     condemned (see `_dead_wired_configs`' second guard: "I cannot tell" is not
     "it is dead"), but declining to ACT is not a reason to report the
     all-clear, and `cswap pin --heal` is where this module's own messages send
     a stranded user.
 
-    PER CONFIG, NOT MACHINE-WIDE. The first version asked
-    `_wiring_present(...) and not _wired_ports()` — both "does ANY config" —
-    so a default config on a LIVE port hid a session config whose own port was
-    hand-edited. It also sat at only the LAST of the three exits, and the
-    serving branches above return first in exactly that scenario, so the check
-    could not run where it was needed.
+    PER CONFIG, NOT MACHINE-WIDE.
+    `_wiring_present(...) and not _wired_ports()`
+    asks "does ANY config" twice, so a
+    default config on a LIVE port would hide
+    a session config whose own port is
+    hand-edited.
 
     AND IT NAMES THE FILE. "somewhere a config is unreadable" sends the user
     to grep two paths; `purge` learned that the expensive way.

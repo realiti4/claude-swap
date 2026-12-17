@@ -161,13 +161,13 @@ class TestThePinTuiSurface:
         on_list_view_selected and took the app down: the same class as a
         raising apply_pin, one menu level up.
 
-        AND ONLY THAT ROW IS INERT. The fix for the case above was
-        `elif action_id in actions`, which silences every unknown id. Rename a
-        key in `_root_entries`, or typo a new one, and the menu row goes
-        permanently dead with no exception, no notify and nothing in any log.
-        That is a special case repaired by widening shared infrastructure, and
-        the KeyError it removed is the only thing that surfaces the typo. An id
-        that is SUPPOSED to resolve must still be loud when it does not.
+        AND ONLY THAT ROW IS INERT. A guard of
+        `elif action_id in actions` would silence every
+        unknown id: rename a key in `_root_entries`, or
+        typo a new one, and the menu row goes permanently
+        dead with nothing in any log. An id that is
+        SUPPOSED to resolve must still be loud when it does
+        not.
         """
         from claude_swap import pin
 
@@ -554,17 +554,17 @@ class TestTheSwitchScreenBadgeIsResolvedOncePerSnapshot:
     async def test_the_dashboard_panel_does_not_re_ask_the_pin_per_frame(
         self, tmp_path, monkeypatch
     ):
-        """THE SIBLING WIDGET, and it kept the pattern the card just lost.
-
-        `AccountsPanel.render` resolved `pin.pinned_email` itself. It is one
-        call per repaint rather than N, so the arithmetic is milder — but the
-        argument in `AccountCard`'s docstring is about WHEN `render()` fires,
-        not how many widgets fire it: resize and reflow, not the 3s poll.
-
-        The panel already watches `snapshot`, so the answer had a place to
-        live and simply was not put there. Fixing the card and leaving the
-        panel would also leave two patterns for one question in one file,
-        which is how the `clear_wiring` call sites drifted.
+        """THE SIBLING WIDGET, under the
+        same rule as the card. It is one
+        widget rather than N, but the
+        argument in `AccountCard`'s
+        docstring is about WHEN `render()`
+        fires: resize and reflow, not the
+        3s poll. The panel watches
+        `snapshot`, so
+        `_resolve_and_refresh` asks once
+        per snapshot and `render()` reads
+        the stored answer.
         """
         from claude_swap.tui import dashboard as _dash
         from claude_swap.tui.widgets import AccountsPanel
@@ -1017,11 +1017,11 @@ class TestEveryBadgeSiteAsksTheSameQuestion:
         and rendered, but never indexed and never compared to anything but a
         constant. `is not None` stays legal; `== acc.email` does not.
 
-        The previous cut also carried an `inside_predicate` escape that walked
-        INTO the comparison looking for `account_is_pinned` -- the sanctioned
-        form is a call whose ARGUMENT is the address, with no comparison in it
-        at all, so the branch could never be taken by correct code. A condition
-        that cannot fire is not an exemption, it is a dead operand.
+        No exemption is needed for
+        `account_is_pinned`: the sanctioned form is a
+        call whose ARGUMENT is the address, with no
+        comparison in it, so correct code never
+        reaches this rule.
         """
         import ast
         from pathlib import Path

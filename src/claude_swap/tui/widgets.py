@@ -583,9 +583,9 @@ class AccountCard(Static):
     package resolutions per frame (measured 450us each with the extra absent,
     the majority case). Steady state that is 0.15% of a 3s tick and would not
     be worth a line, but a held arrow key repaints at key-repeat rate and the
-    same work becomes ~13% of a core. The panel beside this already resolves
-    it once per render and passes it down; this is the same fact, resolved
-    once per SNAPSHOT one frame further up.
+    same work becomes ~13% of a core. The panel beside this resolves it
+    once per snapshot too, and passes it down; this is the same fact,
+    resolved once per SNAPSHOT one frame further up.
     """
 
     def __init__(

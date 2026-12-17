@@ -248,7 +248,7 @@ class TestAttributionGuardRefusesUnattributedCrossIdentityWrite:
         assert seen_during_check == [True], (
             "the guard's own verification read must be marked "
             "_in_attribution_read=True for the duration of the read, so a "
-            "merge partner's converge write can suppress itself for it"
+            "reader with a converge write can suppress itself for it"
         )
         assert getattr(store, "_in_attribution_read", False) is False, (
             "the mark must not outlive the read it was taken for"
@@ -534,9 +534,9 @@ class TestWriteSiteRosterIsReviewed:
 
         admissible = [EXPECTED_WRITE_SITE_ROSTER]
         # CROSS_PR_WRITE_SITES is admissible only where the suppression it
-        # names (CredentialStore._in_attribution_read) actually exists — on
-        # a class without that flag has no site of that kind, and
-        # widening the roster unconditionally would admit it anyway.
+        # names (CredentialStore._in_attribution_read) actually exists: a class
+        # without that flag has no site of that kind, and widening the roster
+        # unconditionally would admit it anyway.
         if hasattr(CredentialStore, "_in_attribution_read"):
             merged = dict(
                 Counter(EXPECTED_WRITE_SITE_ROSTER)
