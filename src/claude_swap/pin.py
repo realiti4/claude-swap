@@ -1864,7 +1864,7 @@ def clear_pin(switcher, everywhere: bool = False) -> tuple[bool, str]:
         # record-live + wiring-gone: the next `--clear` re-triggers this same
         # fallback and the record drops once `survivors` reads empty (below).
         # Dropping the record here instead risks record-gone + wiring-live,
-        # which nothing here re-converges automatically, so that state can
+        # which nothing here re-converges automatically, and that state can
         # stand for hours. So the record moves
         # below, after `clear_wiring` returns and the env keys are confirmed
         # gone, not here.

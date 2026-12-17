@@ -1828,8 +1828,8 @@ class TestTheLaunchPathIsWired:
 
     wire_launch_env existed with zero production callers — session.py never
     mentioned the pin — so `cswap run 2` launched unpinned while `cswap pin`
-    reported success. With no caller it reads as dead code;
-    it is a missing call, not spare code.
+    reported success. With no caller it read as dead code;
+    it was a missing call, not spare code.
     """
 
     def _manager(self, temp_home):
@@ -5780,12 +5780,12 @@ class TestHealNeverTearsDownAServingPin:
     def test_every_clear_wiring_call_site_narrows_to_the_dead_set(self):
         """THE GUARD FOR THE MISS ITSELF, not for a fourth call site.
 
-        This defect has THREE call sites to close, and a fix aimed at one of
-        them, `heal`, is the easy one to stop at. A
-        `grep` for `clear_wiring(` also finds `run(ensure=True)`; a `grep` for
-        `_wiring_is_stale(` finds a third, `wire_launch_env`, which the first
-        grep misses because it does not spell the call the same way. Two
-        greps, two more sites, both exposed to the identical defect on the LAUNCH
+        This defect had THREE call sites, and the first fix reached one of
+        them, `heal`, the easy one to stop at. A
+        `grep` for `clear_wiring(` then found `run(ensure=True)`; a `grep` for
+        `_wiring_is_stale(` found a third, `wire_launch_env`, which the first
+        grep had missed because it did not spell the call the same way. Two
+        greps, two more sites, both with the identical defect on the LAUNCH
         path.
 
         Writing a third near-identical behavioural test would guard the site
@@ -7038,8 +7038,8 @@ class TestTheDeadPortCanBeInTheOtherConfig:
         heal()                (False, 'Nothing to heal')
         ~/.claude.json after  DEAD PORT SURVIVES
 
-    With no per-config read narrowed to
-    one file, True / (True, 'Removed a cloud pin wiring…') / {} is the result for
+    Before that per-config read was narrowed to one file, the result was
+    True / (True, 'Removed a cloud pin wiring…') / {} for
     the same scenario.
     """
 
@@ -7139,8 +7139,8 @@ class TestTheGuardIsPerConfigNotPerMachine:
     `_wiring_is_stale` directly instead, which is what actually matters in
     production and does not need the deleted helper to pin its behaviour.
 
-    `_wiring_is_stale`'s own short-circuit is deliberately
-    per-MACHINE: `_wiring_is_stale` gates a
+    `_wiring_is_stale`'s own short-circuit was deliberately made
+    per-MACHINE: `_wiring_is_stale` gated a
     whole-machine `clear_wiring`, and bailing out on "MY config has no port"
     would leave a dead port sitting in the OTHER config permanently unreachable:
     see `TestTheDeadPortCanBeInTheOtherConfig`. The test below must not assert
@@ -7151,7 +7151,7 @@ class TestTheGuardIsPerConfigNotPerMachine:
 
     def _wired_no_port(self, tmp_path, name):
         """A config carrying the marker with no CSWAP_PIN_PORT — the shape
-        the single-config fixture uses, here on ONE of two configs, not the
+        a portless session config takes, here on ONE of two configs, not the
         only one.
 
         The marker list must be NON-EMPTY: `_wire_mark_of` returns None for
@@ -7808,8 +7808,8 @@ class TestEveryCallSiteRecordsAnUnresolvableGetter:
     # move some sites and leave others
     # still, and `funcName` is immune to all
     # of it, for the `stacklevel=2` reason already given above. The
-    # `two of them` in the two copies that point back here is that
-    # narrower set: the three linenos the UNREMOVABLE shape
+    # `two of them` in the two copies that point back here is the two
+    # getter sites among the three linenos the UNREMOVABLE shape
     # reaches.
     #
     # `_wiring_present`'s ABSENCE from the UNREMOVABLE funcName set is not
@@ -12848,7 +12848,7 @@ class TestThePinStateVerb:
         assert capsys.readouterr().out.strip() == "OK"
 
     def test_the_daemon_half_decides_ok_or_not_ok(self, tmp_path, monkeypatch, capsys):
-        """`no / yes / ok` is row 1. `no / yes /
+        """`no / yes / ok` is the OK row. `no / yes /
         bad` is row 2b, the token half fails: the same word as row 2a from a
         different probe, which is why both must be driven."""
         from claude_swap import pin
