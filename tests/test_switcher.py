@@ -5227,7 +5227,7 @@ class TestRecoveryNeverWritesAnotherSlotLive:
 
     def test_a_recorded_active_slot_of_none_permits_the_write(self):
         """No roster active slot at all (a fresh machine) is absence of
-        evidence, never a refusal -- the pre-fix behavior for this case."""
+        evidence, never a refusal."""
         switcher = ClaudeAccountSwitcher()
         with patch.object(
             switcher, "_get_sequence_data", return_value={"activeAccountNumber": None},
@@ -8700,7 +8700,7 @@ class TestMacosKeychainFallback:
         """The switcher's backend-only forwarders (used by the macOS-
         keyring-to-security migration and by tests to seed a backend
         directly) must not let a caller bypass the attribution guard —
-        each used to be a straight pass-through to the store's raw backend
+        each runs the guard before the store's raw backend
         writer."""
         s = self._macos_switcher()
         s._kc_write_backup("1", "a@example.com", "gen-1")
@@ -10524,10 +10524,10 @@ class TestProvenanceGuard:
         self, temp_home, mock_claude_config, sample_sequence_data,
     ):
         """Offline / endpoint failure means the identity oracle is silent.
-        No longer fail-open: an unresolvable divergence is preserved as
-        unclaimed and never backed into the outgoing slot (incident: a
-        foreign refresh token consumed under the wrong slot forced a
-        re-login)."""
+        Fail-closed: an unresolvable divergence is preserved as
+        unclaimed and never backed into the outgoing slot, since the
+        bytes can be another slot's refresh
+        token."""
         switcher, creds_store, configs_store = self._setup_two_accounts(
             temp_home, sample_sequence_data,
         )
@@ -10763,7 +10763,7 @@ class TestProvenanceGuard:
                 p.stop()
         assert creds_store[("1", "test@example.com")] == self._A1_BACKUP
         assert creds_store[("2", "account2@example.com")] == a2_backup
-        # No orphan key either: the arm no longer writes a slot at all, so
+        # No orphan key either: the arm writes no slot at all, so
         # there is nothing under the identity file's claimed email for
         # slot 2 to have landed on.
         assert ("2", "test@example.com") not in creds_store

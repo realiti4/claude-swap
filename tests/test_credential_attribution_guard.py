@@ -13,9 +13,9 @@ main chokepoint (``CredentialStore._write_account_credentials``, reached by
 every caller directly or via the switcher's own ``_write_account_credentials``
 wrapper) and by the two backend-only forwarders the switcher exposes for the
 macOS-keyring-to-security migration's Keychain-only write
-(``switcher.py``'s ``_kc_write_backup``/``_write_backup_enc`` — these used to
-be a straight, unguarded pass-through to the store's raw backend writers,
-which is exactly how ``migrations.py`` reached the Keychain unattributed).
+(``switcher.py``'s ``_kc_write_backup``/``_write_backup_enc`` — these run
+the guard before the store's raw backend writers, and ``migrations.py``
+reaches the Keychain through them with ``attributed=True``).
 Either path refuses to replace a *populated* slot's stored backup with a
 different OAuth lineage (a differing ``oauth.credential_fingerprint``, or a
 backup that could not be read at all — "unreadable" refuses like a mismatch,
@@ -171,11 +171,11 @@ class TestAttributionGuardRefusesUnattributedCrossIdentityWrite:
     ):
         """UNREADABLE must refuse like a mismatch, not permit like absent.
 
-        The plain read the guard used to call returns ``""`` for a populated
+        The plain read returns ``""`` for a populated
         slot it merely could not read (permission denied, EIO) exactly as it
         does for a genuinely empty slot — so on any host where a process
         cannot read its own Keychain (ssh/launchd on macOS)
-        the guard was silently off for every such write, precisely where
+        a guard that trusts it is silently off for every such write, precisely where
         the incident it exists for lives."""
         store = CredentialStore(_Host(tmp_path))
         store._write_account_credentials("1", "test@example.com", ACCOUNT_1_BACKUP)
@@ -195,14 +195,14 @@ class TestAttributionGuardRefusesUnattributedCrossIdentityWrite:
         """A renumber-fallback read that mirrors a same-email backup found
         under another slot number back under the slot it was asked for is a
         write of its own, reachable from inside a verification read. The
-        guard's own read now goes through ``_read_account_credentials_direct``,
+        guard's own read goes through ``_read_account_credentials_direct``,
         which stays a leaf read and never reaches such a mirror-write, so
         the mark below is defense in depth against a future caller that
         reaches this guard's read transitively.
 
         ``CredentialStore._in_attribution_read`` is ``False`` unless a
-        caller marks a read as verification-only. Nothing on this branch
-        reads the flag today -- this spies on it directly, the only way to
+        caller marks a read as verification-only. Nothing in this package
+        acts on the flag -- this spies on it directly, the only way to
         pin the contract from this side alone.
         """
         store = CredentialStore(_Host(tmp_path))
@@ -236,7 +236,7 @@ class TestAttributionGuardRefusesUnattributedCrossIdentityWrite:
         assert seen_during_check == [True], (
             "the guard's own verification read must be marked "
             "_in_attribution_read=True for the duration of the read, so a "
-            "merge partner's converge write can suppress itself for it"
+            "reader with a converge write can suppress itself for it"
         )
         assert getattr(store, "_in_attribution_read", False) is False, (
             "the mark must not outlive the read it was taken for"
@@ -244,11 +244,11 @@ class TestAttributionGuardRefusesUnattributedCrossIdentityWrite:
 
     def test_the_marks_restore_does_not_clobber_an_outer_holder(self, tmp_path):
         """The mark's ``finally`` must restore whatever it found, not a
-        literal ``False``. Not live with the single setter this branch ships
-        today, but the moment a second one nests (a merge partner's own read
-        setting the same flag around a call that reaches this guard again)
-        the inner ``finally`` unmarks the OUTER holder early, and the
-        converge write it exists to suppress fires for the rest of the outer
+        literal ``False``. The guard is the one setter in this package, but when
+        a second one nests (a reader setting the same flag around a call that
+        reaches this guard again) an inner ``finally`` that writes ``False``
+        unmarks the OUTER holder early, and the converge write the flag
+        suppresses fires for the rest of the outer
         read."""
         store = CredentialStore(_Host(tmp_path))
         store._write_account_credentials("1", "test@example.com", ACCOUNT_1_BACKUP)
@@ -279,9 +279,9 @@ class TestAttributionGuardReadsOnlyThisSlotsOwnKey:
         wrongly raises "Refusing cross-identity write" against the contract
         that an empty slot is always allowed.
 
-        No such sweep ships on this branch, so it is simulated here by
+        No such sweep is in this package, so it is simulated here by
         monkeypatching the wrapper (``_read_account_credentials``) to answer
-        as it would: nothing under slot 3's own key, but a leftover under a
+        as one does: nothing under slot 3's own key, but a leftover under a
         different slot for this email.
         """
         store = CredentialStore(_Host(tmp_path))

@@ -1662,7 +1662,7 @@ class CredentialStore:
         ``_write_account_credentials``'s docstring for what the guard means.
 
         Reads with ``_read_account_credentials_direct`` — this slot's own
-        key, never a merge partner's renumber-fallback sweep for the same
+        key, never a renumber-fallback sweep for the same
         email under a DIFFERENT slot number, which would make a genuinely
         empty destination slot look populated by a same-email leftover
         parked elsewhere. The unreadable-vs-absent distinction is kept via
@@ -1675,12 +1675,12 @@ class CredentialStore:
         Unreadable is "cannot verify", which refuses like a
         mismatch, not "empty", which would permit like an absent slot.
 
-        Marks ``self._in_attribution_read`` around the read. Nothing on this
-        branch alone defines or reads that attribute, so the mark is inert
-        here — it exists for a merge partner whose own read (reached
-        transitively through this one) would otherwise write back into the
-        slot this guard's caller is already writing, re-entering this write
-        path from inside the read that verifies it.
+        Marks ``self._in_attribution_read`` around the read, as a signal to
+        a nested read that it is for verification only. Nothing in this
+        package acts on the attribute: the guard sets it and restores the
+        value it found, so that a read which does act on it can skip a write
+        back into the slot this guard's caller is already writing, from
+        inside the read that verifies it.
         """
         prev_in_attribution_read = getattr(self, "_in_attribution_read", False)
         self._in_attribution_read = True

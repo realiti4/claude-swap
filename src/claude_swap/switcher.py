@@ -9190,11 +9190,11 @@ class ClaudeAccountSwitcher:
           or was only *partially* established: a response missing email or
           organization matching nothing is indistinguishable from schema
           drift. Routed like ``"foreign"``/``"alien"``: preserved in a
-          safety stash, never written into any slot. No longer fail-open
-          (an incident traced a wrong active slot resolving to one slot
-          while the live bytes were another's; the old pre-fix backup here
-          wrote the other slot's refresh token into the wrong slot's
-          backup) — the identity oracle is advisory only in the sense that
+          safety stash, never written into any slot. Fail-closed: the
+          live bytes can be another slot's refresh token, so a mismatch
+          that cannot be attributed is never
+          copied into the outgoing slot's
+          backup — the identity oracle is advisory only in the sense that
           its failure never widens what gets written, only narrows it.
           Returned only when no other slot's stored backup holds the
           lineage either, and the login carries no account ids that
@@ -10081,14 +10081,14 @@ class ClaudeAccountSwitcher:
                         warnings_out.append(msg)
                 elif kind == "unresolved":
                     # Ownership could not be established (offline, endpoint
-                    # failure, malformed response, non-OAuth blob). No
-                    # longer fail-open: an incident traced a wrong active
-                    # slot resolving to one slot while the live bytes were
-                    # another's; the old pre-fix backup here wrote the
-                    # other slot's refresh token into the wrong slot's
-                    # backup, and a background credential consumer later
-                    # consumed that slot's grant under the wrong one,
-                    # forcing a re-login. Same as the sibling foreign/alien
+                    # failure, malformed response, non-OAuth blob). Fail-closed:
+                    # the live bytes can be another slot's refresh token, and a
+                    # refresh grant is single-use at the server, so a background
+                    # credential consumer that spends it from this slot's backup
+                    # can force a re-login. They are therefore not backed into
+                    # the outgoing slot's backup: the identity oracle is
+                    # advisory, and its failure only narrows what gets written.
+                    # Same as the sibling foreign/alien
                     # arms: never into a slot, always preserved.
                     #
                     # `unresolved` means ownership could not be verified (the

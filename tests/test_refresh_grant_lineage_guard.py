@@ -19,9 +19,9 @@ rather than naming it, per the project's own lesson that a hand-named list
 goes blind the day a new caller is added without review: it walks EVERY
 module under ``src/claude_swap`` for every call to
 ``try_refresh_oauth_credentials`` and asserts the derived (file, enclosing
-function, whether it passes ``condemned=``) roster matches exactly what this
-round reviewed. A new call site -- guarded or not -- changes the roster and
-fails the test.
+function, whether it passes ``condemned=``) roster matches
+``EXPECTED_POST_SITE_ROSTER``. A new call site -- guarded or not -- changes
+the roster and fails the test.
 """
 
 from __future__ import annotations
