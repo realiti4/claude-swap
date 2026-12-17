@@ -1085,10 +1085,10 @@ def _failure_backoff_s(
     # The comparison and its numbers are kept as the historical record of
     # what that table showed, not as a description of current behaviour.
     #
-    # The table above is no evidence that this is PRE-EXISTING only:
-    # it is a byte-identical table against a real upstream/main
-    # worktree, and that alone proves nothing about this
-    # PR, because
+    # The table above does not show the blind window is only
+    # PRE-EXISTING. That it matches a real upstream/main worktree byte
+    # for byte proves nothing about this PR either,
+    # because
     # the table above is entirely the non-429 arm, whose cap
     # (TRUST_MAX_AGE_S = 3600) this PR does not touch — of course it is
     # byte-identical to upstream, whose non-429 cap is also 3600. The arm
@@ -1114,7 +1114,7 @@ def _failure_backoff_s(
     # round 6 was written to remove, and on the 429 arm this PR makes it
     # worse than upstream, not merely pre-existing.
     #
-    # DECISION: left open in this PR, not closed, WITH the true 429 numbers
+    # DECISION: left open in this PR, not closed, WITH the 429 numbers
     # above.
     #
     # The fix needs no signature change in `_failure_backoff_s` (which
@@ -1132,8 +1132,8 @@ def _failure_backoff_s(
     #   call-site clamp min(now+wait, fetchedAt+ceiling)  :  park 3600s  blind    0s
     #   _failure_backoff_s signature UNCHANGED             :  4500s still returned
     #
-    # The real reason to keep this open is the one below, not the signature
-    # claim: that call-site clamp is the SAME trim NO TRUST TRIM AGAINST THE
+    # The real reason to keep this open is the one below, not a signature
+    # change: that call-site clamp is the SAME trim NO TRUST TRIM AGAINST THE
     # SERVER'S DEADLINE (a few lines down) spent a full section arguing
     # against removing — it bounds `backoffUntil` against
     # `fetchedAt + ceiling`, exactly the quantity that section calls a no-op-

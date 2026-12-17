@@ -7717,7 +7717,7 @@ class TestAllAboveHeadroomDoesNotFlap:
 
         A trace of the exact moves used to sit here. It has been re-taken three
         times and come back different every time — the walk depends on the
-        release, and the release has changed under every trace quoted here. The
+        release, and the release changed between every two traces. The
         assertion is on SETTLING for the same reason.
 
         So this asserts a BOUND, not zero returns. Zero was a property of the
@@ -10178,14 +10178,14 @@ class TestLiveLock:
     ):
         """Demoting silently is worse than the raise it replaced.
 
-        Swallowing `OSError` from `acquire()` so a read-only
-        backup dir does not replace `cswap auto`'s documented 0/1/2/3 exit
-        with a traceback takes the CONTENTION branch, so a
+        Swallowing `OSError` from `acquire()`, so a read-only
+        backup dir cannot replace `cswap auto`'s documented 0/1/2/3 exit
+        with a traceback, must not take the CONTENTION branch: there a
         writable dir with an unwritable `.auto-live.lock` — a root run, a
-        tight umask — now says another engine holds the lock. There is no
+        tight umask — would say another engine holds the lock. There is no
         other engine, nothing is logged, `_retry_live_promotion` re-raises the
         same errno every tick so it never recovers, and every tick decides to
-        switch and does not. Before the fix this raised loudly.
+        switch and does not. A plain raise would at least be loud.
 
         The demotion is still right; the SENTENCE has to be about what
         happened.
@@ -12029,7 +12029,7 @@ class TestStoppedEngineDoesNotAct:
         the loop falls out the bottom into the diagnosis block at
         :1371-1391, which has no gate of its own.
 
-        Measured before the fix, one candidate, stop landing inside
+        Measured without the gate, one candidate, stop landing inside
         `_freshen_target` with status "transient":
 
             outcome=ERROR reason=None
@@ -12070,7 +12070,7 @@ class TestStoppedEngineDoesNotAct:
         """Second harm: `_quarantine` runs on the LAST candidate's
         status before the loop-top gate ever gets a chance to fire again.
 
-        Measured before the fix, one candidate, stop landing inside
+        Measured without the gate, one candidate, stop landing inside
         `_freshen_target` with status "invalid_grant":
 
             {'2': {'email': 'b@example.com', 'reason': 'invalid_grant', ...}}
@@ -12103,7 +12103,7 @@ class TestStoppedEngineDoesNotAct:
         mutation-covered by anything else in the suite -- deleting it alone
         still leaves every other test passing. Every existing stop test in
         this loop lands the stop INSIDE `_freshen_target` for the LAST
-        candidate (the last-candidate shape), which the OTHER gate at :1336 catches
+        candidate, which the OTHER gate at :1336 catches
         immediately -- :1304 never even gets exercised.
 
         `engine._stop.set()` directly, NOT `engine.stop()`: `stop()` sets
@@ -13203,8 +13203,8 @@ class TestReEnableIsNotBarredByTheNoReturnBar:
     (active_h 7..10, a peer inside a window at most 4 points wide above the
     hysteresis line, no usable resets_at — 8 of 160 swept shapes) and the fix.
     These four shapes sit outside it and released even before that fix; they are
-    kept because measuring only these four shapes would suggest the whole
-    finding is unreproducible.
+    kept because measuring only these four shapes would suggest the band
+    defect is unreproducible.
 
     The premise is real: `disabled-active` departing an unreadable active
     persists ``leftHeadroom: null, leftRecoveryAt: null, leftTrigger:

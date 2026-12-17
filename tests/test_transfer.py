@@ -2210,10 +2210,10 @@ class TestImportClearsDeadTokenQuarantine:
         self, temp_home: Path, mock_claude_config: Path, capsys,
         block_real_keychain,
     ):
-        """The identical collapse is handled for the
-        BACKUP read (`_entry_token_dead`'s unreadable branch now answers
-        `None`, not the raw strike count) but remains in the ACTIVE read one
-        branch earlier. `_slot_token_dead` builds `stored` via
+        """The collapse the BACKUP read already guards against
+        (`_entry_token_dead`'s unreadable branch answers `None`, not the
+        raw strike count) can recur in the ACTIVE read one branch
+        earlier, if `_slot_token_dead` builds `stored` via
         `self._store._read_active_credentials().value or ""` -- `.value`
         discards `keychain_unavailable`/`degraded` entirely, so a locked
         Keychain and a genuinely empty slot produce byte-identical input

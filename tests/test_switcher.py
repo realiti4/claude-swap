@@ -18755,8 +18755,8 @@ class TestEncPermissionDeniedIsUnreadable:
         ``enc_file.exists()`` probe's own ``OSError`` arm (an unsearchable
         ``credentials/`` dir — permissions, an NFS/SMB blip, a mid-unmount)
         swallowed into ``enc_present = False`` without ever touching
-        ``failed``, so it produced the byte-identical ``("", False)`` that arm just
-        fixed for the file itself.
+        ``failed``, so it produced the byte-identical ``("", False)`` that
+        the file-read arm rejects for the file itself.
         """
         s = ClaudeAccountSwitcher()
         s.platform = Platform.LINUX
@@ -20703,7 +20703,7 @@ class TestStrikeUnbindsInCollector:
         self, temp_home: Path, mock_claude_config: Path,
         sample_sequence_data: dict,
     ):
-        """MAJOR-1/2 repro: the auto view's steady state, every 3s, no stop
+        """Repro: the auto view's steady state, every 3s, no stop
         involved.
 
         Measured sequence (`test_probe_C`):
@@ -20803,7 +20803,7 @@ class TestStrikeUnbindsInCollector:
         self, temp_home: Path, mock_claude_config: Path,
         sample_sequence_data: dict,
     ):
-        """Isolates `revoke_claim=False` at the collector's own call site
+        """Isolates `revoke_claim=False` at the collector's own call site.
         Here a live claim
         pre-existing on the row BEFORE the lock-free heal runs must survive
         the heal. Unlike the concurrent-claim repro above, `struckFingerprint`
@@ -20871,7 +20871,7 @@ class TestStrikeUnbindsInCollector:
         self, temp_home: Path, mock_claude_config: Path,
         sample_sequence_data: dict,
     ):
-        """Isolates `expected_fingerprints` at the collector's own call site
+        """Isolates `expected_fingerprints` at the collector's own call site.
         Here a strike
         that changed generation BETWEEN the collector's lock-free `entries()`
         read and its own `clear_dead_token` write must not be silently
@@ -23378,7 +23378,7 @@ class TestActiveSlotStrikeParity:
     ):
         """A strike bound to the backup lineage must quarantine even though
         the LIVE credential's fingerprint differs (the strike/heal/re-POST
-        loop that results)."""
+        loop that would otherwise follow)."""
         from claude_swap.usage_store import FetchRecord as FR
         sample_sequence_data["accounts"]["2"]["email"] = "b@example.com"
         s = ClaudeAccountSwitcher()
@@ -23688,7 +23688,7 @@ class TestActiveSlotStrikeParity:
         we simply can't see right now (guessing
         `True` here condemned a healed slot). `_entry_token_dead` therefore
         returns `None` (cannot determine) for this shape rather than
-        `True`. The property this test pins is the one actually
+        `True`. The property this test pins is the one the fail-closed guard
         needs: unreadable must not silently HEAL (return `False`, the value
         that would let the collector's healed-strike-clear branch erase the
         strike) -- `None` is not `False`, so that never happens. Nothing
@@ -24890,7 +24890,7 @@ class TestUnreadableBackupIsNotAbsent:
         an unreadable backup must HOLD the strike (erasing it zeroes the
         persisted quarantine). Here the same True means "replace this slot's
         credential without --force". So the import's own read has to answer
-        before the delegation, or the strike hold re-opens the import auto-heal on the active path.
+        before the delegation, or holding the strike re-opens an unforced import replace on the active path.
         """
         s = self._macos_switcher(sample_sequence_data, email="b@example.com")
         live = json.dumps({

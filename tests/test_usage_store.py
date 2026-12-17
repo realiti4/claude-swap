@@ -2027,7 +2027,7 @@ class TestHeaderReading:
         # This row's own state is correct either way — the defect
         # was autoswitch.py's own predicate reading this
         # shape as a stuck defer, not this store method, so this need not
-        # (and does not) read differently either way.
+        # (and does not) read differently with or without that predicate.
         store.record({"1": FetchRecord(usage=USAGE)}, IDENT)  # lastAttemptAt = t0
         clock.advance(300.0)  # stale enough to replan, recent enough to matter
         deferred = clock.now + POST_SWITCH_REPLAN_DEFER_S

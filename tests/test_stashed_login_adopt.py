@@ -437,7 +437,7 @@ class TestAdoptStashedLoginForSlot:
         placeholder — so the uuid branch above never runs and the match
         falls to the email-only `elif`. Slot 1 shares the same email under
         its own uuid+org (the email-only arm
-        had no equivalent org check at all)."""
+        would otherwise skip the org check)."""
         sample_sequence_data["accounts"]["1"]["email"] = "owner@example.com"
         sample_sequence_data["accounts"]["1"]["uuid"] = "uuid-owner"
         sample_sequence_data["accounts"]["1"]["organizationUuid"] = "org-A"

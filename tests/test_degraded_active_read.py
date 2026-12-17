@@ -118,7 +118,7 @@ def test_post_fetch_call_site_is_guarded_too(degraded):
         # not CONDEMN", and both answers satisfy it. `False` was the stronger
         # claim, and it was wrong: it is the caller's strike-CLEAR branch, so
         # asserting it here demanded that a degraded read CONFIRM a heal it
-        # never observed — which would pin that defect as correct.
+        # never observed, which pins a false heal as correct.
         # A backup diverging from the struck generation is evidence about the
         # BACKUP; the live bytes went unread, so nothing witnessed the heal.
         assert verdict is None, (
@@ -300,15 +300,15 @@ class TestTheDegradedFlagIsPerPassNotPerObject:
 
 
 class TestADegradedReadNeverCONFIRMSaSlotHEALED:
-    """The guard's docstring says a degraded read "falls
-    through to the same backup-fallback/``None`` machinery already used for an
-    unreadable backup". It does not. ``None`` arises ONLY when the backup is
+    """A degraded read does not simply fall through to the
+    backup-fallback/``None`` machinery already used for an
+    unreadable backup: ``None`` arises ONLY when the backup is
     UNREADABLE; a READABLE but DIVERGENT backup returns hard ``False``.
 
     ``False`` is the caller's strike-CLEAR branch. A strike bound to the LIVE
     generation (``refresh_input = live``) is erased 1 -> 0 and persisted, the
     slot is reservable again once backoff lapses, the dead token is re-POSTed,
-    and the user never sees the re-login prompt. That is the regression
+    and the user never sees the re-login prompt. That is the silent heal of a dead slot
     in the one shape the guard cannot observe.
 
     Three rows at the method, identical except the backup.
@@ -385,7 +385,7 @@ class TestADegradedReadNeverCONFIRMSaSlotHEALED:
 
     def test_a_HEALTHY_read_with_an_ABSENT_backup_still_clears(self):
         """CONTROL for the widening above: this is exactly
-        `test_active_strike_healed_by_absent_backup_not_unreadable`'s shape
+        `test_active_strike_healed_by_absent_backup_not_unreadable`'s shape.
         ``None`` must not reach it."""
         assert self._verdict("", False, degraded=False, stored=NEW) is False
 
