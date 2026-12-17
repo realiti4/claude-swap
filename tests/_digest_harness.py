@@ -207,9 +207,9 @@ def fleet(rng: random.Random, now: float):
                 auth_dead_strikes=2,
             )
         elif roll < 0.55:
-            # m-1: FRESH but just failed once -- `fetched_at` moves only
+            # FRESH but just failed once -- `fetched_at` moves only
             # on success, `backoffUntil`/`consecutiveFailures` only on
-            # failure, the reviewer's own shape. Decision-trusted
+            # failure. Decision-trusted
             # (well inside `STALE_OK_S`) -- deliberately NOT added to
             # `stale_nums`, so the assertions below can tell an
             # authorized exclusion from an over-exclusion: this cell

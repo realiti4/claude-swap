@@ -566,7 +566,7 @@ def _held_in_place(
 class TestFailoverNeverLandsOverTheLine:
     """A failover leaves an active it cannot read, and still never lands on a peer
     at or over its own line: its own switch threshold, else the strategy's bar (97
-    under `dynamic`, whatever window and whatever weekly line). Measured 2026-11-16:
+    under `dynamic`, whatever window and whatever weekly line). The measured case:
     a host egress loss read the active as `usage unknown (network)` for three ticks,
     the first peer to read again sat at 7d 99% with no threshold of its own, and the
     engine moved onto it. The veto is the candidate-selection one."""

@@ -2001,11 +2001,11 @@ class TestStruckFingerprintHygiene:
     unconditionally, and clearing a quarantine drops the fingerprint too."""
 
     def test_legacy_strike_overwrites_stale_fingerprint(self, store):
-        """I3 rewrite: the ORIGINAL version called ``clear_dead_token``
-        between the two strikes, which itself zeroes ``struckFingerprint`` --
-        so the asserted state (``None``) already existed before the second
+        """Calling ``clear_dead_token``
+        between the two strikes would itself zero ``struckFingerprint`` --
+        so the asserted state (``None``) would already exist before the second
         ``record()`` ran, and the assertion could not tell the overwrite
-        under test from that setup step (it passed identically with the
+        under test from that setup step (it would pass identically with the
         overwrite guarded out: ``if rec.struck_fp is not None:``). Reaching
         the asserted state ONLY via the second ``record()`` -- no intervening
         clear -- makes the overwrite the sole mechanism that can produce it.
@@ -2068,7 +2068,7 @@ class TestStruckFingerprintHygiene:
 
 
 class TestStrikeOnlyHeal:
-    """C1/I2: ``clear_dead_token(strike_only=True)`` clears the STRIKE only
+    """``clear_dead_token(strike_only=True)`` clears the STRIKE only
     -- ``authDeadStrikes``/``struckFingerprint`` -- and leaves the server's
     own throttle state (``consecutiveFailures``/``lastError``/
     ``backoffUntil``) untouched. The five credential-refresh callers keep
@@ -2166,8 +2166,8 @@ class TestStrikeOnlyHeal:
 
 
 class TestHealPreservesTrustExtended:
-    """I2: the heal must not itself flip a decision-trusted entry to
-    unknown. Before the C1 fix, a struck entry's ``trust_extended`` rode on
+    """The heal must not itself flip a decision-trusted entry to
+    unknown. Under an unconditional clear, a struck entry's ``trust_extended`` rode on
     ``consecutiveFailures``/``lastError``/``backoffUntil`` -- exactly the
     fields the unconditional clear wiped -- so a stale-but-trusted entry
     flipped to unknown purely from observing a healed fingerprint, which

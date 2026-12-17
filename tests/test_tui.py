@@ -930,8 +930,8 @@ class TestMiniAccountText:
         so an account whose only window is a per-model (e.g. Fable) limit
         below its cap fell all the way through to "usage unknown" — while
         `account_card_text` renders the same `Fable 99%` row from the same
-        `usage_rows` one screen over. Same rendering gap `c209903` closed for
-        spend, left open for scoped.
+        `usage_rows` one screen over. The same rendering need as the spend
+        row's, here for a scoped window.
 
         Staleness rides the same axis as the spend row above: this branch is
         the OTHER place a pct is emitted, and an undimmed reading asserts a
@@ -3324,7 +3324,7 @@ class _ContendedFakeEngine:
     ``_retry_live_promotion`` succeeding once the holder exits: flips
     ``dry_run``/``demoted_from_live`` and emits the same event kind
     (``config-warning``) the real method does, with NO further human action
-    -- exactly what I1 is about.
+    -- exactly what the contended-start tests pin.
     """
 
     instances: list["_ContendedFakeEngine"] = []
@@ -4909,7 +4909,7 @@ class TestUnswitchableRowsAreListed:
     def test_the_panel_admits_a_headroom_candidate_with_hours_to_reset_under_dynamic(
         self,
     ):
-        """The owner's live case, 2026-09-19 (#321): account 4 at 7d 95%
+        """The owner's live case (#321): account 4 at 7d 95%
         (headroom 5) with its reset hours away must read as open on the
         panel too, and rank ahead of a peer with more headroom but a
         reset days out -- the panel's label and its "Next best" order
@@ -5474,8 +5474,8 @@ class TestUnswitchableRowsAreListed:
         or over 100) -- never merely at or over the landing bar
         (`proactive_switch_bar_pct`, 97% at the default threshold under
         `dynamic`, #321's `SPENT_HEADROOM_PCT`). A window at or over that
-        bar but still under 100 carries NO marker: the owner (2026-10-04)
-        found the ">= <bar>%" form noise ("97% >= 97%"), the chips already
+        bar but still under 100 carries NO marker, because
+        a ">= <bar>%" form is noise ("97% >= 97%"), the chips already
         show the figure and the "not a candidate" reason speaks for the
         refusal. A candidate under the bar
         (over the raw `settings.threshold` of 90, still open on the
@@ -5516,7 +5516,7 @@ class TestUnswitchableRowsAreListed:
     def test_a_refused_row_names_the_reason_the_pass_dropped_it(self):
         """`not a candidate` carries the engine's own reason (the pass's
         `reasons` side channel), never a plain refusal the owner has to
-        guess at (2026-10-04). `best`, threshold 90, hysteresis 10: the
+        guess at. `best`, threshold 90, hysteresis 10: the
         active (92%) is over the bar, the 20% peer is admitted, and the 85%
         peer (under the bar, so still "open") has 7 points more headroom
         than the active, short of the 10-point margin."""
@@ -5622,11 +5622,11 @@ class TestUnswitchableRowsAreListed:
 
     @pytest.mark.parametrize("strategy", ["dynamic", "consume-first"])
     def test_the_full_label_is_reserved_for_actual_exhaustion(self, strategy):
-        """The owner's report, 2026-09-17: a 7d window at 92% printed `7d
+        """The owner's report: a 7d window at 92% printed `7d
         full` against the configured threshold of 90 -- a claim of
         nothing-left that was false. `full` means nothing left (pct
         >= 100); a window under 100 prints no marker at all, however close
-        it sits to the landing bar (owner 2026-10-04: the `98% >= 97%`
+        it sits to the landing bar (the `98% >= 97%`
         wording was noise).
 
         Parametrized so the rule holds under every strategy.
