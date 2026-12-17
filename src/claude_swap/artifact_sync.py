@@ -602,6 +602,11 @@ class SyncReport:
         return not self.errors and not self.expired_accounts
 
 
+def _plain(text: object, limit: int = 200) -> str:
+    """Remote text made safe for one line of a terminal or the log."""
+    return re.sub(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]+", " ", str(text or "")).strip()[:limit]
+
+
 def _short_label(title: str, artifact_id: str) -> str:
     return title.strip() if title and title.strip() else artifact_id[:8]
 
@@ -671,7 +676,7 @@ def _sync_owner_pass(
         candidates = [
             {
                 "id": str(it["id"]).lower(),
-                "title": str(it.get("title") or ""),
+                "title": _plain(it.get("title")),
                 "revision": str(it.get("updated_at") or ""),
             }
             for it in raw_items
@@ -788,8 +793,8 @@ def _sync_owner_pass(
                 body1 = d1 if isinstance(d1, dict) else {}
                 failure = {
                     "status": s1,
-                    "reason": str(body1.get("reason") or ""),
-                    "path": str(body1.get("path") or ""),
+                    "reason": _plain(body1.get("reason")),
+                    "path": _plain(body1.get("path")),
                 }
                 if failure["reason"] == REASON_UNSCANNABLE:
                     report.errors.append(f"{label} ({fid}): {describe_failure(failure)}")
@@ -859,7 +864,7 @@ def _sync_owner_pass(
                 })
                 _emit(on_progress, ProgressEvent("accept", target.email, idx, total_acc, label=label, detail="accepted"))
             else:
-                reason = da.get("reason", "") if isinstance(da, dict) else ""
+                reason = _plain(da.get("reason")) if isinstance(da, dict) else ""
                 report.errors.append(f"accept {fid} as {target.email} [HTTP {sa} {reason}]".strip())
                 _emit(on_progress, ProgressEvent("accept", target.email, idx, total_acc, label=label, detail="error"))
 

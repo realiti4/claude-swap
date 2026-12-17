@@ -491,3 +491,19 @@ def test_status_lists_artifacts_that_could_not_be_shared(temp_home: Path, capsys
     assert "not shared (1)" in out
     assert "Proto" in out and "cannot review index.html" in out
     assert f"https://claude.ai/artifact/{art.encode_artifact_slug(_FRAME)}" in out
+
+
+def test_remote_text_cannot_carry_control_characters(tmp_path: Path):
+    _seed_three(tmp_path)
+    api = _FakeFrameApi((409, {"reason": "unscannable", "path": "a\x1b[2J\r\nb.html"}))
+
+    def requester(method, url, sk, **kw):
+        status, data = api(method, url, sk, **kw)
+        for item in (data or {}).get("artifacts", []):
+            item["title"] = "Pro\x1b]0;x\x07\nto\x9b"
+        return status, data
+
+    rep = art.sync_artifacts(tmp_path, owner_ref="1", requester=requester)
+    entry = art.ArtifactSyncState(tmp_path).failures()[_FRAME]
+    for text in (*rep.errors, entry["title"], entry["path"]):
+        assert text.isprintable()
