@@ -3767,8 +3767,8 @@ class TestActiveAccountRefresh:
 
         refresh_input becomes `backup` when the live bytes moved or were
         cleared, which makes this a second backup-token POST outside
-        consume_backup_grant. Measured without the lock: with .consume-N.lock
-        held by another process, this path still POSTs the shared grant:
+        consume_backup_grant. Measured before the fix: with .consume-N.lock
+        held by another process, this path still POSTed the shared grant —
         one of the two POSTs wins, the loser gets invalid_grant, and the
         strike lands on a live account.
         """
