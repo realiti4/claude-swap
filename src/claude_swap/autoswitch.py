@@ -196,7 +196,7 @@ def proactive_switch_bar_pct(strategy: str, threshold: float) -> float:
     against the dynamic-widened headroom (``_dynamic_active_headroom``), so
     the true bar is ``100 - SPENT_HEADROOM_PCT`` regardless of the configured
     threshold. `best`/`consume-first` still gate on the raw threshold, so
-    they get it back unchanged (#321 follow-up: a panel printing
+    they get it back unchanged (a panel printing
     ``settings.threshold`` under dynamic misreports the engine's real bar).
     """
     if strategy == "dynamic":
@@ -1498,7 +1498,7 @@ def _dynamic_active_headroom(
     is a fleet-wide blackout: a real candidate still open on the model
     axis (this account's own window bites nobody else) must read the
     active as genuinely walled, or the engine calls a fully-blocked active
-    HEALTHY and never leaves it (measured 2026-09-07: pinned on a
+    HEALTHY and never leaves it (measured: pinned on a
     Fable-100% active for a full poll window with a Fable-82% candidate
     sitting idle).
     """
@@ -1592,7 +1592,7 @@ def _model_window_binds_everywhere(
     the proactive/alternation ranker's copy of it, and
     `_dynamic_active_headroom`'s widening all consume this ONE predicate
     rather than re-deriving their own — the duplicated retry (measured
-    2026-09-07: a fleet stuck switching onto, and then pinned on, a
+    as a fleet stuck switching onto, and then pinned on, a
     Fable-100% wall while a real Fable-82% candidate sat idle) is what
     happens when they don't.
 
@@ -1601,7 +1601,7 @@ def _model_window_binds_everywhere(
     ``classify_candidate_block([], threshold)`` returns ``"open"`` for that
     empty window list exactly as it would for a genuinely open account, so
     one such account in the fleet silently disarmed this predicate for
-    every genuinely model-only-walled account (measured 2026-09-08: a
+    every genuinely model-only-walled account (measured: a
     spend-only slot #8 held `all accounts exhausted` while a real Fable
     candidate's 5h/7d sat open).
 
@@ -1642,7 +1642,7 @@ def record_manual_switch(
     BOTH accounts at the hand's own time. Without it the dwell clock reads the
     engine's stale stamp on the account the owner just chose, and alternation
     moves them off it a chunk after ITS arrival, not theirs (measured
-    2026-10-05: a hand 2 -> 5 at T+270 s was alternated off at T+662 s). Not
+    as a hand 2 -> 5 at T+270 s being alternated off at T+662 s). Not
     ``lastSwitchTo``/``lastSwitchFrom``/``leftTrigger``: the no-return bar is
     disarmed by a hand switch on purpose.
 
@@ -3007,8 +3007,8 @@ class AutoSwitchEngine:
         # over what the active already reads on the unmodeled axis,
         # precisely because the question there is a genuine rescue against
         # a dead active, not an ordinary departure from a healthy one.
-        # Deliberately no `cold_floor` at this call site (below, #321
-        # follow-up), unlike the dynamic-healthy arm's own cold bucket: the
+        # Deliberately no `cold_floor` at this call site (below),
+        # unlike the dynamic-healthy arm's own cold bucket: the
         # `proactive` trigger is only reachable at a widened active headroom
         # in `(0, SPENT_HEADROOM_PCT]`, where staying put is not an
         # alternative — there is nothing to price a real cold-switch cost
@@ -3155,7 +3155,7 @@ class AutoSwitchEngine:
                 )
                 floor_headroom = unmodeled
                 model_window_dropped = True
-            # Item 3c, corrected again (2026-09-23, #321 follow-up): on
+            # On
             # THIS arm the `cold_switch_cost_pct` floor is a PREFERENCE,
             # never a veto (ADR 0010, "Why never-wall beats warm-cache":
             # "the cold floor is a preference, never a veto" -- not R1,
@@ -3202,7 +3202,7 @@ class AutoSwitchEngine:
             if not dynamic_ordered and bar_active:
                 # The no-return bar (item 2) is holding this, not a
                 # genuinely viable-free fleet -- a deliberate hold pending
-                # recovery, same as before I1.
+                # recovery.
                 self._emit(
                     NoSwitchEvent(
                         reason="no-viable-target",
@@ -3211,7 +3211,7 @@ class AutoSwitchEngine:
                 )
                 return TickOutcome.NO_ACTION
             if not dynamic_ordered:
-                # I1: nothing cleared even the warm floor, and no bar is
+                # Nothing cleared even the warm floor, and no bar is
                 # holding it -- fall through to the shared exhausted-fleet
                 # handling below (BLOCKED, the sleep, the api-key last
                 # resort) exactly as best/consume-first do, instead of
@@ -3229,7 +3229,7 @@ class AutoSwitchEngine:
         elif settings.strategy == "dynamic" and trigger == "dynamic-healthy":
             now = self.clock()
             # NOT `_dynamic_rank`: the no-return bar would permanently
-            # block F3's deliberate, healthy alternation between two
+            # block the deliberate, healthy alternation between two
             # unchanged accounts (never "recovered").
             warm_ordered, cold_ordered = _rank_dynamic_candidates(
                 healthy_peers, headroom, usage, now, last_active_at,
@@ -3279,10 +3279,10 @@ class AutoSwitchEngine:
             # on the active for a full chunk. The floor
             # (`_clears_the_landing_floor`, per-tier, below) is the ONLY
             # ordinary admission bar -- no comparison against
-            # `active_headroom` at all (owner, 2026-09-19: periodic
+            # `active_headroom` at all (under a headroom-gap ceiling, periodic
             # cache-warm rotation never fired on the live fleet; a
             # `77 vs 28` headroom gap sat refused 38 consecutive ticks on
-            # a since-removed headroom-gap ceiling,
+            # that ceiling, the since-removed
             # `ALTERNATION_MAX_GIVEBACK_PCT`). That ceiling was
             # unsatisfiable for exactly the shape it was meant to price: a
             # partner warmed by departing the active at ITS OWN wall
@@ -3314,7 +3314,7 @@ class AutoSwitchEngine:
             # and no other: its 5h and pinned-model-window headroom (every
             # window but the 7d, read on the axis `floor_headroom` is on)
             # must still clear the same per-tier floor below (measured
-            # 2026-10-05: a warm 5h 86 / 7d 61 candidate, headroom 14 and
+            # in a live run: a warm 5h 86 / 7d 61 candidate, headroom 14 and
             # 5h-bound, was admitted because its 7d reset sooner -- the 5h
             # window does not perish). It may still come from
             # `cold_ordered`, and still had to clear `SPENT_HEADROOM_PCT`
@@ -3339,7 +3339,7 @@ class AutoSwitchEngine:
             # the cost, STRICTLY past `SPENT_HEADROOM_PCT` -- `>=` at
             # exactly `cold_switch_cost_pct + SPENT_HEADROOM_PCT` would
             # admit a candidate landing at precisely the headroom
-            # `_about_to_wall` itself calls walled (correctness review).
+            # `_about_to_wall` itself calls walled.
             # Warm pays no re-write cost, so its floor stays the bare,
             # unchanged `>=`.
             cold_set = set(cold_ordered)
@@ -3422,7 +3422,7 @@ class AutoSwitchEngine:
             # against (measured: a 3-account fleet all Fable-walled but
             # holding real, DIFFERING 5h headroom round-robinned onto the
             # WORSE of the two every tick). Genuinely stranded (own
-            # unmodeled floor_headroom also below the floor, #321's F7) is
+            # unmodeled floor_headroom also below the floor) is
             # the only case that needs the unmodeled axis at all.
             blackout_escape = (
                 model_window_dropped
@@ -3472,7 +3472,7 @@ class AutoSwitchEngine:
                         )
                     ]
                 else:
-                    # I1: the widened `_about_to_wall`-alone gate above
+                    # The widened `_about_to_wall`-alone gate above
                     # also widened THIS branch's reach (no genuine
                     # fleet-wide blackout, `blackout_escape` False) — it
                     # had no cold cost term at all, so a cold candidate
@@ -3526,7 +3526,7 @@ class AutoSwitchEngine:
                     self._emit(NoSwitchEvent(reason="cooldown"))
                     return TickOutcome.NO_ACTION
                 trigger = "alternation"
-                # I1: the full ranked list, not just its head — a top
+                # The full ranked list, not just its head — a top
                 # escapee whose credential turns out to be struck/backed-
                 # off must not strand the tick when a lower-ranked one is
                 # admissible (the `proactive` arm's own `dynamic_ordered`
@@ -3558,7 +3558,7 @@ class AutoSwitchEngine:
                     reason = "below-floor"
                 else:
                     reason = "below-threshold"
-                # m1: the active is healthy (not about to wall) here on
+                # The active is healthy (not about to wall) here on
                 # EITHER side of `settings.threshold` -- no `< threshold`
                 # comparison, which can print a false "95% < 90%".
                 healthy = (
@@ -3585,7 +3585,7 @@ class AutoSwitchEngine:
                     self._emit(NoSwitchEvent(reason="cooldown"))
                     return TickOutcome.NO_ACTION
                 trigger = "alternation"
-                # I1: the full admissible warm list, not just `partner`
+                # The full admissible warm list, not just `partner`
                 # — an untrustworthy top pick must not strand the tick when
                 # a lower-ranked warm candidate is admissible.
                 dynamic_ordered = alternation_admissible
@@ -4799,7 +4799,7 @@ class AutoSwitchEngine:
         has real model headroom and simply outranks every candidate on
         that axis (nothing wrong with staying put) — dropping the model
         set THERE moves the fleet onto a wall nothing forced it onto
-        (measured 2026-09-07). ``_model_window_binds_everywhere`` is what
+        (measured). ``_model_window_binds_everywhere`` is what
         tells the two apart: it is false the moment ANY account, active
         included, is still open with the model folded in. A candidate
         blocked on 5h/7d as well stays blocked in the second pass too, so
@@ -5434,7 +5434,7 @@ class AutoSwitchEngine:
                 # axis (its own 5h, say) can outrank one with real headroom
                 # everywhere purely because it happens to be clear on the
                 # window the active is walled on -- landing there re-triggers
-                # the very next tick (measured live, #321 follow-up: a
+                # the very next tick (measured live: a
                 # Fable-100 active passed over a Fable-89/5h-40/7d-65
                 # candidate for a Fable-10/5h-91 one).
                 #
@@ -5968,7 +5968,7 @@ class AutoSwitchEngine:
     def _in_cooldown(self, state: dict) -> bool:
         """Time-gate a rapid re-switch.
 
-        A model-headroom-based exemption lived here briefly (2026-09-07):
+        A model-headroom-based exemption lived here briefly:
         exempt a WALLED active (``h <= 0`` on ``self._models``) from the
         full ``cooldown_seconds``. Reverted — `h <= 0` on that axis is the
         same predicate that already classifies `at-limit`

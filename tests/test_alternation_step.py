@@ -4,7 +4,7 @@ reset-from-full account first, and charges a cold landing to the window the
 account really has.
 
 Replay evidence and the knob choices: `check-cswap`'s alternation-replay.md.
-The 5h-removed accounts are real captures (slots 7 and 8, 2026-10-31).
+The 5h-removed accounts are real captures (slots 7 and 8).
 """
 
 from __future__ import annotations

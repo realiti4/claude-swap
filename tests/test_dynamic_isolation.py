@@ -129,7 +129,7 @@ def base_rev_digests(tmp_path_factory):
 @pytest.mark.xdist_group("base-rev-digests")
 class TestDynamicLeavesTheBaseRevisionAlone:
     """The actual adr/0009 measurement: golden values above pin FUTURE
-    drift on this branch, which is not the same claim as "this round left
+    drift on this branch, which is not the same claim as "this PR leaves
     `best`/`consume-first` alone". That claim needs a SECOND revision to
     compare against — `_BASE_REV`, this PR's own base before DRAIN STATE.
     `src/claude_swap` is archived from that revision into a scratch tree and
@@ -273,7 +273,7 @@ class TestDynamicLeavesTheBaseRevisionAlone:
             got = base_rev_digests[f"{strategy}|{model}|{_SEED}"]
             assert got == golden, (
                 f"{strategy}/model={model or '(none)'}: {_BASE_REV} gives "
-                f"{got}, HEAD gives {golden} — this round moved "
+                f"{got}, HEAD gives {golden}: HEAD moved "
                 "behaviour this strategy never authorized"
             )
 

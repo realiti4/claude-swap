@@ -3240,11 +3240,11 @@ class TestUnswitchableRowsAreListed:
 
     @pytest.mark.parametrize("strategy", ["dynamic", "consume-first"])
     def test_the_full_label_is_reserved_for_actual_exhaustion(self, strategy):
-        """The owner's report, 2026-09-17: a 7d window at 92% printed `7d
+        """The owner's report: a 7d window at 92% printed `7d
         full` against the configured threshold of 90 -- a claim of
         nothing-left that was false. `full` means nothing left (pct
         >= 100); a window under 100 prints no marker at all, however close
-        it sits to the landing bar (owner 2026-10-04: the `98% >= 97%`
+        it sits to the landing bar (the `98% >= 97%`
         wording was noise).
 
         Parametrized so the rule holds under every strategy.
@@ -3283,7 +3283,7 @@ class TestUnswitchableRowsAreListed:
     def test_the_panel_admits_a_headroom_candidate_with_hours_to_reset_under_dynamic(
         self,
     ):
-        """The owner's live case, 2026-09-19 (#321): account 4 at 7d 95%
+        """The owner's live case (#321): account 4 at 7d 95%
         (headroom 5) with its reset hours away must read as open on the
         panel too, and rank ahead of a peer with more headroom but a
         reset days out -- the panel's label and its "Next best" order

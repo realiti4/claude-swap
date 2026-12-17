@@ -21408,7 +21408,7 @@ class TestALoginLandsInItsOwnSlot:
         """A LATER LOGIN DOES NOT WAIT FOR THE SLOT TO DIE, the rule the
         switch-time heal (`_adopt_into_dead_slot`) already applies.
 
-        Measured 2026-09-02 06:15Z on a live machine: the /login's first pass
+        Measured on a live machine: the /login's first pass
         cleared slot 2's strike because the live credential was fresh, which
         made the slot look healthy, which made this refuse, which let the old
         stored token strike again two minutes later."""
