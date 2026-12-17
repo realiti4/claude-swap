@@ -2417,7 +2417,7 @@ class ClaudeAccountSwitcher:
         Excludes slots without usable stored backups, slots whose stored login
         has passed its end and slots the user has disabled (``cswap disable``).
         Disabled slots stay managed and remain valid explicit
-        ``cswap switch <num|email>`` targets — they are only held out of
+        ``cswap switch <num|email>`` targets: they are only held out of
         automatic rotation and the usage-aware strategies.
         """
         data = self._get_sequence_data() or {}
