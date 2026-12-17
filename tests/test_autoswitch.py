@@ -951,17 +951,17 @@ class TestDecisionTable:
     def test_the_capped_margin_decides_the_band_a03faa3e_used_to_bypass(
         self, temp_home, active_pct, peer_pct, moves
     ):
-        """The capped margin decides this band: there is no low-room bypass.
+        """DEPARTURE from a03faa3e, recorded rather than restored.
 
-        An active at 3 points or less does not move to just ANY peer that could
-        serve (above 3 points): being nearly walled is not reason enough to
-        leave for a peer barely better off. With every account over its lines
-        the head ranks by room (upstream 21796361), and its anti-flap margin is
+        a03faa3e moved off an active at 3 points or less to ANY peer that could
+        serve (above 3 points), whatever the recovery order, so sessions are
+        not pinned on a wall. With every account over its lines the head ranks
+        by room instead (upstream 21796361), and its anti-flap margin is
         `min(2a, a + 3)` points, which upstream measured against ping-pong:
-        active 97% (3 points) against a peer at 95% (5 points) holds, and
-        the move comes only once the active is down to 2.5 or
+        active 97% (3 points) against a peer at 95% (5 points) now holds, where
+        a03faa3e moved, and the move comes once the active is down to 2.5 or
         the peer is up to 6 points. The peer's 5-hour window resets inside the
-        recovery horizon, the shape such a bypass would target.
+        recovery horizon, the shape the bypass was written for.
         """
         h = EngineHarness(temp_home, threshold=90.0, hysteresis_pct=5.0)
         h.seed(1, "a@example.com")
@@ -4102,7 +4102,7 @@ _RAISED_THRESHOLD = {"threshold": 99.0}
 
 @pytest.mark.xdist_group("outcome-digests")
 class TestOutcomeDigest375:
-    """`best`/`consume-first` stay byte-identical against a later pinned base (`_ROUND_375_BASE_SHA`)
+    """`best`/`consume-first` stay byte-identical against #375's base commit (`_ROUND_375_BASE_SHA`)
     over the fixed-seed fleets, with the same stale-exclusion mutant control still moving
     them. Composes (never subclasses, which would re-collect every one of its own tests
     under this class too) `TestOutcomeDigestAgainstBase`'s `_fleet`/`_run`/`_mutant`/`_head`
