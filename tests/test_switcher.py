@@ -6353,7 +6353,7 @@ class TestDeadTokenQuarantine:
     def test_post_fetch_invalid_grant_on_active_slot_does_not_condemn_when_unreadable(
         self, temp_home, monkeypatch
     ):
-        """C1 (round 9) at the SECOND `_entry_token_dead` call site: a fetch
+        """At the SECOND `_entry_token_dead` call site: a fetch
         that just returned invalid_grant, on an ACTIVE slot, with the
         Keychain locked, and the strike bound to a DIFFERENT generation than
         the live credential (i.e. this exact fetch's failure doesn't confirm
@@ -6382,7 +6382,7 @@ class TestDeadTokenQuarantine:
             entries = switcher._collect_usage_entries(info)
 
         assert entries["2"].sentinel != USAGE_RELOGIN_REQUIRED, (
-            "C1 regression at the post-fetch call site: an ambiguous "
+            "Regression at the post-fetch call site: an ambiguous "
             "unreadable read on an active slot was condemned, "
             f"sentinel={entries['2'].sentinel!r}"
         )
@@ -12767,13 +12767,13 @@ class TestStashAndRetentionStore:
     def test_unreadable_current_backup_is_logged_distinguishably_at_info(
         self, temp_home, caplog,
     ):
-        """I-2: an UNREADABLE current backup (``.enc`` exists but cannot be
+        """An UNREADABLE current backup (``.enc`` exists but cannot be
         read) must not look identical in the logs to a genuinely ABSENT one.
 
         The retention line is INFO: the reader already warned about the read
         failure, so the underlying event is still reported once at WARNING.
-        Rounds 8-9 checkpointed the incoming bytes as a ``.prev``; round 10
-        withdrew that (it shadowed a real Keychain ``.prev``).
+        Nothing checkpoints the incoming bytes as a ``.prev``;
+        that would shadow a real Keychain ``.prev``.
         """
         import logging
 
@@ -12812,7 +12812,7 @@ class TestStashAndRetentionStore:
     def test_strict_clear_final_belt_fails_closed_on_unreadable_enc(
         self, temp_home,
     ):
-        """I-3: ``delete_account_credentials_strict``'s docstring says a
+        """``delete_account_credentials_strict``'s docstring says a
         read-back "cannot provide" the fail-closed guarantee because "the
         normal reader converts [read] errors to ``\"\"``, which conflates
         'absent' with 'unreadable'". The final belt then called exactly
@@ -14378,7 +14378,7 @@ class TestUuidConflictClassification:
 
 
 class TestStashStorageHardening:
-    """Round-2 review: append-only ids and manifest corruption handling."""
+    """Append-only ids and manifest corruption handling."""
 
     def _store(self, temp_home):
         switcher = ClaudeAccountSwitcher()
@@ -14418,7 +14418,7 @@ class TestStashStorageHardening:
 
 
 class TestStashManifestConcurrentMutation:
-    """I-1: both manifest mutators are read-modify-write over ONE file.
+    """Both manifest mutators are read-modify-write over ONE file.
 
     ``_write_unclaimed_credential`` (reached from the ``except LockError``
     stash path, which runs WITHOUT the slot lock by construction -- it is
@@ -15280,7 +15280,7 @@ class TestDegradedReadProvenance:
         self, temp_home: Path, mock_claude_config: Path,
         sample_sequence_data: dict, monkeypatch,
     ):
-        """Round 11 C1, `:4768` variant: `_active_account_usage` (the
+        """The `:4768` variant: `_active_account_usage` (the
         `--status` single-slot path) sets `self._active_read_degraded` and
         then calls the shared `_collect_usage_entries`, so it must inherit
         the same fix as the `--list`/collector path above. Same scenario as
@@ -15312,7 +15312,7 @@ class TestDegradedReadProvenance:
         )
         entry, _login_expires_at = s._active_account_usage("2", "b@example.com", "")
         assert entry.sentinel != USAGE_RELOGIN_REQUIRED, (
-            "C1 (round 11) regression on the --status path: an already-"
+            "Regression on the --status path: an already-"
             f"healed slot was condemned on a degraded read, sentinel={entry.sentinel!r}"
         )
 
@@ -15380,7 +15380,7 @@ class TestBackupReadTriState:
 
 
 class TestEncPermissionDeniedIsUnreadable:
-    """C1: a ``.enc`` that EXISTS but cannot be READ (mode 000) must not
+    """A ``.enc`` that EXISTS but cannot be READ (mode 000) must not
     report the same ``("", False)`` as a genuinely absent one.
 
     The ``.enc`` is the ONLY backend on Linux/WSL/Windows, and it wins over
@@ -15471,12 +15471,12 @@ class TestEncPermissionDeniedIsUnreadable:
         reason="needs POSIX permission semantics (non-root)",
     )
     def test_unsearchable_credentials_dir_is_not_absent(self, temp_home: Path):
-        """C2: the third instance, six lines above C1's fix. The
+        """The third instance, six lines above the file-read arm. The
         ``enc_file.exists()`` probe's own ``OSError`` arm (an unsearchable
         ``credentials/`` dir — permissions, an NFS/SMB blip, a mid-unmount)
         swallowed into ``enc_present = False`` without ever touching
-        ``failed``, so it produced the byte-identical ``("", False)`` C1 just
-        fixed for the file itself.
+        ``failed``, so it produced the byte-identical ``("", False)`` that
+        the file-read arm rejects for the file itself.
         """
         s = ClaudeAccountSwitcher()
         s.platform = Platform.LINUX
@@ -15489,7 +15489,7 @@ class TestEncPermissionDeniedIsUnreadable:
         v_a, unread_a = s._store._read_account_credentials_ex(num, email)
         assert v_a and unread_a is False, f"control A broken: {(bool(v_a), unread_a)}"
 
-        # CONTROL B (C1's fixed arm): .enc unreadable -> unread=True, proves
+        # CONTROL B (the file-read arm): .enc unreadable -> unread=True, proves
         # the instrument CAN say unreadable.
         enc = s._backup_enc_path(num, email)
         enc.chmod(0o000)
@@ -15546,7 +15546,7 @@ class TestBackupUnreadableDisplay:
         info = (2, "b@example.com", "", "", False, "", "")
         assert s._static_usage_sentinel(info) == USAGE_NO_CREDENTIALS
 
-    # -- I-1: the active-slot branch collapses the same tri-state on Linux --
+    # -- the active-slot branch collapses the same tri-state on Linux --
 
     def test_active_slot_unreadable_credential_shows_keychain_unavailable_on_linux(
         self, temp_home: Path,
@@ -16557,10 +16557,10 @@ class TestStrikeUnbindsInCollector:
         self, temp_home: Path, mock_claude_config: Path,
         sample_sequence_data: dict,
     ):
-        """MAJOR-1/2 repro: the auto view's steady state, every 3s, no stop
+        """Repro: the auto view's steady state, every 3s, no stop
         involved.
 
-        Sequence measured by the round-4 review (`test_probe_C`):
+        Measured sequence (`test_probe_C`):
 
             T (TUI store-only poll)  entries() lock-free -> sees strikes
             E (engine collector)     clear_dead_token -> strikes=0;
@@ -16574,8 +16574,8 @@ class TestStrikeUnbindsInCollector:
         T's decision to heal is made on its own `entries()` read, captured
         BEFORE E's claim exists on disk; T's WRITE (`clear_dead_token`) lands
         AFTER E has already claimed. Reproduced by intercepting T's write
-        call and running E's actions inside it -- exactly the ordering the
-        review measured, not a race that merely looks similar.
+        call and running E's actions inside it -- exactly the ordering of the
+        sequence above, not a race that merely looks similar.
         """
         from claude_swap.usage_store import FetchRecord as StoreRecord
 
@@ -16612,7 +16612,7 @@ class TestStrikeUnbindsInCollector:
         def engine_claims_then_clear(nums, idents, **kw):
             # T's write is about to land. Before it runs, E completes its
             # own heal+claim on the (still-struck, on-disk) row -- the
-            # ordering the review measured: E acted between T's read and
+            # measured ordering: E acted between T's read and
             # T's write. E's own heal must not itself revoke anything (no
             # claim exists yet), so it goes straight to the store, not
             # through the method under test.
@@ -16657,8 +16657,8 @@ class TestStrikeUnbindsInCollector:
         self, temp_home: Path, mock_claude_config: Path,
         sample_sequence_data: dict,
     ):
-        """Isolates `revoke_claim=False` at the collector's own call site
-        (brief I-list item 3 / review IMPORTANT-2, mutation L): a live claim
+        """Isolates `revoke_claim=False` at the collector's own call site.
+        Here a live claim
         pre-existing on the row BEFORE the lock-free heal runs must survive
         the heal. Unlike the concurrent-claim repro above, `struckFingerprint`
         never changes between the collector's read and its write here, so
@@ -16725,8 +16725,8 @@ class TestStrikeUnbindsInCollector:
         self, temp_home: Path, mock_claude_config: Path,
         sample_sequence_data: dict,
     ):
-        """Isolates `expected_fingerprints` at the collector's own call site
-        (brief I-list item 2 / review IMPORTANT-2, mutation K3): a strike
+        """Isolates `expected_fingerprints` at the collector's own call site.
+        Here a strike
         that changed generation BETWEEN the collector's lock-free `entries()`
         read and its own `clear_dead_token` write must not be silently
         overwritten by that now-stale decision. Simulated by mutating the
@@ -16800,7 +16800,7 @@ class TestStrikeUnbindsInCollector:
         self, temp_home: Path, mock_claude_config: Path,
         sample_sequence_data: dict,
     ):
-        """C1: the collector's fingerprint-healed strike-clear must not wipe
+        """The collector's fingerprint-healed strike-clear must not wipe
         the server's 429 ``backoffUntil`` -- reachable from a no-network read
         the TUI performs every 3 seconds, re-opening a throttled token
         inside its own block.
@@ -16810,18 +16810,18 @@ class TestStrikeUnbindsInCollector:
         (a separate, un-healed row on the same clock) so the eligibility
         flip is attributed to the heal and not to the backoff's own expiry.
 
-        Corrected boundary: ``_row_eligible`` also requires ``stale``
+        Boundary: ``_row_eligible`` also requires ``stale``
         (``now - fetchedAt > SERVE_TTL_S == 180``), so the earliest the
         control's own backoff-oblivious staleness could flip eligible is
-        +181s, not +120s -- the reviewer's original number. At every offset
+        +181s, not +120s. At every offset
         the throttle itself (``backoffUntil``) must survive the heal
         unchanged; only display/fetch ELIGIBILITY may legitimately track
-        staleness once trust_extended can no longer paper over it (a
-        question for I2, not this test).
+        staleness once trust_extended can no longer paper over it (not
+        this test's question).
         """
         from claude_swap.usage_store import FetchRecord as StoreRecord
 
-        assert SERVE_TTL_S == 180.0, "premise: brief's +181s boundary"
+        assert SERVE_TTL_S == 180.0, "premise: the +181s boundary"
 
         class FakeClock:
             def __init__(self, now: float = 1_000_000.0):
@@ -17005,7 +17005,7 @@ class TestStoreResolutionParity:
     def test_refuse_degraded_capture_is_not_a_toctou(
         self, temp_home: Path, monkeypatch, block_real_keychain
     ):
-        """I-1: ``_refuse_degraded_capture`` reads the active credential to
+        """``_refuse_degraded_capture`` reads the active credential to
         CHECK it, then the plain default path (``CLAUDE_CONFIG_DIR`` unset)
         reads it AGAIN via ``_read_credentials()`` to CAPTURE it. Those are
         two separate Keychain reads. A Keychain that answers on the guard's
@@ -17058,8 +17058,8 @@ class TestStoreResolutionParity:
         self, temp_home: Path, monkeypatch, block_real_keychain
     ):
         """CONTROL (opposite direction): a Keychain locked on EVERY read must
-        still be refused -- the guard is armed on this construction, so I-1's
-        finding is about the TOCTOU window, not a guard that never fires."""
+        still be refused -- the guard is armed on this construction, so the
+        issue is the TOCTOU window, not a guard that never fires."""
         s = ClaudeAccountSwitcher()
         s.platform = Platform.MACOS
         s._setup_directories()
@@ -17076,7 +17076,7 @@ class TestStoreResolutionParity:
 
 
 class TestConsumeGateLockFailures:
-    """Review findings 1+2: LockError before the POST is a clean transient;
+    """LockError before the POST is a clean transient;
     LockError AFTER the POST must stash the consumed successor, never
     destroy it — and never raise out of the gate."""
 
@@ -17291,7 +17291,7 @@ class TestPermanentlyUnreadableStashRow:
 
 
 class TestHealedStrikeUnblocksFetching:
-    """Review finding 5: a fingerprint-healed strike must also unblock
+    """A fingerprint-healed strike must also unblock
     fetch eligibility, not just the display — the collector clears the
     stale strike when it observes the replacement credential."""
 
@@ -17329,7 +17329,7 @@ class TestHealedStrikeUnblocksFetching:
 
 
 class TestGateUltraReviewFixes:
-    """Ultra-review hardening of the consume gate: exception containment
+    """Hardening of the consume gate: exception containment
     after a consumed grant, consumed_fp on failure outcomes, per-slot
     consume serialization, stash adoption, empty-store CAS, STALE_MARKER
     precedence, and the unreadable-backup defer."""
@@ -17446,9 +17446,9 @@ class TestGateUltraReviewFixes:
     ):
         """Serialization is only real if nothing is read before the lock.
 
-        A review claimed the gate bootstraps by reading the store before
+        The gate does not bootstrap by reading the store before
         acquiring the per-slot consume lock, which would let two gates pick the
-        same one-time-use grant. It does not — but that ordering is exactly the
+        same one-time-use grant. That ordering is exactly the
         kind of thing a later refactor reintroduces without noticing, and the
         symptom (a burned generation, invalid_grant on the loser) surfaces far
         from the cause. Pin it.
@@ -17530,7 +17530,7 @@ class TestGateUltraReviewFixes:
             "surfaces as (network?)"
         )
 
-    # -- exception containment (findings: window-3 persist raise) --------
+    # -- exception containment (window-3 persist raise) --------
 
     def test_persist_oserror_after_post_stashes_and_never_raises(
         self, temp_home: Path, sample_sequence_data: dict, monkeypatch
@@ -17773,7 +17773,7 @@ class TestGateUltraReviewFixes:
             "the re-added backup, not the presumed-stale profile"
         )
 
-    # -- the consume lock must not leak (M-8) ----------------------------
+    # -- the consume lock must not leak ----------------------------
 
     def test_the_consume_lock_is_released_even_when_the_post_raises(
         self, temp_home: Path, sample_sequence_data: dict
@@ -18162,7 +18162,7 @@ class TestGateUltraReviewFixes:
         self, temp_home: Path, sample_sequence_data: dict, denied: str | None,
         caplog,
     ):
-        """C-1: the fallback must not write into the directory whose EACCES
+        """The fallback must not write into the directory whose EACCES
         caused the raise.
 
         `_write_account_credentials` is two steps: the store write ADVANCES
@@ -18260,7 +18260,7 @@ class TestGateUltraReviewFixes:
     def test_the_suites_real_store_guard_is_not_absorbed_by_the_wrapper(
         self, temp_home: Path, sample_sequence_data: dict, exc_name: str
     ):
-        """I-1: the containment must be `except OSError`, not `except Exception`.
+        """The containment must be `except OSError`, not `except Exception`.
 
         The wrapper's whole documented fault list is EACCES on the session dir
         and a read-only mount, both `OSError`. Anything else raised by
@@ -18356,7 +18356,7 @@ class TestGateUltraReviewFixes:
         holds a credential. ``Path.exists()`` is the obvious way and the wrong
         one: it only swallows ENOENT-shaped errors, so an EACCES/EIO on the
         entry file RAISES out of the scan — aborting it before an adoptable
-        sibling behind it is reached, which is exactly the failure this round
+        sibling behind it is reached, which is exactly the failure this code
         exists to remove.
 
         ``_read_unclaimed_credential`` is the reader that already draws this
@@ -18480,7 +18480,7 @@ class TestGateUltraReviewFixes:
                 assert wrote.get("invalidated"), "CONTROL: invalidation skipped"
 
 class TestActiveSlotStrikeParity:
-    """Ultra-review: the active slot has TWO stored sources (live + backup).
+    """The active slot has TWO stored sources (live + backup).
     Strike heal/quarantine verdicts must consider both, and the active
     consume path honors the same M4 parity guard as the gate."""
 
@@ -18490,7 +18490,7 @@ class TestActiveSlotStrikeParity:
     ):
         """A strike bound to the backup lineage must quarantine even though
         the LIVE credential's fingerprint differs (the strike/heal/re-POST
-        loop the review demonstrated)."""
+        loop that would otherwise follow)."""
         from claude_swap.usage_store import FetchRecord as FR
         sample_sequence_data["accounts"]["2"]["email"] = "b@example.com"
         s = ClaudeAccountSwitcher()
@@ -18712,7 +18712,7 @@ class TestActiveSlotStrikeParity:
         self, temp_home: Path, mock_claude_config: Path,
         sample_sequence_data: dict
     ):
-        """Mutation guard (review IMPORTANT-1 / brief I-list item 1): the
+        """Mutation guard: the
         ABSENT direction of `bool(backup) and ...` must heal, not fail
         closed. A GENUINELY ABSENT backup (never written -- rc-44 'not
         found', `unreadable=False`) is not the same fact as an UNREADABLE
@@ -18756,13 +18756,13 @@ class TestActiveSlotStrikeParity:
         both to `""`; `_entry_token_dead` must ask
         `_read_account_credentials_ex`, which distinguishes them.
 
-        Round 9 correction: an unreadable backup is not, on its own,
+        An unreadable backup is not, on its own,
         evidence the strike still holds either -- it is equally consistent
         with a backup that was ALREADY healed by a re-login whose new bytes
-        we simply can't see right now (round 9's C1 finding: guessing
+        we simply can't see right now (guessing
         `True` here condemned a healed slot). `_entry_token_dead` therefore
         returns `None` (cannot determine) for this shape rather than
-        `True`. The property this test pins is the one round 8 actually
+        `True`. The property this test pins is the one the fail-closed guard
         needs: unreadable must not silently HEAL (return `False`, the value
         that would let the collector's healed-strike-clear branch erase the
         strike) -- `None` is not `False`, so that never happens. Nothing
@@ -18812,7 +18812,7 @@ class TestActiveSlotStrikeParity:
         self, temp_home: Path, mock_claude_config: Path,
         sample_sequence_data: dict, monkeypatch
     ):
-        """Collector-level guard for C1 (round 9): with the Keychain locked,
+        """Collector-level guard: with the Keychain locked,
         an active slot whose strike is bound to a generation that no longer
         exists anywhere (already healed by a re-login) must NOT get
         USAGE_RELOGIN_REQUIRED from `_collect_usage_entries` -- that
@@ -18848,7 +18848,7 @@ class TestActiveSlotStrikeParity:
         with patch.object(s, "current_account_number", return_value="2"):
             entries = s._collect_usage_entries(info, fetch=set())
         assert entries["2"].sentinel != USAGE_RELOGIN_REQUIRED, (
-            "C1 regression: collector condemned an already-healed active "
+            "Regression: collector condemned an already-healed active "
             f"slot on a locked Keychain, sentinel={entries['2'].sentinel!r}"
         )
 
@@ -18856,10 +18856,10 @@ class TestActiveSlotStrikeParity:
         self, temp_home: Path, mock_claude_config: Path,
         sample_sequence_data: dict, monkeypatch
     ):
-        """Round 11 C1: the test above hand-builds the info tuple and feeds
+        """The test above hand-builds the info tuple and feeds
         it the ALREADY-HEALED bytes (`new_gen`) as `creds` -- it never
         exercises `_build_accounts_info`'s own active read, the third
-        collapse site rounds 9/10 did not touch. `_build_accounts_info`
+        collapse site the test above does not touch. `_build_accounts_info`
         does `creds = active.value or ""` and records `_active_read_degraded`
         one line later, but the collector's quarantine scan never consulted
         it -- a degraded read serving the STALE (still-struck) generation
@@ -18908,7 +18908,7 @@ class TestActiveSlotStrikeParity:
             info = s._build_accounts_info()
             entries = s._collect_usage_entries(info, fetch=set())
         assert entries["2"].sentinel != USAGE_RELOGIN_REQUIRED, (
-            "C1 (round 11) regression: the collector's OWN active read "
+            "Regression: the collector's OWN active read "
             "condemned an already-healed slot on a degraded read, "
             f"sentinel={entries['2'].sentinel!r}"
         )
@@ -18920,11 +18920,11 @@ class TestActiveSlotStrikeParity:
         """Mutation guard for the `dead is None` branch: an ambiguous read
         (unreadable backup, struck active slot, NOT actually healed -- the
         live credential still matches the struck generation as far as
-        `stored` can tell, i.e. round 8's own scenario) must not be silently
+        `stored` can tell, i.e. the fail-closed scenario) must not be silently
         auto-healed by falling through to the collector's fingerprint-healed
         `elif` (which calls `clear_dead_token`). If it fell through, the
         strike row would be wiped even though nothing confirmed the backup
-        actually changed -- reopening round 8's exact bug. Assert on the
+        actually changed -- reopening that exact bug. Assert on the
         STORE ROW surviving a second read, not just the sentinel (the
         fallthrough sets no sentinel either, so a sentinel-only assertion
         cannot see this)."""
@@ -18954,7 +18954,7 @@ class TestActiveSlotStrikeParity:
         # Re-read the row directly from the store: the strike must survive.
         post = s._usage_store.entries(identities, [])["2"]
         assert post.auth_dead_strikes >= 1, (
-            "C1/round-8 regression: an ambiguous (unreadable, unresolved) "
+            "Regression: an ambiguous (unreadable, unresolved) "
             "strike was silently healed by the collector -- "
             f"auth_dead_strikes={post.auth_dead_strikes}"
         )
@@ -18963,7 +18963,7 @@ class TestActiveSlotStrikeParity:
         self, temp_home: Path, mock_claude_config: Path,
         sample_sequence_data: dict, monkeypatch
     ):
-        """Round 9 C1: round 8's fail-closed guard must not condemn a
+        """The fail-closed guard must not condemn a
         HEALED slot. Same struck generation as before, but the backup (and
         live credential) have ALREADY been rewritten to a NEW generation by
         a re-login -- the strike is bound to a generation that no longer
@@ -18971,9 +18971,9 @@ class TestActiveSlotStrikeParity:
         turn that into "re-login needed" (`_entry_token_dead` returning
         `True`): the slot is healthy and the strike is stale.
 
-        This is the mutation guard for round 9: reverting the fix (letting
+        This is the mutation guard: reverting the fix (letting
         `unreadable` return the raw `entry.token_dead()` -- i.e. `True`
-        whenever raw strikes are at threshold, exactly round 8's shipped
+        whenever raw strikes are at threshold, exactly the unguarded
         code) must fail this assertion."""
         from claude_swap.usage_store import FetchRecord as FR
         sample_sequence_data["accounts"]["2"]["email"] = "b@example.com"
@@ -19004,7 +19004,7 @@ class TestActiveSlotStrikeParity:
         monkeypatch.setattr(macos_keychain, "get_password", _raise_locked)
         result = s._entry_token_dead(entry, "2", "b@example.com", new_gen, True)
         assert result is not True, (
-            "C1 regression: an already-healed slot was condemned by an "
+            "Regression: an already-healed slot was condemned by an "
             f"unreadable Keychain read, got {result}"
         )
 
@@ -19562,7 +19562,7 @@ class TestActiveReloginRecovery:
 
 @pytest.mark.usefixtures("_ex_reads_what_the_plain_reader_returns")
 class TestUltraReviewCoverageGaps:
-    """Ultra-review test-coverage findings: demotion re-read branch,
+    """Test coverage: demotion re-read branch,
     degraded+force_refresh, active-path struck_fp stamping, add-path
     session-shell guards, gate-writes-live regression guard."""
 
@@ -19577,7 +19577,7 @@ class TestUltraReviewCoverageGaps:
         s._write_json(s.sequence_file, sample_sequence_data)
         return s
 
-    # -- demotion re-read branch (finding: entirely untested) -------------
+    # -- demotion re-read branch (entirely untested) -------------
 
     def test_demotion_downgrades_invalid_grant_when_source_moved(
         self, temp_home: Path, mock_claude_config: Path,
@@ -19638,7 +19638,7 @@ class TestUltraReviewCoverageGaps:
 
         assert rec.error == "invalid_grant"
 
-    # -- active-path struck_fp stamping (finding: never asserted) ---------
+    # -- active-path struck_fp stamping (never asserted) ---------
 
     def test_active_invalid_grant_binds_strike_to_posted_input(
         self, temp_home: Path, mock_claude_config: Path,
@@ -19657,7 +19657,7 @@ class TestUltraReviewCoverageGaps:
         assert rec.error == "invalid_grant"
         assert rec.struck_fp == oauth.credential_fingerprint(self._EXPIRED)
 
-    # -- degraded + force_refresh (finding: only expired arm tested) ------
+    # -- degraded + force_refresh (only expired arm tested) ------
 
     def test_degraded_plus_server_401_defers_with_the_401_record(
         self, temp_home: Path, mock_claude_config: Path,
@@ -19683,7 +19683,7 @@ class TestUltraReviewCoverageGaps:
         assert rec.error == "http-401"
         assert rec.sentinel is None
 
-    # -- add-path session-shell guards (finding: unexercised) -------------
+    # -- add-path session-shell guards (unexercised) -------------
 
     def test_add_account_refuses_inside_session_shell(
         self, temp_home: Path, mock_claude_config: Path,
@@ -19707,7 +19707,7 @@ class TestUltraReviewCoverageGaps:
         with pytest.raises(SwitchError):
             s.add_account_from_token("sk-ant-oat01-xyz")
 
-    # -- gate never writes the live store (finding: vacuous mock test) ----
+    # -- gate never writes the live store (vacuous mock test) ----
 
     def test_gate_success_never_touches_live_store(
         self, temp_home: Path, sample_sequence_data: dict
@@ -19756,7 +19756,7 @@ class TestUnreadableBackupIsNotAbsent:
         s._write_json(s.sequence_file, sample_sequence_data)
         return s
 
-    # -- C-1: the consume gate's POST-POST CAS re-read -------------------
+    # -- the consume gate's POST-POST CAS re-read -------------------
 
     def test_backup_unreadable_after_post_is_not_a_removed_slot(
         self, temp_home: Path, sample_sequence_data: dict, monkeypatch,
@@ -19800,7 +19800,7 @@ class TestUnreadableBackupIsNotAbsent:
             "so `error is None` tells every caller it is safe to activate"
         )
 
-    # -- C-2: the dead-token second-source check -------------------------
+    # -- the dead-token second-source check -------------------------
 
     def test_unreadable_backup_never_erases_a_live_dead_token_strike(
         self, temp_home: Path, sample_sequence_data: dict, monkeypatch,
@@ -19860,7 +19860,7 @@ class TestUnreadableBackupIsNotAbsent:
             "one unreadable pass erased the persisted struck fingerprint"
         )
 
-    # -- C-2b: the dead-token second-source check with NO strike to hold -
+    # -- the dead-token second-source check with NO strike to hold -
 
     def test_active_slot_with_zero_strikes_and_unreadable_backup_is_not_dead(
         self, temp_home: Path, sample_sequence_data: dict, monkeypatch,
@@ -19890,7 +19890,7 @@ class TestUnreadableBackupIsNotAbsent:
             "zero strikes plus an unreadable backup must not report dead"
         )
 
-    # -- C-3: the import auto-heal's verdict -----------------------------
+    # -- the import auto-heal's verdict -----------------------------
 
     def test_unreadable_backup_is_not_a_dead_slot_for_import(
         self, temp_home: Path, sample_sequence_data: dict, monkeypatch,
@@ -19935,10 +19935,10 @@ class TestUnreadableBackupIsNotAbsent:
 
         On an active slot ``_slot_token_dead`` delegates to
         ``_entry_token_dead``, whose backup read is the SECOND source. There,
-        an unreadable backup must HOLD the strike (C-2: erasing it zeroes the
+        an unreadable backup must HOLD the strike (erasing it zeroes the
         persisted quarantine). Here the same True means "replace this slot's
         credential without --force". So the import's own read has to answer
-        before the delegation, or fixing C-2 re-opens C-3 on the active path.
+        before the delegation, or holding the strike re-opens an unforced import replace on the active path.
         """
         s = self._macos_switcher(sample_sequence_data, email="b@example.com")
         live = json.dumps({
@@ -19972,7 +19972,7 @@ class TestUnreadableBackupIsNotAbsent:
             "an unprovable strike — correct there, destructive here"
         )
 
-    # -- C-2: `.value or ""` collapses a read ERROR into ABSENT -----------
+    # -- `.value or ""` collapses a read ERROR into ABSENT -----------
 
     def test_active_read_error_is_not_condemned_as_dead(
         self, temp_home: Path, mock_claude_config: Path,
@@ -20042,12 +20042,12 @@ class TestUnreadableBackupIsNotAbsent:
 
 
 class TestStashReaderUnreadableVsAbsent:
-    """I-1: ``_read_unclaimed_credential`` collapses UNREADABLE onto ABSENT
+    """``_read_unclaimed_credential`` collapses UNREADABLE onto ABSENT
     (its own docstring says so), so ``_adopt_stashed_successor`` silently
     declines and the gate falls through to POSTing the store's spent
     generation instead of adopting the live successor sitting right there.
 
-    Rows A/B/C mirror the review's measured table exactly. The corrupt-entry
+    Rows A/B/C mirror the measured table exactly. The corrupt-entry
     row is a fourth, distinct state: its bytes are genuinely unrecoverable
     (not merely inaccessible right now), so it must keep its CURRENT
     behaviour byte-identical before and after the fix.
@@ -20380,7 +20380,7 @@ class TestALoginLandsInItsOwnSlot:
     gets the answer, compares it to ONE slot, and when it does not match it
     logs "foreign credential under a stale config" and DISCARDS the answer.
 
-    Measured on the personal mac: the owner ran `/login` and signed in as
+    Measured on a live machine: the owner ran `/login` and signed in as
     slot 5 while slot 1 was active. A switch to slot 5 then stashed that
     credential as foreign and installed slot 5's stored one — which was dead
     — one log line later. The stash was proven to be slot 5's own credential
@@ -20629,8 +20629,8 @@ class TestALoginLandsInItsOwnSlot:
         """THE MEASURED INCIDENT: a same-lineage rotation whose re-minted
         stamp lands within the jitter window of the dead stored generation's
         must still heal the slot and clear its strike, regardless of which
-        way the jitter fell. The -427ms case is red on 9e702934 — that sign
-        read as an OLDER login and the dead slot's own cure was refused."""
+        way the jitter fell. The -427ms case matters most: read as an
+        OLDER login, that sign would refuse the dead slot's own cure."""
         accs = sample_sequence_data["accounts"]
         accs["2"].update(email="b@example.com", uuid="u-2",
                          organizationUuid="o-2")
@@ -21203,7 +21203,7 @@ class TestALoginLandsInItsOwnSlot:
         so, `_live_login_identity` falls back to the config's account the
         moment the pin splice returns the config to the pin.
 
-        Measured on both Macs 2026-09-02 06:15-06:24Z after a /login as
+        Measured on a live machine after a /login as
         slot 2 with slot 3 recorded: nine minutes of "Account-1: usage
         unknown", the old stored token struck again, and the login reached
         its slot only through the failover's stash."""
@@ -21270,7 +21270,7 @@ class TestALoginLandsInItsOwnSlot:
         """A LATER LOGIN DOES NOT WAIT FOR THE SLOT TO DIE, the rule the
         switch-time heal (`_adopt_into_dead_slot`) already applies.
 
-        Measured 2026-09-02 06:15Z on the work Mac: the /login's first pass
+        Measured on a live machine: the /login's first pass
         cleared slot 2's strike because the live credential was fresh, which
         made the slot look healthy, which made this refuse, which let the old
         stored token strike again two minutes later."""
