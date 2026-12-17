@@ -8310,5 +8310,9 @@ class TestLapsedLoginHeldOutOfRotation:
             harness.switcher.set_account_disabled(str(num), True)
             self._login_ends(harness, num, f"{email}@example.com", -1)
         (temp_home / ".claude.json").unlink()
-        with pytest.raises(ConfigError, match="cswap enable"):
+        with pytest.raises(ConfigError) as exc:
             harness.switcher.switch()
+        assert str(exc.value) == (
+            "No accounts remain in rotation. Re-enable one with: "
+            "cswap enable <num|email>"
+        )

@@ -8253,7 +8253,7 @@ class ClaudeAccountSwitcher:
                         for num in sequence
                     ):
                         raise ConfigError(
-                            "No accounts remain in rotation.Re-enable one with: "
+                            "No accounts remain in rotation. Re-enable one with: "
                             "cswap enable <num|email>"
                         )
                     raise ConfigError(
