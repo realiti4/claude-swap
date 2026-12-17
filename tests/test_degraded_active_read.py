@@ -300,10 +300,10 @@ class TestTheDegradedFlagIsPerPassNotPerObject:
 
 
 class TestADegradedReadNeverCONFIRMSaSlotHEALED:
-    """A degraded read does not simply fall through to the
-    backup-fallback/``None`` machinery already used for an
-    unreadable backup: ``None`` arises ONLY when the backup is
-    UNREADABLE; a READABLE but DIVERGENT backup returns hard ``False``.
+    """A degraded read must never CONFIRM a slot healed. On a healthy read
+    a READABLE but DIVERGENT backup returns hard ``False``; on a degraded
+    read the live bytes went unexamined, so that same backup proves nothing
+    and the verdict is ``None``, as it is for an UNREADABLE backup.
 
     ``False`` is the caller's strike-CLEAR branch. A strike bound to the LIVE
     generation (``refresh_input = live``) is erased 1 -> 0 and persisted, the
