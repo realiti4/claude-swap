@@ -401,8 +401,8 @@ def try_refresh_oauth_credentials(
     and comes back as ``transient``.
 
     ``slot`` is logging only (an account number, when the caller has one) —
-    this used to log nothing on success and only at DEBUG on failure, so no
-    refresh POST was ever dateable from the log at all.
+    without it a refresh POST that succeeds, or fails only at DEBUG,
+    cannot be dated from the log at all.
     """
     # ``no_refresh_token`` is a PERMANENT verdict (it strikes at
     # AUTH_DEAD_STRIKES=1), so it demands a structurally complete OAuth dict
@@ -765,7 +765,7 @@ def fetch_oauth_profile(access_token: str) -> dict | None:
             # back to pre-fix behavior and the user sees nothing.
             _logger.warning(
                 "OAuth profile returned 401; the caller proceeds without it "
-                "(pre-fix behavior)."
+                "(fail-open)."
             )
         else:
             _logger.debug("OAuth profile fetch failed: %r", e)

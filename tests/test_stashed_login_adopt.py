@@ -379,8 +379,8 @@ class TestAdoptStashedLoginForSlot:
     ):
         """ONE UUID CAN NAME TWO SLOTS: the same account uuid, in two
         different orgs, is two roster records (`_slot_owning_resolved_
-        identity`'s own docstring). Matching on uuid alone — the naive
-        check before this fix — adopted the OTHER org's login into this
+        identity`'s own docstring). Matching on uuid alone, the naive
+        check, would adopt the OTHER org's login into this
         slot, planting the same refresh token behind two slots at once and
         burning it twice as fast (issue #400, queue row #474)."""
         sw, entry_id = self._sibling_org_setup(sample_sequence_data,
@@ -1028,8 +1028,8 @@ class TestTheResyncAdoptDeliberatelyHasNoSpentGuard:
         and a credential the endpoint never accepted reaches the adopt, and
         the exception above quietly becomes the defect the other four paths
         were fixed for — while its own test goes on passing and defending it.
-        Measured before this test existed: `if outcome.usage is not None` to
-        `if True` left the whole suite green."""
+        Without this test, changing `if outcome.usage is not None` to
+        `if True` leaves the whole suite green."""
         assert self._resync_reached(
             switcher, monkeypatch, usage=None) is False
 

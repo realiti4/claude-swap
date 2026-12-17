@@ -533,7 +533,7 @@ def test_arbitrary_claude_config_dir_is_not_dropped_by_the_hint_prefilter(
         None,
     )
     if base is None:
-        pytest.skip("no temp dir free of the old hardcoded hints")
+        pytest.skip("no temp dir free of the excluded path hints")
     root_dir = Path(tempfile.mkdtemp(prefix="cswap-c2-noclaude-", dir=base))
     try:
         home = root_dir / "home"

@@ -22,9 +22,9 @@ from claude_swap.usage_store import (
 
 IDENT = {"1": ("a@x.com", "")}
 
-#: The width the doubt used to be bounded by. It bounds nothing now, so the
-#: cases below carry it themselves: a gap this wide is what USED to end the
-#: doubt, and each one asserts that it no longer does.
+#: A gap wider than a time bound on the doubt would allow. Nothing bounds it,
+#: so the cases below carry it themselves, and each one asserts that a gap
+#: this wide does not end the doubt.
 WIDE_GAP_S = 600.0
 
 
@@ -60,8 +60,8 @@ def test_a_sibling_machines_rotation_is_doubted_however_long_ago_it_was():
     """MEASURED on a three-machine fleet: one host quarantined a HEALTHY
     account and stayed there.
 
-        fetchedAt  19:36     the last time this host's copy answered
-        struckAt   21:26     one invalid_grant, 6600s later
+        fetchedAt  t+0       the last time this host's copy answered
+        struckAt   t+6600s   one invalid_grant, 6600s later
         strikes    1
         the other two hosts polled the same account successfully all night
 
@@ -171,8 +171,8 @@ def test_the_retry_that_fails_again_makes_the_strike_stick(store, clock):
 
 @pytest.mark.parametrize("gap,strikes,relogin", [
     (310, AUTH_DEAD_STRIKES, False),
-    # THE CASE THAT FLIPPED. A wide gap used to render the relogin banner; a
-    # sibling machine rotates on its own schedule, so it no longer does.
+    # THE WIDE-GAP CASE. A wide gap does not render the relogin banner: a
+    # sibling machine rotates on its own schedule.
     (WIDE_GAP_S + 1, AUTH_DEAD_STRIKES, False),
     # The positive control, and what still ends the doubt: a SECOND strike.
     (310, AUTH_DEAD_STRIKES + 1, True),

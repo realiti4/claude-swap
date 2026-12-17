@@ -765,10 +765,10 @@ class TestRefreshOAuthCredentials:
         assert "scope" not in seen_body
 
     def test_wrapper_attributes_its_post_to_the_caller_slot(self, caplog):
-        """The wrapper still called `try_refresh_oauth_credentials` with no
-        `slot`, so this was the one refresh POST left logging "for account
-        None" — the only one of the two entry points into the refresh POST
-        that a caller with a known slot could not date."""
+        """The wrapper must pass `slot` to `try_refresh_oauth_credentials`, or
+        this refresh POST logs "for account
+        None", and a caller with a known slot
+        cannot date it."""
         mock_response = MagicMock()
         mock_response.read.return_value = json.dumps({
             "access_token": "new-access",
@@ -3212,13 +3212,13 @@ class TestFetchOauthProfile:
 
 @pytest.mark.no_probe_oauth_profile_live_fake
 class TestProbeOauthProfileLive:
-    """``probe_oauth_profile_live`` — the switch-time liveness oracle (issue
-    #199): unlike ``fetch_oauth_profile`` it must tell a proven 401 apart
+    """``probe_oauth_profile_live`` is the switch-time liveness oracle:
+    unlike ``fetch_oauth_profile`` it must tell a proven 401 apart
     from an unresolvable failure, since only a proven 401 may ever escalate
-    to spending a refresh token. No test exercised it directly before this
-    one — the autouse ``block_real_switch_target_probe`` stub replaced it in
-    every other test, so a change to its 401/other-4xx/5xx split would have
-    passed the whole suite silently."""
+    to spending a refresh token. Tested directly here: the autouse
+    ``block_real_switch_target_probe`` stub replaces it in
+    every other test, so a change to its 401/other-4xx/5xx split would
+    pass the whole suite silently."""
 
     def _response(self):
         mock_response = MagicMock()

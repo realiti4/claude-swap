@@ -1788,7 +1788,7 @@ class TestRun:
     def _default_login_of(manager, account_uuid: str, org_uuid: str) -> None:
         """Put a login in the default profile that carries these account ids,
         as one stored by a Claude Code sign-in does."""
-        # Raw, as Claude Code writes it: cswap's writer drops the ids (#199).
+        # Raw, as Claude Code writes it: cswap's writer drops the ids.
         path = get_credentials_path()
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps({
@@ -2974,8 +2974,8 @@ class TestGuards:
         # a live session is not requested at all. `attributed=True`: this is
         # the same slot's own credential being rotated, matching every other
         # ROTATED_CREDS setup call in this file (see `_write_account_credentials`'s
-        # own docstring on this branch: the kwarg is a merge seam for
-        # feat/pin-package-seam's write-time attribution guard).
+        # own docstring: the kwarg has no reader, so it changes nothing here and
+        # is passed for consistency with those calls).
         seeded_switcher._write_account_credentials(
             ACCOUNT_NUM, ACCOUNT_EMAIL, ROTATED_CREDS, attributed=True
         )

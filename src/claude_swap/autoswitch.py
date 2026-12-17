@@ -462,7 +462,7 @@ class _EngineStopped(Exception):
 
 class _CandidateDead(Exception):
     """`_perform`'s `switch_to` call hit `target-credential-dead` or
-    `target-credential-unconfirmed` (issue #199's switch-time liveness
+    `target-credential-unconfirmed` (the switch-time liveness
     guard, past `_freshen_target`'s own near-expiry check). Raised from
     inside `_perform`'s ``with self._state_lock():`` block, so the
     quarantine write (which takes that same non-reentrant lock via
@@ -4730,12 +4730,12 @@ class AutoSwitchEngine:
 
         Never touches the switcher's write suppression:
         that flag is thread-local, set only by this
-        engine's own tick on its own thread, so a stop landing on ANOTHER
-        thread (the TUI, a SIGTERM handler outside the tick's own frame)
-        used to clear it here ahead of ``_stop`` -- a tick already past
-        the ``_stop`` gates in ``_tick_inner``/``_next_delay`` but not yet
-        at ``_settle_login_restore``'s own flag read then read False and
-        wrote. Left to clear itself: ``_tick_inner`` sets it fresh every
+        engine's own tick on its own thread, and a stop can land from
+        elsewhere (the TUI, a SIGTERM handler outside the tick's own frame).
+        Clearing it here on the tick's thread, ahead of ``_stop``, would let
+        a tick past the ``_stop`` gates in ``_tick_inner``/``_next_delay``
+        but not yet at ``_settle_login_restore``'s flag check, read False and
+        write. Left to clear itself: ``_tick_inner`` sets it fresh every
         tick to ``self.dry_run``, and ``run_loop``'s own ``finally`` clears
         it unconditionally on every exit path, this ``stop()``'d
         one included -- the thread this engine last ticked on is not

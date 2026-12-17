@@ -358,7 +358,7 @@ class TestPriorityCli(PolicyCliBase):
         self._main(["priority"])
         out = capsys.readouterr().out
         assert "account-2@example.test" in out and "100" in out
-        assert load_settings(s.backup_dir).strategy == "consume-first"  # this branch's default
+        assert load_settings(s.backup_dir).strategy == "consume-first"  # the default
         self._main(["priority", "2", "--unset"])
         assert "priority" not in self._record(s, "2")
         before = s.sequence_file.read_bytes()
@@ -444,12 +444,12 @@ def test_an_overloaded_active_is_moved_off_even_when_it_holds_its_rank(
     temp_home, tmp_path, monkeypatch
 ):
     """The outage escape outranks priority. A 5xx burst on the active, under
-    its lines and with no higher-ranked peer, used to keep its rank: only a
-    strictly higher-ranked target was admitted, and the tick ended as
+    its lines and with no higher-ranked peer, must not keep its rank: admitting only a
+    strictly higher-ranked target would end the tick as
     `already-consuming-priority`, which misnames an outage. An overloaded
     active has no rank to defend, so the best usable peer takes over.
-    (Upstream 80f07866 has no `overloaded` trigger; the dead escape is the
-    merge of that trigger with the priority strategy.)"""
+    (The `overloaded` trigger and the priority
+    strategy meet in this case.)"""
     trace = tmp_path / "trace.log"
     trace.write_bytes(b"")  # armed, empty: the first tick's baseline
     monkeypatch.setattr(autoswitch, "_trace_path", lambda switcher: trace)

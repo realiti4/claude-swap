@@ -1756,10 +1756,10 @@ class CredentialStore:
         so losing it early only costs one repeated line.
         """
         # `credential_fingerprint` returns "sha256:<hex>" or
-        # "sha256-full:<hex>" -- deduping (and, before this fix, displaying)
-        # on the first 8 characters of THAT string sliced off the prefix,
+        # "sha256-full:<hex>" -- deduping (or displaying)
+        # on the first 8 characters of THAT string slices off the prefix,
         # not the digest, so two unrelated logins both starting "sha256:"
-        # collided into one dedup key. Dedupe on the full value; display
+        # would collide into one dedup key. Dedupe on the full value; display
         # only the digest's own first 8 hex chars (split(":", 1) is prefix-
         # agnostic: both prefix shapes end in exactly one colon before the
         # digest).
@@ -2559,7 +2559,7 @@ class CredentialStore:
             self._host._logger.warning(f"Could not read backup for retention: {e}")
             return
         if unreadable:
-            # WITHDRAWN: two earlier attempts tried to salvage this path by
+            # NOT SALVAGED HERE: both salvage attempts below work by
             # checkpointing the INCOMING bytes as `.prev`. Both attempts shipped
             # a regression, each found by the next review:
             #

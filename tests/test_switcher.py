@@ -3274,8 +3274,8 @@ class TestListAccountsUsage:
             switcher.list_accounts()
 
         output = capsys.readouterr().out
-        # The state, and what to do about it. It used to print the bare
-        # words "no credentials", which name the problem and stop there —
+        # The state, and what to do about it. The bare
+        # words "no credentials" would name the problem and stop there,
         # and the fix people reach for (/login on whatever account is
         # active) writes the login to the wrong slot.
         assert "no stored login" in output
@@ -3724,7 +3724,7 @@ class TestListAccountsUsage:
         (`record_header_reading` refuses any row with
         `consecutiveFailures > 0`) gets no benefit from waiting out the
         defer window -- only a real retry can heal it, so the deferral is
-        skipped and the old immediate-catch-up behavior applies."""
+        skipped and the catch-up is immediate."""
         import time as time_mod
 
         switcher = ClaudeAccountSwitcher()
@@ -5295,11 +5295,11 @@ class TestActiveAccountRefresh:
 
     # -- a 429 backoff must not also block adopting a fresh login --
     #
-    # `_resync_rotated_backup` was, until now, reachable only from
-    # `_fetch_active_usage`'s success path -- itself reachable only when
+    # `_fetch_active_usage`'s success path reaches `_resync_rotated_backup`
+    # only when
     # `store.reserve` claims the slot. A live server-side backoff (429)
-    # refuses every claim for up to an hour, so a re-login during that
-    # window adopted nothing until the backoff lifted. The
+    # refuses every claim for up to an hour, so from that path alone a re-login
+    # would adopt nothing until the backoff lifted. The
     # collect pass's other claims-blocked branch (just above, in
     # `_collect_usage_entries`) already re-checks expiry locally every tick
     # it cannot claim; it must also resync a healthy, rotated login the same
@@ -5577,10 +5577,10 @@ class TestActiveAccountRefresh:
     # -- a hold (``cswap import-usage``) must not also block adopting a
     # fresh login --
     #
-    # The claims-blocked branch's ``held`` check sat ABOVE this whole block
-    # and used to ``continue`` outright on a held active slot, skipping the
-    # resync along with the expired-sentinel arm. For the hold's duration a
-    # Claude Code rotation left the slot backup on the consumed
+    # A ``held`` check above this whole block that ``continue``d
+    # outright on a held active slot would skip the
+    # resync along with the expired-sentinel arm, so for the hold's duration a
+    # Claude Code rotation would leave the slot backup on the consumed
     # predecessor. The ``how``-parametrized tests cover the hold alongside the
     # backoff: the resync must still run underneath it.
 
@@ -5611,7 +5611,7 @@ class TestActiveAccountRefresh:
         self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict
     ):
         """Control: the live bytes resolve to a DIFFERENT account. The
-        resync's own identity attribution (unchanged by this fix) must still
+        resync's own identity attribution must still
         refuse to write them into slot 1's backup."""
         from claude_swap.usage_store import FetchRecord
 
@@ -5736,8 +5736,8 @@ class TestActiveAccountRefresh:
         """``accounts_snapshot``'s ``access_token_fp`` derivation, exercised
         through the REAL ``accounts_snapshot`` and ``SnapshotSource``'s
         reconcile: a 429 backoff freezes ``fetched_at`` on every
-        pass below, so only the local, no-network fingerprint -- not the
-        OLD local-expiry read, which is False on an unexpired credential
+        pass below, so only the local, no-network fingerprint -- not a
+        local-expiry read, which is False on an unexpired credential
         the server has already rejected -- decides whether a TOKEN_EXPIRED
         sentinel a PREVIOUS pass carried is still owed."""
         import dataclasses
@@ -6422,8 +6422,8 @@ class TestActiveAccountRefresh:
 
         refresh_input becomes `backup` when the live bytes moved or were
         cleared, which makes this a second backup-token POST outside
-        consume_backup_grant. Measured before the fix: with .consume-N.lock
-        held by another process, this path still POSTed the shared grant —
+        consume_backup_grant. Measured without the lock: with .consume-N.lock
+        held by another process, this path still POSTs the shared grant:
         one of the two POSTs wins, the loser gets invalid_grant, and the
         strike lands on a live account.
         """
@@ -6432,22 +6432,22 @@ class TestActiveAccountRefresh:
         switcher = self._switcher(sample_sequence_data)
         holder = FileLock(switcher.credentials_dir / ".consume-1.lock")
         assert holder.acquire(), "could not seed the contended lock"
-        # TWO THINGS WERE WRONG HERE AND THE SECOND HID BEHIND THE FIRST.
+        # `_fetch_active_usage` takes `.consume-N.lock` itself before it can POST
+        # the slot's backup grant, so that is the acquire the holder above contends
+        # for.
         #
-        # 1. It paid the FileLock default (10s) in full — the slowest test in
-        #    the suite by 5x, 10.01s of a 61s run.
-        # 2. It never reached the gate it names. `consume_lock` lives in
-        #    `consume_backup_grant`; this drives `_fetch_active_usage`, which
-        #    hits an EARLIER gate first. Instrumented: the branch under test
-        #    was reached 0 times, and mutating `if not consume_lock.acquire()`
-        #    to `if False` left the test PASSING — on the original 10s version
-        #    too, so this is not a speedup artefact. It was spending ten
-        #    seconds proving something else.
+        # `consume_backup_grant` has an acquire of its own, under the name
+        # `consume_lock`, which this test does not reach: mutating
+        # `if not consume_lock.acquire()` to `if False` leaves it PASSING.
         #
-        # What it actually exercised is worth keeping (a held credential lock
-        # defers rather than POSTs), so that is what it now says, asserted
-        # through the log line that names it. The consume gate gets its own
-        # test below, driving `consume_backup_grant` directly.
+        # `FileLock` waits 10s by default for a contended lock, so its timeout is
+        # shortened below. The refusal under test does not depend on how long the
+        # caller waits, and a full wait would only make the suite slower.
+        #
+        # What this test pins is that a held lock makes the active path defer
+        # rather than POST the grant, with the slot reading as token-expired.
+        # The consume gate gets its own test below, driving
+        # `consume_backup_grant` directly.
         real_init = FileLock.__init__
         try:
             def fast_init(self, lock_path, timeout=0.05):
@@ -9909,8 +9909,8 @@ class TestSwitchSkipsBrokenSlots:
 
     def test_fresh_machine_all_broken_raises(self, temp_home: Path):
         """Both slots lack the CREDENTIAL, which is the only unrecoverable
-        half. Slot 2 used to carry `config=False` here, which no longer makes
-        a slot broken — `_target_config` rebuilds that from the roster.
+        half. `config=False` on slot 2 would not make
+        it broken: `_target_config` rebuilds that from the roster.
         """
         s = self._setup(temp_home)
         self._seed(s, 1, "a@example.com", creds=False)
@@ -9934,8 +9934,8 @@ class TestSwitchSkipsBrokenSlots:
 
         A roster import syncs the account LIST but never credentials, so the
         slot you need to log into is exactly the one with nothing stored. The
-        old behaviour refused it and suggested `--add-account`, which cannot
-        help — there is nothing to add until a login exists. Now the switch
+        alternative of refusing it and suggesting `--add-account` would not
+        help, there is nothing to add until a login exists. The switch
         lands, logged out, so `/login` writes to this slot.
         """
         s = self._setup(temp_home)
@@ -10075,8 +10075,8 @@ class TestSwitchSkipsBrokenSlots:
         }))
 
         # The READ fails, however the platform arranges that. Mode 000 is the
-        # POSIX shape and was the original repro, but Windows ignores it (the
-        # file reads fine there and the premise assert flipped on CI), so the
+        # POSIX shape, but Windows ignores it (the
+        # file reads fine there and the premise assert flips), so the
         # failure is injected at the read instead. What is under test is the
         # branch taken when the value is None with the file still present, not
         # any particular way of getting there.
@@ -10494,7 +10494,7 @@ class TestSwitchSkipsBrokenSlots:
 
         `_pin_file_mode`'s own docstring names this residual: it is entered
         from a write that fell back, and its best-effort delete may have
-        failed. Measured on this branch, one process, no hand-set state:
+        failed. Measured, one process, no hand-set state:
 
             after the write   use_kc=False  unreadable=False  file_ours=True
             post-clear read   value=''      unavailable=False -> GUARD PASSES
@@ -10508,7 +10508,7 @@ class TestSwitchSkipsBrokenSlots:
         `_keychain_op_failed` at the same write, so `keychain_unavailable`
         becomes True and with it `degraded`. Measured in the merged tree the
         DEGRADED guard wins and raises `CredentialReadError` before the
-        post-clear check is reached; alone on this branch it is `SwitchError`
+        post-clear check is reached; alone it is `SwitchError`
         from that check. Two refusals for one state, from two branches that
         closed it independently.
 
@@ -10516,8 +10516,8 @@ class TestSwitchSkipsBrokenSlots:
         contract either way. Naming the narrower `SwitchError` made both green
         branches fail on merge with nothing actually wrong: measured, 1959
         passed and this one red purely on the exception class. Dropping
-        `residual_gone` from the guard still turns it red on this branch,
-        where that is the only witness.
+        `residual_gone` from the guard still turns it red where
+        that is the only witness.
         """
         from claude_swap import macos_keychain as _kc
 
@@ -10796,8 +10796,8 @@ class TestSwitchSkipsBrokenSlots:
         RESULT rather than on the CAUSE conflated them, so the roster's slot
         was marked active and handed the stranger's live credential.
 
-        Measured on the first cut: roster active = 2, live login
-        ``stranger@example.com``, and ``_build_accounts_info`` reported slot 2
+        Measured with the fallback keyed on the result: roster active = 2, live login
+        ``stranger@example.com``, and ``_build_accounts_info`` reports slot 2
         (``b@example.com``) active carrying ``STRANGER-TOKEN``. The TUI then
         shows the stranger's usage under b@'s name, and with the ownership
         oracle unreachable that foreign utilization is recorded into the usage
@@ -10905,10 +10905,10 @@ class TestSwitchSkipsBrokenSlots:
         # A Keychain that ACTUALLY raises, not a routing flag standing in for
         # one. `_keychain_usable_cache` is where ops should be ROUTED, and
         # `_pin_file_mode` sets it deliberately with nothing having failed — so
-        # #196 split the observation ("an op raised") out of the routing
-        # decision, and a test that sets only the routing flag no longer
-        # describes a failure. It passed here in isolation and failed on the
-        # merged tree, which is exactly what the merged-suite gate is for.
+        # the observation ("an op raised") is split out of the routing
+        # decision, and a test that sets only the routing flag does not
+        # describe a failure; the Keychain call has to raise so that the
+        # operation is recorded.
         from claude_swap import macos_keychain as _kc
 
         def locked(*_a, **_kw):
@@ -11084,9 +11084,9 @@ class TestSwitchSkipsBrokenSlots:
         nothing — the slot is already the active one, which is the whole
         state the empty-slot landing exists to produce.
 
-        Measured before the guard: the live credential was cleared, and
+        Without the guard the live credential is cleared, and
         because `from == to` makes `switched` False, `switch_to`'s forced
-        self-activation block overwrote the payload with
+        self-activation block overwrites the payload with
         `reason="activated"` / "Activated Account-1 from stored backup" —
         a restore reported over a backup that does not exist. The TUI then
         read `switched=False` and notified "No switch: activated" after
@@ -11663,10 +11663,10 @@ class TestUsageAwareSwitch:
     def test_plain_rotation_anchors_on_live_account_under_drift(
         self, temp_home: Path
     ):
-        """Plain rotation (no strategy) used to anchor on the stale
-        ``activeAccountNumber`` field, on the premise that nothing kept it in
-        sync so anchoring elsewhere would change behaviour. That premise is
-        gone: only explicit switches move the field now, so a bare
+        """Plain rotation (no strategy) does not anchor on the stale
+        ``activeAccountNumber`` field: nothing keeps it in
+        sync with the live login. Only
+        explicit switches move the field, so a bare
         ``/login`` (or a login adopted into another managed slot) leaves it
         stale exactly like the next-available case above. Anchoring on the
         stale record here skips the live login's true "next" slot (4) and
@@ -11985,11 +11985,11 @@ class TestSwitchTargetLivenessGuard:
         self, temp_home: Path
     ):
         """With only one other switchable account,
-        a struck top candidate used to leave ``_select_best_switchable``
-        landing on ``(None, "none")``, which fell through to plain rotation
-        — and rotation's own filter didn't read ``_slot_token_dead``, so it
-        picked the struck slot right back up and activated the credential
-        this same call had just proven dead."""
+        a struck top candidate leaves ``_select_best_switchable``
+        on ``(None, "none")``, which falls through to plain rotation; a rotation
+        filter that did not read ``_slot_token_dead`` would
+        pick the struck slot right back up and activate the credential
+        this same call has just proven dead."""
         s = self._setup(temp_home)
         self._seed(s, 1, "a@example.com")
         self._seed(s, 2, "b@example.com")
@@ -14332,7 +14332,7 @@ class TestProvenanceGuard:
                 p.stop()
         assert creds_store[("2", "account2@example.com")] == live
 
-    # -- #489 meets this PR's adopt: one foreign live login, three doors. The
+    # -- the generation rescue meets the adopt: one foreign live login, three doors. The
     # adopt (dead slot, or a later login) goes first; the rescue (a newer
     # generation of the slot's own login) second, and it never writes what the
     # adopt refuses on principle: a spent refresh token, or an older login than
@@ -14780,8 +14780,8 @@ class TestProvenanceGuard:
         self, temp_home, mock_claude_config, sample_sequence_data,
     ):
         """A later login its own ids name is adopted on the real store, with no
-        lookup answer. ``attributed`` is inert on this branch, so the store's
-        attribution guard only bites once it is merged with the guard PRs."""
+        lookup answer. ``attributed`` is not read here, so no
+        attribution guard applies on the store."""
         self._add_third_slot(sample_sequence_data)
         switcher, _, _ = self._setup_two_accounts(temp_home, sample_sequence_data)
         switcher.platform = Platform.LINUX
@@ -19703,7 +19703,7 @@ class TestConsumeGate:
         self, temp_home: Path, sample_sequence_data: dict
     ):
         """A bare `/login` into this slot's own account never moves
-        `activeAccountNumber` (95101f58), so the live credential store and
+        `activeAccountNumber`, so the live credential store and
         this slot's backup can hold the SAME refresh lineage while the
         roster still routes this slot through the collect pass
         (`is_active=False`). POSTing the backup grant there retires the
@@ -20773,8 +20773,8 @@ class TestStrikeUnbindsInCollector:
             )
             assert engine_claims, "premise: E won a live claim before T wrote"
             # T's own write proceeds now, exactly as the unpatched call
-            # would -- whatever kwargs the switcher itself passes (none
-            # before the fix, `revoke_claim=False` after).
+            # would -- whatever kwargs the switcher itself passes
+            # (`revoke_claim=False` included).
             return real_clear(nums, idents, **kw)
 
         s._usage_store.clear_dead_token = engine_claims_then_clear
@@ -22668,11 +22668,11 @@ class TestGateUltraReviewFixes:
         """A JSON scalar credential body (a torn write mid-login: e.g. a
         truncated ``.credentials.json`` that happens to parse as a bare
         number) makes ``extract_oauth_data`` raise ``AttributeError``
-        (``int.get`` does not exist), not return None. Before this branch's
-        stale/not-ahead computation was hoisted above both the
-        identity-unreadable and drift-check branches, an ALREADY-STALE
-        profile never reached that extraction at all and fell straight
-        through to the ordinary backup consume. The hoist must not newly
+        (``int.get`` does not exist), not return None. The
+        stale/not-ahead computation sits above both the
+        identity-unreadable and drift-check branches, so an ALREADY-STALE
+        profile reaches that extraction too, on its way
+        to the ordinary backup consume. It must not
         crash that path.
         """
         from claude_swap.session import (
@@ -22745,11 +22745,11 @@ class TestGateUltraReviewFixes:
     def test_a_profile_with_no_expiry_never_crashes_the_drift_check(
         self, temp_home: Path, sample_sequence_data: dict
     ):
-        """`prof_exp` no longer defaults to 0 (dropped so the
+        """`prof_exp` has no default of 0 (so the
         identity-unreadable branch above can't misread an unknown expiry as
         "not ahead"), and this branch's own `prof_exp > cur_exp` shares that
-        same variable. At 9030eb33 an absent `expiresAt` here safely read as
-        `0 > cur_exp` (False, no resync); it must still not crash now that
+        same variable. An absent `expiresAt` here is
+        no reason to resync, and it must not crash even though
         `prof_exp` can be None.
         """
         from claude_swap.session import session_dir_for
@@ -24280,7 +24280,7 @@ class TestActiveReloginRecovery:
         self, temp_home: Path, monkeypatch
     ):
         """The shape in which the active fetch falls back to the backup's
-        grant: the backup expires later than the new login. #199's resync
+        grant: the backup expires later than the new login. The resync
         refuses to overwrite a backup that holds the later generation
         ("backup already newer"), so the attempt ends before any request."""
         from claude_swap.json_output import USAGE_RELOGIN_REQUIRED
@@ -25545,7 +25545,7 @@ class TestALoginLandsInItsOwnSlot:
         self, temp_home: Path, mock_claude_config: Path,
         sample_sequence_data: dict, monkeypatch
     ):
-        """THE RISK THIS FIX CARRIES. Adopting writes over whatever the slot
+        """THE RISK ADOPTION CARRIES. Adopting writes over whatever the slot
         holds. On the measured incident the stored one was dead and the live
         one fresh, but a stale live credential must not clobber a fresher
         backup — the refresh token is the one thing that cannot be re-derived.
@@ -25704,8 +25704,8 @@ class TestALoginLandsInItsOwnSlot:
         """THE MEASURED INCIDENT: a same-lineage rotation whose re-minted
         stamp lands within the jitter window of the dead stored generation's
         must still heal the slot and clear its strike, regardless of which
-        way the jitter fell. The -427ms case is red on 9e702934 — that sign
-        read as an OLDER login and the dead slot's own cure was refused."""
+        way the jitter fell. A comparison without tolerance reads the -427ms case
+        as an OLDER login and refuses the dead slot's own cure."""
         accs = sample_sequence_data["accounts"]
         accs["2"].update(email="b@example.com", uuid="u-2",
                          organizationUuid="o-2")
@@ -26276,16 +26276,16 @@ class TestALoginLandsInItsOwnSlot:
         """THE CREDENTIAL FOLLOWS THE LOGIN; THE ACTIVE POINTER DOES NOT.
         The live store holds slot 1's credential, so slot 1's backup must
         hold it too. Moving `activeAccountNumber` onto it is a separate,
-        now-refused step (see `TestALoginLandsInItsOwnSlot`'s
+        refused step (see `TestALoginLandsInItsOwnSlot`'s
         `..._never_moves_the_active_pointer`): a `/login` is not a request
-        to move the fleet, and the earlier fix that made the roster follow
-        it here is exactly how a live cross-wire incident was created.
+        to move the fleet, and making the roster follow
+        it here is exactly how a live cross-wire incident is created.
 
         Measured on two hosts after a /login as
         slot 2 with slot 3 recorded: nine minutes of "Account-1: usage
         unknown", the old stored token struck again, and the login reached
-        its slot only through the failover's stash. That healed the
-        BACKUP; it should never have healed the roster's active mark too."""
+        its slot only through the failover's stash. Only the
+        BACKUP is to be healed, never the roster's active mark."""
         sample_sequence_data["activeAccountNumber"] = 2
         s = self._owner_slot_fixture(sample_sequence_data)
         live = self._blob("rt-live")
@@ -26302,7 +26302,7 @@ class TestALoginLandsInItsOwnSlot:
         """A recovery had restored slot 1's stored grant into the live
         store while the roster named another slot -- same lineage, nothing
         to attribute, no write needed. Moving `activeAccountNumber` here
-        used to be how the roster caught up to that; it no longer does (a
+        to catch the roster up is not done (a
         `/login`, or a later pass merely re-observing one, is not a request
         to move the fleet -- see `TestABareLoginHealsItsSlotThroughTheEngineTick`
         in test_autoswitch.py). `current_account_number()` reads the live
@@ -26394,10 +26394,10 @@ class TestALoginLandsInItsOwnSlot:
         self, temp_home: Path, mock_claude_config: Path,
         sample_sequence_data: dict,
     ):
-        """A /login is the whole registration -- an account no slot owns
-        used to be logged as "no managed slot owns it; backup left
-        untouched" and the login survived only until the next switch
-        replaced it. Registering the slot is enrolment, not a switch:
+        """A /login is the whole registration -- an account no slot owns,
+        merely logged as "no managed slot owns it; backup left
+        untouched", would survive only until the next switch replaced it.
+        Registering the slot is enrolment, not a switch:
         `activeAccountNumber` must stay whatever it already was."""
         sample_sequence_data["activeAccountNumber"] = 2
         s = self._owner_slot_fixture(sample_sequence_data)
@@ -26668,12 +26668,12 @@ class TestLoginRestore:
         if condition == "quarantined":
             monkeypatch.setattr(s, "_slot_token_dead", lambda num, email: num == "2")
         elif condition == "quarantined_while_suppressed":
-            # The suppression gate used to sit ahead of every
+            # A suppression gate ahead of every
             # refusal below it (quarantined, expired, no usable stored
-            # login) -- a suppressed engine short-circuited to WAITING
+            # login) would short-circuit a suppressed engine to WAITING
             # before ever reaching this one, instead of answering the same
             # NONE a live engine hitting the SAME quarantine would. Gated
-            # right before the write now, so this must read identically to
+            # right before the write, so this must read identically to
             # plain "quarantined" above.
             monkeypatch.setattr(s, "_slot_token_dead", lambda num, email: num == "2")
             s._suppress_login_restore_write = True
@@ -26699,10 +26699,10 @@ class TestLoginRestore:
             }}}))
         elif condition == "engine_quarantined_read_fails":
             # The entry matches A's backup exactly as already read
-            # under the lock a few lines up -- but the OLD
-            # `_engine_quarantined` re-read that same backup itself
-            # (unlocked, via the plain reader) and that second read
-            # fails, returning "". The fix takes the locked read's own
+            # under the lock a few lines up -- but an
+            # `_engine_quarantined` that re-reads that same backup itself
+            # (unlocked, via the plain reader) would see that second read
+            # fail, returning "". It takes the locked read's own
             # fingerprint as an argument instead, so this failure must
             # never make the check answer "not quarantined".
             state_path = s.backup_dir / "autoswitch_state.json"
@@ -26756,9 +26756,9 @@ class TestLoginRestore:
         ):
             # The re-check UNDER THE LOCK (switcher.py's "re-verify
             # D's OWN backup ... under the lock too"), not the unlocked
-            # candidacy read a few lines above it in the source -- both now
+            # candidacy read a few lines above it in the source -- both
             # call `_read_account_credentials_ex` for D's pair (the unlocked
-            # one was moved onto it too), so patching that pair
+            # one too), so patching that pair
             # unconditionally trips the FIRST (unlocked) call and the
             # locked re-check this row exists to prove never runs. D's
             # pair is call-counted: the first call is real (the unlocked
@@ -26999,7 +26999,7 @@ class TestLoginRestore:
         # Not also "live is unchanged": with only 1 and 2 in the roster,
         # excluding 2 with 1 already active leaves no OTHER candidate
         # `_perform_switch` could move to -- that would hold regardless of
-        # whether settle ran, so it cannot discriminate this fix.
+        # whether settle ran, so it cannot discriminate.
         settle.assert_not_called()
 
     def test_live_write_time_takes_the_later_of_mdat_and_the_file(
@@ -27232,8 +27232,8 @@ class TestLoginLineHelper:
         self, temp_home: Path, mock_claude_config: Path,
         sample_sequence_data: dict, caplog, monkeypatch,
     ):
-        """The generic ``except Exception`` used to leave a
-        detected login silently unlogged -- exactly the failure mode this
+        """The generic ``except Exception`` must not leave a
+        detected login silently unlogged -- the failure mode the
         whole logging chain exists to close."""
         import logging
 
@@ -28320,7 +28320,7 @@ def test_keychain_blind_probes_rather_than_reading_an_unset_cache(
     the keychain — so without the probe a locked keychain is indistinguishable
     from a probed one and the answer is False either way.
 
-    Measured before this: removing the two probe lines left 2300 passed.
+    Without this test, removing the two probe lines leaves the suite green.
     """
     switcher = ClaudeAccountSwitcher()
     switcher.platform = Platform.MACOS

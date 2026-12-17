@@ -338,7 +338,7 @@ ERROR_NOTES = {
 TOKEN_PLACEHOLDER_DOMAIN = "@token.local"
 
 SENTINEL_NOTES = {
-    # Not always the ≤1m the wording used to promise: this also covers an
+    # Not promised within a minute: this also covers an
     # unreadable session record, where liveness is unknown and nothing
     # refreshes it until the record is repaired (a debug log names the slot
     # and the record when that is why a candidate is being skipped).
@@ -352,7 +352,7 @@ SENTINEL_NOTES = {
     # Ends in `cswap login`: `sentinel_note` appends the slot number, and
     # `login` signs the slot in without switching to it first.
     USAGE_RELOGIN_REQUIRED: "re-login may be needed — a stored credential's refresh failed; if it persists, run: cswap login",
-    # This one used to render as the bare words "no credentials", which state
+    # The words "no credentials" alone would state
     # the problem and omit the fix. The fix is: BE on the slot, then log in —
     # `/login` writes to whichever account is active, so switching first is
     # the part people miss. `_resync_rotated_backup` then seeds the backup on
@@ -1339,12 +1339,12 @@ class ClaudeAccountSwitcher:
         it may be older than the login claude holds, so it is no evidence
         that the profile is level with the backup.
 
-        ``attributed`` is a merge seam for feat/pin-package-seam's write-time
-        attribution guard (not yet present on this branch alone): pass it only
+        ``attributed`` states that the caller proved the write is the slot's own.
+        Neither this method nor the store enforces anything on it: pass it only
         when THIS call site has independently established that ``credentials``
-        belongs to ``(account_num, email)``, never as a blanket default. Inert
-        here — nothing on this branch reads it yet — so it round-trips harmless
-        until the two branches merge and the store side starts enforcing it.
+        belongs to ``(account_num, email)``, never as a blanket default. It is
+        inert, since nothing reads it, and so it has no effect on the write
+        or on what the store keeps.
 
         The store performs the pure write and raises on failure *before* returning,
         so ``_post_backup_write`` (the session-invalidation chokepoint) runs at
@@ -3448,14 +3448,14 @@ class ClaudeAccountSwitcher:
                             and prof_oauth.get("refreshToken")
                             and oauth.credential_fingerprint(profile)
                             != oauth.credential_fingerprint(refresh_input)
-                            # `prof_exp` no longer defaults to 0 (the branch
-                            # above's fix dropped that default so an
+                            # `prof_exp` has no default of 0 (the branch
+                            # above leaves it unset so an
                             # UNKNOWN expiry can't misread as "not ahead"),
-                            # so this comparison can no longer assume a
+                            # so this comparison cannot assume a
                             # number: guard it the same way, or an absent
                             # `expiresAt` here raises TypeError on
-                            # `None > cur_exp` where 9030eb33 safely read
-                            # `0 > cur_exp` as False (no resync).
+                            # `None > cur_exp`, and an unknown expiry is
+                            # no reason to resync, so it compares as False.
                             and type(prof_exp) in (int, float)
                             and prof_exp > cur_exp
                         ):
@@ -4574,7 +4574,7 @@ class ClaudeAccountSwitcher:
         ):
             return False
         if entry is not None:
-            # #199's adopt doors refuse these too: a spent grant heals nothing
+            # The adopt doors refuse these too: a spent grant heals nothing
             # and would clear an accurate quarantine; ids naming another slot
             # are another account's login.
             if oauth.refresh_token_spent(profile):
@@ -5043,7 +5043,7 @@ class ClaudeAccountSwitcher:
             order.append(int(num))
             order.sort()
         # Never moves `activeAccountNumber` here either -- same rule as the
-        # other automatic-resync sites (`fc3f288b`): a bare `/login` is
+        # other automatic-resync sites: a bare `/login` is
         # enrolment, not a switch, whatever the active slot currently is.
         # `current_account_number()` already reads the live identity
         # directly and needs no help from this bookkeeping field.
@@ -5408,7 +5408,7 @@ class ClaudeAccountSwitcher:
         if not accounts or os.environ.get("CLAUDE_SECURESTORAGE_CONFIG_DIR"):
             return label_slot, None
         try:
-            # The live item, never the memo (4ac7235c): it decides the slot,
+            # The live item, never the memo: it decides the slot,
             # and _build_accounts_info builds the active row from it.
             with macos_keychain.fresh_reads():
                 active = self._read_active_credentials()
@@ -7867,7 +7867,7 @@ class ClaudeAccountSwitcher:
                         # expiry consume it if the backup write below fails.
                         # A torn `sequence.json` (a roster renumber
                         # mid-flight) makes `account_identity` raise here —
-                        # wrapped as b77c2167 wrapped the pre-consume gate's
+                        # wrapped like the pre-consume gate's
                         # own read: degrade rather than lose the
                         # already-consumed successor by escaping uncaught.
                         try:
@@ -8015,11 +8015,11 @@ class ClaudeAccountSwitcher:
                     if not backup_ok:
                         # A REFRESH TOKEN IS ONE-TIME-USE, so the bytes still
                         # in the slot are spent the instant the POST returns.
-                        # `backup_ok` used to have no consequence: with the
-                        # live write succeeding the fetch reported success and
-                        # the slot kept a token the server had already retired.
-                        # Nothing surfaced it until that account went inactive,
-                        # when every refresh answered `invalid_grant` and the
+                        # Ignoring `backup_ok` is silent: with the
+                        # live write succeeding the fetch would report success and
+                        # the slot would keep a token the server has already retired.
+                        # Nothing would surface it until that account goes inactive,
+                        # when every refresh answers `invalid_grant` and the
                         # slot read "re-login needed" for a login nobody had
                         # done anything wrong to.
                         #
@@ -8786,7 +8786,7 @@ class ClaudeAccountSwitcher:
         # `_ex`, not the plain reader --
         # the plain reader answers "" for a read that just failed the same
         # way it answers "" for a genuinely empty backup, so a transient
-        # failure right here used to read as "D's own backup doesn't hold
+        # failure read through the plain one would mean "D's own backup doesn't hold
         # this yet" (a permanent NONE) instead of the transient WAITING
         # every other read failure in this method answers.
         d_backup, d_unreadable = self._read_account_credentials_ex(d_num, d_email)
@@ -9282,9 +9282,9 @@ class ClaudeAccountSwitcher:
         }
         info_by_num = {str(info[0]): info for info in accounts_info}
         # Scoped-window models, passed through to `entries()` for call-site
-        # symmetry with `UsageStore.mark_at_limit` (a since-removed
-        # 429-stale trust bound used to read per-model resets here —
-        # `entries()` no longer itself does anything with `models`; see its
+        # symmetry with `UsageStore.mark_at_limit` (no
+        # trust bound here reads per-model resets:
+        # `entries()` itself does nothing with `models`; see its
         # own docstring).
         _threshold, _weekly_threshold, models = self._poll_policy_inputs()
         sentinels: dict[str, str] = {}
@@ -10164,8 +10164,8 @@ class ClaudeAccountSwitcher:
         and the only thing that resyncs that backup runs inside the fetch the
         strike refuses, so the loop cannot open itself.
 
-        BUT LIVE MOVING IS NOT ENOUGH, and an earlier cut that used it alone
-        released an ordinary rotation of a still-dead lineage. A refresh does
+        BUT LIVE MOVING IS NOT ENOUGH: used alone it would also
+        release an ordinary rotation of a still-dead lineage. A refresh does
         not extend ``refreshTokenExpiresAt``; only a fresh login mints a new
         one. So a live refresh lifetime that ends LATER than the backup's is
         the signature of a login, and nothing else produces it.
@@ -11490,7 +11490,7 @@ class ClaudeAccountSwitcher:
                     )
                 target = fallback
             # A dead verdict from `_perform_switch`'s own liveness probe
-            # (issue #199) advances to the next switchable, non-dead slot
+            # advances to the next switchable, non-dead slot
             # rather than falling through with nothing activated.
             candidates = [target] + [
                 str(num) for num in sequence
@@ -11654,7 +11654,7 @@ class ClaudeAccountSwitcher:
             # up; see `_select_best_switchable`'s `exclude` docstring), so
             # this can loop at most once per slot before landing on
             # "none"/"stay"/a live target. A dead verdict from
-            # `_perform_switch`'s own pre-lock liveness probe (issue #199)
+            # `_perform_switch`'s own pre-lock liveness probe
             # advances the same way — it is the one place that probes,
             # strikes, and activates, so a struck top candidate can never be
             # the one this call ends up switching onto.
@@ -11760,8 +11760,8 @@ class ClaudeAccountSwitcher:
         #
         # Every strategy anchors on the live account (current_num), not the
         # recorded activeAccountNumber: only an explicit switch moves that
-        # field now (`_make_active_if_live`, which used to resync it on every
-        # automatic credential refresh, was deliberately removed), so a bare
+        # field (`_make_active_if_live` does not resync it on any
+        # automatic credential refresh), so a bare
         # `/login`, or a login adopted into another managed slot, leaves it
         # stale exactly like the usage-aware drift case below. Anchoring
         # plain rotation on the stale field then skips the live login's true
@@ -11771,7 +11771,7 @@ class ClaudeAccountSwitcher:
         # the case the two values can't differ.
         #
         # The whole scan is retried, bounded by the candidate count, when
-        # `_perform_switch`'s own liveness probe (issue #199) proves a
+        # `_perform_switch`'s own liveness probe proves a
         # selected candidate dead: `struck` (below) makes the same scan skip
         # that slot on the next pass, so the retry always makes progress
         # rather than reselecting it. `_slot_token_dead` alone cannot carry
@@ -11904,7 +11904,7 @@ class ClaudeAccountSwitcher:
             # pointlessly rewrite the live credentials (issue #79's hazard, on
             # the strategy path). Provenance-aware: only a no-op when the live
             # credential matches the slot's backup (or the divergence can't be
-            # classified — pre-fix behavior, silent); a resolved divergence
+            # classified: silent, as without the classification); a resolved divergence
             # falls through so _perform_switch can reconcile it.
             provenance: dict | None = None
             if next_account == current_num:
@@ -12062,7 +12062,7 @@ class ClaudeAccountSwitcher:
                         message=f"Already on Account-{target_account} ({email})",
                     )
 
-        # The switch-time liveness guard (issue #199) lives in
+        # The switch-time liveness guard lives in
         # `_perform_switch` itself — the one choke point every activation
         # routes through — so this call gets it for free; a dead verdict
         # raises `TargetCredentialDead` after striking the slot, and an
@@ -13176,8 +13176,8 @@ class ClaudeAccountSwitcher:
         # destination, not a failure — it is what a roster import leaves
         # behind, and the only way to fill one is to BE on it and log in.
         # Returning "" lets `_perform_switch` route to
-        # `_switch_to_empty_slot`; raising sent the one slot you needed to
-        # reach to "re-add the account", which is the case #199 exists to fix.
+        # `_switch_to_empty_slot`; raising would send the one slot you need to
+        # reach to "re-add the account", which fills nothing.
         # The UNREADABLE raise above stays: that one must not become a re-add.
         return ""
 
@@ -13356,7 +13356,7 @@ class ClaudeAccountSwitcher:
         credentials without backing the live ones up first (post-import recovery
         when the live login is stale).
 
-        The one choke point for the switch-time liveness guard (issue #199):
+        The one choke point for the switch-time liveness guard:
         every caller with more than one candidate (`switch`'s "best" ranking,
         plain rotation, the fresh-machine walk) or exactly one (`switch_to`)
         routes activation through here, so probing here — pre-lock, after the
@@ -13461,7 +13461,7 @@ class ClaudeAccountSwitcher:
                         "identity is rewritten, or switch to another account."
                     )
 
-        # Switch-time liveness guard (issue #199), pre-lock: confirm the
+        # Switch-time liveness guard, pre-lock: confirm the
         # target's stored credential is actually accepted by the API before
         # it is ever activated. `probed_fp` is compared against the STORE's
         # fingerprint once the lock is held (see the docstring) rather than

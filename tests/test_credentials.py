@@ -765,8 +765,8 @@ class TestTheTwoLiveStoresCanDisagreeAndTheFRESHERWins:
 
     MEASURED on a host where every login appeared to vanish:
 
-        plaintext file   refreshTokenExpiresAt 09-26 18:01   (the login just made)
-        Keychain         refreshTokenExpiresAt 09-06 15:28   (weeks older)
+        plaintext file   refreshTokenExpiresAt later    (the login just made)
+        Keychain         refreshTokenExpiresAt earlier  (weeks older)
         what cswap read  the Keychain
 
     The read took the Keychain and stopped, so the login was never seen — and
@@ -805,7 +805,7 @@ class TestTheTwoLiveStoresCanDisagreeAndTheFRESHERWins:
             "claude_swap.macos_keychain.get_password",
             _keychain({CLAUDE_CODE_KEYCHAIN_SERVICE: kc} if kc else {}, []),
         )
-        # The cross-lineage arm now asks which STORE WAS WRITTEN LAST (file
+        # The cross-lineage arm asks which STORE WAS WRITTEN LAST (file
         # mtime vs the Keychain item's `mdat`), not `refreshTokenExpiresAt` —
         # so every test in this class must say what the Keychain's `mdat`
         # was. Default None: no evidence, same as an item `security` cannot
@@ -827,8 +827,8 @@ class TestTheTwoLiveStoresCanDisagreeAndTheFRESHERWins:
         # Stamps are not ordered ACROSS accounts (a later login
         # can carry an EARLIER `refreshTokenExpiresAt`), so the file must
         # still win on mtime evidence alone even with the earlier stamp --
-        # the old code's direction gate (file wins only when ITS stamp is
-        # later) silently kept the Keychain here instead.
+        # a direction gate (file wins only when ITS stamp is
+        # later) would silently keep the Keychain here instead.
         (9_000, 1_000),
     ])
     def test_a_newer_login_in_the_FILE_wins(
@@ -988,7 +988,7 @@ class TestTheTwoLiveStoresCanDisagreeAndTheFRESHERWins:
         never even be CONSULTED for a same-lineage pair, whatever the
         mtimes say. The file here is written by this very test (so its
         mtime is "now", far later than the stale ``kc_mdat`` below) and
-        would win under the old ordering, which checked mtime/mdat BEFORE
+        would win if mtime/mdat were checked BEFORE
         classifying the pair as same- or cross-lineage. But it is the OLDER
         generation of the SAME login (earlier access-token ``expiresAt``),
         so the same-lineage arm's own tiebreak must keep the Keychain."""

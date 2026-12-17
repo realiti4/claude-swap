@@ -157,7 +157,7 @@ def test_non_live_shapes_rank_and_render_like_an_absent_window(shape):
     ref_body = _api(shape)
     ref_body.pop("five_hour", None)
     ref, got, now = oauth.build_usage_result(ref_body), _usage(shape), time.time()
-    # The two rank lines guard no-regression: they hold on the old code too.
+    # The two rank lines guard no-regression only.
     assert oauth.account_headroom(got) == oauth.account_headroom(ref)
     assert consume_first_rank_key(got, 90.0, now) == consume_first_rank_key(ref, 90.0, now)
     assert _describe(got) == _describe(ref)  # the poll event's windows
@@ -203,7 +203,7 @@ def test_the_both_title_labels_its_numbers():
 
 
 def test_a_missing_5h_line_is_not_a_preference():
-    # Guards no-regression (holds on the old code too). Same 7d: one account
+    # Guards no-regression only. Same 7d: one account
     # with a live low 5h, one without. Same rank key.
     seven = {"pct": 67.0, "resets_at": _iso(5 * 86400)}
     live_low = {"five_hour": {"pct": 10.0, "resets_at": _iso(3600)}, "seven_day": seven}
@@ -215,7 +215,7 @@ def test_a_missing_5h_line_is_not_a_preference():
 
 @pytest.mark.parametrize("shape", NOT_LIVE)
 def test_a_threshold_with_no_weekly_line_still_leaves_a_no_5h_account_at_its_7d(shape):
-    # Guards no-regression: holds on the old code too.
+    # Guards no-regression only.
     usage = _usage(shape)
     for pct, over in ((97.0, True), (96.0, False)):
         usage["seven_day"]["pct"] = pct

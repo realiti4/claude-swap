@@ -140,10 +140,10 @@ class TestExtendedTrust:
     A row whose last poll attempt FAILED is capped at POST_429_MIN_INTERVAL_S
     instead, whatever the error kind, Retry-After, backoff state or a
     window's own reset says: a reading the poller could not refresh must go
-    unknown quickly, not stay trusted on a stale percentage. This replaces
-    the old rule (commits 64840952, dd5c9ac1) that extended a 429's trust to
-    its window's reset or RATE_LIMIT_TRUST_MAX_AGE_S -- the owner's order
-    overrides that past the poll period; an out-of-band wall the pin itself
+    unknown quickly, not stay trusted on a stale percentage. Nothing
+    extends a 429's trust to
+    its window's reset or past the poll period;
+    an out-of-band wall the pin itself
     saw is UsageStore.mark_at_limit's job instead (see TestMarkAtLimit).
     """
 
@@ -178,9 +178,9 @@ class TestExtendedTrust:
     def test_backoff_expiry_does_not_extend_trust_past_the_poll_period(
         self, store, clock
     ):
-        # The old rule kept a failed row trusted once its OWN backoff expired,
-        # up to TRUST_MAX_AGE_S. That extension is gone: backoff state no
-        # longer matters to trust, only age since the last success does.
+        # A failed row is not trusted again once its OWN backoff expires,
+        # up to TRUST_MAX_AGE_S or otherwise: backoff state does not
+        # matter to trust, only age since the last success does.
         store.record({"1": FetchRecord(usage=USAGE)}, IDENT)
         store.record({"1": FetchRecord(error="timeout")}, IDENT)
         clock.advance(BACKOFF_BASE_S + 1)
@@ -191,8 +191,8 @@ class TestExtendedTrust:
     def test_a_far_future_429_reset_does_not_extend_trust_either(
         self, store, clock
     ):
-        # The old rule trusted a 429-frozen reading up to its window's own
-        # reset. Gone: a reset far in the future no longer rescues a stale
+        # A 429-frozen reading is not trusted up to its window's own
+        # reset: a reset far in the future does not rescue a stale
         # poll past the poll period.
         from datetime import datetime, timezone
 
@@ -462,7 +462,7 @@ class TestWallMarkIdentity:
         self, store, clock
     ):
         # Voided by the row's own (email, organizationUuid) guard, not by
-        # new code: this arm passes on the pre-fix head too.
+        # any code the mark adds.
         store.mark_at_limit("1", {"1": self.A})
         assert store.entries({"1": self.A})["1"].walled
 
@@ -766,8 +766,8 @@ class TestBackoff:
         regardless of arm, well inside this park cap. The 429 arm's own park
         cap (`RETRY_AFTER_FLOOR_CAP_S`, 4500s) is pinned by
         `test_the_floor_cap_is_the_measured_block_plus_the_margin` — there is
-        no longer a wider 429-only trust ceiling to check it against (the old
-        `RATE_LIMIT_TRUST_MAX_AGE_S` this replaced is gone).
+        no wider 429-only trust ceiling to check it against: every
+        arm shares the one.
         """
         for ask in (3601.0, 4500.0, 7200.0, 86_400.0, float("inf")):
             wait = usage_store._failure_backoff_s(1, ask, rate_limited=False)
@@ -1601,7 +1601,7 @@ class TestDeadTokenQuarantine:
         self, store, clock
     ):
         """DELIBERATE. A future reader will see that `due_candidate` asks the
-        UNBOUND question and take it for the bug this PR fixed elsewhere. It is
+        UNBOUND question and take it for a bug. It is
         not: the bound verdict ranges over the live credential AND the slot
         backup, neither of which the store can read, and the only caller has
         already healed every case it could determine. What reaches this line is
@@ -1653,9 +1653,9 @@ class TestDeadTokenQuarantine:
         """`revoke_claim=False`: a lock-free heal (no credential change, no
         network) must not be able to void a lease it did not issue.
 
-        Measured before this guard existed: a zero-strike row holding a
-        live fetch claim (a collector's in-flight lease) had `claimId`
-        nulled by `clear_dead_token` unconditionally — reachable from the
+        Without the guard, a zero-strike row holding a
+        live fetch claim (a collector's in-flight lease) has `claimId`
+        nulled by `clear_dead_token` unconditionally, reachable from the
         TUI's lock-free 3s `fetch=set()` poll, every tick, with no strikes
         involved at all. `record()` fences its own writes on `claimId`, so
         that silently discarded a concurrent collector's in-flight fetch

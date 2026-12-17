@@ -86,10 +86,10 @@ def duplicate_names(source: str, where: str = "") -> list[str]:
 class TestNoModuleDefinesTheSameNameTwice:
     """A merge can leave two `def clear_pin` in one module and no test notices.
 
-    Measured on this branch: #210 rewrote `clear_pin` from `-> bool` to
-    `-> tuple[bool, str]`, this branch still carried the old one, and the
-    integration merge kept BOTH — the later definition silently won, so every
-    test passed and the shadowed one sat there as a trap. It is a trap because
+    A shape a merge produces: one side rewrites `clear_pin` from `-> bool` to
+    `-> tuple[bool, str]`, the other still carries the old one, and the
+    merge keeps BOTH: the later definition silently wins, so every
+    test passes and the shadowed one sits there as a trap. It is a trap because
     which definition wins is decided by ORDER, and order is decided by whichever
     side of the next merge git happens to emit first: flip it and callers doing
     `ok, msg = clear_pin(...)` get a bool to unpack.

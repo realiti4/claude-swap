@@ -202,8 +202,8 @@ class TestAccountSnapshotPolicyField:
         positional construction in the repo.
         """
         names = [f.name for f in dataclasses.fields(AccountSnapshot)]
-        # Fields added since (the token fingerprint, the plan) sit between or
-        # after, so "last" is no longer the proxy: `policy` must come after
+        # Other fields (the token fingerprint, the plan) sit between or
+        # after, so "last" is not the proxy: `policy` must come after
         # `disabled`, so it is not inserted ahead of a positional argument.
         assert names.index("policy") > names.index("disabled")
 

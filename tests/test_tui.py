@@ -967,8 +967,8 @@ class TestMiniAccountText:
         so an account whose only window is a per-model (e.g. Fable) limit
         below its cap fell all the way through to "usage unknown" — while
         `account_card_text` renders the same `Fable 99%` row from the same
-        `usage_rows` one screen over. Same rendering gap `c209903` closed for
-        spend, left open for scoped.
+        `usage_rows` one screen over. The spend row's rendering gap, for
+        scoped windows.
 
         Staleness rides the same axis as the spend row above: this branch is
         the OTHER place a pct is emitted, and an undimmed reading asserts a
@@ -2164,8 +2164,8 @@ class TestAutoScreen:
             assert not (tmp_path / "settings.json").exists()
             assert "cache-aware" not in summary.render().plain
 
-            # `dynamic` is not a strategy on this branch (the file value is
-            # clamped), so the state is injected, as a file could once it is.
+            # `dynamic` is not a strategy here (the file value is
+            # clamped), so the state is injected.
             screen._settings = replace(screen._settings, strategy="dynamic")
             screen._configured_strategy = "dynamic"
             screen.refresh_bindings()
@@ -2769,9 +2769,9 @@ class TestTheAutoFlagIsTheOnlyRouteToLive:
     by `TestAutoScreen::test_opens_in_dry_run_and_store_only`, which drives
     the real keypress; these two cover the flag's own halves.
 
-    A persisted `autoStartLive` setting used to override this, so one
-    confirmed "Go live" made every later launch switch accounts unasked, on
-    every machine sharing settings.json. The setting is gone.
+    A persisted `autoStartLive` setting overriding this would let one
+    confirmed "Go live" make every later launch switch accounts unasked, on
+    every machine sharing settings.json. No such setting exists.
     """
 
     @pytest.mark.asyncio
@@ -2813,11 +2813,11 @@ class TestTheAutoFlagIsTheOnlyRouteToLive:
 class TestUnswitchableRowsAreListed:
     """A slot you cannot switch to must still appear, with the reason.
 
-    It used to be filtered out of "Next best" entirely. On a machine that
-    had imported the account roster but not the credentials — which is the
+    Filtered out of "Next best", it would vanish: on a machine that
+    has imported the account roster but not the credentials (which is the
     normal state right after a sync, since credentials deliberately do not
-    travel — the auto view showed two accounts while the engine's own log
-    line listed five. An absent row reads as "not configured"; a row that
+    travel), the auto view would show fewer accounts than the engine's own log
+    line lists. An absent row reads as "not configured"; a row that
     says why reads as "here is what to do".
     """
 
@@ -2916,11 +2916,11 @@ class TestUnswitchableRowsAreListed:
         not be read right now (locked keychain, no GUI session) is unswitchable
         for a different reason, and its own sentinel already says which.
 
-        This arm never consulted it, so the row printed the `no stored login —
+        An arm that does not consult it prints the `no stored login —
         switch here, then log in (`cswap add` …)` advice, and taking it burns a
         working stored grant by overwriting it with whatever is live. The same
-        dead end `switcher.py`'s `_static_usage_sentinel` comment says was
-        removed from three other sites; this arm was a fourth.
+        dead end `switcher.py`'s `_static_usage_sentinel` comment describes;
+        this arm must not reach it either.
         """
         out = self._render(self._snap(
             self._acct("1", "a@x.com", switchable=True),

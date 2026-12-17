@@ -1376,7 +1376,7 @@ class TestExportUnderARelabelledConfig:
             _seed_account(s, num, email, creds={"claudeAiOauth": {
                 "accessToken": f"at-{num}", "refreshToken": f"rt-{num}",
             }})
-        # Raw, as Claude Code writes it: cswap's writer drops the ids (#199).
+        # Raw, as Claude Code writes it: cswap's writer drops the ids.
         get_credentials_path().write_text(json.dumps({"claudeAiOauth": {
             "accessToken": "at-2-live", "refreshToken": "rt-2-live",
             "accountUuid": "acct-2",
@@ -2714,10 +2714,10 @@ class TestImportUsage:
         self, temp_home: Path
     ):
         """The read-only twin: ``list --read-only`` skips the write-capable
-        collect loop entirely and used to run its own, separate expired-check
-        with no held exemption at all -- so a held active slot with an
-        expired live token read ``token_expired`` there while plain ``list``
-        already showed its reading. Both must agree."""
+        collect loop entirely, so a separate expired-check there
+        with no held exemption would read a held active slot with an
+        expired live token as ``token_expired`` while plain ``list``
+        shows its reading. Both must agree."""
         s = _linux_switcher(temp_home)
         _seed_account(s, 1, "alice@example.com")
         (temp_home / ".claude.json").write_text(json.dumps(
@@ -2748,8 +2748,8 @@ class TestImportUsage:
         reads ``last_good``/``age_s`` as measured). A slot marked at-limit
         before it was ever fetched has no measured reading to export -- the
         JSON export must say so with a non-"ok" status instead of handing
-        ``import-usage`` an "ok" row with no ``usageAgeSeconds``, which used
-        to raise ``TransferError`` and refuse the whole document."""
+        ``import-usage`` an "ok" row with no ``usageAgeSeconds``, which
+        raises ``TransferError`` and refuses the whole document."""
         from claude_swap.usage_store import UsageStore
 
         s = _linux_switcher(temp_home)
@@ -2791,7 +2791,7 @@ class TestImportUsage:
         s._usage_store.mark_at_limit("1", identity)
         premise = s._usage_store.entries(identity)["1"]
         assert premise.walled and premise.last_good is not None  # premise
-        # The switch decision still sees the wall, unchanged by this fix.
+        # The switch decision still sees the wall.
         assert premise.decision_value()["five_hour"]["pct"] == 100.0
 
         payload = s.list_accounts(json_output=True, read_only=True)
