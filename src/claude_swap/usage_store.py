@@ -1078,12 +1078,12 @@ def _failure_backoff_s(
     # which now happens almost immediately (360s in) rather than needing the
     # park's own length (3600s or 4500s) to elapse first.
     #
-    # SUPERSEDED — the table below was measured against
-    # the trust ceiling then current (`RATE_LIMIT_TRUST_MAX_AGE_S`, 7200s on
-    # the 429 arm), since deleted; it was replaced with the single 360s
-    # `poll_policy.POST_429_MIN_INTERVAL_S` ceiling the table above now uses.
-    # The comparison and its numbers are kept as the historical record of
-    # what that table showed, not as a description of current behaviour.
+    # The table below compares parks under a 7200s trust ceiling on the
+    # 429 arm (`RATE_LIMIT_TRUST_MAX_AGE_S`), not under the single 360s
+    # `poll_policy.POST_429_MIN_INTERVAL_S` ceiling that the table above
+    # uses. No 7200s ceiling applies in the code, so the numbers in the
+    # table below do not describe current behaviour. Read them only as a
+    # comparison of the two park caps.
     #
     # The table above does not show the blind window is only
     # PRE-EXISTING. That it matches a real upstream/main worktree byte

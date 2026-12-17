@@ -12029,7 +12029,7 @@ class TestStoppedEngineDoesNotAct:
         the loop falls out the bottom into the diagnosis block at
         :1371-1391, which has no gate of its own.
 
-        Measured without the gate, one candidate, stop landing inside
+        Measured without the gate at :1336, one candidate, stop landing inside
         `_freshen_target` with status "transient":
 
             outcome=ERROR reason=None
@@ -12070,7 +12070,7 @@ class TestStoppedEngineDoesNotAct:
         """Second harm: `_quarantine` runs on the LAST candidate's
         status before the loop-top gate ever gets a chance to fire again.
 
-        Measured without the gate, one candidate, stop landing inside
+        Measured without the gate at :1336, one candidate, stop landing inside
         `_freshen_target` with status "invalid_grant":
 
             {'2': {'email': 'b@example.com', 'reason': 'invalid_grant', ...}}
