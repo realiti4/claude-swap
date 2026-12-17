@@ -476,7 +476,7 @@ class UsageEntry:
         reading (``_drop_rolled_windows``, reusing the same relevant-window
         enumeration ``_earliest_reset`` sorts, rather than a second
         predicate). A reading with nothing left once every relevant window
-        is dropped is None (unknown), same as before.
+        is dropped is None (unknown).
 
         A ``trust_extended`` read past ``STALE_OK_S`` (consecutive
         failures, a live claim, a scheduled next poll) has no such poll: a
@@ -649,7 +649,7 @@ def _drop_rolled_windows(
     unknown one). Reuses ``oauth.relevant_windows`` — the same enumeration
     ``_earliest_reset`` sorts — rather than a second notion of which
     windows matter. Returns ``None`` only when every relevant window has
-    rolled: the reading is then genuinely unusable, same as before.
+    rolled: the reading is then genuinely unusable.
     """
     rolled = {
         label

@@ -722,7 +722,7 @@ def _probe_source_fresh(entries: dict | None, num: str, now: float) -> bool:
     altogether (``_row_eligible``), so admitting one here would spend the
     tick's one probe slot on a candidate that cannot resolve its reset while
     the hold lasts. ``entries=None`` (a caller with no store-entry data, e.g.
-    a direct unit-test call predating probing, or a display) skips the gate
+    a direct unit-test call) skips the gate
     rather than refusing every candidate.
     """
     if entries is None:
@@ -3384,7 +3384,7 @@ class AutoSwitchEngine:
         that leaves nothing.
 
         ``self._last_probe_num`` is set (not returned — this method's 4-tuple
-        contract is called directly by tests that predate probing and must
+        contract is what tests calling it directly unpack, and they must
         not have to learn a 5th field) to the one account this decision
         admitted past the reset-unknown gate, or ``None``. ``_tick_inner``
         reads it right after calling this to name the eventual switch

@@ -1481,7 +1481,7 @@ class TestDecisionTable:
         0.0}`` filler. That filler carries no reported reset either, so
         consume-first's own `reset-unknown` idle hold fires (the SAME hold
         `test_reset_unknown_when_active_reset_missing` already covers),
-        before `_rank_candidates` and its `AllExhaustedEvent` path run.
+        after `_rank_candidates` returns empty and before `AllExhaustedEvent` is built.
 
         This input therefore does not reach `AllExhaustedEvent`, so this
         test says nothing about the reset that event reports for a fleet
@@ -1490,11 +1490,11 @@ class TestDecisionTable:
         a countable fact) is enforced two steps earlier: the window
         carrying it is dropped outright.
 
-        The `AllExhaustedEvent`-level ignoring-a-non-future-reset
-        behaviour for a fleet that CAN reach that event (every relevant
-        window kept, genuinely all spent) is covered by
-        `test_all_exhausted_carries_earliest_reset`, with every one of those
-        windows kept.
+        `AllExhaustedEvent` itself is covered by
+        `test_all_exhausted_carries_earliest_reset`, for a fleet whose every
+        reset is in the future (every relevant window kept, genuinely all
+        spent). That test hands the event no non-future reset either: such
+        a window is dropped first.
         """
         from datetime import datetime, timezone
 
@@ -6954,8 +6954,8 @@ class TestConsumeFirstProbesAnUnknownReset:
     ):
         # The control: a reset that has NOT elapsed is a genuinely known
         # fact, however little headroom the account currently reports, and
-        # must never be admitted past the reset-unknown gate -- the fix for
-        # the elapsed case above must not also swallow this one.
+        # must never be admitted past the reset-unknown gate -- admitting
+        # the elapsed case above must not also admit this one.
         active = _usage7(20.0, 97.0, _R_LATER)
         usage = {"3": _usage7(20.0, 100.0, _R_LATEST)}
         target = autoswitch_mod.select_probe_target(
@@ -7082,7 +7082,7 @@ class TestConsumeFirstProbesAnUnknownReset:
             "held"
         )
 
-        # Control: the identical candidate, unheld, IS admitted -- the fix
+        # Control: the identical candidate, unheld, IS admitted -- the hold gate
         # must not also refuse an ordinary fresh candidate.
         unheld = UsageEntry(
             last_good=_usage7(10, 10), fetched_at=now, age_s=0.0
@@ -7156,8 +7156,8 @@ class TestConsumeFirstProbesAnUnknownReset:
         `_perform` is never called, so this assertion can only pass through
         `_tick_inner`'s own read. A fleet that switches passes even with
         that read deleted -- `_perform` writes the
-        identical, unfiltered map to `_last_probe_cooldown` again on the
-        SAME tick right afterward (see the aliasing note by its own write),
+        same filtered copy of the map to `_last_probe_cooldown` again on the
+        SAME tick right afterward (see the note by its own write),
         which is indistinguishable here from the cache this test means to
         check."""
         h = self._harness(temp_home)
@@ -7222,7 +7222,7 @@ class TestConsumeFirstProbesAnUnknownReset:
     ):
         """`_perform` writes `state["probeCooldown"]` directly, so it also
         refreshes `_last_probe_cooldown` (the panel's only view of it). The
-        next tick's `_rank_candidates` refresh is not enough: a tick
+        next tick's own refresh in `_tick_inner` is not enough: a tick
         returning early on `_in_cooldown` may never reach it, and a stale
         cache lets the panel name a cooling-down account as its own next
         probe target for as long as that early return holds."""
@@ -7286,10 +7286,10 @@ class TestConsumeFirstProbesAnUnknownReset:
     def test_a_non_dict_probe_cooldown_does_not_crash_the_ranking(
         self, temp_home
     ):
-        """``probeCooldown`` is the only state field in this file read
-        without a type guard (contrast ``leftHeadroom``'s
+        """``_numeric_probe_cooldown`` type-guards the read of
+        ``probeCooldown`` (compare ``leftHeadroom``'s
         ``isinstance(..., (int, float))`` at the ordinary-departure check,
-        and the explicit ``"leftHeadroom" not in state`` probe). A list
+        and the explicit ``"leftHeadroom" not in state`` probe). Unguarded, a list
         survives ``state.get("probeCooldown") or {}`` unchanged (non-empty
         is truthy), and ``list.get`` does not exist."""
         h = self._harness(temp_home)
@@ -7352,7 +7352,7 @@ class TestConsumeFirstProbesAnUnknownReset:
         self, temp_home
     ):
         """CONTROL: `best` has no probe concept at all -- an unknown reset
-        must lose to a known candidate with more headroom exactly as before,
+        must lose to a known candidate with more headroom,
         and no switch is ever tagged "probe" under this strategy."""
         h = EngineHarness(temp_home, strategy="best")
         h.seed(1, "a@example.com")
@@ -7450,8 +7450,8 @@ class TestConsumeFirstProbesAnUnknownReset:
         outcome = h.tick_with_entries(entries)
         assert outcome is TickOutcome.SWITCHED, (
             f"got {outcome} — a stale probe candidate must not be able to "
-            "abort the tick; the pass must proceed to account 3 exactly as "
-            "it did before probing existed"
+            "abort the tick; the pass must refuse it as a probe source and "
+            "proceed to account 3"
         )
         assert h.active_number() == 3
 
@@ -10294,10 +10294,10 @@ class TestAllAboveHeadroomDoesNotFlap:
         window is dropped outright once its own reset has elapsed
         (`usage_store._drop_rolled_windows`), taking the pct with it. So
         the engine is not handed "a known, near-spent pct whose reset is
-        past" on one window: a past reset presents as no information at
-        all on that window, which is DMG-a's shape, before
-        `_binding_recovery_ts` (whose own docstring documents an "already
-        past" `inf` case) ever runs.
+        past" on one window: a past reset takes that window's pct with it, so
+        the active reads the 0% `seven_day` filler, not DMG-a's 98% with no
+        reset, before `_binding_recovery_ts` (whose own docstring documents
+        an "already past" `inf` case) ever runs.
 
         That `inf` case is therefore not reachable through the engine's
         normal decision_value-fed path, and this test holds no row for

@@ -3132,8 +3132,8 @@ class TestUnswitchableRowsAreListed:
         entry here, so an elapsed spend reset with a pre-reset pct does not
         read `resets now` on this panel, and one account does not read two
         ways against the dashboard's `mini_account_text`,
-        the other surface that names the same
-        spend window.
+        which passes the same two values to
+        `usage_rows`.
 
         It reads "refetching" only while a fetch is genuinely claimed; the same
         row with nothing in flight names its own retry instead."""
@@ -3905,15 +3905,15 @@ class TestUnswitchableRowsAreListed:
     def test_the_panel_survives_a_null_cooldown_left_behind_by_a_switch_to_another_account(
         self, temp_home
     ):
-        """`_perform` (autoswitch.py) publishes the RAW `state["probeCooldown"]`
-        into `_last_probe_cooldown` -- it pops only the account the switch just
-        landed ON, so a corrupted entry for any OTHER account (`{"5": null}`,
-        e.g. from a hand-edited state file) survives into the panel's cache
-        untouched, bypassing the type filter `_rank_candidates` applies for
-        exactly this reason. A switch to a DIFFERENT account then leaves the
-        panel's own `select_probe_target` call comparing `None > now` for
-        account 5 and raising `TypeError` as soon as 5 has readable headroom
-        and an unmeasured 7-day reset."""
+        """`_perform` (autoswitch.py) publishes a FILTERED copy of
+        `state["probeCooldown"]` into `_last_probe_cooldown`. It pops only the
+        account the switch just landed ON, so a corrupted entry for any OTHER
+        account (`{"5": null}`, e.g. from a hand-edited state file) stays in
+        the state, and only that filter keeps it out of the panel's cache.
+        Without it, a switch to a DIFFERENT account would leave the panel's
+        `select_probe_target` call comparing `None > now` for account 5 and
+        raising `TypeError` as soon as 5 has readable headroom and an
+        unmeasured 7-day reset."""
         from tests.test_autoswitch import EngineHarness, _iso_at
         from claude_swap.settings import AutoSwitchSettings
 
