@@ -1,0 +1,9 @@
+usage: cswap tokens [-h] [--hours HOURS] [--limit LIMIT] [--json]|
+|
+Tokens sent and received per prompt, from this computer's Claude Code logs.|
+|
+options:|
+  -h, --help     show this help message and exit|
+  --hours HOURS  look back this many hours (default 24, max 192)|
+  --limit LIMIT  how many recent prompts to list (default 25; 0 shows totals only)|
+  --json         machine-readable output|

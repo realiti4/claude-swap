@@ -1,0 +1,13 @@
+Tokens from this computer's Claude Code logs, last 24h (sent = input + cache read + cache write; received = output)|
+Per-account figures are an estimate: each request is credited from cswap's switch log, and the server's usage reading wins where they disagree.|
+  account       sent  received  prompts  calls cache hit|
+  #1            1.1M      9.0k        2      2      100%|
+  #2            1.1M      5.5k        2      2      100%|
+|
+  time        acct   project          model      calls     sent    recv peak ctx|
+  12-09 13:39 #2>1   work             opus 5.5,f     2     1.6M   10.0k   900.6k|
+  12-09 14:40 #1     work             opus 4.8       1   400.3k    3.0k   400.3k|
+  12-10 07:40 #2     work             opus 5.5       1   152.2k    1.5k   152.2k|
+2 calls (852.5k sent) left within 60s after a switch. They are credited to the new account, assuming Claude Code picked up the new login at once.|
+acct "1>2": a switch happened while that prompt was being answered; each request is credited to the account it was sent on.|
+Only this computer is visible; claude.ai or other machines on the same accounts are not.|
