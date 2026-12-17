@@ -1692,9 +1692,9 @@ class ClaudeAccountSwitcher:
             # write below overwrites the other account's material. Park
             # durable copies first: a failure mid-write can then never leave a
             # credential existing only in this process's memory. Kept outside
-            # the try because it can fail with nothing mutated, and a rollback
-            # is not free — it rewrites both slots, which drops both session
-            # profiles' stored credentials.
+            # the try because it can fail with nothing mutated, so there is
+            # nothing to roll back: no profile has moved and no key has been
+            # written.
             staging = self._stage_overlap_material(
                 {num_a: (creds_a, config_a), num_b: (creds_b, config_b)}
             )
@@ -1717,9 +1717,9 @@ class ClaudeAccountSwitcher:
             # one needless restore, while arming it after the first write
             # would let an abort skip a restore that was owed.
             wrote_backups = True
-            # Scoped to the FORWARD writes only. The rollback's restores put
-            # back a value the profile's lineage really did move past, so
-            # they must invalidate as usual.
+            # This scope covers the FORWARD writes only. The rollback opens
+            # its own around each credential restore, which puts back the
+            # value the key's profile was bootstrapped from.
             #
             # NARROWED TO WHAT ACTUALLY LANDED: `_swap_session_dirs` is
             # best-effort (a leftover `.swapping`, a pre-existing
@@ -2118,8 +2118,8 @@ class ClaudeAccountSwitcher:
         # `moved` non-empty alone marks a slot crossed whose profile never left
         # home, and `home in moved` disables the guard outright -- with
         # distinct emails no home is ever a move DESTINATION. Either way a
-        # correctly restored slot is forced through a write that costs it its
-        # session credentials, the price the value-equal skip exists to avoid.
+        # key that is not crossed is forced through a write and the repair
+        # below, which costs the OTHER slot its session credentials.
         back = set(undone)
         crossed_keys = {
             (num, email)
@@ -2132,10 +2132,10 @@ class ClaudeAccountSwitcher:
             if crossed in moved and home not in back
         }
         overlap = email_a == email_b
-        # Restoring a key that was never written is not a no-op: rewriting it
-        # with the value already under it still drops that slot's session
-        # credentials, so an abort that changed nothing would cost both
-        # profiles their credential material.
+        # Restoring a key that was never written is needless work: it still
+        # holds the value the restore would put back. So an abort that comes
+        # before `wrote_backups` is armed, with no profile left crossed, runs
+        # no restore at all.
         # `wrote_backups` ALONE IS NOT THE GATE. `moved` is appended from a
         # `finally`, so a signal past a rename records it while `wrote_backups`
         # is still False -- gated on that alone, every restore and the repair
@@ -2159,16 +2159,16 @@ class ClaudeAccountSwitcher:
             try:
                 if original:
                     if kind == "creds":
-                        # A NO-OP WRITE IS NOT FREE. Every credential write
-                        # routes through `_post_backup_write`, so restoring a
-                        # value the key already holds costs the slot its
-                        # session profile -- measured on a first-write failure
-                        # as both slots losing their session credentials for a
-                        # swap that stored nothing. `wrote_backups` is armed
-                        # before the first write deliberately (arming it after
-                        # would skip a restore that was owed); this is what
-                        # makes that cheap rather than what the comment there
-                        # priced it at.
+                        # A VALUE THE KEY IS READ TO HOLD IS NOT WRITTEN
+                        # AGAIN, unless the key is crossed. The write would
+                        # change nothing, and the wrapper leaves the profile
+                        # alone when the refresh token is unchanged.
+                        # `wrote_backups` is armed before the first write
+                        # deliberately (arming it after would skip a restore
+                        # that was owed), so an abort in the gap reaches
+                        # this loop with nothing written, and this skip
+                        # spares each unchanged, uncrossed key a write.
+                        # That keeps the early arming cheap.
                         #
                         # Used ONLY to skip. `displaced` still comes from the
                         # store's own retention verdict, so a read that

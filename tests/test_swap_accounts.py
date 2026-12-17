@@ -340,9 +340,9 @@ class TestSwapAccounts:
         """An abort before anything is mutated must leave both slots alone.
 
         Staging is the last step that can fail with nothing yet written, so it
-        runs outside the rollback's reach: a reverse move would exchange two
-        untouched profiles, and a credential restore would invalidate two live
-        session profiles — both while the error says nothing was changed.
+        runs outside the rollback's reach: no profile has moved and no key
+        has been written, so there is nothing to reverse or restore, and
+        both session profiles keep their credentials.
         """
         switcher = ClaudeAccountSwitcher()
         email = self._same_email_slots(switcher, sample_sequence_data_with_org)
@@ -1274,11 +1274,11 @@ class TestSwapUnreadableSourceIsNotAbsent:
 
         `wrote_backups` is armed one statement before the first write on
         purpose -- arming it after would let an abort skip a restore that was
-        owed -- and the comment prices the gap at "one needless restore". It
-        is not one and it is not free: all four restores would run, each
-        credential restore through `_post_backup_write`, and both slots would
-        lose their session credential material for a swap where zero writes
-        landed. That is the harm `..._touches_neither_slot` asserts against.
+        owed -- and the comment prices the gap at "one needless restore". That
+        price holds only while an equal-value restore leaves the profile alone:
+        the rollback skips that write, and the switcher wrapper does not
+        invalidate for a write that keeps the refresh token. Losing a profile
+        here is the harm `..._touches_neither_slot` asserts against.
 
         The restore is a no-op by construction here: the key still holds
         exactly what the restore would write. A write that changes nothing
@@ -1473,7 +1473,7 @@ class TestSwapUnreadableSourceIsNotAbsent:
         # BOTH DIRECTIONS. A constant stub pins only the half where the verdict
         # goes False. The other half -- a constant True -- makes the purge
         # delete a `.prev` the restore never created, which is the user's own
-        # pre-swap copy, and it passed.
+        # pre-swap copy.
         monkeypatch.setattr(
             store, "_retain_previous_backup", lambda *a, **k: retained
         )
@@ -1500,8 +1500,8 @@ class TestSwapUnreadableSourceIsNotAbsent:
     ):
         """The other half, and without it the purge is untested.
 
-        Measured: with the purge disabled outright the file stays green, so
-        every case here pins only that it does NOT fire. Same email, failure
+        With the purge disabled outright this case fails: it pins that the
+        purge DOES fire after all four writes. Same email, failure
         at the COMMIT so all four forward writes landed — the restores then
         push that half-written material into each key's retained generation,
         and those really are contamination.
@@ -1666,8 +1666,8 @@ class TestTheReverseCanFailAndTheSkipMustSeeIt:
 
 class TestTheRetentionVerdictIsTheOneReader:
     """The purge that deletes the user's only recovery generation keys on this
-    single boolean, and flipping its unchanged-value arm to `True` left the
-    whole suite green -- the three guards above it (`wrote_backups`, the
+    single boolean, so it is asserted directly here: an end state can hide a
+    flipped arm, because the three guards above it (`wrote_backups`, the
     value-equal skip, `displaced`) are mutually redundant, so any one of them
     can be deleted invisibly.
     """
@@ -1966,9 +1966,9 @@ class TestTheRollbackDecidesPerKey:
 
         A reverse that put back one of two leaves the OTHER slot's profile
         crossed. Marking BOTH keys crossed forces a credential write on a
-        slot whose profile never moved, and every credential write routes
-        through `_post_backup_write` -- so a correctly-untouched slot loses
-        its session credentials for a swap that did nothing to it.
+        slot whose profile never moved, and the crossed repair then calls
+        `_post_backup_write` on the other slot -- so a correctly restored slot
+        loses its session credentials for a swap that did nothing to it.
         """
         switcher = ClaudeAccountSwitcher()
         self._write(switcher, sample_sequence_data_with_org)
@@ -2008,7 +2008,7 @@ class TestTheRollbackDecidesPerKey:
         self, temp_home: Path, sample_sequence_data_with_org: dict
     ):
         """`wrote_any` is set AFTER the write, so a raising restore leaves it
-        False -- and the summary then read that as "nothing was written".
+        False, and the summary must not read that as "nothing was written".
 
         Those are opposite reports. Nothing-was-written needs no action; every
         restore failing is what keeps the staged copies on disk for manual
@@ -2521,7 +2521,7 @@ class TestTheRollbackDecidesPerKey:
         said = " ".join(records)
         # THE SUMMARY'S CLAUSE, which only the COUNT produces. The arm also
         # logs, and a log line is satisfied whether or not the rollback
-        # learned anything -- keyed on it, dropping the count passed.
+        # learned anything -- keyed on it, this passes with the count dropped.
         assert "could not be invalidated or marked stale" in said, (
             "premise: the live marker branch did not fire, so the staged "
             f"copies below survive or vanish for another reason: {said!r}"
@@ -2711,8 +2711,8 @@ class TestTheRollbackDecidesPerKey:
     ):
         """THE OTHER HALF OF THE GUARD: the marker lands.
 
-        `..._that_could_not_be_marked_either_is_reported` pins the denied
-        marker. This one pins the other outcome: it stays quiet when the marker
+        `..._that_could_not_be_marked_either_is_reported` pins the ERROR on a
+        denied marker. This one pins that the ERROR stays quiet when the marker
         lands. With the `if not` condition removed the ERROR fires on both
         outcomes, and an operator who sees this line on every contained
         rollback stops reading it.
@@ -2766,8 +2766,8 @@ class TestTheRollbackDecidesPerKey:
         )
         # THE CLEAN ARM'S OWN SENTENCE. Every other case here asserts a
         # NEGATIVE of it, and the one positive sits in the arm above, whose
-        # string is a superset -- so replacing this arm's text with the
-        # opposite arm's left the whole suite green.
+        # string is a superset -- so it cannot tell this arm's text from the
+        # opposite arm's, and this assertion can.
         assert "credentials were restored" in said, (
             f"a clean rollback did not say what it did: {said!r}"
         )
