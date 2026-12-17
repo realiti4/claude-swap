@@ -2667,8 +2667,8 @@ class TestListAccountsUsage:
             switcher.list_accounts()
 
         output = capsys.readouterr().out
-        # The state, and what to do about it. It used to print the bare
-        # words "no credentials", which name the problem and stop there —
+        # The state, and what to do about it. The bare
+        # words "no credentials" would name the problem and stop there,
         # and the fix people reach for (/login on whatever account is
         # active) writes the login to the wrong slot.
         assert "no stored login" in output
@@ -3767,8 +3767,8 @@ class TestActiveAccountRefresh:
 
         refresh_input becomes `backup` when the live bytes moved or were
         cleared, which makes this a second backup-token POST outside
-        consume_backup_grant. Measured before the fix: with .consume-N.lock
-        held by another process, this path still POSTed the shared grant —
+        consume_backup_grant. Measured without the lock: with .consume-N.lock
+        held by another process, this path still POSTs the shared grant:
         one of the two POSTs wins, the loser gets invalid_grant, and the
         strike lands on a live account.
         """
@@ -5120,8 +5120,8 @@ class TestActiveAccountRefresh:
 
         refresh_input becomes `backup` when the live bytes moved or were
         cleared, which makes this a second backup-token POST outside
-        consume_backup_grant. Measured before the fix: with .consume-N.lock
-        held by another process, this path still POSTed the shared grant —
+        consume_backup_grant. Measured without the lock: with .consume-N.lock
+        held by another process, this path still POSTs the shared grant:
         one of the two POSTs wins, the loser gets invalid_grant, and the
         strike lands on a live account.
         """
@@ -5130,22 +5130,22 @@ class TestActiveAccountRefresh:
         switcher = self._switcher(sample_sequence_data)
         holder = FileLock(switcher.credentials_dir / ".consume-1.lock")
         assert holder.acquire(), "could not seed the contended lock"
-        # TWO THINGS WERE WRONG HERE AND THE SECOND HID BEHIND THE FIRST.
+        # `_fetch_active_usage` takes `.consume-N.lock` itself before it can POST
+        # the slot's backup grant, so that is the acquire the holder above contends
+        # for.
         #
-        # 1. It paid the FileLock default (10s) in full — the slowest test in
-        #    the suite by 5x, 10.01s of a 61s run.
-        # 2. It never reached the gate it names. `consume_lock` lives in
-        #    `consume_backup_grant`; this drives `_fetch_active_usage`, which
-        #    hits an EARLIER gate first. Instrumented: the branch under test
-        #    was reached 0 times, and mutating `if not consume_lock.acquire()`
-        #    to `if False` left the test PASSING — on the original 10s version
-        #    too, so this is not a speedup artefact. It was spending ten
-        #    seconds proving something else.
+        # `consume_backup_grant` has an acquire of its own, under the name
+        # `consume_lock`, which this test does not reach: mutating
+        # its `if not free:` to `if False:` leaves this test PASSING.
         #
-        # What it actually exercised is worth keeping (a held credential lock
-        # defers rather than POSTs), so that is what it now says, asserted
-        # through the log line that names it. The consume gate gets its own
-        # test below, driving `consume_backup_grant` directly.
+        # `FileLock` waits 10s by default for a contended lock, so its timeout is
+        # shortened below. The refusal under test does not depend on how long the
+        # caller waits, and a full wait would only make the suite slower.
+        #
+        # What this test pins is that a held lock makes the active path defer
+        # rather than POST the grant, with the slot reading as token-expired.
+        # The consume gate gets its own test below, driving
+        # `consume_backup_grant` directly.
         real_init = FileLock.__init__
         try:
             def fast_init(self, lock_path, timeout=0.05):
@@ -5181,10 +5181,10 @@ class TestActiveAccountRefresh:
         another holds it: one POST wins, the loser gets invalid_grant, and the
         strike lands on a live account.
 
-        Driven at `consume_backup_grant` directly. Reaching it through
-        `_fetch_active_usage` is what made the sibling test above miss —
-        an earlier credential-lock gate defers first, so the consume branch
-        was never entered at all (instrumented: 0 hits).
+        Driven at `consume_backup_grant` directly, because the sibling test
+        above cannot reach it: `_fetch_active_usage` takes `.consume-N.lock`
+        through an acquire of its own and never calls `consume_backup_grant`,
+        so the consume branch is not entered there.
         """
         from claude_swap.locking import FileLock
 
@@ -7817,8 +7817,8 @@ class TestSwitchSkipsBrokenSlots:
 
     def test_fresh_machine_all_broken_raises(self, temp_home: Path):
         """Both slots lack the CREDENTIAL, which is the only unrecoverable
-        half. Slot 2 used to carry `config=False` here, which no longer makes
-        a slot broken — `_target_config` rebuilds that from the roster.
+        half. `config=False` on slot 2 would not make
+        it broken: `_target_config` rebuilds that from the roster.
         """
         s = self._setup(temp_home)
         self._seed(s, 1, "a@example.com", creds=False)
@@ -7842,8 +7842,8 @@ class TestSwitchSkipsBrokenSlots:
 
         A roster import syncs the account LIST but never credentials, so the
         slot you need to log into is exactly the one with nothing stored. The
-        old behaviour refused it and suggested `--add-account`, which cannot
-        help — there is nothing to add until a login exists. Now the switch
+        alternative of refusing it and suggesting `--add-account` would not
+        help: there is nothing to add until a login exists. The switch
         lands, logged out, so `/login` writes to this slot.
         """
         s = self._setup(temp_home)
@@ -7983,8 +7983,8 @@ class TestSwitchSkipsBrokenSlots:
         }))
 
         # The READ fails, however the platform arranges that. Mode 000 is the
-        # POSIX shape and was the original repro, but Windows ignores it (the
-        # file reads fine there and the premise assert flipped on CI), so the
+        # POSIX shape, but Windows ignores it (the
+        # file reads fine there and the premise assert flips), so the
         # failure is injected at the read instead. What is under test is the
         # branch taken when the value is None with the file still present, not
         # any particular way of getting there.
@@ -8393,39 +8393,39 @@ class TestSwitchSkipsBrokenSlots:
         """A readable Keychain the check never asks is the same as no check.
 
         The residual test above covers a Keychain that goes UNREADABLE, where
-        `keychain_unavailable` is the witness. This is the other shape and it
-        has no witness at all: an earlier write fell back and pinned file mode,
-        so `_use_keychain()` is False and `_keychain_unreadable` is False by
-        construction — nothing failed, we chose the file. The post-clear read
-        therefore never asks the Keychain, and a surviving item is invisible to
-        the check that exists to catch it. Claude Code reads it first.
+        `keychain_unavailable` is the witness. This is the other shape: an
+        earlier write fell back and pinned file mode, so `_use_keychain()` is
+        False and no later read asks the Keychain. The pin's record of its failed
+        delete (`_residual_verdict`) keeps every such read `degraded` or
+        `keychain_unavailable`, even once a later Keychain success has cleared
+        `_keychain_op_failed`. Claude Code reads a surviving item first.
 
         `_pin_file_mode`'s own docstring names this residual: it is entered
         from a write that fell back, and its best-effort delete may have
-        failed. Measured on this branch, one process, no hand-set state:
+        failed. The state this leaves, read from the code's own flags:
 
-            after the write   use_kc=False  unreadable=False  file_ours=True
-            post-clear read   value=''      unavailable=False -> GUARD PASSES
+            after the write   use_kc=False  unreadable=True   file_ours=True
+            post-clear read   value=''      unavailable=True  -> GUARD REFUSES
             Keychain residual still present: True
 
         The delete already knows. It returns whether an item can still shadow
         the file, and the clear passes that up rather than the check trying to
         infer it from a backend it is not using.
 
-        Alongside #196 a second witness also fires here — that PR records
-        `_keychain_op_failed` at the same write, so `keychain_unavailable`
-        becomes True and with it `degraded`. Measured in the merged tree the
-        DEGRADED guard wins and raises `CredentialReadError` before the
-        post-clear check is reached; alone on this branch it is `SwitchError`
-        from that check. Two refusals for one state, from two branches that
-        closed it independently.
+        A second witness can fire at the same write: a failed Keychain call
+        records `_keychain_op_failed`, which can make the live read
+        `degraded`. The DEGRADED guard in `_switch_to_empty_slot` raises
+        `CredentialReadError` before anything is cleared, and the
+        post-clear check raises `SwitchError` when the delete reports a
+        surviving item. Both are refusals of
+        the same state.
 
-        So this asserts `ClaudeSwitchError` — the REFUSAL, which is the
-        contract either way. Naming the narrower `SwitchError` made both green
-        branches fail on merge with nothing actually wrong: measured, 1959
-        passed and this one red purely on the exception class. Dropping
-        `residual_gone` from the guard still turns it red on this branch,
-        where that is the only witness.
+        So this asserts `ClaudeSwitchError`, the REFUSAL, which is the
+        contract either way. Naming one subclass would pin which guard
+        fires first, and that order is not the contract. What matters
+        is that the departing login is never
+        served under the
+        empty slot's name.
         """
         from claude_swap import macos_keychain as _kc
 
@@ -8704,8 +8704,8 @@ class TestSwitchSkipsBrokenSlots:
         RESULT rather than on the CAUSE conflated them, so the roster's slot
         was marked active and handed the stranger's live credential.
 
-        Measured on the first cut: roster active = 2, live login
-        ``stranger@example.com``, and ``_build_accounts_info`` reported slot 2
+        Measured with the fallback keyed on the result: roster active = 2, live login
+        ``stranger@example.com``, and ``_build_accounts_info`` reports slot 2
         (``b@example.com``) active carrying ``STRANGER-TOKEN``. The TUI then
         shows the stranger's usage under b@'s name, and with the ownership
         oracle unreachable that foreign utilization is recorded into the usage
@@ -8744,8 +8744,8 @@ class TestSwitchSkipsBrokenSlots:
 
         A slot quarantined as refresh-token-dead keeps that verdict while its
         BACKUP holds the condemned generation. `/login` does not touch the
-        backup, so the strike survived a real re-login and the TUI kept saying
-        "re-login needed" — until the user switched away and back, which
+        backup, so a slot read from there keeps the strike through a re-login,
+        saying "re-login needed" until the user switches away and back, which
         copies live into the backup.
 
         The same defect as the test above: the slot is not recognised as
@@ -8813,10 +8813,10 @@ class TestSwitchSkipsBrokenSlots:
         # A Keychain that ACTUALLY raises, not a routing flag standing in for
         # one. `_keychain_usable_cache` is where ops should be ROUTED, and
         # `_pin_file_mode` sets it deliberately with nothing having failed — so
-        # #196 split the observation ("an op raised") out of the routing
-        # decision, and a test that sets only the routing flag no longer
-        # describes a failure. It passed here in isolation and failed on the
-        # merged tree, which is exactly what the merged-suite gate is for.
+        # the observation ("an op raised") is split out of the routing
+        # decision, and a test that sets only the routing flag does not
+        # describe a failure; the Keychain call has to raise so that the
+        # operation is recorded.
         from claude_swap import macos_keychain as _kc
 
         def locked(*_a, **_kw):
@@ -8992,12 +8992,12 @@ class TestSwitchSkipsBrokenSlots:
         nothing — the slot is already the active one, which is the whole
         state the empty-slot landing exists to produce.
 
-        Measured before the guard: the live credential was cleared, and
+        Without the guard the live credential is cleared, and
         because `from == to` makes `switched` False, `switch_to`'s forced
-        self-activation block overwrote the payload with
+        self-activation block overwrites the payload with
         `reason="activated"` / "Activated Account-1 from stored backup" —
-        a restore reported over a backup that does not exist. The TUI then
-        read `switched=False` and notified "No switch: activated" after
+        a restore reported over a backup that does not exist. The TUI would then
+        read `switched=False` and notify "No switch: activated" after
         clearing the login.
         """
         from claude_swap.exceptions import SwitchError
@@ -11333,7 +11333,7 @@ class TestProvenanceGuard:
                 p.stop()
         assert creds_store[("2", "account2@example.com")] == live
 
-    # -- #489 meets this PR's adopt: one foreign live login, three doors. The
+    # -- the generation rescue meets the adopt: one foreign live login, three doors. The
     # adopt (dead slot, or a later login) goes first; the rescue (a newer
     # generation of the slot's own login) second, and it never writes what the
     # adopt refuses on principle: a spent refresh token, or an older login than
@@ -16740,8 +16740,8 @@ class TestStrikeUnbindsInCollector:
             )
             assert engine_claims, "premise: E won a live claim before T wrote"
             # T's own write proceeds now, exactly as the unpatched call
-            # would -- whatever kwargs the switcher itself passes (none
-            # before the fix, `revoke_claim=False` after).
+            # would -- whatever kwargs the switcher itself passes
+            # (`revoke_claim=False` included).
             return real_clear(nums, idents, **kw)
 
         s._usage_store.clear_dead_token = engine_claims_then_clear
@@ -20608,7 +20608,7 @@ class TestALoginLandsInItsOwnSlot:
         self, temp_home: Path, mock_claude_config: Path,
         sample_sequence_data: dict, monkeypatch
     ):
-        """THE RISK THIS FIX CARRIES. Adopting writes over whatever the slot
+        """THE RISK ADOPTION CARRIES. Adopting writes over whatever the slot
         holds. On the measured incident the stored one was dead and the live
         one fresh, but a stale live credential must not clobber a fresher
         backup — the refresh token is the one thing that cannot be re-derived.
@@ -20649,10 +20649,10 @@ class TestALoginLandsInItsOwnSlot:
         self, temp_home: Path, mock_claude_config: Path,
         sample_sequence_data: dict, monkeypatch
     ):
-        """THE REGRESSION THE FIRST SLICE CAUSED. An ordinary switch leaves a
+        """An ordinary switch leaves a
         transient identity mismatch behind, and adopting on that alone
-        overwrote a rotated refresh token the switch had just persisted —
-        `test_switch_persists_rotated_refresh_token_to_backup` went red.
+        would overwrite a rotated refresh token the switch has just persisted
+        (`test_switch_persists_rotated_refresh_token_to_backup` pins that).
 
         The measured incident is narrower than "the identity differs": the
         owner slot's stored credential was DEAD, so its login had nowhere to
@@ -20728,9 +20728,9 @@ class TestALoginLandsInItsOwnSlot:
         reach. Slot 1 HOLDS a credential and the collector has condemned it
         on invalid_grant; the owner's fresh login must replace it.
 
-        This is also the control on the deadness probe: the first slice
-        passed with an EMPTY slot, so `_slot_credential_is_dead` was never
-        consulted and could return False forever without a test noticing."""
+        This is also the control on the deadness probe: with an EMPTY slot
+        `_slot_token_dead` is never consulted, so it could return
+        False forever without that case noticing."""
         accs = sample_sequence_data["accounts"]
         accs["2"].update(email="b@example.com", uuid="u-2",
                          organizationUuid="o-2")
@@ -21450,9 +21450,9 @@ class TestALoginLandsInItsOwnSlot:
         self, temp_home: Path, mock_claude_config: Path,
         sample_sequence_data: dict,
     ):
-        """A /login is the whole registration. An account no slot owns used
-        to be logged as "no managed slot owns it; backup left untouched" and
-        the login survived only until the next switch replaced it."""
+        """A /login is the whole registration. With no slot owning the account,
+        a login merely logged as "no managed slot owns it; backup left
+        untouched" would survive only until the next switch replaced it."""
         sample_sequence_data["activeAccountNumber"] = 2
         s = self._owner_slot_fixture(sample_sequence_data)
         live = self._blob("rt-new")
@@ -22103,7 +22103,7 @@ def test_keychain_blind_probes_rather_than_reading_an_unset_cache(
     the keychain — so without the probe a locked keychain is indistinguishable
     from a probed one and the answer is False either way.
 
-    Measured before this: removing the two probe lines left 2300 passed.
+    Without this test, removing the two probe lines leaves the suite green.
     """
     switcher = ClaudeAccountSwitcher()
     switcher.platform = Platform.MACOS

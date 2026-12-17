@@ -872,9 +872,9 @@ class TestMiniAccountText:
         auto view, on the dashboard's mini line.
 
         An extra-usage (pay-as-you-go) account has neither a 5h nor a 7d
-        window — only `spend` — so this loop found nothing and fell through to
-        "usage unknown", while `usage_rows` IN THIS FILE rendered `$$ 51%
-        $10.29 / $50.00` for the same `last_good` in the same second. One
+        window, only `spend`, so a loop over the windows alone falls through to
+        "usage unknown" while `usage_rows` IN THIS FILE renders `$$ 51%
+        $10.29 / $50.00` for the same `last_good`. One
         account must not read two ways on two screens.
 
         Also covers staleness: every other pct in this file dims once the
@@ -2280,7 +2280,7 @@ class TestRankSwitchReasons:
 
 
 class TestRankSwitchOwnBars:
-    """An account's own switch threshold (#321's per-account bars) reaches the
+    """An account's own switch threshold (per-account bars) reaches the
     panel's pass as it reaches the engine's tick (`self._bars`): the row
     carries it as `policy.threshold`, and every bar the engine reads per
     account is that number, never the strategy's."""
@@ -2402,10 +2402,10 @@ class TestRankSwitchOwnBars:
 
 
 class TestPanelOrderIsTheEnginesOrder:
-    """The panel asks the engine who can be picked (#371), so where the engine
+    """The panel asks the engine who can be picked, so where the engine
     has its own order the panel's list is the order a real tick acts on: its
-    top row is the account the tick switches to. Pinned for the two regimes
-    upstream added that order unlike the strategies the panel once imitated:
+    top row is the account the tick switches to. Pinned for two of upstream's
+    regimes, each with an order of its own:
     `priority-consume-first` (tier, then soonest weekly reset) and a fleet
     entirely over its lines (most room, whatever returns first); and the weekly
     cap's veto (a capped peer is never listed, a capped active is left at once)."""
@@ -2503,11 +2503,11 @@ class TestPanelOrderIsTheEnginesOrder:
     def test_a_fleet_entirely_over_its_lines_lists_the_most_room_first(
         self, temp_home, strategy
     ):
-        """Every account is past the 90 line, so the engine ranks by room and
-        holds the move to a capped margin (6 points against the active's 3):
-        #2 holds 8, #3 holds 7 and returns sooner, #4 holds 4 and misses the
-        margin. By which window returns first (the order before upstream's
-        21796361) #4 would head the list."""
+        """Every account is past the 90 line, so the engine ranks by room
+        and holds the move to a capped margin (6 points against the
+        active's 3): #2 holds 8, #3 holds 7 and returns sooner, and #4
+        holds 4, returns soonest of all and misses the
+        margin."""
         def w(pct, secs):
             return {
                 "five_hour": {"pct": pct, "resets_at": _iso_in(secs)},
@@ -3661,8 +3661,8 @@ class TestAutoScreen:
         self, tmp_path, fake_engine
     ):
         """`priority-consume-first` is a valid configured strategy that the
-        session cycle does not offer; `s` used to raise on it
-        (`tuple.index`). It starts the cycle over instead."""
+        session cycle does not offer; a bare `tuple.index` on it raises,
+        so `s` starts the cycle over instead."""
         import json as _json
 
         (tmp_path / "settings.json").write_text(_json.dumps({
@@ -3960,7 +3960,7 @@ class TestAutoScreen:
         the model-gated axis here would name #2 (99% Fable) the worse account
         when its real 5h is #3's better one: the two are on OPPOSITE sides of
         `-Fable, +5h` vs `+Fable, -5h`. Both Fable values sit over the dynamic
-        landing bar (97, not the raw 90 threshold, #321), or #2 reads "open"
+        landing bar (97, not the raw 90 threshold), or #2 reads "open"
         on the model axis directly and the model gate never needs to drop."""
         import json as _json
 
@@ -4418,9 +4418,9 @@ class TestTheAutoFlagIsTheOnlyRouteToLive:
     by `TestAutoScreen::test_opens_in_dry_run_and_store_only`, which drives
     the real keypress; these two cover the flag's own halves.
 
-    A persisted `autoStartLive` setting used to override this, so one
-    confirmed "Go live" made every later launch switch accounts unasked, on
-    every machine sharing settings.json. The setting is gone.
+    A persisted `autoStartLive` setting overriding this would let one
+    confirmed "Go live" make every later launch switch accounts unasked, on
+    every machine sharing settings.json. No such setting exists.
     """
 
     @pytest.mark.asyncio
@@ -4548,11 +4548,11 @@ class TestNextBestMarksStaleUsage:
 class TestUnswitchableRowsAreListed:
     """A slot you cannot switch to must still appear, with the reason.
 
-    It used to be filtered out of "Next best" entirely. On a machine that
-    had imported the account roster but not the credentials — which is the
+    Filtered out of "Next best", it would vanish: on a machine that
+    has imported the account roster but not the credentials (which is the
     normal state right after a sync, since credentials deliberately do not
-    travel — the auto view showed two accounts while the engine's own log
-    line listed five. An absent row reads as "not configured"; a row that
+    travel), the auto view would show fewer accounts than the engine's own log
+    line lists. An absent row reads as "not configured"; a row that
     says why reads as "here is what to do".
     """
 
@@ -4653,11 +4653,11 @@ class TestUnswitchableRowsAreListed:
         not be read right now (locked keychain, no GUI session) is unswitchable
         for a different reason, and its own sentinel already says which.
 
-        This arm never consulted it, so the row printed the `no stored login —
+        An arm that does not consult it prints the `no stored login —
         switch here, then log in (`cswap add` …)` advice, and taking it burns a
         working stored grant by overwriting it with whatever is live. The same
-        dead end `switcher.py`'s `_static_usage_sentinel` comment says was
-        removed from three other sites; this arm was a fourth.
+        dead end `switcher.py`'s `_static_usage_sentinel` comment describes;
+        this arm must not reach it either.
         """
         out = self._render(self._snap(
             self._acct("1", "a@x.com", switchable=True),
@@ -4770,11 +4770,11 @@ class TestUnswitchableRowsAreListed:
         )
 
     def test_a_7d_exhausted_account_never_outranks_a_5h_exhausted_one(self):
-        """The panel used to re-derive its own order from the raw window
-        pcts and could rank an account the engine would never pick above
-        one it could actually reach. The engine only admits an at-limit
-        escape through a conjunction that needs the ACTIVE account at its
-        own limit too -- so the active here is 5h-exhausted with no 7d
+        """The panel takes the engine's order, not one of its own from the
+        raw window pcts, so a 7d-exhausted account never outranks a
+        5h-exhausted one the engine can reach. The engine only admits an
+        at-limit escape through a conjunction that needs the ACTIVE account
+        at its own limit too -- so the active here is 5h-exhausted with no 7d
         window at all (an annual-plan style reading).
         """
         from claude_swap.settings import AutoSwitchSettings
@@ -4840,8 +4840,8 @@ class TestUnswitchableRowsAreListed:
         `_dynamic_rank`/`_rank_dynamic_candidates` call). The panel must
         call that SAME pure function, not stay silent about it: a healthy
         candidate clearing both `SPENT_HEADROOM_PCT` and `settings.
-        cold_switch_cost_pct` IS knowable here, and "not previewed" is now
-        the false claim (owner decision: all three surfaces follow the
+        cold_switch_cost_pct` IS knowable here, so "not previewed" must not
+        appear (owner decision: all three surfaces follow the
         dynamic engine's own ranking)."""
         from claude_swap.settings import AutoSwitchSettings
 
@@ -4909,14 +4909,14 @@ class TestUnswitchableRowsAreListed:
     def test_the_panel_admits_a_headroom_candidate_with_hours_to_reset_under_dynamic(
         self,
     ):
-        """The owner's live case (#321): account 4 at 7d 95%
+        """The owner's live case: account 4 at 7d 95%
         (headroom 5) with its reset hours away must read as open on the
         panel too, and rank ahead of a peer with more headroom but a
         reset days out -- the panel's label and its "Next best" order
         must never disagree with the engine (`proactive_switch_bar_pct`,
-        97 under dynamic). `_rank_dynamic_on` used to apply the proactive
-        arm's cold-floor partition (floor-clearing cold first) on the
-        HEALTHY trigger too; the engine only ever applies that partition
+        97 under dynamic). The proactive arm's cold-floor partition
+        (floor-clearing cold first) does not apply on the
+        HEALTHY trigger: the engine only ever applies that partition
         on the `proactive` arm (`_tick_inner`'s own `dynamic_ordered =
         warm_ordered + cold_clears_floor`, reached only when `trigger ==
         "proactive"`) -- on `dynamic-healthy` the order is `_rank_dynamic_
@@ -5048,9 +5048,9 @@ class TestUnswitchableRowsAreListed:
         assert "Next best (soonest reset)" in out, out
 
     def test_a_disabled_account_with_the_most_headroom_is_not_offered(self):
-        """Every OTHER unswitchable/blocked row already says why; `disabled`
-        was the one silent exception in the real-usage (chip) branch --
-        `acc.disabled` used to be read only in the spend-only branch. The
+        """Every OTHER unswitchable/blocked row already says why, and so does a
+        `disabled` one, in the real-usage (chip) branch as much as in the
+        spend-only branch. The
         disabled slot here has the SOONEST weekly reset of the three (1 day,
         against the active's 10 and the enabled peer's 3) -- under
         consume-first that is exactly what wins the competitive ranking, so
@@ -5473,7 +5473,7 @@ class TestUnswitchableRowsAreListed:
         """`full` is reserved for actual exhaustion (a window's own pct at
         or over 100) -- never merely at or over the landing bar
         (`proactive_switch_bar_pct`, 97% at the default threshold under
-        `dynamic`, #321's `SPENT_HEADROOM_PCT`). A window at or over that
+        `dynamic`, `SPENT_HEADROOM_PCT`). A window at or over that
         bar but still under 100 carries NO marker, because
         a ">= <bar>%" form is noise ("97% >= 97%"), the chips already
         show the figure and the "not a candidate" reason speaks for the
@@ -5664,11 +5664,11 @@ class TestUnswitchableRowsAreListed:
 
     def test_the_panel_chips_include_the_window_its_label_names(self):
         """A row's chips and its label must read the SAME window set — a
-        `model`-blocked row used to name the scoped window in its label
-        while the chips, built from a literal 5h/7d pair, never printed it
-        at all. Account #4's real values: 5h 28%, 7d 70%, Fable 91%,
-        threshold 90, model Fable — the label already read `Fable-walled`;
-        the chips must now show `Fable:91%` alongside `5h:28%`/`7d:70%`."""
+        `model`-blocked row whose chips are a literal 5h/7d pair names the
+        scoped window in its label and never prints
+        it. Account #4's real values: 5h 28%, 7d 70%, Fable 91%,
+        threshold 90, model Fable: the label reads `Fable-walled`, so
+        the chips must show `Fable:91%` alongside `5h:28%`/`7d:70%`."""
         from claude_swap.settings import AutoSwitchSettings
 
         settings = AutoSwitchSettings(model="Fable", threshold=90.0)

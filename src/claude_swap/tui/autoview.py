@@ -163,8 +163,8 @@ class AutoScreen(Screen):
         # ONLY `cswap tui --auto` starts LIVE. Entering the view from the
         # menu always starts dry-run, because opening a view must never
         # begin switching accounts — and a persisted "yes" is not consent
-        # for a launch nobody asked to be live. A setting used to be read
-        # here too, so one confirmed "Go live" made every later menu visit
+        # for a launch nobody asked to be live. A setting read
+        # here would let one confirmed "Go live" make every later menu visit
         # switch accounts unasked, on every machine sharing settings.json.
         self._start_engine(dry_run=not self._start_live)
 
@@ -434,7 +434,7 @@ class AutoScreen(Screen):
         models = parse_model_names(self._settings.model) if self._settings else ()
         settings = self._settings or AutoSwitchSettings()
         weekly = settings.weekly_threshold
-        # THE STRATEGY'S BAR, EVERY ROW'S FALLBACK (#321; see `row_bar`): under
+        # THE STRATEGY'S BAR, EVERY ROW'S FALLBACK (see `row_bar`): under
         # `dynamic` this is `proactive_switch_bar_pct`'s 97, not the raw
         # `settings.threshold` — a candidate with hours left on its reset
         # is headroom `dynamic` exists to spend, not a blocked one. Every
@@ -473,9 +473,9 @@ class AutoScreen(Screen):
             if acc.number == active_number:
                 continue
             # A slot with no stored login is still a place you can GO — that
-            # is now how you fill one. It used to be dropped from this list
-            # entirely, so a machine with the roster but not the credentials
-            # showed two accounts here and five in the engine's own log. A row
+            # is how you fill one. Dropping it from this list
+            # entirely would show a machine with the roster but not the credentials
+            # fewer accounts here than the engine's own log lists. A row
             # that says why it cannot be picked beats a row that isn't there.
             if not acc.switchable:
                 head, entry = Text(), Text()
@@ -551,7 +551,7 @@ class AutoScreen(Screen):
                 # A spend-axis account is never a ranking target regardless
                 # of `acc.disabled` (`relevant_windows` excludes spend, so
                 # `_rank` can't see it) -- but every OTHER row here says why
-                # it is never chosen, and this was the one silent exception.
+                # it is never chosen, and this row does too.
                 if acc.disabled:
                     entry.append("  auto-swap disabled", style=palette.muted)
                 # RANKED LAST, UNLESS THE API-KEY LAST RESORT NAMED IT:
@@ -614,7 +614,7 @@ class AutoScreen(Screen):
                 # The CLASSIFICATION (open/model/full) reads the same way
                 # here as in the decision log, same helper,
                 # `classify_candidate_block`, the same row bar the engine's
-                # own landing gate reads (#321). It still does
+                # own landing gate reads. It still does
                 # not fold in the engine's other, separate, stricter landing
                 # floor -- `cold_switch_cost_pct` in autoswitch.py -- a
                 # candidate clearing this label can still fail that one. The

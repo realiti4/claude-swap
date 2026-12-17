@@ -15,7 +15,7 @@ The 7d level `edge` leaves 24 points: a removed-5h cold candidate clears 23 only
 if the /4.4 charge is not taken from it.
 
 `coldSwitchCostPct` is the Ultra (Max 20x) figure and the engine scales it x4 on
-a Max 5x account (`UsageEntry.plan`, on #199). One live session's prefix costs
+a Max 5x account (`UsageEntry.plan`). One live session's prefix costs
 `tokens x 1.9 units / (2.08M units per 5h point x plan scale)` points
 (alternation-replay.md, calibration; Max 20x scale 1, Max 5x 0.25), and the
 setting prices a whole live fleet landing together, about 19 sessions
@@ -93,7 +93,7 @@ def test_the_table_is_the_rules():
 def test_the_step_on_a_mixed_fleet(temp_home, case):
     plan, partner_plan, five, seven, partner, context, pinned, taken = case
     if not HAS_PLAN and _rules(case, 1.0) != taken:
-        pytest.skip("UsageEntry.plan is on #199: this row turns on the Max 5x scale, which this branch cannot read")
+        pytest.skip("UsageEntry.plan is absent: this row turns on the Max 5x scale, which this code cannot read")
     h = _harness(
         temp_home,
         cold_switch_cost_pct=COST[context],

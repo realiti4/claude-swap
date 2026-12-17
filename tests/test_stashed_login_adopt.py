@@ -2,9 +2,9 @@
 
 ``_adopt_into_dead_slot`` decides at STASH time, and a live slot takes only a
 credential dated later than its own; the rest is refused, because a live
-slot's own refresh token must not be overwritten. Nothing looked at the stash
-again, so when that slot's token died hours later the login sitting in the
-stash was never reached and the slot asked for a re-login it did not need.
+slot's own refresh token must not be overwritten. Without a second look at
+the stash, when that slot's token dies hours later the login sitting in the
+stash is never reached and the slot asks for a re-login it does not need.
 
 Measured on a real machine: the login was stashed as ``foreign`` five minutes
 after the slot's last good fetch, and the ``invalid_grant`` strike landed most
@@ -790,8 +790,8 @@ class TestTheResyncAdoptDeliberatelyHasNoSpentGuard:
         and a credential the endpoint never accepted reaches the adopt, and
         the exception above quietly becomes the defect the other four paths
         were fixed for — while its own test goes on passing and defending it.
-        Measured before this test existed: `if outcome.usage is not None` to
-        `if True` left the whole suite green."""
+        Without this test, changing `if outcome.usage is not None` to
+        `if True` leaves the whole suite green."""
         assert self._resync_reached(
             switcher, monkeypatch, usage=None) is False
 
