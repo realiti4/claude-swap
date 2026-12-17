@@ -764,12 +764,12 @@ class TestTheTwoLiveStoresCanDisagreeAndTheFRESHERWins:
 
     MEASURED on a host where every login appeared to vanish:
 
-        plaintext file   refreshTokenExpiresAt 09-26 18:01   (the login just made)
-        Keychain         refreshTokenExpiresAt 09-06 15:28   (weeks older)
+        plaintext file   refreshTokenExpiresAt later    (the login just made)
+        Keychain         refreshTokenExpiresAt earlier  (weeks older)
         what cswap read  the Keychain
 
-    The read took the Keychain and stopped, so the login was never seen — and
-    cswap then wrote what it had read back over both stores, destroying it.
+    A read that takes the Keychain and stops never sees the login, and
+    writing its result back over both stores destroys it.
     The plaintext file is not merely a fallback for an EMPTY Keychain; either
     side can be the newer one, because a Keychain write that fails once sends
     Claude Code to the file while later Keychain READS keep succeeding with the

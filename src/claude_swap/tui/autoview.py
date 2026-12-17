@@ -320,8 +320,8 @@ class AutoScreen(Screen):
         # ONLY `cswap tui --auto` starts LIVE. Entering the view from the
         # menu always starts dry-run, because opening a view must never
         # begin switching accounts — and a persisted "yes" is not consent
-        # for a launch nobody asked to be live. A setting used to be read
-        # here too, so one confirmed "Go live" made every later menu visit
+        # for a launch nobody asked to be live. A setting read
+        # here would let one confirmed "Go live" make every later menu visit
         # switch accounts unasked, on every machine sharing settings.json.
         self._start_engine(dry_run=not self._start_live)
 
@@ -626,9 +626,9 @@ class AutoScreen(Screen):
             if acc.number == active_number:
                 continue
             # A slot with no stored login is still a place you can GO — that
-            # is now how you fill one. It used to be dropped from this list
-            # entirely, so a machine with the roster but not the credentials
-            # showed two accounts here and five in the engine's own log. A row
+            # is how you fill one. Dropping it from this list
+            # entirely would show a machine with the roster but not the credentials
+            # fewer accounts here than the engine's own log lists. A row
             # that says why it cannot be picked beats a row that isn't there.
             if not acc.switchable:
                 head, entry = Text(), Text()
@@ -749,7 +749,7 @@ class AutoScreen(Screen):
                 if self._settings:
                     # Over EVERY window, a passed one included: the engine and
                     # the decision log read its stored pct, so only its chip
-                    # reads `5h ?`, never the label (#325).
+                    # reads `5h ?`, never the label.
                     kind, blocked_model = classify_candidate_block(
                         ((label, p) for label, p, _ in windows), line, weekly,
                     )

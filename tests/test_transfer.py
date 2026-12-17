@@ -1908,8 +1908,8 @@ class TestImportClearsDeadTokenQuarantine:
 
         The guard that keeps an empty live credential from binding a strike no
         source matches also runs when the backup is empty, and there nothing
-        else can answer -- so the method fell through to a CONFIRMED not-dead
-        and a plain import demanded --force on the one slot that holds nothing
+        else can answer -- so falling through reads as a CONFIRMED not-dead
+        and a plain import demands --force on the one slot that holds nothing
         to protect. An IDLE slot with the same emptiness already answers the
         raw strike count; this is that parity.
 

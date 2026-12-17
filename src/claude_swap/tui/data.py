@@ -123,7 +123,7 @@ def reset_text(
     beside this text is only fresh if it was MEASURED after the reset too.
     ``fetched_at < resets_at <= now`` proves it wasn't, so that state needs
     naming instead of asserting "resets now" beside a pct that provably
-    predates it (#325). Without ``fetched_at`` nothing can be proven either
+    predates it. Without ``fetched_at`` nothing can be proven either
     way, so the elapsed reading is unchanged.
 
     That "needs naming" state is NOT itself "refetching" — a fetch pending
@@ -169,7 +169,7 @@ def _stale_reset_text(entry: usage_store.UsageEntry | None, now: float) -> str:
             if entry.next_poll_at <= now:
                 # Past due and unclaimed: `_short_wait` would clamp a
                 # negative remainder to "0s" forever, the same unqualified
-                # resting placeholder this range removed, just relabeled.
+                # resting placeholder as a bare refetching, just relabeled.
                 return "overdue"
             return f"retry {_short_wait(entry.next_poll_at - now)}"
     return REFETCHING
@@ -188,9 +188,9 @@ def _reason_word(last_error: str | None) -> str:
 
 def _short_wait(seconds: float) -> str:
     """Single-unit duration for a retry marker (``"45s"``, ``"12m"``), kept
-    short enough that ``"retry "`` + this never exceeds REFETCHING's width
-    (10 chars); the fixed-width chip column is PR #323's
-    business, not this one's."""
+    short enough that ``"retry "`` + this never exceeds
+    REFETCHING's width (10 chars), the widest token in the
+    chip column."""
     s = max(0, int(seconds))
     if s < 60:
         return f"{s}s"
@@ -269,7 +269,7 @@ def chip_label(label: str, reset: str | None, pct: float | None = None) -> str:
     what's left, so it reads its own full duration instead of ``⟳?``. A 5h
     window WITH usage but no reported reset is live and its reset really
     was withheld, and any other window (7d, a scoped model) always keeps
-    the plain unknown-reset marker; #325 is what resolves those.
+    the plain unknown-reset marker.
     """
     if not reset:
         return "5h(⟳5h00m):" if label == "5h" and pct == 0 else f"{label}(⟳?):"

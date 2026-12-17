@@ -217,8 +217,8 @@ class TestListJson:
         self, temp_home: Path, mock_claude_config: Path,
         sample_sequence_data: dict, capsys,
     ):
-        # Reset instant must stay FUTURE — #325 nulls a reading whose own
-        # reset has already elapsed, and a hardcoded calendar date only
+        # Reset instant must stay FUTURE: a reading whose own reset has
+        # already elapsed is nulled, and a hardcoded calendar date only
         # stays future until the wall clock catches up to it.
         from datetime import datetime, timedelta, timezone
 
@@ -505,8 +505,8 @@ class TestStatusJson:
         self, temp_home: Path, mock_claude_config: Path,
         sample_sequence_data: dict, capsys,
     ):
-        # Reset instant must stay FUTURE — #325 nulls a reading whose own
-        # reset has already elapsed, and a hardcoded calendar date only
+        # Reset instant must stay FUTURE: a reading whose own reset has
+        # already elapsed is nulled, and a hardcoded calendar date only
         # stays future until the wall clock catches up to it.
         from datetime import datetime, timedelta, timezone
 

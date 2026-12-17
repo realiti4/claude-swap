@@ -483,7 +483,7 @@ class UsageEntry:
         rolled window there is not "reset, real headroom on the rest" but
         "unmeasured since before the reset, and nothing has looked since" —
         dropping it would manufacture headroom from data nobody has
-        reconfirmed. The whole reading nulls instead, same as pre-#325 (the
+        reconfirmed. The whole reading nulls instead (the
         429 arm already enforces this itself, refusing ``trust_extended``
         outright once any relevant window's reset has passed —
         ``_rate_limited_trust_ok`` — so it never reaches this branch with a
@@ -497,8 +497,8 @@ class UsageEntry:
         ``RESET_SLACK_S``, so once a reset passes the row is due within
         about ``RESET_SLACK_S`` and that disjunct falls away; the
         live-claim disjunct is capped at ``CLAIM_TTL_S`` (90s). A narrow,
-        deliberate re-opening of the failover-flapping window an earlier
-        pass closed, not a regression of it.
+        deliberate opening for failover flapping, bounded by the two
+        limits above.
 
         ``models`` selects the per-model scoped windows too, matching
         ``_drop_rolled_windows``'s reuse. Display code reads
@@ -953,7 +953,7 @@ def _failure_backoff_s(
     # round 6 was written to remove, and on the 429 arm this PR makes it
     # worse than upstream, not merely pre-existing.
     #
-    # DECISION: left open in this PR, not closed, WITH the 429 numbers
+    # DECISION: left open, not closed, WITH the 429 numbers
     # above.
     #
     # CORRECTED 2026-08-03 (round 10) — this block used to defer the fix on

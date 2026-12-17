@@ -282,7 +282,7 @@ SENTINEL_NOTES = {
     # Ends in `cswap login`: `sentinel_note` appends the slot number, and
     # `login` signs the slot in without switching to it first.
     USAGE_RELOGIN_REQUIRED: "re-login may be needed — a stored credential's refresh failed; if it persists, run: cswap login",
-    # This one used to render as the bare words "no credentials", which state
+    # The words "no credentials" alone would state
     # the problem and omit the fix. The fix is: BE on the slot, then log in —
     # `/login` writes to whichever account is active, so switching first is
     # the part people miss. `_resync_rotated_backup` then seeds the backup on
@@ -6792,12 +6792,12 @@ class ClaudeAccountSwitcher:
                     if not backup_ok:
                         # A REFRESH TOKEN IS ONE-TIME-USE, so the bytes still
                         # in the slot are spent the instant the POST returns.
-                        # `backup_ok` used to have no consequence: with the
-                        # live write succeeding the fetch reported success and
-                        # the slot kept a token the server had already retired.
-                        # Nothing surfaced it until that account went inactive,
-                        # when every refresh answered `invalid_grant` and the
-                        # slot read "re-login needed" for a login nobody had
+                        # Ignoring `backup_ok` is silent: with the
+                        # live write succeeding the fetch would report success and
+                        # the slot would keep a token the server has already retired.
+                        # Nothing would surface it until that account goes inactive,
+                        # when every refresh answers `invalid_grant` and the
+                        # slot reads "re-login needed" for a login nobody has
                         # done anything wrong to.
                         #
                         # Retry once, still under the same locks. A second
@@ -7543,9 +7543,9 @@ class ClaudeAccountSwitcher:
         only a credential dated later than its own. The rest is refused
         because a live slot's own refresh token must not be overwritten --
         for equal or undated dates which login is newer is simply unknown,
-        and unknown is not a licence. But nothing looked again, so a slot
-        that died hours later never reached the login already sitting on disk
-        and asked for a re-login it did not need. Measured: the login was
+        and unknown is not a licence. Without a second look, a slot
+        that dies hours later never reaches the login already sitting on disk
+        and asks for a re-login it does not need. Measured: the login was
         stashed five minutes after the slot's last good fetch, and the strike
         landed most of a day later.
 
@@ -7944,8 +7944,8 @@ class ClaudeAccountSwitcher:
         and the only thing that resyncs that backup runs inside the fetch the
         strike refuses, so the loop cannot open itself.
 
-        BUT LIVE MOVING IS NOT ENOUGH, and an earlier cut that used it alone
-        released an ordinary rotation of a still-dead lineage. A refresh does
+        BUT LIVE MOVING IS NOT ENOUGH: used alone it would also
+        release an ordinary rotation of a still-dead lineage. A refresh does
         not extend ``refreshTokenExpiresAt``; only a fresh login mints a new
         one. So a live refresh lifetime that ends LATER than the backup's is
         the signature of a login, and nothing else produces it.
@@ -8538,7 +8538,7 @@ class ClaudeAccountSwitcher:
             # older measurements is a human-display affordance only — scripts
             # keying on usageStatus == "ok" must not act on arbitrarily old data.
             # A relevant window whose own reset has already elapsed is also
-            # dropped from a FRESH reading (#325, usage_store._drop_rolled_
+            # dropped from a FRESH reading (usage_store._drop_rolled_
             # windows); if that leaves nothing (every relevant window
             # rolled), the status is not "ok" either, even for a
             # just-fetched row. On an older, deliberately-stale reading ANY
@@ -10575,8 +10575,8 @@ class ClaudeAccountSwitcher:
         # destination, not a failure — it is what a roster import leaves
         # behind, and the only way to fill one is to BE on it and log in.
         # Returning "" lets `_perform_switch` route to
-        # `_switch_to_empty_slot`; raising sent the one slot you needed to
-        # reach to "re-add the account", which is the case #199 exists to fix.
+        # `_switch_to_empty_slot`; raising would send the one slot you need to
+        # reach to "re-add the account", which fills nothing.
         # The UNREADABLE raise above stays: that one must not become a re-add.
         return ""
 

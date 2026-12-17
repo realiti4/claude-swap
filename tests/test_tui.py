@@ -338,7 +338,7 @@ class TestFormatting:
         # below) are not a plain duration shape either, so they keep their
         # own words too instead of being mangled into `0h05m`/`0h02m` —
         # and stay inside REFETCHING's width, the widest token this column
-        # already budgets for, so no layout changes (PR #323's business).
+        # already budgets for, so no layout changes.
         assert tui_data.chip_label("5h", "retry 5m") == "5h(⟳retry 5m):"
         assert tui_data.chip_label("5h", "429 2m") == "5h(⟳429 2m):"
         assert len("retry 5m") <= len(tui_data.REFETCHING)
@@ -439,7 +439,7 @@ class TestFormatting:
     def test_reset_text_names_a_pct_that_provably_predates_the_reset(self):
         """A window whose reset elapsed while the served pct is older still
         (`fetched_at < resets_at <= now`) must not claim "resets now" beside
-        a pct that is provably pre-reset -- PR #325.
+        a pct that is provably pre-reset.
 
         `fetched_at < resets_at <= now` alone proves the pct
         is stale, but it does NOT prove a fetch is under way -- that needs
@@ -518,7 +518,7 @@ class TestFormatting:
         """A `next_poll_at` already in the past (no collector has claimed
         the row since it fell due) must not clamp through `_short_wait`'s
         `max(0, ...)` into a frozen "retry 0s" -- that is the same
-        unqualified resting placeholder this range set out to stop, just
+        unqualified resting placeholder as a bare refetching, just
         spelled differently. It should decay to a distinct, non-decaying-
         looking marker instead."""
         now = time.time()
@@ -770,7 +770,7 @@ class TestUsageRows:
         card = account_card_text(make_account(1, entry=entry), 80, now=now).plain
         assert "5h" in card and "usage unknown" in card and " 0%" not in card
         mini = mini_account_text(make_account(2, entry=entry), now).plain
-        # An absent figure is "?", not blank; #325's reset chip puts the 7d figure after a colon.
+        # An absent figure is "?", not blank; the reset chip puts the 7d figure after a colon.
         assert "5h ? · 7d(⟳" in mini and ":12%" in mini
 
     @pytest.mark.parametrize("key", ["five_hour", "seven_day"])
@@ -857,8 +857,8 @@ class TestUsageRows:
     def test_five_hour_with_no_reported_reset_and_no_usage_shows_resets_5h(self):
         """A lapsed 5h window (no reset reported, no usage) has nothing
         withheld -- the ACTIVE account's own card row must not claim
-        "reset unknown" about it either (PR #325, same defect as the
-        inactive-row chip and the auto view's Next-best row)."""
+        "reset unknown" about it either, as with the inactive-row chip and
+        the auto view's Next-best row."""
         from claude_swap.tui.widgets import account_card_text, usage_rows
 
         now = time.time()
@@ -877,8 +877,8 @@ class TestUsageRows:
     ):
         """A window whose reset has passed while the served pct still
         predates it must not claim "resets now" beside a 100% that is
-        already wrong -- PR #325, the active card's own copy of the defect
-        the inactive-row chip and the Next-best row also carried.
+        already wrong: the active card follows the same rule as the
+        inactive-row chip and the Next-best row.
 
         Upstream #625 settles it by drawing no figure for a window whose
         reset has passed and saying how long ago it ended, so the row reads
@@ -1014,12 +1014,12 @@ class TestMiniAccountText:
         assert f"{chip}100%" in mini_account_text(acc, now).plain
 
     def test_a_dead_5h_window_reads_its_own_full_countdown_on_the_dashboard(self):
-        """The same fix as the auto view's Next-best row (PR #325): a 5h
+        """The same rule as the auto view's Next-best row: a 5h
         window with no reported reset AND no usage reads its own full-window
         countdown here too, not `⟳?` -- the dashboard and the auto view share
         one `data.chip_label`, so a fix to one that does not reach the other
-        reproduces the exact "comment asserts an invariant the code does
-        not hold" shape #323 was opened for."""
+        leaves the two screens disagreeing about
+        the same window."""
         from claude_swap.tui.widgets import mini_account_text
 
         now = time.time()
@@ -1048,13 +1048,13 @@ class TestMiniAccountText:
     def test_dashboard_chip_draws_a_passed_reset_as_unknown_whatever_the_fetch_state(
         self,
     ):
-        """Same PR #325 defect, third surface: the dashboard's inactive-row
-        chip must not say `⟳now` beside a pct that provably predates the
-        reset it names.
+        """The third surface: the dashboard's inactive-row chip must not
+        say `⟳now` beside a pct that provably predates the reset it
+        names.
 
         Upstream #625 settles it by drawing no figure at all for a window
         whose reset has passed, so the chip reads `5h ?` and the entry's
-        fetch state (claimed, or only a scheduled retry) no longer shows
+        fetch state (claimed, or only a scheduled retry) does not show
         here; `reset_text` still names it, for the surfaces that ask."""
         from claude_swap.tui.widgets import mini_account_text
 
@@ -1084,9 +1084,9 @@ class TestMiniAccountText:
         auto view, on the dashboard's mini line.
 
         An extra-usage (pay-as-you-go) account has neither a 5h nor a 7d
-        window — only `spend` — so this loop found nothing and fell through to
-        "usage unknown", while `usage_rows` IN THIS FILE rendered `$$ 51%
-        $10.29 / $50.00` for the same `last_good` in the same second. One
+        window, only `spend`, so a loop over the windows alone falls through to
+        "usage unknown" while `usage_rows` IN THIS FILE renders `$$ 51%
+        $10.29 / $50.00` for the same `last_good`. One
         account must not read two ways on two screens.
 
         Also covers staleness: every other pct in this file dims once the
@@ -1142,8 +1142,8 @@ class TestMiniAccountText:
         so an account whose only window is a per-model (e.g. Fable) limit
         below its cap fell all the way through to "usage unknown" — while
         `account_card_text` renders the same `Fable 99%` row from the same
-        `usage_rows` one screen over. Same rendering gap `c209903` closed for
-        spend, left open for scoped.
+        `usage_rows` one screen over. The spend row's rendering gap, for
+        scoped windows.
 
         Staleness rides the same axis as the spend row above: this branch is
         the OTHER place a pct is emitted, and an undimmed reading asserts a
@@ -2096,10 +2096,10 @@ class _ContendedFakeEngine:
         self._stop = threading.Event()
         self._promote_requested = threading.Event()
         # Mirrors _FakeEngine's `_last_probe_cooldown` -- the panel reads it
-        # off `self._engine` on every store-only snapshot, and a mount that
-        # reaches that read once this engine is live raised AttributeError
-        # (swallowed as a "Store refresh failed" worker notification,
-        # freezing the candidates panel on a stale render) until this line.
+        # off `self._engine` on every store-only snapshot, so a mount that
+        # reaches that read once this engine is live needs the attribute
+        # here too, or the read raises AttributeError and the candidates
+        # panel is not rebuilt from that snapshot.
         self._last_probe_cooldown: dict[str, float] = {}
         _ContendedFakeEngine.instances.append(self)
 
@@ -2335,8 +2335,8 @@ class TestAutoScreen:
         self, tmp_path, fake_engine
     ):
         """`priority-consume-first` is a valid configured strategy that the
-        session cycle does not offer; `s` used to raise on it
-        (`tuple.index`). It starts the cycle over instead."""
+        session cycle does not offer; a bare `tuple.index` on it raises,
+        so `s` starts the cycle over instead."""
         import json as _json
 
         (tmp_path / "settings.json").write_text(_json.dumps({
@@ -2922,9 +2922,9 @@ class TestTheAutoFlagIsTheOnlyRouteToLive:
     by `TestAutoScreen::test_opens_in_dry_run_and_store_only`, which drives
     the real keypress; these two cover the flag's own halves.
 
-    A persisted `autoStartLive` setting used to override this, so one
-    confirmed "Go live" made every later launch switch accounts unasked, on
-    every machine sharing settings.json. The setting is gone.
+    A persisted `autoStartLive` setting overriding this would let one
+    confirmed "Go live" make every later launch switch accounts unasked, on
+    every machine sharing settings.json. No such setting exists.
     """
 
     @pytest.mark.asyncio
@@ -2966,11 +2966,11 @@ class TestTheAutoFlagIsTheOnlyRouteToLive:
 class TestUnswitchableRowsAreListed:
     """A slot you cannot switch to must still appear, with the reason.
 
-    It used to be filtered out of "Next best" entirely. On a machine that
-    had imported the account roster but not the credentials — which is the
+    Filtered out of "Next best", it would vanish: on a machine that
+    has imported the account roster but not the credentials (which is the
     normal state right after a sync, since credentials deliberately do not
-    travel — the auto view showed two accounts while the engine's own log
-    line listed five. An absent row reads as "not configured"; a row that
+    travel), the auto view would show fewer accounts than the engine's own log
+    line lists. An absent row reads as "not configured"; a row that
     says why reads as "here is what to do".
     """
 
@@ -3076,11 +3076,11 @@ class TestUnswitchableRowsAreListed:
         not be read right now (locked keychain, no GUI session) is unswitchable
         for a different reason, and its own sentinel already says which.
 
-        This arm never consulted it, so the row printed the `no stored login —
+        An arm that does not consult it prints the `no stored login —
         switch here, then log in (`cswap add` …)` advice, and taking it burns a
         working stored grant by overwriting it with whatever is live. The same
-        dead end `switcher.py`'s `_static_usage_sentinel` comment says was
-        removed from three other sites; this arm was a fourth.
+        dead end `switcher.py`'s `_static_usage_sentinel` comment describes;
+        this arm must not reach it either.
         """
         out = self._render(self._snap(
             self._acct("1", "a@x.com", switchable=True),
@@ -3128,12 +3128,12 @@ class TestUnswitchableRowsAreListed:
         assert "51%" in out, out
 
     def test_a_spend_only_candidates_reset_agrees_with_the_dashboard(self):
-        """PR #325, the pay-as-you-go row: this branch used to call
-        `usage_rows` with no `fetched_at`, so an elapsed spend reset with a
-        pre-reset pct read `resets now` here while the dashboard's
-        `mini_account_text` (which IS threaded) already read `refetching`
-        for the same account -- one account reading two ways again, the
-        exact defect the comment three lines above names.
+        """The pay-as-you-go row: `usage_rows` is given `fetched_at` and the
+        entry here, so an elapsed spend reset with a pre-reset pct does not
+        read `resets now` on this panel, and one account does not read two
+        ways against the dashboard's `mini_account_text`,
+        the other surface that names the same
+        spend window.
 
         It reads "refetching" only while a fetch is genuinely claimed; the same
         row with nothing in flight names its own retry instead."""
@@ -3356,15 +3356,15 @@ class TestUnswitchableRowsAreListed:
         assert "  5h full" in out, out
 
     def test_a_passed_window_reads_the_same_on_the_panel_and_the_dashboard(self):
-        """PR #325: one account must not read two ways on two screens. A
-        window whose reset has passed while the served pct predates it drew
-        `5h(⟳refetching):100%` (or `⟳retry 5m`) beside a `5h full` label on
-        the Next-best row while the dashboard row drew no figure. Upstream
-        #625 draws a passed window as `5h ?` on every surface, whether a
-        fetch is claimed, only a retry is scheduled, or the pct was measured
-        after the reset, so the panel's chips read that. The label is the
+        """One account must not read two ways on two screens. A window
+        whose reset has passed while the served pct predates it has no
+        figure to show. Upstream #625 draws a passed window as `5h ?` on
+        every surface, whether a fetch is claimed, only a retry is
+        scheduled, or the pct was measured after the reset, so the panel's
+        chips read that, as the dashboard row does. The label is the
         engine's veto on the stored figure (`5h full`), as the decision log
-        prints it, so only the chips and the mini row carry no figure."""
+        prints it, so only the chips and the mini row
+        carry no figure."""
         from claude_swap.settings import AutoSwitchSettings
         from claude_swap.tui.widgets import mini_account_text
 
@@ -3488,7 +3488,7 @@ class TestUnswitchableRowsAreListed:
     def test_a_passed_chip_keeps_the_columns_after_it_aligned(self):
         """A `5h ?` chip is shorter than `5h(⟳4h19m):45%`; the column the 7d
         chip starts in is sized from what each row draws, not from the
-        countdown a passed window no longer shows."""
+        countdown a passed window does not draw."""
         now = datetime.now(timezone.utc)
         week = {"pct": 9.0, "resets_at": (now + timedelta(days=3)).isoformat()}
         out = self._render(self._snap(
@@ -3527,11 +3527,11 @@ class TestUnswitchableRowsAreListed:
 
     def test_the_panel_chips_include_the_window_its_label_names(self):
         """A row's chips and its label must read the SAME window set — a
-        `model`-blocked row used to name the scoped window in its label
-        while the chips, built from a literal 5h/7d pair, never printed it
-        at all. Account #4's real values: 5h 28%, 7d 70%, Fable 91%,
-        threshold 90, model Fable — the label already read `Fable-only`;
-        the chips must now show `Fable:91%` alongside `5h:28%`/`7d:70%` (none
+        `model`-blocked row names the scoped window in its label, so the
+        chips print that window too, not only a literal 5h/7d pair.
+        Account #4's real values: 5h 28%, 7d 70%, Fable 91%,
+        threshold 90, model Fable. The label reads `Fable-only`;
+        the chips must show `Fable:91%` alongside `5h:28%`/`7d:70%` (none
         of the three windows carry a reset here, so each chip reads its
         explicit unknown-reset marker rather than the bare label)."""
         from claude_swap.settings import AutoSwitchSettings
@@ -3575,7 +3575,7 @@ class TestUnswitchableRowsAreListed:
         flag -- the whole window is what's left, so it reads that literally
         instead of the uniform `⟳?` marker.
         The 7d window on the same account still has no reported reset
-        either, and must keep reading `⟳?`: this PR does not touch 7d."""
+        either, and must keep reading `⟳?`: the 5h exception is not 7d's."""
         out = self._render(self._snap(
             self._acct("1", "a@x.com", switchable=True),
             self._acct("2", "b@x.com", switchable=True, last_good={
@@ -3706,13 +3706,13 @@ class TestUnswitchableRowsAreListed:
     def test_the_panel_top_agrees_with_the_engine_on_an_unknown_reset_candidate(
         self, temp_home
     ):
-        """`consume_first_rank_key` used to be called with no `probe` flag and
-        no knowledge of the probe target, so an unknown-reset candidate read
-        its own absent reset as `+inf` (sorted last) here while the engine
-        ranks the SAME candidate `-inf` (first) once it admits it as a probe
-        — `consume_first_rank_key`'s own docstring: "a display built from
-        this key can never disagree with the account the engine would switch
-        to." Same fleet as `TestConsumeFirstProbesAnUnknownReset
+        """The panel takes its order from the engine's own pass
+        (`rank_candidates_pass`, through `_engine_order`): an unknown-reset
+        candidate the engine admits as a probe (`-inf`, first) sorts first
+        here too, not last on its own absent reset (`+inf`), as "a display
+        built from this key can never disagree with the account the engine
+        would switch to" (`consume_first_rank_key`). Same fleet as
+        `TestConsumeFirstProbesAnUnknownReset
         .test_admits_the_unknown_reset_candidate_ahead_of_a_known_soon_reset`.
         """
         from tests.test_autoswitch import EngineHarness, _iso_at
@@ -3770,7 +3770,7 @@ class TestUnswitchableRowsAreListed:
     def test_the_panel_ranks_a_probe_candidate_on_its_surviving_window_not_its_rolled_one(
         self,
     ):
-        """#325's per-window ruling: a candidate whose 7-day window has
+        """Per-window ruling: a candidate whose 7-day window has
         rolled keeps its real 5-hour headroom (``_drop_rolled_windows``
         only removes the rolled window, not the whole reading). The panel's
         own probe ranking (`select_probe_target`'s pool, ``oauth
@@ -3855,14 +3855,14 @@ class TestUnswitchableRowsAreListed:
     def test_the_panel_never_probes_an_account_the_engine_has_put_on_cooldown(
         self,
     ):
-        """`_candidates_text` used to hardcode `probe_cooldown=None` into its
-        own `select_probe_target` call (autoview.py), so a candidate the
-        ENGINE was still cooling down from a previous probe
-        (`_perform`'s `probeCooldown[num] = now + PROBE_COOLDOWN_S`,
-        autoswitch.py) read as fresh here and jumped back to the top of
-        "Next best" for up to an hour, pointing at an account the engine
-        will not go to. The panel must read the same cooldown record the
-        engine cached from its own tick (`AutoSwitchEngine._last_probe_cooldown`).
+        """`_candidates_text` hands the cooldown record the engine cached
+        from its own tick (`AutoSwitchEngine._last_probe_cooldown`) to
+        `_engine_order`, so a candidate the ENGINE is still cooling down
+        from a previous probe (`_perform`'s
+        `probeCooldown[num] = now + PROBE_COOLDOWN_S`, autoswitch.py) does
+        not read as fresh here and jump back to the top of "Next best",
+        pointing at an account the engine
+        will not go to.
         """
         from tests.test_autoswitch import _iso_at
         from claude_swap.settings import AutoSwitchSettings
@@ -3952,16 +3952,16 @@ class TestUnswitchableRowsAreListed:
     def test_the_panel_never_probes_off_an_active_reset_the_engine_has_stopped_trusting(
         self,
     ):
-        """The panel used to read the active account's `sentinel or
-        last_good` for its own `select_probe_target` call, ignoring
-        staleness -- so once the active account's store row aged past
-        `STALE_OK_S` the panel still saw its old known 7-day reset while the
-        engine's own gate (`decision_value()`) had already stopped trusting
-        it and reads no active reset at all. `select_probe_target`'s
-        ``active_reset_ts is None`` guard (autoswitch.py) exists exactly for
-        that case: with a stale active it must refuse to name any probe
-        target, and the unknown-reset candidate must sort LAST like any
-        other candidate with no reset, never jump to the top on `-inf`.
+        """`_engine_order` reads each account's usage through
+        `decision_value()`, so once the active account's store row ages past
+        `STALE_OK_S` the panel, like the engine's own gate, stops trusting
+        its old known 7-day reset and reads no active reset at all.
+        `select_probe_target`'s ``active_reset_ts is None`` guard
+        (autoswitch.py) exists exactly for that case: with a stale active it
+        must refuse to name any probe target, and the unknown-reset
+        candidate must sort LAST like any
+        other candidate with no reset, never jump to
+        the top on `-inf`.
         """
         from tests.test_autoswitch import _iso_at
         from claude_swap.settings import AutoSwitchSettings

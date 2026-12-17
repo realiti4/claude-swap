@@ -717,7 +717,7 @@ def _seven_day_reset_unmeasured(usage: dict | str | None) -> bool:
 def _probe_source_fresh(entries: dict | None, num: str, now: float) -> bool:
     """Whether ``num``'s store entry is fresh enough to admit it as a probe
     target — narrower than ``_tick_inner``'s stale-usage gate (which also
-    accepts ``entry.held(now)``, #325): a probe exists to LEARN an unmeasured
+    accepts ``entry.held(now)``): a probe exists to LEARN an unmeasured
     weekly reset through a live fetch, and a held row refuses fetching
     altogether (``_row_eligible``), so admitting one here would spend the
     tick's one probe slot on a candidate that cannot resolve its reset while
@@ -946,11 +946,11 @@ def _binding_recovery_ts(
     stamps = [ts for ts in
               (_parse_reset_ts(w[2]) for w in windows if blocking(w[1]))
               if ts is not None]
-    # #325: `usage` here is decision_value()-fed, which already drops any
-    # window whose own reset had elapsed (_drop_rolled_windows) -- so a
-    # `stamps` entry already past cannot reach this `max(stamps) > now`
-    # check any more. No caller does this today: every call site in this
-    # module passes a decision_value()-fed `usage` dict.
+    # `usage` here is decision_value()-fed, which drops any window whose
+    # own reset has elapsed (_drop_rolled_windows), so a `stamps` entry
+    # already past does not reach this `max(stamps) > now` check:
+    # every call site in this module passes a decision_value()-fed
+    # `usage` dict.
     return max(stamps) if stamps and max(stamps) > now else float("inf")
 
 
@@ -1385,7 +1385,7 @@ class AutoSwitchEngine:
                 # THE COMPOSITE, because an address alone is not an account:
                 # the personal/org pattern puts one address in two slots, and
                 # a carry that matches on the address moves the bar onto the
-                # sibling. Absent on a record written before this.
+                # sibling. A persisted record may not carry this key.
                 "organizationUuid": row.get("organizationUuid") or "",
                 "reason": reason,
                 "at": _now_iso(),
@@ -2739,7 +2739,7 @@ class AutoSwitchEngine:
                 # `_freshen_target` POSTs the consume-gate refresh, the one
                 # mutation here that can outlast a stop landing INSIDE it. The
                 # gate above re-fires only on the NEXT iteration, which the
-                # last candidate does not have — it fell through to the
+                # last candidate does not have, so it would fall through to the
                 # diagnosis block (reporting ERROR "(network?)" for a plain
                 # stop) and to `_quarantine`. Both are reached only past this
                 # point, so one check before any status branch closes them.
@@ -3496,7 +3496,7 @@ class AutoSwitchEngine:
         Either nothing was viable, or the escape ranked on recovery and every
         peer comes back later than the account we are on — a decision to WAIT,
         with an end the engine can name. Reported as the same generic block,
-        the second kept the ordinary cadence through a window it had already
+        the second would keep the ordinary cadence through a window already
         measured.
         """
         if thresholds is None:
@@ -3646,8 +3646,8 @@ class AutoSwitchEngine:
             and trigger == "at-limit"
             # A KNOWABLE RETURN FOR THE ACCOUNT WE ARE LEAVING, or there is
             # nothing to rank against. `_binding_recovery_ts` answers `inf` for
-            # a reset never reported (the reachable case here; #325 drops a
-            # window whose own reset has already elapsed before this ever
+            # a reset never reported (the reachable case here; a window whose
+            # own reset has already elapsed is dropped before this ever
             # sees it), so a fleet whose rows have gone stale makes every
             # recovery `inf` -- `inf >= inf - RECOVERY_HYSTERESIS_S` then
             # refuses every candidate, and no state this branch can reach
@@ -3715,10 +3715,10 @@ class AutoSwitchEngine:
                 #
                 # BOTH RETURNS MUST BE PROVABLE. `_binding_recovery_ts` answers
                 # `inf` for a reset never reported -- the reachable case here;
-                # #325 drops a window whose own reset has already elapsed
+                # a window whose own reset has already elapsed is dropped
                 # before this ever sees it, so an active whose reset has
-                # merely passed (and could return at any moment) cannot reach
-                # this call with a known-but-past reset any more.
+                # merely passed (and could return at any moment) does not
+                # reach this call with a known-but-past reset.
                 #
                 # `all_above` FIRST, and it is what makes the rest safe to
                 # read: it is False whenever the active is unmeasured, which is
@@ -3843,10 +3843,10 @@ class AutoSwitchEngine:
                     # threshold `proactive`, or `at-limit` with the active not
                     # `about_to_wall`): admitted unconditionally, no reset
                     # comparison at all — this is `consume-first`'s BASE
-                    # behaviour, restored on the owner's word that it must
-                    # read exactly as deployed today, and not this PR's to
-                    # change; a real anti-flap gate here needs its own
-                    # authorized change. `dynamic` does not get this: its own
+                    # behaviour, kept exactly as it is: consume-first
+                    # reads it with no anti-flap comparison, and a real
+                    # anti-flap gate here needs its own
+                    # change. `dynamic` does not get this: its own
                     # `proactive`/`at-limit` triggers fall to the hysteresis
                     # leg below instead, same as `best`.
                     #
@@ -4854,8 +4854,8 @@ class AutoSwitchEngine:
                 return 0
             # NOBODY IS LISTENING. `cswap auto --json | head -1` closes the pipe
             # after one line; Python ignores SIGPIPE, so every later emit raises
-            # and used to be swallowed -- the engine kept ticking, kept
-            # switching accounts and kept holding `.auto-live.lock`, which also
+            # and swallowing that keeps the engine ticking, keeps it
+            # switching accounts and holding `.auto-live.lock`, which also
             # demotes any TUI opened afterwards, with nothing reaching a
             # terminal. Releasing the lock is `stop`'s job; no consumer
             # wraps `run_loop` in a `finally`, so what actually drops the

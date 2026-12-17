@@ -57,7 +57,7 @@ GLOBAL = AutoSwitchSettings().threshold  # 90.0
 def _fleet(temp_home, **settings_kwargs) -> EngineHarness:
     """Three seeded OAuth accounts, account 1 live and active. On `best`
     unless a test says otherwise: these gates were written against it, and
-    consume-first (the shipped default since #325) answers a below-line active
+    consume-first (the shipped default) answers a below-line active
     with its own sooner-reset rule instead of `below-threshold`."""
     settings_kwargs.setdefault("strategy", "best")
     h = EngineHarness(temp_home, **settings_kwargs)

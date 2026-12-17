@@ -60,10 +60,10 @@ def _reset_parts(
     ``("resets 2h 13m", "resets 2h 13m · 20:39")`` — the second form is what
     a row shows when it has the width for it. Equal when no clock is known.
 
-    An unknown reset used to return ``(None, None)`` and this row's suffix
-    then went blank — the same "nothing to report" reading that hid it in
-    the chips, on the account's OWN detail card this time. Named instead, so
-    the reset column never disappears merely because it is unmeasured.
+    A window with no countdown to show reads "reset unknown" rather than
+    going blank, which reads as "nothing to report" on the account's
+    own detail card, so the reset column never disappears merely because
+    the reset is unmeasured.
 
     ``entry``, when given, is what tells a rolled reset's "refetching" from
     its retry/backoff naming (see ``data.reset_text``) — this card's own
