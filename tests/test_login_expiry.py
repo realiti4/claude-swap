@@ -222,9 +222,9 @@ class TestCliList:
 
 PLAN = {"plan": {"tier": "default_claude_max_20x"}, "fetchedAt": time.time()}
 
-# No reset times: this branch's chips carry a countdown (`5h(⟳1h59m):25%`),
-# which would pass the dashboard's 74 columns and rot a literal row, so the
-# cases that fit a width or pin a row read `5h:25%`.
+# No reset times: a chip with a reset carries a countdown
+# (`5h(⟳1h59m):25%`), so the cases that fit a width or pin a row use this
+# entry, whose chips read `5h:25%`.
 _CHIPS = UsageEntry(
     last_good={"five_hour": {"pct": 25.0}, "seven_day": {"pct": 10.0}},
     fetched_at=time.time() - 5.0,
@@ -400,8 +400,8 @@ class TestNextBest:
     @pytest.mark.asyncio
     async def test_due_note_ends_the_row_and_steps_down_when_narrow(self, tmp_path, fake_engine):
         # 40-column addresses at 80 columns: the full note overflows the
-        # 76-column row, the short one fits, and the usage figure stays. (This
-        # branch's chips are wider, so the address is cut as well.)
+        # 76-column row, the short one fits, and the usage figure stays. (The
+        # chips carry a countdown, and the address is cut as well.)
         expires = time.time() + DUE
         accounts = [make_account(1, active=True, email="active@example.com")] + [
             _replace_login(make_account(n, email=f"{'x' * 27}{n}@example.com"), expires) for n in (2, 3)

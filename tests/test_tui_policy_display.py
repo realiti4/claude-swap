@@ -44,9 +44,9 @@ from tests.test_tui import (
 # through the same ``make_account`` fixture used below.  Only the header row and
 # the whole mini row are pinned as literals: the card's bar rows carry a wall
 # clock date and would rot daily.  Their invariance is asserted structurally
-# instead (see ``test_the_card_bar_rows_are_untouched``).  The two mini rows were
-# re-captured on this branch, whose chips read ``5h:25%`` where the unmodified
-# engine printed ``5h 25%`` (see ``golden_form``).  The re-login note
+# instead (see ``test_the_card_bar_rows_are_untouched``).  The two mini rows
+# pin chips that read ``5h:25%``, a colon between the window and its percent
+# (see ``golden_form``).  The re-login note
 # (tests/test_login_expiry.py) only joins a row while its login is due, so
 # these fixtures, which carry no expiry, render without it.
 GOLDEN_CARD_HEADER = " 2  dev (user2@example.com)  [personal]   ● active"
@@ -76,8 +76,8 @@ def mini(acc) -> str:
 
 
 def golden_form(plain: str) -> str:
-    """Drop the chips' reset countdown, `5h(⟳1h59m):25%` -> `5h:25%`: this
-    branch's mini row carries one, and ``make_entry`` derives it from the wall
+    """Drop the chips' reset countdown, `5h(⟳1h59m):25%` -> `5h:25%`: the
+    mini row carries one, and ``make_entry`` derives it from the wall
     clock, so a literal golden would rot daily."""
     return re.sub(r"\(⟳[^)]*\)", "", plain)
 
@@ -183,7 +183,7 @@ class TestNextBestRanksEachAccountOnItsOwnLine:
         (tmp_path / "settings.json").write_text(json.dumps({
             "schemaVersion": 1,
             # `best` is the strategy whose key is room under each account's own
-            # line; this branch's default, consume-first, orders by weekly reset.
+            # line; the default, consume-first, orders by weekly reset.
             "autoswitch": {"threshold": 90, "strategy": "best"},
         }))
         return FakeSwitcher(

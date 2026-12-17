@@ -1476,7 +1476,7 @@ class TestDeadTokenQuarantine:
         self, store, clock
     ):
         """DELIBERATE. A future reader will see that `due_candidate` asks the
-        UNBOUND question and take it for the bug this PR fixed elsewhere. It is
+        UNBOUND question and take it for a bug. It is
         not: the bound verdict ranges over the live credential AND the slot
         backup, neither of which the store can read, and the only caller has
         already healed every case it could determine. What reaches this line is
@@ -1528,9 +1528,9 @@ class TestDeadTokenQuarantine:
         """`revoke_claim=False`: a lock-free heal (no credential change, no
         network) must not be able to void a lease it did not issue.
 
-        Measured before this guard existed: a zero-strike row holding a
-        live fetch claim (a collector's in-flight lease) had `claimId`
-        nulled by `clear_dead_token` unconditionally — reachable from the
+        Without the guard, a zero-strike row holding a
+        live fetch claim (a collector's in-flight lease) has `claimId`
+        nulled by `clear_dead_token` unconditionally, reachable from the
         TUI's lock-free 3s `fetch=set()` poll, every tick, with no strikes
         involved at all. `record()` fences its own writes on `claimId`, so
         that silently discarded a concurrent collector's in-flight fetch

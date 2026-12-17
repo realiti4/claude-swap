@@ -1218,7 +1218,7 @@ class AutoSwitchEngine:
                 # THE COMPOSITE, because an address alone is not an account:
                 # the personal/org pattern puts one address in two slots, and
                 # a carry that matches on the address moves the bar onto the
-                # sibling. Absent on a record written before this.
+                # sibling. A persisted record may not carry this key.
                 "organizationUuid": row.get("organizationUuid") or "",
                 "reason": reason,
                 "at": _now_iso(),
@@ -2499,7 +2499,7 @@ class AutoSwitchEngine:
                 # `_freshen_target` POSTs the consume-gate refresh, the one
                 # mutation here that can outlast a stop landing INSIDE it. The
                 # gate above re-fires only on the NEXT iteration, which the
-                # last candidate does not have — it fell through to the
+                # last candidate does not have, so it would fall through to the
                 # diagnosis block (reporting ERROR "(network?)" for a plain
                 # stop) and to `_quarantine`. Both are reached only past this
                 # point, so one check before any status branch closes them.
@@ -3231,7 +3231,7 @@ class AutoSwitchEngine:
         Either nothing was viable, or the escape ranked on recovery and every
         peer comes back later than the account we are on — a decision to WAIT,
         with an end the engine can name. Reported as the same generic block,
-        the second kept the ordinary cadence through a window it had already
+        the second would keep the ordinary cadence through a window already
         measured.
         """
         # weekly-first is `best` with consume-first's ranking: the same
@@ -3564,10 +3564,10 @@ class AutoSwitchEngine:
                     # threshold `proactive`, or `at-limit` with the active not
                     # `about_to_wall`): admitted unconditionally, no reset
                     # comparison at all — this is `consume-first`'s BASE
-                    # behaviour, restored on the owner's word that it must
-                    # read exactly as deployed today, and not this PR's to
-                    # change; a real anti-flap gate here needs its own
-                    # authorized change. `dynamic` does not get this: its own
+                    # behaviour, kept exactly as it is: consume-first
+                    # reads it with no anti-flap comparison, and a real
+                    # anti-flap gate here needs its own
+                    # change. `dynamic` does not get this: its own
                     # `proactive`/`at-limit` triggers fall to the hysteresis
                     # leg below instead, same as `best`.
                     if trigger in CONSUME_FIRST_STRATEGIES and (
@@ -4459,8 +4459,8 @@ class AutoSwitchEngine:
                 return 0
             # NOBODY IS LISTENING. `cswap auto --json | head -1` closes the pipe
             # after one line; Python ignores SIGPIPE, so every later emit raises
-            # and used to be swallowed -- the engine kept ticking, kept
-            # switching accounts and kept holding `.auto-live.lock`, which also
+            # and swallowing that keeps the engine ticking, keeps it
+            # switching accounts and holding `.auto-live.lock`, which also
             # demotes any TUI opened afterwards, with nothing reaching a
             # terminal. Releasing the lock is `stop`'s job; no consumer
             # wraps `run_loop` in a `finally`, so what actually drops the

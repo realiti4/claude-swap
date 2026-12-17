@@ -609,7 +609,7 @@ class TestUsageRows:
         card = account_card_text(make_account(1, entry=entry), 80, now=now).plain
         assert "5h" in card and "usage unknown" in card and " 0%" not in card
         mini = mini_account_text(make_account(2, entry=entry), now).plain
-        # This branch's chips carry the reset countdown: `7d(⟳2d23h):12%`.
+        # The chips carry the reset countdown: `7d(⟳2d23h):12%`.
         assert re.search(r"5h \? · 7d\S*:12%", mini), mini
 
     @pytest.mark.parametrize("key", ["five_hour", "seven_day"])
@@ -801,9 +801,9 @@ class TestMiniAccountText:
         auto view, on the dashboard's mini line.
 
         An extra-usage (pay-as-you-go) account has neither a 5h nor a 7d
-        window — only `spend` — so this loop found nothing and fell through to
-        "usage unknown", while `usage_rows` IN THIS FILE rendered `$$ 51%
-        $10.29 / $50.00` for the same `last_good` in the same second. One
+        window, only `spend`, so a loop over the windows alone falls through to
+        "usage unknown" while `usage_rows` IN THIS FILE renders `$$ 51%
+        $10.29 / $50.00` for the same `last_good`. One
         account must not read two ways on two screens.
 
         Also covers staleness: every other pct in this file dims once the
@@ -859,8 +859,8 @@ class TestMiniAccountText:
         so an account whose only window is a per-model (e.g. Fable) limit
         below its cap fell all the way through to "usage unknown" — while
         `account_card_text` renders the same `Fable 99%` row from the same
-        `usage_rows` one screen over. Same rendering gap `c209903` closed for
-        spend, left open for scoped.
+        `usage_rows` one screen over. The spend row's rendering gap, for
+        scoped windows.
 
         Staleness rides the same axis as the spend row above: this branch is
         the OTHER place a pct is emitted, and an undimmed reading asserts a
@@ -1869,7 +1869,7 @@ def _next_best_text(snap, active, settings, width=None):
     """The "Next best" panel's rendered text, with no app and no pilot.
 
     `width` is the panel box (the screen's less 4); None leaves the rows
-    unfitted, as before the panel's first layout. A pilot render of the same
+    unfitted: the panel has no layout yet. A pilot render of the same
     fleet costs about 0.4 s, this about 2 ms."""
     def query_one(*_args):
         if width is None:
@@ -2068,8 +2068,8 @@ class TestAutoScreen:
         self, tmp_path, fake_engine
     ):
         """`priority-consume-first` is a valid configured strategy that the
-        session cycle does not offer; `s` used to raise on it
-        (`tuple.index`). It starts the cycle over instead."""
+        session cycle does not offer; a bare `tuple.index` on it raises,
+        so `s` starts the cycle over instead."""
         import json as _json
 
         (tmp_path / "settings.json").write_text(_json.dumps({
@@ -2706,9 +2706,9 @@ class TestTheAutoFlagIsTheOnlyRouteToLive:
     by `TestAutoScreen::test_opens_in_dry_run_and_store_only`, which drives
     the real keypress; these two cover the flag's own halves.
 
-    A persisted `autoStartLive` setting used to override this, so one
-    confirmed "Go live" made every later launch switch accounts unasked, on
-    every machine sharing settings.json. The setting is gone.
+    A persisted `autoStartLive` setting overriding this would let one
+    confirmed "Go live" make every later launch switch accounts unasked, on
+    every machine sharing settings.json. No such setting exists.
     """
 
     @pytest.mark.asyncio
@@ -2750,11 +2750,11 @@ class TestTheAutoFlagIsTheOnlyRouteToLive:
 class TestUnswitchableRowsAreListed:
     """A slot you cannot switch to must still appear, with the reason.
 
-    It used to be filtered out of "Next best" entirely. On a machine that
-    had imported the account roster but not the credentials — which is the
+    Filtered out of "Next best", it would vanish: on a machine that
+    has imported the account roster but not the credentials (which is the
     normal state right after a sync, since credentials deliberately do not
-    travel — the auto view showed two accounts while the engine's own log
-    line listed five. An absent row reads as "not configured"; a row that
+    travel), the auto view would show fewer accounts than the engine's own log
+    line lists. An absent row reads as "not configured"; a row that
     says why reads as "here is what to do".
     """
 
@@ -2840,11 +2840,11 @@ class TestUnswitchableRowsAreListed:
         not be read right now (locked keychain, no GUI session) is unswitchable
         for a different reason, and its own sentinel already says which.
 
-        This arm never consulted it, so the row printed the `no stored login —
+        An arm that does not consult it prints the `no stored login —
         switch here, then log in (`cswap add` …)` advice, and taking it burns a
         working stored grant by overwriting it with whatever is live. The same
-        dead end `switcher.py`'s `_static_usage_sentinel` comment says was
-        removed from three other sites; this arm was a fourth.
+        dead end `switcher.py`'s `_static_usage_sentinel` comment describes;
+        this arm must not reach it either.
         """
         out = self._render(self._snap(
             self._acct("1", "a@x.com", switchable=True),
@@ -3012,8 +3012,8 @@ class TestUnswitchableRowsAreListed:
         assert fable[0] == fable[1], f"Fable chip not aligned: {fable} in {lines!r}"
 
     def test_each_windows_percent_ends_in_one_column_across_rows(self):
-        """`7d(⟳6d20h):100%` against `7d:94%` used to push the percent out of
-        its column, and a row without a Fable window reserved nothing for it.
+        """`7d(⟳6d20h):100%` and `7d:94%` differ in width, and one row here
+        has no Fable window.
         Each window is one column: its label text right-aligned to the widest
         label (so the `:` sits in one column), its
         pct right-aligned to the widest pct, so the `:` and the `%` of a given
@@ -3116,9 +3116,9 @@ class TestUnswitchableRowsAreListed:
         assert starts["cccc@x.com"] is None and rows["cccc@x.com"] == rows["cccc@x.com"].rstrip(), rows
 
     def test_the_threshold_note_starts_in_the_status_column_on_every_row(self):
-        """The `limit N%` note used to trail whatever the row carried, so
-        it sat at the chips' end on one row and after `5h limit reached` on the
-        next. It is a status piece: one column, with the block kind before it."""
+        """The `limit N%` note is a status piece, so it starts in one column
+        on every row, whatever else the row carries, and the block kind stands
+        before it."""
         from rich.cells import cell_len
 
         from claude_swap.settings import AutoSwitchSettings
@@ -3627,10 +3627,10 @@ class TestNextBestRowSlots:
     """`render_candidate_rows` is the one place a Next best row is padded:
     every marker is a named slot (number | email | usage | note | login), the
     note being the status pieces then `where` in one cell, and a slot starts
-    in the SAME display column on every row of the block. Each PR that added a
-    marker used to pad it itself, and the integration build stitched the
-    paddings with sweep edits, so the owner's rows moved every time one
-    landed."""
+    in the SAME display column on every row of the block. A marker
+    adds no padding of its own: it fills a slot or a status key, and a
+    slot is as wide as its widest cell over every row
+    that fills it."""
 
     def _row(self, number, usage="chip", login=False, where=False, wide=False,
              on=()):

@@ -227,7 +227,7 @@ def _line_note(binding: BindingWindow | None, label: str, noted: bool) -> str:
 # Every per-account reason a Next best row is not a plain candidate, in the one
 # order they read: the limits reached, the other reasons, auto-swap off. A new
 # marker registers by adding its key here; only "block" and "threshold" have a
-# producer on this branch.
+# producer.
 STATUS_ORDER = (
     "capped", "at-line", "block", "walled", "threshold", "stale", "no-plan",
     "not-candidate", "disabled",
@@ -468,8 +468,8 @@ class AutoScreen(Screen):
         # ONLY `cswap tui --auto` starts LIVE. Entering the view from the
         # menu always starts dry-run, because opening a view must never
         # begin switching accounts — and a persisted "yes" is not consent
-        # for a launch nobody asked to be live. A setting used to be read
-        # here too, so one confirmed "Go live" made every later menu visit
+        # for a launch nobody asked to be live. A setting read
+        # here would let one confirmed "Go live" make every later menu visit
         # switch accounts unasked, on every machine sharing settings.json.
         self._start_engine(dry_run=not self._start_live)
 
@@ -771,9 +771,9 @@ class AutoScreen(Screen):
             if acc.number == active_number:
                 continue
             # A slot with no stored login is still a place you can GO — that
-            # is now how you fill one. It used to be dropped from this list
-            # entirely, so a machine with the roster but not the credentials
-            # showed two accounts here and five in the engine's own log. A row
+            # is how you fill one. Dropping it from this list
+            # entirely would show a machine with the roster but not the credentials
+            # fewer accounts here than the engine's own log lists. A row
             # that says why it cannot be picked beats a row that isn't there.
             if not acc.switchable:
                 # From SENTINEL_NOTES, not written here: an API-key slot has no

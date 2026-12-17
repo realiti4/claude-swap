@@ -54,8 +54,8 @@ def test_a_doubted_strike_is_not_reported_as_a_quarantine(tmp_path, caplog):
 
 def test_a_second_strike_still_reports_a_quarantine(tmp_path, caplog):
     """THE CONTROL. Without it the assertion above passes for a build that
-    stopped logging strikes at all. A wide gap used to reach it; the doubt is
-    unbounded now, so the COUNT is what carries a row out of it."""
+    stopped logging strikes at all. No gap reaches it, since the doubt is
+    unbounded: the COUNT is what carries a row out of it."""
     entry, lines = _struck(tmp_path, 660.0, caplog, strikes=2)
 
     assert entry.token_dead() is True, "premise: no doubt after two strikes"

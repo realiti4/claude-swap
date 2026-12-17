@@ -57,7 +57,7 @@ GLOBAL = AutoSwitchSettings().threshold  # 90.0
 
 def _fleet(temp_home, **settings_kwargs) -> EngineHarness:
     """Three seeded OAuth accounts, account 1 live and active."""
-    # These gates are the `best` strategy's; this branch's default is
+    # These gates are the `best` strategy's; the default is
     # consume-first, which idles a tick whose active reset time is unknown.
     settings_kwargs.setdefault("strategy", "best")
     h = EngineHarness(temp_home, **settings_kwargs)
