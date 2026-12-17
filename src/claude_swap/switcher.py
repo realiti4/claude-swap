@@ -1693,8 +1693,8 @@ class ClaudeAccountSwitcher:
             # durable copies first: a failure mid-write can then never leave a
             # credential existing only in this process's memory. Kept outside
             # the try because it can fail with nothing mutated, so there is
-            # nothing to roll back: no profile has moved and no key has been
-            # written.
+            # nothing to roll back: no profile has moved and the swap has
+            # written no key.
             staging = self._stage_overlap_material(
                 {num_a: (creds_a, config_a), num_b: (creds_b, config_b)}
             )
@@ -2119,7 +2119,7 @@ class ClaudeAccountSwitcher:
         # home, and `home in moved` disables the guard outright -- with
         # distinct emails no home is ever a move DESTINATION. Either way a
         # key that is not crossed is forced through a write and the repair
-        # below, which costs the OTHER slot its session credentials.
+        # below, which with one shared email strips the OTHER slot's profile.
         back = set(undone)
         crossed_keys = {
             (num, email)

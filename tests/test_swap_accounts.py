@@ -1967,8 +1967,8 @@ class TestTheRollbackDecidesPerKey:
         A reverse that put back one of two leaves the OTHER slot's profile
         crossed. Marking BOTH keys crossed forces a credential write on a
         slot whose profile never moved, and the crossed repair then calls
-        `_post_backup_write` on the other slot -- so a correctly restored slot
-        loses its session credentials for a swap that did nothing to it.
+        `_post_backup_write` on the other slot's key. With one shared email
+        that key is the other slot's home, so its profile loses its credentials.
         """
         switcher = ClaudeAccountSwitcher()
         self._write(switcher, sample_sequence_data_with_org)
