@@ -118,7 +118,7 @@ def usage_rows(
 
     ``entry``, when given, is threaded to every ``_reset_parts`` call so a
     rolled reset names its retry/backoff wait instead of resting on
-    "refetching"; the same object as ``fetched_at`` came
+    "refetching". It is the same object ``fetched_at`` came
     from, passed alongside it rather than in place of it.
     """
     if not isinstance(last_good, dict):

@@ -7378,7 +7378,7 @@ class TestConsumeFirstProbesAnUnknownReset:
         """When every candidate's 7d reset is known, consume-first's order
         must be exactly the base's -- proved by driving the real ENGINE over
         real ticks (comparing the pure rank-key function against synthetic
-        values can report thousands of mismatches that diverge
+        values can report thousands of mismatches, from inputs that diverge
         for reasons no live usage payload could produce), with a
         mutant that forces every key through the PROBE shape and confirms it
         MOVES the winner -- proof the assertion below can fail.

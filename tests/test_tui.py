@@ -3135,7 +3135,7 @@ class TestUnswitchableRowsAreListed:
         for the same account -- one account reading two ways again, the
         exact defect the comment three lines above names.
 
-        "refetching" only while genuinely claimed; the same
+        It reads "refetching" only while a fetch is genuinely claimed; the same
         row with nothing in flight names its own retry instead."""
         now = time.time()
         stale_usage = UsageEntry(
