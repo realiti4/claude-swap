@@ -2559,8 +2559,8 @@ class CredentialStore:
             self._host._logger.warning(f"Could not read backup for retention: {e}")
             return
         if unreadable:
-            # NOT SALVAGED HERE: both salvage attempts below work by
-            # checkpointing the INCOMING bytes as `.prev`. Both attempts shipped
+            # WITHDRAWN, nothing is salvaged here: both attempts listed below
+            # checkpointed the INCOMING bytes as `.prev`. Both attempts shipped
             # a regression, each found by the next review:
             #
             #   r8  overwrote a real `.prev` holding a genuine previous

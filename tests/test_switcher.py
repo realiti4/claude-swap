@@ -6438,7 +6438,7 @@ class TestActiveAccountRefresh:
         #
         # `consume_backup_grant` has an acquire of its own, under the name
         # `consume_lock`, which this test does not reach: mutating
-        # `if not consume_lock.acquire()` to `if False` leaves it PASSING.
+        # its `if not free:` to `if False:` leaves this test PASSING.
         #
         # `FileLock` waits 10s by default for a contended lock, so its timeout is
         # shortened below. The refusal under test does not depend on how long the
@@ -6483,10 +6483,10 @@ class TestActiveAccountRefresh:
         another holds it: one POST wins, the loser gets invalid_grant, and the
         strike lands on a live account.
 
-        Driven at `consume_backup_grant` directly. Reaching it through
-        `_fetch_active_usage` is what makes the sibling test above miss:
-        an earlier credential-lock gate defers first, so the consume branch
-        is never entered at all (instrumented: 0 hits).
+        Driven at `consume_backup_grant` directly, because the sibling test
+        above cannot reach it: `_fetch_active_usage` takes `.consume-N.lock`
+        through an acquire of its own and never calls `consume_backup_grant`,
+        so the consume branch is not entered there.
         """
         from claude_swap.locking import FileLock
 
@@ -9935,7 +9935,7 @@ class TestSwitchSkipsBrokenSlots:
         A roster import syncs the account LIST but never credentials, so the
         slot you need to log into is exactly the one with nothing stored. The
         alternative of refusing it and suggesting `--add-account` would not
-        help, there is nothing to add until a login exists. The switch
+        help: there is nothing to add until a login exists. The switch
         lands, logged out, so `/login` writes to this slot.
         """
         s = self._setup(temp_home)
@@ -10504,20 +10504,20 @@ class TestSwitchSkipsBrokenSlots:
         the file, and the clear passes that up rather than the check trying to
         infer it from a backend it is not using.
 
-        Alongside #196 a second witness also fires here — that PR records
-        `_keychain_op_failed` at the same write, so `keychain_unavailable`
-        becomes True and with it `degraded`. Measured in the merged tree the
-        DEGRADED guard wins and raises `CredentialReadError` before the
-        post-clear check is reached; alone it is `SwitchError`
-        from that check. Two refusals for one state, from two branches that
-        closed it independently.
+        A second witness can fire at the same write: a failed Keychain call
+        records `_keychain_op_failed`, which can make the live read
+        `degraded`. The DEGRADED guard in `_switch_to_empty_slot` raises
+        `CredentialReadError` before anything is cleared, and the
+        post-clear check raises `SwitchError` when the delete reports a
+        surviving item. Both are refusals of
+        the same state.
 
-        So this asserts `ClaudeSwitchError` — the REFUSAL, which is the
-        contract either way. Naming the narrower `SwitchError` made both green
-        branches fail on merge with nothing actually wrong: measured, 1959
-        passed and this one red purely on the exception class. Dropping
-        `residual_gone` from the guard still turns it red where
-        that is the only witness.
+        So this asserts `ClaudeSwitchError`, the REFUSAL, which is the
+        contract either way. Naming one subclass would pin which guard
+        fires first, and that order is not the contract. What matters
+        is that the departing login is never
+        served under the
+        empty slot's name.
         """
         from claude_swap import macos_keychain as _kc
 
@@ -11088,8 +11088,8 @@ class TestSwitchSkipsBrokenSlots:
         because `from == to` makes `switched` False, `switch_to`'s forced
         self-activation block overwrites the payload with
         `reason="activated"` / "Activated Account-1 from stored backup" —
-        a restore reported over a backup that does not exist. The TUI then
-        read `switched=False` and notified "No switch: activated" after
+        a restore reported over a backup that does not exist. The TUI would then
+        read `switched=False` and notify "No switch: activated" after
         clearing the login.
         """
         from claude_swap.exceptions import SwitchError
@@ -25588,8 +25588,8 @@ class TestALoginLandsInItsOwnSlot:
     ):
         """An ordinary switch leaves a
         transient identity mismatch behind, and adopting on that alone
-        overwrites a rotated refresh token the switch has just persisted.
-        `test_switch_persists_rotated_refresh_token_to_backup` went red.
+        would overwrite a rotated refresh token the switch has just persisted
+        (`test_switch_persists_rotated_refresh_token_to_backup` pins that).
 
         The measured incident is narrower than "the identity differs": the
         owner slot's stored credential was DEAD, so its login had nowhere to
@@ -25666,7 +25666,7 @@ class TestALoginLandsInItsOwnSlot:
         on invalid_grant; the owner's fresh login must replace it.
 
         This is also the control on the deadness probe: with an EMPTY slot
-        `_slot_credential_is_dead` is never consulted, so it could return
+        `_slot_token_dead` is never consulted, so it could return
         False forever without that case noticing."""
         accs = sample_sequence_data["accounts"]
         accs["2"].update(email="b@example.com", uuid="u-2",
@@ -26394,9 +26394,9 @@ class TestALoginLandsInItsOwnSlot:
         self, temp_home: Path, mock_claude_config: Path,
         sample_sequence_data: dict,
     ):
-        """A /login is the whole registration -- an account no slot owns,
-        merely logged as "no managed slot owns it; backup left
-        untouched", would survive only until the next switch replaced it.
+        """A /login is the whole registration. With no slot owning the account,
+        a login merely logged as "no managed slot owns it; backup left
+        untouched" would survive only until the next switch replaced it.
         Registering the slot is enrolment, not a switch:
         `activeAccountNumber` must stay whatever it already was."""
         sample_sequence_data["activeAccountNumber"] = 2

@@ -22,9 +22,9 @@ from claude_swap.usage_store import (
 
 IDENT = {"1": ("a@x.com", "")}
 
-#: A gap wider than a time bound on the doubt would allow. Nothing bounds it,
-#: so the cases below carry it themselves, and each one asserts that a gap
-#: this wide does not end the doubt.
+#: A wide gap between the last success and the strike. The doubt has no time
+#: bound, so the cases below supply a gap themselves to show that its width
+#: does not end the doubt.
 WIDE_GAP_S = 600.0
 
 
@@ -96,10 +96,10 @@ def test_a_sibling_machines_rotation_is_doubted_however_long_ago_it_was():
 @pytest.mark.parametrize("fetched,struck,why", [
     (None, 2_000.0, "never succeeded, so nothing says it was ever alive"),
     (2_000.0, None, "no strike time recorded (legacy row), so no gap exists"),
-    # THE TWO GAP CASES MOVED TO THE OTHER SIDE, and that is the change: a
-    # first strike after ANY prior success is doubted now, because the racer
+    # NO WIDE-GAP CASE IS LISTED HERE: a
+    # first strike after ANY prior success is doubted, because the racer
     # this guard names is a sibling machine and a sibling rotates on its own
-    # schedule. What still bounds the cost is the COUNT — see the two-strike
+    # schedule. What bounds the cost is the COUNT: see the two-strike
     # cases below, which no gap excuses.
     (2_000.0, 1_000.0, "struck BEFORE the success: a negative gap is not a race"),
 ])

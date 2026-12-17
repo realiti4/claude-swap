@@ -401,8 +401,8 @@ def try_refresh_oauth_credentials(
     and comes back as ``transient``.
 
     ``slot`` is logging only (an account number, when the caller has one) —
-    without it a refresh POST that succeeds, or fails only at DEBUG,
-    cannot be dated from the log at all.
+    without it the "Refresh POST for account" line reads None, and the log
+    cannot tell which slot's grant was posted.
     """
     # ``no_refresh_token`` is a PERMANENT verdict (it strikes at
     # AUTH_DEAD_STRIKES=1), so it demands a structurally complete OAuth dict

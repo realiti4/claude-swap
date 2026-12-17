@@ -8020,7 +8020,7 @@ class ClaudeAccountSwitcher:
                         # the slot would keep a token the server has already retired.
                         # Nothing would surface it until that account goes inactive,
                         # when every refresh answers `invalid_grant` and the
-                        # slot read "re-login needed" for a login nobody had
+                        # slot reads "re-login needed" for a login nobody has
                         # done anything wrong to.
                         #
                         # Retry once, still under the same locks. A second
@@ -11760,8 +11760,8 @@ class ClaudeAccountSwitcher:
         #
         # Every strategy anchors on the live account (current_num), not the
         # recorded activeAccountNumber: only an explicit switch moves that
-        # field (`_make_active_if_live` does not resync it on any
-        # automatic credential refresh), so a bare
+        # field (no automatic credential refresh
+        # or login adoption resyncs it), so a bare
         # `/login`, or a login adopted into another managed slot, leaves it
         # stale exactly like the usage-aware drift case below. Anchoring
         # plain rotation on the stale field then skips the live login's true
@@ -11904,7 +11904,7 @@ class ClaudeAccountSwitcher:
             # pointlessly rewrite the live credentials (issue #79's hazard, on
             # the strategy path). Provenance-aware: only a no-op when the live
             # credential matches the slot's backup (or the divergence can't be
-            # classified: silent, as without the classification); a resolved divergence
+            # classified, which is also a no-op); a resolved divergence
             # falls through so _perform_switch can reconcile it.
             provenance: dict | None = None
             if next_account == current_num:

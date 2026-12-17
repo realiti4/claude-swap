@@ -767,8 +767,8 @@ class TestRefreshOAuthCredentials:
     def test_wrapper_attributes_its_post_to_the_caller_slot(self, caplog):
         """The wrapper must pass `slot` to `try_refresh_oauth_credentials`, or
         this refresh POST logs "for account
-        None", and a caller with a known slot
-        cannot date it."""
+        None", and the log cannot tell
+        which slot's grant was posted."""
         mock_response = MagicMock()
         mock_response.read.return_value = json.dumps({
             "access_token": "new-access",
