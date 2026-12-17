@@ -19030,11 +19030,11 @@ class TestThePolicyFetchIsBudgeted:
     default is the whole delay a user waits through for a cache refresh that
     fails open anyway.
 
-    THIS TEST PINS THE BUDGET ITSELF. Revert the
-    budget with `fetch_policy_limits.__defaults__ = (10.0,)` and the rest of the
-    suite comes back identical: both policy tests replace
-    this seam with a no-arg lambda, so by construction neither can observe a
-    timeout. Without this test, the constant is a comment with no witness.
+    THIS TEST PINS THE BUDGET ITSELF. Revert the budget with
+    `fetch_policy_limits.__defaults__ = (10.0, None)` and the rest of the suite
+    still passes: the other policy tests either stub this seam or never look at
+    the timeout it passes on, so none can observe the budget. Without this test,
+    the constant is a comment with no witness.
     """
 
     @staticmethod
