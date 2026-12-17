@@ -824,9 +824,12 @@ def _reply_with(ts, **message):
     lambda ts: _reply_with(ts, model={"name": "opus"}),
     lambda ts: _reply_with(ts, usage={"input_tokens": "many", "output_tokens": 5}),
     lambda ts: _reply_with(ts, usage={"input_tokens": 10, "output_tokens": [5]}),
+    lambda ts: _reply_with(ts, usage={"input_tokens": -3, "output_tokens": 5}),
+    lambda ts: _reply_with(ts, usage={"input_tokens": 10**400, "output_tokens": 5}),
     lambda ts: {**_user(ts), "message": "not an object"},
     lambda ts: {**_user(ts), "message": {"content": [{"type": ["text"]}]}},
-], ids=["message", "id", "model", "count-text", "count-list", "user-message", "block-type"])
+], ids=["message", "id", "model", "count-text", "count-list", "count-negative", "count-huge",
+        "user-message", "block-type"])
 def test_a_record_of_an_unexpected_shape_is_skipped_and_the_scan_goes_on(env, make):
     backup, config, project = env
     now = time.time()
@@ -836,6 +839,41 @@ def test_a_record_of_an_unexpected_shape_is_skipped_and_the_scan_goes_on(env, ma
     assert (prompt.calls, prompt.sent) == (1, 7)
     # The scan finished, so what it read is saved for the next run.
     assert (backup / "cache" / tokens.CACHE_FILENAME).exists()
+
+
+def test_a_line_nested_deeper_than_the_parser_goes_is_skipped(env):
+    backup, config, project = env
+    now = time.time()
+    deep = '{"type":"user","x":' + "[" * 100_000 + "]" * 100_000 + "}\n"
+    assert len(deep) < 250_000  # sized before it is written
+    (project / "s.jsonl").write_text(deep, encoding="utf-8")
+    _write(project / "s.jsonl", [_user(now - 10), _reply(now - 9, "m1", inp=7)], mode="a")
+    assert [(p.calls, p.sent) for p in _ledger(backup, config).prompts()] == [(1, 7)]
+
+
+def test_a_time_the_platform_cannot_convert_is_no_time(monkeypatch):
+    # datetime.timestamp() may raise OverflowError or OSError far from now on
+    # platforms with a narrow mktime; Linux converts these, hence the stand-in.
+    class _Unconvertible(datetime):
+        def timestamp(self):
+            raise OverflowError("date value out of range")
+
+        @classmethod
+        def fromisoformat(cls, value):
+            return cls(1, 1, 1)
+
+    monkeypatch.setattr(tokens, "datetime", _Unconvertible)
+    assert tokens._parse_iso_timestamp("0001-01-01T00:00:00Z") is None
+
+
+def test_a_record_dated_before_1970_is_no_time(env):
+    # A record dated before 1970 is skipped as one without a timestamp is.
+    backup, config, project = env
+    now = time.time()
+    assert tokens._parse_iso_timestamp("1969-12-31T23:58:20Z") is None
+    _write(project / "s.jsonl", [{**_user(now - 30), "timestamp": "1969-12-31T23:58:20Z"},
+                                 _user(now - 10), _reply(now - 9, "m1", inp=7)])
+    assert [p.sent for p in _ledger(backup, config).prompts()] == [7]
 
 
 def test_a_transcript_that_cannot_be_opened_does_not_stop_the_others(env):

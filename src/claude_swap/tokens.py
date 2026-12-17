@@ -318,13 +318,19 @@ class Prompt:
 
 
 def _parse_iso_timestamp(value) -> float | None:
-    """Turn a transcript timestamp ("2026-11-24T14:15:02.123Z") into Unix time."""
+    """Turn a transcript timestamp ("2026-11-24T14:15:02.123Z") into Unix time.
+
+    None when the platform cannot convert it, or when it is before 1970 or
+    past the last second a datetime spells (:func:`_is_time`), so the record
+    is skipped as one without a timestamp is.
+    """
     if not isinstance(value, str):
         return None
     try:
-        return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
-    except ValueError:
+        ts = datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+    except (ValueError, OverflowError, OSError):
         return None
+    return ts if _is_time(ts) else None
 
 
 def _is_user_prompt(record: dict) -> bool:
@@ -382,17 +388,31 @@ def _is_number(value: object) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 
+# The largest count a float holds exactly; a larger one is not a token count.
+_MAX_COUNT = 2**53
+
+
 def _token_count(value: object) -> int | None:
     """A ``usage`` field as a token count, or None when it is not one.
 
     A missing or null field counts as zero. Anything else has to be a whole
-    number that is not negative.
+    number that is not negative and not past :data:`_MAX_COUNT`.
     """
     if value is None:
         return 0
-    if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+    if isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= _MAX_COUNT:
         return value
     return None
+
+
+_NUMBER_TYPES = (int, float)
+# The last second a datetime spells, 9999-12-31 23:59:59 UTC.
+_MAX_TIME = 253402300799.0
+
+
+def _is_time(value: object) -> bool:
+    """Whether a value is a Unix time from 1970 up to :data:`_MAX_TIME`."""
+    return type(value) in _NUMBER_TYPES and 0 <= value <= _MAX_TIME
 
 
 def _transcript_order(path: Path) -> tuple[int, float, str]:
@@ -686,7 +706,7 @@ class Ledger:
                 continue
             try:
                 record = json.loads(raw_line)
-            except ValueError:
+            except (ValueError, RecursionError):  # not JSON, or nested past the parser's depth
                 continue
             if not isinstance(record, dict):
                 continue
