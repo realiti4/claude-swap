@@ -27,6 +27,14 @@ over plain HTTPS using each account's ``sessionKey`` cookie (plus
    explicitly to that slot's ``organizationUuid`` (including multi-org
    accounts).
 
+Each file of a version is reviewed before it may be shared outside the owner's
+organization. When a file cannot be reviewed, step 4 answers HTTP 409 with
+``reason: "unscannable"`` and the file's ``path`` (measured with an
+``index.html`` that embeds three ``data:font/woff`` fonts; the same page
+without them is accepted). Only a new version can change that answer, so
+``ArtifactSyncState`` remembers it with the artifact's ``updated_at`` and
+background passes skip the artifact until that value moves.
+
 Session keys live in ``<backup_root>/artifact_sessions.json`` (chmod 0600),
 registered with ``cswap artifact add-session``. If an account has no entry
 there yet, ``SessionVault`` also checks ``chrome_web_sessions.json`` if present
@@ -80,6 +88,7 @@ PERIODIC_SYNC_INTERVAL_S = 180.0
 SESSIONS_FILENAME = "artifact_sessions.json"
 LEGACY_WEB_VAULT_FILENAME = "chrome_web_sessions.json"
 STATE_FILENAME = "artifact_sync_state.json"
+REASON_UNSCANNABLE = "unscannable"
 
 
 # --------------------------------------------------------------------------- #
@@ -520,6 +529,49 @@ class ArtifactSyncState:
         synced[fid] = prev
         self._write(data)
 
+    def failures(self) -> dict[str, dict]:
+        """Artifacts whose last sharing attempt failed, keyed by frame UUID."""
+        raw = self._read().get("failures")
+        if not isinstance(raw, dict):
+            return {}
+        return {fid: entry for fid, entry in raw.items() if isinstance(entry, dict)}
+
+    def record_failure(
+        self,
+        frame_uuid: str,
+        *,
+        owner_slot: str,
+        title: str,
+        status: int,
+        reason: str,
+        path: str = "",
+        revision: str = "",
+    ) -> None:
+        """Remember why an artifact could not be shared.
+
+        ``revision`` is the artifact's ``updated_at`` when the attempt was made.
+        """
+        data = self._read()
+        failures = data.get("failures")
+        if not isinstance(failures, dict):
+            failures = data["failures"] = {}
+        failures[frame_uuid.lower()] = {
+            "ownerSlot": str(owner_slot),
+            "title": title,
+            "status": int(status),
+            "reason": reason,
+            "path": path,
+            "revision": revision,
+            "failedAt": int(time.time() * 1000),
+        }
+        self._write(data)
+
+    def clear_failure(self, frame_uuid: str) -> None:
+        data = self._read()
+        failures = data.get("failures")
+        if isinstance(failures, dict) and failures.pop(frame_uuid.lower(), None) is not None:
+            self._write(data)
+
     def summary(self) -> dict:
         synced = self._read().get("synced")
         if not isinstance(synced, dict):
@@ -540,6 +592,7 @@ class SyncReport:
     accepted: int = 0
     upgraded: int = 0
     already_synced: int = 0
+    blocked: int = 0  # skipped: this version cannot be shared outside its organization
     expired_accounts: list[str] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
     details: list[dict] = field(default_factory=list)
@@ -551,6 +604,18 @@ class SyncReport:
 
 def _short_label(title: str, artifact_id: str) -> str:
     return title.strip() if title and title.strip() else artifact_id[:8]
+
+
+def describe_failure(entry: dict) -> str:
+    """One-line reason for an entry of ``ArtifactSyncState.failures``."""
+    reason = str(entry.get("reason") or "")
+    if reason == REASON_UNSCANNABLE:
+        path = entry.get("path") or "a file"
+        return (
+            f"claude.ai cannot review {path}, so other organizations cannot open it; "
+            "change the file (embedded fonts are a known cause) and publish again"
+        )
+    return f"HTTP {entry.get('status', 0)} {reason}".strip()
 
 
 def _sync_owner_pass(
@@ -588,7 +653,7 @@ def _sync_owner_pass(
                 skip_ids.add(fid.lower())
 
     if only_ids:
-        candidates = [{"id": fid.lower(), "title": ""} for fid in only_ids]
+        candidates = [{"id": fid.lower(), "title": "", "revision": ""} for fid in only_ids]
     else:
         _emit(on_progress, ProgressEvent("list", owner.email, 0, 0, label="fetching artifacts"))
         list_url = (
@@ -604,13 +669,38 @@ def _sync_owner_pass(
             return report
         raw_items = data.get("artifacts") or data.get("items") or []
         candidates = [
-            {"id": str(it["id"]).lower(), "title": str(it.get("title") or "")}
+            {
+                "id": str(it["id"]).lower(),
+                "title": str(it.get("title") or ""),
+                "revision": str(it.get("updated_at") or ""),
+            }
             for it in raw_items
             if isinstance(it, dict)
             and it.get("rel") == "mine"
             and isinstance(it.get("id"), str)
             and str(it["id"]).lower() not in skip_ids
         ]
+        failures = state.failures()
+        if force:
+            # Re-check failed artifacts the list left out, so deleted ones are forgotten.
+            listed = {c["id"] for c in candidates}
+            candidates += [
+                {"id": fid, "title": str(entry.get("title") or ""), "revision": ""}
+                for fid, entry in failures.items()
+                if fid not in listed and str(entry.get("ownerSlot", "")) == owner.slot
+            ]
+        else:
+            unchanged = {
+                fid
+                for fid, entry in failures.items()
+                if entry.get("reason") == REASON_UNSCANNABLE and entry.get("revision")
+            }
+            blocked = [
+                c for c in candidates
+                if c["id"] in unchanged and failures[c["id"]]["revision"] == c["revision"]
+            ]
+            report.blocked = len(blocked)
+            candidates = [c for c in candidates if c not in blocked]
 
     pending_by_email: dict[str, list[dict]] = {}
     total_arts = len(candidates)
@@ -629,6 +719,7 @@ def _sync_owner_pass(
             report.expired_accounts.append(owner.email)
             return report
         if s0 in (403, 404):
+            state.clear_failure(fid)
             _emit(on_progress, ProgressEvent("invite", owner.email, idx, total_arts, label=label, detail="not owner"))
             continue
         if s0 != 200 or not isinstance(d0, dict):
@@ -643,6 +734,7 @@ def _sync_owner_pass(
 
         covered_here: set[str] = set()
         invited_here = False
+        failure: dict | None = None
         for email in target_emails:
             prev = by_email.get(email)
             if prev and prev.get("status") == "accepted":
@@ -684,14 +776,25 @@ def _sync_owner_pass(
                 invited_here = True
                 continue
 
+            if failure is not None and failure["reason"] == REASON_UNSCANNABLE:
+                continue  # The version is refused, whoever the invitee is.
+
             post_url = f"{API_BASE}/api/frame/invite/{urllib.parse.quote(fid)}?org={org_q}"
             s1, d1 = requester("POST", post_url, owner.session_key, body={"email": email, "role": role})
             if s1 == 401:
                 report.expired_accounts.append(owner.email)
                 return report
             if not (200 <= s1 < 300) or not isinstance(d1, dict):
-                reason = d1.get("reason", "") if isinstance(d1, dict) else ""
-                report.errors.append(f"{fid} → {email} [create_invite HTTP {s1} {reason}]".strip())
+                body1 = d1 if isinstance(d1, dict) else {}
+                failure = {
+                    "status": s1,
+                    "reason": str(body1.get("reason") or ""),
+                    "path": str(body1.get("path") or ""),
+                }
+                if failure["reason"] == REASON_UNSCANNABLE:
+                    report.errors.append(f"{label} ({fid}): {describe_failure(failure)}")
+                else:
+                    report.errors.append(f"{fid} → {email} [create_invite HTTP {s1} {failure['reason']}]")
                 continue
             if d1.get("shared_with_member"):
                 covered_here.add(email)
@@ -715,7 +818,14 @@ def _sync_owner_pass(
             state.record(fid, owner_slot=owner.slot, title=title, accepted_emails=covered_here, role=role)
             report.already_synced += len(covered_here)
 
-        detail = "invited" if invited_here else "synced"
+        if failure is not None:
+            state.record_failure(
+                fid, owner_slot=owner.slot, title=title, revision=art["revision"], **failure
+            )
+        else:
+            state.clear_failure(fid)
+
+        detail = "error" if failure is not None else "invited" if invited_here else "synced"
         _emit(on_progress, ProgressEvent("invite", owner.email, idx, total_arts, label=label, detail=detail))
 
     for email, items in pending_by_email.items():
@@ -764,6 +874,7 @@ def _merge_reports(reports: list[SyncReport]) -> SyncReport:
         merged.accepted += r.accepted
         merged.upgraded += r.upgraded
         merged.already_synced += r.already_synced
+        merged.blocked += r.blocked
         for em in r.expired_accounts:
             if em not in merged.expired_accounts:
                 merged.expired_accounts.append(em)

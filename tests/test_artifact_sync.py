@@ -394,3 +394,86 @@ def test_artifact_runner_switch_and_periodic_hooks(tmp_path: Path, monkeypatch):
     disabled = art.ArtifactSyncRunner(art.ArtifactSyncSettings(enabled=False), tmp_path)
     disabled.follow_switch(outgoing_account="1", target_account="2")
     assert called == []
+
+
+_FRAME = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+
+
+class _FakeFrameApi:
+    """One owned artifact whose invitations are answered by ``invite``."""
+
+    def __init__(self, invite: tuple[int, dict]):
+        self.invite = invite
+        self.updated_at = "2026-12-17T03:43:29Z"
+        self.listed = True
+        self.exists = True
+        self.posts: list[str] = []
+
+    def __call__(self, method, url, sk, *, body=None, timeout=15.0):
+        if method == "GET" and "/api/frame/artifacts?" in url:
+            item = {"id": _FRAME, "title": "Proto", "rel": "mine", "updated_at": self.updated_at}
+            return 200, {"artifacts": [item] if self.listed else []}
+        if method == "GET" and "/api/frame/invites/" in url:
+            return (200, {"invites": []}) if self.exists else (404, None)
+        if method == "POST" and "/api/frame/invite/" in url:
+            self.posts.append(body["email"])
+            return self.invite
+        if method == "POST" and "/accept?" in url:
+            return 200, {"role": "editor"}
+        pytest.fail(f"unexpected request: {method} {url}")
+
+
+_UNSCANNABLE = (409, {"error": "cannot be reviewed", "path": "index.html", "reason": "unscannable"})
+_INVITED = (200, {"created": True, "invite": {"id": "inv-1", "status": "pending", "role": "editor"}})
+
+
+def _seed_three(root: Path) -> None:
+    future = time.time() + 20 * 86400
+    _seed_store(
+        root,
+        [(str(n), f"{c}@example.com", f"{n}" * 8 + "-1111-1111-1111-111111111111", future)
+         for n, c in ((1, "a"), (2, "b"), (3, "c"))],
+    )
+
+
+def test_unscannable_version_is_tried_once_until_a_new_version(tmp_path: Path):
+    _seed_three(tmp_path)
+    api = _FakeFrameApi(_UNSCANNABLE)
+
+    rep = art.sync_artifacts(tmp_path, owner_ref="1", requester=api)
+    assert api.posts == ["b@example.com"]  # refused for everyone, so asked once
+    assert len(rep.errors) == 1 and "index.html" in rep.errors[0]
+    entry = art.ArtifactSyncState(tmp_path).failures()[_FRAME]
+    assert (entry["title"], entry["reason"], entry["path"]) == ("Proto", "unscannable", "index.html")
+
+    rep = art.sync_artifacts(tmp_path, owner_ref="1", requester=api)
+    assert rep.ok and rep.blocked == 1 and rep.artifacts_checked == 0
+    assert len(api.posts) == 1
+
+    api.updated_at, api.invite = "2026-12-17T05:00:00Z", _INVITED
+    rep = art.sync_artifacts(tmp_path, owner_ref="1", requester=api)
+    assert rep.ok and rep.accepted == 2 and rep.blocked == 0
+    assert art.ArtifactSyncState(tmp_path).failures() == {}
+
+
+def test_force_retries_unscannable_and_forgets_deleted_artifact(tmp_path: Path):
+    _seed_three(tmp_path)
+    api = _FakeFrameApi(_UNSCANNABLE)
+    art.sync_artifacts(tmp_path, owner_ref="1", requester=api)
+    art.sync_artifacts(tmp_path, owner_ref="1", force=True, requester=api)
+    assert len(api.posts) == 2
+
+    api.listed = api.exists = False
+    art.sync_artifacts(tmp_path, owner_ref="1", force=True, requester=api)
+    assert art.ArtifactSyncState(tmp_path).failures() == {}
+
+
+def test_other_invite_failures_are_recorded_but_retried(tmp_path: Path):
+    _seed_three(tmp_path)
+    api = _FakeFrameApi((429, {"reason": "invite_daily_cap"}))
+    for _ in range(2):
+        rep = art.sync_artifacts(tmp_path, owner_ref="1", requester=api)
+        assert len(rep.errors) == 2 and rep.blocked == 0
+    assert len(api.posts) == 4
+    entry = art.ArtifactSyncState(tmp_path).failures()[_FRAME]
+    assert art.describe_failure(entry) == "HTTP 429 invite_daily_cap"
