@@ -230,7 +230,7 @@ class TestDynamicLeavesTheBaseRevisionAlone:
         """The driver runs outside this process, so it must not reach the
         real network on the parent's env (measured: 7 non-loopback
         `getaddrinfo` lookups to api.anthropic.com from this class's tests
-        with `*_proxy` unset). No test here needs a real
+        unintercepted, `*_proxy` unset). No test here needs a real
         answer.
 
         The `sys.executable` call is intercepted and answered without

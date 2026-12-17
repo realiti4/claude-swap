@@ -5272,7 +5272,7 @@ class AutoSwitchEngine:
                     # comparison at all — this is `consume-first`'s BASE
                     # behaviour, restored on the owner's word that it must
                     # read exactly as deployed today, and not this PR's to
-                    # change; a real anti-flap gate here is a separate,
+                    # change; a real anti-flap gate here needs its own
                     # authorized change. `dynamic` does not get this: its own
                     # `proactive`/`at-limit` triggers fall to the hysteresis
                     # leg below instead, same as `best`.

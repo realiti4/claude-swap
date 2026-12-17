@@ -7037,7 +7037,7 @@ class TestDynamicStrategy:
         `hysteresis_pct`. `consume-first` must switch here exactly as it
         does today (its base behaviour on this trigger is unconditional
         admission, restored on the owner's word — a real anti-flap gate
-        for it is a separate, authorized change); `dynamic` holds, gated by
+        for it needs its own authorized change); `dynamic` holds, gated by
         the ordinary hysteresis margin like `best`."""
         h = EngineHarness(temp_home, strategy="dynamic")
         now = h.clock.now
@@ -7986,7 +7986,7 @@ class TestWarmthAndAlternation375:
         )
 
     def test_f4_a_partner_one_second_inside_the_ttl_is_warm(self, temp_home):
-        """The other side: one second inside the boundary must still be
+        """One second inside the TTL boundary must still be
         warm -- pins the same `<` from the other side.
 
         Account 3, genuinely cold (never active) and holding MORE
@@ -9269,11 +9269,11 @@ class TestUsageCensus20260907Replay:
     threshold. Replayed at that SAME threshold (not the higher one
     ``test_walled_consume_first_still_holds_for_a_merely_later_reset``
     needs to reach ``_walled_may_take_any_room`` at all -- a reach this
-    guard no longer has for `consume-first`, gated to `dynamic_landing`),
+    guard does not have for `consume-first`, gated to `dynamic_landing`),
     the active's own utilization is already >= 90 in every row, so `tick()`
     classifies `proactive`/`at-limit` -- not the literal `consume-first`
     trigger the strict reset-order filter gates on -- and the existing
-    (pre-existing) admission already switches. Mutation-checked (guard
+    admission, unchanged from base, already switches. Mutation-checked (guard
     removed, still green): these 3 rows do not exercise this guard;
     they confirm this branch's floor already closes
     the exact numeric shapes the census measured, on the census's own
@@ -9281,9 +9281,9 @@ class TestUsageCensus20260907Replay:
     (`about_to_wall`, <=3pt headroom, literal `consume-first` trigger)
     needs a departure threshold configured ABOVE ~97% to keep that literal
     trigger while genuinely walled -- a shape the census's threshold=90
-    fleet cannot produce, and not represented in these 225 rows; it also
-    turned out to be `consume-first`'s own admission, not `dynamic`'s, so
-    the guard now stays inert there. See that test for the history.
+    fleet cannot produce, and not represented in these 225 rows; it is
+    also `consume-first`'s own admission, not `dynamic`'s, so the guard
+    stays inert there. See that test for why.
 
     Coverage: 3 of 225 rows (a representative sample of the 171-row
     reset-preference class: rows 39, 171, 224, its no-model,
@@ -17240,14 +17240,14 @@ class TestBoundedWalledEscapeUnderDynamicHealthy:
     def test_a_warm_rescue_is_not_invisible_to_the_blackout_escape(
         self, temp_home
     ):
-        """The blackout escape only ever drew candidates from
-        `cold_ordered`, so a WARM peer whose unmodeled headroom clears the
+        """The blackout escape ranks `warm_ordered` and `cold_ordered`
+        together, so a WARM peer whose unmodeled headroom clears the
         relative bar but sits under the absolute `cold_switch_cost_pct`
-        (20) was invisible to it -- `partner` (only sees warm at >= 20)
-        refuses it too, and the tick held `below-threshold`/NO_ACTION even
-        though #3 holds more than double the active's own unmodeled
-        headroom, warm, right now. Held up to an hour, and the engine
-        would then take #3 the moment it goes COLD -- refusing the cheap
+        (20) is still a candidate for it, though `partner` (only sees warm
+        at >= 20) refuses it. #3 holds more than double the active's own
+        unmodeled headroom, warm, right now, so the tick must switch to
+        it rather than hold `below-threshold`: holding would wait up to an
+        hour and then take #3 the moment it goes COLD, refusing the cheap
         rescue and buying the expensive one.
         """
         h = EngineHarness(temp_home, model="Fable", threshold=90.0, strategy="dynamic")
@@ -17273,14 +17273,14 @@ class TestBoundedWalledEscapeUnderDynamicHealthy:
     def test_a_warm_partner_does_not_veto_an_immediate_walled_escape(
         self, temp_home
     ):
-        """The guard `if partner is None and _about_to_wall(...)` skipped the
-        walled escape entirely whenever ANY warm peer cleared the ordinary
-        `cold_switch_cost_pct` (20) bar -- even when the active is
-        genuinely walled RIGHT NOW. Control then fell to the plain
-        partner/dwell path, which held for a full `alternation_chunk_
-        seconds` (600s) before taking the very candidate the escape would
-        have picked immediately. A partner's existence is a ranking fact,
-        never a veto on an urgent escape.
+        """A warm peer clearing the ordinary `cold_switch_cost_pct` (20) bar
+        does not suppress the walled escape: the escape is not gated on
+        `partner is None`, so with the active genuinely walled RIGHT NOW it
+        fires at once rather than falling to the plain partner/dwell path,
+        which would hold for a full `alternation_chunk_seconds` (600s) before
+        taking the very candidate the escape picks immediately. A partner's
+        existence is a ranking fact, never a veto on an urgent escape, so
+        the tick must switch to the warm partner (#2) now.
         """
         h = EngineHarness(temp_home, model="Fable", threshold=90.0, strategy="dynamic")
         for num, email in ((1, "b@example.invalid"), (2, "a@example.invalid")):
@@ -17356,16 +17356,16 @@ class TestBoundedWalledEscapeUnderDynamicHealthy:
     def test_the_blackout_bar_never_drops_below_the_real_switch_cost(
         self, temp_home
     ):
-        """`_blackout_retry_admission_bar` was `floor_headroom[current]
-        + SPENT_HEADROOM_PCT` with no floor of its own -- so as the
-        active's own unmodeled reading gets smaller, the bar for a COLD
-        candidate (which genuinely costs ~19 5h-points to land on,
-        settings.py's own `cold_switch_cost_pct`) shrinks with it. Active
-        at unmodeled 5, #3 COLD at unmodeled 15 (7d 85%, still below the
-        90% threshold so it reads model-only-walled, not exhausted)
-        cleared the old relative-only bar (8) for a nominal gain of 10
-        against a real cold-switch cost of ~19 -- a net loss the escape
-        must refuse.
+        """`_blackout_retry_admission_bar` floors a COLD candidate's bar at
+        `cold_switch_cost_pct`, not only `floor_headroom[current] +
+        SPENT_HEADROOM_PCT`: a relative-only bar shrinks as the active's own
+        unmodeled reading gets smaller, while a cold landing genuinely costs
+        ~19 5h-points (settings.py's own `cold_switch_cost_pct`) whatever
+        the active reads. Active at unmodeled 5, #3 COLD at unmodeled 15
+        (7d 85%, still below the 90% threshold so it reads
+        model-only-walled, not exhausted) clears the relative margin (8)
+        for a nominal gain of 10 against a real cold-switch cost of ~19 --
+        a net loss the escape must refuse.
         """
         h = EngineHarness(temp_home, model="Fable", threshold=90.0, strategy="dynamic")
         for num, email in ((1, "a1@example.invalid"), (3, "a3@example.invalid")):
@@ -17378,7 +17378,7 @@ class TestBoundedWalledEscapeUnderDynamicHealthy:
         outcome = h.tick_with_usage(fleet)
         assert outcome is not TickOutcome.SWITCHED, (
             f"got {outcome!r} — #3's unmodeled headroom (15) clears the "
-            "old relative-only bar (8) but not the real cold-switch cost "
+            "relative-only margin (8) but not the real cold-switch cost "
             "(~19-worth, `cold_switch_cost_pct`); a cold escapee must "
             "clear both"
         )
