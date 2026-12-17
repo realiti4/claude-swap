@@ -282,7 +282,7 @@ class TestMarkAtLimit:
         store.mark_at_limit("1", IDENT)
 
         # five_hour forced full at the mark's own deadline; seven_day kept
-        # from the stored reading (I1: a reader like autoswitch's
+        # from the stored reading (a reader like autoswitch's
         # `_seven_day_reset_unmeasured` must see the real weekly reset, not
         # "never reported").
         assert store.entries(IDENT)["1"].decision_value() == {
@@ -306,7 +306,7 @@ class TestMarkAtLimit:
     def test_a_far_future_reset_is_capped_at_the_wall_fallback_span(
         self, store, clock
     ):
-        # I2: `walledUntil = min(earliest future stored reset, now +
+        # `walledUntil = min(earliest future stored reset, now +
         # WALL_FALLBACK_S)` -- a stored reset further out than the fallback
         # (a 7d window, or a malformed far-future one) must not park the
         # mark past WALL_FALLBACK_S.
@@ -324,7 +324,7 @@ class TestMarkAtLimit:
     ):
         store.mark_at_limit("1", IDENT)  # nothing stored to key a reset on
         resets_at = usage_store._reset_ts_to_resets_at(clock.now + WALL_FALLBACK_S)
-        # I1: with nothing stored to keep, seven_day is synthesized full at
+        # With nothing stored to keep, seven_day is synthesized full at
         # the same deadline instead of being silently dropped.
         assert store.entries(IDENT)["1"].decision_value() == {
             "five_hour": {"pct": 100.0, "resets_at": resets_at},
@@ -2025,9 +2025,9 @@ class TestHeaderReading:
         # header reading landing inside the window moves `nextPollAt` past
         # that deadline instead of leaving it unmoved. Characterization only.
         # This row's own state is correct either way — the defect
-        # the review found was autoswitch.py's own predicate reading this
+        # was autoswitch.py's own predicate reading this
         # shape as a stuck defer, not this store method, so this need not
-        # (and does not) read differently before that fix.
+        # (and does not) read differently either way.
         store.record({"1": FetchRecord(usage=USAGE)}, IDENT)  # lastAttemptAt = t0
         clock.advance(300.0)  # stale enough to replan, recent enough to matter
         deferred = clock.now + POST_SWITCH_REPLAN_DEFER_S
@@ -2471,11 +2471,11 @@ class TestStruckFingerprintHygiene:
     unconditionally, and clearing a quarantine drops the fingerprint too."""
 
     def test_legacy_strike_overwrites_stale_fingerprint(self, store):
-        """I3 rewrite: the ORIGINAL version called ``clear_dead_token``
-        between the two strikes, which itself zeroes ``struckFingerprint`` --
-        so the asserted state (``None``) already existed before the second
+        """Calling ``clear_dead_token``
+        between the two strikes would itself zero ``struckFingerprint`` --
+        so the asserted state (``None``) would already exist before the second
         ``record()`` ran, and the assertion could not tell the overwrite
-        under test from that setup step (it passed identically with the
+        under test from that setup step (it would pass identically with the
         overwrite guarded out: ``if rec.struck_fp is not None:``). Reaching
         the asserted state ONLY via the second ``record()`` -- no intervening
         clear -- makes the overwrite the sole mechanism that can produce it.
@@ -2538,7 +2538,7 @@ class TestStruckFingerprintHygiene:
 
 
 class TestStrikeOnlyHeal:
-    """C1/I2: ``clear_dead_token(strike_only=True)`` clears the STRIKE only
+    """``clear_dead_token(strike_only=True)`` clears the STRIKE only
     -- ``authDeadStrikes``/``struckFingerprint`` -- and leaves the server's
     own throttle state (``consecutiveFailures``/``lastError``/
     ``backoffUntil``) untouched. The five credential-refresh callers keep
@@ -2636,8 +2636,8 @@ class TestStrikeOnlyHeal:
 
 
 class TestHealPreservesTrustExtended:
-    """I2: the heal must not itself flip a decision-trusted entry to
-    unknown. Before the C1 fix, a struck entry's ``trust_extended`` rode on
+    """The heal must not itself flip a decision-trusted entry to
+    unknown. Under an unconditional clear, a struck entry's ``trust_extended`` rode on
     ``consecutiveFailures``/``lastError``/``backoffUntil`` -- exactly the
     fields the unconditional clear wiped -- so a stale-but-trusted entry
     flipped to unknown purely from observing a healed fingerprint, which

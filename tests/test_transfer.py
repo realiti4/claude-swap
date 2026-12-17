@@ -2210,9 +2210,9 @@ class TestImportClearsDeadTokenQuarantine:
         self, temp_home: Path, mock_claude_config: Path, capsys,
         block_real_keychain,
     ):
-        """C-1 (round 10): round 9 fixed the identical collapse for the
+        """The identical collapse is handled for the
         BACKUP read (`_entry_token_dead`'s unreadable branch now answers
-        `None`, not the raw strike count) but left it in the ACTIVE read one
+        `None`, not the raw strike count) but remains in the ACTIVE read one
         branch earlier. `_slot_token_dead` builds `stored` via
         `self._store._read_active_credentials().value or ""` -- `.value`
         discards `keychain_unavailable`/`degraded` entirely, so a locked
@@ -2235,10 +2235,10 @@ class TestImportClearsDeadTokenQuarantine:
         The active credential is written while the Keychain is USABLE, via
         the normal `_write_credentials` path -- Keychain-only, no plaintext
         `.credentials.json` fallback ever created. That fallback is exactly
-        what M-2 flags: a readable fallback under a locked Keychain hides
+        what masks it: a readable fallback under a locked Keychain hides
         this bug (the read degrades but still returns bytes), so this test
         deliberately avoids it to exercise the true macOS Keychain-only
-        shape (Shape A in the review)."""
+        shape (Shape A)."""
         from claude_swap.usage_store import FetchRecord as FR
 
         s = ClaudeAccountSwitcher()
@@ -2274,7 +2274,7 @@ class TestImportClearsDeadTokenQuarantine:
         }})
         s._write_credentials(new_gen)
         assert not get_credentials_path().exists(), (
-            "setup error: a plaintext fallback file would mask C-1 (M-2)"
+            "setup error: a plaintext fallback file would mask the collapse"
         )
         assert s.current_account_number() == "2"
 
@@ -2301,7 +2301,7 @@ class TestImportClearsDeadTokenQuarantine:
             import_accounts(s, str(out), force=False)
             err = capsys.readouterr().err
             assert "Skipped bob@example.com (already exists, use --force)" in err, (
-                "C-1 regression: a locked Keychain read let `cswap import` "
+                "Regression: a locked Keychain read let `cswap import` "
                 f"overwrite an already-healed active slot without --force, got: {err!r}"
             )
             assert "Replaced" not in err
@@ -2315,14 +2315,14 @@ class TestImportClearsDeadTokenQuarantine:
         fresh.platform = Platform.MACOS
         creds = fresh._read_credentials()
         assert json.loads(creds)["claudeAiOauth"]["accessToken"] == "sk-new", (
-            "C-1 regression: the imported payload landed on disk without --force"
+            "Regression: the imported payload landed on disk without --force"
         )
 
     def test_plain_import_does_not_overwrite_healed_active_slot_degraded_fallback(
         self, temp_home: Path, mock_claude_config: Path, capsys,
         block_real_keychain,
     ):
-        """C-1 Shape B (review): a lagging plaintext fallback covers a
+        """Shape B: a lagging plaintext fallback covers a
         locked Keychain so the read RETURNS bytes (`keychain_unavailable`
         stays False) but flags `degraded=True` -- those bytes may be a
         stale generation Claude Code rotated past keychain-only. This shape
@@ -2427,7 +2427,7 @@ class TestForceOverwriteNarratesTheStrikeClear:
     def test_plain_import_does_not_overwrite_healed_idle_slot_on_locked_keychain(
         self, temp_home: Path, capsys, block_real_keychain,
     ):
-        """C-1 Shape C (review): the IDLE slot has only one stored source --
+        """Shape C: the IDLE slot has only one stored source --
         the Keychain-only backup -- and `_read_account_credentials` collapses
         both ABSENT and UNREADABLE to `""`. `_slot_token_dead` must ask
         `_read_account_credentials_ex` for the idle branch too (mirroring
@@ -2480,7 +2480,7 @@ class TestForceOverwriteNarratesTheStrikeClear:
             import_accounts(s, str(out), force=False)
             err = capsys.readouterr().err
             assert "Skipped bob@example.com (already exists, use --force)" in err, (
-                "C-1 Shape C regression: a locked Keychain read let import "
+                "Shape C regression: a locked Keychain read let import "
                 f"overwrite an already-healed idle slot without --force, got: {err!r}"
             )
             assert "Replaced" not in err

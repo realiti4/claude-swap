@@ -1032,11 +1032,11 @@ def _failure_backoff_s(
     # TRUST ceiling across arms was a separate change (to
     # `poll_policy.POST_429_MIN_INTERVAL_S`), not this bound's job.
     #
-    # CORRECTED: the line above does NOT close the blind window
-    # in general, on either arm, and an earlier version of this comment
-    # wrongly claimed it did ("a regression this PR introduced against
-    # upstream/main ... the blind window was always 0"). That is false,
-    # measured. The bound below compares the wrong pair of quantities:
+    # The line above does NOT close the blind window
+    # in general, on either arm: the blind window is not always 0.
+    # Measured through `store.record()` and `entries()`.
+    # The bound below
+    # compares the wrong pair of quantities:
     # `asked` is a DURATION measured from the FAILURE (now), but the ceiling
     # it is capped against (`RETRY_AFTER_FLOOR_CAP_S` / `TRUST_MAX_AGE_S`) is
     # an AGE measured from the last SUCCESS (`fetchedAt`), which `entries()`
@@ -1085,11 +1085,11 @@ def _failure_backoff_s(
     # The comparison and its numbers are kept as the historical record of
     # what that table showed, not as a description of current behaviour.
     #
-    # CORRECTED: the paragraph that used to sit here
-    # said this is "PRE-EXISTING, not a regression this PR introduced",
-    # backed by a byte-identical table against a real upstream/main
-    # worktree. Both halves are true and together prove nothing about this
-    # PR: the table above is entirely the non-429 arm, whose cap
+    # The table above is no evidence that this is PRE-EXISTING only:
+    # it is a byte-identical table against a real upstream/main
+    # worktree, and that alone proves nothing about this
+    # PR, because
+    # the table above is entirely the non-429 arm, whose cap
     # (TRUST_MAX_AGE_S = 3600) this PR does not touch — of course it is
     # byte-identical to upstream, whose non-429 cap is also 3600. The arm
     # this PR DOES change is the 429 arm (RETRY_AFTER_FLOOR_CAP_S: upstream
@@ -1115,12 +1115,12 @@ def _failure_backoff_s(
     # worse than upstream, not merely pre-existing.
     #
     # DECISION: left open in this PR, not closed, WITH the true 429 numbers
-    # above (not the ones an earlier round of this comment cited).
+    # above.
     #
-    # CORRECTED: this block used to defer the fix on
-    # the claim that it "needs `_failure_backoff_s` to know the row's age at
-    # the moment it failed — a real signature change" that "ripples well
-    # past this bound". That is false, measured: `record()` already computes
+    # The fix needs no signature change in `_failure_backoff_s` (which
+    # would have to know the row's age at the moment it failed) and does
+    # not ripple past this bound. Measured:
+    # `record()` already computes
     # `row["backoffUntil"] = now + _failure_backoff_s(...)` at the one call
     # site (usage_store.py, in `record()`'s failure branch) and already
     # holds `fetchedAt` in the same row. Clamping the PRODUCT there —

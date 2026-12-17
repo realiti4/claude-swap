@@ -436,7 +436,7 @@ class TestAdoptStashedLoginForSlot:
         """This slot (2) has NO uuid recorded at all — an add-token
         placeholder — so the uuid branch above never runs and the match
         falls to the email-only `elif`. Slot 1 shares the same email under
-        its own uuid+org (opus review, round 400 pass 2: the email-only arm
+        its own uuid+org (the email-only arm
         had no equivalent org check at all)."""
         sample_sequence_data["accounts"]["1"]["email"] = "owner@example.com"
         sample_sequence_data["accounts"]["1"]["uuid"] = "uuid-owner"
@@ -1254,7 +1254,7 @@ class TestAnUnresolvedStashRowHealsOnLineage:
 
     def test_an_unreadable_other_slots_backup_refuses_the_lineage_arm(
             self, switcher, monkeypatch):
-        """[I1] UNKNOWN is not "does not share the lineage": an unreadable
+        """UNKNOWN is not "does not share the lineage": an unreadable
         other-slot backup must refuse the whole lineage arm, the same
         direction `_slot_token_dead` takes on its own unreadable read --
         never fall through to "no conflict found"."""
@@ -1276,7 +1276,7 @@ class TestAnUnresolvedStashRowHealsOnLineage:
         assert entry_id in switcher._store._list_unclaimed_credentials()
 
     def test_an_undated_stash_row_is_refused(self, switcher):
-        """[I2] (b)'s undated arm, ROW side: `row_at is None` is no evidence
+        """(b)'s undated arm, ROW side: `row_at is None` is no evidence
         of a rotation -- never a licence to adopt."""
         g1 = self._g1()
         switcher._write_account_credentials("2", "owner@example.com", g1)
@@ -1292,7 +1292,7 @@ class TestAnUnresolvedStashRowHealsOnLineage:
         assert entry_id in switcher._store._list_unclaimed_credentials()
 
     def test_an_undated_stored_backup_is_refused(self, switcher):
-        """[I2] (b)'s undated arm, STORED side: the slot's own backup
+        """(b)'s undated arm, STORED side: the slot's own backup
         carries no `refreshTokenExpiresAt` -- `stored_at is None` is
         likewise no evidence.
 
@@ -1315,7 +1315,7 @@ class TestAnUnresolvedStashRowHealsOnLineage:
         assert entry_id in switcher._store._list_unclaimed_credentials()
 
     def test_a_lineage_stamp_earlier_than_jitter_is_refused(self, switcher):
-        """[I2] (b)'s other directional arm: the row is EARLIER than the
+        """(b)'s other directional arm: the row is EARLIER than the
         stored backup by more than the jitter -- the backup already moved
         past it, so this is not this slot's rotation either.
 
@@ -1340,7 +1340,7 @@ class TestAnUnresolvedStashRowHealsOnLineage:
 
     def test_a_same_lineage_row_older_than_the_backup_is_refused(
             self, switcher):
-        """[m2] SAME lineage (within jitter) is not enough -- the row must
+        """SAME lineage (within jitter) is not enough -- the row must
         be the SUCCESSOR. An older sibling within that lineage, minted
         before the backup's own generation, must not overwrite it even
         though the two share a lineage stamp within jitter."""
@@ -1359,7 +1359,7 @@ class TestAnUnresolvedStashRowHealsOnLineage:
         assert entry_id in switcher._store._list_unclaimed_credentials()
 
     def test_an_ownership_verdict_reason_is_refused(self, switcher):
-        """[m1] "foreign"/"alien"/"known-foreign" are POSITIVE ownership
+        """The "foreign"/"alien"/"known-foreign" values are POSITIVE ownership
         verdicts -- 'this slot does NOT own these bytes' -- and a
         lineage-stamp coincidence must never override one, an
         oracle-failure retry (`known-foreign`) included."""
@@ -1379,7 +1379,7 @@ class TestAnUnresolvedStashRowHealsOnLineage:
 
     def test_a_live_uuid_resolving_to_another_slot_is_refused(
             self, switcher):
-        """[m1] The row's own uuid can still resolve unambiguously to a
+        """The row's own uuid can still resolve unambiguously to a
         DIFFERENT slot even when THIS slot carries none on file to
         contradict it with directly -- the same gap the r_email branch
         above already closes via `_slot_owning_resolved_identity`."""

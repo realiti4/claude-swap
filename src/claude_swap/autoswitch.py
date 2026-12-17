@@ -437,7 +437,7 @@ def _overload_bar_releases(trigger: str) -> bool:
     ONE predicate for every such release arm -- `_rank`'s OAuth bar and the
     api-key last-resort fallback in `_tick_inner` both call this rather than
     each spelling the trigger tuple inline, which is how the api-key arm
-    shipped unscoped for two rounds running: the invariant lived at the call
+    shipped unscoped: the invariant lived at the call
     site, so the second site never inherited the fix made to the first.
     """
     return trigger not in ("proactive", "consume-first", "priority", "overloaded")
