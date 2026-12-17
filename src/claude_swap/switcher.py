@@ -603,10 +603,10 @@ def fetch_policy_limits(
 
     THROUGH THE STORE WHEN THERE IS ONE. `get_credentials_path().read_text`
     alone sees the plaintext file and nothing else, and on macOS the active
-    credential may live in the Keychain with no such file at all -- measured,
-    one of this fleet's two Macs has it and the other does not. There this
-    returned None on every call and the policy refresh went quiet for good.
-    The plaintext read stays as the fallback for callers with no switcher.
+    credential may live in the Keychain with no such file at all. A file-only
+    read there returns None on every call, so the policy refresh never asks.
+    The plaintext read is the fallback for a caller with no switcher, or when
+    the store read yields nothing.
     """
     raw = None
     if switcher is not None:
