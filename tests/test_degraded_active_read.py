@@ -54,8 +54,8 @@ def test_degraded_active_read_must_not_condemn_a_healed_slot(
     # Patch the object _build_accounts_info ACTUALLY calls (self, not _store).
     # A degraded read serves the STALE generation — that is what "degraded"
     # means: the Keychain read failed and a plaintext fallback covered it,
-    # so the bytes may be the superseded ones. Serving NEW here (my first
-    # cut) can never condemn anything, which is why both rows passed.
+    # so the bytes may be the superseded ones. Serving NEW here
+    # would never condemn anything, so both rows would pass.
     served = OLD if degraded else NEW
     monkeypatch.setattr(s, "_read_active_credentials",
                         lambda: ActiveCredentials(served, False, degraded))
@@ -156,8 +156,8 @@ def test_post_fetch_call_site_passes_the_flag():
 
     Read from the source rather than driven through a fleet: reaching the
     post-fetch branch for real needs a granted claim plus a re-striking
-    fetch, and every hand-built fleet for it so far failed to claim the slot
-    and reported a pass without ever entering the branch. What must hold is
+    fetch, and a hand-built fleet that fails to claim the slot
+    reports a pass without ever entering the branch. What must hold is
     structural — the argument is present at BOTH call sites — so that is
     what is asserted, with the count as its own control.
     """
@@ -563,10 +563,10 @@ class TestALoginMovedTheLiveBytesTheActiveSlotWillPOST:
                              struck=self.STRUCK) is True
 
     def test_CONTROL_an_ordinary_rotation_does_not_release_it(self):
-        """THE CONTROL THAT NARROWED THIS FIX. A first cut released on the
-        live bytes merely DIFFERING, which is true of every routine rotation
-        of a still-dead lineage — it broke four existing cases that exist to
-        stop exactly that. A rotation carries the SAME refresh lifetime."""
+        """THE NARROWING CONTROL. Releasing on the
+        live bytes merely DIFFERING is true of every routine rotation
+        of a still-dead lineage, which other cases exist to
+        stop. A rotation carries the SAME refresh lifetime."""
         assert self._verdict(self.ROTATED, self.STRUCK,
                              struck=self.STRUCK) is True
 

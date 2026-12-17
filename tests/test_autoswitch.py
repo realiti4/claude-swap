@@ -481,8 +481,8 @@ class TestDecisionTable:
 
         The scoped window sits at 98, NOT at 100, on purpose. At 100 the active
         is at-limit and the ordinary escape moves the engine whatever this rule
-        says -- a version of this case written that way passed with the
-        pre-fix axis restored, proving nothing. Two points short, the trigger
+        says -- a version of this case written that way passes with this
+        rule removed, proving nothing. Two points short, the trigger
         is `proactive`, the peer's own reset is ten days out, and the recovery
         ordering says stay: this rule is the only thing that can move it.
         """
@@ -671,7 +671,7 @@ class TestDecisionTable:
         # answer comes from slot order rather than from the weekly axis -- a
         # fixture that a "add a recovery tiebreak to the weekly key" fix would
         # satisfy with the defect fully intact. Slot 2 holds the soonest
-        # weekly, so the old code picks it ON THAT AXIS while it is the peer
+        # weekly, so a weekly-only key picks it while it is the peer
         # that lifts last.
         weeklies = {1: 3 * 86400, 2: 1 * 3600, 3: 6 * 86400}
         usage = {}
@@ -902,8 +902,8 @@ class TestDecisionTable:
         the bar should have excluded is reachable the moment the peer ahead of
         it cannot be freshened -- and it is at 100% on its five-hour window.
 
-        This is what a later fix subsuming an earlier one's mechanism looks
-        like from the outside: a green suite and a guard nothing kills.
+        With only the sibling, the suite stays green with the bar deleted:
+        a guard nothing kills.
         """
         h = EngineHarness(temp_home, threshold=90.0, hysteresis_pct=5.0)
         h.seed(1, "a@example.com")
@@ -940,20 +940,20 @@ class TestDecisionTable:
             (97.5, 95.0, True),   # 2.5 vs 5 points: min(5, 5.5) = 5 is met
         ],
     )
-    def test_the_capped_margin_decides_the_band_a03faa3e_used_to_bypass(
+    def test_the_capped_margin_decides_the_band_near_the_wall(
         self, temp_home, active_pct, peer_pct, moves
     ):
-        """DEPARTURE from a03faa3e, recorded rather than restored.
+        """NO WALL BYPASS: the room margin decides, however near the wall.
 
-        a03faa3e moved off an active at 3 points or less to ANY peer that could
-        serve (above 3 points), whatever the recovery order, so sessions are
-        not pinned on a wall. With every account over its lines the head ranks
-        by room instead (upstream 21796361), and its anti-flap margin is
+        A rule that left an active at 3 points or less for ANY peer that could
+        serve (above 3 points), whatever the recovery order, would move sooner.
+        With every account over its lines the engine ranks
+        by room, and its anti-flap margin is
         `min(2a, a + 3)` points, which upstream measured against ping-pong:
-        active 97% (3 points) against a peer at 95% (5 points) now holds, where
-        a03faa3e moved, and the move comes once the active is down to 2.5 or
+        active 97% (3 points) against a peer at 95% (5 points) holds, and
+        the move comes once the active is down to 2.5 or
         the peer is up to 6 points. The peer's 5-hour window resets inside the
-        recovery horizon, the shape the bypass was written for.
+        recovery horizon, the shape such a bypass would target.
         """
         h = EngineHarness(temp_home, threshold=90.0, hysteresis_pct=5.0)
         h.seed(1, "a@example.com")
@@ -2655,8 +2655,8 @@ class TestAdaptiveScheduler:
         The `for scoped in (3700, 4000, 4400)` loop that used to wrap this
         assertion is deleted: `_failure_backoff_s` takes no window argument,
         and the ONLY mechanism that ever made a scoped reset change the
-        computed wait — a trust-based clip against a soon-resetting window
-        — was removed (see `usage_store.py`'s "NO TRUST
+        computed wait (a trust-based clip against a soon-resetting window)
+        is absent (see `usage_store.py`'s "NO TRUST
         TRIM AGAINST THE SERVER'S DEADLINE"). All three scoped values
         therefore drove byte-identical `waited`; the loop exercised nothing
         that differed between iterations. A single scoped window is kept
@@ -4900,11 +4900,11 @@ class TestQuarantineLifecycle:
 
         The roster stamp is what separates a recovery from an unchanged
         slot, so every command that replaces the credential has to move it.
-        The import used to copy the bundle's stamp, which is a fact about
+        Copying the bundle's stamp would record a fact about
         the EXPORT -- older than any later quarantine by construction -- so
-        the bind took the restored credential as the quarantine's own
-        generation and the slot stayed barred. A second import writes the
-        same bytes, so it does not free it either.
+        the bind would take the restored credential as the quarantine's own
+        generation and the slot would stay barred. A second import writes the
+        same bytes, so it would not free it either.
         """
         from claude_swap.transfer import import_accounts
 
@@ -8866,8 +8866,8 @@ class TestConsumeFirstStrategy:
 
     def test_consume_first_is_the_default_strategy(self, temp_home):
         """The owner's order: drain the account whose weekly window resets
-        soonest before it resets and the quota is wasted -- opt-in no
-        longer, so DEFAULT settings (no strategy given) must already switch
+        soonest before it resets and the quota is wasted -- not opt-in,
+        so DEFAULT settings (no strategy given) must already switch
         to the soonest-reset candidate, not the one with most headroom."""
         h = EngineHarness(temp_home)  # strategy defaults to consume-first now
         h.seed(4, "d@example.com")  # seeded (and made live) first -> active
@@ -12092,7 +12092,7 @@ class TestAllAboveHeadroomDoesNotFlap:
         """`_binding_recovery_ts` returns `inf` in THREE states, and NONE of
         them means "never": no relevant window at all, no blocking window
         naming a parseable `resets_at`, and every blocking reset already
-        elapsed. All three mean "we do not know". The old
+        elapsed. All three mean "we do not know". A bare
         predicate `peer < active - HYST` treats all of them alike, so an
         active whose `resets_at` is simply unreported reads as WORSE than a
         peer that is finite but arbitrarily far out (400h), and the bar
@@ -12858,7 +12858,7 @@ class TestEscapeBeforeTheLimitLands:
         )
 
     @pytest.mark.parametrize("case,pcts", [
-        # The 18:50 shape: nowhere better, so staying is right.
+        # The only-spent-peers shape: nowhere better, so staying is right.
         ("at the brink with only spent peers", (99, 100, 100)),
         # A comfortable account is untouched: the hysteresis margin applies.
         ("below the brink, ordinary rules", (50, 45, 40)),
@@ -13122,8 +13122,8 @@ class TestLiveLock:
         and a second SIGTERM (an impatient operator, systemd's retry) runs a
         second handler nested on the same thread.
 
-        Measured before the guard: both frames reached
-        `self._live_lock.release()` and the inner one raised
+        Without the guard both frames reach
+        `self._live_lock.release()` and the inner one raises
 
             AttributeError: 'NoneType' object has no attribute 'release'
 
@@ -13224,8 +13224,8 @@ class TestLiveLock:
         The exemption keeps the TUI from deadlocking, but the worker then
         WAKES and keeps going. Between `_tick_inner`'s entry gate and the
         freshen loop sits the usage collection, which POSTs one-time refresh
-        grants. Measured before the fix: `usage fetches AFTER LIVE was
-        released: [['2']]` — a stopped engine consuming grants for a
+        grants. Without the gate: `usage fetches AFTER LIVE was
+        released: [['2']]`, a stopped engine consuming grants for a
         successor that already owns the lock.
 
         Asserts on the FETCH, not on the outcome: a tick that returns
@@ -13276,7 +13276,7 @@ class TestLiveLock:
         promotion then hands a real cross-process flock to an engine that will
         never tick again. Nothing reclaims it — `_release_live` runs only from
         `_perform`'s finally — so no engine on the machine can go LIVE until
-        the process exits. Measured before this:
+        the process exits. Measured without the re-check:
         `stopped=True holds_lock=True successor_demoted=True`.
 
         Asserts a SUCCESSOR can take LIVE, not that `_live_lock` is None: the
@@ -13519,8 +13519,8 @@ class TestLiveLock:
         """The sibling test fires `stop()` from inside `FileLock.acquire`.
 
         That lands BEFORE the re-check, which is exactly the case the
-        re-check catches. One statement later — after the re-check passed and
-        before `_live_lock = lock` — reproduces the original symptom verbatim:
+        re-check catches. One statement later, after the re-check passed and
+        before `_live_lock = lock`, a stop reproduces the same symptom verbatim:
         `stop()` reads `_live_lock is None`, takes its idempotent early
         return, and the assignment then hands a live cross-process flock to an
         engine that will never tick again. Nothing reclaims it, so no engine
@@ -13728,7 +13728,7 @@ class TestLiveLock:
         Pins the PRE-check: a stopped, demoted engine must issue ZERO
         acquire calls, not merely end up dry-run (which :870 alone would
         also produce, so an outcome-only assertion cannot tell the two
-        gates apart — this is why the gate previously survived mutation).
+        gates apart, which is how this gate would survive mutation).
         """
         from claude_swap.locking import FileLock
 
@@ -13866,9 +13866,9 @@ class TestLiveLock:
         """The sibling test asserts on `caplog` only, so it passed while the
         `_emit` beside the log line was dead code on EVERY surface.
 
-        `_stop.set()` is the FIRST statement of `stop()`, and `_emit` used to
-        drop anything without `.reason == "engine-stopped"` — `ErrorEvent` has
-        no `.reason` at all. So `cswap auto --json` got no `error` record for
+        `_stop.set()` is the FIRST statement of `stop()`, so an `_emit` that
+        drops events lacking `.reason == "engine-stopped"` drops `ErrorEvent`, which has
+        no `.reason` at all. `cswap auto --json` then gets no `error` record for
         the one condition where two engines can act at once, which is the
         single most important thing this engine can tell an operator.
 
@@ -14095,7 +14095,7 @@ class TestLiveLock:
     ):
         """The waiter must not be the thread the tick depends on.
 
-        `_tick_in_flight` was widened from `switch_to` to the whole tick, and
+        `_tick_in_flight` covers the whole tick, not only `switch_to`, and
         the whole tick includes `_emit`. In the TUI, `_emit_from_thread` is
         `app.call_from_thread`, which blocks the WORKER until the UI thread
         runs the callback — and `stop()` is called ON that UI thread
@@ -14259,7 +14259,7 @@ class TestLiveLock:
         iteration took `_perform`'s dry-run branch and returned. The loop was
         bounded by that flip, not by the guard the test names.
 
-        The flip no longer decides it — `_perform` asks `_stop` before it
+        The flip does not decide it: `_perform` asks `_stop` before it
         reads `dry_run` — so the grants are bounded either way. What the gate
         still owns is the DIAGNOSIS. Reached from consume-first, the next
         iteration hits the staleness check first, and with the gate removed a
@@ -14317,12 +14317,12 @@ class TestLiveLock:
         )
 
     def test_a_stopped_engine_does_not_finish_freshening(self, harness):
-        """`_tick_in_flight` guarded only `switch_to`.
+        """`_tick_in_flight` must cover the whole tick, not only `switch_to`.
 
-        Every other mutation in the tick left the flag SET, so `stop()`
-        returned instantly and freed LIVE while the predecessor was still
-        inside `_freshen_target` — which POSTs a ONE-TIME refresh grant.
-        Measured before the fix:
+        With only `switch_to` covered, the flag stays SET elsewhere, so `stop()`
+        returns instantly and frees LIVE while the predecessor is still
+        inside `_freshen_target`, which POSTs a ONE-TIME refresh grant.
+        Measured that way:
 
             stop() returned in 0.000s; successor LIVE=True
             grants the STOPPED engine consumed after handover: ['2', '3']
@@ -14719,7 +14719,7 @@ def _run_write_probe(harness: EngineHarness, *, with_strike: bool):
 
 
 def test_repro_usage_json_written_after_stop(harness: EngineHarness):
-    """RED with the gate absent, GREEN with it restored."""
+    """RED with the gate absent, GREEN with it present."""
     r = _run_write_probe(harness, with_strike=True)
     b, a = r["before"]["accounts"]["2"], r["after"]["accounts"]["2"]
 
@@ -14732,7 +14732,7 @@ def test_repro_usage_json_written_after_stop(harness: EngineHarness):
 
     print(f"\nA outcome={r['outcome']} events={r['events']}")
     print(f"A usage_entries_by_account calls = {r['fetch_calls']}   "
-          f"(gate absent -> [set()], the :1574 pre-read; restored -> [])")
+          f"(gate absent -> [set()], the :1574 pre-read; present -> [])")
     print(f"A _write_rows calls = {r['store_writes']}   network fetches = {r['network']}")
     print(f"A before: strikes={b['authDeadStrikes']} fp={b['struckFingerprint']!r} "
           f"failures={b['consecutiveFailures']} backoffUntil={b['backoffUntil']}")
@@ -14742,7 +14742,7 @@ def test_repro_usage_json_written_after_stop(harness: EngineHarness):
 
     assert r["before"] == r["after"], (
         "a stopped engine wrote usage.json -- clear_dead_token ran below the "
-        "deleted gate, reached via the pre-read at autoswitch.py:1574 which "
+        "pre-collection gate, reached via the pre-read at autoswitch.py:1574 which "
         "sits ABOVE _collect_scheduled_usage's own gate at :1628"
     )
 
@@ -14783,22 +14783,22 @@ class TestStoppedEngineDoesNotAct:
     ):
         """Exit 0 = SWITCHED for a switch that never happened.
 
-        The freshen loop's `_stop` gate sits BEFORE `_freshen_target` and
-        nothing re-checks between the freshen returning and `_perform`. So a
-        `stop()` landing inside the refresh POST — the widest window in the
-        loop — finds `_perform`'s first statement `if self.dry_run:`, which
-        `stop()` has just flipped True. The engine emits a `dryRun: true`
-        SwitchEvent and returns SWITCHED.
+        The freshen loop's `_stop` gate sits BEFORE `_freshen_target`, so a
+        `stop()` landing inside the refresh POST (the widest window in the
+        loop) is caught only by the re-check after the freshen returns and by
+        `_perform`'s own `_stop` test. `stop()` also flips `dry_run` True, so
+        with both checks gone `_perform` takes its dry-run branch, emits a
+        `dryRun: true` SwitchEvent and returns SWITCHED.
 
-        Measured before the fix:
+        The result with both checks gone:
 
-            outcome=SWITCHED exit_code=0 active=1 events=['PollEvent']
+            outcome=SWITCHED exit_code=0 active=1
 
         `cli.py:703` is `sys.exit(engine.tick().value)`, so a cron wrapper
         keying on exit 0 records a successful switch that did not occur, the
         one-time grant is already spent, and the successor inherits a burned
-        generation. The SwitchEvent that would have said `dryRun: true` never
-        arrives either — `_emit`'s stop gate drops it.
+        generation. The `dryRun: true` on the SwitchEvent is the only trace,
+        and a reader of the exit code never sees it.
 
         `_EngineStopped` is the shape for this: abandon the tick, do not
         report work.
@@ -15023,10 +15023,10 @@ class TestStoppedEngineDoesNotAct:
     def test_a_stop_before_the_collection_writes_no_usage_store_row(
         self, harness
     ):
-        """The deleted gate, restored at :1008, was NOT redundant, and the
-        census that called it redundant asked the wrong question.
+        """The pre-collection gate is NOT redundant; the
+        argument that it is redundant asks the wrong question.
 
-        The reasoning was "nothing between here and `_collect_scheduled_usage`'s
+        That argument is "nothing between here and `_collect_scheduled_usage`'s
         own gate emits or mutates". That gate is at :1628, but the method's
         FIRST statement is at :1574 --
 
@@ -15045,7 +15045,7 @@ class TestStoppedEngineDoesNotAct:
 
         The stop is injected inside the unquarantine emit because that path is
         exempt from `stop()`'s wait by design -- which is precisely where the
-        deleted gate used to catch it.
+        pre-collection gate catches it.
         """
         engine = harness.engine
         # A REAL strike, not `tick_with_usage`'s canned entries: reaching
@@ -15075,7 +15075,7 @@ class TestStoppedEngineDoesNotAct:
 
         def release_then_stop(state):
             out = real_release(state)
-            engine.stop()       # lands where the deleted gate used to sit
+            engine.stop()       # lands ahead of the pre-collection gate
             return out
 
         engine._release_recovered_quarantines = release_then_stop
@@ -15363,7 +15363,7 @@ class TestStoppedEngineDoesNotAct:
 
         Driven with a PASS-THROUGH spy on `usage_entries_by_account`, not a
         stub: `tick_with_usage` patches that method out entirely, which is
-        why the sibling test at :1008 could not see this class of defect
+        why the sibling test at :1008 cannot see this class of defect
         either.
         """
         _seed_healed_strike(harness, "2", "b@example.com")
@@ -15701,13 +15701,13 @@ class TestDisabledActiveAccount:
 
 
 class TestDisableMessageMatchesTheNewBehaviour:
-    """`cswap disable` told the user the OLD contract in so many words.
+    """`cswap disable` must not promise a contract the engine breaks.
 
-    Before `disabled-active` existed, disabling the active slot printed "it
+    Without `disabled-active`, "it
     stays live until you switch away; it just won't be an automatic switch
-    target" — accurate then, and a promise the engine now breaks on its next
-    tick. A message that describes behaviour the code no longer has is worse
-    than no message: it is the reason the reporter thought auto was broken.
+    target" is accurate; with it, that is a promise the engine breaks on its next
+    tick. A message that describes behaviour the code does not have is worse
+    than no message: it is why auto looks broken.
     """
 
     def test_disabling_the_active_slot_does_not_promise_it_stays(
@@ -15716,12 +15716,12 @@ class TestDisableMessageMatchesTheNewBehaviour:
         harness.switcher.set_account_disabled("1", True)
         out = capsys.readouterr().out
         # The contract, not a substring. "stays live until you switch away" is
-        # still TRUE with no engine running, and saying so is useful — the old
-        # message's defect was stating it UNCONDITIONALLY, which its distinctive
-        # tail is the marker for. A first version of this test forbade the
-        # phrase outright and failed a message that was already correct.
+        # still TRUE with no engine running, and saying so is useful; the
+        # defect would be stating it UNCONDITIONALLY, which its distinctive
+        # tail is the marker for. Forbidding the
+        # phrase outright would fail a message that is correct.
         assert "it just won't be an automatic switch target" not in out, (
-            "still the unconditional pre-disabled-active promise:\n" + out
+            "still the unconditional promise:\n" + out
         )
         assert "disabled-active" in out, (
             "the active case must name the trigger that will move off it:\n" + out
@@ -15741,13 +15741,13 @@ class TestDisableMessageMatchesTheNewBehaviour:
         assert "active account" not in out, out
 
 
-class TestDisabledActiveReviewFindings:
-    """Three gaps in the first cut of `disabled-active`.
+class TestDisabledActiveGateCollectorAndTrigger:
+    """Three paths `disabled-active` has to reach.
 
-    Each was MEASURED, not inferred, and each is the kind that
-    survives a green suite: the API-key gate returns before the new branch, the
-    escalation collector was never told about the new trigger, and the trigger
-    STRING — the whole load-bearing argument for a new name — was pinned by
+    Each is the kind of gap that
+    survives a green suite: an API-key gate returning before the branch, an
+    escalation collector not told about the trigger, and a trigger
+    STRING (the whole load-bearing argument for a new name) pinned by
     nothing at all.
     """
 
@@ -15809,8 +15809,8 @@ class TestDisabledActiveReviewFindings:
 
         def spying(*args, **kwargs):
             # Record what the tick ASKED to refresh, then answer with the canned
-            # rows. A first version wrapped the real collector, which has no
-            # network here — it failed BLOCKED on "fetch failed", i.e. for the
+            # rows. Wrapping the real collector does not work: it has no
+            # network here, so it fails BLOCKED on "fetch failed", i.e. for the
             # wrong reason entirely.
             fetch_sets.append(set(kwargs.get("fetch") or ()))
             return entries
@@ -15853,7 +15853,7 @@ class TestDisabledActiveReviewFindings:
         assert harness.engine._network_outage_logged is False
 
     def test_the_trigger_string_itself_is_pinned(self, harness):
-        """Renaming the trigger to "at-limit" passed all 2248 tests.
+        """The trigger's name is a contract, so it is asserted by value.
 
         The name is load-bearing precisely because of what it is NOT in: every
         downstream gate keys on `trigger in ("proactive", "consume-first")`, and
@@ -15873,11 +15873,11 @@ class TestDisabledActiveReviewFindings:
 class TestReEnableIsNotBarredByTheNoReturnBar:
     """Re-enabling a slot the engine left must let it come back.
 
-    The COMMON shapes, outside the band. Something WAS broken here, narrowly:
+    The COMMON shapes, outside the band. A narrow band is the exception:
     see `TestDisabledActiveDepartureDoesNotBarTheReEnabledSlot` for the band
     (active_h 7..10, a peer inside a window at most 4 points wide above the
-    hysteresis line, no usable resets_at — 8 of 160 swept shapes) and the fix.
-    These four shapes sit outside it and released even before that fix; they are
+    hysteresis line, no usable resets_at: 8 of 160 swept shapes).
+    These four shapes sit outside it and release without the band rule; they are
     kept because measuring only these four shapes would suggest the band
     defect is unreproducible.
 
@@ -16033,8 +16033,8 @@ class TestDecisionLog:
     def test_the_writer_follows_the_LIVE_lock(self, temp_home):
         # Only the holder writes, and the gate is read live: a demoted engine
         # is silent, a stopped one goes silent, and one PROMOTED on a later
-        # tick starts. Through `_retry_live_promotion`, the real path -- an
-        # earlier version drove the bind hook directly and survived deleting
+        # tick starts. Through `_retry_live_promotion`, the real path:
+        # driving the bind hook directly would survive deleting
         # its call site.
         h = EngineHarness(temp_home, decision_log=True)
         log = h.switcher.backup_dir / "autoswitch-decisions.log"
@@ -16058,7 +16058,7 @@ class TestABrokenPipeEndsTheLoopInsteadOfOrphaningIt:
     right: `cswap auto --once --json | head -1` must keep its 0/1/2/3 exit
     contract when the pipe closes rather than turn into a traceback.
 
-    In LOOP mode the same swallow removes the only thing that used to stop the
+    In LOOP mode the same swallow removes the only thing that would stop the
     process. `head` exits after one line, Python ignores SIGPIPE, and every
     later print raises -- so the engine keeps ticking, keeps switching accounts
     and keeps holding `.auto-live.lock`, which also demotes any TUI opened
@@ -16124,9 +16124,9 @@ class TestAClosedPipeDoesNotOutlastItsOwnSleep:
     """The flag is read at the TOP of the loop, so the sleep it is set in runs
     to completion first — up to `MAX_SLEEP_S` holding `.auto-live.lock`.
 
-    Measured before the fix: the loop slept 54s after the consumer was gone,
-    and a rival engine started in that window could not acquire LIVE. That is
-    the harm the broken-pipe fix names in its own message, arriving one sleep
+    Measured without `_emit` setting `_wake`: the loop sleeps 54s after the consumer is gone,
+    and a rival engine started in that window cannot acquire LIVE. That is
+    the harm the broken-pipe class above describes, arriving one sleep
     later instead of never.
     """
 
@@ -16275,7 +16275,7 @@ class TestTheAtLimitEscapeDoesNotLandOnASliver:
         them by room lands on peer 2: about twenty-five minutes of work, then
         every session pinned on its wall for hours. Below SPENT_HEADROOM_PCT a
         headroom edge is under two poll intervals, so "who returns first" is
-        the only question left (the base of this branch picked peer 1).
+        the only question left (peer 1 is the pick).
         """
         now = harness.clock.now
         args = self._args(harness, oauth_candidates=["1", "2"])

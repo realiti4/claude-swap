@@ -868,7 +868,7 @@ def _failure_backoff_s(
     # round 6 was written to remove, and on the 429 arm this PR makes it
     # worse than upstream, not merely pre-existing.
     #
-    # DECISION: left open in this PR, not closed, WITH the 429 numbers
+    # DECISION: left open, not closed, WITH the 429 numbers
     # above.
     #
     # CORRECTED 2026-08-03 (round 10) — this block used to defer the fix on
