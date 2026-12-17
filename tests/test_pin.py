@@ -1576,10 +1576,10 @@ class TestTheWiringCanAlwaysBeRemoved:
         """Only the session lock held, at a tenth of the production budget
         (``_LAUNCH_LOCK_BUDGET_S = 0.5``, with the retry step a tenth too):
         `clear_wiring`
-        must still try BOTH configs. The first path can spend the WHOLE budget
-        on a lock nobody releases. The second, free the entire time, is still
-        taken, because a spent budget is not a skip: `proper_lockfile` tries
-        `os.mkdir` before it checks its deadline.
+        must still try BOTH configs. The first path waits out its share on a lock
+        nobody releases. The second, free the entire time, is still taken, even
+        with the budget spent, because `proper_lockfile` tries `os.mkdir` before
+        it checks its deadline.
 
         ASSERTS THE OBSERVABLE
         PROPERTY, not a wall
@@ -6269,15 +6269,15 @@ class TestANoteMustNotFailTheAction:
 class TestAWiringWeCannotReadIsNotAWiringThatIsDead:
     """`_wiring_present` keys on the MARKER; `_wired_port_is_serving` reads only
     `CSWAP_PIN_PORT`. A config carrying the marker and no port is therefore
-    "wired" and "not serving" at the same time, so `_wiring_is_stale` is True
-    and the wiring goes — against a live proxy.
+    "wired" and "not serving" at the same time. Unwiring on that pair would
+    remove the wiring against a live proxy, so `_dead_wired_configs` does not list it.
 
     Today's writer always emits `CSWAP_PIN_PORT`, so this is not reachable
     through it. But the seam's own stated threat model is that the package is a
     PEER on an independent release schedule (`_impl`'s comment says exactly
-    that), and the seam refuses to trust its RETURN VALUE while trusting its
-    FILE FORMAT with the destructive operation. "I cannot tell" must not read
-    as "it is dead".
+    that), so its FILE FORMAT gets no more trust with the destructive operation
+    than its RETURN VALUE does. "I cannot tell" must not read as "it is
+    dead".
     """
 
     def _wired_without_port(self, tmp_path):
@@ -6399,13 +6399,13 @@ class TestAWiringWeCannotReadIsNotAWiringThatIsDead:
     def test_heal_does_not_tear_down_a_marker_with_no_port(
         self, tmp_path, monkeypatch
     ):
-        """`_wiring_is_stale` refuses to call this shape stale (the test
-        above), but `heal` never asks it: it calls `_wired_port_is_serving`
-        directly and unwires on `_wiring_present` alone. So the exact config
-        the guard declares must not be touched is the one `heal` tears down —
-        and `heal` is the worse of the two to leave unguarded, because the
-        status line calls it on a timer, unattended, while the launch path
-        runs once.
+        """`_dead_wired_configs` refuses to call this shape stale (the test
+        above), and `heal` unwires only what that list names. Unwiring on
+        `_wiring_present` alone would tear down the very config the guard
+        declares must not be touched, and `heal` must not get that wrong:
+        `cswap pin --ensure` runs it unattended before a hand-launched
+        `claude`, and `cswap pin --heal` is the command a stranded user runs
+        by hand.
 
         Asserts on the STATE ON DISK (is the marker still there), not on
         which branch ran — the fix must survive a refactor of heal's control
@@ -7258,13 +7258,13 @@ class TestTheMarkerGuardIsNotJustTheStalenessVerdict:
         assert pin._wiring_present(None) is False, (
             "fixture invalid: a marker exists somewhere"
         )
-        # THE PORT IS FILTERED AT THE SOURCE NOW, not one scope up.
+        # THE PORT IS FILTERED AT THE SOURCE, not one scope up.
         # `_port_of_config` asks `_wire_mark_of` before it reads
         # CSWAP_PIN_PORT, so an unmarked config has no port to offer any
-        # consumer — which is what stopped a FOREIGN dead port from making
-        # the verdict True while cswap's own marked wiring was serving.
-        # Before, this read `!= []` and the whole guard lived in
-        # `_wiring_is_stale`.
+        # consumer, and a FOREIGN dead port cannot make the verdict True
+        # while cswap's own marked wiring is serving. A guard held only by
+        # `_dead_wired_configs` would leave `_wired_ports` offering that
+        # port to every other reader.
         assert pin._wired_ports() == [], (
             "an unmarked config still offers its port to every consumer — "
             "the marker guard has to hold at the read, not only in the one "
@@ -7390,8 +7390,8 @@ class TestOneConfigIsOneOpinion:
         `return bool(ports)` (`return any_wired` before the shared walk) to
         `return True` left the suite green at HEAD too — 89 passed.
 
-        `_wiring_is_stale` is `wired and not serving`, so a serving probe that
-        answers True unconditionally makes every stale wiring look healthy and
+        `heal` stops short of the unwire when this probe answers True, so a
+        probe that always answers True makes every stale wiring look healthy and
         `heal` reports "Nothing to heal" forever — the same silent-failure
         shape as the OR-over-configs bug this function's own comment records,
         just reached from the other end.
@@ -7408,8 +7408,8 @@ class TestOneConfigIsOneOpinion:
         assert pin._wired_ports() == [], "fixture names a port"
         assert pin._wired_port_is_serving(None) is False, (
             "a box with no pin wiring at all was reported as SERVING — "
-            "_wiring_is_stale then reads every dead wiring as healthy and "
-            "heal answers 'Nothing to heal' forever"
+            "heal would then read every dead wiring as healthy and "
+            "answer 'Nothing to heal' forever"
         )
 
 
@@ -7766,8 +7766,8 @@ class TestEveryCallSiteRecordsAnUnresolvableGetter:
     # `_log_unresolvable` site at all. So the three are two getter sites plus
     # the lock WARNING, and the lock WARNING is what separates the two
     # records that share `funcName == "clear_wiring"`. Why this shape misses
-    # `_wiring_present` is the last paragraph below, and it is not a
-    # restriction on which shapes reach it.
+    # `_wiring_present` is the last paragraph below: `heal` does not call it
+    # on this shape or on any other.
     #
     # `funcName` is chosen because a lineno key is BRITTLE, not because it
     # cannot discriminate. Editing this paragraph moves no site in
@@ -7788,16 +7788,16 @@ class TestEveryCallSiteRecordsAnUnresolvableGetter:
     # reaches.
     #
     # `_wiring_present`'s ABSENCE from the UNREMOVABLE funcName set is not
-    # because it "fires solely on the REMOVABLE shape" — false, it
-    # also fires on NOTHING-WIRED. It runs twice on a wired tick: once
-    # inside `_wiring_is_stale` to gate the tick, once inside `heal` to
-    # confirm `clear_wiring` worked. On UNREMOVABLE the marker survives the
-    # failed removal, so the second call's `_wire_mark_of(raw) is not None:
-    # return True` answers from the FIRST config before the raising getter
-    # ever runs — an early return, not a shape restriction. REMOVABLE and
-    # NOTHING-WIRED both reach it (marker gone / never present), and
-    # `wired=False` in `test_the_per_tick_getters_stay_below_INFO` already
-    # depends on that reach.
+    # because it "fires solely on the REMOVABLE shape". `heal` does not call
+    # it on any shape: it reads the markers through `wired_config_paths`,
+    # `_dead_wired_configs` reads each port it may condemn, and
+    # `_wired_ports` feeds the serving probe. A record from one of those
+    # walks carries that function's name, because `stacklevel=3` names the
+    # function that iterates `_each_config`. So the `_wiring_present` entry
+    # in `_PER_TICK_SITES` matches no record of a `heal` tick, and
+    # `test_the_per_tick_getters_stay_below_INFO` gets the records it judges
+    # from `_wired_ports` alone. The other walks record under names that
+    # this filter does not list.
     _PER_TICK_SITES = ("_wiring_present", "_wired_ports")
 
     def _heal(self, tmp_path, monkeypatch, caplog, *, wired, removable=True):
@@ -8115,7 +8115,7 @@ class TestTheWarningDoesNotFireOnEveryTick:
     daemon. So the module-level cap's lifetime IS one tick, and it can never
     suppress a line across ticks.
 
-    through the real CLI with an unreadable `~/.claude` (a reachable
+    Through the real CLI with an unreadable `~/.claude` (a reachable
     `PermissionError` from `get_default_global_config_path`), counting lines
     in the actual rotating log:
 
@@ -9321,7 +9321,7 @@ class TestNothingReDerivesTheActiveSlotFromTheIdentityFile:
 
         # THE RESOLVER `_build_accounts_info` asks, `_live_login_identity`. The
         # slot lookup here is by label alone, so this pins the resolver's
-        # answer; the structural case above covers a site that reads the config
+        # answer; the structural case below covers a site that reads the config
         # on its own.
         data = sw._get_sequence_data() or {}
         identity = sw._live_login_identity()
@@ -12400,7 +12400,7 @@ class TestAPinSwingIsNotALoginInFlight:
         verified = ("serving@example.com", "org-LIVE", "uuid-LIVE")
         pinned = ("pinned@example.com", "org-PIN", "uuid-PIN")
         s = self._switcher([pinned])
-        # The pin package CAN tell -- it is simply never asked.
+        # The pin package can tell, so the guard must ask it.
         monkeypatch.setattr(_pin, "pinned_identity", lambda _s: pinned[:2])
         monkeypatch.setattr(_pin, "identity_move_is_not_a_login",
                             lambda *_a, **_k: True)
