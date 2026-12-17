@@ -1269,7 +1269,7 @@ class ClaudeAccountSwitcher:
         read, never a network call.
 
         Reads each peer with ``_read_account_credentials_direct`` -- this
-        slot's own key, never a merge partner's renumber-fallback sweep for
+        slot's own key, never a renumber-fallback sweep for
         the same email under a different slot (see
         ``_check_attribution``'s docstring) -- and refuses on a peer whose
         backup could not be read at all, the same fail-closed rule

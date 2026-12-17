@@ -402,11 +402,11 @@ class TestBackendWritersHaveExactlyOneCaller:
             ):
                 hits.append((path.name, enclosing, lineno, name))
         # Derived, not named: whatever calls exist anywhere in the package,
-        # every one of them must be inside an allowed guard — never inside
-        # the two forwarder DEFINITIONS' own bodies calling the STORE's
-        # backend writer a second level down (that inner call is exactly
-        # what "the forwarder is itself a guard now" means), and never a
-        # bare caller elsewhere in the tree (migrations.py's old bypass).
+        # every one of them must be inside an allowed guard. The two forwarder
+        # DEFINITIONS are allowed guards too: each body runs the attribution
+        # check, then calls the STORE's backend writer one level down.
+        # A bare caller anywhere else in the tree is a stray, and fails the
+        # assertion below.
         assert hits, "expected at least the guards' own backend calls"
         stray = [h for h in hits if h[1] not in self.ALLOWED_ENCLOSING]
         assert stray == [], (
