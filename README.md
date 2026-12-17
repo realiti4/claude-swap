@@ -118,6 +118,7 @@ The weekly ones exist because weekly quota left unused at its reset is lost.
 **Per-account controls**
 
 - `cswap disable <num|email>` holds an account out of rotation: auto-switch, bare `cswap switch`, and the `best` / `next-available` strategies skip it until `cswap enable` puts it back. It keeps its login and is still a valid explicit `cswap switch <num|email>` target.
+- An account whose subscription has lapsed (shown as a highlighted `Free`) is skipped the same way, without `cswap disable`, and rejoins rotation on its own once its plan reads active again.
 - `cswap threshold <num|email> <pct>` gives one account its own switch-away line (40–99.9) in place of the global one.
 - `cswap priority <num|email> <tier>` ranks accounts for `priority-consume-first`: higher tiers (0–1000, default 0) are used first. The other strategies ignore tiers.
 

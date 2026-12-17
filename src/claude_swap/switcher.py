@@ -2411,18 +2411,38 @@ class ClaudeAccountSwitcher:
     def switchable_account_numbers(self) -> list[str]:
         """Account numbers in rotation order eligible for automatic selection.
 
-        Excludes slots without usable stored backups and slots the user has
-        disabled (``cswap disable``). Disabled slots stay managed and remain
-        valid explicit ``cswap switch <num|email>`` targets — they are only
-        held out of automatic rotation and the usage-aware strategies.
+        Excludes slots without usable stored backups, slots the user has
+        disabled (``cswap disable``), and slots whose stored subscription plan
+        has lapsed (``subscription.is_expired``). Both kinds stay managed and
+        remain valid explicit ``cswap switch <num|email>`` targets; they are
+        only held out of automatic rotation and the usage-aware strategies. A
+        lapsed slot returns on its own once a plan refresh reads it active again.
         """
         data = self._get_sequence_data() or {}
+        lapsed = self.lapsed_account_numbers()
         return [
             str(num)
             for num in data.get("sequence", [])
             if self._account_is_switchable(str(num))
             and not self._disabled_from_data(data, str(num))
+            and str(num) not in lapsed
         ]
+
+    def lapsed_account_numbers(self) -> set[str]:
+        """Slots whose last stored plan reading is a lapsed subscription.
+
+        Store only: touches no credential or network. A slot never read, or
+        whose read failed, is not lapsed, so an unknown plan never blocks it.
+        """
+        try:
+            plans = self._stored_subscription_plans(self._build_accounts_info())
+        except (OSError, LockError, ValueError) as e:
+            self._logger.debug("Could not read subscription plans: %r", e)
+            return set()
+        return {
+            num for num, record in plans.items()
+            if subscription.is_expired(record.get("plan"))
+        }
 
     @staticmethod
     def _disabled_from_data(data: dict, account_num: str) -> bool:
