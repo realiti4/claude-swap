@@ -309,8 +309,8 @@ def _cooldown_yields_to_the_wall(
 
 def _walled_may_take_any_room(about_to_wall: bool, candidate_headroom: float) -> bool:
     """Whether a WALLED active must yield to THIS candidate regardless of
-    reset order — the mirror of 7d5b5d33 (#375), read in the opposite
-    direction. That commit stops a HEALTHY active leaving for a candidate
+    reset order: the mirror of #375's guard, read in the opposite
+    direction. That guard stops a HEALTHY active leaving for a candidate
     whose reset is merely sooner; this stops a WALLED one staying for a
     candidate whose reset is merely later. One function for both readings
     of the same ``about_to_wall``/``peer_can_serve`` pair, not a second,
@@ -3167,9 +3167,9 @@ class AutoSwitchEngine:
             # active with none clearing the floor sat refused
             # (`below-floor`) tick after tick and only moved once it hit
             # 100% (`at-limit`) -- onto the very candidate the floor had
-            # just refused. Taking `cold_ordered` unpartitioned (this
-            # round's first attempt) over-corrected: a below-floor
-            # candidate that merely resets sooner then outranked a
+            # just refused. Taking `cold_ordered` unpartitioned
+            # instead over-corrects: a below-floor
+            # candidate that merely resets sooner then outranks a
             # floor-clearing one, landing on the worse account. A STABLE
             # PARTITION keeps `cold_ordered`'s own order within each half
             # but always tries every floor-clearing candidate first.
@@ -5273,7 +5273,7 @@ class AutoSwitchEngine:
                     # behaviour, restored on the owner's word that it must
                     # read exactly as deployed today, and not this PR's to
                     # change; a real anti-flap gate here is a separate,
-                    # authorized round. `dynamic` does not get this: its own
+                    # authorized change. `dynamic` does not get this: its own
                     # `proactive`/`at-limit` triggers fall to the hysteresis
                     # leg below instead, same as `best`.
                     #
@@ -5292,7 +5292,7 @@ class AutoSwitchEngine:
                     # `dynamic_landing` — which, for the same reason, this
                     # branch never reaches (dynamic's triggers fall to the
                     # hysteresis leg above). Left named, not deleted, so a
-                    # future authorized round for `dynamic` has the mirror
+                    # future authorized change for `dynamic` has the mirror
                     # function ready rather than reinventing it.
                     if (
                         trigger in CONSUME_FIRST_STRATEGIES
