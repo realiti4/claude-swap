@@ -8393,19 +8393,19 @@ class TestSwitchSkipsBrokenSlots:
         """A readable Keychain the check never asks is the same as no check.
 
         The residual test above covers a Keychain that goes UNREADABLE, where
-        `keychain_unavailable` is the witness. This is the other shape and it
-        has no witness at all: an earlier write fell back and pinned file mode,
-        so `_use_keychain()` is False and `_keychain_unreadable` is False by
-        construction — nothing failed, we chose the file. The post-clear read
-        therefore never asks the Keychain, and a surviving item is invisible to
-        the check that exists to catch it. Claude Code reads it first.
+        `keychain_unavailable` is the witness. This is the other shape: an
+        earlier write fell back and pinned file mode, so `_use_keychain()` is
+        False and no later read asks the Keychain. The pin's record of its failed
+        delete (`_residual_verdict`) keeps every such read `degraded` or
+        `keychain_unavailable`, even once a later Keychain success has cleared
+        `_keychain_op_failed`. Claude Code reads a surviving item first.
 
         `_pin_file_mode`'s own docstring names this residual: it is entered
         from a write that fell back, and its best-effort delete may have
-        failed. Measured, one process, no hand-set state:
+        failed. The state this leaves, read from the code's own flags:
 
-            after the write   use_kc=False  unreadable=False  file_ours=True
-            post-clear read   value=''      unavailable=False -> GUARD PASSES
+            after the write   use_kc=False  unreadable=True   file_ours=True
+            post-clear read   value=''      unavailable=True  -> GUARD REFUSES
             Keychain residual still present: True
 
         The delete already knows. It returns whether an item can still shadow

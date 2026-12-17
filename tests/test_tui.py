@@ -3324,8 +3324,8 @@ class TestUnswitchableRowsAreListed:
         `model`-blocked row whose chips are a literal 5h/7d pair names the
         scoped window in its label and never prints
         it. Account #4's real values: 5h 28%, 7d 70%, Fable 91%,
-        threshold 90, model Fable — the label already read `Fable-walled`;
-        the chips must now show `Fable:91%` alongside `5h:28%`/`7d:70%`."""
+        threshold 90, model Fable: the label reads `Fable-walled`, so
+        the chips must show `Fable:91%` alongside `5h:28%`/`7d:70%`."""
         from claude_swap.settings import AutoSwitchSettings
 
         settings = AutoSwitchSettings(model="Fable", threshold=90.0)

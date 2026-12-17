@@ -3857,8 +3857,8 @@ class TestOutcomeDigestAgainstBase:
     # needs `about_to_wall` and it alternates,
     # which is expected, not a regression.
     # `TestOutcomeDigest375` below proves the SAME shape of
-    # invariant against its own base/head instead.
-    # invariant against #375's own base/head instead.
+    # invariant for the later base pinned in
+    # ``_ROUND_375_BASE_SHA``.
     @pytest.mark.parametrize("strategy", ["best", "consume-first"])
     def test_digest_matches_base_except_the_stale_exclusion(
         self, tmp_path, strategy, head_digest, base_digest
@@ -4076,8 +4076,8 @@ class TestOutcomeDigest375:
             # whether a real-headroom candidate is admissible once it
             # does. Undoing only the trigger leaves the floor
             # blocking this fixture (measured) -- a lone-function
-            # patch is not sufficient
-            # (item 3), so both revert together as the one thing the
+            # patch is not sufficient,
+            # so both revert together as the one thing the
             # design replaced.
             return "at-limit" if active_headroom <= 0 else "proactive"
 
@@ -6773,9 +6773,9 @@ class TestTheRetryAdmitsOnlyAnImprovement:
     ):
         """SAME fleet as above, `consume-first` — today's deployed
         strategy. The retry is `dynamic`-only, so a model-gated pass that
-        empties here never re-ranks on 5h/7d at all; the engine holds,
-        because the pass is empty, not because a landing
-        comparison rejected a candidate."""
+        empties here never re-ranks on 5h/7d at all; the engine holds
+        because every peer misses the room margin on the model-gated
+        axis and nothing re-ranks them."""
         h = EngineHarness(temp_home, model="Fable", threshold=90.0, strategy="consume-first")
         usage_map = {
             "1": self._usage_fable(95.0, 10.0),
@@ -7036,8 +7036,8 @@ class TestDynamicStrategy:
         15) — 6 points better, short of the default 10-point
         `hysteresis_pct`. `consume-first` must switch here exactly as it
         does today (its base behaviour on this trigger is unconditional
-        admission, restored on the owner's word — a real anti-flap gate
-        for it needs its own authorized change); `dynamic` holds, gated by
+        admission, kept exactly as it is: a real anti-flap gate
+        for it needs its own change); `dynamic` holds, gated by
         the ordinary hysteresis margin like `best`."""
         h = EngineHarness(temp_home, strategy="dynamic")
         now = h.clock.now
@@ -7368,12 +7368,12 @@ class TestDynamicStrategy:
         seeded, so it reads `None` for the whole test -- no switch ever
         fires here to set it).
 
-        Before the cold fallback, a bar-clearing cold entry
-        could only enter `alternation_admissible` through the perishing
+        A bar-clearing cold entry enters `alternation_admissible`
+        directly, not through the perishing
         exemption (account 7's 7-day reset is 100h out, well after
-        account 5's ~14h, so that exemption never applied either) -- so
-        `partner` stayed `None` and the reason fell through to `cold`.
-        Now it is admitted directly and `partner is not None`, which reads
+        account 5's ~14h, so that exemption does not apply) -- so
+        `partner is not None` and the reason is not `below-floor`.
+        It reads
         the same dwell-pending story `below-threshold` already tells for
         a warm partner.
         """
@@ -7435,8 +7435,8 @@ class TestDynamicStrategy:
 
     def test_owner_fixture_holds_on_account_2_with_no_warm_partner(self, temp_home):
         """Starting on account 2 (headroom 6), a soonest-7d-reset
-        ordering would land on account 5 while account 2 is merely below
-        the ordinary threshold,
+        ordering would land on account 5 while account 2 is merely over
+        the ordinary threshold (5h 94%),
         never genuinely `about_to_wall` (headroom 6 > SPENT_HEADROOM_PCT's
         3). `dynamic`'s proactive arm does not fire there, and
         no candidate is a warm alternation partner (none has ever been
@@ -7504,9 +7504,9 @@ class TestDynamicStrategy:
     def test_primary_pass_ranks_active_and_candidate_headroom_on_one_basis(
         self, temp_home
     ):
-        """Dynamic's `proactive`-arm admission is an
-        ABSOLUTE floor (`cold_switch_cost_pct`), not a hysteresis
-        MARGIN against the active — so this is not a "which basis"
+        """Outside the model-window retry, `dynamic`'s `proactive` arm only
+        sorts cold ones by the floor (`cold_switch_cost_pct`), no hysteresis
+        MARGIN against the active, so this is not a "which basis"
         question (the floor does not read `active_headroom` at all). What
         it pins: the floor itself must read the SAME axis the retry
         rescued a candidate on. Active #1 is blocked on Fable alone
@@ -7956,8 +7956,8 @@ class TestWarmthAndAlternation375:
         cold. A mutant flipping the comparison must fail this.
 
         Cold is reachable (the fallback admits it once
-        it clears the floor), so admission alone can no longer tell warm
-        from cold here -- `_is_warm`'s boundary now decides PREFERENCE:
+        it clears the floor), so admission alone cannot tell warm
+        from cold here -- `_is_warm`'s boundary decides PREFERENCE:
         account 3, genuinely cold (never active) but holding MORE
         headroom, must win the pick over account 2 sitting exactly at the
         TTL. If 2 read warm here it would sort ahead of 3 in `warm_ordered
@@ -8080,8 +8080,8 @@ class TestWarmthAndAlternation375:
         fallback.
 
         Driven at the owner's wide-headroom-gap shape
-        (77 vs 28) that dropping `ALTERNATION_MAX_GIVEBACK_PCT` newly
-        admits under `dynamic`, to prove `best` still never alternates
+        (77 vs 28), which `dynamic` alternation
+        admits, to prove `best` still never alternates
         there."""
         h = self._harness(temp_home)
         h.engine.settings = replace(h.engine.settings, strategy="best")
@@ -8364,14 +8364,14 @@ class TestWarmthAndAlternation375:
         rotation must happen -- not five accounts sitting at 5h 0% while
         one stays active throughout. The shape, measured on a live
         host: a warm partner at headroom 28 against an active at
-        headroom 77 (dwell elapsed). An
-        `ALTERNATION_MAX_GIVEBACK_PCT` bar of 10 refuses it
+        headroom 77 (dwell elapsed). A
+        headroom-gap ceiling of 10 points would refuse it
         (77 - 28 = 49) tick after tick, each reading `no switch:
         below-threshold`. This reproduces that exact shape and its round trip.
 
-        Such a bar is unsatisfiable by construction: the only way a
-        partner becomes warm is by having just been the active, which
-        under that bar the engine leaves only at its own wall, so a freshly-warm
+        Such a bar refuses the usual warm partner: one becomes
+        warm by having just been the active, and an active that
+        left at its own wall is heavily spent, so that
         partner is always well below a healthy active -- the ceiling
         refuses exactly the partner the warmth mechanism just produced.
         """
@@ -8421,8 +8421,8 @@ class TestWarmthAndAlternation375:
         below `cold_switch_cost_pct`, with no reset info to perish
         sooner on either side -- is never swapped to, even once the
         dwell chunk has fully elapsed. Must go red if a later author
-        also drops the landing floor alongside the giveback ceiling this
-        task removes.
+        drops the landing floor, the only headroom bar on this
+        move.
         """
         h = self._harness(temp_home)
         chunk = h.engine.settings.alternation_chunk_seconds
@@ -8448,7 +8448,7 @@ class TestWarmthAndAlternation375:
         two-sided hysteresis margin (`h - active_headroom < hysteresis_
         pct: continue`) -- an alternating move is a downgrade by
         construction, so requiring the candidate to BEAT the active
-        would repeal alternation entirely. It goes red only if the
+        would repeal alternation entirely. It goes red when the
         two-sided form is written.
         """
         h = self._harness(temp_home)
@@ -8848,7 +8848,7 @@ class TestConsumeFirstStrategy:
         is merely later, exactly as base. Prompted by
         the usage census's §9 171-row reset-preference
         bucket, but NOT a replay of it: that census's own rows, at their
-        annotated threshold (90), already switch on the floor
+        annotated threshold (90), already switch on the existing admission
         without this guard (`TestUsageCensus20260907Replay`).
         """
         h = EngineHarness(temp_home, strategy="consume-first", threshold=99.9)
@@ -9275,7 +9275,7 @@ class TestUsageCensus20260907Replay:
     trigger the strict reset-order filter gates on -- and the existing
     admission, unchanged from base, already switches. Mutation-checked (guard
     removed, still green): these 3 rows do not exercise this guard;
-    they confirm the floor already closes
+    they confirm the existing admission already closes
     the exact numeric shapes the census measured, on the census's own
     stated threshold. The gap `_walled_may_take_any_room` was built for
     (`about_to_wall`, <=3pt headroom, literal `consume-first` trigger)
@@ -16791,9 +16791,9 @@ class TestTheModelWindowBindsUnlessItBindsEverywhere:
         """Active #4 fully walled on Fable (100%, model-gated headroom 0,
         5h/7d otherwise fine); candidate #2 open (Fable 82%). The owner's
         stated expectation: switch OUT of the wall to the best real-headroom
-        candidate. Widening 0 to the unmodeled 14 in
-        `_dynamic_active_headroom` would hide the wall from
-        `_classify_dynamic_trigger` and hold at #4 forever."""
+        candidate. #2 is open on Fable (82%), so the wall is not
+        fleet-wide and `_dynamic_active_headroom` leaves the
+        active at 0, unwidened."""
         h = EngineHarness(temp_home, model="Fable", threshold=90.0, strategy="dynamic")
         for num, email in ((4, "a4@example.invalid"), (2, "a2@example.invalid")):
             h.seed(num, email)
@@ -17212,8 +17212,8 @@ class TestBoundedWalledEscapeUnderDynamicHealthy:
     def test_a_peer_barely_above_the_active_is_still_not_an_escape(
         self, temp_home
     ):
-        """The churn case an absolute bar protects against, also
-        protected by the relative bar: a candidate merely level with,
+        """The churn case the relative bar protects against and a bare
+        absolute bar does not: a candidate merely level with,
         or barely above, the active's own unmodeled reading is not a real
         rescue and must not be taken — only a margin of at least
         `SPENT_HEADROOM_PCT` counts. The candidate's 20 clears the bare
@@ -17392,9 +17392,9 @@ class TestBoundedWalledEscapeUnderDynamicHealthy:
         `_about_to_wall`/`SPENT_HEADROOM_PCT` escape that fires when
         `blackout_escape` is False (no genuine fleet-wide model blackout,
         `model_window_dropped` stays False because the model-gated ranking
-        already has a warm candidate). That branch has no cold cost term
-        at all, so a cold candidate whose binding window merely resets
-        SOONER can be taken over a qualified warm partner, paying the
+        already has a warm candidate). Without a cold cost term there,
+        a cold candidate whose binding window merely resets
+        SOONER would be taken over a qualified warm partner, paying the
         real `cold_switch_cost_pct` rewrite for nothing. Active #1 is
         walled on Fable right now (model-gated headroom 0); #2 is a warm
         partner at model-gated headroom 25; #3 is a COLD peer at
@@ -17532,14 +17532,14 @@ class TestASpendOnlyAccountNeverDisarmsTheBlackoutPredicate:
         )
         # #8 is skipped via a plain `continue`, never a `return` -- it
         # costs the loop nothing about the rest of the roster, before or
-        # after it in iteration order. This assertion does not tell apart
-        # a predicate that skips #8 from one reading it as open: with no
+        # after it in iteration order. This assertion cannot tell
+        # a predicate that skips #8 from one reading it as open: with no model-only
         # wall left in the roster, BOTH read False whether #8 is present or
         # not, since #8 sits last in this fixture's iteration order and
         # nothing earlier in the roster sets the verdict either way. It
         # only pins that dropping #8 from an already-open roster is a
-        # no-op. The discriminating case -- #8 sitting where its old
-        # "read as open" behaviour would have masked a REAL model-only
+        # no-op. The discriminating case -- #8 sitting where reading it
+        # as open would mask a REAL model-only
         # wall -- is this class's `test_a_spend_only_account_cannot_
         # disarm_the_predicate`'s `with_8 is True` assertion.
         without_8 = {k: v for k, v in usage.items() if k != "8"}
@@ -18770,8 +18770,8 @@ class TestAnExpiringWindowPullsTheSwitch:
         assert h.active_number() == 1
 
     def test_a_window_resetting_in_hours_pulls_the_switch_whatever_the_burn_rate(self, temp_home):
-        """2 resets in 6 h with 6 points of room on a fleet burning 4 pts/h: a
-        just-in-time start is 2 h before the reset. Within a day it is expiring."""
+        """2 resets in 6 h with 6 points of room, which a fleet burning 4 pts/h
+        spends in 1.5 h. Within a day it is expiring, so it pulls now."""
         h = _xw_harness(temp_home)
         usage = self._fleet(h, **{"2": _xw(h, 10.0, 91.0, 6 * _H)})
         assert _xw_tick(h, usage) is TickOutcome.SWITCHED

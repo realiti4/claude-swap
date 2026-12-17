@@ -21,7 +21,7 @@ import pytest
 
 from tests._digest_harness import _run_trace
 
-# The pinned base revision, without DRAIN STATE, for the cross-revision
+# The pinned base revision for the cross-revision
 # check below. Not a trunk tip.
 _BASE_REV = "e9afe401"
 
@@ -41,7 +41,7 @@ _GOLDEN = {
 }
 
 # For `test_dynamic_actually_moved_from_the_base_revision` only: `_SEED`'s
-# fleet does NOT reach the drain tier differently between `_BASE_REV` and
+# fleet does NOT trace `dynamic` differently between `_BASE_REV` and
 # HEAD (measured: identical digest both sides), which would make that
 # control vacuous. Found by sweeping seeds 1-59 for one whose dynamic/Fable
 # trace actually differs.
@@ -131,7 +131,7 @@ class TestDynamicLeavesTheBaseRevisionAlone:
     """The actual adr/0009 measurement: golden values above pin FUTURE
     drift at head, which is not the same claim as "head leaves
     `best`/`consume-first` as the base does". That claim needs a SECOND revision to
-    compare against — `_BASE_REV`, the pinned base without DRAIN STATE.
+    compare against: `_BASE_REV`, the pinned base.
     `src/claude_swap` is archived from that revision into a scratch tree and
     HEAD's `tests/_digest_harness.py` (stdlib and `claude_swap` only: that
     revision's own 12.7k-line test module cost 0.43 s of the 0.66 s child to
@@ -282,15 +282,15 @@ class TestDynamicLeavesTheBaseRevisionAlone:
     ):
         """The four `best`/`consume-first` combos above passing is equally
         consistent with "dynamic's bar correctly reaches neither strategy"
-        and with "the seed-2 fleet never reaches any drain-tier
-        line" — a negative guaranteed by construction either way, and
+        and with "the seed-2 fleet never reaches a line where `dynamic` differs
+        from the base": a negative guaranteed by construction either way, and
         the mutant control (`test_mutant_control_moves_every_digest`)
         cannot close it either: it inverts `oauth.account_headroom`, which
         every strategy reads every tick, so it proves sensitivity to
-        ranking inputs in general, not that the drain tier is ever
-        entered. This is the control: `("dynamic", "Fable")` must DIFFER
+        ranking inputs in general, not that any `dynamic`-only line is
+        ever run. This is the control: `("dynamic", "Fable")` must DIFFER
         between `_BASE_REV` and HEAD, on `_DYNAMIC_SEED`'s fleet — proving
-        the fixture actually reaches the drain tier at all. `_SEED` itself
+        the fixture actually reaches a line where they differ. `_SEED` itself
         was tried first and measured NOT to discriminate here (identical
         digest both sides) — reported rather than adjusting the
         assertion; `_DYNAMIC_SEED` was found by sweeping for one that
@@ -306,11 +306,11 @@ class TestDynamicLeavesTheBaseRevisionAlone:
     def test_the_discriminating_seed_still_leaves_best_and_consume_first_alone(
         self, tmp_path, base_rev_digests
     ):
-        """`_DYNAMIC_SEED` was picked because its fleet reaches dynamic's
-        drain tier (the test above) — that alone does not say `best`/
+        """`_DYNAMIC_SEED` was picked because its fleet reaches a line where
+        `dynamic` differs from the base (the test above); that does not say `best`/
         `consume-first` are still untouched ON THIS SAME fleet, only that
-        `_SEED`'s fleet says so on a fleet proven NOT to reach the drain
-        tier at all. Same population `_DYNAMIC_SEED` exercises, both
+        `_SEED`'s fleet says so on a fleet proven NOT to reach such a
+        line at all. Same population `_DYNAMIC_SEED` exercises, both
         strategies, still byte-identical to `_BASE_REV`."""
         for i, (s, m) in enumerate([("best", "Fable"), ("consume-first", "Fable")]):
             got = base_rev_digests[f"{s}|{m}|{_DYNAMIC_SEED}"]

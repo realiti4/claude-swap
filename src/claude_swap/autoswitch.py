@@ -3279,11 +3279,11 @@ class AutoSwitchEngine:
             # on the active for a full chunk. The floor
             # (`_clears_the_landing_floor`, per-tier, below) is the ONLY
             # ordinary admission bar -- no comparison against
-            # `active_headroom` at all (a headroom-gap ceiling here would
-            # keep periodic cache-warm rotation from ever firing: a
-            # `77 vs 28` headroom gap would be refused on every tick under
-            # such a ceiling, such as an
-            # `ALTERNATION_MAX_GIVEBACK_PCT`). It would be
+            # `active_headroom` at all (a 10-point headroom-gap ceiling here
+            # would refuse a `77 vs 28` gap on every tick, so a
+            # rotation between a healthy active and a heavily-spent
+            # warm partner would never
+            # fire). It would be
             # unsatisfiable for exactly the shape it would price: a
             # partner warmed by departing the active at ITS OWN wall
             # (`proactive`, `_about_to_wall`) is necessarily a
@@ -3391,7 +3391,7 @@ class AutoSwitchEngine:
             # which is what decides whether to hold for warmth or escape.
             # Fires whenever the active is genuinely at its own wall —
             # `partner`'s existence is no VETO on this escape gate
-            # (it vetoes nothing here; with such a veto a warm
+            # (with such a veto, a warm
             # partner clearing the ordinary `cold_switch_cost_pct` bar holds
             # a genuinely-walled-right-now active for a full `alternation_
             # chunk_seconds` before taking the very candidate this escape
