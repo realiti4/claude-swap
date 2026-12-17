@@ -3308,8 +3308,8 @@ class TestActiveAccountRefresh:
         ``oauth.try_refresh_oauth_credentials`` itself, so this site
         inherits it for free rather than needing its own duplicate check.
         The verdict must also reach the store AS ``foreign-lineage``, not
-        the generic ``refresh-failed`` this site's own error-collapse used
-        to fall back to (2026-09-08 breadth review, F3) — same subject as
+        the generic ``refresh-failed`` this site's own error-collapse would
+        otherwise fall back to. Same subject as
         the consume-gate path, same identity."""
         switcher = self._switcher(sample_sequence_data)
         switcher._probe_verdicts[
@@ -3334,13 +3334,13 @@ class TestActiveAccountRefresh:
     def test_an_unreadable_sequence_file_at_this_recovery_post_never_defers(
         self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict
     ):
-        """R1's own case (2026-09-08 breadth review), at this site's own
+        """The unreadable-store case, at this site's own
         `condemned` callback: `_lineage_key` reads `sequence.json` with
         `strict=True` and raises `ConfigError` on a torn/unreadable file.
-        Before the fix that escaped to this call's own blanket `except
+        Unwrapped, that escapes to this call's own blanket `except
         Exception`, which answers `_defer(force_refresh)` — an unreadable
         store deferring a live refresh on no evidence at all (the softest
-        form of R1's violation: bounded to one pass, no strike, no
+        form of that refusal: bounded to one pass, no strike, no
         `/login`, but still a refusal `_condemned`'s own wrapping was meant
         to end). Wrapped the same way, the POST must proceed instead."""
         switcher = self._switcher(sample_sequence_data)
@@ -4605,7 +4605,7 @@ class TestActiveAccountRefresh:
     def test_an_unreadable_sequence_file_at_the_served_credential_check_never_raises(
         self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict
     ):
-        """R1's own case (2026-09-08 breadth review), at this site's own
+        """The unreadable-store case, at this site's own
         foreign-lineage check: it sits OUTSIDE the locked `try` further
         down in this method, and `_lineage_key` reads `sequence.json` with
         `strict=True`, raising `ConfigError` on a torn/unreadable file.
@@ -9364,8 +9364,8 @@ class TestMacosKeychainFallback:
         """The switcher's backend-only forwarders (used by the macOS-
         keyring-to-security migration and by tests to seed a backend
         directly) must not let a caller bypass the attribution guard —
-        each was, until PR 210 round 5, a straight pass-through to the
-        store's raw backend writer."""
+        which a straight pass-through to the
+        store's raw backend writer would allow."""
         s = self._macos_switcher()
         s._kc_write_backup("1", "a@example.com", "gen-1")
         with pytest.raises(CredentialWriteError, match="cross-identity"):
@@ -11189,10 +11189,10 @@ class TestProvenanceGuard:
         self, temp_home, mock_claude_config, sample_sequence_data,
     ):
         """Offline / endpoint failure means the identity oracle is silent.
-        No longer fail-open: an unresolvable divergence is preserved as
-        unclaimed and never backed into the outgoing slot (2026-09-07
-        incident: a foreign refresh token consumed under the wrong slot
-        forced a re-login)."""
+        Not fail-open: an unresolvable divergence is preserved as
+        unclaimed and never backed into the outgoing slot (a
+        foreign refresh token consumed under the wrong slot
+        forces a re-login)."""
         switcher, creds_store, configs_store = self._setup_two_accounts(
             temp_home, sample_sequence_data,
         )
@@ -11225,8 +11225,8 @@ class TestProvenanceGuard:
     ):
         """A 401 on the ownership probe (body never read) must not stash
         the slot's own rotated grant as unadoptable while its stored
-        backup keeps the generation the rotation consumed (2026-09-22
-        defect: invalid_grant 2.5h after a fresh login). Same lineage
+        backup keeps the generation the rotation consumed (the next
+        refresh then answers invalid_grant). Same lineage
         stamp (a 700ms gap -- the measured shape, refresh never moves it),
         newer generation by access-token `expiresAt` (the way the codebase
         already orders generations), no cross-slot collision -> backs up
@@ -11298,8 +11298,8 @@ class TestProvenanceGuard:
     ):
         """The stamp rescue must not fire when another slot's own backup
         stamp also sits inside the jitter of the live value -- a foreign
-        login must never be adopted this way (the cross-wire protection
-        26def0a7 and #210's 40ea7f3f defend)."""
+        login must never be adopted this way (the protection
+        against cross-wired slots)."""
         switcher, creds_store, configs_store = self._setup_two_accounts(
             temp_home, sample_sequence_data,
         )
@@ -12475,9 +12475,9 @@ class TestActiveRefreshProvenance:
 
 
 class TestDanglingActiveAccountRaisesNamedError:
-    """[I2/m] `current_account` can stay `str(activeAccountNumber)` — a slot
+    """`current_account` can stay `str(activeAccountNumber)`, a slot
     the roster no longer carries (edited by hand, or a stale value a prior
-    bug left behind) — when the live identity resolves to a REAL slot whose
+    bug left behind), when the live identity resolves to a REAL slot whose
     stored backup does not (yet) match the live bytes, so the override at
     `_perform_switch_locked`'s top declines to trust it. `data["accounts"]
     [current_account]["email"]` then raises a raw `KeyError` that escapes
@@ -14659,7 +14659,7 @@ class TestConsumeGate:
     def test_a_lineage_already_condemned_as_foreign_is_never_posted(
         self, temp_home: Path, sample_sequence_data: dict
     ):
-        """The bytes gate this chokepoint was missing (2026-09-08 audit): a
+        """The bytes gate at this chokepoint: a
         lineage the oracle already condemned as another account's must
         never be POSTed here — the elsewhere-checked
         ``_probe_verdicts.get(_lineage_key(...)) is False`` verdict
@@ -14694,7 +14694,7 @@ class TestConsumeGate:
     def test_an_unreadable_sequence_file_at_consume_time_never_raises_through_the_pass(
         self, temp_home: Path, sample_sequence_data: dict
     ):
-        """R1's own case (2026-09-08 breadth review): the `condemned` check
+        """The unreadable-store case: the `condemned` check
         sits OUTSIDE any handler in `_consume_backup_grant_locked` (between
         the pre-consume window's own `except` and the next `try`), and
         OUTSIDE `try_refresh_oauth_credentials`'s own POST `try`. Its
@@ -14702,7 +14702,7 @@ class TestConsumeGate:
         `sequence.json` with `strict=True`, which raises `ConfigError` on a
         torn/unreadable file — and `consume_backup_grant` is try/**finally**,
         no except, so an uncaught raise here would kill the whole collect
-        pass for every account. R1: unreadable is absence of evidence, never
+        pass for every account. Unreadable is absence of evidence, never
         a refusal, and never a raise — the POST must proceed."""
         s = self._switcher(sample_sequence_data)
         s._write_account_credentials("1", "test@example.com", self._OLD)
@@ -18593,7 +18593,7 @@ class TestConfigNamesThePinNeverAsksWiringWhenTheRecordAnswers:
     def test_a_raising_wiring_present_on_a_silent_record_still_leaks_the_raw_config(
         self, temp_home: Path, monkeypatch
     ):
-        """NOT a passing guarantee -- a recorded finding. `pinned is None`
+        """NOT a passing guarantee -- a known gap. `pinned is None`
         plus a raising `_wiring_present` (the config/backup dir is present
         but unreadable, say) is caught by `_config_names_the_pin`'s own
         `except Exception: return False`, so `_live_login_identity` reads
@@ -18601,8 +18601,8 @@ class TestConfigNamesThePinNeverAsksWiringWhenTheRecordAnswers:
         exit -- the SAME raw, possibly-forged config identity the
         `except Exception: return identity` arm two lines above would also
         have answered. Measured directly (a throwaway script, HOME
-        isolated) on 835d30c2: `_live_login_identity()` returned the wired
-        config's identity unchanged. Reported to the lead rather than
+        isolated): `_live_login_identity()` returns the wired
+        config's identity unchanged. It is not
         patched here: closing it needs `_config_names_the_pin` to tell
         "definitely not spliced" apart from "could not tell", which is a
         third return value, not a few lines.
@@ -18621,8 +18621,8 @@ class TestConfigNamesThePinNeverAsksWiringWhenTheRecordAnswers:
 
         monkeypatch.setattr(_pin, "_wiring_present", _boom)
         assert s._live_login_identity() == self.PIN, (
-            "if this ever answers None or something else, the finding "
-            "below is stale -- update the docstring rather than deleting "
+            "if this ever answers None or something else, the known gap "
+            "above is closed -- update the docstring rather than deleting "
             "the test"
         )
 
@@ -19030,11 +19030,11 @@ class TestThePolicyFetchIsBudgeted:
     default is the whole delay a user waits through for a cache refresh that
     fails open anyway.
 
-    THIS TEST EXISTS BECAUSE ITS ABSENCE WAS MEASURED. A reviewer reverted the
-    budget with `fetch_policy_limits.__defaults__ = (10.0,)` and the suite came
-    back byte-identical -- 2389 passed, 4 skipped. Both policy tests replace
+    THIS TEST PINS THE BUDGET ITSELF. Revert the
+    budget with `fetch_policy_limits.__defaults__ = (10.0,)` and the rest of the
+    suite comes back identical: both policy tests replace
     this seam with a no-arg lambda, so by construction neither can observe a
-    timeout. The constant was a comment with no witness.
+    timeout. Without this test, the constant is a comment with no witness.
     """
 
     @staticmethod

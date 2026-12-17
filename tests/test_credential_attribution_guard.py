@@ -1,11 +1,11 @@
 """The write-time attribution guard: no write may replace a populated slot's
 stored backup with a different account's bytes.
 
-Incident (2026-09-07): an unverified switch-time claim (an identity file's
-account number, never itself confirmed against the roster) let account N's
-live credential get written under slot M's key. The pin later consumed slot
-N's grant while it believed it held slot M's, the server killed that
-generation, and the account read as needing a fresh login inside its
+Without it, an unverified switch-time claim (an identity file's
+account number, never itself confirmed against the roster) could let account N's
+live credential get written under slot M's key. The pin would then consume slot
+N's grant while believing it held slot M's, the server would kill that
+generation, and the account would read as needing a fresh login inside its
 documented 30-day grace window.
 
 The check itself is ``CredentialStore._check_attribution``, shared by the
@@ -13,9 +13,9 @@ main chokepoint (``CredentialStore._write_account_credentials``, reached by
 every caller directly or via the switcher's own ``_write_account_credentials``
 wrapper) and by the two backend-only forwarders the switcher exposes for the
 macOS-keyring-to-security migration's Keychain-only write
-(``switcher.py``'s ``_kc_write_backup``/``_write_backup_enc``, PR 210 round 5
-— these used to be a straight, unguarded pass-through to the store's raw
-backend writers, which is exactly how ``migrations.py`` reached the Keychain
+(``switcher.py``'s ``_kc_write_backup``/``_write_backup_enc``: as a
+straight, unguarded pass-through to the store's raw
+backend writers, these would let ``migrations.py`` reach the Keychain
 unattributed). Either path refuses to replace a *populated* slot's stored
 backup with a different OAuth lineage (a differing
 ``oauth.credential_fingerprint``, or a backup that could not be read at all —
@@ -41,9 +41,9 @@ without review:
   ``src/claude_swap`` (not three named files — a hand-named list is blind to
   a caller in a module nobody named) for every call into the write
   chokepoint and asserts the derived (file, enclosing function) roster
-  matches exactly what this round reviewed — a new call site (or a second
+  matches exactly the reviewed one: a new call site (or a second
   call added to an existing one, in ANY module) changes the count and fails
-  the test, forcing the same review this round gave the other twenty.
+  the test, forcing the same review every listed site had.
 """
 
 from __future__ import annotations
@@ -355,9 +355,9 @@ class TestBackendWritersHaveExactlyOneCaller:
 
     Scanned over EVERY module under ``src/claude_swap`` — a single-file scan
     (``credentials.py`` alone) is blind to a caller anywhere else in the
-    package, which is exactly how ``migrations.py`` and ``switcher.py``'s own
-    ``_kc_write_backup``/``_write_backup_enc`` forwarders reached the backend
-    writers unguarded (PR 210 round 5).
+    package, which is where ``migrations.py`` and ``switcher.py``'s own
+    ``_kc_write_backup``/``_write_backup_enc`` forwarders reach the backend
+    writers.
 
     What this derivation still cannot see, named rather than left implicit:
 
@@ -428,7 +428,7 @@ class TestBackendWritersHaveExactlyOneCaller:
         )
 
 
-# Reviewed 2026-09-08 (PR 210 round 4): every call into the write chokepoint,
+# Reviewed: every call into the write chokepoint,
 # from any module, with its enclosing function. Excludes the chokepoint's own
 # two wrapper bodies (switcher.py's `_write_account_credentials` and
 # `write_account_credentials`, which only forward into the store/private
@@ -447,7 +447,7 @@ EXPECTED_WRITE_SITE_ROSTER: dict[tuple[str, str], int] = {
     ("switcher.py", "_resync_rotated_backup"): 1,
     ("switcher.py", "_perform_switch_locked"): 1,
     ("switcher.py", "_rescue_foreign_successor"): 1,
-    # Reviewed 2026-11-29 (upstream `cswap login`): both writes follow
+    # Reviewed (upstream `cswap login`): both writes follow
     # `_reject_foreign_credential_capture` on the sign-in's own credential,
     # attributed=True like `add_account`'s.
     ("switcher.py", "_store_sign_in"): 2,
@@ -458,7 +458,7 @@ EXPECTED_WRITE_SITE_ROSTER: dict[tuple[str, str], int] = {
 # independent writers, so they are excluded from the roster above.
 _WRAPPER_BODIES = {"_write_account_credentials", "write_account_credentials"}
 
-# Reviewed 2026-09-08 (the #210 x #286 rebuild): PR 286 adds ONE new call into the
+# Reviewed: PR 286 adds ONE new call into the
 # write chokepoint, in a module #210 does not touch, so it cannot go in
 # EXPECTED_WRITE_SITE_ROSTER above — that roster must match exactly on THIS branch,
 # where the site does not exist. Reviewed here so the review happens ONCE, in the PR
@@ -473,7 +473,7 @@ _WRAPPER_BODIES = {"_write_account_credentials", "write_account_credentials"}
 #
 #   switcher.py::_register_login_as_new_slot/_adopt_login_into_owner/
 #   _adopt_stashed_login_for_slot/_adopt_into_dead_slot — PR 199's bare-login-heals-
-#   its-slot engine tick, in functions this round never saw. Each writes only after
+#   its-slot engine tick, in functions of its own. Each writes only after
 #   independently matching the live login's identity against the roster (the
 #   `attributed=True` comment at each call site names which read established it) —
 #   admitted with attributed=True.
@@ -485,7 +485,7 @@ CROSS_PR_WRITE_SITES: dict[tuple[str, str], int] = {
     ("switcher.py", "_adopt_into_dead_slot"): 1,
 }
 
-# A SECOND call PR 199 added inside a function this round DID review
+# A SECOND call PR 199 adds inside a function the roster above DOES list
 # (_fetch_active_usage, reviewed at count 2 above): the retry six lines below its
 # sibling write, both already carrying attributed=True (see switcher.py). Keyed
 # separately from CROSS_PR_WRITE_SITES, which is asserted disjoint from the

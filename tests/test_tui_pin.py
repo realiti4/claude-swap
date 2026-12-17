@@ -2,7 +2,7 @@
 
 SEPARATE FROM test_tui.py ON PURPOSE. Both this branch and the autoswitch work
 grow that file at the tail, and appending a class to the same end of the same
-file conflicted twice in two rounds — content that never overlapped, only
+file conflicts even where the content never overlaps, only the
 position. A file per feature drops that collision surface to zero, and neither
 branch has to know what the other appended.
 

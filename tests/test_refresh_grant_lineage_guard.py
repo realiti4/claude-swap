@@ -1,7 +1,7 @@
 """The POST-time bytes guard: no site may consume (POST) a refresh grant
 whose bytes are not the slot's own.
 
-Incident context (2026-09-07 owner order): a refresh grant is single-use at
+Context: a refresh grant is single-use at
 the server — if any site POSTs slot X's grant bytes while believing it acts
 for slot Y, the server burns X's grant and account X needs a fresh login
 inside its 30-day window. ``oauth.try_refresh_oauth_credentials`` is the
@@ -19,8 +19,8 @@ rather than naming it, per the project's own lesson that a hand-named list
 goes blind the day a new caller is added without review: it walks EVERY
 module under ``src/claude_swap`` for every call to
 ``try_refresh_oauth_credentials`` and asserts the derived (file, enclosing
-function, whether it passes ``condemned=``) roster matches exactly what this
-round reviewed. A new call site — guarded or not — changes the roster and
+function, whether it passes ``condemned=``) roster matches exactly the
+reviewed one. A new call site, guarded or not, changes the roster and
 fails the test.
 """
 
@@ -88,7 +88,7 @@ def _post_call_sites(path: Path) -> list[tuple[str | None, int, bool]]:
     return visitor.hits
 
 
-# Reviewed 2026-09-08: every call into the POST chokepoint, derived from the
+# Reviewed: every call into the POST chokepoint, derived from the
 # AST, with whether it passes `condemned=`.
 #
 #   oauth.py::refresh_oauth_credentials — the thin `.credentials`-only
@@ -147,7 +147,7 @@ class TestPostCallSitesAreReviewed:
         }
         assert derived_roster == EXPECTED_POST_SITE_ROSTER, (
             "the derived refresh-grant POST-site roster no longer matches "
-            "what this round reviewed — a call site was added, removed, or "
+            "the reviewed one: a call site was added, removed, or "
             "its condemned= guard was added/dropped; review the new shape "
             "and update EXPECTED_POST_SITE_ROSTER above (an entry on "
             "neither side is unreviewed)"

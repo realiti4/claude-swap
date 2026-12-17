@@ -221,7 +221,7 @@ def _corroborating_daemon_port(_switcher, timeout: float = 1.0):
     did); only the BREADTH of the spare moved, between the recorded port
     and the whole machine. The real fix is stamp-vs-stamp (the daemon's own
     recorded process start time against a fresh read of it, not
-    wall-clock-derived), carried as a project finding rather than built
+    wall-clock-derived), which is not built
     here.
     """
     try:
@@ -1864,8 +1864,8 @@ def clear_pin(switcher, everywhere: bool = False) -> tuple[bool, str]:
         # record-live + wiring-gone: the next `--clear` re-triggers this same
         # fallback and the record drops once `survivors` reads empty (below).
         # Dropping the record here instead risks record-gone + wiring-live,
-        # which nothing here re-converges automatically -- the state measured
-        # 2026-09-19, that stood for 21 hours. So the record moves
+        # which nothing here re-converges automatically, so that state can
+        # stand for hours. So the record moves
         # below, after `clear_wiring` returns and the env keys are confirmed
         # gone, not here.
         _unsplice = True
@@ -1898,8 +1898,8 @@ def clear_pin(switcher, everywhere: bool = False) -> tuple[bool, str]:
     # `clear_wiring` returning is not the wiring being gone: a contended lock
     # returns False having removed nothing, and dropping the record there
     # recreates the exact defect this order exists to prevent -- a process
-    # killed right after would leave record-gone + wiring-live, the state
-    # measured 2026-09-19, that stood for 21 hours. `env_keys_survive`
+    # killed right after would leave record-gone + wiring-live, a state
+    # nothing re-converges and that can stand for hours. `env_keys_survive`
     # re-reads each config fresh, so `not survivors` is a sound "the wiring is
     # actually gone" measurement, not an inference from a return value.
     if _unsplice and not survivors:

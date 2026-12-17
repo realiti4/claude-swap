@@ -5584,9 +5584,9 @@ class ClaudeAccountSwitcher:
         # The server knows whose the credential is, and the profile the token
         # resolves to carries the email, the org and the uuid the roster keys
         # on -- the same uuid `_reject_foreign_credential_capture` checks the
-        # token against below. Measured 2026-09-02 on both Macs: a /login as
-        # slot 2 under the pin, `cswap add` refused as "does not belong to
-        # <pin>", and the login reached its slot only through a failover.
+        # token against below. Without this, after a /login as another slot
+        # under the pin, `cswap add` refuses as "does not belong to
+        # <pin>", and the login reaches its slot only through a failover.
         if self._config_names_the_pin(current_email, current_org_uuid):
             self._refuse_degraded_capture()
             resolved = self._login_identity_from_the_oracle()
@@ -9979,10 +9979,10 @@ class ClaudeAccountSwitcher:
           or was only *partially* established: a response missing email or
           organization matching nothing is indistinguishable from schema
           drift. Routed like ``"foreign"``/``"alien"``: preserved in a
-          safety stash, never written into any slot. No longer fail-open
-          (an incident on 2026-09-07 traced a wrong active slot resolving
-          to slot 1 while the live bytes were slot 6's; the old pre-fix
-          backup here wrote slot 6's refresh token into slot 1's backup) —
+          safety stash, never written into any slot. Not fail-open
+          (a wrong active slot can resolve to slot 1 while the live bytes
+          are slot 6's, and an unverified backup here would write
+          slot 6's refresh token into slot 1's backup):
           the identity oracle is advisory only in the sense that its
           failure never widens what gets written, only narrows it.
           Returned only when no other slot's stored backup holds the
@@ -10141,11 +10141,11 @@ class ClaudeAccountSwitcher:
         token ``expiresAt`` is later than the backup's (the newer
         generation, the way the codebase already orders generations), and no
         OTHER slot's backup stamp sits within that same jitter of the live
-        value. Guards the 2026-09-22 defect: a 401 on the ownership probe
-        (body never read) left the profile oracle silent on a genuine
-        same-lineage rotation, so the fail-narrow "unresolved" path stashed
-        the slot's own next generation as unadoptable while the backup kept
-        the generation the rotation had already consumed — invalid_grant on
+        value. Guards against this: a 401 on the ownership probe
+        (body never read) leaves the profile oracle silent on a genuine
+        same-lineage rotation, so the fail-narrow "unresolved" path would stash
+        the slot's own next generation as unadoptable while the backup keeps
+        the generation the rotation has already consumed: invalid_grant on
         the next refresh. Works from the bytes alone; no probe body is read
         here.
         """
@@ -10679,11 +10679,11 @@ class ClaudeAccountSwitcher:
                 candidate_slot = self._find_account_slot(
                     data, current_email, current_org_uuid
                 )
-                # AN IDENTITY FILE CLAIM IS NOT A VERIFICATION. An incident
-                # on 2026-09-07 traced a re-login-forcing credential wipe to
-                # exactly this line: the config's oauthAccount named slot 1
-                # while the roster's real active slot (6) still held the
-                # live credential, and this override took slot 1's word for
+                # AN IDENTITY FILE CLAIM IS NOT A VERIFICATION. Trusted
+                # alone here, it can force a re-login by wiping a credential:
+                # the config's oauthAccount can name slot 1
+                # while the roster's real active slot (6) still holds the
+                # live credential, and this override would take slot 1's word for
                 # it uncontested. Only trust the override when either the
                 # pre-lock oracle actually resolved the live bytes' owner
                 # (`provenance["resolved"]`), or the candidate slot's own
@@ -10924,12 +10924,12 @@ class ClaudeAccountSwitcher:
                         warnings_out.append(msg)
                 elif kind == "unresolved":
                     # Ownership could not be established (offline, endpoint
-                    # failure, malformed response, non-OAuth blob). No longer
-                    # fail-open: an incident on 2026-09-07 traced a wrong
-                    # active slot resolving to slot 1 while the live bytes
-                    # were slot 6's; the old pre-fix backup here wrote slot
+                    # failure, malformed response, non-OAuth blob). Not
+                    # fail-open: a wrong active slot can resolve
+                    # to slot 1 while the live bytes
+                    # are slot 6's, so a backup here would write slot
                     # 6's refresh token into slot 1's backup, and the pin
-                    # later consumed slot 6's grant under slot 1, forcing a
+                    # would later consume slot 6's grant under slot 1, forcing a
                     # re-login. Same as the sibling foreign/alien arms:
                     # never into a slot, always preserved.
                     #
