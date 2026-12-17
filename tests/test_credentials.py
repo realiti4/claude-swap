@@ -769,8 +769,8 @@ class TestTheTwoLiveStoresCanDisagreeAndTheFRESHERWins:
         Keychain         refreshTokenExpiresAt earlier  (weeks older)
         what cswap read  the Keychain
 
-    The read took the Keychain and stopped, so the login was never seen — and
-    cswap then wrote what it had read back over both stores, destroying it.
+    A read that takes the Keychain and stops never sees the login, and
+    writing its result back over both stores destroys it.
     The plaintext file is not merely a fallback for an EMPTY Keychain; either
     side can be the newer one, because a Keychain write that fails once sends
     Claude Code to the file while later Keychain READS keep succeeding with the

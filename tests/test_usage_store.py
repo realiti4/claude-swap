@@ -2024,10 +2024,10 @@ class TestHeaderReading:
         # replan's own `now + POST_SWITCH_REPLAN_DEFER_S` deadline, so a
         # header reading landing inside the window moves `nextPollAt` past
         # that deadline instead of leaving it unmoved. Characterization only.
-        # This row's own state is correct either way: the misread lay in
-        # autoswitch.py's own predicate reading this
-        # shape as a stuck defer, not this store method, so this need not
-        # (and does not) read differently with or without that predicate.
+        # This row's state is correct: whether autoswitch.py reads this
+        # shape as a stuck defer is that module's predicate's question,
+        # not this store method's, so this test reads the same whatever
+        # that predicate does.
         store.record({"1": FetchRecord(usage=USAGE)}, IDENT)  # lastAttemptAt = t0
         clock.advance(300.0)  # stale enough to replan, recent enough to matter
         deferred = clock.now + POST_SWITCH_REPLAN_DEFER_S

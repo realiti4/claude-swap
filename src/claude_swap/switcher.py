@@ -3343,10 +3343,10 @@ class ClaudeAccountSwitcher:
                     # A JSON scalar body (torn write mid-login) parses clean
                     # but is not a dict, and `.get("claudeAiOauth")` inside
                     # extract_oauth_data then raises AttributeError instead
-                    # of returning None -- unreached before this hoist (the
-                    # elif below only called this on a NOT-stale, NOT-drifted
-                    # profile), so hoisting it above both branches must not
-                    # newly crash a stale/drifted one. Same defensive shape
+                    # of returning None -- this call sits above both branches
+                    # below, so it runs for every profile and must not
+                    # crash on a stale or drifted one.
+                    # Same defensive shape
                     # as `_session_profile_ahead`'s own extraction: an
                     # unreadable shape is "unknown", not a raise.
                     try:
@@ -3755,7 +3755,7 @@ class ClaudeAccountSwitcher:
             # before taking the slot lock, and retire it the instant a real
             # write (the normal persist below, or a branch's own reasoned
             # `stash_successor`) confirms the successor is durable
-            # elsewhere. This write is now INSIDE the outer try: an
+            # elsewhere. This write is INSIDE the outer try: an
             # interrupt during the placeholder write itself is caught by
             # the `except BaseException` arm below, which retries the
             # stash. The remaining unrecoverable window is that retry
@@ -3865,7 +3865,7 @@ class ClaudeAccountSwitcher:
             except Exception:
                 if early_entry_id is not None:
                     # The reasoned stash write failed, but the placeholder
-                    # written before the slot lock (now inside this same
+                    # written before the slot lock (inside this same
                     # try — see the kill-window comment above) already
                     # landed on disk with these exact bytes and
                     # `consumed_fp`: the successor is NOT lost, only the
@@ -9564,9 +9564,9 @@ class ClaudeAccountSwitcher:
         only a credential dated later than its own. The rest is refused
         because a live slot's own refresh token must not be overwritten --
         for equal or undated dates which login is newer is simply unknown,
-        and unknown is not a licence. But nothing looked again, so a slot
-        that died hours later never reached the login already sitting on disk
-        and asked for a re-login it did not need. Measured: the login was
+        and unknown is not a licence. Without a second look, a slot
+        that dies hours later never reaches the login already sitting on disk
+        and asks for a re-login it does not need. Measured: the login was
         stashed five minutes after the slot's last good fetch, and the strike
         landed most of a day later.
 

@@ -1056,8 +1056,8 @@ class TestDecisionTable:
         the bar should have excluded is reachable the moment the peer ahead of
         it cannot be freshened -- and it is at 100% on its five-hour window.
 
-        This is what a later fix subsuming an earlier one's mechanism looks
-        like from the outside: a green suite and a guard nothing kills.
+        With only the sibling, the suite stays green with the bar deleted:
+        a guard nothing kills.
         """
         h = EngineHarness(temp_home, threshold=90.0, hysteresis_pct=5.0)
         h.seed(1, "a@example.com")
@@ -11913,14 +11913,14 @@ class TestStoppedEngineDoesNotAct:
     ):
         """Exit 0 = SWITCHED for a switch that never happened.
 
-        The freshen loop's `_stop` gate sits BEFORE `_freshen_target` and
-        nothing re-checks between the freshen returning and `_perform`. So a
+        The freshen loop's `_stop` gate sits BEFORE `_freshen_target`. With no
+        second check between the freshen returning and `_perform`, a
         `stop()` landing inside the refresh POST — the widest window in the
         loop — finds `_perform`'s first statement `if self.dry_run:`, which
-        `stop()` has just flipped True. The engine emits a `dryRun: true`
-        SwitchEvent and returns SWITCHED.
+        `stop()` has just flipped True. The engine would emit a `dryRun: true`
+        SwitchEvent and return SWITCHED.
 
-        Measured before the fix:
+        The result without that check:
 
             outcome=SWITCHED exit_code=0 active=1 events=['PollEvent']
 
@@ -12492,7 +12492,7 @@ class TestStoppedEngineDoesNotAct:
 
         Driven with a PASS-THROUGH spy on `usage_entries_by_account`, not a
         stub: `tick_with_usage` patches that method out entirely, which is
-        why the sibling test at :1008 could not see this class of defect
+        why the sibling test at :1008 cannot see this class of defect
         either.
         """
         _seed_healed_strike(harness, "2", "b@example.com")
@@ -13070,8 +13070,8 @@ class TestDisabledActiveGateCollectorAndTrigger:
 
         def spying(*args, **kwargs):
             # Record what the tick ASKED to refresh, then answer with the canned
-            # rows. A first version wrapped the real collector, which has no
-            # network here — it failed BLOCKED on "fetch failed", i.e. for the
+            # rows. Wrapping the real collector does not work: it has no
+            # network here, so it fails BLOCKED on "fetch failed", i.e. for the
             # wrong reason entirely.
             fetch_sets.append(set(kwargs.get("fetch") or ()))
             return entries
@@ -14065,7 +14065,7 @@ class TestActiveUnknownIsNotReportedAsAnExhaustedFleet:
         )
 
     def test_hold_arms_the_same_wait_as_all_exhausted(self, harness):
-        """[I]: the hold must be armed AT the all-exhausted emit point, after
+        """The hold must be armed AT the all-exhausted emit point, after
         `_blocked_wait_long`/`_sleep_until_ts` are set -- so a hold tick sleeps
         exactly as long as the all-exhausted tick it replaces, instead of
         dropping to the ordinary ~60s cadence (`_next_delay`, autoswitch.py).
@@ -14816,9 +14816,9 @@ class TestOverloadedTrigger:
         `already-consuming-soonest`), not the stall the release exists for
         -- an unscoped release lands straight back on the account still
         inside its 900s backoff, burning a refresh generation on a move
-        that never had to happen. Only `consume-first` was exercised
-        before this test was parametrized, so a mutation dropping
-        `proactive` from the tuple survived the suite.
+        that never had to happen. Both cases are needed: with
+        `consume-first` alone, a mutation dropping
+        `proactive` from the tuple survives the suite.
         """
         harness.switcher.set_account_disabled("3", True)
         trace = self._arm(harness, tmp_path, monkeypatch)

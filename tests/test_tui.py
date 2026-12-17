@@ -909,9 +909,9 @@ class TestMiniAccountText:
         auto view, on the dashboard's mini line.
 
         An extra-usage (pay-as-you-go) account has neither a 5h nor a 7d
-        window — only `spend` — so this loop found nothing and fell through to
-        "usage unknown", while `usage_rows` IN THIS FILE rendered `$$ 51%
-        $10.29 / $50.00` for the same `last_good` in the same second. One
+        window, only `spend`, so a loop over the windows alone falls through to
+        "usage unknown" while `usage_rows` IN THIS FILE renders `$$ 51%
+        $10.29 / $50.00` for the same `last_good`. One
         account must not read two ways on two screens.
 
         Also covers staleness: every other pct in this file dims once the

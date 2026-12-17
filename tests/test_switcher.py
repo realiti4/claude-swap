@@ -797,7 +797,7 @@ class TestActiveSlotFromLogin:
         account: the ids are proven not the login's, so the backup is stored
         and the live store left without them and the login is read as that
         account's, never slot 1's. Ids the server agrees with stay. An owner's
-        backup that already carries them (registered before this) is left as
+        backup that already carries them is left as
         it is, since a rewrite shifts its `.prev`; no live write installs them."""
         live = self._login("rt-new", "uuid-1")
         s = self._switcher(
@@ -6484,9 +6484,9 @@ class TestActiveAccountRefresh:
         strike lands on a live account.
 
         Driven at `consume_backup_grant` directly. Reaching it through
-        `_fetch_active_usage` is what made the sibling test above miss —
+        `_fetch_active_usage` is what makes the sibling test above miss:
         an earlier credential-lock gate defers first, so the consume branch
-        was never entered at all (instrumented: 0 hits).
+        is never entered at all (instrumented: 0 hits).
         """
         from claude_swap.locking import FileLock
 
@@ -10836,8 +10836,8 @@ class TestSwitchSkipsBrokenSlots:
 
         A slot quarantined as refresh-token-dead keeps that verdict while its
         BACKUP holds the condemned generation. `/login` does not touch the
-        backup, so the strike survived a real re-login and the TUI kept saying
-        "re-login needed" — until the user switched away and back, which
+        backup, so a slot read from there keeps the strike through a re-login,
+        saying "re-login needed" until the user switches away and back, which
         copies live into the backup.
 
         The same defect as the test above: the slot is not recognised as
@@ -11909,8 +11909,8 @@ class TestSwitchTargetLivenessGuard:
     def test_control_live_target_activates_and_reports_validated(
         self, temp_home: Path
     ):
-        """A live probe (200) activates exactly as it did before this guard
-        existed, plus the new advisory ``validated`` key."""
+        """A live probe (200) activates the target, and the result carries
+        the advisory ``validated`` key."""
         s = self._setup(temp_home)
         self._seed(s, 1, "a@example.com")
         self._seed(s, 2, "b@example.com")
@@ -21969,7 +21969,7 @@ class TestGateUltraReviewFixes:
         self, temp_home: Path, sample_sequence_data: dict, monkeypatch
     ):
         """The placeholder write (`consume-gate-post-window`) taken right
-        after the POST, before the slot lock, is now INSIDE the outer try —
+        after the POST, before the slot lock, is INSIDE the outer try:
         a KeyboardInterrupt racing that write itself must be caught by the
         `except BaseException` arm below it and stashed via the reasoned
         `stash_successor` call, not escape uncaught (which would lose the
@@ -25586,9 +25586,9 @@ class TestALoginLandsInItsOwnSlot:
         self, temp_home: Path, mock_claude_config: Path,
         sample_sequence_data: dict, monkeypatch
     ):
-        """THE REGRESSION THE FIRST SLICE CAUSED. An ordinary switch leaves a
+        """An ordinary switch leaves a
         transient identity mismatch behind, and adopting on that alone
-        overwrote a rotated refresh token the switch had just persisted —
+        overwrites a rotated refresh token the switch has just persisted.
         `test_switch_persists_rotated_refresh_token_to_backup` went red.
 
         The measured incident is narrower than "the identity differs": the
@@ -25665,9 +25665,9 @@ class TestALoginLandsInItsOwnSlot:
         reach. Slot 1 HOLDS a credential and the collector has condemned it
         on invalid_grant; the owner's fresh login must replace it.
 
-        This is also the control on the deadness probe: the first slice
-        passed with an EMPTY slot, so `_slot_credential_is_dead` was never
-        consulted and could return False forever without a test noticing."""
+        This is also the control on the deadness probe: with an EMPTY slot
+        `_slot_credential_is_dead` is never consulted, so it could return
+        False forever without that case noticing."""
         accs = sample_sequence_data["accounts"]
         accs["2"].update(email="b@example.com", uuid="u-2",
                          organizationUuid="o-2")

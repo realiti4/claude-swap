@@ -156,8 +156,8 @@ def test_post_fetch_call_site_passes_the_flag():
 
     Read from the source rather than driven through a fleet: reaching the
     post-fetch branch for real needs a granted claim plus a re-striking
-    fetch, and every hand-built fleet for it so far failed to claim the slot
-    and reported a pass without ever entering the branch. What must hold is
+    fetch, and a hand-built fleet that fails to claim the slot
+    reports a pass without ever entering the branch. What must hold is
     structural — the argument is present at BOTH call sites — so that is
     what is asserted, with the count as its own control.
     """

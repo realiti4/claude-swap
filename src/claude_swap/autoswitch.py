@@ -436,9 +436,9 @@ def _overload_bar_releases(trigger: str) -> bool:
 
     ONE predicate for every such release arm -- `_rank`'s OAuth bar and the
     api-key last-resort fallback in `_tick_inner` both call this rather than
-    each spelling the trigger tuple inline, which is how the api-key arm
-    shipped unscoped: the invariant lived at the call
-    site, so the second site never inherited the fix made to the first.
+    each spelling the trigger tuple inline: spelled there, the rule lives
+    at one call site, and another arm can be left unscoped because it
+    never inherits a change made at the first.
     """
     return trigger not in ("proactive", "consume-first", "priority", "overloaded")
 
@@ -1442,7 +1442,7 @@ class AutoSwitchEngine:
                 # THE COMPOSITE, because an address alone is not an account:
                 # the personal/org pattern puts one address in two slots, and
                 # a carry that matches on the address moves the bar onto the
-                # sibling. Absent on a record written before this.
+                # sibling. A persisted record may not carry this key.
                 "organizationUuid": row.get("organizationUuid") or "",
                 "reason": reason,
                 "at": _now_iso(),
@@ -3032,7 +3032,7 @@ class AutoSwitchEngine:
                 # `_freshen_target` POSTs the consume-gate refresh, the one
                 # mutation here that can outlast a stop landing INSIDE it. The
                 # gate above re-fires only on the NEXT iteration, which the
-                # last candidate does not have — it fell through to the
+                # last candidate does not have, so it would fall through to the
                 # diagnosis block (reporting ERROR "(network?)" for a plain
                 # stop) and to `_quarantine`. Both are reached only past this
                 # point, so one check before any status branch closes them.
@@ -3741,7 +3741,7 @@ class AutoSwitchEngine:
         Either nothing was viable, or the escape ranked on recovery and every
         peer comes back later than the account we are on — a decision to WAIT,
         with an end the engine can name. Reported as the same generic block,
-        the second kept the ordinary cadence through a window it had already
+        the second would keep the ordinary cadence through a window already
         measured.
         """
         if thresholds is None:
