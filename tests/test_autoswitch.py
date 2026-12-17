@@ -2639,24 +2639,24 @@ class TestAdaptiveScheduler:
         `RETRY_AFTER_MARGIN_S` happens to be configured to — is the interval
         a 429 wait must clear.
 
-        ROUND-7 FINDING: the previous form of this assertion compared
-        `waited` (which the code under test computed AS `3600 +
+        Why the bound is a literal: an assertion that compared
+        `waited` (which the code under test computes AS `3600 +
         RETRY_AFTER_MARGIN_S`) against an upper bound of `3600.0 +
         RETRY_AFTER_MARGIN_S` — the SAME margin constant on both sides. So
-        the upper edge of the band always equalled the wait itself, and
+        the upper edge of the band would always equal the wait itself, and
         `x < x` is false for any margin, including 0 and 450 — the assertion
         could not fail regardless of what the margin was set to. Mutation-
         confirmed: `RETRY_AFTER_MARGIN_S = 0.0` and `= 450.0` both still
         passed, and neutralising `oauth.relevant_windows` to always return
         `[]` (removing the scoped-window mechanism entirely) also still
-        passed. Fixed here by comparing against `MEASURED_BAND_S`, a literal
+        passed. Hence the comparison against `MEASURED_BAND_S`, a literal
         that does not consume `RETRY_AFTER_MARGIN_S`.
 
         The `for scoped in (3700, 4000, 4400)` loop that used to wrap this
         assertion is deleted: `_failure_backoff_s` takes no window argument,
         and the ONLY mechanism that ever made a scoped reset change the
         computed wait — a trust-based clip against a soon-resetting window
-        — was removed in an earlier round (see `usage_store.py`'s "NO TRUST
+        — was removed (see `usage_store.py`'s "NO TRUST
         TRIM AGAINST THE SERVER'S DEADLINE"). All three scoped values
         therefore drove byte-identical `waited`; the loop exercised nothing
         that differed between iterations. A single scoped window is kept
@@ -2691,8 +2691,8 @@ class TestAdaptiveScheduler:
     def test_a_re_block_chain_does_not_shorten_its_own_waits(self, temp_home):
         """Every block waits deadline + margin, however deep into the chain.
 
-        A previous round rewrote this to `max(min(4500, trust_left), floor)`,
-        on the reasoning that the row's own trust shrinks as the chain runs and
+        Clipping it to `max(min(4500, trust_left), floor)` is wrong,
+        even on the reasoning that the row's own trust shrinks as the chain runs and
         a wait past it buys no data. The shrinking is real; acting on it is
         what was wrong. The stored trust is not a second deadline the wait must
         respect — see
@@ -2963,7 +2963,7 @@ class TestAdaptiveScheduler:
     def test_expired_active_enters_idle_hold_even_during_backoff(
         self, temp_home, monkeypatch
     ):
-        """Finding-2 regression: the owned+expired sentinel must not be hidden
+        """Regression: the owned+expired sentinel must not be hidden
         by the active row's failure backoff (e.g. a Retry-After window), or
         the engine would count unhealthy ticks toward a spurious failover."""
         from claude_swap.usage_store import FetchRecord
@@ -10575,7 +10575,7 @@ class TestAllAboveHeadroomDoesNotFlap:
 
         A trace of the exact moves used to sit here. It has been re-taken three
         times and come back different every time — the walk depends on the
-        release, and the release has changed in every round that quoted it. The
+        release, and the release changed between every two traces. The
         assertion is on SETTLING for the same reason.
 
         So this asserts a BOUND, not zero returns. Zero was a property of the
@@ -12175,7 +12175,7 @@ class TestAllAboveHeadroomDoesNotFlap:
             DMG-b active reset in the PAST, peer back in ~50min-> SWITCHED
 
         POS/NEG must already pass unfixed -- they pin the guard's intended
-        behaviour (both controls invariant, per the review's damage table).
+        behaviour (both controls invariant, across the damage table).
         DMG-a/DMG-b fail against 5c69ad2 because `isfinite` reads the
         active's `inf` as "unknown" and holds even though the peer is
         inside the horizon.
@@ -13044,14 +13044,14 @@ class TestLiveLock:
     ):
         """Demoting silently is worse than the raise it replaced.
 
-        The round-5 fix swallowed `OSError` from `acquire()` so a read-only
-        backup dir could not replace `cswap auto`'s documented 0/1/2/3 exit
-        with a traceback. It took the CONTENTION branch to do it, so a
+        Swallowing `OSError` from `acquire()`, so a read-only
+        backup dir cannot replace `cswap auto`'s documented 0/1/2/3 exit
+        with a traceback, must not take the CONTENTION branch: there a
         writable dir with an unwritable `.auto-live.lock` — a root run, a
-        tight umask — now says another engine holds the lock. There is no
+        tight umask — would say another engine holds the lock. There is no
         other engine, nothing is logged, `_retry_live_promotion` re-raises the
         same errno every tick so it never recovers, and every tick decides to
-        switch and does not. Before the fix this raised loudly.
+        switch and does not. A plain raise would at least be loud.
 
         The demotion is still right; the SENTENCE has to be about what
         happened.
@@ -14160,7 +14160,7 @@ class TestLiveLock:
         `_switch_in_flight` False.
 
         With `not own_tick` removed and the ceiling patched to 2.0s the
-        reviewer measured `stop()` blocking the full 2.00s on its own thread
+        run shows `stop()` blocking the full 2.00s on its own thread
         and then logging the unsafe-release warning. At the shipped 30s
         ceiling that is a 30s `cswap auto` SIGTERM hang followed by an unsafe
         release — the signal handler waiting on a flag only the frame it
@@ -14894,12 +14894,12 @@ class TestStoppedEngineDoesNotAct:
         )
 
     def test_the_last_candidates_stop_is_diagnosed_as_a_stop(self, harness):
-        """C-1: the loop-top gate (:1304) only re-fires on the NEXT
+        """The loop-top gate (:1304) only re-fires on the NEXT
         iteration. With exactly ONE candidate there is no next iteration —
         the loop falls out the bottom into the diagnosis block at
         :1371-1391, which has no gate of its own.
 
-        Measured before the fix, one candidate, stop landing inside
+        Measured without the gate at :1336, one candidate, stop landing inside
         `_freshen_target` with status "transient":
 
             outcome=ERROR reason=None
@@ -14937,10 +14937,10 @@ class TestStoppedEngineDoesNotAct:
         )
 
     def test_the_last_candidates_stop_writes_no_quarantine(self, harness):
-        """C-1's second harm: `_quarantine` runs on the LAST candidate's
+        """Second harm: `_quarantine` runs on the LAST candidate's
         status before the loop-top gate ever gets a chance to fire again.
 
-        Measured before the fix, one candidate, stop landing inside
+        Measured without the gate at :1336, one candidate, stop landing inside
         `_freshen_target` with status "invalid_grant":
 
             {'2': {'email': 'b@example.com', 'reason': 'invalid_grant', ...}}
@@ -14973,7 +14973,7 @@ class TestStoppedEngineDoesNotAct:
         mutation-covered by anything else in the suite -- deleting it alone
         still leaves every other test passing. Every existing stop test in
         this loop lands the stop INSIDE `_freshen_target` for the LAST
-        candidate (C-1's shape), which the OTHER gate at :1336 catches
+        candidate, which the OTHER gate at :1336 catches
         immediately -- :1304 never even gets exercised.
 
         `engine._stop.set()` directly, NOT `engine.stop()`: `stop()` sets
@@ -15364,7 +15364,7 @@ class TestStoppedEngineDoesNotAct:
         Driven with a PASS-THROUGH spy on `usage_entries_by_account`, not a
         stub: `tick_with_usage` patches that method out entirely, which is
         why the sibling test at :1008 could not see this class of defect
-        either (Minor-1 in the same review).
+        either.
         """
         _seed_healed_strike(harness, "2", "b@example.com")
         _seed_stale_quarantine(harness, "3", "c@example.com")
@@ -15742,9 +15742,9 @@ class TestDisableMessageMatchesTheNewBehaviour:
 
 
 class TestDisabledActiveReviewFindings:
-    """Three gaps a reviewer found in the first cut of `disabled-active`.
+    """Three gaps in the first cut of `disabled-active`.
 
-    Each was MEASURED by the reviewer, not inferred, and each is the kind that
+    Each was MEASURED, not inferred, and each is the kind that
     survives a green suite: the API-key gate returns before the new branch, the
     escalation collector was never told about the new trigger, and the trigger
     STRING — the whole load-bearing argument for a new name — was pinned by
@@ -15797,7 +15797,7 @@ class TestDisabledActiveReviewFindings:
         condition". `escalate` keys only on the ACTIVE row's headroom, so a
         disabled active reading comfortably below the band satisfies neither
         leg and the switch is decided on candidate data up to
-        CANDIDATE_MAX_INTERVAL_S old. Measured by the reviewer: it switched
+        CANDIDATE_MAX_INTERVAL_S old. Measured: it switched
         onto an account that was never fetched that tick.
         """
         harness.switcher.set_account_disabled("1", True)
@@ -15878,22 +15878,22 @@ class TestReEnableIsNotBarredByTheNoReturnBar:
     (active_h 7..10, a peer inside a window at most 4 points wide above the
     hysteresis line, no usable resets_at — 8 of 160 swept shapes) and the fix.
     These four shapes sit outside it and released even before that fix; they are
-    kept because a first pass measured only these and concluded the whole
-    finding was unreproducible.
+    kept because measuring only these four shapes would suggest the band
+    defect is unreproducible.
 
     The premise is real: `disabled-active` departing an unreadable active
     persists ``leftHeadroom: null, leftRecoveryAt: null, leftTrigger:
     "disabled-active"``, and `_left_account_recovered` keys
     `is_failover_snapshot` on ``left_trigger == "failover"`` — False here — so a
-    null-baseline record is read on the ordinary legs. A review swept
-    `_left_account_recovered` in isolation over 324 fleet shapes, found 84 (26%)
-    where that fork changes the answer, and reported a stranded engine.
+    null-baseline record is read on the ordinary legs. Sweeping
+    `_left_account_recovered` in isolation over 324 fleet shapes finds 84 (26%)
+    where that fork changes the answer, which looks like a stranded engine.
 
     Measured end to end through `tick()`, these shapes do not strand: the bar is
     consulted (`_left_account_recovered` runs) and returns True on each,
     including the mediocre-peer and 99%-active ones — the latter has
     ``active_h=1``, where the band is empty. Four passing shapes were never
-    evidence that the finding was wrong, only that they were the wrong four.
+    evidence that no stranding exists, only that they were the wrong four.
 
     The reason it is right that it releases: the bar stops ping-ponging back to
     an account left for a QUOTA reason. This departure was a POLICY one, and the
@@ -16621,7 +16621,7 @@ class TestTheBindingRecoveryAgreesWithWhenTheAccountIsUsable:
         takes EVERY window at or above 100. Those are the same subject only
         when the blockers carry an identical pct -- one ulp apart and the
         ranking says unknowable while the announcement names a moment, which
-        is the crossing this function has now been corrected for twice.
+        is the crossing this function must handle.
 
         Nothing is at 100 by contract: `build_usage_result` copies
         `utilization` through with no clamp, and `account_headroom` documents

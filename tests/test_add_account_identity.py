@@ -854,7 +854,7 @@ def test_sync_skips_when_secure_storage_profile_diverges_from_config_dir(
 def test_sync_never_overwrites_a_fresher_plaintext_login_with_an_older_keychain_one(
     temp_home: Path, mock_claude_config: Path, monkeypatch,
 ):
-    """MEASURED BY THE REVIEWER: ``CLAUDE_SECURESTORAGE_CONFIG_DIR=""`` (passes
+    """Measured: ``CLAUDE_SECURESTORAGE_CONFIG_DIR=""`` (passes
     the profile guard -- the default profile IS the config home), Keychain
     holds an OLDER generation (``refreshTokenExpiresAt`` 427ms earlier, well
     inside the same-lineage jitter, and an earlier ``expiresAt``), the file
@@ -1050,7 +1050,7 @@ def test_rotation_resync_syncs_the_stale_plaintext_file_to_the_active_slot(
 def test_resync_stashes_a_different_login_the_file_alone_held_before_overwriting(
     temp_home: Path, mock_claude_config: Path, monkeypatch,
 ):
-    """MEASURED BY THE REVIEWER: the resync site reaches the SAME
+    """Measured: the resync site reaches the SAME
     different-login arm of ``_sync_active_credentials_file_to_adopted_login``
     the add_account arm does -- the fingerprint pin compares the Keychain
     generation to ``creds``, never to the file, so a file holding a
