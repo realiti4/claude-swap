@@ -765,7 +765,7 @@ def fetch_oauth_profile(access_token: str) -> dict | None:
             # back to pre-fix behavior and the user sees nothing.
             _logger.warning(
                 "OAuth profile returned 401; the caller proceeds without it "
-                "(fail-open)."
+                "(pre-fix behavior)."
             )
         else:
             _logger.debug("OAuth profile fetch failed: %r", e)
