@@ -1540,8 +1540,15 @@ Examples:
         print(accent("Claude Artifact sync"))
         mark_on = accent("✓") if settings.enabled else dimmed("·")
         print(f"  auto-sync:   {mark_on} {'enabled' if settings.enabled else 'disabled — run `cswap artifact enable`'}")
-        st = art.ArtifactSyncState(root).summary()
-        print(f"  cached:      {st['count']} artifact(s) synced")
+        state = art.ArtifactSyncState(root)
+        print(f"  cached:      {state.summary()['count']} artifact(s) synced")
+        failures = state.failures()
+        if failures:
+            print(accent(f"  not shared ({len(failures)}):"))
+        for fid, entry in failures.items():
+            print(f"    {dimmed('✗')} {entry.get('title') or fid}  (account {entry.get('ownerSlot', '?')})")
+            print(f"      {art.describe_failure(entry)}")
+            print(dimmed(f"      https://claude.ai/artifact/{art.encode_artifact_slug(fid)}"))
         print(accent("  sessions (per account):"))
         accounts = art.load_artifact_accounts(root)
         if not accounts:
@@ -1600,6 +1607,8 @@ Examples:
             f"checked={rep.artifacts_checked}, accepted={rep.accepted}, "
             f"upgraded={rep.upgraded}, already_synced={rep.already_synced}"
         )
+        if rep.blocked:
+            summary += f", blocked={rep.blocked} (see `cswap artifact status`)"
         print(dimmed(f"Summary: {summary}"))
         for em in rep.expired_accounts:
             error(f"Session expired for {em} — re-register with `cswap artifact add-session`.")

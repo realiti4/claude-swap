@@ -477,3 +477,17 @@ def test_other_invite_failures_are_recorded_but_retried(tmp_path: Path):
     assert len(api.posts) == 4
     entry = art.ArtifactSyncState(tmp_path).failures()[_FRAME]
     assert art.describe_failure(entry) == "HTTP 429 invite_daily_cap"
+
+
+def test_status_lists_artifacts_that_could_not_be_shared(temp_home: Path, capsys):
+    from claude_swap import cli, paths
+
+    root = paths.get_backup_root()
+    root.mkdir(parents=True, exist_ok=True)
+    _seed_three(root)
+    art.sync_artifacts(root, owner_ref="1", requester=_FakeFrameApi(_UNSCANNABLE))
+    cli._artifact_command(["status"])
+    out = capsys.readouterr().out
+    assert "not shared (1)" in out
+    assert "Proto" in out and "cannot review index.html" in out
+    assert f"https://claude.ai/artifact/{art.encode_artifact_slug(_FRAME)}" in out
