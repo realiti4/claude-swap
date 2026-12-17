@@ -19214,7 +19214,7 @@ class TestThePrimaryIsSpentToItsWall:
 
     @staticmethod
     def _primary_active(h, partners: dict) -> dict:
-        """1 is the primary (7d 40%, resets in 1 h, inside two TTLs: the switch cost holds a warm turn
+        """1 is the primary (7d 40%, resets in 1 h, inside two TTLs: the hand-off horizon (`handoff_s`) holds a warm turn
         that is further from the hand-off); ``partners``: number -> (7d %, reset)."""
         fleet = {"1": _xw(h, 10.0, 40.0, 1 * _H), "4": _xw(h, 100.0, 100.0, 6.9 * _D)}
         fleet.update({n: _xw(h, 10.0, pct, left) for n, (pct, left) in partners.items()})

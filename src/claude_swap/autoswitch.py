@@ -3864,7 +3864,7 @@ class AutoSwitchEngine:
             # The floor prices a switch against headroom that will
             # still be there later -- false for a candidate whose 7-day
             # window resets BEFORE the active's, since its remaining room
-            # expires unspent regardless. False for THAT WINDOW
+            # expires unspent regardless. That is false for THAT WINDOW
             # ONLY. A perishing candidate is waived on its 7-day headroom
             # and no other: its 5h and pinned-model-window headroom (every
             # window but the 7d, read on the axis `floor_headroom` is on)
