@@ -8228,14 +8228,26 @@ class ClaudeAccountSwitcher:
                     warnings.append(f"Skipped Account-{target} {reason}")
                 else:
                     print(f"{accent('Skipping')} Account-{target} {console_reason}")
-                fallback = next(
-                    (str(num) for num in sequence
-                     if str(num) != target
-                     and not self._disabled_from_data(data, str(num))
-                     and self._account_is_rotation_eligible(str(num))),
-                    None,
-                )
+                fallback = None
+                for num in map(str, sequence):
+                    if num == target or self._disabled_from_data(data, num):
+                        continue
+                    if self._account_is_rotation_eligible(num):
+                        fallback = num
+                        break
+                    if self._account_is_switchable(num):
+                        self._note_lapsed_skip(num, json_output, warnings)
                 if not fallback:
+                    # An enabled slot that only needs a login comes first.
+                    if any(
+                        not self._disabled_from_data(data, str(num))
+                        and self._account_is_switchable(str(num))
+                        for num in sequence
+                    ):
+                        raise ConfigError(
+                            "No stored login in rotation is still valid. Log in "
+                            "again with: cswap login <number>"
+                        )
                     if any(
                         self._account_is_rotation_eligible(str(num))
                         for num in sequence
@@ -8243,13 +8255,6 @@ class ClaudeAccountSwitcher:
                         raise ConfigError(
                             "No accounts remain in rotation. Re-enable one with: "
                             "cswap enable <num|email>"
-                        )
-                    if any(
-                        self._account_is_switchable(str(num)) for num in sequence
-                    ):
-                        raise ConfigError(
-                            "No stored login in rotation is still valid. Log in "
-                            "again with: cswap login <number>"
                         )
                     raise ConfigError(
                         "No managed accounts have valid stored credentials/config. "

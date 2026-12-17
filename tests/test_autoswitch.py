@@ -8276,3 +8276,29 @@ class TestLapsedLoginHeldOutOfRotation:
         else:
             harness.switcher.switch()
             assert harness.active_number() == 2
+
+    def test_with_no_live_login_each_lapsed_slot_passed_is_named(
+        self, harness, temp_home, capsys
+    ):
+        self._login_ends(harness, 1, "a@example.com", -1)
+        self._login_ends(harness, 2, "b@example.com", -1)
+        (temp_home / ".claude.json").unlink()
+        harness.switcher.switch()
+        assert harness.active_number() == 3
+        out = capsys.readouterr().out
+        assert out.count("run cswap login 1") == 1
+        assert out.count("run cswap login 2") == 1
+
+    def test_with_no_live_login_an_enabled_lapsed_slot_asks_for_login(
+        self, harness, temp_home, capsys
+    ):
+        harness.switcher.set_account_disabled("1", True)
+        self._login_ends(harness, 2, "b@example.com", -1)
+        self._login_ends(harness, 3, "c@example.com", -1)
+        (temp_home / ".claude.json").unlink()
+        capsys.readouterr()
+        with pytest.raises(ConfigError, match="cswap login <number>"):
+            harness.switcher.switch()
+        out = capsys.readouterr().out
+        assert out.count("run cswap login 2") == 1
+        assert out.count("run cswap login 3") == 1
