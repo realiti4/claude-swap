@@ -67,7 +67,7 @@ def _reset_parts(
 
     ``entry``, when given, is what tells a rolled reset's "refetching" from
     its retry/backoff naming (see ``data.reset_text``) — this card's own
-    copy of the same #325 follow-up the chips carry.
+    copy of the same naming the chips carry.
     """
     reset = data.reset_text(window, now, fetched_at, entry=entry)
     if not reset:
@@ -118,7 +118,7 @@ def usage_rows(
 
     ``entry``, when given, is threaded to every ``_reset_parts`` call so a
     rolled reset names its retry/backoff wait instead of resting on
-    "refetching" (#325 follow-up) — the same object as ``fetched_at`` came
+    "refetching"; the same object as ``fetched_at`` came
     from, passed alongside it rather than in place of it.
     """
     if not isinstance(last_good, dict):

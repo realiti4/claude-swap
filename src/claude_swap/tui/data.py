@@ -132,7 +132,7 @@ def reset_text(
     actually in flight (bounded by ``CLAIM_TTL_S``); otherwise the row names
     what it is really waiting for — a retry instant from ``next_poll_at``,
     or the backoff reason and retry from ``backoff_until``/``last_error``
-    (#325 follow-up: the placeholder was found resting unqualified across
+    (an unqualified placeholder would rest across
     unchanged frames, never decaying, retrying or counting). Without
     ``entry`` there is no way to tell a live claim from a stalled one, so
     "refetching" stands as the conservative guess — every production
@@ -189,7 +189,7 @@ def _reason_word(last_error: str | None) -> str:
 def _short_wait(seconds: float) -> str:
     """Single-unit duration for a retry marker (``"45s"``, ``"12m"``), kept
     short enough that ``"retry "`` + this never exceeds REFETCHING's width
-    (10 chars, #325 follow-up) — the fixed-width chip column is PR #323's
+    (10 chars); the fixed-width chip column is PR #323's
     business, not this one's."""
     s = max(0, int(seconds))
     if s < 60:
@@ -241,7 +241,7 @@ def chip_label(label: str, reset: str | None, pct: float | None = None) -> str:
 
     A known countdown renders in one fixed-width shape, zero-padded, so the
     ``:`` before the pct lands on the same column across rows whose raw
-    countdowns differ in width (owner, 2026-09-15): under a day AND under 10
+    countdowns differ in width: under a day AND under 10
     hours, ``{h}h{mm}m`` (``resets 2h 4m`` → ``2h04m``, ``resets 2h`` →
     ``2h00m``); a day or more, OR 10-23 hours with no day component, the
     day-plus shape ``{d}d{hh}h`` (``resets 3d 4h`` → ``3d04h``, ``resets 3d``
@@ -252,7 +252,7 @@ def chip_label(label: str, reset: str | None, pct: float | None = None) -> str:
     without ever writing ``02h04m`` or ``03d04h`` — neither of which any
     caller or test expects. ``resets now``, ``refetching`` and the
     retry/backoff markers ``reset_text`` names a rolled-but-unclaimed window
-    with (``"retry 5m"``, ``"429 2m"``, #325 follow-up) all keep their own
+    with (``"retry 5m"``, ``"429 2m"``) all keep their own
     words: only a string that IS a plain duration (``\\d+[dhms]``, optionally
     two of them) gets zero-padded, so a new marker never needs adding here.
 

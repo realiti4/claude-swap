@@ -310,7 +310,7 @@ class TestFormatting:
         assert tui_data.format_duration(3600 * 26) == "1d 2h"
 
     def test_chip_label_countdown_is_zero_padded_to_a_fixed_width(self):
-        """The owner, 2026-09-15: a chip's countdown must render in one
+        """A chip's countdown must render in one
         fixed-width shape so the `:` before every window's `%` lands on
         the same column regardless of how wide the raw countdown text is
         (`2h 4m` vs `12m` vs `3d 4h`)."""
@@ -332,7 +332,7 @@ class TestFormatting:
         assert tui_data.chip_label("5h", tui_data.REFETCHING) == "5h(⟳refetching):"
         assert tui_data.chip_label("5h", None) == "5h(⟳?):"
         assert tui_data.chip_label("5h", None, pct=0.0) == "5h(⟳5h00m):"
-        # #325 follow-up: the retry/backoff markers `reset_text` can now
+        # The retry/backoff markers `reset_text` can
         # name for a rolled-but-unclaimed window (see
         # `test_reset_text_shows_refetching_only_while_a_fetch_is_claimed`
         # below) are not a plain duration shape either, so they keep their
@@ -441,7 +441,7 @@ class TestFormatting:
         (`fetched_at < resets_at <= now`) must not claim "resets now" beside
         a pct that is provably pre-reset -- PR #325.
 
-        #325 follow-up: `fetched_at < resets_at <= now` alone proves the pct
+        `fetched_at < resets_at <= now` alone proves the pct
         is stale, but it does NOT prove a fetch is under way -- that needs
         `entry` (see the three tests below). Without one, `reset_text` has
         no way to tell a live claim from a stalled one and keeps its old,
@@ -466,10 +466,10 @@ class TestFormatting:
         assert tui_data.reset_text(window, now) == "resets now"
 
     def test_reset_text_shows_refetching_only_while_a_fetch_is_claimed(self):
-        """#325 follow-up: the placeholder was measured RESTING -- three
-        frames 3s apart on an unchanged `(last_good, fetched_at)` all read
+        """An unqualified placeholder would REST: frames seconds apart on an
+        unchanged `(last_good, fetched_at)` would all read
         `refetching`, with nothing in the branch to decay, retry or count.
-        The corrected premise: "refetching" names a fetch genuinely CLAIMED
+        So "refetching" names a fetch genuinely CLAIMED
         (`entry.claimed(now)`, bounded by `CLAIM_TTL_S`), not merely "the
         reset elapsed and the served pct predates it"."""
         now = time.time()
@@ -479,8 +479,8 @@ class TestFormatting:
         # `claimed(now)` were ignored (or always read False) the retry
         # branch below would fire instead and this would read "retry 5m",
         # not "refetching" -- a bare `claim_until` with nothing else set
-        # cannot tell "claimed" apart from "no signal at all" (reviewer
-        # finding, #325 follow-up).
+        # cannot tell "claimed" apart from
+        # "no signal at all".
         claimed = UsageEntry(
             fetched_at=fetched_at, claim_until=now + 30, next_poll_at=now + 300,
         )
@@ -3135,7 +3135,7 @@ class TestUnswitchableRowsAreListed:
         for the same account -- one account reading two ways again, the
         exact defect the comment three lines above names.
 
-        #325 follow-up: "refetching" only while genuinely claimed; the same
+        "refetching" only while genuinely claimed; the same
         row with nothing in flight names its own retry instead."""
         now = time.time()
         stale_usage = UsageEntry(
@@ -3278,7 +3278,7 @@ class TestUnswitchableRowsAreListed:
         assert fable[0] == fable[1], f"Fable chip not aligned: {fable} in {lines!r}"
 
     def test_next_best_percent_columns_align_across_countdown_widths(self):
-        """The owner, 2026-09-15 (live auto-switch panel): `5h(⟳3h14m):25%`
+        """Live auto-switch panel: `5h(⟳3h14m):25%`
         vs `7d(⟳2h4m):100%` -- the countdown's own width varies (`12m`,
         `2h4m`, `3d4h`) so the `:` before a window's percentage does not
         land on the same column across rows even when the window chips
@@ -3573,7 +3573,7 @@ class TestUnswitchableRowsAreListed:
     def test_a_dead_5h_window_reads_its_own_full_countdown_not_unknown(self):
         """A 5h window with no reported reset AND no usage is not a gap to
         flag -- the whole window is what's left, so it reads that literally
-        instead of the uniform `⟳?` marker (owner-directed, PR #325 round).
+        instead of the uniform `⟳?` marker.
         The 7d window on the same account still has no reported reset
         either, and must keep reading `⟳?`: this PR does not touch 7d."""
         out = self._render(self._snap(
@@ -3620,7 +3620,7 @@ class TestUnswitchableRowsAreListed:
     def test_a_budget_only_account_names_no_reset_marker_at_all(self):
         """A monthly-budget (API-key/spend) account has no usage-window
         reset to report -- `usage unknown`/`⟳?` are both false there.
-        Owner-directed, same round: the $$ chip must read its own truth,
+        The $$ chip must read its own truth,
         not borrow the unknown-reset wording."""
         out = self._render(self._snap(
             self._acct("1", "a@x.com", switchable=True),

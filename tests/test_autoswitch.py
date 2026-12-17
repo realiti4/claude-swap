@@ -5823,7 +5823,7 @@ class TestDynamicStrategy:
         "unchanged" evidence).
 
         The active holds six points and the peer ten, so upstream's capped
-        margin (`min(2a, a + 3)` = 9, 21796361) is met and the landing rule
+        margin (`min(2a, a + 3)` = 9) is met and the landing rule
         is the only thing that differs. The live trace's 8 against 10 no
         longer moves `best`/`consume-first` at all: the escape ranks by room
         now, not by which window returns first."""
@@ -5907,7 +5907,7 @@ class TestDynamicStrategy:
         escape reaches.
 
         The active holds six points, not eight: upstream's capped margin
-        (`min(2a, a + 3)`, 21796361) is 9 here, which the peer's ten clears,
+        (`min(2a, a + 3)`) is 9 here, which the peer's ten clears,
         where against eight points (margin 11) a peer still over its line
         (at most ten) could never clear it."""
         h = EngineHarness(temp_home, strategy="dynamic")
@@ -7105,7 +7105,7 @@ class TestConsumeFirstProbesAnUnknownReset:
     ):
         """The probe is the below-the-lines case. With the active and every
         peer over their lines the room ranking owns the pick (upstream
-        21796361): an unknown reset is an ordinary candidate that sorts last on
+        order): an unknown reset is an ordinary candidate that sorts last on
         a room tie, the switch is the plain `proactive` one, and no probe
         cooldown is armed on the account it lands on."""
         h = self._harness(temp_home)
@@ -7377,9 +7377,9 @@ class TestConsumeFirstProbesAnUnknownReset:
     ):
         """When every candidate's 7d reset is known, consume-first's order
         must be exactly the base's -- proved by driving the real ENGINE over
-        real ticks (a past round's "2953 mismatches" alarm came from
-        comparing the pure rank-key function against synthetic values that
-        diverged for reasons no live usage payload could produce), with a
+        real ticks (comparing the pure rank-key function against synthetic
+        values can report thousands of mismatches that diverge
+        for reasons no live usage payload could produce), with a
         mutant that forces every key through the PROBE shape and confirms it
         MOVES the winner -- proof the assertion below can fail.
         """
@@ -7937,7 +7937,7 @@ class TestEveryAccountAboveThreshold:
         assert harness.active_number() == 2
 
     def test_the_measured_late_switch_lands_on_the_most_room(self, temp_home):
-        """2026-10-16 13:24:02, threshold 80, transcribed from the journal.
+        """A late switch at threshold 80, transcribed from the journal.
 
         Account 53 at 90% (weekly-bound) moved to account 51, whose five-hour
         window read 99% and reset first, while account 37 sat at 81%. Account
@@ -8514,7 +8514,7 @@ class TestAllAboveHeadroomDoesNotFlap:
 
     The first cut required only *strictly more* headroom, which is no margin
     at all: one point is enough to move, and the account we move to burns that
-    point back within a poll or two. Measured live on 2026-07-30, four switches
+    point back within a poll or two. Measured live, four switches
     in 35 minutes, each buying one point and each costing a credential rewrite:
 
         17:28  acct 1 (5% left) -> acct 2 (6%)

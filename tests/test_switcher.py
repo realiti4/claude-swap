@@ -20486,7 +20486,7 @@ class TestALoginLandsInItsOwnSlot:
     gets the answer, compares it to ONE slot, and when it does not match it
     logs "foreign credential under a stale config" and DISCARDS the answer.
 
-    Measured on the personal mac: the owner ran `/login` and signed in as
+    Measured on a live machine: the owner ran `/login` and signed in as
     slot 5 while slot 1 was active. A switch to slot 5 then stashed that
     credential as foreign and installed slot 5's stored one — which was dead
     — one log line later. The stash was proven to be slot 5's own credential
@@ -20735,8 +20735,8 @@ class TestALoginLandsInItsOwnSlot:
         """THE MEASURED INCIDENT: a same-lineage rotation whose re-minted
         stamp lands within the jitter window of the dead stored generation's
         must still heal the slot and clear its strike, regardless of which
-        way the jitter fell. The -427ms case is red on 9e702934 — that sign
-        read as an OLDER login and the dead slot's own cure was refused."""
+        way the jitter fell. The -427ms case matters most: read as an
+        OLDER login, that sign would refuse the dead slot's own cure."""
         accs = sample_sequence_data["accounts"]
         accs["2"].update(email="b@example.com", uuid="u-2",
                          organizationUuid="o-2")
@@ -21309,7 +21309,7 @@ class TestALoginLandsInItsOwnSlot:
         so, `_live_login_identity` falls back to the config's account the
         moment the pin splice returns the config to the pin.
 
-        Measured on both Macs 2026-09-02 06:15-06:24Z after a /login as
+        Measured on a live machine after a /login as
         slot 2 with slot 3 recorded: nine minutes of "Account-1: usage
         unknown", the old stored token struck again, and the login reached
         its slot only through the failover's stash."""
@@ -21376,7 +21376,7 @@ class TestALoginLandsInItsOwnSlot:
         """A LATER LOGIN DOES NOT WAIT FOR THE SLOT TO DIE, the rule the
         switch-time heal (`_adopt_into_dead_slot`) already applies.
 
-        Measured 2026-09-02 06:15Z on the work Mac: the /login's first pass
+        Measured on a live machine: the /login's first pass
         cleared slot 2's strike because the live credential was fresh, which
         made the slot look healthy, which made this refuse, which let the old
         stored token strike again two minutes later."""
