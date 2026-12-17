@@ -3004,9 +3004,9 @@ class TestPanelReadsABlindActiveAsTheTickDoes:
 
     @pytest.mark.parametrize("strategy", ["best", "consume-first", "dynamic"])
     def test_a_blind_active_below_its_lines_is_not_previewed(self, temp_home, strategy):
-        """Its stored 50% is a lower bound, so the tick holds `active-usage-stale`
-        while the panel, ranking on that reading, listed peers (or said "not
-        previewed (active below threshold)") for a move the tick does not make."""
+        """Its stored 50% is a lower bound, so the tick holds `active-usage-stale`.
+        A panel ranking on that reading would list peers (or say "not previewed
+        (active below threshold)") for a move the tick does not make."""
         h = self._fleet(temp_home, strategy=strategy)
         now = h.clock.now
         entries = {
@@ -3069,8 +3069,8 @@ class TestPanelReadsABlindActiveAsTheTickDoes:
             assert ordered and str(h.active_number()) == ordered[0]
 
     def test_every_trigger_the_tick_assigns_is_one_the_panel_classifies(self):
-        """The tick named `active-stale` (#620) and the panel had no case for it, so
-        every upstream merge that adds a trigger starts here: teach
+        """A trigger the tick assigns and the panel does not classify previews the wrong
+        state. An upstream merge that adds one fails here: teach
         `rank_switch_candidates`, or list it with the panel state it reads as."""
         import inspect
 
@@ -3109,7 +3109,7 @@ class TestPanelReadsABlindActiveAsTheTickDoes:
         """2 resets in 2 h with room, and was left under `active-stale`: its 87%
         is the reading nobody trusted, so the tick prices the fleet without it and
         moves to 3 (`TestAnExpiringWindowPullsTheSwitch`). Every screen lists 3
-        first; before, the panel put 2 first as the expiring window."""
+        first; pricing 2 in would put it first as the expiring window."""
         from tests.test_autoswitch import (
             TestAnExpiringWindowPullsTheSwitch,
             _left_blind_state,
@@ -4837,7 +4837,7 @@ class TestUnswitchableRowsAreListed:
         about to wall) never reaches `rank_candidates_pass` on a real tick
         -- `_tick_inner` ranks it with the separate warm/cold-tiered
         `_rank_dynamic_candidates` instead (the `dynamic-healthy` arm's own
-        `_dynamic_rank`/`_rank_dynamic_candidates` call). The panel must
+        `_rank_dynamic_candidates` call). The panel must
         call that SAME pure function, not stay silent about it: a healthy
         candidate clearing both `SPENT_HEADROOM_PCT` and `settings.
         cold_switch_cost_pct` IS knowable here, so "not previewed" must not
@@ -4864,7 +4864,7 @@ class TestUnswitchableRowsAreListed:
         )
         assert "not previewed" not in out, (
             f"the engine's own warm/cold ranking is knowable here -- "
-            f"staying silent is now the false claim: {out!r}"
+            f"staying silent is the false claim: {out!r}"
         )
         row2 = out[out.index("candidate@x.com"):]
         assert "not a candidate" not in row2, (
@@ -4916,13 +4916,13 @@ class TestUnswitchableRowsAreListed:
         must never disagree with the engine (`proactive_switch_bar_pct`,
         97 under dynamic). The proactive arm's cold-floor partition
         (floor-clearing cold first) does not apply on the
-        HEALTHY trigger: the engine only ever applies that partition
-        on the `proactive` arm (`_tick_inner`'s own `dynamic_ordered =
-        warm_ordered + cold_clears_floor`, reached only when `trigger ==
-        "proactive"`) -- on `dynamic-healthy` the order is `_rank_dynamic_
-        candidates`' own (soonest 7-day reset, warm before cold), which
-        ranks #4 (reset ~6.5h out) ahead of #2 (reset ~5.8d out) even
-        though #2 clears the cold floor and #4, cold at only 5 headroom,
+        HEALTHY trigger: `dynamic_candidate_order` sorts the cold tier
+        by it only when `trigger == "proactive"`. On `dynamic-healthy`
+        the order is `_rotation_order`'s (a 7d reset within 24 h
+        first, then most room) with the primary in front, which
+        ranks #4 (reset ~6.5h out) ahead of #2 (reset ~5.8d out)
+        even though #2 clears the cold floor and #4,
+        cold at only 5 headroom,
         does not.
         """
         from claude_swap.settings import AutoSwitchSettings
@@ -4961,10 +4961,10 @@ class TestUnswitchableRowsAreListed:
         """The owner's fixture above, widened at the active only: account 7
         at 7d 98% (headroom 2) is inside `SPENT_HEADROOM_PCT` (3.0), so
         `_classify_dynamic_trigger` reads `proactive`, not `dynamic-
-        healthy` — the ONE trigger `_rank_dynamic_on` applies the
-        cold-floor partition on (`_tick_inner`'s own `dynamic_ordered =
-        warm_ordered + cold_clears_floor`, reached only when `trigger ==
-        "proactive"`). Both #4 and #2 stay cold (no `last_active_at`); #4
+        healthy`: the ONE trigger on which the cold-floor partition applies
+        (`dynamic_candidate_order`'s own `cold.sort`, reached only when
+        `trigger == "proactive"`). Both #4 and #2 stay cold
+        (no `last_active_at`); #4
         (`close@x.com`, headroom 5) is below `cold_switch_cost_pct` (the
         20.0 default) and #2 (`far@x.com`, headroom 60) clears it, so the
         floor-clearer must rank first even though its reset is the later
@@ -4999,8 +4999,8 @@ class TestUnswitchableRowsAreListed:
         )
 
     def test_a_warm_partner_outranks_a_cold_peer_with_more_room(self, tmp_path):
-        """`_rank_dynamic_on` once passed a hardcoded `{}` for `last_active_at`,
-        so no candidate was ever warm. The engine writes `lastActiveAt` to
+        """`_rank_dynamic_on` ranks warmth by `last_active_at`; with a hardcoded `{}`
+        no candidate would ever be warm. The engine writes `lastActiveAt` to
         `<backup_dir>/autoswitch_state.json` on every switch; the panel must read
         that file. With the time-only alternation (`alternation_chunk_pct` 0,
         the arm where warmth ranks) "2", active 20m ago, goes ahead of "3" (cold,
@@ -5473,7 +5473,7 @@ class TestUnswitchableRowsAreListed:
         """`full` is reserved for actual exhaustion (a window's own pct at
         or over 100) -- never merely at or over the landing bar
         (`proactive_switch_bar_pct`, 97% at the default threshold under
-        `dynamic`, `SPENT_HEADROOM_PCT`). A window at or over that
+        `dynamic`, 100 minus `SPENT_HEADROOM_PCT`). A window at or over that
         bar but still under 100 carries NO marker, because
         a ">= <bar>%" form is noise ("97% >= 97%"), the chips already
         show the figure and the "not a candidate" reason speaks for the

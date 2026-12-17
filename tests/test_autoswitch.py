@@ -7831,7 +7831,7 @@ class TestWarmthAndAlternation375:
         """Active not `about_to_wall` -- clearing the floor is not enough
         on its own to switch.
 
-        Account 2 clears the landing floor now (20 --
+        Account 2 clears the landing floor (20 --
         headroom 50 against the active's 22), so it is a genuine
         admissible partner (`partner is not None`), not a cold
         entry merely noticed in passing. `since` is
