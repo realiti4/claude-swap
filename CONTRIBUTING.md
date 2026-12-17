@@ -5,6 +5,7 @@ Thanks for wanting to help. I maintain claude-swap in my spare time, and a lot o
 ## Ways to help
 
 - **Report a bug.** Use the [bug report form](https://github.com/realiti4/claude-swap/issues/new/choose). It asks for the few things needed to reproduce the problem and tells you what to redact.
+- **Report a security problem.** Do it privately; [SECURITY.md](SECURITY.md) says how.
 - **Suggest something.** Use the feature request form for a concrete proposal, or [Discussions](https://github.com/realiti4/claude-swap/discussions) for a question or a half-formed idea.
 - **Improve the documentation.** Typos, unclear sentences and missing examples are all worth a pull request.
 - **Send code.** The rest of this page is about that.

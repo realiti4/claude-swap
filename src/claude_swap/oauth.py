@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import logging
@@ -15,6 +16,7 @@ import urllib.request
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from typing import Literal
 
 from claude_swap.printer import warning as print_warning
 
@@ -47,6 +49,13 @@ USAGE_PROBE_SYSTEM = "You are Claude Code, Anthropic's official CLI for Claude."
 # name and claim in ``_UNIFIED_SCOPED_WINDOWS``.
 USAGE_PROBE_SCOPED_MODELS = {"claude-fable-5-1": "7d_oi"}
 
+# How long the consume gate lets each step of a refresh request take. A grant
+# is single-use: once the request is out, giving up on a slow reply loses the
+# successor while the server retires the token cswap still holds. 30 s is what
+# Claude Code gives the same request (`30000` around the token POST, read in
+# the 2.1.333 binary).
+GATE_REFRESH_TIMEOUT_S = 30.0
+
 _logger = logging.getLogger("claude-swap")
 
 # Refresh failures that happen before any byte of the request is written: the
@@ -60,6 +69,68 @@ _OAUTH_ERROR_CODES = frozenset({
     "invalid_request", "invalid_client", "invalid_grant",
     "unauthorized_client", "unsupported_grant_type", "invalid_scope",
 })
+
+
+def bearer_request(
+    url: str,
+    access_token: str,
+    headers: dict[str, str],
+    *,
+    data: bytes | None = None,
+    method: str | None = None,
+) -> urllib.request.Request:
+    """A request that carries ``access_token`` to ``url`` and nowhere else.
+
+    urllib follows a redirect by copying the request's headers to the new
+    address, a different host included, so a token passed in ``headers`` would
+    travel with it. A header added as unredirected goes out with the first
+    request only. Measured on Python 3.13.5 and 3.15.3 against two local
+    servers: a redirected GET, and a POST redirected with a 302, delivered a
+    plain ``Authorization`` header to the second server.
+
+    Send it with :func:`open_no_redirect`, which does not follow a redirect at
+    all.
+    """
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    req.add_unredirected_header("Authorization", f"Bearer {access_token}")
+    return req
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Leaves every redirect unanswered, so urllib raises the 3xx reply as
+    the ``HTTPError`` it is."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+@functools.cache
+def _no_redirect_opener() -> urllib.request.OpenerDirector:
+    """urllib's default opener without the redirect step. Built once, at the
+    first request, as urllib builds its own."""
+    return urllib.request.build_opener(_NoRedirect)
+
+
+def open_no_redirect(req: urllib.request.Request, timeout: float):
+    """``urlopen`` for a request that carries a token: a redirect is an
+    ``HTTPError`` with the 3xx status, and no second request is made.
+
+    What the address in a redirect answers is not this endpoint's answer, and
+    urllib's own opener hands it back as if it were. A 401 from there would be
+    taken for a refused access token, and on that the usage path spends an
+    idle account's refresh token and marks a live session's login expired. A
+    refresh request answered with a 302 is repeated there as a GET without
+    its body: an ``invalid_grant`` in the reply would mark a working login
+    dead, and a token in it would be stored as the account's. Refused, the
+    redirect is one more failed request, an ``http-3xx`` kind for a usage
+    request and ``transient`` for a refresh.
+
+    Measured on Python 3.15.3 against two local servers: with this opener the
+    caller gets the 302 and the second server gets no request; with urllib's
+    own, the refresh came back as ``invalid_grant`` or with the second
+    server's token, as that server answered.
+    """
+    return _no_redirect_opener().open(req, timeout=timeout)
 
 
 def extract_access_token(credentials: str) -> str | None:
@@ -110,6 +181,27 @@ def access_token_fingerprint(credentials: str) -> str | None:
     if not isinstance(token, str) or not token:
         return None
     return "sha256-at:" + hashlib.sha256(token.encode()).hexdigest()
+
+
+def login_account_ids(credentials: str) -> tuple[str, str] | None:
+    """``(accountUuid, organizationUuid)`` a stored login carries, or ``None``
+    when it carries no account uuid.
+
+    Claude Code (read in 2.1.329 to 2.1.333) writes both into
+    ``claudeAiOauth`` at sign-in, from the profile of the account that signed
+    in, and a refresh copies them from the login it renews. So they say whose
+    login this is without asking the network, and they still say it once the
+    access token has expired. Seen on a login made under 2.1.333; the copy on
+    refresh is read, not seen. A login from before those versions has neither
+    until its next sign-in, and a setup token never has them. The
+    organisation is ``""`` when only the account is recorded.
+    """
+    data = extract_oauth_data(credentials)
+    account = data.get("accountUuid") if data else None
+    if not isinstance(account, str) or not account.strip():
+        return None
+    org = data.get("organizationUuid")
+    return account.strip(), org.strip() if isinstance(org, str) else ""
 
 
 def _refresh_token_expires_at_ms(credentials: str) -> float | None:
@@ -261,6 +353,10 @@ class RefreshOutcome:
     # tell the user what to do next must not promise a stash that never
     # happened.
     stashed: bool = False
+    # A ``transient`` that is a network-layer failure with no HTTP answer, so
+    # it says nothing about the token. The same rule as the usage path's
+    # ``"network"`` kind: a timeout or a TLS refusal is not marked.
+    offline: bool = False
 
 
 def try_refresh_oauth_credentials(
@@ -271,6 +367,9 @@ def try_refresh_oauth_credentials(
     ``timeout_s`` bounds the network exchange. Callers that hold locks other
     processes contend for should pass a budget comfortably inside the
     contenders' acquire timeout (see ``_fetch_active_usage``).
+
+    A redirect from the token address is not followed (:func:`open_no_redirect`)
+    and comes back as ``transient``.
     """
     # ``no_refresh_token`` is a PERMANENT verdict (it strikes at
     # AUTH_DEAD_STRIKES=1), so it demands a structurally complete OAuth dict
@@ -303,7 +402,7 @@ def try_refresh_oauth_credentials(
             },
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+        with open_no_redirect(req, timeout=timeout_s) as resp:
             resp_data = json.loads(resp.read().decode())
 
         now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
@@ -368,10 +467,12 @@ def try_refresh_oauth_credentials(
         # reading the reply arrives unwrapped, below.
         reason = e.reason
         what = "URLError" if isinstance(reason, str) else type(reason).__name__
+        offline = _classify_usage_error(e)[0] == "network"
         if isinstance(reason, (str, *_NEVER_SENT)):
             # Nothing reached the server, so no grant can have been spent.
             # The ordinary offline case; it stays quiet.
             _logger.debug("OAuth refresh not sent: %s", what)
+            return RefreshOutcome(None, "transient", offline=offline)
         else:
             # A timeout or a reset here can be the connect or the write, and
             # the exception does not say which. INFO, because the default log
@@ -382,7 +483,7 @@ def try_refresh_oauth_credentials(
                 credential_fingerprint(credentials)[:19],
                 what,
             )
-        return RefreshOutcome(None, "transient")
+        return RefreshOutcome(None, "transient", offline=offline)
     except Exception as e:
         # The request went out and no usable reply came back: a timeout or
         # reset while waiting, or a reply that could not be read. The type
@@ -469,13 +570,12 @@ def fetch_oauth_profile(access_token: str) -> dict | None:
     """
     url = "https://api.anthropic.com/api/oauth/profile"
     headers = {
-        "Authorization": f"Bearer {access_token}",
         "Content-Type": "application/json",
         "User-Agent": "claude-swap/1.0",
     }
-    req = urllib.request.Request(url, headers=headers)
+    req = bearer_request(url, access_token, headers)
     try:
-        with urllib.request.urlopen(req, timeout=5) as resp:
+        with open_no_redirect(req, timeout=5) as resp:
             data = json.loads(resp.read().decode())
     except urllib.error.HTTPError as e:
         if e.code == 401:
@@ -614,14 +714,13 @@ def request_usage_data(
     :func:`_log_usage_request`); ``slot`` is the account number it names."""
     url = "https://api.anthropic.com/api/oauth/usage"
     headers = {
-        "Authorization": f"Bearer {access_token}",
         "anthropic-beta": OAUTH_BETA_HEADER,
         "User-Agent": "claude-swap/1.0",
     }
-    req = urllib.request.Request(url, headers=headers)
+    req = bearer_request(url, access_token, headers)
     outcome, resp_headers = "?", None
     try:
-        with urllib.request.urlopen(req, timeout=5) as resp:
+        with open_no_redirect(req, timeout=5) as resp:
             resp_headers = resp.headers
             data = json.loads(resp.read().decode())
         outcome = "http-200"
@@ -814,7 +913,7 @@ def request_usage_via_probe(access_token: str) -> dict:
     with its Retry-After.
     """
     try:
-        with urllib.request.urlopen(
+        with open_no_redirect(
             _probe_request(access_token, USAGE_PROBE_MODEL), timeout=10
         ) as resp:
             return parse_unified_ratelimit_headers(resp.headers)
@@ -842,14 +941,13 @@ def _probe_request(access_token: str, model: str) -> urllib.request.Request:
         "messages": [{"role": "user", "content": "hi"}],
     }).encode()
     headers = {
-        "Authorization": f"Bearer {access_token}",
         "anthropic-beta": OAUTH_BETA_HEADER,
         "anthropic-version": USAGE_PROBE_API_VERSION,
         "Content-Type": "application/json",
         "User-Agent": "claude-swap/1.0",
     }
-    return urllib.request.Request(
-        USAGE_PROBE_URL, data=body, headers=headers, method="POST"
+    return bearer_request(
+        USAGE_PROBE_URL, access_token, headers, data=body, method="POST"
     )
 
 
@@ -937,7 +1035,7 @@ def _probe_scoped_limit(
     access to the model, a network error) says nothing about it: None.
     """
     try:
-        with urllib.request.urlopen(
+        with open_no_redirect(
             _probe_request(access_token, model), timeout=10
         ) as resp:
             return _scoped_limit_from_headers(resp.headers, prefix, None, now)
@@ -1400,6 +1498,76 @@ def account_headroom(
 
 
 @dataclass(frozen=True)
+class Availability:
+    """Whether a usage reading lets its account serve requests, and from when.
+
+    ``state`` is ``"unknown"`` when the reading has no window to judge,
+    ``"blocked"`` while a window is at its limit, else ``"usable"``. For a
+    blocked account ``resets_at`` is the moment it can serve requests again,
+    as the reading stores it, and ``resets_ts`` the same moment as an epoch. Both
+    are None when that moment cannot be told.
+    """
+
+    state: Literal["usable", "blocked", "unknown"]
+    resets_at: str | None = None
+    resets_ts: float | None = None
+
+
+def account_availability(
+    usage: dict | None, now: float, models: Sequence[str] = ()
+) -> Availability:
+    """When the account behind ``usage`` can serve requests again.
+
+    Judged over the windows :func:`relevant_windows` yields, so it agrees
+    with :func:`account_headroom` on which windows count. A window at 100%
+    blocks until its reset, and an account with several of them is usable
+    again only once the last one resets. A window whose reset has already
+    passed blocks nothing: the reading predates the reset, and the figure
+    describes the window that ended (:func:`window_reset_passed`). A full
+    window with no readable reset keeps the account blocked with no known
+    end. A refused probe's window that has ended is left out: it says when
+    to ask again, nothing about the limits. A reading left with no windows
+    is unknown, never usable: an incomplete header-probe reading proves
+    nothing about the limits.
+    """
+    windows: list[tuple[float, str | None, float | None]] = []
+    for label, pct, resets_at in relevant_windows(usage, models):
+        ts = _reset_epoch(resets_at)
+        if label == REJECTED_LABEL and ts is not None and ts <= now:
+            continue
+        windows.append((pct, resets_at, ts))
+    if not windows:
+        return Availability("unknown")
+    blocked = False
+    end_known = True
+    latest: tuple[float, str] | None = None
+    for pct, resets_at, ts in windows:
+        if pct < 100.0:
+            continue
+        if ts is None:
+            blocked, end_known = True, False
+        elif ts > now:
+            blocked = True
+            if latest is None or ts > latest[0]:
+                latest = (ts, resets_at)
+    if not blocked:
+        return Availability("usable")
+    if not end_known or latest is None:
+        return Availability("blocked")
+    return Availability("blocked", resets_at=latest[1], resets_ts=latest[0])
+
+
+def _reset_epoch(resets_at: str | None) -> float | None:
+    """``resets_at`` as an epoch, or None when it is missing or unreadable."""
+    if not resets_at:
+        return None
+    try:
+        return datetime.fromisoformat(resets_at).timestamp()
+    except (ValueError, TypeError):
+        return None
+
+
+@dataclass(frozen=True)
 class UsageOutcome:
     """Result of a usage-API fetch attempt.
 
@@ -1430,13 +1598,10 @@ def fetch_usage(access_token: str) -> dict | None:
         return None
 
 
-# Refresh failures that will not resolve by retrying THIS pass, so the caller
-# must not fall through to the usage endpoint with the known-expired token.
-# `consume-busy` belongs here for a reason the other two make obvious only in
-# hindsight: the retry re-enters the same gate, finds it still held, and the
-# distinct kind arrives as generic "refresh-failed" — hiding it, and spending a
-# guaranteed 401 per pass to learn nothing. `live-login` is the gate declining
-# a grant the live login also holds; the retry would be declined the same way.
+# Refresh refusals that keep their own kind in the outcome instead of the
+# generic "refresh-failed": each has its own note (``ERROR_NOTES``) and none
+# is a verdict on the token. `consume-busy` is another gate holding the slot;
+# `live-login` is the gate declining a grant the live login also holds.
 _DETERMINISTIC_REFRESH_ERRORS = (
     "store-unmirrored", "invalid_client", "consume-busy", "stash-unreadable",
     "live-login",
@@ -1455,7 +1620,16 @@ def try_fetch_usage_for_account(
     last_usage: dict | None = None,
     request_log: bool = False,
 ) -> UsageOutcome:
-    """Fetch usage for an account, refreshing expired tokens for inactive accounts only.
+    """Fetch usage for an account, refreshing an inactive account's token
+    when the usage endpoint answers 401.
+
+    The usage request goes first even when the stored expiry has passed. A
+    refresh token is spent once it is sent, so it is not sent on a connection
+    that has just failed a cheaper request: a timeout or a network error here
+    ends the call with nothing spent, and the store's backoff paces the next
+    try. The endpoint answers 401 to an expired access token (issue #596's
+    log on cswap 1.1.0: ``Usage fetch failed for account 2: http-401`` for a
+    token past its expiry). One refresh attempt per call.
 
     Active accounts are never refreshed — Claude Code owns those credentials.
     ``refresh_via(account_num, email, snapshot)`` supersedes the direct POST
@@ -1489,47 +1663,6 @@ def try_fetch_usage_for_account(
 
     working_credentials = credentials
 
-    if (
-        not is_active
-        and oauth.get("refreshToken")
-        and is_oauth_token_expired(oauth.get("expiresAt"))
-    ):
-        if refresh_via is not None:
-            refresh = refresh_via(account_num, email, working_credentials)
-        else:
-            refresh = try_refresh_oauth_credentials(working_credentials)
-        if refresh.credentials:
-            working_credentials = refresh.credentials
-            if refresh_via is None:
-                _persist(persist_credentials, account_num, email, working_credentials)
-            oauth = extract_oauth_data(working_credentials) or oauth
-            access_token = oauth.get("accessToken") or access_token
-        elif refresh.error in ("invalid_grant", "no_refresh_token"):
-            # The refresh-token lineage is server-rejected (or structurally
-            # absent) — permanently dead. Don't hit the usage endpoint with
-            # a token we know is expired (that just adds a 401/429 to a lost
-            # cause): report the permanent failure distinctly so the store
-            # can quarantine the account. The strike binds to the bytes the
-            # gate actually POSTed (it may have substituted a fresher
-            # re-read for our snapshot) — fall back to the snapshot's
-            # fingerprint only for the direct-POST path.
-            return UsageOutcome(
-                None, error=refresh.error,
-                struck_fp=(
-                    refresh.consumed_fp
-                    or credential_fingerprint(working_credentials)
-                ),
-            )
-        elif refresh.error in _DETERMINISTIC_REFRESH_ERRORS:
-            # Deterministic refusals (M4 parity guard; a systemic client_id
-            # rejection; another process holding the consume gate): hitting the
-            # usage endpoint with the known-expired token would 401 every pass.
-            # Surface the distinct kind instead — ERROR_NOTES renders the
-            # remedy for each.
-            return UsageOutcome(None, error=refresh.error)
-        # A transient refresh failure falls through to try the (expired) token;
-        # the 401 path below retries the refresh.
-
     try:
         data = request_usage_data(access_token, request_log=request_log, slot=account_num)
         return UsageOutcome(build_usage_result(data))
@@ -1544,11 +1677,12 @@ def try_fetch_usage_for_account(
             _log_usage_failure(context, e, kind, retry_after)
             return UsageOutcome(None, error=kind, retry_after_s=retry_after)
 
-        # Retry once after refreshing on 401 (inactive accounts only). A
-        # server-rejected grant (invalid_grant) means this refresh-token lineage
-        # is permanently dead — surface it distinctly (not the generic
-        # "refresh-failed") so the store can quarantine instead of retrying a
-        # dead token forever.
+        # The server refused the access token and the request came back, so
+        # the network works: refresh once and ask again (inactive accounts
+        # only). A server-rejected grant (invalid_grant) means this
+        # refresh-token lineage is permanently dead — surface it distinctly
+        # (not the generic "refresh-failed") so the store can quarantine
+        # instead of retrying a dead token forever.
         if refresh_via is not None:
             refresh = refresh_via(account_num, email, working_credentials)
         else:

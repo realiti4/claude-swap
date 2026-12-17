@@ -122,8 +122,12 @@ class FakeSwitcher:
         self.calls: list[tuple] = []
         self.fetch_sets: list[set[str] | None] = []
         self.plan_refreshes = 0
+        self.desktop_notes: dict[str, str] = {}
 
     # -- surface the TUI consumes ------------------------------------------
+
+    def desktop_removal_note(self, account_num: str) -> str | None:
+        return self.desktop_notes.get(str(account_num))
 
     def refresh_subscription_plans(self) -> None:
         self.plan_refreshes += 1
@@ -192,6 +196,10 @@ class FakeSwitcher:
     ) -> None:
         self.calls.append(("add_token", token, email, slot, assume_yes))
         print(f"Added Account {slot or 9}")
+
+    def login_account(self) -> None:
+        self.calls.append(("login",))
+        print("Added Account 9: signed-in@example.com")
 
     def set_poll_policy_inputs(
         self, threshold: float, weekly_threshold: float | None, models: tuple[str, ...]
@@ -919,7 +927,7 @@ class TestDashboard:
             await pilot.press("down", "down", "down", "enter")
             await pilot.pause()
             ids = [item.action_id for item in menu.query(MenuItem)]
-            assert ids == ["add-login", "add-token", "back"]
+            assert ids == ["add-signin", "add-login", "add-token", "back"]
             await pilot.press("escape")
             await pilot.pause()
             ids = [item.action_id for item in menu.query(MenuItem)]
@@ -1085,6 +1093,62 @@ class TestDashboard:
             assert isinstance(app.screen, DashboardScreen)
             assert not any(call[0] == "switch_to" for call in fake.calls)
 
+    async def test_sign_in_via_menu_hands_over_the_terminal_and_shows_the_result(
+        self, tmp_path, monkeypatch
+    ):
+        """The headless test driver cannot suspend, so ``suspend`` is replaced
+        by a marker that records the sign-in ran inside it."""
+        import contextlib
+
+        fake = FakeSwitcher([make_account(1, active=True)], tmp_path)
+        app = make_app(fake)
+        suspended: list[int] = []
+
+        @contextlib.contextmanager
+        def suspend():
+            yield
+            suspended.append(len(fake.calls))
+
+        monkeypatch.setattr(app, "suspend", suspend)
+        async with app.run_test(size=(100, 32)) as pilot:
+            await settle(pilot)
+            await menu_select(pilot, "add-menu")
+            await menu_select(pilot, "add-signin")
+            from claude_swap.tui.modals import ConfirmModal, OutputModal
+
+            assert isinstance(app.screen, ConfirmModal)
+            assert not fake.calls
+            await pilot.press("y")
+            await settle(pilot)
+            assert fake.calls == [("login",)]
+            assert suspended == [1]
+            assert isinstance(app.screen, OutputModal)
+            assert app.busy is False
+
+    async def test_sign_in_via_menu_cancel_is_safe(self, tmp_path):
+        fake = FakeSwitcher([make_account(1, active=True)], tmp_path)
+        app = make_app(fake)
+        async with app.run_test(size=(100, 32)) as pilot:
+            await settle(pilot)
+            await menu_select(pilot, "add-menu")
+            await menu_select(pilot, "add-signin")
+            await pilot.press("n")
+            await settle(pilot)
+            assert not fake.calls
+
+    async def test_sign_in_where_the_terminal_cannot_be_handed_over(self, tmp_path):
+        """No sign-in is started; the notice names the command to run."""
+        fake = FakeSwitcher([make_account(1, active=True)], tmp_path)
+        app = make_app(fake)
+        async with app.run_test(size=(100, 32)) as pilot:
+            await settle(pilot)
+            app._on_signin_confirm(True)
+            await settle(pilot)
+            from claude_swap.tui.dashboard import DashboardScreen
+
+            assert not fake.calls
+            assert isinstance(app.screen, DashboardScreen)
+
     async def test_remove_via_menu_confirms_then_removes(self, tmp_path):
         fake = FakeSwitcher(
             [make_account(1, active=True), make_account(2)], tmp_path
@@ -1100,6 +1164,30 @@ class TestDashboard:
             await pilot.press("y")
             await settle(pilot)
             assert ("remove", "2", True) in fake.calls
+
+    async def test_remove_confirmation_names_the_desktop_folder(self, tmp_path):
+        fake = FakeSwitcher(
+            [make_account(1, active=True), make_account(2)], tmp_path
+        )
+        fake.desktop_notes["2"] = "Its Claude Desktop folder (3 MB) is deleted too."
+        app = make_app(fake)
+        seen: list[str] = []
+        pushed = app.push_screen
+
+        def push(screen, *args, **kwargs):
+            seen.append(getattr(screen, "_message", ""))
+            return pushed(screen, *args, **kwargs)
+
+        app.push_screen = push
+        async with app.run_test(size=(100, 32)) as pilot:
+            await settle(pilot)
+            app.confirm_remove("2", "two@example.com")
+            await settle(pilot)
+            app.confirm_remove("1", "one@example.com")
+            await settle(pilot)
+        asked = [m for m in seen if "Remove account" in m]
+        assert "Its Claude Desktop folder (3 MB) is deleted too." in asked[0]
+        assert "Claude Desktop" not in asked[1]
 
     async def test_remove_via_menu_cancel_is_safe(self, tmp_path):
         fake = FakeSwitcher(
@@ -1968,7 +2056,8 @@ class TestThemeWiring:
 
 class TestWeeklyTick:
     def test_the_weekly_rows_tick_at_the_weekly_line(self):
-        from claude_swap.tui.widgets import _BAR_TICK, account_card_text
+        from claude_swap.tui.widgets import account_card_text
+        from claude_swap.usage_bars import BAR_TICK
 
         acc = make_account(
             1, active=True, entry=make_entry(50.0, 50.0, scoped=[("Fable", 50.0)])
@@ -1981,7 +2070,7 @@ class TestWeeklyTick:
                 for ln in plain.splitlines()
                 if ln.strip().startswith(("5h", "7d", "Fable"))
             }
-            return {label: ln.index(_BAR_TICK) for label, ln in rows.items()}
+            return {label: ln.index(BAR_TICK) for label, ln in rows.items()}
 
         with_weekly = ticks(threshold=85.0, weekly_threshold=97.0)
         assert with_weekly["7d"] > with_weekly["5h"]

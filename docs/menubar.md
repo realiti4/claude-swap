@@ -17,6 +17,8 @@ cswap menubar --foreground          # run attached to this terminal, for debuggi
 
 Enable *Settings → Auto-switch accounts* to run the same engine as [`cswap auto`](../README.md#automatic-switching) in the background; it shares the `autoswitch.*` settings, so the menu bar and CLI stay in sync. Off until you turn it on: `cswap menubar --auto-switch` turns it on from the terminal (`--no-auto-switch` off), and both that command and `--service-status` say which it is. The menu's first row says whether auto-switch is running, off, or stopped (click it to restart) and when usage was last refreshed; the title carries a ⚠ while a stopped engine waits for that click.
 
+Open Claude Code sessions can pause after a switch until you answer Claude Code's account prompt; [Running alongside Claude Code](auto-switch.md#running-alongside-claude-code) has the setting that lets them carry on.
+
 ## Artifacts
 
 The *Artifacts* submenu exposes `cswap artifact` from the menu bar: trigger a background sync (recent 10 or 48), share a single artifact URL (pre-filled from your clipboard when it holds a `claude.ai` artifact link), view live sync progress and web-login expiry warnings, and toggle *Auto-sync artifacts* (`artifacts.enabled` in `settings.json`).

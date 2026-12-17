@@ -86,6 +86,7 @@ class DashboardScreen(Screen):
 
     def _add_entries(self) -> MenuEntries:
         return [
+            ("Sign in to another account…", "add-signin"),
             ("From current Claude Code login", "add-login"),
             ("From a setup-token / API key…", "add-token"),
             _BACK,
@@ -161,6 +162,7 @@ class DashboardScreen(Screen):
             "switch": self.action_open_switch,
             "watch": app.action_open_watch,
             "auto": app.action_open_auto,
+            "add-signin": app.action_add_signin,
             "add-login": app.action_add_current,
             "add-token": app.action_add_token,
             "quit": app.exit,

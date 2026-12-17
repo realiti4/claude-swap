@@ -687,6 +687,41 @@ def test_format_title_scoped_past_its_reset():
     assert menubar.format_title("a@x.com", usage, s, _NOW) == "⇄ Fable ? · Opus 7%"
 
 
+def test_format_title_fills_the_7d_slot_from_a_scoped_window_without_seven_day():
+    # Team/Enterprise seats: seven_day is null, the only weekly limit is scoped (#476).
+    usage = oauth.build_usage_result({
+        "five_hour": {"utilization": 39.0},
+        "seven_day": None,
+        "limits": [{
+            "kind": "weekly_scoped", "group": "weekly", "percent": 4,
+            "scope": {"model": {"display_name": "Fable"}},
+        }],
+    })
+    both = menubar.MenuBarSettings(show_account_name=True, title_pct="both")
+    assert menubar.format_title("office@x.com", usage, both) == "⇄ office · 39% · Fable 4%"
+    weekly = menubar.MenuBarSettings(show_account_name=False, title_pct="7d")
+    assert menubar.format_title("office@x.com", usage, weekly) == "⇄ Fable 4%"
+
+
+def test_format_title_scoped_stand_in_picks_the_fullest_window_still_running():
+    s = menubar.MenuBarSettings(show_account_name=False, title_pct="7d")
+    usage = {"scoped": [
+        {"name": "Fable", "pct": 100.0, "resets_at": _iso(-86400)},
+        {"name": "Opus", "pct": 30.0, "resets_at": _iso(86400)},
+        {"name": "Sonnet", "pct": 12.0, "resets_at": _iso(86400)},
+    ]}
+    assert menubar.format_title("a@x.com", usage, s, _NOW) == "⇄ Opus 30%"
+
+
+def test_format_title_scoped_stand_in_not_used_when_seven_day_exists_or_scoped_shown():
+    usage = {**_USAGE, "scoped": [{"name": "Fable", "pct": 55.0}]}
+    s = menubar.MenuBarSettings(show_account_name=False, title_pct="7d")
+    assert menubar.format_title("a@x.com", usage, s) == "⇄ 18%"
+    no_weekly = {"five_hour": {"pct": 9.0}, "scoped": [{"name": "Fable", "pct": 55.0}]}
+    shown = menubar.MenuBarSettings(show_account_name=False, title_pct="both", title_scoped=True)
+    assert menubar.format_title("a@x.com", no_weekly, shown) == "⇄ 9% · Fable 55%"
+
+
 # --- run() app glue ------------------------------------------------------------
 
 def test_run_without_rumps_raises_clean_error(monkeypatch):
@@ -828,8 +863,34 @@ def test_menu_note_keeps_the_state_and_drops_the_remedy():
     from claude_swap.switcher import USAGE_RELOGIN_REQUIRED
 
     note = menubar.SENTINEL_NOTES[USAGE_RELOGIN_REQUIRED]
-    assert "cswap add" in note, "premise: the note carries a remedy"
+    assert "cswap login" in note, "premise: the note carries a remedy"
     assert menubar.menu_note(note) == "re-login needed"
+
+
+def test_the_relogin_tooltip_names_the_account_to_sign_in_again():
+    from claude_swap.switcher import USAGE_RELOGIN_REQUIRED
+    from claude_swap.usage_store import UsageEntry
+
+    note = menubar._account_display_usage(
+        UsageEntry(sentinel=USAGE_RELOGIN_REQUIRED), 4
+    )
+    assert note.endswith("run: cswap login 4")
+    assert menubar.menu_note(note) == "re-login needed"
+
+
+def test_the_login_command_runs_cswap_login_and_only_that(tmp_path):
+    """The script a terminal opens for the menu bar's sign-in entry: the
+    resolved program, quoted, with ``login``."""
+    path = menubar.write_login_command(
+        tmp_path, ["/Users/some one/.local/bin/cswap"]
+    )
+
+    assert path == tmp_path / "login.command"
+    assert path.read_text(encoding="utf-8") == (
+        "#!/bin/sh\nexec '/Users/some one/.local/bin/cswap' login\n"
+    )
+    if sys.platform != "win32":
+        assert path.stat().st_mode & 0o777 == 0o700
 
 
 def test_every_sentinel_note_fits_a_menu_row():
@@ -859,7 +920,7 @@ def test_account_row_shows_the_sentinel_state_not_the_remedy():
         2, "b@x.com", menubar.SENTINEL_NOTES[USAGE_RELOGIN_REQUIRED]
     )
     assert label.endswith("re-login needed")
-    assert "cswap add" not in label
+    assert "cswap login" not in label
 
 
 def test_set_tooltip_reaches_the_native_item_and_tolerates_its_absence():

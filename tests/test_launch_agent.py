@@ -206,7 +206,10 @@ def test_resolve_program_makes_a_relative_argv0_absolute(tmp_path, monkeypatch):
 def test_resolve_program_falls_back_to_the_interpreter_without_a_script(tmp_path):
     with patch.object(launch_agent.sys, "argv", [str(tmp_path / "gone")]):
         with patch.object(launch_agent.shutil, "which", return_value=None):
-            assert launch_agent.resolve_program() == [sys.executable, "-m", "claude_swap"]
+            expected = [sys.executable, "-P", "-m", "claude_swap"]
+            assert launch_agent.resolve_program() == expected
+            plist = plistlib.loads(launch_agent.build_plist(home=tmp_path))
+            assert plist["ProgramArguments"] == [*expected, "menubar", "--foreground"]
 
 
 def test_resolve_program_ignores_an_argv0_that_is_not_cswap(tmp_path):
