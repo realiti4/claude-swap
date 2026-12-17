@@ -11937,10 +11937,10 @@ class TestStashAndRetentionStore:
     def test_credential_generation_does_not_swallow_a_bug_inside_extract_oauth_data(
         self, temp_home,
     ):
-        """``_credential_generation`` caught ``AttributeError`` around
-        the WHOLE call to ``oauth.extract_oauth_data``, but that function
-        returns dict-or-None and never raises it — the only remaining effect
-        was to swallow an ``AttributeError`` raised by a bug INSIDE it,
+        """``_credential_generation`` must not catch ``AttributeError`` around
+        the call to ``oauth.extract_oauth_data``: that function
+        returns dict-or-None and never raises it, so the only effect would
+        be to swallow an ``AttributeError`` raised by a bug INSIDE it,
         silently scoring that credential ``0.0`` (picking an arbitrary
         "newest") instead of surfacing the bug.
         """

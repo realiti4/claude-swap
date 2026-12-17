@@ -1566,9 +1566,9 @@ class CredentialStore:
         by an earlier crash at a slot some OTHER account has always owned, so
         a pre-mutation snapshot read (``_read_backup_or_abort``, which cannot
         tell "orphaned by a renumber" from "foreign leftover" either, and
-        would otherwise adopt it as this account's own committed material)
-        passes ``False`` to keep that class of candidate out of reach, the
-        same way it always was before this fallback existed.
+        would otherwise adopt it as this account's own committed
+        material) passes ``False`` to keep that class of
+        candidate out of reach.
 
         ``cached`` (display reads only, see ``_kc_read_backup``) applies to
         the direct read of ``account_num`` alone: the sweep's candidate reads
@@ -1982,8 +1982,8 @@ class CredentialStore:
         Returns whether the write RETAINED a previous generation, i.e. whether
         it displaced a value that differed from the one going in. The rollback
         purge keys on that answer, so the type is load-bearing: the switcher
-        wrapper and `_retain_previous_backup` were both updated and this one
-        was missed, which `uv run pytest` cannot see.
+        wrapper passes it through unchanged, and a falsy answer for a write
+        that did retain would leave the contaminated ``.prev`` in place.
 
         macOS writes the Keychain when usable, then reconciles the ``.enc`` away
         (see ``_reconcile_enc_after_keychain_write``). When the Keychain is unusable,

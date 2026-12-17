@@ -2084,8 +2084,8 @@ class ClaudeAccountSwitcher:
         """
         # ANNOUNCED BEFORE THE FACTS EXIST, so this line carries only what is
         # certain here and the summary after the loop is the report. THREE
-        # STATES, NOT TWO: `bool(moved) or wrote_backups` collapsed a
-        # profile-only reversal into "restoring both slots", and an interrupt
+        # STATES, NOT TWO: gating on `bool(moved) or wrote_backups` would call
+        # a profile-only reversal "restoring both slots", and an interrupt
         # just past a rename runs no credential restore at all. `wrote_backups`
         # is armed one statement BEFORE the first write on purpose -- "armed"
         # and "wrote something" are different claims.
@@ -2094,9 +2094,9 @@ class ClaudeAccountSwitcher:
         # ITS OWN COUNTER. The crossed-profile repair below fails on a
         # SESSION MARKER, which lives in a sibling tree of the credential
         # store -- so its refusal says nothing about whether the restores
-        # landed. Counted as a credential failure it retained the other
+        # landed. Counted as a credential failure it would retain the other
         # account's material in this key's `.prev` (the block below calls
-        # that pure contamination) and kept a plaintext staged copy that
+        # that pure contamination) and keep a plaintext staged copy that
         # cannot repair an unmarked profile anyway. Reported, not gating.
         repairs = 0
         wrote_any = False
@@ -2138,8 +2138,8 @@ class ClaudeAccountSwitcher:
         # profiles their credential material.
         # `wrote_backups` ALONE IS NOT THE GATE. `moved` is appended from a
         # `finally`, so a signal past a rename records it while `wrote_backups`
-        # is still False -- every restore was then skipped, the repair below
-        # never ran, and both profiles stayed crossed and live.
+        # is still False -- gated on that alone, every restore and the repair
+        # below would be skipped and both profiles would stay crossed and live.
         restores = (
             ("creds", num_a, email_a, creds_a),
             ("config", num_a, email_a, config_a),
@@ -2149,11 +2149,11 @@ class ClaudeAccountSwitcher:
         # WHAT A RESTORE ACTUALLY DISPLACED, TAKEN FROM THE WRITE ITSELF.
         # The purge below may only drop a `.prev` its own restore created, and
         # the store already knows: `_retain_previous_backup` writes one exactly
-        # when the value it displaces differs from the one going in, and now
-        # says so. Asking a SECOND read of the same value instead let the two
-        # disagree -- a probe reading unreadable while retention read fine left
-        # the retained generation holding the OTHER account's credential, with
-        # nothing to purge it. One reader, one answer.
+        # when the value it displaces differs from the one going in, and
+        # returns that answer. A SECOND read of the same value could disagree
+        # with it: a probe reading unreadable while retention read fine would
+        # leave the retained generation holding the OTHER account's credential,
+        # with nothing to purge it. One reader, one answer.
         displaced: set[tuple[str, str]] = set()
         for kind, num, email, original in restores:
             try:
@@ -2182,11 +2182,11 @@ class ClaudeAccountSwitcher:
                         if unread or (num, email) in crossed_keys \
                                 or now != original:
                             # AFTER THE CALL. A raising write lands in the
-                            # `except` below, and setting this first made the
-                            # summary report restores that every slot refused.
-                            # A restore puts back the value this key's profile
-                            # was bootstrapped from, so it is a key move too;
-                            # scoped, because the crossed repair below must
+                            # `except` below, and setting this first would make
+                            # the summary report restores that every slot
+                            # refused. A restore puts back the value this key's
+                            # profile was bootstrapped from, so it is a key move
+                            # too; scoped, because the crossed repair below must
                             # still invalidate the OTHER slot's profile.
                             self._moving_keys = True
                             try:
@@ -2268,15 +2268,15 @@ class ClaudeAccountSwitcher:
                                             "expires.", other, exc_info=True,
                                         )
                                 except Exception as e:
-                                    # NAMED FOR WHAT FAILED. Anything not an
-                                    # OSError fell through to the per-key
-                                    # handler below, which says "Rollback
-                                    # creds restore failed" -- about a
-                                    # credential restore that in fact landed,
-                                    # in the same report whose summary says
-                                    # credentials were restored. The count
-                                    # still has to happen here: the
-                                    # summary owes this one too.
+                                    # NAMED FOR WHAT FAILED. Without this arm,
+                                    # anything not an OSError would fall
+                                    # through to the per-key handler below,
+                                    # which says "Rollback creds restore
+                                    # failed" -- about a credential restore
+                                    # that in fact landed, in the same report
+                                    # whose summary says credentials were
+                                    # restored. The count still has to happen
+                                    # here: the summary owes this one too.
                                     repairs += 1
                                     self._logger.error(
                                         "Rollback could not invalidate slot "
@@ -2299,19 +2299,19 @@ class ClaudeAccountSwitcher:
                 failures += 1
                 # THE VERB THE BRANCH ACTUALLY TOOK. The overlap arm CLEARS a
                 # key -- `original` is falsy there and no restore is attempted
-                # -- so "restore failed" named a step that never ran, the same
-                # mis-naming the repair arm above was fixed for.
+                # -- so "restore failed" would name a step that never runs, the
+                # same mis-naming the repair arm above avoids.
                 did = "restore" if original else "clear"
                 self._logger.error(
                     f"Rollback {kind} {did} failed for slot {num}: {e}"
                 )
         # THE SUMMARY, from what ran, and EVERY CLAUSE TRUE IN EVERY STATE IT
-        # COVERS. "nothing was written" came from `wrote_any`, which only the
-        # credential arm sets, so an all-raising rollback and a configs-only
-        # one both reported it. `failures` counts config restores, overlap
-        # deletes and refused repairs too, hence "steps". Staged copies exist only when the two
-        # slots share an email, so their clause is gated on having any, not on
-        # having failed.
+        # COVERS. `wrote_any` is set by the credential arm alone, so it cannot
+        # say "nothing was written": an all-raising rollback and a configs-only
+        # one both leave it False. `failures` counts config restores and
+        # overlap deletes too, hence "steps". Staged copies exist only when the
+        # two slots share an email, so their clause is gated on having any, not
+        # on having failed.
         kept = "; the staged copies are kept" if staging else ""
         if wrote_any and failures:
             what = f"credentials were restored; {failures} step(s) failed{kept}"
@@ -2329,19 +2329,19 @@ class ClaudeAccountSwitcher:
             what = "no credential needed restoring"
         # THE OTHER AXIS. Every arm above describes CREDENTIALS, so a reverse
         # that could not put a profile back falls in none of them -- `elif
-        # undone` needs `wrote_any` False AND `failures` zero. "credentials
-        # were restored" was printed while a profile still lived under the
-        # other slot's key, which needs nothing injected: a leftover directory
-        # at the home raises ENOTEMPTY and `_swap_session_dirs` swallows it.
-        # ONE clause rather than five, because the fact is independent of which
-        # arm fired and a sixth arm would otherwise silently not carry it.
+        # undone` needs `wrote_any` False AND `failures` zero. Without this clause
+        # "credentials were restored" would print while a profile lives under the
+        # other slot's key, which needs nothing injected: a leftover directory at
+        # the home raises ENOTEMPTY and `_swap_session_dirs` swallows it. ONE
+        # clause rather than five, because the fact is independent of which arm
+        # fired and a sixth arm would otherwise silently not carry it.
         if crossed_keys:
             what += (
                 f"; {len(crossed_keys)} session profile(s) are still under "
                 "the other slot's key"
             )
             # AND WHICH OF THEM THE REPAIR COULD NOT REACH. A repair failure
-            # gates nothing now, so this clause is the whole of its report.
+            # gates nothing, so this clause is the whole of its report.
             if repairs:
                 what += (
                     f", {repairs} of which could not be invalidated or "
@@ -2378,8 +2378,8 @@ class ClaudeAccountSwitcher:
                 (num_a, email_a, creds_a),
                 (num_b, email_b, creds_b),
             ):
-                # PER KEY. `displaced` was built per key and then acted on for
-                # both: one displaced key purged the other's genuine pre-swap
+                # PER KEY. Acting on `displaced` for both keys would let one
+                # displaced key purge the other's genuine pre-swap
                 # generation, which is the loss this whole block exists to
                 # avoid.
                 if original and (num, email) in displaced:

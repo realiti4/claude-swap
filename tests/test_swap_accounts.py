@@ -1260,7 +1260,7 @@ class TestSwapUnreadableSourceIsNotAbsent:
 
         # "failed; rolling back", not "failed mid-write": the `try` this unwinds
         # from BEGINS with the profile move, so a signal there wrote nothing
-        # and "mid-write" was itself the class of wrong text this case guards.
+        # and "mid-write" would be the class of wrong text this case guards.
         said = [r.message for r in caplog.records if "rolling back" in r.message]
         assert said, "premise: the rollback never announced anything"
         assert "restoring both slots" not in said[0], (
@@ -1270,15 +1270,15 @@ class TestSwapUnreadableSourceIsNotAbsent:
     def test_a_swap_that_stored_nothing_keeps_both_session_profiles(
         self, temp_home: Path, sample_sequence_data_with_org: dict
     ):
-        """A restore that changes no value still invalidated a live profile.
+        """A restore that changes no value must not invalidate a live profile.
 
         `wrote_backups` is armed one statement before the first write on
         purpose -- arming it after would let an abort skip a restore that was
         owed -- and the comment prices the gap at "one needless restore". It
-        is not one and it is not free: all four restores run, each credential
-        restore routes through `_post_backup_write`, and both slots lose their
-        session credential material for a swap where zero writes landed. That
-        is the same harm `..._touches_neither_slot` asserts against.
+        is not one and it is not free: all four restores would run, each
+        credential restore through `_post_backup_write`, and both slots would
+        lose their session credential material for a swap where zero writes
+        landed. That is the harm `..._touches_neither_slot` asserts against.
 
         The restore is a no-op by construction here: the key still holds
         exactly what the restore would write. A write that changes nothing
@@ -1395,15 +1395,15 @@ class TestSwapUnreadableSourceIsNotAbsent:
     def test_the_purge_drops_only_the_keys_a_restore_displaced(
         self, temp_home: Path, sample_sequence_data_with_org: dict
     ):
-        """`displaced` is built per key and then acted on for both.
+        """`displaced` is built per key, and the purge acts on it per key.
 
-        Line 1481 only truth-tests the set; the loop below it had no
-        membership check, so any single displaced key purged every key. Same
-        email, failure on the SECOND forward credential write: one key was
-        written through and one was not. The written key's retained generation
-        really is the half-written forward material and may go; the untouched
-        key's is the user's genuine pre-swap copy and its restore, being a
-        value-for-value no-op, creates nothing to replace it.
+        The purge gate only truth-tests the set, so the loop below it needs its
+        own membership check: without one, a single displaced key purges every
+        key. Same email, failure on the SECOND forward credential write: one
+        key was written through and one was not. The written key's retained
+        generation really is the half-written forward material and may go; the
+        untouched key's is the user's genuine pre-swap copy and its restore,
+        being a value-for-value no-op, creates nothing to replace it.
 
         The discriminator is which keys a FORWARD write reached, which the
         injection below records rather than assumes.
@@ -1462,11 +1462,11 @@ class TestSwapUnreadableSourceIsNotAbsent:
         """The verdict the rollback purge keys on, at its source.
 
         `_write_account_credentials`'s own docstring calls the type
-        load-bearing and says `uv run pytest` cannot see it. Measured: with
-        the Keychain arm's `return retained` replaced by `return False` the
-        whole suite stayed green, while raising there instead failed 26 cases
-        and errored 121 -- so the branch is entered constantly and nothing
-        read what it answered. With the verdict lost the purge never runs and
+        load-bearing. Each backend arm returns the retention's verdict
+        itself, so each needs its own witness: a Keychain arm that returned
+        `False` instead would leave every file-mode case green.
+
+        With the verdict lost the purge never runs and
         the contaminated `.prev` survives.
         """
         store = ClaudeAccountSwitcher()._store
@@ -1614,9 +1614,9 @@ class TestTheReverseCanFailAndTheSkipMustSeeIt:
         `moved` is appended from a `finally` precisely so a signal past a
         rename is recorded, and `KeyboardInterrupt` is not `OSError` -- so it
         leaves `_swap_session_dirs` with `moved` full while `wrote_backups` is
-        still False. Gating `restores` on `wrote_backups` alone then skipped
-        every restore, the repair never ran, and both profiles stayed crossed
-        and live. Base was clean here because its restore was unconditional.
+        still False. Gating `restores` on `wrote_backups` alone would skip
+        every restore, so the repair would never run and both profiles would
+        stay crossed and live. `crossed_keys` is the other half of that gate.
         """
         from claude_swap import switcher as switcher_mod
 
@@ -1774,7 +1774,7 @@ class TestTheRollbackDecidesPerKey:
     def test_a_reverse_that_moved_nothing_does_not_announce_one(
         self, temp_home: Path, sample_sequence_data_with_org: dict, caplog
     ):
-        """`if undone:` keeps a reversal that never ran from being announced.
+        """`if undone:` keeps a reverse that moved nothing unannounced.
 
         The guard keeps the line from firing after a reverse that puts
         nothing back. A case that runs with `moved == []` cannot witness it:
@@ -1810,12 +1810,12 @@ class TestTheRollbackDecidesPerKey:
     def test_a_reverse_that_DID_move_is_named_in_the_summary(
         self, temp_home: Path, sample_sequence_data_with_org: dict, caplog
     ):
-        """The `elif undone:` arm, which had no witness on either tree.
+        """The `elif undone:` arm: a run whose only work is the reverse.
 
-        Every arm above it describes CREDENTIALS, so a run whose only work was
-        putting profiles back falls into none of them. Deleting the arm was
-        measured green; it then reports "no credential needed restoring",
-        which is the opposite report — it says nothing happened.
+        Every arm above it describes CREDENTIALS, so a run whose only work is
+        putting profiles back falls into none of them. Without the arm the
+        summary reads "no credential needed restoring", which is the opposite
+        report: it says nothing happened.
         """
         import logging
 
@@ -2049,9 +2049,9 @@ class TestTheRollbackDecidesPerKey:
         assert "credentials were restored" not in summary, (
             f"a restore that raised was reported as a restore: {said!r}"
         )
-        # THE ARM'S OWN CONTENT, not the absence of a word from a superseded
-        # draft. Keying on "nothing" was satisfied by the arm AND by its
-        # deletion, because the fallback wording carries no "nothing" either.
+        # THE ARM'S OWN CONTENT, not the absence of a word. A check keyed on
+        # "nothing" passes with the arm AND with the arm deleted, because
+        # the fallback wording carries no "nothing" either.
         assert "failed" in summary, (
             "every restore failed and the summary does not say so, so a "
             f"reader cannot tell it from a rollback with nothing to do: {said!r}"
@@ -2061,7 +2061,7 @@ class TestTheRollbackDecidesPerKey:
         # writes, while `wrote_any` is credential-only -- so "no RESTORE
         # landed" is false in this very state, where both config restores
         # landed and wrote files. "failed" alone is satisfied by either
-        # wording, which is how the correction shipped unwitnessed.
+        # wording, so this assert pins the noun.
         assert "no credential restore landed" in summary, (
             "the arm denies restores that landed: `wrote_any` is set only by "
             f"the credential branch, and two config restores wrote: {said!r}"
@@ -2118,10 +2118,10 @@ class TestTheRollbackDecidesPerKey:
     def test_a_rollback_with_nothing_crossed_does_not_claim_otherwise(
         self, temp_home: Path, sample_sequence_data_with_org: dict
     ):
-        """THE CONTROL for the clause above, and it was missing.
+        """THE CONTROL for the clause above.
 
-        Measured: with the clause fired unconditionally the whole file stayed
-        at 48 passed. Every rollback would then report crossed profiles, which
+        Fired unconditionally, the clause would make every rollback report
+        crossed profiles, which
         is the same defect in the other direction -- a reader who acts on it
         goes looking for two directories that are exactly where they belong.
         """
@@ -2160,8 +2160,8 @@ class TestTheRollbackDecidesPerKey:
 
         With one email the two coincide (`home(A) == crossed(B)`) and the
         repair lands by accident. With two they are disjoint, which is the
-        half of the population the guard was written for and the half it
-        cannot reach.
+        half of the population only the repair on the OTHER slot's key
+        reaches.
         """
         switcher = ClaudeAccountSwitcher()
         self._write(switcher, sample_sequence_data_with_org)
@@ -2276,7 +2276,7 @@ class TestTheRollbackDecidesPerKey:
     ):
         """The one state nothing else in the rollback can say.
 
-        Contained the failure, then dropped the answer: with the invalidation
+        Containing the failure must not drop the answer: with the invalidation
         denied AND the marker denied, the profile keeps the superseded
         credential, carries no marker, and `setup_session` reuses it -- its
         validity check is an identity check, not a generation check. The
@@ -2284,8 +2284,8 @@ class TestTheRollbackDecidesPerKey:
         from `crossed_keys` BEFORE the repair and prints identically when the
         repair succeeds.
 
-        The chokepoint one function above logs exactly this at ERROR. Removing
-        the wrong words from this arm removed the signal with them.
+        The chokepoint one function above logs exactly this at ERROR for its
+        own profile. This arm owes the same signal for the crossed one.
         """
         switcher = ClaudeAccountSwitcher()
         self._write(switcher, sample_sequence_data_with_org)
@@ -2327,7 +2327,7 @@ class TestTheRollbackDecidesPerKey:
         # THE EXCLUSIVE FRAGMENT. The sibling ERROR one function up fires on
         # the HOME profile and words the same fault without "crossed" -- and
         # the two faults co-occur, because one denied parent directory
-        # produces both. Only "crossed" names this arm.
+        # produces both. Only "crossed" tells this arm from that one.
         assert "crossed session profile" in said, (
             "the crossed profile kept its superseded credential AND got no "
             f"marker, and nothing said so: {said!r}"
@@ -2339,8 +2339,8 @@ class TestTheRollbackDecidesPerKey:
         """The overlap arm CLEARS a key; nothing was restored there.
 
         `original` is falsy in that branch, so no write is attempted -- and
-        the per-key handler said `restore failed` about a step that never
-        ran. The verb is chosen from `original` now, and this is what makes
+        `restore failed` would name a step that never ran. The handler
+        chooses the verb from `original`, and this case is what makes
         the choice observable: without it, pinning the word back to "restore"
         changes nothing the suite can see.
         """
@@ -2372,12 +2372,12 @@ class TestTheRollbackDecidesPerKey:
     def test_a_refused_credential_restore_IS_called_a_restore(
         self, temp_home: Path, sample_sequence_data_with_org: dict
     ):
-        """The other direction of the same verb, which nothing witnessed.
+        """The other direction of the same verb.
 
         Its sibling pins the falsy-`original` branch. With only that one,
         pinning the verb to the constant "clear" passes the whole file -- so
         the mirror defect (every genuine credential-restore failure named a
-        clear) had no witness at all, and the sibling's own negative assert
+        clear) needs this case, and the sibling's own negative assert
         `"creds restore failed" not in said` goes vacuous under that pinning.
         """
         switcher = ClaudeAccountSwitcher()
@@ -2417,14 +2417,14 @@ class TestTheRollbackDecidesPerKey:
     def test_a_refused_marker_still_purges_the_contaminated_prev(
         self, temp_home: Path, sample_sequence_data_with_org: dict
     ):
-        """The point of splitting the counter, and nothing pinned it.
+        """The point of splitting the counter.
 
         Counting a refused session marker into `failures` gates the `.prev`
         purge, and the retained generation is the OTHER account's material
         under this key -- what the purge block's own comment calls pure
-        contamination. The staging half of that split IS witnessed; this
-        half was not, so re-adding `and not repairs` to the purge gate left
-        the whole file green.
+        contamination. The staging half of that split has its own case; this
+        half needs one too, because re-adding `and not repairs` to the purge
+        gate changes nothing that case can see.
         """
         switcher = ClaudeAccountSwitcher()
         self._write(switcher, sample_sequence_data_with_org)
@@ -2482,9 +2482,9 @@ class TestTheRollbackDecidesPerKey:
 
         Its sibling makes the chokepoint RAISE. When the crossed profile is
         LIVE the chokepoint does not raise at all: it takes its marker branch,
-        logs a denied marker and returns normally -- so the rollback learns
-        nothing, `failures` stays 0, the staged pre-swap copies are discarded
-        and the summary reports success. Identical state, and this is the
+        logs a denied marker and returns False -- so the rollback must read
+        that answer and count it under `repairs`, or the summary would
+        not say the marker was refused. Identical state, and this is the
         likelier door: the crossed profile is the one MOST likely to be live.
         """
         switcher = ClaudeAccountSwitcher()
@@ -2538,20 +2538,20 @@ class TestTheRollbackDecidesPerKey:
     def test_a_crossed_profile_neither_lever_reached_is_reported(
         self, temp_home: Path, sample_sequence_data_with_org: dict
     ):
-        """The worse of the two repair failures was the uncounted one.
+        """The worse of the two repair failures is counted, not only logged.
 
-        Its `except Exception` sibling further down counts, and says why:
-        without the count the staged copies are discarded. The `OSError` arm
-        did not, so in the one state where a profile keeps serving a
-        superseded credential with NO marker, the rollback threw away every
-        remaining recovery copy and reported success -- the summary reads
-        `credentials were restored` with no failure clause, `_discard_staging`
-        deletes the staged pre-swap copies, and the purge gate
-        `wrote_backups and displaced and not failures` then drops both slots'
-        `.prev` generations.
+        The `OSError` arm fires when the crossed profile cannot be
+        invalidated. When the marker is denied too, the profile keeps serving
+        a superseded credential with nothing recorded on it, so the arm counts
+        that under `repairs`, as its `except Exception` sibling does.
 
-        Its sibling case passes `staging={}`, so the branch is inert there and
-        the accounting has never been observed.
+        The summary then names the profile as one that "could not be
+        invalidated or marked stale". Without the count it would report only
+        that a profile is still under the other slot's key.
+
+        The count stays out of `failures`: the restores landed, so the staged
+        pre-swap copy is redundant and is still discarded. `staging` holds a
+        real file here so that the case can see it go.
         """
         switcher = ClaudeAccountSwitcher()
         self._write(switcher, sample_sequence_data_with_org)
@@ -2711,8 +2711,8 @@ class TestTheRollbackDecidesPerKey:
     ):
         """THE OTHER HALF OF THE GUARD: the marker lands.
 
-        The case above pins that the ERROR fires when the marker is denied.
-        This one pins the other outcome: it stays quiet when the marker
+        `..._that_could_not_be_marked_either_is_reported` pins the denied
+        marker. This one pins the other outcome: it stays quiet when the marker
         lands. With the `if not` condition removed the ERROR fires on both
         outcomes, and an operator who sees this line on every contained
         rollback stops reading it.
@@ -2778,12 +2778,12 @@ class TestTheRollbackDecidesPerKey:
     def test_staged_copies_are_kept_on_a_partial_rollback(
         self, temp_home: Path, sample_sequence_data_with_org: dict
     ):
-        """The kept arm's REPORT had no witness -- not the arm itself.
+        """The kept arm's REPORT, not the arm itself.
 
-        Both arms were already reached end-to-end from `swap_accounts`: two
+        Both arms are reached end-to-end from `swap_accounts`: two
         same-email cases in this file assert the staged file's survival and
         its removal on disk, and they catch a swap of the arms and a deleted
-        discard. What nothing caught is deleting this arm's ERROR and its
+        discard. What they cannot catch is deleting this arm's ERROR and its
         user-facing warning, which leaves the last preserved material after a
         half-written swap sitting on disk with nobody told where.
         """
@@ -2872,9 +2872,9 @@ class TestTheRollbackDecidesPerKey:
         """`not failures` in the purge gate, and the counter that feeds it.
 
         The cleanup block is the ONLY writer of `failures` after the summary
-        is logged, so the purge gate is its only reader. Neither had a
-        witness: dropping `not failures` from the gate left the suite green,
-        and so did deleting the cleanup's `failures += 1`.
+        is logged; the purge gate and the staging arm read it. This case
+        witnesses two things: `not failures` in the gate, and the cleanup's
+        `failures += 1`.
 
         A partial rollback must preserve the maximum material -- the retained
         generation is the user's recovery copy when anything about the
