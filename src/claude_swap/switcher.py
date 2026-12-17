@@ -546,8 +546,8 @@ def _same_directory(left: Path, right: Path) -> bool:
 #: How long a switch may spend asking the policy question.
 #:
 #: The one caller is `_perform_switch`, AFTER its body has released the locks,
-#: so this no longer narrows a credentials-vs-roster window -- that window
-#: closed when the call moved out. What it bounds is the tail of `cswap switch`
+#: so this narrows no credentials-vs-roster window: the call is outside
+#: the locked body. What it bounds is the tail of `cswap switch`
 #: itself, on the path the autoswitch engine drives right before a lockout.
 #: NOT A WALL-CLOCK BOUND: urlopen applies this per blocking socket operation,
 #: so connect, handshake and each read get it separately. The fetch's own
@@ -881,12 +881,12 @@ class ClaudeAccountSwitcher:
 
         Claude Code caches `GET /api/claude_code/policy_limits` in
         `<config home>/policy-limits.json`, and every org-policy gate reads it
-        -- `/remote-control` among them. The fetch carries whatever account was
-        ACTIVE, the file is machine-wide, and nothing rewrote it when the
-        account changed, so one account's restrictions gated every session on
+        -- `/remote-control` among them. The fetch carries whatever account is
+        ACTIVE, the file is machine-wide, and the account change itself does
+        not rewrite it, so one account's restrictions can gate every session on
         the machine, including accounts the server places no restriction on.
 
-        DELETING IT IS NOT THE FIX, and the first cut of this did exactly that.
+        DELETING IT IS NOT THE FIX.
         **Absent means DENIED for the gates in that set** -- observed: with the
         file removed, `/remote-control` refuses. So dropping it would turn a
         stale-answer bug into a guaranteed outage for every session started

@@ -7406,12 +7406,12 @@ class TestSwitchSkipsBrokenSlots:
         Claude Code caches `GET /api/claude_code/policy_limits` in
         `<config home>/policy-limits.json`; `/remote-control` resolves
         `Ms('allow_remote_control')` -> `Hcd()` -> that file. The fetch carries
-        whatever account is ACTIVE, the file is machine-wide, and nothing
-        rewrote it when the account changed — so one account's restrictions
-        gated every session on the machine, including accounts with no such
-        restriction.
+        whatever account is ACTIVE, the file is machine-wide, and the account
+        change itself does not rewrite it, so one account's restrictions
+        can gate every session on the machine, including accounts with no
+        such restriction.
 
-        AND DELETING IT IS NOT THE FIX, which the first cut of this got wrong.
+        AND DELETING IT IS NOT THE FIX.
         Read out of the binary:
 
             function Ms(e){ let t=Hcd()
@@ -7722,8 +7722,8 @@ class TestThePolicyFetchReadsTheLiveStore:
         That case calls `fetch_policy_limits(switcher=s)` itself, so it stays
         green when the argument is dropped here -- and every stub in this file
         takes `**kwargs`, so a no-arg call is accepted everywhere. Dropping it
-        is the revert the comment at that line used to invite, and it silently
-        restores the keychain-only outage the seam was widened to fix.
+        silently restores the keychain-only outage that the
+        seam is widened to fix.
         """
         from claude_swap import switcher as switcher_mod
 
@@ -7789,9 +7789,9 @@ class TestThePolicyFetchIsBudgeted:
 
     The one call sits in `_perform_switch`, which wraps the locked body and
     runs after it returns -- policy is network I/O and the body holds Claude
-    Code's own locks. So this budget no longer narrows a
-    credentials-vs-roster window; that window closed when the call moved out.
-    What it still bounds is the tail of `cswap switch` itself, on the path the
+    Code's own locks. So this budget narrows no
+    credentials-vs-roster window, since the call is outside that body.
+    What it bounds is the tail of `cswap switch` itself, on the path the
     autoswitch engine drives right before a lockout, where `urlopen`'s 10s
     default is the whole delay a user waits through for a cache refresh that
     fails open anyway.
