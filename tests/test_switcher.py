@@ -5120,8 +5120,8 @@ class TestActiveAccountRefresh:
 
         refresh_input becomes `backup` when the live bytes moved or were
         cleared, which makes this a second backup-token POST outside
-        consume_backup_grant. Measured before the fix: with .consume-N.lock
-        held by another process, this path still POSTed the shared grant —
+        consume_backup_grant. Measured without the lock: with .consume-N.lock
+        held by another process, this path still POSTs the shared grant:
         one of the two POSTs wins, the loser gets invalid_grant, and the
         strike lands on a live account.
         """
@@ -21450,9 +21450,9 @@ class TestALoginLandsInItsOwnSlot:
         self, temp_home: Path, mock_claude_config: Path,
         sample_sequence_data: dict,
     ):
-        """A /login is the whole registration. An account no slot owns used
-        to be logged as "no managed slot owns it; backup left untouched" and
-        the login survived only until the next switch replaced it."""
+        """A /login is the whole registration. With no slot owning the account,
+        a login merely logged as "no managed slot owns it; backup left
+        untouched" would survive only until the next switch replaced it."""
         sample_sequence_data["activeAccountNumber"] = 2
         s = self._owner_slot_fixture(sample_sequence_data)
         live = self._blob("rt-new")

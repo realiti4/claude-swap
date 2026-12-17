@@ -185,8 +185,8 @@ DANGER_INTERVAL_S = poll_policy.URGENT_INTERVAL_S
 def proactive_switch_bar_pct(strategy: str, threshold: float) -> float:
     """The used-% a candidate is blocked at.
 
-    Originally a panel-only display helper ("where the proactive arm
-    fires"); since #321 also the value every landing-gate, ranking-key and
+    Where the proactive arm fires, as a panel displays it, and also the
+    value every landing-gate, ranking-key and
     label comparison in ``_rank_candidates_pass`` (and its TUI/decision-log
     mirrors) reads, except `dynamic_self_walled`, deliberately kept on the
     raw threshold (see its own comment).
@@ -395,7 +395,7 @@ def _perish_then_room_key(usage: dict | str | None, headroom: float, now: float)
     within ``PERISH_SOON_S`` first, soonest first (use it or lose it); the rest
     by most headroom. An account reset to 0% and not used since reports no
     ``resets_at``: it sits in the second group at full headroom, so it ranks
-    first there, never last as the old "unknown reset sorts to +inf" key had it."""
+    first there, never last as an "unknown reset sorts to +inf" key would have it."""
     reset_ts = _seven_day_reset_ts(usage, now)
     if reset_ts is not None and reset_ts - now <= PERISH_SOON_S:
         return (0, reset_ts, -headroom)
@@ -617,8 +617,8 @@ def _rank_dynamic_candidates(
     same question) — item 3b's floor (`cold_switch_cost_pct`) is a
     separate, HIGHER bar the caller applies on top for an ORDINARY cold
     admission (a walled candidate against a still-healthy active, or an
-    alternation partner). NOT true once `model_window_dropped` fires
-    (#321): there the caller's bar is `_blackout_retry_admission_bar`'s
+    alternation partner). NOT true once `model_window_dropped` fires:
+    there the caller's bar is `_blackout_retry_admission_bar`'s
     relative margin over what the active already reads on this axis (a
     cold candidate ALSO still floored at `cold_switch_cost_pct`, never
     lower — see that function's own docstring), because the question is a
@@ -653,7 +653,7 @@ def _blackout_retry_admission_bar(
     cold_floor: float | None = None,
 ) -> float:
     """The candidate admission bar once ``dynamic``'s unmodeled-retry has
-    legitimately dropped the model set for ranking (#321), shared by the
+    legitimately dropped the model set for ranking, shared by the
     `proactive` arm's `cold_floor` and the `dynamic-healthy` arm's
     walled-escape admission -- the SAME retry, the same question, in both
     places it is asked.
@@ -963,7 +963,7 @@ class PollEvent(AutoSwitchEvent):
             # WHAT actually blocks this candidate — a full 5h/7d block, or
             # only its pinned model's window (which the engine's fallback in
             # `_rank_candidates` can rank around; see `classify_candidate_block`).
-            # This candidate's own landing bar (#321), else the same fallback
+            # This candidate's own landing bar, else the same fallback
             # as `human()` below: `switch_bar`, never the raw `threshold`
             # alone under `dynamic`.
             kind, model = classify_candidate_block(
@@ -996,7 +996,7 @@ class PollEvent(AutoSwitchEvent):
             return "poll: no active account"
         num = self.active.get("number")
         h = self.headroom.get(str(num))
-        # The active's own bar stands in for the 5h line (#321), as in the engine.
+        # The active's own bar stands in for the 5h line, as in the engine.
         bar = self.switch_bar if self.switch_bar is not None else self.threshold
         line = bar
         wins = self.windows.get(str(num))
@@ -1530,7 +1530,7 @@ def classify_candidate_block(
     line is ``(100.0 - h) >= bar`` where ``h = 100 - max(pcts)``, i.e. the
     binding pct itself, and ``bar`` is
     ``proactive_switch_bar_pct(strategy, settings.threshold)`` — the raw
-    threshold for every strategy but ``dynamic``, #321), read per window
+    threshold for every strategy but ``dynamic``), read per window
     instead of folded across all of them. Three outcomes: ``"open"``
     (nothing blocks), ``"full"`` (a 5h/7d window blocks — no model choice
     escapes that one, named the same way a model block already is: the
@@ -1585,7 +1585,7 @@ def _model_window_binds_everywhere(
     (:func:`classify_candidate_block` returns ``"model"``, never
     ``"open"``) — i.e. dropping ``models`` is what rescues the fleet, not
     a stand-in for a genuine 5h/7d exhaustion. "A MODEL WINDOW IS NOT A
-    BLACKOUT" (#321) only holds where staying model-gated is worse than
+    BLACKOUT" only holds where staying model-gated is worse than
     every alternative; the moment ANY account (the active included, since
     it is always a key of ``usage``) is still OPEN with the model folded
     in, the window does not bind everywhere. `_rank_candidates`'s retry,
@@ -1600,7 +1600,7 @@ def _model_window_binds_everywhere(
     or a spend-only credit slot — is SKIPPED, never read as "open":
     ``classify_candidate_block([], threshold)`` returns ``"open"`` for that
     empty window list exactly as it would for a genuinely open account, so
-    one such account in the fleet silently disarmed this predicate for
+    one such account in the fleet would silently disarm this predicate for
     every genuinely model-only-walled account (measured: a
     spend-only slot #8 held `all accounts exhausted` while a real Fable
     candidate's 5h/7d sat open).
@@ -3002,7 +3002,7 @@ class AutoSwitchEngine:
         # it replaces that gate rather than layering onto it. `at-limit`/
         # `failover` keep the unchanged function entirely (their own
         # trigger literals never reach this block). NOT true once
-        # `model_window_dropped` fires below (#321): on that path the
+        # `model_window_dropped` fires below: on that path the
         # floor becomes `_blackout_retry_admission_bar`'s RELATIVE margin
         # over what the active already reads on the unmodeled axis,
         # precisely because the question there is a genuine rescue against
@@ -3141,7 +3141,7 @@ class AutoSwitchEngine:
                     settings.weekly_threshold, thresholds,
                 )
             ):
-                # A MODEL WINDOW IS NOT A BLACKOUT (#321) — ONLY where it
+                # A MODEL WINDOW IS NOT A BLACKOUT — ONLY where it
                 # binds everywhere (`_model_window_binds_everywhere`, the
                 # one predicate `_rank_candidates`'s own model retry also
                 # consumes): every candidate blocked only by the model set
@@ -3162,10 +3162,10 @@ class AutoSwitchEngine:
             # which is the unrelated land-bar/hold-bar rule). The active is
             # already walled (headroom in `(0, SPENT_HEADROOM_PCT]`) --
             # staying put is not an alternative here (see the comment
-            # above `_dynamic_rank`). A flat `>=` filter (pre-#321) dropped
+            # above `_dynamic_rank`). A flat `>=` filter would drop
             # every below-floor candidate outright, so a genuinely spent
-            # active with none clearing the floor sat refused
-            # (`below-floor`) tick after tick and only moved once it hit
+            # active with none clearing the floor would sit refused
+            # (`below-floor`) tick after tick and only move once it hit
             # 100% (`at-limit`) -- onto the very candidate the floor had
             # just refused. Taking `cold_ordered` unpartitioned
             # instead over-corrects: a below-floor
@@ -3256,7 +3256,7 @@ class AutoSwitchEngine:
                     settings.weekly_threshold, thresholds,
                 )
             ):
-                # A MODEL WINDOW IS NOT A BLACKOUT (#321), same retry as the
+                # A MODEL WINDOW IS NOT A BLACKOUT, same retry as the
                 # `proactive` arm above: `_dynamic_active_headroom` widens a
                 # fleet-wide-walled active's own headroom to its unmodeled
                 # value, which reads HEALTHY here rather than `at-limit` —
@@ -3279,20 +3279,20 @@ class AutoSwitchEngine:
             # on the active for a full chunk. The floor
             # (`_clears_the_landing_floor`, per-tier, below) is the ONLY
             # ordinary admission bar -- no comparison against
-            # `active_headroom` at all (under a headroom-gap ceiling, periodic
-            # cache-warm rotation never fired on the live fleet; a
-            # `77 vs 28` headroom gap sat refused 38 consecutive ticks on
-            # that ceiling, the since-removed
-            # `ALTERNATION_MAX_GIVEBACK_PCT`). That ceiling was
-            # unsatisfiable for exactly the shape it was meant to price: a
+            # `active_headroom` at all (a headroom-gap ceiling here would
+            # keep periodic cache-warm rotation from ever firing: a
+            # `77 vs 28` headroom gap would be refused on every tick under
+            # such a ceiling, such as an
+            # `ALTERNATION_MAX_GIVEBACK_PCT`). It would be
+            # unsatisfiable for exactly the shape it would price: a
             # partner warmed by departing the active at ITS OWN wall
             # (`proactive`, `_about_to_wall`) is necessarily a
-            # heavily-spent one, and the ceiling refused that same
+            # heavily-spent one, and the ceiling would refuse that same
             # partner the moment it cooled toward a healthy active -- a
             # near-equal pair born from an ordinary alternation swap
-            # (never a wall departure) was never the problem
+            # (never a wall departure) is never the problem
             # (`test_alternation_still_fires_for_a_near_equal_warm_
-            # partner` cleared the old ceiling fine). Safe with no ceiling:
+            # partner` clears such a ceiling fine). Safe with no ceiling:
             # headroom is not consumed by switching, so a wide gap gives
             # back nothing real, and the dwell chunk alone bounds the
             # cadence (one switch per `alternation_chunk_seconds`) -- an
@@ -3324,7 +3324,7 @@ class AutoSwitchEngine:
             # a lapsed rotation (no partner has switched inside the TTL,
             # `warm_ordered` empty) restarts on a cold one rather than
             # holding forever -- `_is_warm` still decides which tier a
-            # candidate sorts into, but no longer whether it is reachable at
+            # candidate sorts into, not whether it is reachable at
             # all. The floor is a per-tier reading of the same `cold_
             # switch_cost_pct` (below). A live rotation is unchanged
             # because `next(iter(...))` still finds its warm partner first
@@ -3390,12 +3390,12 @@ class AutoSwitchEngine:
             # classification; wrong for "is it fine to keep sitting here",
             # which is what decides whether to hold for warmth or escape.
             # Fires whenever the active is genuinely at its own wall —
-            # `partner`'s existence is no longer a VETO on this escape gate
-            # (the collapse removed it from here only, measured: a warm
-            # partner clearing the ordinary `cold_switch_cost_pct` bar held
+            # `partner`'s existence is no VETO on this escape gate
+            # (it vetoes nothing here; with such a veto a warm
+            # partner clearing the ordinary `cold_switch_cost_pct` bar holds
             # a genuinely-walled-right-now active for a full `alternation_
             # chunk_seconds` before taking the very candidate this escape
-            # would have picked immediately). It is still a hard gate on
+            # picks immediately). It is still a hard gate on
             # the ordinary dwell/alternation branch below (`elif partner is
             # None or ...`) -- an admissible warm partner not yet dwelt on
             # still holds there; only THIS escape, urgent by definition,
@@ -3438,7 +3438,7 @@ class AutoSwitchEngine:
                     # ever looks at warm; a candidate in that gap was
                     # refused by both). Warm carries no re-write cost, so
                     # it clears the plain relative margin
-                    # (`_blackout_retry_admission_bar`, #321); a COLD
+                    # (`_blackout_retry_admission_bar`); a COLD
                     # candidate still pays `cold_switch_cost_pct` to land
                     # and must ALSO clear that absolute floor, or a chain
                     # of merely-relative cold rewrites nets a real loss
@@ -3457,15 +3457,15 @@ class AutoSwitchEngine:
                         # the voluntary alternation admission above
                         # (`_clears_the_landing_floor`), which prices the
                         # re-write cost because nothing forces that move.
-                        # A strict `>` here once disagreed with the
-                        # reason label about a candidate sitting at
-                        # exactly the floor (measured: active unmodeled 5,
-                        # a cold peer at exactly 20.0 -- the escape
-                        # refused it while the label called it "cold"
-                        # [clearing the floor, merely dwelling]); the two
-                        # need not match any more, since the
-                        # label moved onto its own, stricter floor for the
-                        # voluntary path only.
+                        # A strict `>` here would refuse a candidate
+                        # sitting at exactly the floor (measured: active
+                        # unmodeled 5, a cold peer at exactly 20.0). This
+                        # forced move need not agree with the reason label
+                        # about a candidate there: the label reads its
+                        # own, stricter floor, so a peer that
+                        # clears this bare bar can still be held
+                        # by the voluntary path's
+                        # cost-adjusted one.
                         n for n in cold_ordered
                         if floor_headroom.get(n, 0.0) >= _blackout_retry_admission_bar(
                             floor_headroom, current, _cold_cost(n)
@@ -3473,10 +3473,10 @@ class AutoSwitchEngine:
                     ]
                 else:
                     # The widened `_about_to_wall`-alone gate above
-                    # also widened THIS branch's reach (no genuine
-                    # fleet-wide blackout, `blackout_escape` False) — it
-                    # had no cold cost term at all, so a cold candidate
-                    # merely resetting sooner could be taken over a
+                    # also reaches THIS branch (no genuine
+                    # fleet-wide blackout, `blackout_escape` False), and
+                    # with no cold cost term here a cold candidate
+                    # merely resetting sooner would be taken over a
                     # QUALIFIED warm partner, paying the real
                     # `cold_switch_cost_pct` rewrite for nothing.
                     # `model_gated_warm`/`model_gated_cold`, not
@@ -3542,8 +3542,8 @@ class AutoSwitchEngine:
                 # the floor -- or `below-floor` would blame a bar that
                 # already admitted it. Nothing can clear
                 # `_clears_the_landing_floor` while `partner is None`
-                # (the giveback ceiling that used to let a
-                # floor-clearing candidate fall through here as `cold` is gone),
+                # (no giveback ceiling lets a floor-clearing
+                # candidate fall through here as `cold`),
                 # so `below-floor` alone covers every cold candidate left
                 # in this branch.
                 #
@@ -4339,7 +4339,7 @@ class AutoSwitchEngine:
         to land: under every one of its own switch lines (`not binding.over`)
         -- the complement of `_every_account_above_threshold` for a peer with
         no switch threshold of its own (deliberately judged at the raw
-        `settings.threshold` and the weekly line, #321, so a peer's own line
+        `settings.threshold` and the weekly line, so a peer's own line
         does not move it), not `_rank_candidates`'s own landing gate, which
         under `dynamic` reads the wider `proactive_switch_bar_pct` bar
         instead; the two agree for every OTHER strategy, where `bar`
@@ -4479,7 +4479,7 @@ class AutoSwitchEngine:
             #             lines, the complement of
             #             `_every_account_above_threshold` for a peer with
             #             no switch threshold of its own (kept on the raw
-            #             `settings.threshold` and the weekly line, #321; a
+            #             `settings.threshold` and the weekly line; a
             #             peer's own line is not read), NOT
             #             `_rank_candidates`'s own landing gate, which
             #             reads the wider dynamic bar under `dynamic`.
@@ -4901,7 +4901,7 @@ class AutoSwitchEngine:
             if trigger == "at-limit"
             else None
         )
-        # THE BAR MOST ADMISSION/RANKING/LABEL DECISIONS BELOW READ (#321):
+        # THE BAR MOST ADMISSION/RANKING/LABEL DECISIONS BELOW READ:
         # under `dynamic` this is `proactive_switch_bar_pct`'s 97 (100 -
         # SPENT_HEADROOM_PCT), not `settings.threshold` (90) — the owner's
         # live case, account 4 at 7d 95%/headroom 5 with its reset hours
@@ -5035,7 +5035,7 @@ class AutoSwitchEngine:
         # recovery time is not a quota fact anyone can wait for.
         dynamic_landing = settings.strategy == "dynamic"
         # ONE NAME FOR BOTH THE GATE AND THE KEY. Deliberately NOT narrowed for
-        # `dynamic` (#321): the `waiting` flag below reads it for every
+        # `dynamic`: the `waiting` flag below reads it for every
         # strategy, including dynamic's own genuine at-limit blackouts.
         by_recovery_axis = (
             all_above
@@ -5270,10 +5270,10 @@ class AutoSwitchEngine:
                     # threshold `proactive`, or `at-limit` with the active not
                     # `about_to_wall`): admitted unconditionally, no reset
                     # comparison at all — this is `consume-first`'s BASE
-                    # behaviour, restored on the owner's word that it must
-                    # read exactly as deployed today, and not this PR's to
-                    # change; a real anti-flap gate here needs its own
-                    # authorized change. `dynamic` does not get this: its own
+                    # behaviour, kept exactly as it is: consume-first
+                    # reads it with no anti-flap comparison, and a real
+                    # anti-flap gate here needs its own
+                    # change. `dynamic` does not get this: its own
                     # `proactive`/`at-limit` triggers fall to the hysteresis
                     # leg below instead, same as `best`.
                     #
@@ -5287,12 +5287,12 @@ class AutoSwitchEngine:
                     # threshold above ~97 let a walled consume-first active
                     # take any real-headroom candidate regardless of reset
                     # order). `consume-first`'s behaviour is pinned
-                    # byte-identical to base (adr/0009); this PR has no
-                    # authorization to move it, so the escape is inert unless
+                    # byte-identical to base (adr/0009), so
+                    # the escape is inert unless
                     # `dynamic_landing` — which, for the same reason, this
                     # branch never reaches (dynamic's triggers fall to the
                     # hysteresis leg above). Left named, not deleted, so a
-                    # future authorized change for `dynamic` has the mirror
+                    # future change for `dynamic` has the mirror
                     # function ready rather than reinventing it.
                     if (
                         trigger in CONSUME_FIRST_STRATEGIES
@@ -5368,7 +5368,7 @@ class AutoSwitchEngine:
                 #
                 # TWO TIERS AND NOT ONE. Servability and landing health are
                 # different bars — `h > SPENT_HEADROOM_PCT` against
-                # `h > 100 - bar` (#321: `bar` is `proactive_switch_bar_pct`
+                # `h > 100 - bar` (`bar` is `proactive_switch_bar_pct`
                 # -- `settings.threshold` itself for consume-first, fixed at
                 # 97 for dynamic). Folded together, health hides servability
                 # inside its own top level. Their order is immaterial and
@@ -5439,7 +5439,7 @@ class AutoSwitchEngine:
                 # candidate for a Fable-10/5h-91 one).
                 #
                 # DELIBERATELY THE ACCOUNT'S OWN LINE (`settings.threshold`
-                # when it has none), NOT `bar` (#321).
+                # when it has none), NOT `bar`.
                 # `bar == 100 - SPENT_HEADROOM_PCT` for dynamic exactly, so
                 # `h > SPENT_HEADROOM_PCT and (100.0 - h) >= bar` would read
                 # `h > 3 and h <= 3` -- always false, silently disabling
@@ -5454,7 +5454,7 @@ class AutoSwitchEngine:
                 # on its own binding window, say) is demoted by THIS check.
                 # Not a "which candidate is blocked" decision either way --
                 # it only re-ranks within an already-admitted escape set --
-                # so it stays outside #321's scope.
+                # so it keeps the account's own line.
                 # `h > SPENT_HEADROOM_PCT` not asked here: the tier below
                 # checks `h <= SPENT_HEADROOM_PCT` FIRST, so this is only
                 # ever consulted once that has already failed.
@@ -5921,7 +5921,7 @@ class AutoSwitchEngine:
         it, so the binding and the headroom beside it read ONE set.
         ``threshold`` replaces ``settings.threshold`` as the 5h line (and the
         weekly lines while no weekly line is set): the account's effective
-        threshold from the tick's map, or the strategy's bar (#321). The
+        threshold from the tick's map, or the strategy's bar. The
         score stays on ``_ruler``'s one scale."""
         return binding_window(
             oauth.relevant_windows(
@@ -6404,8 +6404,8 @@ class AutoSwitchEngine:
                 return 0
             # NOBODY IS LISTENING. `cswap auto --json | head -1` closes the pipe
             # after one line; Python ignores SIGPIPE, so every later emit raises
-            # and used to be swallowed -- the engine kept ticking, kept
-            # switching accounts and kept holding `.auto-live.lock`, which also
+            # and swallowing that keeps the engine ticking, keeps it
+            # switching accounts and holding `.auto-live.lock`, which also
             # demotes any TUI opened afterwards, with nothing reaching a
             # terminal. Releasing the lock is `stop`'s job; no consumer
             # wraps `run_loop` in a `finally`, so what actually drops the

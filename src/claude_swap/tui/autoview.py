@@ -416,7 +416,7 @@ class AutoScreen(Screen):
         consume_first = bool(
             self._settings and self._settings.strategy in CONSUME_FIRST_STRATEGIES
         )
-        # THE BAR EVERY ADMISSION/LABEL DECISION BELOW READS (#321): under
+        # THE BAR EVERY ADMISSION/LABEL DECISION BELOW READS: under
         # `dynamic` this is `proactive_switch_bar_pct`'s 97, not the raw
         # `settings.threshold` — a candidate with hours left on its reset
         # is headroom `dynamic` exists to spend, not a blocked one. Every
@@ -535,7 +535,7 @@ class AutoScreen(Screen):
                 # A spend-axis account is never a ranking target regardless
                 # of `acc.disabled` (`relevant_windows` excludes spend, so
                 # `_rank` can't see it) -- but every OTHER row here says why
-                # it is never chosen, and this was the one silent exception.
+                # it is never chosen, and this row does too.
                 if acc.disabled:
                     entry.append("  auto-swap disabled", style=palette.muted)
                 # RANKED LAST EITHER WAY. Spend is not headroom: folding it
@@ -580,7 +580,7 @@ class AutoScreen(Screen):
                 # The CLASSIFICATION (open/model/full) reads the same way
                 # here as in the decision log — same helper,
                 # `classify_candidate_block`, the same strategy-aware `bar`
-                # the engine's own landing gate reads (#321). It still does
+                # the engine's own landing gate reads. It still does
                 # not fold in the engine's other, separate, stricter landing
                 # floor -- `cold_switch_cost_pct` in autoswitch.py -- a
                 # candidate clearing this label can still fail that one.

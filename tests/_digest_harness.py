@@ -45,7 +45,7 @@ class EngineHarness:
         self.temp_home = temp_home
         # Base-vs-head comparison (TestOutcomeDigestAgainstBase) drives the
         # SAME switcher/settings/clock through a different `AutoSwitchEngine`
-        # class (a pre-fix source loaded separately): this is the one hook
+        # class (another revision's source, loaded apart): this is the one hook
         # that needs, so the harness itself stays a single implementation.
         self._engine_cls = engine_cls or AutoSwitchEngine
         # get_backup_root() (switcher.py) resolves via Path.home() on every

@@ -2178,8 +2178,8 @@ class TestAutoScreen:
         self, tmp_path, fake_engine
     ):
         """`priority-consume-first` is a valid configured strategy that the
-        session cycle does not offer; `s` used to raise on it
-        (`tuple.index`). It starts the cycle over instead."""
+        session cycle does not offer; a bare `tuple.index` on it raises,
+        so `s` starts the cycle over instead."""
         import json as _json
 
         (tmp_path / "settings.json").write_text(_json.dumps({
@@ -2477,7 +2477,7 @@ class TestAutoScreen:
         the model-gated axis here would name #2 (99% Fable) the worse account
         when its real 5h is #3's better one: the two are on OPPOSITE sides of
         `-Fable, +5h` vs `+Fable, -5h`. Both Fable values sit over the dynamic
-        landing bar (97, not the raw 90 threshold, #321), or #2 reads "open"
+        landing bar (97, not the raw 90 threshold), or #2 reads "open"
         on the model axis directly and the model gate never needs to drop."""
         import json as _json
 
@@ -3283,7 +3283,7 @@ class TestUnswitchableRowsAreListed:
     def test_the_panel_admits_a_headroom_candidate_with_hours_to_reset_under_dynamic(
         self,
     ):
-        """The owner's live case (#321): account 4 at 7d 95%
+        """The owner's live case: account 4 at 7d 95%
         (headroom 5) with its reset hours away must read as open on the
         panel too, and rank ahead of a peer with more headroom but a
         reset days out -- the panel's label and its "Next best" order
@@ -3321,9 +3321,9 @@ class TestUnswitchableRowsAreListed:
 
     def test_the_panel_chips_include_the_window_its_label_names(self):
         """A row's chips and its label must read the SAME window set — a
-        `model`-blocked row used to name the scoped window in its label
-        while the chips, built from a literal 5h/7d pair, never printed it
-        at all. Account #4's real values: 5h 28%, 7d 70%, Fable 91%,
+        `model`-blocked row whose chips are a literal 5h/7d pair names the
+        scoped window in its label and never prints
+        it. Account #4's real values: 5h 28%, 7d 70%, Fable 91%,
         threshold 90, model Fable — the label already read `Fable-walled`;
         the chips must now show `Fable:91%` alongside `5h:28%`/`7d:70%`."""
         from claude_swap.settings import AutoSwitchSettings

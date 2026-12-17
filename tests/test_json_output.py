@@ -460,7 +460,7 @@ class TestListJsonUsableAt:
         self, switcher, strategy, blocked
     ):
         """``dynamic`` drops the model set when the model window binds every
-        account while 5h/7d are open (#321), so the list must not read that as
+        account while 5h/7d are open, so the list must not read that as
         a blackout; ``best`` never drops it, so the list keeps the block."""
         from claude_swap.settings import set_setting
         from claude_swap.usage_store import UsageEntry
