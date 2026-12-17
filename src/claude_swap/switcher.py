@@ -8249,11 +8249,11 @@ class ClaudeAccountSwitcher:
                             "again with: cswap login <number>"
                         )
                     if any(
-                        self._account_is_rotation_eligible(str(num))
+                        self._account_is_switchable(str(num))
                         for num in sequence
                     ):
                         raise ConfigError(
-                            "No accounts remain in rotation. Re-enable one with: "
+                            "No accounts remain in rotation.Re-enable one with: "
                             "cswap enable <num|email>"
                         )
                     raise ConfigError(

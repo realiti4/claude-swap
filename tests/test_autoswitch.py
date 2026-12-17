@@ -8302,3 +8302,13 @@ class TestLapsedLoginHeldOutOfRotation:
         out = capsys.readouterr().out
         assert out.count("run cswap login 2") == 1
         assert out.count("run cswap login 3") == 1
+
+    def test_with_no_live_login_all_disabled_and_lapsed_asks_to_re_enable(
+        self, harness, temp_home
+    ):
+        for num, email in enumerate(("a", "b", "c"), start=1):
+            harness.switcher.set_account_disabled(str(num), True)
+            self._login_ends(harness, num, f"{email}@example.com", -1)
+        (temp_home / ".claude.json").unlink()
+        with pytest.raises(ConfigError, match="cswap enable"):
+            harness.switcher.switch()
