@@ -223,8 +223,8 @@ class TestCliList:
 PLAN = {"plan": {"tier": "default_claude_max_20x"}, "fetchedAt": time.time()}
 
 # No reset times: a chip with a reset carries a countdown
-# (`5h(⟳1h59m):25%`), so the cases that fit a width or pin a row use this
-# entry, whose chips read `5h:25%`.
+# (`5h(⟳1h59m):25%`), so the dashboard cases that fit a width or pin a
+# row use this entry, whose chips read `5h:25%`.
 _CHIPS = UsageEntry(
     last_good={"five_hour": {"pct": 25.0}, "seven_day": {"pct": 10.0}},
     fetched_at=time.time() - 5.0,

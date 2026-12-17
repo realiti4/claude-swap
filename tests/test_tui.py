@@ -3060,9 +3060,9 @@ class TestUnswitchableRowsAreListed:
             assert len(ends) == 1, f"{window} percent not in one column: {ends} in {rows!r}"
 
     def test_5h_and_7d_columns_come_first_then_the_rest_in_first_seen_order(self):
-        """The column set is built in first-seen row order, so a first row
-        without a 5h window put 7d and its scoped windows ahead of 5h. 5h and
-        7d lead, whatever row came first; the rest keep first-seen order."""
+        """The column set is built in first-seen row order, which alone would
+        put 7d and its scoped windows ahead of 5h after a first row without 5h.
+        5h and 7d lead, whatever row came first; the rest keep first-seen order."""
         from claude_swap.settings import AutoSwitchSettings
 
         settings = AutoSwitchSettings(model="all", threshold=99.0)
@@ -3080,8 +3080,8 @@ class TestUnswitchableRowsAreListed:
         assert order == sorted(order), f"column order: {order} in {row!r}"
 
     def test_markers_start_in_one_column_and_a_bare_row_has_no_trailing_pad(self):
-        """The `limit reached` marker follows the chips, so it started
-        wherever the last chip happened to end. It must start at ONE column
+        """The `limit reached` marker follows the chips, and chip blocks
+        differ in width. It must start at ONE column
         on every row that has one, including a row that lacks the trailing
         window (no Fable chip, so its block is shorter), and a row with no
         marker must not carry the padding that only exists to line a marker
@@ -3116,9 +3116,9 @@ class TestUnswitchableRowsAreListed:
         assert starts["cccc@x.com"] is None and rows["cccc@x.com"] == rows["cccc@x.com"].rstrip(), rows
 
     def test_the_threshold_note_starts_in_the_status_column_on_every_row(self):
-        """The `limit N%` note is a status piece, so it starts in one column
-        on every row, whatever else the row carries, and the block kind stands
-        before it."""
+        """The `limit N%` note is a status piece: the status cell starts in one
+        column on every row, whatever else the row carries, and the block kind
+        stands before the note inside it."""
         from rich.cells import cell_len
 
         from claude_swap.settings import AutoSwitchSettings
@@ -3186,11 +3186,11 @@ class TestUnswitchableRowsAreListed:
 
     def test_the_panel_chips_include_the_window_its_label_names(self):
         """A row's chips and its label must read the SAME window set — a
-        `model`-blocked row used to name the scoped window in its label
-        while the chips, built from a literal 5h/7d pair, never printed it
-        at all. Account #4's real values: 5h 28%, 7d 70%, Fable 91%,
-        threshold 90, model Fable: the label already read `Fable limit reached`;
-        the chips must now show `Fable:91%` alongside `5h:28%`/`7d:70%`."""
+        `model`-blocked row whose chips are a literal 5h/7d pair names the
+        scoped window in its label and never prints
+        it. Account #4's real values: 5h 28%, 7d 70%, Fable 91%,
+        threshold 90, model Fable: the label reads `Fable limit reached`, so
+        the chips must show `Fable:91%` alongside `5h:28%`/`7d:70%`."""
         from claude_swap.settings import AutoSwitchSettings
 
         settings = AutoSwitchSettings(model="Fable", threshold=90.0)
@@ -3628,9 +3628,9 @@ class TestNextBestRowSlots:
     every marker is a named slot (number | email | usage | note | login), the
     note being the status pieces then `where` in one cell, and a slot starts
     in the SAME display column on every row of the block. A marker
-    adds no padding of its own: it fills a slot or a status key, and a
-    slot is as wide as its widest cell over every row
-    that fills it."""
+    adds no padding of its own: it fills a slot or a status key. A
+    slot is as wide as its widest cell, except that a free-text
+    usage note sizes nothing."""
 
     def _row(self, number, usage="chip", login=False, where=False, wide=False,
              on=()):
@@ -3737,7 +3737,7 @@ class TestNextBestRowSlots:
 
     def test_an_empty_column_takes_no_space_and_a_free_text_note_sizes_nothing(self):
         """No login or note anywhere: the usage slot sits two cells after the
-        email, as before. A free-text note (an unswitchable slot's sentinel)
+        email. A free-text note (an unswitchable slot's sentinel)
         sizes no column, so a long one does not push the status column out,
         and the slot after it follows the note after the gutter."""
         short = [self._row(1, on=("threshold",)), self._row(2, usage="spend")]
@@ -3893,7 +3893,7 @@ class TestNextBestRowSlots:
 
     def test_a_note_row_that_never_fits_does_not_move_the_chip_rows_login(self):
         """A note row wider than the panel even without its login is left out of
-        the fit as before: the chip rows keep the form they would have alone."""
+        the fit: the chip rows keep the form they would have alone."""
         chip_rows = [self._login_row(n) for n in (1, 2)]
         hopeless = self._login_row(3, "x" * 250)
         for width in (200, 55, 40):

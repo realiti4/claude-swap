@@ -2587,7 +2587,7 @@ class TestAdaptiveScheduler:
         The `for scoped in (3700, 4000, 4400)` loop that used to wrap this
         assertion is deleted: `_failure_backoff_s` takes no window argument,
         and the ONLY mechanism that ever made a scoped reset change the
-        computed wait — a trust-based clip against a soon-resetting window
+        computed wait (a trust-based clip against a soon-resetting window)
         is absent (see `usage_store.py`'s "NO TRUST
         TRIM AGAINST THE SERVER'S DEADLINE"). All three scoped values
         therefore drove byte-identical `waited`; the loop exercised nothing

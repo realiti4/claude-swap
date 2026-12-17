@@ -45,8 +45,8 @@ from tests.test_tui import (
 # the whole mini row are pinned as literals: the card's bar rows carry a wall
 # clock date and would rot daily.  Their invariance is asserted structurally
 # instead (see ``test_the_card_bar_rows_are_untouched``).  The two mini rows
-# pin chips that read ``5h:25%``, a colon between the window and its percent
-# (see ``golden_form``).  The re-login note
+# are not that engine's output: their chips read ``5h:25%`` where it prints
+# ``5h 25%`` (see ``golden_form``).  The re-login note
 # (tests/test_login_expiry.py) only joins a row while its login is due, so
 # these fixtures, which carry no expiry, render without it.
 GOLDEN_CARD_HEADER = " 2  dev (user2@example.com)  [personal]   ● active"

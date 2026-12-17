@@ -5074,8 +5074,8 @@ class TestActiveAccountRefresh:
         # for.
         #
         # `consume_backup_grant` has an acquire of its own, under the name
-        # `consume_lock`, which this test does not reach: mutating
-        # its `if not free:` to `if False:` leaves this test PASSING.
+        # `consume_lock`, which this test does not reach: mutating its
+        # `if not consume_lock.acquire():` to `if False:` leaves this test PASSING.
         #
         # `FileLock` waits 10s by default for a contended lock, so its timeout is
         # shortened below. The refusal under test does not depend on how long the
