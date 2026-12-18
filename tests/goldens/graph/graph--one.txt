@@ -4,10 +4,11 @@ Tokens this computer sent per window (input + cache): the use, not the limit|
      ├ 7d               ░_▇│█   2.8G   2.4G   2.8G  62%|
      ├ Fable            ░__│█   318M      0   318M 100%|
      ├ Opus 4.8         ░__│█    45M      0    45M  41%|
-     └ 5h                  │█   128M          128M  34%|
+     └ 5h                ░░│█   128M          128M  34%|
 │ now: right of it the window still running. Columns: billing periods; weeks (7d|
-and scoped windows share them); the 5h row shows only the window still running.|
+and scoped windows share them); 5h windows.|
 Each row is scaled to its peak. _ nothing sent.|
-░ began before the history (Nov 20).|
+░ began before the history (Nov 20), or rebuilt from requests, not confirmed by|
+the recorded readings.|
 Per-account figures are an estimate: each request is credited from cswap's|
 switch log, and the server's usage reading wins where they disagree.|

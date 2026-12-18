@@ -20,11 +20,17 @@ Cells
 ``▁`` to ``█`` is the tokens a window sent in eighths of the row's peak,
 rounded half up, and at least ``▁`` for anything sent (:func:`height`);
 ``_`` is a window that sent nothing; ``░`` is one ``Series.shown`` does not
-draw with a height: it began before the history, or unread transcripts
-could add to it (``token_series.complete``). The peak and the scale are
-the whole row's, so a cell reads the same at every width and beside every
-other account. A figure takes at most four characters (:func:`figure`),
-and ``≥`` marks a running window that is not counted in full yet.
+draw with a height: it began before the history, unread transcripts could
+add to it or move it (``token_series.complete``) or keep the rebuild
+unchecked, or it is a 5-hour window rebuilt from requests that the recorded
+readings have not confirmed. ``≈``
+after a row's label says the row draws rebuilt windows. The peak and the
+scale are the whole row's, so a cell reads the same at every width and
+beside every other account. A figure takes at most four characters
+(:func:`figure`), and ``≥`` marks a running window that is not counted in
+full yet; a running window whose bounds do not stand
+(``Series.now_confirmed``), such as one rebuilt from requests while a
+transcript is unread, has no figure and no percentage.
 
 Widths
 ------
@@ -42,8 +48,10 @@ Legend
 ------
 Under the rows, wrapped to at most :data:`PROSE_COLUMNS`: what the columns
 are, how a row is scaled, and only the marks a drawn cell shows (``_``,
-``‹`` and each cause of a ``░``); the still-reading line while transcripts
-are unread; and last the sentence ``cswap tokens`` states the estimate in.
+``‹`` and each cause of a ``░``; with ``tokens.show`` off, that of a
+rebuilt window names the setting, since no usage reading is then recorded
+to confirm it); the still-reading line while transcripts are unread; and
+last the sentence ``cswap tokens`` states the estimate in.
 """
 
 from __future__ import annotations
@@ -83,7 +91,7 @@ _PCT_W = 5
 _FIGURE_SETS = (("peak", "last", "now"), ("peak", "now"), ("now",), ())
 
 # The causes of a ░ cell, in the order the legend names them.
-_BEFORE, _UNREAD = "before", "unread"
+_BEFORE, _UNREAD, _REBUILT = "before", "unread", "rebuilt"
 
 
 def figure(n: int) -> str:
@@ -166,7 +174,9 @@ def _rows(account: GraphAccount, now: float) -> list[_Row]:
         if row is None or not row.windows:
             continue
         label = shorten(row.label, LABEL_MAX)
-        peak, last, running = row.peak, row.last, row.now
+        if any(window.approximate and row.shown(window) for window in row.windows):
+            label += " ≈"
+        peak, last, running = row.peak, row.last, row.now_confirmed
         now_text = ""
         if running is not None:
             now_text = ("" if running.complete else "≥") + figure(running.sent)
@@ -307,7 +317,10 @@ def _cause(row: _Row, window: Window, graph: TokenGraph) -> str:
         return _UNREAD
     if token_series.before_history(window.start, coverage, row.kind == "scoped"):
         return _BEFORE
-    return _UNREAD
+    if not window.complete or not coverage.complete:
+        # While a transcript is unread, the rebuild is not checked yet.
+        return _UNREAD
+    return _REBUILT
 
 
 def _cell(row: _Row, window: Window, graph: TokenGraph, palette: Palette, marks: _Marks) -> tuple[str, str]:
@@ -377,7 +390,11 @@ def _legend(
         )
     elif "7d" in kinds or "scoped" in kinds:
         columns.append("weeks")
-    if "5h" in kinds:
+    five_hour = [row for _account, rows in accounts for row in rows if row.kind == "5h"]
+    if any(row.past for row in five_hour):
+        rebuilt = any(row.label.endswith(" ≈") for row in five_hour)
+        columns.append("5h windows (≈ marks rebuilt ones)" if rebuilt else "5h windows")
+    elif five_hour:
         columns.append("the 5h row shows only the window still running")
     out = ["│ now: right of it the window still running. Columns: " + "; ".join(columns) + "."]
     scale = "Each row is scaled to its peak."
@@ -396,6 +413,12 @@ def _legend(
         causes.append(f"began before the history ({since})")
     if _UNREAD in marks.causes:
         causes.append("not fully read yet")
+    if _REBUILT in marks.causes and graph.recording:
+        causes.append("rebuilt from requests, not confirmed by the recorded readings")
+    elif _REBUILT in marks.causes:
+        causes.append(
+            "rebuilt from requests, not confirmed: usage readings are recorded only while tokens.show is on"
+        )
     if causes:
         out.append("░ " + ", or ".join(causes) + ".")
     if coverage is not None and not coverage.complete:

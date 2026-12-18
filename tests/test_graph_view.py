@@ -45,22 +45,22 @@ def _coverage(history_from=HISTORY, models_from=MODELS, pending_until=None) -> C
     return Coverage(NOW, pending_until, 0 if pending_until is None else 1, history_from, NOW - 8 * DAY, models_from)
 
 
-def _weeks(sents, *, end=RESET, length=WEEK, incomplete=(), running=True) -> tuple[Window, ...]:
+def _weeks(sents, *, end=RESET, length=WEEK, incomplete=(), approximate=(), running=True) -> tuple[Window, ...]:
     """Windows of ``length`` with ``sents``, oldest first, the last ending at
-    ``end`` and running when ``running``; the indexes in ``incomplete`` are
-    marked so."""
+    ``end`` and running when ``running``; the indexes in ``incomplete`` and
+    ``approximate`` are marked so."""
     count = len(sents)
     return tuple(
         Window(end - (count - i) * length, end - (count - i - 1) * length, sent, 0, 0, 0,
-               i not in incomplete, running and i == count - 1)
+               i not in incomplete, i in approximate, running and i == count - 1)
         for i, sent in enumerate(sents)
     )
 
 
-def _series(label, sents, pct=None, *, age=600.0, **kw) -> Series:
+def _series(label, sents, pct=None, *, age=600.0, confirmed=False, **kw) -> Series:
     resets_at = _iso(kw.get("end", RESET)) if pct is not None else None
     fetched_at = NOW - age if pct is not None else None
-    return Series(label, _weeks(sents, **kw), pct, resets_at, fetched_at)
+    return Series(label, _weeks(sents, **kw), pct, resets_at, fetched_at, confirmed)
 
 
 def _account(number=8, *, billing=(1200 * M, 2900 * M, 3600 * M), seven_day=None, scoped=(), five_hour=None,
@@ -200,6 +200,22 @@ class TestCells:
         line = _row(_page(_graph(_account(seven_day=row))), "7d")
         assert "█│░" in line and line.endswith("100M   100M   ≥50M   9%")
 
+    def test_a_rebuilt_window_draws_only_once_confirmed_and_marks_its_row(self):
+        unconfirmed = _series("5h", [7 * M, 9 * M, 6 * M], 40.0, length=5 * H, end=NOW + 2 * H, approximate=(0, 2))
+        lines = _page(_graph(_account(five_hour=unconfirmed)))
+        # Its running window is rebuilt too, so it has no figure and no percentage.
+        assert _row(lines, "5h").split()[2:] == ["░█│░", "9.0M", "9.0M"]
+        confirmed = replace(unconfirmed, rebuild_confirmed=True)
+        lines = _page(_graph(_account(five_hour=confirmed)))
+        assert _row(lines, "5h ≈").split()[3:] == ["▆█│▅", "9.0M", "9.0M", "6.0M", "40%"]
+
+    def test_a_rebuilt_running_window_has_no_figure_while_a_transcript_is_unread(self):
+        # Its sum so far is then no lower bound: an unread request could open it earlier.
+        confirmed = _series("5h", [7 * M, 9 * M, 6 * M], 40.0, length=5 * H, end=NOW + 2 * H, approximate=(0, 2),
+                            incomplete=(2,), confirmed=True)
+        lines = _page(_graph(_account(five_hour=confirmed), coverage=_coverage(pending_until=NOW - H)))
+        assert _row(lines, "5h ≈").split()[3:] == ["▆█│░", "9.0M", "9.0M"]
+
     def test_the_percentage_goes_once_its_window_has_reset(self):
         row = _series("7d", [100 * M, 50 * M], 30.0, end=NOW + WEEK)
         passed = replace(row, resets_at=_iso(NOW - H))
@@ -224,6 +240,7 @@ class TestCells:
         assert [cell_len(line[:line.index("│")]) for line in _rows(_page(graph))] == [rule, rule]
 
     def test_a_row_without_a_running_window_ends_at_the_rule(self):
+        # A 5-hour row whose reading names no window open.
         five = _series("5h", [7 * M, 9 * M], 40.0, length=5 * H, end=NOW - H, running=False)
         line = _row(_page(_graph(_account(five_hour=five))), "5h")
         assert line.split()[2:] == ["▆█│", "9.0M", "9.0M"]
@@ -347,13 +364,37 @@ class TestLegend:
         same = _coverage(models_from=HISTORY)
         assert "per model" not in _legend(_page(_graph(_team(), coverage=same)))
 
+    def test_each_cause_of_an_undrawn_window(self):
+        unread = _series("7d", [1 * M, 2 * M, 3 * M], 9.0, end=NOW + DAY)
+        rebuilt = _series("5h", [7 * M, 9 * M], 40.0, length=5 * H, end=NOW + 2 * H, approximate=(0,))
+        account = _account(billing=(1 * M,), seven_day=replace(unread, windows=unread.windows[:1] + tuple(
+            replace(w, complete=False) for w in unread.windows[1:])), five_hour=rebuilt)
+        legend = _legend(_page(_graph(account)))
+        assert "░ not fully read yet, or rebuilt from requests, not confirmed by the recorded readings." in legend
+        # While a transcript is unread, the rebuild is not checked yet either.
+        legend = _legend(_page(_graph(account, coverage=_coverage(pending_until=NOW - 2 * DAY))))
+        assert ("░ not fully read yet. "
+                "Still reading this computer's logs: ░ windows may fill in; run again.") in legend
+
+    def test_while_no_reading_is_recorded_a_rebuilt_window_names_the_setting(self):
+        rebuilt = _series("5h", [7 * M, 9 * M], 40.0, length=5 * H, end=NOW + 2 * H, approximate=(0,))
+        graph = replace(_graph(_account(billing=(1 * M,), billing_incomplete=(), five_hour=rebuilt)), recording=False)
+        legend = _legend(_page(graph))
+        assert ("░ rebuilt from requests, not confirmed: usage readings are recorded only while tokens.show "
+                "is on.") in legend
+        assert "by the recorded readings" not in legend
+        # Without such a window the setting goes unnamed.
+        assert "tokens.show" not in _legend(_page(replace(_graph(_team()), recording=False)))
+
     def test_before_the_first_full_read_every_undrawn_window_is_not_fully_read(self):
         coverage = Coverage(NOW, NOW, 10, None, 0.0, None)
-        account = _team()
+        # A rebuilt 5-hour window the readings have not confirmed is one of them.
+        account = _team(five_hour=_series("5h", [7 * M, 9 * M], 40.0, length=5 * H, end=NOW + 2 * H,
+                                          approximate=(0,)))
         incomplete = replace(account, series=replace(account.series, billing=Series("billing", tuple(
             replace(w, complete=False) for w in account.series.billing.windows))))
         legend = _legend(_page(_graph(incomplete, coverage=coverage)))
-        assert "░ not fully read yet." in legend and "began before" not in legend
+        assert "░ not fully read yet." in legend and "began before" not in legend and "rebuilt" not in legend
 
     def test_the_per_model_start_is_no_cause_for_a_7d_window(self):
         # A 7d window read in part, begun after the history start and before
@@ -376,6 +417,13 @@ class TestLegend:
         no_7d = _ultra(seven_day=None)
         assert "weeks (each row by its own reset)" in _legend(_page(_graph(_team(), no_7d)))
         assert "Columns: billing periods; weeks." in _legend(_page(_graph(_ultra(seven_day=None))))
+
+    def test_a_5h_row_with_past_windows_names_them(self):
+        five = _series("5h", [7 * M, 9 * M], 40.0, length=5 * H, end=NOW + 2 * H)
+        assert "; 5h windows." in _legend(_page(_graph(_account(five_hour=five))))
+        confirmed = replace(_series("5h", [7 * M, 9 * M], 40.0, length=5 * H, end=NOW + 2 * H, approximate=(0,)),
+                            rebuild_confirmed=True)
+        assert "; 5h windows (≈ marks rebuilt ones)." in _legend(_page(_graph(_account(five_hour=confirmed))))
 
     def test_the_prose_wraps_at_eighty_columns_on_a_wider_page(self):
         lines = _page(_graph(), 200)
@@ -457,17 +505,21 @@ def _account_windows(days: int) -> int:
     return count(31 * DAY) + 4 * count(WEEK) + count(5 * H)
 
 
-def _windows_for(days: int, length: float, end: float, rng: random.Random, *, reading: bool = False,
-                 history: float) -> tuple[Window, ...]:
-    """Windows of ``length`` over ``days`` up to ``end``, the last one running."""
+def _windows_for(days: int, length: float, end: float, rng: random.Random, *, rebuilt: bool = False,
+                 reading: bool = False, history: float) -> tuple[Window, ...]:
+    """Windows of ``length`` over ``days`` up to ``end``, the last one
+    running; with ``rebuilt``, half of them rebuilt, and a quarter of such
+    rows without a running window, as a 5-hour row whose reading names none."""
     count = max(1, int(days * DAY // length) + 1)
     start = end - count * length
+    running = not (rebuilt and rng.random() < 0.25)
     windows = []
     for i in range(count):
         begin = start + i * length
         sent = rng.choice([0, rng.randrange(1, 2000), rng.randrange(1, 10**9), rng.randrange(1, 2 * 10**12)])
         complete = begin >= history and not (reading and begin > NOW - 2 * DAY) and rng.random() > 0.05
-        windows.append(Window(begin, begin + length, sent, 0, 0, 0, complete, i == count - 1))
+        windows.append(Window(begin, begin + length, sent, 0, 0, 0, complete, rebuilt and rng.random() < 0.5,
+                              running and i == count - 1))
     return tuple(windows)
 
 
@@ -475,9 +527,10 @@ def _made_up_account(number: int, days: int, rng: random.Random, history: float,
     """One made-up account of a kind picked by ``number``: Team, Ultra, a
     null 7d, or billing only; with one to three per-model rows, one with a
     21-character name; a long email, an alias and a tag on some; stale and
-    fresh readings."""
+    fresh readings; rebuilt 5-hour windows with and without the gate."""
     kind = number % 4
     age = rng.choice([60.0, 3 * H, 3 * DAY])
+    gate = rng.random() < 0.5
 
     def weekly(label: str) -> Series:
         windows = _windows_for(days, WEEK, RESET + rng.choice([0, 3 * H]), rng, history=history, reading=reading)
@@ -490,8 +543,8 @@ def _made_up_account(number: int, days: int, rng: random.Random, history: float,
         names = ["Fable", "Opus 4.8", "A model with 21 chars"][:rng.randint(1, 3)]
         five = None
         if kind != 1:
-            windows = _windows_for(days, 5 * H, NOW + 2 * H, rng, history=history, reading=reading)
-            five = Series("5h", windows, rng.uniform(0, 100), _iso(windows[-1].end), NOW - age)
+            windows = _windows_for(days, 5 * H, NOW + 2 * H, rng, rebuilt=True, history=history, reading=reading)
+            five = Series("5h", windows, rng.uniform(0, 100), _iso(windows[-1].end), NOW - age, gate)
         series = AccountSeries(billing, "subscription", None if kind == 2 else weekly("7d"),
                                tuple(weekly(name) for name in names), five)
     email = "platform-engineering@acme-corporation.example" if number % 3 == 0 else f"user{number}@example.com"
@@ -546,7 +599,8 @@ def test_every_page_fits_its_width(days, accounts):
 
 @pytest.mark.parametrize("columns", [40, 60, 100])
 def test_a_cut_row_shows_its_newest_windows_after_the_mark(columns):
-    # An account with every row, its 5-hour row without a running window.
+    # An account with every row, its 5-hour row without a running window,
+    # as when its reading names none.
     made_up = _made_up_graph(400, 4)
     account = made_up.accounts[3]
     five_hour = account.series.five_hour

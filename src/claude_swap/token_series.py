@@ -25,9 +25,11 @@ own schedule. A row whose reading names no reset takes the newest one
 recorded for it (:func:`weekly_anchor`), and has no windows without one.
 
 The running 5-hour window is the one the reading names, while its reset
-lies ahead. A reading of an idle 5-hour window names no reset and so no
-window; the list counts such a fresh reading's figure from when it was
-taken.
+lies ahead. A past 5-hour window opened at the account's first request
+after the one before it reset, so its bounds and sums come from the ledger
+(``tokens.py``, "Past 5-hour windows") and are handed in whole. A reading
+of an idle 5-hour window names no reset and so no window; the list counts
+such a fresh reading's figure from when it was taken.
 
 Sums
 ----
@@ -47,7 +49,15 @@ a per-model window that starts before the fold line also starts at or
 after ``modelsFrom``. A window that ended by the fold line is complete
 whatever is still unread, because the ledger drops a request sent before
 that line as a copy of one it counted already (``Ledger._record_request``);
-the list's figures do not use that rule.
+the list's figures do not use that rule. A 5-hour window rebuilt from
+requests that starts at or after the fold line is complete only once every
+file is read, because an unread request before it would open it earlier;
+one that starts before the line was stored by a fold, which runs only then.
+A rebuilt 5-hour window draws with a height only once the recorded readings
+confirm the rebuild for its account (:meth:`Series.shown`), and a rebuilt
+running window has a figure only then too: until it is complete, its sum so
+far is no lower bound, since the window that opened earlier would have
+reset sooner (:meth:`Series.now_confirmed`).
 """
 
 from __future__ import annotations
@@ -77,8 +87,9 @@ class Window:
     """One column of a row: the tokens sent and received from ``start`` to ``end``.
 
     ``cache_read`` and ``cache_write`` are part of ``sent``. ``complete``
-    says the sum is final (module docstring, "Complete"), and ``current``
-    marks the window still running.
+    says the sum is final (module docstring, "Complete"); ``approximate``
+    marks a 5-hour window rebuilt from requests, and ``current`` the window
+    still running.
     """
 
     start: float
@@ -88,6 +99,7 @@ class Window:
     cache_read: int
     cache_write: int
     complete: bool
+    approximate: bool = False
     current: bool = False
 
 
@@ -98,6 +110,8 @@ class Series:
     ``label`` names the measure (``billing``, ``7d``, a per-model window's
     name, ``5h``). ``pct``, ``resets_at`` (as the usage API sent it) and
     ``fetched_at`` describe the stored reading as read; billing has none.
+    ``rebuild_confirmed`` says whether the row's rebuilt windows draw with a
+    height.
     """
 
     label: str
@@ -105,15 +119,30 @@ class Series:
     pct: float | None = None
     resets_at: str | None = None
     fetched_at: float | None = None
+    rebuild_confirmed: bool = False
+
+    def confirmed(self, window: Window) -> bool:
+        """Whether the bounds of ``window`` stand: it was not rebuilt from
+        requests, or the recorded readings confirm the rebuild
+        (``rebuild_confirmed``) and it is complete (module docstring,
+        "Complete"); before then an unread request could open it earlier."""
+        return not window.approximate or (self.rebuild_confirmed and window.complete)
 
     def shown(self, window: Window) -> bool:
         """Whether ``window`` draws with a height, rather than as not counted in full."""
-        return window.complete
+        return window.complete and self.confirmed(window)
 
     @property
     def now(self) -> Window | None:
         """The running window, if one is."""
         return next((window for window in reversed(self.windows) if window.current), None)
+
+    @property
+    def now_confirmed(self) -> Window | None:
+        """The running window while its bounds stand (:meth:`confirmed`),
+        else None: only then does it have a figure and a start."""
+        running = self.now
+        return running if running is not None and self.confirmed(running) else None
 
     @property
     def last(self) -> Window | None:
@@ -177,12 +206,15 @@ class TokenGraph:
     """Every account's rows as of ``now``. ``coverage`` is how far the
     ledger has read, None when nothing was: ``failed`` when an error
     stopped the read, else Claude Code has no transcripts here; there are
-    no rows then."""
+    no rows then. ``recording`` says whether usage readings are recorded
+    (``tokens.show``): they confirm the 5-hour windows rebuilt from
+    requests."""
 
     accounts: tuple[GraphAccount, ...]
     coverage: Coverage | None
     now: float
     failed: bool = False
+    recording: bool = True
 
 
 class TokenIndex:
@@ -287,10 +319,15 @@ def before_history(start: float, coverage: Coverage, per_model: bool = False) ->
     )
 
 
-def complete(start: float, end: float, coverage: Coverage, fragment: str | None = None) -> bool:
+def complete(
+    start: float, end: float, coverage: Coverage, fragment: str | None = None, rebuilt: bool = False
+) -> bool:
     """Whether the sum of a window, of the models ``fragment`` selects when
-    given, is final (module docstring, "Complete")."""
+    given, is final, and for a 5-hour window ``rebuilt`` from requests also
+    its bounds (module docstring, "Complete")."""
     if coverage.scanned_at is None or before_history(start, coverage, fragment is not None):
+        return False
+    if rebuilt and start >= coverage.ingest_from and not coverage.complete:
         return False
     return coverage.covers(start) or end <= coverage.ingest_from
 
@@ -386,6 +423,8 @@ def account_series(
     *,
     since: float | None = None,
     weekly_resets: Mapping[str, Sequence[float]] | None = None,
+    five_hour_past: Sequence[tuple] = (),
+    rebuild_confirmed: bool = False,
 ) -> AccountSeries:
     """Return one account's rows.
 
@@ -395,8 +434,11 @@ def account_series(
     window that holds ``since`` (None for the whole history), never before
     :func:`earliest`. ``weekly_resets`` maps a weekly row's label (``7d`` or
     a per-model window's name) to the resets recorded for it, for a reading
-    that names none. The 5-hour row holds the running window the reading
-    names, if any.
+    that names none. ``five_hour_past`` are the 5-hour windows the ledger
+    placed, oldest first, each ``(start, end, sent, received, cache read,
+    cache write, rebuilt)``, and ``rebuild_confirmed`` whether its rebuilt
+    ones draw with a height; without them the 5-hour row holds the running
+    window the reading names, if any.
     """
     floor = earliest(coverage, now)
     if since is not None:
@@ -423,7 +465,21 @@ def account_series(
     five_hour = None
     window = usage.get("five_hour")
     if isinstance(window, dict):
+        windows = [
+            Window(
+                start, end, sent, received, read, write, complete(start, end, coverage, rebuilt=rebuilt),
+                approximate=rebuilt, current=start <= now < end,
+            )
+            for start, end, sent, received, read, write, rebuilt in five_hour_past
+            if end > floor
+        ]
         running = five_hour_bounds(window.get("resets_at"), now)
-        windows = _summed(index, [running], coverage, now) if running is not None else ()
-        five_hour = Series(oauth.FIVE_HOUR_LABEL, windows, *_reading(window), fetched_at)
+        if running is not None:
+            # The reading names the running window exactly; it replaces any
+            # window the ledger placed over it.
+            windows = [placed for placed in windows if placed.end <= running[0]]
+            windows.extend(_summed(index, [running], coverage, now))
+        five_hour = Series(
+            oauth.FIVE_HOUR_LABEL, tuple(windows), *_reading(window), fetched_at, rebuild_confirmed
+        )
     return AccountSeries(billing, anchor, seven_day, scoped, five_hour)

@@ -17,7 +17,7 @@ from unittest.mock import patch
 
 import pytest
 
-from claude_swap import paths, tokens
+from claude_swap import paths, tokens, usage_readings
 from claude_swap.exceptions import MigrationError
 from claude_swap.models import Platform
 from claude_swap.paths import (
@@ -48,7 +48,7 @@ def isolated_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 
 def _fill_history(root: Path, home: Path) -> dict[str, bytes]:
     """Fill ``root``'s history/ as a first run does, with a token ledger read
-    from a made-up transcript, and return its files."""
+    from a made-up transcript and one usage reading, and return its files."""
     project = home / ".claude" / "projects" / "-home-x-app"
     project.mkdir(parents=True, exist_ok=True)
     sent = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 60))
@@ -56,6 +56,9 @@ def _fill_history(root: Path, home: Path) -> dict[str, bytes]:
         "id": "m1", "model": "claude-opus-5-5", "usage": {"input_tokens": 5, "output_tokens": 1}}}
     (project / "s.jsonl").write_text(json.dumps(reply) + "\n")
     assert tokens.Ledger(root, config_dir=home / ".claude").refresh(tokens.Roster({}), force=True)
+    now = time.time()
+    reading = usage_readings.Reading("1", "user@example.com", "", {"five_hour": {"pct": 1.0}}, now)
+    assert usage_readings.record(root, [reading], now) == 1
     return _history_files(root)
 
 
@@ -371,9 +374,9 @@ class TestMigrateLegacyBackupDir:
     def test_target_history_is_carried_across_when_the_legacy_has_none(
         self, isolated_home: Path
     ):
-        """A first run on a fresh box may write the token history before the
-        legacy root is synced in. That history cannot be rebuilt, so the move
-        keeps it while the cache and the log go."""
+        """A first run on a fresh box may write the token and usage history
+        before the legacy root is synced in. That history cannot be rebuilt,
+        so the move keeps it while the cache and the log go."""
         legacy = isolated_home / LEGACY_BACKUP_DIRNAME
         legacy.mkdir()
         (legacy / "sequence.json").write_text('{"src": "legacy"}')
@@ -412,6 +415,7 @@ class TestMigrateLegacyBackupDir:
         root = {"target": target, "legacy": legacy}
         (root[locks_in] / "history").mkdir()
         (root[locks_in] / "history" / ".tokens.lock").write_text("")
+        (root[locks_in] / "history" / ".usage-readings.lock").write_text("")
         if history_in == "legacy":
             (legacy / "history").mkdir()
             (legacy / "history" / "tokens.json").write_text('{"src": "legacy"}')
@@ -440,7 +444,7 @@ class TestMigrateLegacyBackupDir:
         with pytest.raises(MigrationError, match="Refusing to merge") as refused:
             migrate_legacy_backup_dir(target)
         assert "history/" in str(refused.value)
-        assert _history_files(target) == saved and len(saved) == 2
+        assert _history_files(target) == saved and len(saved) == 5
         assert _history_files(legacy) == {"tokens.json": b'{"src": "legacy"}'}
         assert (legacy / "sequence.json").read_text() == '{"src": "legacy"}'
         assert (target / "claude-swap.log").read_text() == "noise"
@@ -487,7 +491,7 @@ class TestMigrateLegacyBackupDir:
 
         assert migrate_legacy_backup_dir(target) is True
         assert not legacy.exists()
-        assert _history_files(target) == saved and len(saved) == 2
+        assert _history_files(target) == saved and len(saved) == 5
         assert sorted(path.name for path in target.iterdir()) == ["history", "sequence.json"]
         if os.name != "nt":
             assert (target / "history").stat().st_mode & 0o777 == 0o700
@@ -607,7 +611,7 @@ class TestMigrateLegacyBackupDir:
         assert migrate_legacy_backup_dir(target) is True
         assert os.readlink(target / "history") == str(elsewhere / "history")
         assert sorted(path.name for path in target.iterdir()) == ["history", "sequence.json"]
-        assert _history_files(elsewhere) == saved and len(saved) == 2
+        assert _history_files(elsewhere) == saved and len(saved) == 5
 
     @pytest.mark.skipif(os.name == "nt", reason="symlinks are POSIX-only")
     def test_a_legacy_history_linked_to_a_folder_of_lock_files_loses_only_the_link(
@@ -680,7 +684,7 @@ class TestMigrateLegacyBackupDir:
 
         assert migrate_legacy_backup_dir(target) is True
         assert not legacy.exists()
-        assert _history_files(target) == saved and len(saved) == 2
+        assert _history_files(target) == saved and len(saved) == 5
         assert not (target / "cache").exists()
 
     def test_resumes_after_interrupted_move(self, isolated_home: Path):

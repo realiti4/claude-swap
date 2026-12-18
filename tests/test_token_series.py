@@ -130,6 +130,24 @@ class TestComplete:
     def test_a_window_is_complete_once_nothing_unread_can_add_to_it(self, coverage, start, end, fragment, done):
         assert token_series.complete(start, end, coverage, fragment) is done
 
+    @pytest.mark.parametrize("coverage, start, done, placed", [
+        # From the fold line on, any unread file can hold a request that opens it earlier.
+        (_coverage(pending_until=NOW - 3 * DAY), NOW - 2 * DAY, False, True),
+        (_coverage(pending_until=NOW - 3 * DAY), FOLD, False, False),
+        (_coverage(), FOLD, True, True),
+        # An unread file last written before the line can still hold such a request.
+        (_coverage(pending_until=FOLD - H), FOLD, False, True),
+        (_coverage(pending_until=FOLD - H), FOLD - 1, True, True),
+        # Before the line a fold stored it, after a read of every file.
+        (_coverage(pending_until=NOW - 3 * DAY), FOLD - 5 * H, True, True),
+        (_coverage(pending_until=NOW - 3 * DAY), FOLD - 2 * H, False, False),
+    ], ids=["since-the-line", "at-the-line", "at-the-line-all-read", "at-the-line-older-file-unread",
+            "just-before-the-line-older-file-unread", "stored", "stored-across-the-line"])
+    def test_a_rebuilt_5h_window_since_the_fold_line_waits_for_every_file(self, coverage, start, done, placed):
+        # placed: the same window placed by a reading.
+        assert token_series.complete(start, start + 5 * H, coverage, rebuilt=True) is done
+        assert token_series.complete(start, start + 5 * H, coverage) is placed
+
     @pytest.mark.parametrize("coverage, start, per_model, before", [
         (_coverage(history_from=None, scanned_at=None), NOW - DAY, False, True),
         (_coverage(), NOW - 40 * DAY - 1, False, True),
@@ -221,8 +239,8 @@ class TestFiveHourBounds:
         assert token_series.five_hour_bounds(resets_at, NOW) is None
 
 
-def _window(start, sent=1, complete=True, current=False, end=None):
-    return Window(start, start + WEEK if end is None else end, sent, 0, 0, 0, complete, current)
+def _window(start, sent=1, complete=True, approximate=False, current=False, end=None):
+    return Window(start, start + WEEK if end is None else end, sent, 0, 0, 0, complete, approximate, current)
 
 
 class TestSeries:
@@ -242,9 +260,39 @@ class TestSeries:
         windows = (_window(0, 100), _window(WEEK, 800, current=True))
         assert Series("7d", windows).peak == windows[1]
 
+    def test_rebuilt_windows_draw_only_once_confirmed(self):
+        windows = (_window(0, 100), _window(WEEK, 800, approximate=True))
+        assert [Series("5h", windows).shown(w) for w in windows] == [True, False]
+        assert Series("5h", windows).peak == windows[0]
+        confirmed = Series("5h", windows, rebuild_confirmed=True)
+        assert [confirmed.shown(w) for w in windows] == [True, True]
+        assert confirmed.peak == confirmed.last == windows[1]
+
+    def test_a_window_stands_unless_rebuilt_and_not_confirmed_whether_or_not_counted_in_full(self):
+        windows = (_window(0, 100), _window(WEEK, 800, approximate=True, current=True),
+                   _window(2 * WEEK, 50, complete=False, current=True))
+        assert [Series("5h", windows).confirmed(w) for w in windows] == [True, False, True]
+        assert [Series("5h", windows, rebuild_confirmed=True).confirmed(w) for w in windows] == [True, True, True]
+        assert not Series("5h", windows).shown(windows[2])
+
+    def test_the_running_window_counts_as_confirmed_while_its_bounds_stand(self):
+        placed, rebuilt = _window(WEEK, 800, current=True), _window(WEEK, 800, approximate=True, current=True)
+        assert Series("5h", (_window(0, 100), placed)).now_confirmed == placed
+        assert Series("5h", (_window(0, 100), rebuilt)).now_confirmed is None
+        assert Series("5h", (_window(0, 100), rebuilt), rebuild_confirmed=True).now_confirmed == rebuilt
+        assert Series("5h", (_window(0, 100, approximate=True),), rebuild_confirmed=True).now_confirmed is None
+
+    def test_a_rebuilt_window_s_bounds_stand_only_once_it_is_complete(self):
+        # While a transcript is unread, a request in it could open the window earlier.
+        unread = _window(WEEK, 800, complete=False, approximate=True, current=True)
+        placed = _window(WEEK, 800, complete=False, current=True)
+        row = Series("5h", (_window(0, 100), unread), rebuild_confirmed=True)
+        assert not row.confirmed(unread) and row.now_confirmed is None
+        assert Series("5h", (_window(0, 100), placed)).now_confirmed == placed
+
     def test_no_window_gives_no_figure(self):
         row = Series("7d", ())
-        assert (row.peak, row.last, row.now) == (None, None, None)
+        assert (row.peak, row.last, row.now, row.now_confirmed) == (None, None, None, None)
 
     def test_the_percentage_holds_while_its_reset_lies_ahead(self):
         assert Series("7d", (), 73.0, _iso(NOW + 60)).pct_now(NOW) == 73.0
@@ -411,6 +459,7 @@ class TestAccountSeries:
         assert rows.anchor == "setting"
 
     def test_the_inputs_after_now_are_given_by_name(self):
+        # Given by place, the 5-hour windows would take the recorded resets' place.
         with pytest.raises(TypeError):
             token_series.account_series(_history(), _max_reading(), NOW - 2 * H, SUBSCRIBED, None, _coverage(), NOW,
                                         NOW - WEEK)
@@ -431,3 +480,57 @@ class TestAccountSeries:
         assert [(w.start, w.end) for w in rows.seven_day.windows] == token_series.weekly_bounds(RESET, NOW, NOW - WEEK)
         assert rows.seven_day.pct_now(NOW) is None
         assert rows.scoped[1].windows == ()
+
+    def test_the_reading_s_running_5h_window_replaces_a_window_placed_over_it(self):
+        reset = _utc(2026, 12, 20, 11, 20)
+        placed = [
+            (NOW - DAY - 5 * H, NOW - DAY, 5, 5, 0, 0, False),  # ends where the row starts
+            (reset - 10 * H, reset - 5 * H, 50, 6, 1, 2, False),  # ends where the running one starts
+            (reset - 4 * H, reset + H, 70, 7, 3, 4, True),  # rebuilt over the running window
+        ]
+        rows = _series(_max_reading(), since=NOW - DAY, five_hour_past=placed, rebuild_confirmed=True)
+        five = rows.five_hour
+        assert [(w.start, w.end) for w in five.windows] == [(reset - 10 * H, reset - 5 * H), (reset - 5 * H, reset)]
+        assert five.windows[0] == Window(reset - 10 * H, reset - 5 * H, 50, 6, 1, 2, True, False, False)
+        assert five.rebuild_confirmed and five.now == five.windows[1]
+
+    def test_the_5h_row_starts_at_the_placed_window_that_holds_the_row_s_start(self):
+        placed = [(NOW - DAY - 7 * H, NOW - DAY - 2 * H, 5, 5, 0, 0, False),
+                  (NOW - DAY - 2 * H, NOW - DAY + 3 * H, 9, 9, 0, 0, False)]
+        five = _series(_max_reading(), since=NOW - DAY, five_hour_past=placed).five_hour
+        assert [(w.start, w.end, w.sent) for w in five.windows[:-1]] == [(NOW - DAY - 2 * H, NOW - DAY + 3 * H, 9)]
+
+    def test_a_placed_5h_window_is_complete_by_the_coverage(self, monkeypatch):
+        monkeypatch.setattr(sys, "platform", "linux")  # Coverage.covers' rule off Windows
+        coverage = _coverage(history_from=NOW - 30 * DAY, ingest_from=FOLD, pending_until=NOW - 3 * DAY)
+        placed = [
+            (NOW - 30 * DAY - 2 * H, NOW - 30 * DAY + 3 * H, 5, 5, 0, 0, False),  # starts before the history
+            (NOW - 20 * DAY, NOW - 20 * DAY + 5 * H, 6, 6, 0, 0, False),  # ended by the fold line
+            (NOW - 4 * DAY, NOW - 4 * DAY + 5 * H, 7, 7, 0, 0, False),  # starts before an unread file
+            (NOW - 2 * DAY, NOW - 2 * DAY + 5 * H, 8, 8, 0, 0, False),
+        ]
+        five = _series(_max_reading(), coverage, five_hour_past=placed).five_hour
+        assert [w.sent for w in five.windows[:-1]] == [5, 6, 7, 8]
+        assert [w.complete for w in five.windows] == [False, True, False, True, True]
+        assert [w.complete for w in five.windows] == [
+            token_series.complete(w.start, w.end, coverage) for w in five.windows]
+
+    def test_a_5h_window_rebuilt_since_the_fold_line_is_not_final_while_a_file_is_unread(self, monkeypatch):
+        monkeypatch.setattr(sys, "platform", "linux")  # Coverage.covers' rule off Windows
+        placed = [
+            (FOLD - 2 * DAY, FOLD - 2 * DAY + 5 * H, 5, 5, 0, 0, True),  # stored by a fold
+            (NOW - 2 * DAY, NOW - 2 * DAY + 5 * H, 7, 7, 0, 0, True),  # rebuilt since the fold line
+            (NOW - DAY, NOW - DAY + 5 * H, 8, 8, 0, 0, False),  # placed by a recorded reset
+        ]
+        for pending_until, complete in ((NOW - 3 * DAY, [True, False, True]), (None, [True, True, True])):
+            coverage = _coverage(history_from=NOW - 30 * DAY, ingest_from=FOLD, pending_until=pending_until)
+            five = _series(_max_reading(), coverage, five_hour_past=placed, rebuild_confirmed=True).five_hour
+            assert [w.complete for w in five.windows[:-1]] == complete, pending_until
+
+    def test_a_rebuilt_window_still_running_is_current_when_the_reading_names_none(self):
+        usage = _max_reading()
+        usage["five_hour"] = {"pct": 40.0, "resets_at": _iso(NOW - 10 * H)}
+        placed = [(NOW - 2 * H, NOW + 3 * H, 30, 3, 0, 0, True)]
+        five = _series(usage, five_hour_past=placed).five_hour
+        assert five.now == Window(NOW - 2 * H, NOW + 3 * H, 30, 3, 0, 0, True, True, True)
+        assert not five.shown(five.now) and five.pct_now(NOW) is None

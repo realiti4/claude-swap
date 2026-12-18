@@ -148,9 +148,10 @@ HISTORY_DIRNAME = "history"
 
 def get_history_dir(backup_root: Path) -> Path:
     """Return the backup root's ``history/``: what cswap keeps that cannot be
-    fetched or read again, the token ledger (``tokens.py``). Unlike
-    ``cache/``, it is not throwaway: the move from the legacy backup root
-    carries it across (:func:`migrate_legacy_backup_dir`)."""
+    fetched or read again, the token ledger (``tokens.py``) and the usage
+    readings (``usage_readings.py``). Unlike ``cache/``, it is not throwaway:
+    the move from the legacy backup root carries it across
+    (:func:`migrate_legacy_backup_dir`)."""
     return backup_root / HISTORY_DIRNAME
 
 
@@ -224,7 +225,7 @@ def _carry_history(target: Path, legacy: Path) -> None:
         if _history_holds_data(destination):
             raise MigrationError(
                 f"Both legacy ({legacy}) and new ({target}) backup paths hold token "
-                f"history ({HISTORY_DIRNAME}/). Refusing to merge or "
+                f"and usage history ({HISTORY_DIRNAME}/). Refusing to merge or "
                 f"overwrite: inspect both {HISTORY_DIRNAME}/ folders and move the "
                 f"stale one aside before re-running."
             )

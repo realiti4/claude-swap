@@ -4,20 +4,20 @@ Tokens this computer sent per window (input + cache): the use, not the limit|
      \x1b[2m├\x1b[0m \x1b[38;2;99;93;85m7d      \x1b[0m                                 \x1b[2m░\x1b[0m\x1b[38;2;43;39;35m_▇\x1b[0m\x1b[2m│\x1b[0m\x1b[38;2;43;39;35m█\x1b[0m   2.8G   2.4G   2.8G\x1b[38;2;61;107;61m  62%\x1b[0m|
      \x1b[2m├\x1b[0m \x1b[38;2;99;93;85mFable   \x1b[0m                                 \x1b[2m░\x1b[0m\x1b[38;2;43;39;35m__\x1b[0m\x1b[2m│\x1b[0m\x1b[38;2;43;39;35m█\x1b[0m   318M      0   318M\x1b[38;2;173;49;40m 100%\x1b[0m|
      \x1b[2m├\x1b[0m \x1b[38;2;99;93;85mOpus 4.8\x1b[0m                                 \x1b[2m░\x1b[0m\x1b[38;2;43;39;35m__\x1b[0m\x1b[2m│\x1b[0m\x1b[38;2;43;39;35m█\x1b[0m    45M      0    45M\x1b[38;2;61;107;61m  41%\x1b[0m|
-     \x1b[2m└\x1b[0m \x1b[38;2;99;93;85m5h      \x1b[0m                                    \x1b[2m│\x1b[0m\x1b[38;2;43;39;35m█\x1b[0m   128M          128M\x1b[38;2;61;107;61m  34%\x1b[0m|
+     \x1b[2m└\x1b[0m \x1b[38;2;99;93;85m5h      \x1b[0m                                  \x1b[2m░░│\x1b[0m\x1b[38;2;43;39;35m█\x1b[0m   128M          128M\x1b[38;2;61;107;61m  34%\x1b[0m|
 \x1b[2m  2  \x1b[0m\x1b[1mdev@example.com\x1b[0m\x1b[2m  [personal]\x1b[0m\x1b[38;2;99;93;85m  · \x1b[0m\x1b[38;2;99;93;85mPro\x1b[0m                 \x1b[2mpeak   last    now\x1b[0m|
      \x1b[2m├\x1b[0m \x1b[38;2;99;93;85mbilling \x1b[0m                                   \x1b[2m░│\x1b[0m\x1b[38;2;43;39;35m█\x1b[0m   1.4M          1.4M|
      \x1b[2m├\x1b[0m \x1b[38;2;99;93;85m7d      \x1b[0m                                 \x1b[2m░\x1b[0m\x1b[38;2;43;39;35m__\x1b[0m\x1b[2m│\x1b[0m\x1b[38;2;43;39;35m█\x1b[0m    32M      0    32M\x1b[38;2;61;107;61m  21%\x1b[0m|
-     \x1b[2m└\x1b[0m \x1b[38;2;99;93;85m5h      \x1b[0m                                    \x1b[2m│\x1b[0m\x1b[38;2;43;39;35m█\x1b[0m   1.4M          1.4M\x1b[38;2;61;107;61m   8%\x1b[0m|
+     \x1b[2m└\x1b[0m \x1b[38;2;99;93;85m5h      \x1b[0m                                   \x1b[2m░│\x1b[0m\x1b[38;2;43;39;35m█\x1b[0m   1.4M          1.4M\x1b[38;2;61;107;61m   8%\x1b[0m|
 \x1b[2m  3  \x1b[0m\x1b[1;38;2;149;76;42macme\x1b[0m\x1b[38;2;99;93;85m  dev@example.com\x1b[0m\x1b[2m  [Acme Corp]\x1b[0m\x1b[38;2;99;93;85m  · \x1b[0m\x1b[38;2;47;95;143mTeam\x1b[0m         \x1b[2mpeak   last    now\x1b[0m|
      \x1b[2m├\x1b[0m \x1b[38;2;99;93;85mbilling \x1b[0m                                   \x1b[2m░│\x1b[0m\x1b[38;2;43;39;35m█\x1b[0m   1.6G          1.6G|
      \x1b[2m├\x1b[0m \x1b[38;2;99;93;85mFable   \x1b[0m                                 \x1b[2m░\x1b[0m\x1b[38;2;43;39;35m__\x1b[0m\x1b[2m│\x1b[0m\x1b[38;2;43;39;35m█\x1b[0m   300M      0   300M\x1b[38;2;61;107;61m  55%\x1b[0m|
-     \x1b[2m└\x1b[0m \x1b[38;2;99;93;85m5h      \x1b[0m                                    \x1b[2m│\x1b[0m\x1b[38;2;43;39;35m_\x1b[0m      0             0\x1b[38;2;61;107;61m  12%\x1b[0m|
+     \x1b[2m└\x1b[0m \x1b[38;2;99;93;85m5h      \x1b[0m                                  \x1b[2m░░│\x1b[0m\x1b[38;2;43;39;35m_\x1b[0m      0             0\x1b[38;2;61;107;61m  12%\x1b[0m|
 \x1b[2m  4  \x1b[0m\x1b[1mops@globex.example\x1b[0m\x1b[38;2;99;93;85m  · \x1b[0m\x1b[38;2;47;95;143mEnterprise\x1b[0m                   \x1b[2mpeak   last    now\x1b[0m|
      \x1b[2m├\x1b[0m \x1b[38;2;99;93;85mbilling \x1b[0m                                   \x1b[2m░│\x1b[0m\x1b[38;2;43;39;35m█\x1b[0m    41M           41M|
      \x1b[2m├\x1b[0m \x1b[38;2;99;93;85m7d      \x1b[0m                                 \x1b[2m░\x1b[0m\x1b[38;2;43;39;35m__\x1b[0m\x1b[2m│\x1b[0m\x1b[38;2;43;39;35m█\x1b[0m    41M      0    41M\x1b[38;2;61;107;61m  18%\x1b[0m|
      \x1b[2m├\x1b[0m \x1b[38;2;99;93;85mFable   \x1b[0m                                 \x1b[2m░\x1b[0m\x1b[38;2;43;39;35m__\x1b[0m\x1b[2m│\x1b[0m\x1b[38;2;43;39;35m█\x1b[0m    12M      0    12M\x1b[38;2;61;107;61m   9%\x1b[0m|
-     \x1b[2m└\x1b[0m \x1b[38;2;99;93;85m5h      \x1b[0m                                    \x1b[2m│\x1b[0m\x1b[38;2;43;39;35m█\x1b[0m   3.0M          3.0M|
+     \x1b[2m└\x1b[0m \x1b[38;2;99;93;85m5h      \x1b[0m                                   \x1b[2m░│\x1b[0m\x1b[38;2;43;39;35m█\x1b[0m   3.0M          3.0M|
 \x1b[2m  5  \x1b[0m\x1b[1multra@example.com\x1b[0m\x1b[38;2;99;93;85m  · \x1b[0m\x1b[1;38;2;149;76;42mUltra\x1b[0m                         \x1b[2mpeak   last    now\x1b[0m|
      \x1b[2m├\x1b[0m \x1b[38;2;99;93;85mbilling \x1b[0m                                    \x1b[2m│░\x1b[0m                ≥1.7G|
      \x1b[2m├\x1b[0m \x1b[38;2;99;93;85m7d      \x1b[0m                                 \x1b[2m░\x1b[0m\x1b[38;2;43;39;35m▅_\x1b[0m\x1b[2m│\x1b[0m\x1b[38;2;43;39;35m█\x1b[0m   1.1G      0   1.1G\x1b[38;2;61;107;61m  60%\x1b[0m|
@@ -30,11 +30,12 @@ Tokens this computer sent per window (input + cache): the use, not the limit|
      \x1b[2m└\x1b[0m \x1b[38;2;99;93;85m5h      \x1b[0m                                    \x1b[2m│\x1b[0m\x1b[38;2;43;39;35m█\x1b[0m   900k          900k\x1b[38;2;61;107;61m  20%\x1b[0m|
 \x1b[2m  8  \x1b[0m\x1b[1mlapsed@example.com\x1b[0m\x1b[38;2;99;93;85m  · \x1b[0m\x1b[38;2;121;89;17mFree\x1b[0m                         \x1b[2mpeak   last    now\x1b[0m|
      \x1b[2m├\x1b[0m \x1b[38;2;99;93;85mbilling \x1b[0m                                   \x1b[2m░│\x1b[0m\x1b[38;2;43;39;35m█\x1b[0m   2.0M          2.0M|
-     \x1b[2m└\x1b[0m \x1b[38;2;99;93;85m7d      \x1b[0m                                 \x1b[2m░\x1b[0m\x1b[38;2;43;39;35m__\x1b[0m\x1b[2m│\x1b[0m\x1b[38;2;43;39;35m█\x1b[0m   2.0M      0   2.0M\x1b[38;2;61;107;61m   3%\x1b[0m|
+     \x1b[2m├\x1b[0m \x1b[38;2;99;93;85m7d      \x1b[0m                                 \x1b[2m░\x1b[0m\x1b[38;2;43;39;35m__\x1b[0m\x1b[2m│\x1b[0m\x1b[38;2;43;39;35m█\x1b[0m   2.0M      0   2.0M\x1b[38;2;61;107;61m   3%\x1b[0m|
+     \x1b[2m└\x1b[0m \x1b[38;2;99;93;85m5h      \x1b[0m                                   \x1b[2m░│\x1b[0m|
 \x1b[2m  9  \x1b[0m\x1b[1mrelogin@example.com\x1b[0m\x1b[38;2;99;93;85m  · \x1b[0m\x1b[38;2;149;76;42mMax 5x\x1b[0m\x1b[38;2;99;93;85m  · \x1b[0m\x1b[2mlast read 3h ago\x1b[0m  \x1b[2mpeak   last    now\x1b[0m|
      \x1b[2m├\x1b[0m \x1b[38;2;99;93;85mbilling \x1b[0m                                   \x1b[2m░│\x1b[0m\x1b[38;2;43;39;35m█\x1b[0m    88M           88M|
      \x1b[2m├\x1b[0m \x1b[38;2;99;93;85m7d      \x1b[0m                                 \x1b[2m░\x1b[0m\x1b[38;2;43;39;35m█_\x1b[0m\x1b[2m│\x1b[0m\x1b[38;2;43;39;35m_\x1b[0m    88M      0      0\x1b[38;2;61;107;61m  41%\x1b[0m|
-     \x1b[2m└\x1b[0m \x1b[38;2;99;93;85m5h      \x1b[0m                                    \x1b[2m│\x1b[0m\x1b[38;2;43;39;35m_\x1b[0m      0             0\x1b[38;2;61;107;61m  41%\x1b[0m|
+     \x1b[2m└\x1b[0m \x1b[38;2;99;93;85m5h      \x1b[0m                                   \x1b[2m░│\x1b[0m\x1b[38;2;43;39;35m_\x1b[0m      0             0\x1b[38;2;61;107;61m  41%\x1b[0m|
 \x1b[2m 10  \x1b[0m\x1b[1mbusy@example.com\x1b[0m\x1b[38;2;99;93;85m  · \x1b[0m\x1b[38;2;149;76;42mMax 5x\x1b[0m                         \x1b[2mpeak   last    now\x1b[0m|
      \x1b[2m└\x1b[0m \x1b[38;2;99;93;85mbilling \x1b[0m                                   \x1b[2m░│\x1b[0m\x1b[38;2;43;39;35m█\x1b[0m    72M           72M|
 \x1b[2m 11  \x1b[0m\x1b[1mexpired@example.com\x1b[0m                                \x1b[2mpeak   last    now\x1b[0m|
@@ -43,13 +44,15 @@ Tokens this computer sent per window (input + cache): the use, not the limit|
      \x1b[2m└\x1b[0m \x1b[38;2;99;93;85m5h      \x1b[0m                                    \x1b[2m│\x1b[0m\x1b[38;2;43;39;35m_\x1b[0m      0             0\x1b[38;2;61;107;61m  41%\x1b[0m|
 \x1b[2m 12  \x1b[0m\x1b[1midle@example.com\x1b[0m\x1b[38;2;99;93;85m  · \x1b[0m\x1b[38;2;149;76;42mMax 5x\x1b[0m\x1b[38;2;99;93;85m  · \x1b[0m\x1b[2mlast read 6h ago\x1b[0m     \x1b[2mpeak   last    now\x1b[0m|
      \x1b[2m├\x1b[0m \x1b[38;2;99;93;85mbilling \x1b[0m                                   \x1b[2m░│\x1b[0m\x1b[38;2;43;39;35m█\x1b[0m   4.0M          4.0M|
-     \x1b[2m└\x1b[0m \x1b[38;2;99;93;85m7d      \x1b[0m                                 \x1b[2m░\x1b[0m\x1b[38;2;43;39;35m__\x1b[0m\x1b[2m│\x1b[0m\x1b[38;2;43;39;35m█\x1b[0m   4.0M      0   4.0M\x1b[38;2;61;107;61m   5%\x1b[0m|
+     \x1b[2m├\x1b[0m \x1b[38;2;99;93;85m7d      \x1b[0m                                 \x1b[2m░\x1b[0m\x1b[38;2;43;39;35m__\x1b[0m\x1b[2m│\x1b[0m\x1b[38;2;43;39;35m█\x1b[0m   4.0M      0   4.0M\x1b[38;2;61;107;61m   5%\x1b[0m|
+     \x1b[2m└\x1b[0m \x1b[38;2;99;93;85m5h      \x1b[0m                                   \x1b[2m░│\x1b[0m|
 \x1b[2m 13  \x1b[0m\x1b[1msetup-token-13@token.local\x1b[0m                         \x1b[2mpeak   last    now\x1b[0m|
      \x1b[2m├\x1b[0m \x1b[38;2;99;93;85mbilling \x1b[0m                                   \x1b[2m░│\x1b[0m\x1b[38;2;43;39;35m█\x1b[0m    812           812|
      \x1b[2m└\x1b[0m \x1b[38;2;99;93;85m7d      \x1b[0m                                 \x1b[2m░\x1b[0m\x1b[38;2;43;39;35m__\x1b[0m\x1b[2m│\x1b[0m\x1b[38;2;43;39;35m█\x1b[0m    812      0    812\x1b[38;2;173;49;40m 100%\x1b[0m|
 \x1b[2m│ now: right of it the window still running. Columns: billing periods; weeks\x1b[0m|
-\x1b[2m(each row by its own reset); the 5h row shows only the window still running.\x1b[0m|
+\x1b[2m(each row by its own reset); 5h windows.\x1b[0m|
 \x1b[2mEach row is scaled to its peak. _ nothing sent.\x1b[0m|
-\x1b[2m░ began before the history (Nov 20).\x1b[0m|
+\x1b[2m░ began before the history (Nov 20), or rebuilt from requests, not confirmed by\x1b[0m|
+\x1b[2mthe recorded readings.\x1b[0m|
 \x1b[2mPer-account figures are an estimate: each request is credited from cswap's\x1b[0m|
 \x1b[2mswitch log, and the server's usage reading wins where they disagree.\x1b[0m|

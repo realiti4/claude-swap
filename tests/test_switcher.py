@@ -7286,6 +7286,24 @@ class TestPurge:
             call("claude-code", "account-None-user@example.com"),
         ])
 
+    def test_purge_removes_the_token_history_with_the_rest(self, temp_home):
+        """history/ holds what cannot be rebuilt, and purge removes all of
+        cswap's data: the token ledger and the usage readings go too."""
+        from claude_swap import usage_readings
+
+        switcher = ClaudeAccountSwitcher()
+        switcher._setup_directories()
+        now = time.time()
+        reading = usage_readings.Reading("1", "user@example.com", "", {"five_hour": {"pct": 1.0}}, now)
+        assert usage_readings.record(switcher.backup_dir, [reading], now) == 1
+        history = switcher.backup_dir / "history"
+        (history / tokens.CACHE_FILENAME).write_text("{}", encoding="utf-8")
+
+        with patch("builtins.input", return_value="y"):
+            switcher.purge()
+
+        assert not history.exists() and not switcher.backup_dir.exists()
+
 
 # ---------------------------------------------------------------------------
 # Issue #41: tolerate broken slots in switch/switch_to
@@ -16279,6 +16297,131 @@ class TestPollPolicyInputsCarryTheWeeklyLine:
         assert kwargs["is_active"] is True
 
 
+class TestReadingRecorder:
+    """Each reading the collector stores goes to the usage reading recorder."""
+
+    @staticmethod
+    def _switcher(temp_home: Path, show: bool = True):
+        """Alice and bob with live tokens, the usage store's clock frozen.
+
+        With ``show`` the token figures are on, which the recorder needs;
+        without, ``tokens.show`` keeps its default, off.
+        """
+        from tests.test_transfer import _linux_switcher, _live_creds, _seed_account
+
+        s = _linux_switcher(temp_home)
+        _seed_account(s, 1, "alice@example.com", "org-a", creds=_live_creds("alice"))
+        _seed_account(s, 2, "bob@example.com", creds=_live_creds("bob"))
+        if show:
+            set_setting(s.backup_dir, "tokens.show", "true")
+        clock = {"now": float(int(time.time()))}
+        s._usage_store.clock = lambda: clock["now"]
+        return s, clock
+
+    @staticmethod
+    def _fetch(refused: str | None = None):
+        """The usage request, answered for every account but ``refused``.
+
+        The refusal carries a body, so only the collector's filter keeps it
+        out of the rows: the recorder itself would write it.
+        """
+        def fake_fetch(num, email, creds, **kwargs):
+            if email == refused:
+                return oauth.UsageOutcome({"five_hour": {"pct": 99.0}}, error="http-429")
+            return oauth.UsageOutcome({"five_hour": {"pct": 42.0}})
+
+        return patch("claude_swap.oauth.try_fetch_usage_for_account", side_effect=fake_fetch)
+
+    def test_each_accepted_reading_is_recorded_after_the_usage_lock_is_released(
+        self, temp_home: Path
+    ):
+        from claude_swap import usage_readings
+        from claude_swap.locking import FileLock
+
+        s, clock = self._switcher(temp_home)
+        first = clock["now"]
+        record = usage_readings.record
+        calls = []
+
+        def spy(backup_root, readings, now):
+            # Taken at once only if store.record has released it.
+            lock = FileLock(s._usage_store._lock_path, timeout=0)
+            free = lock.acquire(timeout=0)
+            if free:
+                lock.release()
+            readings = list(readings)
+            calls.append((free, readings, now))
+            return record(backup_root, readings, now)
+
+        with self._fetch(), patch("claude_swap.usage_readings.record", side_effect=spy):
+            payload = s.list_accounts(json_output=True)
+            clock["now"] += 3600
+            s.list_accounts(json_output=True)
+
+        assert [a["usageStatus"] for a in payload["accounts"]] == ["ok", "ok"]
+        (free, readings, now), (_free, later, later_now) = calls
+        assert free and now == first
+        assert sorted((r.slot, r.email, r.org_uuid, r.ts, r.prev) for r in readings) == [
+            ("1", "alice@example.com", "org-a", first, None),
+            ("2", "bob@example.com", "", first, None),
+        ]
+        # The next pass names the previous reading; an unchanged one adds no row.
+        assert later_now == first + 3600
+        assert [(r.ts, r.prev) for r in later] == [(first + 3600, first)] * 2
+        rows = usage_readings.read_rows(s.backup_dir, 0, first + 3600)
+        assert sorted(r.tag for r in rows) == sorted(s.token_roster().tags().values())
+        assert [(r.ts, r.five_hour.pct) for r in rows] == [(first, 42.0)] * 2
+        # Beside the token ledger, out of the cache a migration may wipe.
+        month = time.strftime("%Y-%m", time.gmtime(first))
+        assert (s.backup_dir / "history" / f"usage-{month}.jsonl").is_file()
+        assert not (s.backup_dir / "cache" / "usage_readings").exists()
+
+    def test_failures_are_not_recorded(self, temp_home: Path):
+        from claude_swap import tokens, usage_readings
+
+        s, clock = self._switcher(temp_home)
+        with self._fetch(refused="bob@example.com"):
+            s.list_accounts(json_output=True)
+
+        entries = s._usage_store.entries(
+            {"1": ("alice@example.com", "org-a"), "2": ("bob@example.com", "")}
+        )
+        assert entries["2"].last_error == "http-429"
+        rows = usage_readings.read_rows(s.backup_dir, 0, clock["now"])
+        assert [r.tag for r in rows] == [tokens.identity_tag("alice@example.com", "org-a")]
+
+    def test_nothing_is_recorded_while_the_token_figures_are_off(self, temp_home: Path):
+        s, _clock = self._switcher(temp_home, show=False)
+        with self._fetch():
+            payload = s.list_accounts(json_output=True)
+
+        assert [a["usageStatus"] for a in payload["accounts"]] == ["ok", "ok"]
+        assert not (s.backup_dir / "history").exists()
+
+    def test_a_recorder_that_cannot_write_leaves_the_collected_usage_unchanged(
+        self, temp_home: Path
+    ):
+        from claude_swap import usage_readings
+
+        s, _clock = self._switcher(temp_home)
+        s.backup_dir.mkdir(parents=True, exist_ok=True)
+        (s.backup_dir / "history").write_text("not a directory")
+        record = usage_readings.record
+        written = []
+
+        def spy(backup_root, readings, now):
+            written.append(record(backup_root, readings, now))
+            return written[-1]
+
+        with self._fetch(), patch("claude_swap.usage_readings.record", side_effect=spy):
+            payload = s.list_accounts(json_output=True)
+
+        assert written == [0]
+        assert [
+            (a["usageStatus"], a["usage"]["fiveHour"]["pct"]) for a in payload["accounts"]
+        ] == [("ok", 42.0), ("ok", 42.0)]
+
+
 class TestSwitchTransactionRollback:
     """``SwitchTransaction.rollback`` restores ``~/.claude.json`` by rename,
     never by truncating the live file in place (#419)."""
@@ -17844,6 +17987,94 @@ class TestTokenGraph:
         assert [account.tag for account in switcher.token_graph().accounts] == shared
         assert [account.tag for account in switcher.token_graph(["2"]).accounts] == shared[1:]
 
+    def test_the_5h_row_draws_the_windows_the_ledger_places_with_their_verdict(
+        self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict, monkeypatch
+    ):
+        from claude_swap import token_series, usage_readings
+
+        now = time.time()
+        switcher = self._graph_switcher(temp_home, sample_sequence_data, now)
+        # Slot 2's newer reading names a running 5-hour window; slot 1's has none.
+        reset = TestTokenFigures()._iso(now + 3 * 3600)
+        switcher._usage_store.adopt(
+            {"2": ({"five_hour": {"pct": 30.0, "resets_at": reset}, "seven_day": {"pct": 40.0}}, 0.0)},
+            {"2": ("account2@example.com", "")},
+        )
+        # The recorded readings begin eight days ago.
+        week = {"seven_day": {"pct": 1.0, "resets_at": TestTokenFigures()._iso(now)}}
+        reading = usage_readings.Reading("1", "test@example.com", "", week, now - 8 * 86400)
+        assert usage_readings.record(switcher.backup_dir, [reading], now) == 1
+        calls = []
+        placed = [(now - 30 * 3600, now - 25 * 3600, 7, 1, 0, 0, True)]
+
+        def five_hour_history(ledger, requests, ends, first_row_at, at):
+            calls.append((requests, ends, first_row_at, at))
+            return {tag: (placed, True) for tag in requests}
+
+        monkeypatch.setattr(tokens.Ledger, "five_hour_history", five_hour_history)
+        graph = switcher.token_graph()
+        tag = switcher.token_roster().tags()["2"]
+        [(requests, ends, first_row_at, at)] = calls
+        assert list(requests) == [tag] and [r.msg_id for r in requests[tag]] == ["m1", "m2"]
+        assert ends == {tag: [pytest.approx(now + 3 * 3600, abs=1e-3)]}
+        assert first_row_at == pytest.approx(now - 8 * 86400, abs=1) and at == graph.now
+        assert graph.accounts[0].series.five_hour is None
+        five_hour = graph.accounts[1].series.five_hour
+        assert five_hour.rebuild_confirmed
+        assert five_hour.windows[0] == token_series.Window(*placed[0][:6], True, True, False)
+        assert five_hour.now.start == pytest.approx(now - 2 * 3600, abs=1)
+
+    def test_the_reset_of_a_5h_reading_that_has_passed_still_checks_the_rebuild(
+        self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict, monkeypatch
+    ):
+        # With tokens.show off nothing is recorded, and an account's last
+        # reading may be the only one of its window.
+        now = time.time()
+        figures = TestTokenFigures()
+        figures._transcript(temp_home, now)
+        switcher = figures._switcher(sample_sequence_data, now, show=False)
+        reset = now - 3600
+        usage = {"five_hour": {"pct": 30.0, "resets_at": figures._iso(reset)}}
+        switcher._usage_store.adopt({"2": (usage, 4 * 3600.0)}, {"2": ("account2@example.com", "")})
+        calls = []
+
+        def five_hour_history(ledger, requests, ends, first_row_at, at):
+            calls.append(ends)
+            return {}
+
+        monkeypatch.setattr(tokens.Ledger, "five_hour_history", five_hour_history)
+        switcher.token_graph()
+        assert calls == [{switcher.token_roster().tags()["2"]: [pytest.approx(reset, abs=1e-3)]}]
+
+    def test_an_idle_5h_reading_s_row_draws_the_window_requests_opened_since(
+        self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict
+    ):
+        from claude_swap import graph_view
+        from claude_swap.usage_bars import Palette
+
+        now = time.time()
+        figures = TestTokenFigures()
+        figures._transcript(temp_home, now)
+        switcher = figures._switcher(sample_sequence_data, now)
+        # Read five minutes ago, before the transcript's requests.
+        switcher._usage_store.adopt({"2": ({"five_hour": {"pct": 0.0}}, 300.0)}, {"2": ("account2@example.com", "")})
+        graph = switcher.token_graph()
+        five_hour = graph.accounts[1].series.five_hour
+        [window] = five_hour.windows
+        assert window.current and window.approximate and window.start <= now - 100 < window.end
+        # Rebuilt and not confirmed, it draws right of the rule with no figure.
+        lines = [line.plain for line in graph_view.compact(graph, 100, Palette.DARK)]
+        assert [line.split() for line in lines if line.split()[1:2] == ["5h"]] == [["└", "5h", "│░"]]
+
+    @pytest.mark.parametrize("show", [True, False])
+    def test_the_graph_says_whether_usage_readings_are_recorded(
+        self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict, show: bool
+    ):
+        now = time.time()
+        figures = TestTokenFigures()
+        figures._transcript(temp_home, now)
+        assert figures._switcher(sample_sequence_data, now, show=show).token_graph().recording is show
+
     def test_no_managed_account_reads_or_writes_anything(self, temp_home: Path):
         def tree():
             return {path: (path.stat().st_mtime_ns, path.stat().st_size) for path in temp_home.rglob("*")}
@@ -17911,15 +18142,15 @@ class TestTokenGraph:
 
 # The modules a run with the token figures off never loads (tokens.show).
 _TOKEN_MODULES = (
-    "claude_swap.tokens", "claude_swap.token_windows", "claude_swap.token_series",
+    "claude_swap.tokens", "claude_swap.token_windows", "claude_swap.token_series", "claude_swap.usage_readings",
     "claude_swap.graph_view",
 )
 
 
 class TestTokenFiguresOff:
     """With ``tokens.show`` off, its default, list, status, the list after a
-    switch and their JSON load no token module: they read no transcript and
-    open no ledger."""
+    switch and their JSON load no token module: they read no transcript,
+    open no ledger and record no usage reading."""
 
     @staticmethod
     def _unload_token_modules(monkeypatch) -> None:

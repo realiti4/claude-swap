@@ -400,9 +400,9 @@ _TOKEN_WAIT_SLACK_S = 1.0
 # How long after a command started a late refresh may still save its progress
 # before it is cancelled.
 _TOKEN_SAVE_WAIT_S = 4.5
-# Kept from the read budget of cswap tokens --graph for crediting and summing
-# every window after the read, a floor plus a share per request the ledger
-# holds one by one, which that work grows with (tokens.deadline_for).
+# Kept from the read budget of cswap tokens --graph (tokens.deadline_for) for
+# the work after the read, a floor plus a share per request the ledger holds one
+# by one: crediting them, placing the 5-hour windows and summing every window.
 _GRAPH_RESERVE_S = 0.3
 _GRAPH_RESERVE_PER_REQUEST_S = 3e-6
 
@@ -428,8 +428,11 @@ class _GraphInputs:
     far the ledger has read (None when nothing was: ``failed`` when an error
     stopped the read, else Claude Code has no transcripts here) and when;
     then per named slot its identity tag, stored usage reading and plan
-    record, the billing day setting, and each tag's history
-    (``tokens.Ledger.history``)."""
+    record, the billing day setting, each tag's history
+    (``tokens.Ledger.history``), the 5-hour windows and rebuild verdict of
+    each tag whose reading has a 5-hour window
+    (``tokens.Ledger.five_hour_history``), and whether usage readings are
+    recorded (``tokens.show``)."""
 
     slots: list[str]
     records: dict[str, dict]
@@ -442,6 +445,8 @@ class _GraphInputs:
     plans: dict[str, dict] = dataclasses.field(default_factory=dict)
     billing_day: int | None = None
     history: dict[str, tuple[list, list]] = dataclasses.field(default_factory=dict)
+    five_hour: dict[str, tuple[list, bool]] = dataclasses.field(default_factory=dict)
+    recording: bool = True
 
 
 def _stored_logins(data: dict) -> dict[tuple[str, str], str]:
@@ -7292,7 +7297,28 @@ class ClaudeAccountSwitcher:
                 {num: claims[num] for num in session_relogged if num in claims},
             )
             plans = self._plans_after_fetch(records, pre, info_by_num)
+            # store.record stamps fetchedAt with its own clock read; this one
+            # comes just before it, so the rows match the stored fetchedAt to
+            # within the call. accepted also holds failures and sentinels,
+            # whose claims it cleared; only fresh readings are kept.
+            recorded_at = store.clock()
             accepted = store.record(records, identities, claims, plans)
+            # Kept to compare with the token figures, so only while those are on.
+            if load_token_settings(self.backup_dir).show:
+                from claude_swap import usage_readings
+
+                usage_readings.record(
+                    self.backup_dir,
+                    [
+                        usage_readings.Reading(
+                            num, *identities[num], record.usage, recorded_at,
+                            pre[num].fetched_at,
+                        )
+                        for num, record in records.items()
+                        if num in accepted and record.error is None and record.sentinel is None
+                    ],
+                    recorded_at,
+                )
             accepted_records = {
                 num: record for num, record in records.items() if num in accepted
             }
@@ -8116,16 +8142,20 @@ class ClaudeAccountSwitcher:
         First the accounts ``identifiers`` names (:meth:`graph_slots`); then
         one bounded refresh of the ledger, as :meth:`token_report` runs it,
         save that its read stops ``_GRAPH_RESERVE_S`` and a share per request
-        the ledger holds earlier, for the sums after it; then each named
+        the ledger holds earlier, for the work after it; then each named
         account's stored usage reading (the last good one, whatever its age,
-        read without a fetch), plan record and history. No network: the live
-        login is read once to tell the active slot, as for ``cswap tokens``.
-        None when no account is managed, before anything else is read.
+        read without a fetch), plan record and history, and where the
+        reading has a 5-hour window, the windows the ledger places with the
+        recorded readings (``tokens.Ledger.five_hour_history``). No network:
+        the live login is read once to tell the active slot, as for ``cswap
+        tokens``. None when no account is managed, before anything else is
+        read.
 
         Raises:
             AccountNotFoundError, ConfigError: as :meth:`graph_slots`.
         """
         from claude_swap import tokens as token_ledger
+        from claude_swap import usage_readings
 
         origin = self._token_budget_from
         if origin is None:
@@ -8158,21 +8188,40 @@ class ClaudeAccountSwitcher:
             if subscription.valid_record(record):
                 plans[num] = record
         tags = {num: tag for num, tag in roster.tags().items() if num in identities}
+        entries = self._usage_store.entries(identities)
+        history = ledger.history(roster, set(tags.values()))
+        # The reset each reading with a 5-hour window gives, a check of the rebuild besides the recorded ones.
+        ends: dict[str, list[float]] = {}
+        for num, tag in tags.items():
+            entry = entries.get(num)
+            usage = entry.last_good if entry is not None else None
+            window = usage.get("five_hour") if isinstance(usage, dict) else None
+            if isinstance(window, dict):
+                resets_at = window.get("resets_at")
+                reset = poll_policy.parse_reset_ts(resets_at) if isinstance(resets_at, str) else None
+                ends[tag] = [reset] if reset is not None else []
+        five_hour = ledger.five_hour_history(
+            {tag: history[tag][0] for tag in ends}, ends, usage_readings.first_row_at(self.backup_dir), now
+        )
+        settings = load_token_settings(self.backup_dir)
         return _GraphInputs(
             slots, records, emails, coverage, now,
             tags=tags,
-            entries=self._usage_store.entries(identities),
+            entries=entries,
             plans=plans,
-            billing_day=load_token_settings(self.backup_dir).billing_day,
-            history=ledger.history(roster, set(tags.values())),
+            billing_day=settings.billing_day,
+            history=history,
+            five_hour=five_hour,
+            recording=settings.show,
         )
 
     def token_graph(self, identifiers: list[str] | None = None, weeks: int | None = None) -> TokenGraph | None:
         """The rows ``cswap tokens --graph`` draws, from :meth:`_graph_inputs`.
 
         Per account ``identifiers`` names, every account when none, in list
-        order: its billing periods, its weekly and per-model windows and the
-        5-hour window its stored reading names
+        order: its billing periods, its weekly and per-model windows, and
+        where its stored reading has a 5-hour window, the 5-hour windows the
+        ledger places and the one the reading names
         (``token_series.account_series``), each row from the window that
         holds the time ``weeks`` weeks ago, else from the history start. The
         header's organization tag shows as the list shows it among every
@@ -8195,7 +8244,9 @@ class ClaudeAccountSwitcher:
             record = inputs.records[num]
             email = record.get("email", "")
             entry = inputs.entries.get(num)
-            requests, cells = inputs.history.get(inputs.tags.get(num, ""), ([], []))
+            identity = inputs.tags.get(num, "")
+            requests, cells = inputs.history.get(identity, ([], []))
+            five_hour, confirmed = inputs.five_hour.get(identity, ((), False))
             series = token_series.account_series(
                 token_series.TokenIndex(requests, cells, inputs.coverage.ingest_from),
                 entry.last_good if entry is not None else None,
@@ -8205,6 +8256,8 @@ class ClaudeAccountSwitcher:
                 inputs.coverage,
                 inputs.now,
                 since=since,
+                five_hour_past=five_hour,
+                rebuild_confirmed=confirmed,
             )
             tag = self._tag_text(
                 tag_mode, inputs.emails, email,
@@ -8213,7 +8266,7 @@ class ClaudeAccountSwitcher:
             accounts.append(token_series.GraphAccount(
                 int(num), email, record.get("alias") or None, tag, inputs.plans.get(num), series,
             ))
-        return token_series.TokenGraph(tuple(accounts), inputs.coverage, inputs.now)
+        return token_series.TokenGraph(tuple(accounts), inputs.coverage, inputs.now, recording=inputs.recording)
 
     def _build_list_payload(
         self,

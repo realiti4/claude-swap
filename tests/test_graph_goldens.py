@@ -11,9 +11,11 @@ and ``--graph`` over the stored usage readings, piped and on a terminal,
 from 40 to 200 columns, with colour in each palette and turned off by
 ``NO_COLOR``, for one account and for twelve or thirteen, over histories of
 none, 20 and 400 days, while the read is complete, still reading, failed or
-without transcripts, and with no account at all. The clocks and the time
-zone are those of ``tests/test_display_goldens.py``, whose builder writes
-the scenarios; the goldens and their update variable are this module's own.
+without transcripts, with no account at all, and with past 5-hour windows
+rebuilt from requests that the recorded readings confirm for one account
+and not for another. The clocks and the time zone are those of
+``tests/test_display_goldens.py``, whose builder writes the scenarios; the
+goldens and their update variable are this module's own.
 
 A ``.txt`` golden ends every line in ``|``, so trailing blanks stay visible,
 and writes each ESC byte as the four characters ``\\x1b``. A ``.json``
@@ -44,7 +46,8 @@ import pytest
 
 from rich.style import Style
 
-from claude_swap import cli, json_output, list_view, printer, switcher, tokens
+from claude_swap import cli, json_output, list_view, printer, switcher, tokens, usage_readings
+from claude_swap.token_series import five_hour_bounds
 from claude_swap.usage_store import UsageStore
 from tests import test_display_goldens as display
 from tests.test_display_goldens import frozen  # noqa: F401 - the fixture, used by name
@@ -210,12 +213,61 @@ def _year() -> Scenario:
     return Scenario(accounts, "1", tuple(intervals), cleanup_days=400)
 
 
-def _stored(scenario):
+def _gate() -> Scenario:
+    """Two accounts in turn every day for twelve days, each request a size
+    of its own: slot 1 from 06:00 UTC, its first request at 08:05 and one
+    at 10:00, slot 2 from 14:00 with one at 15:03; today, so far, slot 1's
+    first. Slot 1's reading names today's window; slot 2's has none open."""
+    team = display.plan("default_claude_max_5x", org_type="claude_team", name="Team")
+    accounts = (
+        Acct("1", "max1@example.com", "org-1", plan=display._max_plan("2025-07-03T06:20:00Z"),
+             entry=display.reading({"five_hour": display.window(40, 4 * H + 20 * M),
+                                    "seven_day": display.window(30, 3 * D)})),
+        Acct("2", "team2@example.com", "org-2", plan=team,
+             entry=display.reading({"five_hour": {"pct": 0.0}, "seven_day": display.window(20, 5 * D)})),
+    )
+    intervals = []
+    for d in range(12, -1, -1):
+        day = -d * D
+        first = Req(day - 35 * M, inp=2_000, cache_read=(30 + 17 * d % 41) * MIL, out=90_000)
+        later = Req(day + H + 20 * M, display.FABLE, inp=1_000, cache_read=(10 + 7 * d % 19) * MIL, out=40_000)
+        intervals.append((day - 2 * H - 40 * M, "1", (first, later) if d else (first,)))
+        if d:
+            intervals.append((day + 5 * H + 20 * M, "2", (
+                Req(day + 6 * H + 23 * M, inp=1_500, cache_read=(20 + 11 * d % 37) * MIL, out=60_000),
+            )))
+    return Scenario(accounts, "1", tuple(intervals), cleanup_days=20)
+
+
+def _gate_readings() -> list[usage_readings.Reading]:
+    """The 5-hour readings the recorder kept of ``_gate``'s accounts, every
+    other day: slot 1's reset where the ten-minute floor of its first
+    request puts it, slot 2's twenty minutes before, as use this computer
+    never saw would open its window."""
+    readings = []
+    for d in range(12, 0, -1):
+        day = NOW - d * D
+        if d % 2:
+            slot, email, reset, taken = "1", "max1@example.com", day + 4 * H + 20 * M, day + H
+        else:
+            slot, email, reset, taken = "2", "team2@example.com", day + 11 * H, day + 7 * H
+        usage = {"five_hour": {"pct": 30.0, "resets_at": display.iso(reset)}}
+        readings.append(usage_readings.Reading(slot, email, f"org-{slot}", usage, taken))
+    return readings
+
+
+def _stored(scenario, recorded=None):
     """Build ``scenario`` with each account's reading stored, as a list
-    that fetched them leaves them, since the graph reads no other."""
+    that fetched them leaves them, since the graph reads no other; with
+    ``recorded``, the usage readings it gives are recorded before the
+    ledger's first read."""
     def built(home, monkeypatch):
         sc = scenario()
-        sw = display.build(home, sc, monkeypatch)
+        sw = display.build(home, sc, monkeypatch, prescan=recorded is None)
+        if recorded is not None:
+            rows = recorded()
+            assert usage_readings.record(sw.backup_dir, rows, NOW) == len(rows)
+            tokens.ledger_for(sw.backup_dir).refresh(sw.token_roster(), force=True)
         readings = {
             a.slot: (a.entry.last_good, a.entry.age_s or 0.0)
             for a in sc.accounts if a.entry is not None and isinstance(a.entry.last_good, dict)
@@ -237,6 +289,9 @@ SCENARIOS = {
     # A history that begins this hour.
     "graph-fresh": _stored(lambda: replace(display.fleet(), cleanup_days=0)),
     "graph-year": _stored(_year),
+    # Rebuilt 5-hour windows the recorded readings confirm for one account
+    # and refute for the other.
+    "graph-gate": _stored(_gate, _gate_readings),
     # No account is managed.
     "nobody": lambda home, monkeypatch: None,
     # Nothing written: the command stops in its parser.
@@ -416,6 +471,9 @@ CASES = [
     Case("year--60.txt", "graph-year", ("--graph",), columns=60, terminal=True, exported=False),
     Case("year--200.txt", "graph-year", ("--graph",), columns=200),
     Case("year--one.txt", "graph-year", ("--graph", "3")),
+    # Past 5-hour windows rebuilt from requests, drawn for the account whose
+    # recorded readings confirm the rebuild and not for the other.
+    Case("graph--gate.txt", "graph-gate", ("--graph",)),
     # Nothing to draw.
     Case("graph--failed.txt", "graph", ("--graph",), state="failed"),
     Case("graph--empty.txt", "graph", ("--graph",), state="empty"),
@@ -646,14 +704,16 @@ def test_each_window_the_list_shows_is_the_same_on_the_graph(scenario, count, te
     set, every account the list shows usage for (a sentinel aside): the
     billing period and the one before it, while it is on the graph, and
     each running window. A window whose reset has passed (the graph rolls it
-    forward) and a 5-hour reading with no window open (the list counts it
-    from the reading) have no list figure or no graph window to compare.
+    forward) and a 5-hour reading that names no running window (the list
+    counts it from the reading, the graph rebuilds any window opened since)
+    have no list figure or no graph window to compare.
     """
     sw = _stored(scenario)(temp_home, monkeypatch)
     sentinels = {a.slot for a in scenario().accounts if a.entry is not None and a.entry.sentinel is not None}
     listed = {str(row["number"]): row["tokens"] for row in sw.list_accounts(json_output=True)["accounts"]}
     compared = []
-    for account in sw.token_graph().accounts:
+    graph = sw.token_graph()
+    for account in graph.accounts:
         slot, series = str(account.number), account.series
         if slot in sentinels:
             continue
@@ -664,8 +724,9 @@ def test_each_window_the_list_shows_is_the_same_on_the_graph(scenario, count, te
             pairs.append(("previousPeriod", billing[-2]))
         if "sevenDay" in figures:
             pairs.append(("sevenDay", series.seven_day.now))
-        if "fiveHour" in figures and series.five_hour is not None and series.five_hour.windows:
-            pairs.append(("fiveHour", series.five_hour.now))
+        five_hour = series.five_hour
+        if "fiveHour" in figures and five_hour is not None and five_hour_bounds(five_hour.resets_at, graph.now):
+            pairs.append(("fiveHour", five_hour.now))
         for key, window in pairs:
             assert figures[key] == _figure(window, key == "previousPeriod"), (slot, key)
             compared.append(key)

@@ -170,7 +170,8 @@ class TokenSettings:
 
     ``show``: draw the tokens sent and received beside each usage window and
     the billing-period total on the account header. Off, the default, shows
-    no figure and reads no transcript.
+    no figure, reads no transcript and records no usage reading
+    (``usage_readings.py``).
 
     ``billing_day``: the day of the month a billing period starts, for an
     account whose profile carries no subscription date. Unset means the
