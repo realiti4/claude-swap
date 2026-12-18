@@ -2951,7 +2951,8 @@ class AutoSwitchEngine:
         line names it ahead of the account the check judged whenever the
         switch did not leave that account by the slot ``.claude.json``
         named: a manual switch during the tick, a live login that belonged
-        to another slot or to none, or a config that named no slot.
+        to another slot or to none, a live credential the switch did not
+        establish as the named slot's, or a config that named no slot.
 
         ``failure`` is the failure that set an ``active-stale`` or
         ``failover`` trigger, read before a refetch replaced ``usage``.
@@ -2995,6 +2996,10 @@ class AutoSwitchEngine:
         if departure.source != "config" or departure.left != current:
             found = {
                 "config": f"the switch left account {departure.left}",
+                "unverified": (
+                    "the switch did not establish that the live credential "
+                    f"was account {departure.left}'s that .claude.json named"
+                ),
                 "foreign-slot": (
                     f"the live login was account {departure.left}'s, not "
                     f"account {departure.named}'s that .claude.json named"

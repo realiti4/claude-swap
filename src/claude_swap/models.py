@@ -289,8 +289,12 @@ class Departure:
     ``named`` is the slot ``.claude.json`` named. ``source`` says what
     identified the login left, and ``left`` is its slot when there is one:
 
-    - ``config``: the slot ``.claude.json`` named. The switch did not
-      attribute the live credential to anyone else; ``left`` is ``named``.
+    - ``config``: the slot ``.claude.json`` named, which the switch found
+      the live credential to be; ``left`` is ``named``.
+    - ``unverified``: the slot ``.claude.json`` named, left as that slot's
+      without the switch establishing that the live credential was its
+      (``unresolved``, ``wiped``, ``oauth-absent``, ``api-key-mismatch``,
+      or a forced activation); ``left`` is ``named``.
     - ``foreign-slot``: the live credential belongs to slot ``left``, not to
       the one ``.claude.json`` named.
     - ``unidentified``: the live credential is not the named slot's, and the
@@ -303,7 +307,10 @@ class Departure:
     say nothing about whether a live login was there.
     """
 
-    source: Literal["config", "foreign-slot", "unidentified", "unmatched", "none"]
+    source: Literal[
+        "config", "unverified", "foreign-slot", "unidentified", "unmatched",
+        "none",
+    ]
     left: str | None = None
     named: str | None = None
 

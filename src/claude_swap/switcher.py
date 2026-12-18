@@ -9485,7 +9485,13 @@ class ClaudeAccountSwitcher:
                     current_account, current_email, original_creds,
                     provenance, data,
                 )
-                departure = Departure("config", current_account, current_account)
+                departure = Departure(
+                    "config"
+                    if kind in ("own-bytes", "own-family", "own-rotated")
+                    else "unverified",
+                    current_account,
+                    current_account,
+                )
                 if foreign_slot is not None:
                     # The login being left is that slot's, whichever account
                     # the config names.
@@ -9809,7 +9815,7 @@ class ClaudeAccountSwitcher:
             departure = Departure("unmatched")
         else:
             from_ref = account_ref(int(current_account), current_identity[0])
-            departure = Departure("config", current_account, current_account)
+            departure = Departure("unverified", current_account, current_account)
         target_creds = self._read_target_credentials(
             target_account, target_email
         )

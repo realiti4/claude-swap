@@ -8937,32 +8937,55 @@ class TestSwitchLogNamesItsReason:
         ]
 
     @pytest.mark.parametrize(
-        ("account_uuid", "left", "found"),
+        ("oauth_fields", "condemned", "left", "found"),
         [
-            ("uuid-x", "unidentified",
+            ({"accessToken": "sk-other", "refreshToken": "rt-other",
+              "accountUuid": "uuid-x"}, False, "unidentified",
              "the live login was not account 1's that .claude.json named, "
              "and the switch tied it to no slot"),
-            ("uuid-2", "2",
+            ({"accessToken": "sk-other", "refreshToken": "rt-other",
+              "accountUuid": "uuid-2"}, False, "2",
              "the live login was account 2's, not account 1's that "
              ".claude.json named"),
+            ({"accessToken": "sk-other", "refreshToken": "rt-other"}, True,
+             "unidentified",
+             "the live login was not account 1's that .claude.json named, "
+             "and the switch tied it to no slot"),
+            ({"accessToken": "sk-other", "refreshToken": "rt-other"}, False,
+             "1",
+             "the switch did not establish that the live credential was "
+             "account 1's that .claude.json named"),
+            ({"accessToken": "", "refreshToken": ""}, False, "1",
+             "the switch did not establish that the live credential was "
+             "account 1's that .claude.json named"),
         ],
-        ids=["unmanaged-login", "another-slots-login"],
+        ids=[
+            "unmanaged-login", "another-slots-login", "known-foreign",
+            "unresolved", "wiped",
+        ],
     )
     def test_a_departure_names_whose_live_login_the_switch_found(
-        self, harness, caplog, account_uuid, left, found
+        self, harness, caplog, oauth_fields, condemned, left, found
     ):
         # The check judged slot 1, and .claude.json still names it. Before
-        # the switch runs, the live login is replaced by one whose account
-        # ids name no slot, or slot 2. The switch classifies that login, so
-        # the line says whose it was, not the slot the config named.
+        # the switch runs, the live login is replaced: by one whose account
+        # ids name no slot or slot 2, by one an earlier probe in this
+        # process found not to be slot 1's (known-foreign), by one the
+        # switch cannot place, or by a wiped one. The switch classifies
+        # that login, so the line says whose it was, or that the switch did
+        # not establish it, not only the slot the config named.
         real_switch = harness.switcher.switch_to
         live_path = harness.temp_home / ".claude" / ".credentials.json"
+        live = json.dumps({"claudeAiOauth": oauth_fields})
 
         def switch_to(number, **kwargs):
-            live_path.write_text(json.dumps({"claudeAiOauth": {
-                "accessToken": "sk-other", "refreshToken": "rt-other",
-                "accountUuid": account_uuid,
-            }}))
+            live_path.write_text(live)
+            if condemned:
+                harness.switcher._probe_verdicts[
+                    harness.switcher._lineage_key(
+                        "1", "a@example.com", oauth.credential_fingerprint(live)
+                    )
+                ] = False
             return real_switch(number, **kwargs)
 
         with (
