@@ -1397,13 +1397,16 @@ class AutoSwitchEngine:
             trigger = "failover"
 
         # For the switch log line: the failure that set the trigger, read
-        # before a refetch below replaces `entries` and `usage`.
+        # before a refetch below replaces `entries` and `usage`. A sentinel
+        # decides ahead of a stored fetch error, as in `decision_value`.
         active_failure: str | None = None
         if trigger in ("active-stale", "failover"):
             active_value = usage.get(current)
             active_failure = (
-                active_entry.last_error if active_entry is not None else None
-            ) or (active_value if isinstance(active_value, str) else "no reading")
+                active_value if isinstance(active_value, str)
+                else (active_entry.last_error if active_entry is not None else None)
+                or "no reading"
+            )
         unhealthy_ticks = self._unhealthy_ticks
 
         if (

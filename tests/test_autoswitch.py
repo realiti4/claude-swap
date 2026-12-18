@@ -30,7 +30,11 @@ from claude_swap.autoswitch import (
     UnquarantineEvent,
     pct_label,
 )
-from claude_swap.json_output import USAGE_FOREIGN_CREDENTIAL, USAGE_TOKEN_EXPIRED
+from claude_swap.json_output import (
+    USAGE_FOREIGN_CREDENTIAL,
+    USAGE_NO_CREDENTIALS,
+    USAGE_TOKEN_EXPIRED,
+)
 from claude_swap.usage_store import BACKOFF_CAP_S, FetchRecord, UsageEntry
 from claude_swap.models import Platform
 from claude_swap.settings import AutoSwitchSettings, settings_path
@@ -8505,6 +8509,30 @@ class TestSwitchLogNamesItsReason:
             "3/3; account 2 has a fresh reading, 5h 37% used (< line 90%), "
             "line headroom 63%"
         ]
+
+    def test_a_failover_names_the_sentinel_ahead_of_a_stored_fetch_error(
+        self, temp_home, caplog
+    ):
+        """The decision reads a sentinel ahead of the stored fetch error, so
+        a failover for missing credentials after an earlier 429 is logged
+        as missing credentials, not as the 429."""
+        h = self._three(temp_home, unhealthy_ticks=1)
+        now = h.clock.now
+        with caplog.at_level(logging.INFO, logger="claude-swap"):
+            h.tick_with_entries({
+                "1": UsageEntry(
+                    sentinel=USAGE_NO_CREDENTIALS,
+                    consecutive_failures=1,
+                    last_error="http-429",
+                ),
+                "2": _entry_for(_usage(10), now),
+                "3": _entry_for(_usage(50), now),
+            })
+        [line] = self._lines(caplog)
+        assert line.startswith(
+            "Auto switch 1 -> 2: failover (strategy best): account 1 usage "
+            "unreadable (no credentials) on this check, "
+        )
 
     def test_dry_run_writes_no_switch_line(self, harness, caplog):
         harness.engine = harness._make_engine(dry_run=True)
