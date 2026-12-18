@@ -646,7 +646,7 @@ class AutoScreen(Screen):
         if not ranked:
             # Reached only when this is the sole account. Slots that cannot be
             # switched to are listed above with the reason, so "no other
-            # accounts" is now literal rather than a filter's side effect.
+            # accounts" is literal, not a filter's side effect.
             text.append("\n  no other accounts", style=palette.muted)
             return text
         order = [lines[number] for _key, number in sorted(ranked)]

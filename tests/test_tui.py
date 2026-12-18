@@ -3097,8 +3097,8 @@ class TestUnswitchableRowsAreListed:
 
     def test_a_spend_only_account_shows_its_spend_not_usage_unknown(self):
         """An extra-usage (pay-as-you-go) account has no 5h/7d window, so the
-        binding-window helper answers None and the row read "usage unknown"
-        while the watch screen showed `$$ 51%  $10.29 / $20.00` for the same
+        binding-window helper answers None, and a row left at "usage unknown"
+        would contradict the watch screen's `$$ 51%  $10.29 / $20.00` for the same
         account from the same `last_good`. One account cannot read two ways.
 
         `relevant_windows` excludes `spend` deliberately — it is a separate
@@ -3142,8 +3142,8 @@ class TestUnswitchableRowsAreListed:
 
     def test_a_disabled_spend_only_account_names_why_it_is_never_chosen(self):
         """Every other Next-best row says why it is excluded (no login,
-        API key, blocked window); a spend-only account held out of auto
-        rotation was the one silent exception — nothing next to it said
+        API key, blocked window), so a spend-only account held out of auto
+        rotation must say so too: without a label nothing next to it says
         why it never gets picked."""
         out = self._render(self._snap(
             self._acct("1", "a@x.com", switchable=True),
@@ -3244,8 +3244,8 @@ class TestUnswitchableRowsAreListed:
         full` against the configured threshold of 90 -- a claim of
         nothing-left that was false. `full` means nothing left (pct
         >= 100); a window under 100 prints no marker at all, however close
-        it sits to the landing bar (the `98% >= 97%`
-        wording was noise).
+        it sits to the landing bar (a `98% >= 97%`
+        form is noise).
 
         Parametrized so the rule holds under every strategy.
         """

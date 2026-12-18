@@ -170,7 +170,7 @@ HORIZON_HEADROOM_RATIO = 2.0
 SPENT_HEADROOM_PCT = 3.0
 
 # The engine's own wake floor while the active is within two margins of that
-# bar (adr/0010 R2). The fleet runs `intervalSeconds` 360, so the engine can
+# bar. With `intervalSeconds` at 360, the engine can
 # read 96% at one tick and a wall at the next, never seeing the 3-point band
 # it is supposed to act in. Set to `poll_policy.URGENT_INTERVAL_S`, the
 # tightest cadence the planner will fetch a burning active at, because a wake
@@ -221,7 +221,7 @@ def _ruler(settings: AutoSwitchSettings) -> float:
 CONSUME_FIRST_STRATEGIES = ("consume-first", "dynamic")
 
 # Triggers a switch is still subject to the ordinary cooldown/freshness gates
-# under, alongside the existing proactive/consume-first set (#375's
+# under, alongside the existing proactive/consume-first set (`dynamic`'s
 # `alternation` — a discretionary, healthy-active move, gated exactly like
 # `proactive` so it cannot bypass either check by being new).
 _COOLDOWN_GATED_TRIGGERS = (
@@ -255,7 +255,7 @@ def _about_to_wall(
     """Whether the active account's binding headroom is at the wall.
 
     THE ONE predicate `dynamic`'s proactive-arm trigger classification and
-    its ranking pass both read (#375) — a second, independently-written copy
+    its ranking pass both read: a second, independently-written copy
     is exactly the kind of two-call-site drift this file has already paid
     for once (see ``_dynamic_active_headroom``'s docstring).
     """
@@ -267,7 +267,7 @@ def _cooldown_yields_to_the_wall(
     active_headroom: float | None,
     wall: float = SPENT_HEADROOM_PCT,
 ) -> bool:
-    """Whether the anti-flap cooldown must stand aside (adr/0010 R1).
+    """Whether the anti-flap cooldown must stand aside.
 
     The land bar and the hold bar are the same number. `_rank_dynamic_
     candidates` drops every candidate at `h <= SPENT_HEADROOM_PCT` and the
@@ -298,7 +298,7 @@ def _cooldown_yields_to_the_wall(
     store read, at a trigger (`at-limit`) no cooldown-gated caller reaches.
     This reads the tick's own already-widened `active_headroom` at the call
     site, and `dynamic` only — `best` and `consume-first` keep the cooldown
-    they have (adr/0009's fence).
+    they have: nothing here moves them.
     """
     return (
         strategy == "dynamic"
@@ -309,7 +309,7 @@ def _cooldown_yields_to_the_wall(
 
 def _walled_may_take_any_room(about_to_wall: bool, candidate_headroom: float) -> bool:
     """Whether a WALLED active must yield to THIS candidate regardless of
-    reset order: the mirror of #375's guard, read in the opposite
+    reset order: the mirror of the trigger's guard, read in the opposite
     direction. That guard stops a HEALTHY active leaving for a candidate
     whose reset is merely sooner; this stops a WALLED one staying for a
     candidate whose reset is merely later. One function for both readings
@@ -322,11 +322,11 @@ def _walled_may_take_any_room(about_to_wall: bool, candidate_headroom: float) ->
 def _classify_dynamic_trigger(
     active_headroom: float, wall: float = SPENT_HEADROOM_PCT
 ) -> str:
-    """`dynamic`'s own trigger classification (#375 item 1): drop the bare
-    threshold, `_about_to_wall` (``wall``, SPENT_HEADROOM_PCT unless the active
-    has its own switch threshold) is the only bar left for the proactive arm;
-    a mutant restoring the pre-#375 bare-threshold shape is the digest control
-    (`TestOutcomeDigest375`).
+    """`dynamic`'s own trigger classification: the bare `threshold` is not
+    read, `_about_to_wall` (``wall``, SPENT_HEADROOM_PCT unless the active
+    has its own switch threshold) is the only bar for the proactive arm;
+    that `best` and `consume-first` do not move with it is pinned by
+    `TestWarmthBaseDigest`.
     """
     if active_headroom <= 0:
         return "at-limit"
@@ -342,7 +342,7 @@ def _is_warm(number: str, last_active_at: dict, now: float, cache_ttl_seconds: f
 
     Absent from ``last_active_at`` (never departed, or a fleet from before
     this field existed) reads as cold, never warm — an unmeasured candidate
-    is not evidence its context is loaded (#375).
+    is not evidence its context is loaded.
     """
     ts = last_active_at.get(number)
     return ts is not None and (now - ts) < cache_ttl_seconds
@@ -607,14 +607,14 @@ def _rank_dynamic_candidates(
     bars: dict[str, float] | None = None,
 ) -> tuple[list[str], list[str]]:
     """WARM-tiered candidates for a `dynamic` proactive/alternation switch
-    (#375 item 3), each tier by `_perish_then_room_key` (a 7d reset within a
+    with each tier sorted by `_perish_then_room_key` (a 7d reset within a
     day first, the rest by most headroom), never the
     hysteresis-margin key `best` uses, since a wall is coming either way and
     the question is only which account serves it, same reasoning
     `_rank_candidates_pass`'s at-limit escape already applies. EVERY
     candidate, warm or cold, is filtered here at ``SPENT_HEADROOM_PCT``
     (the `peer_can_serve` idiom `_rank_candidates_pass` already uses for the
-    same question) — item 3b's floor (`cold_switch_cost_pct`) is a
+    same question). The cold floor (`cold_switch_cost_pct`) is a
     separate, HIGHER bar the caller applies on top for an ORDINARY cold
     admission (a walled candidate against a still-healthy active, or an
     alternation partner). NOT true once `model_window_dropped` fires:
@@ -1563,7 +1563,7 @@ def model_block_label(model: str) -> str:
     """The shared "blocked by this model's window alone" chip/log text.
 
     ONE function so the panel, the decision log, and any future
-    ``cswap list`` reader change together (the way ``#320``'s
+    ``cswap list`` reader change together (the way the TUI's
     ``chip_label`` does) — a second, independently-worded copy is how a
     rename like this one (``-only`` -> ``-walled``, the owner read "only"
     as "can ONLY serve this model", backwards from the intent: the
@@ -1903,7 +1903,7 @@ class AutoSwitchEngine:
         self._sleep_until_ts: float | None = None
         self._blocked_wait_long = False
         # Per tick too: whether the active is inside the danger band, which
-        # bounds `_next_delay`'s sleep (adr/0010 R2).
+        # bounds `_next_delay`'s sleep.
         self._danger_band = False
         # Per tick too: slot -> own threshold (the tick's ThresholdMap, read with
         # `.get`, so overrides only), and the headroom the active account is
@@ -2737,7 +2737,7 @@ class AutoSwitchEngine:
         active_binding: BindingWindow | None = None
         # THE ACTUAL (never-widened) MODEL-GATED READING, kept alongside the
         # widened one below for the dynamic-healthy arm's own walled-escape
-        # (#403): the widen can call an active "healthy" on its 5h/7d while
+        # gate: the widen can call an active "healthy" on its 5h/7d while
         # it is genuinely at 100% on the model this host runs — correct for
         # trigger classification (a real non-model candidate must not be
         # abandoned for a false blackout), wrong for "is there really
@@ -2760,7 +2760,7 @@ class AutoSwitchEngine:
         active_headroom = _dynamic_active_headroom(
             settings, self._models, usage, current, active_headroom, thresholds
         )
-        # adr/0010 R2: two margins of the bar, on the SAME widened reading
+        # The danger band: two margins of the bar, on the SAME widened reading
         # the trigger is classified from. `dynamic` only, so `best` and
         # `consume-first` keep their sleep byte for byte.
         #
@@ -2991,14 +2991,14 @@ class AutoSwitchEngine:
             # which this is not.
             return self._stay_blind(active_binding, active_entry)
 
-        # #375 items 3-4: `dynamic`'s OWN admission+ranking for its two new/
-        # narrowed triggers, resolved BEFORE `_rank_candidates_pass` ever
+        # `dynamic`'s OWN admission+ranking for its `proactive` and healthy-
+        # active triggers, resolved BEFORE `_rank_candidates_pass` ever
         # runs for either. NEVER that function: its landing-healthy gate is
         # hysteresis-MARGIN based (`h - active_headroom >= hysteresis_pct`),
         # which a WARM candidate with less headroom than a cold one can
-        # never clear against an `about_to_wall` active (measured: item 3a's
-        # own "warm ranks first despite less headroom" is unreachable
-        # through it) — item 3's floor is an ABSOLUTE bar, not a margin, so
+        # never clear against an `about_to_wall` active (measured: "warm
+        # ranks first despite less headroom" is unreachable
+        # through it). The cold floor is an ABSOLUTE bar, not a margin, so
         # it replaces that gate rather than layering onto it. `at-limit`/
         # `failover` keep the unchanged function entirely (their own
         # trigger literals never reach this block). NOT true once
@@ -3110,7 +3110,7 @@ class AutoSwitchEngine:
 
         # On a healthy active, the expiring accounts ahead of its own window pull the
         # switch. An active walled on its own model-gated axis leaves by the walled
-        # escape below (#403), which prices the landing and breaks ties by warmth.
+        # escape below, which prices the landing and breaks ties by warmth.
         ahead: list[str] = []
         spend_first = False
         if (
@@ -3157,9 +3157,9 @@ class AutoSwitchEngine:
                 model_window_dropped = True
             # On
             # THIS arm the `cold_switch_cost_pct` floor is a PREFERENCE,
-            # never a veto (ADR 0010, "Why never-wall beats warm-cache":
-            # "the cold floor is a preference, never a veto" -- not R1,
-            # which is the unrelated land-bar/hold-bar rule). The active is
+            # never a veto: never walling beats keeping a warm cache, so the
+            # floor only orders candidates. It is unrelated to the
+            # land-bar/hold-bar rule. The active is
             # already walled (headroom in `(0, SPENT_HEADROOM_PCT]`) --
             # staying put is not an alternative here (see the comment
             # above `_dynamic_rank`). A flat `>=` filter would drop
@@ -3200,7 +3200,7 @@ class AutoSwitchEngine:
                 n for n in dynamic_ordered if n not in expiring
             ]
             if not dynamic_ordered and bar_active:
-                # The no-return bar (item 2) is holding this, not a
+                # The no-return bar is holding this, not a
                 # genuinely viable-free fleet -- a deliberate hold pending
                 # recovery.
                 self._emit(
@@ -3382,7 +3382,7 @@ class AutoSwitchEngine:
                     n for n in alternation_admissible
                     if _perishes_before_active(usage.get(n), usage.get(current), now)
                 ]
-            # #403 BOUNDED WALLED-ESCAPE: `raw_active_headroom` is the
+            # BOUNDED WALLED-ESCAPE: `raw_active_headroom` is the
             # NEVER-widened model-gated reading — the widen above can call
             # this active "healthy" (dynamic-healthy, not at-limit) purely
             # because its 5h/7d have room, even while it sits at 100% on the
@@ -3485,8 +3485,8 @@ class AutoSwitchEngine:
                     # above): this escape stays on `headroom` always, same
                     # as the rest of this branch. Only gated on a
                     # qualified warm alternative's existence, never an
-                    # absolute floor on its own: with none (the #403
-                    # owner specimen — every peer cold, none clearing the
+                    # absolute floor on its own: with none (for
+                    # example, every peer cold, none clearing the
                     # ordinary bar) this is still the rescue of last
                     # resort and must admit whatever cold headroom is
                     # real rather than hold a dead account forever.
@@ -3505,7 +3505,7 @@ class AutoSwitchEngine:
                 escapees = sorted(
                     escape_candidates,
                     # Soonest-reset first; warmth only breaks an exact tie
-                    # (item 4/D) — it never outranks a candidate that comes
+                    # and never outranks a candidate that comes
                     # back sooner, and it never keeps the active walled.
                     key=lambda n: (
                         _binding_recovery_ts(
@@ -3534,7 +3534,7 @@ class AutoSwitchEngine:
                 # same reason).
                 dynamic_ordered = escapees
             elif not alternation_admissible or not rotation_due:
-                # One label per story (item 5): a warm partner not yet
+                # One label per story: a warm partner not yet
                 # dwelt on, or a cold one below the floor.
                 # `partner is not None` (a perishing candidate, or
                 # a cold one the floor alone already admits) reads
@@ -3764,7 +3764,7 @@ class AutoSwitchEngine:
 
         decided_now = self.clock()
         if dynamic_ordered is not None:
-            # Already admitted+ranked above (item 3/4) — never re-enter
+            # Already admitted+ranked above: never re-enter
             # `_rank_candidates_pass`.
             ordered, any_known, active_reset_ts, waiting_for_recovery = (
                 dynamic_ordered, dynamic_any_known, None, False
@@ -4042,7 +4042,7 @@ class AutoSwitchEngine:
                     # refetch of its own to escape a stale-but-fine row with
                     # (see the comment above), so it gates on the incident's
                     # own signature instead — see `candidate_is_untrustworthy`.
-                    # `alternation` (#375) is the same shape — a healthy,
+                    # `alternation` is the same shape: a healthy,
                     # discretionary move with no phase-2 refetch either.
                     unusable = entry is None or candidate_is_untrustworthy(
                         entry, self.clock()
@@ -5056,25 +5056,25 @@ class AutoSwitchEngine:
         # PROACTIVE move off a still-walled candidate — it has no business
         # gating the at-limit escape, which is choosing WHERE to be stuck,
         # not whether to move at all. Scoped to exactly the case
-        # `by_recovery_axis` already carved out for every other strategy
+        # `by_recovery_axis` carves out for every other strategy
         # (at-limit, all_above, a knowable return, nothing healthy to land
         # on): there `dynamic` takes the same wait gate and sort key as
         # `best`/`consume-first` do, below. Every other dynamic landing
         # decision (the bar itself, the proactive/all_above case) is
-        # unchanged.
+        # `dynamic`'s own.
         #
         # `about_to_wall` EARNS THE BYPASS; `by_recovery_axis` ALONE DOES
         # NOT. `by_recovery_axis`'s at-limit disjunct reads
         # `best_candidate_headroom` (the fleet's best offer), never the
-        # ACTIVE's own headroom — so on the 5h/7d retry (the same "active
+        # ACTIVE's own headroom. So on the 5h/7d retry (the same "active
         # not `about_to_wall`" call `test_the_at_limit_arm_never_lands_on_
         # a_candidate_still_at_the_wall` covers) a fleet where every
-        # candidate happens to sit inside `SPENT_HEADROOM_PCT` made
-        # `by_recovery_axis` true while the active itself was never stuck,
-        # and an escape gated on that alone bypassed the landing-health
+        # candidate sits inside `SPENT_HEADROOM_PCT` makes
+        # `by_recovery_axis` true while the active itself is not stuck,
+        # and an escape gated on that alone would bypass the landing-health
         # gate onto a still-walled candidate the ordinary rule refuses
-        # (measured: `test_the_at_limit_escape_never_bypasses_the_landing_
-        # bar_for_a_healthy_active`, active headroom 8, candidate headroom
+        # (`test_the_at_limit_escape_never_bypasses_the_landing_
+        # bar_for_a_healthy_active`: active headroom 8, candidate headroom
         # 2). "Choosing WHERE to be stuck" presupposes the active IS
         # stuck.
         dynamic_at_limit_escape = dynamic_landing and about_to_wall and by_recovery_axis
@@ -5184,7 +5184,7 @@ class AutoSwitchEngine:
             )
             # A forced (proactive) move first prefers targets with the
             # hysteresis margin of room (#504). `dynamic` keeps its own bar and
-            # keys (adr/0009), so for it this is False on every candidate and
+            # keys, so for it this is False on every candidate and
             # orders nothing.
             tight = (
                 not dynamic_landing
@@ -5287,7 +5287,7 @@ class AutoSwitchEngine:
                     # threshold above ~97 let a walled consume-first active
                     # take any real-headroom candidate regardless of reset
                     # order). `consume-first`'s behaviour is pinned
-                    # byte-identical to base (adr/0009), so
+                    # byte-identical to base, so
                     # the escape is inert unless
                     # `dynamic_landing` — which, for the same reason, this
                     # branch never reaches (dynamic's triggers fall to the
@@ -5852,13 +5852,13 @@ class AutoSwitchEngine:
             state["leftTrigger"] = trigger
             # What the pin reads (`last_engine_switch`); `leftTrigger` stays the gate's.
             state["lastSwitchTrigger"] = logged_trigger or trigger
-            # #375: per-account "last touched" epoch — the outgoing account
+            # Per-account "last touched" epoch: the outgoing account
             # (so a LATER tick can tell its cache has gone cold) and the
             # incoming one (`number`, so alternation's chunk timer knows
-            # when we arrived here) — one dict, both purposes, promoted from
-            # the single `lastSwitchAt` scalar above, which only ever
-            # remembered the MOST RECENT switch and lost every earlier
-            # account's own history. `dynamic` only reads it, but every
+            # when we arrived here). One dict serves both purposes and keeps
+            # one entry per account, where the `lastSwitchAt` scalar above
+            # holds only the MOST RECENT switch and so no other account's
+            # own time. `dynamic` only reads it, but every
             # strategy writes it (cheap, and a later `dynamic` switch needs
             # the history from before it was ever selected).
             last_active_at = state.get("lastActiveAt")
@@ -5875,9 +5875,9 @@ class AutoSwitchEngine:
         # account it authenticates as cannot be moved from out here: escaping
         # a limit helps the NEXT session and leaves that one as blocked as it
         # was. `_freshen_target` asks about live sessions on the slot being
-        # switched TO; nobody asked about the one being LEFT, which is the
-        # session that is actually stuck. The switch is still right; the
-        # silence was not.
+        # switched TO; this asks about the one being LEFT, which is the
+        # session that is actually stuck. The switch is still right, and
+        # the warning names what it cannot reach.
         departing = result.get("from") or {}
         dep_num, dep_email = departing.get("number"), departing.get("email")
         if dep_num and dep_email:
@@ -6323,7 +6323,7 @@ class AutoSwitchEngine:
         # otherwise outlive the strategy it was measured under and cap a
         # `best`/`consume-first` sleep on the next tick that raises before
         # the recompute — the one path where a non-dynamic tick reads this
-        # flag at all (adr/0009's fence).
+        # flag at all.
         self._danger_band = False
 
     def _next_delay(self, outcome: TickOutcome) -> float:

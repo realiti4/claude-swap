@@ -1,4 +1,4 @@
-"""Regression guard for adr/0009: `dynamic`'s own admission bar must not move
+"""Regression guard: `dynamic`'s own admission bar must not move
 `best` or `consume-first` at all — every behaviour it adds is gated on
 `settings.strategy == "dynamic"`. Hashes a fixed-seed fleet across 8 real
 `engine.tick()`s, per strategy and with/without a pinned model, and pins the
@@ -28,7 +28,7 @@ _BASE_REV = "e9afe401"
 # Captured against `_BASE_REV` (e9afe401), not self-referentially against
 # head: `TestDynamicLeavesTheBaseRevisionAlone` re-derives these
 # same four digests from that revision's own `autoswitch.py`, which is the
-# actual adr/0009 measurement. Seed picked so `#1` starts ABOVE `threshold`
+# actual cross-revision measurement. Seed picked so `#1` starts ABOVE `threshold`
 # — below it, `best`/`consume-first` never reach `_rank_candidates` at all
 # and 8x NO_ACTION would pin nothing; `test_traces_actually_rank_not_just_
 # hold` guards against that regressing silently.
@@ -128,7 +128,7 @@ def base_rev_digests(tmp_path_factory):
 # One xdist worker runs the group, so `base_rev_digests` is built once.
 @pytest.mark.xdist_group("base-rev-digests")
 class TestDynamicLeavesTheBaseRevisionAlone:
-    """The actual adr/0009 measurement: golden values above pin FUTURE
+    """The cross-revision measurement: golden values above pin FUTURE
     drift at head, which is not the same claim as "head leaves
     `best`/`consume-first` as the base does". That claim needs a SECOND revision to
     compare against: `_BASE_REV`, the pinned base.
@@ -268,7 +268,7 @@ class TestDynamicLeavesTheBaseRevisionAlone:
             f"driver env's proxy keys are {got!r}, not the dead-proxy six {expected!r}"
         )
 
-    def test_e9afe401_produces_the_same_four_digests(self, base_rev_digests):
+    def test_the_base_revision_produces_the_same_four_digests(self, base_rev_digests):
         for (strategy, model), golden in _GOLDEN.items():
             got = base_rev_digests[f"{strategy}|{model}|{_SEED}"]
             assert got == golden, (
@@ -285,7 +285,7 @@ class TestDynamicLeavesTheBaseRevisionAlone:
         and with "the seed-2 fleet never reaches a line where `dynamic` differs
         from the base": a negative guaranteed by construction either way, and
         the mutant control (`test_mutant_control_moves_every_digest`)
-        cannot close it either: it inverts `oauth.account_headroom`, which
+        cannot close it either: it inverts `oauth.relevant_windows`, which
         every strategy reads every tick, so it proves sensitivity to
         ranking inputs in general, not that any `dynamic`-only line is
         ever run. This is the control: `("dynamic", "Fable")` must DIFFER
