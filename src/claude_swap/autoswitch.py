@@ -2962,9 +2962,10 @@ class AutoSwitchEngine:
         account was unhealthy, of either kind, so it is printed apart from
         the failure of this check. ``active_held_out`` is why the active
         account was not among the switchable accounts the tick ranked, from
-        the same read (``rotation_standing``): ``disabled``, ``no usable
-        stored login``, or ``not in the rotation order`` when the roster's
-        ``sequence`` did not list it. None when it was among them;
+        the same per-slot check that judged it (``rotation_standing``):
+        ``disabled`` or ``no usable stored login``; or ``not in the rotation
+        order`` when the roster's ``sequence`` did not list it, so no check
+        judged it. None when it was among them;
         priority-consume-first does not compare an active account out of
         rotation with the candidates, whatever its tier, so the line says
         so."""
