@@ -126,6 +126,7 @@ if TYPE_CHECKING:
     # Imported at run time only where the token figures are on (tokens.show).
     from claude_swap import token_windows
     from claude_swap import tokens as token_ledger
+    from claude_swap.token_quota import QuotaGraph
     from claude_swap.token_series import TokenGraph
     from claude_swap.token_windows import AccountTokens
 
@@ -405,6 +406,10 @@ _TOKEN_SAVE_WAIT_S = 4.5
 # by one: crediting them, placing the 5-hour windows and summing every window.
 _GRAPH_RESERVE_S = 0.3
 _GRAPH_RESERVE_PER_REQUEST_S = 3e-6
+# When, counted from the command's start, cswap tokens --graph --quota stops
+# reading usage readings between two months: its ledger read ends by
+# tokens.SCAN_BUDGET_S, and the weeks are summed and drawn after.
+_QUOTA_READ_UNTIL_S = 3.8
 
 
 @dataclass
@@ -426,8 +431,9 @@ class _GraphInputs:
     (``ClaudeAccountSwitcher._graph_inputs``): the named slots in list
     order, every slot's record and every managed email in list order, how
     far the ledger has read (None when nothing was: ``failed`` when an error
-    stopped the read, else Claude Code has no transcripts here) and when;
-    then per named slot its identity tag, stored usage reading and plan
+    stopped the read, else Claude Code has no transcripts here) and when,
+    and every slot in list order (``order``); then per slot read (the named
+    ones, or every one) its identity tag, stored usage reading and plan
     record, the billing day setting, each tag's history
     (``tokens.Ledger.history``), the 5-hour windows and rebuild verdict of
     each tag whose reading has a 5-hour window
@@ -440,6 +446,7 @@ class _GraphInputs:
     coverage: token_ledger.Coverage | None
     now: float
     failed: bool = False
+    order: list[str] = dataclasses.field(default_factory=list)
     tags: dict[str, str] = dataclasses.field(default_factory=dict)
     entries: dict[str, UsageEntry] = dataclasses.field(default_factory=dict)
     plans: dict[str, dict] = dataclasses.field(default_factory=dict)
@@ -8138,7 +8145,7 @@ class ClaudeAccountSwitcher:
             named.add(num)
         return [num for num in order if num in named]
 
-    def _graph_inputs(self, identifiers: list[str]) -> _GraphInputs | None:
+    def _graph_inputs(self, identifiers: list[str], every: bool = False) -> _GraphInputs | None:
         """Read what ``cswap tokens --graph`` draws from, once (``_GraphInputs``).
 
         First the accounts ``identifiers`` names (:meth:`graph_slots`); then
@@ -8148,10 +8155,11 @@ class ClaudeAccountSwitcher:
         account's stored usage reading (the last good one, whatever its age,
         read without a fetch), plan record and history, and where the
         reading has a 5-hour window, the windows the ledger places with the
-        recorded readings (``tokens.Ledger.five_hour_history``). No network:
-        the live login is read once to tell the active slot, as for ``cswap
-        tokens``. None when no account is managed, before anything else is
-        read.
+        recorded readings (``tokens.Ledger.five_hour_history``). With
+        ``every``, every account's reading, plan record and history are
+        read, and no 5-hour window is placed. No network: the live login is
+        read once to tell the active slot, as for ``cswap tokens``. None
+        when no account is managed, before anything else is read.
 
         Raises:
             AccountNotFoundError, ConfigError: as :meth:`graph_slots`.
@@ -8167,7 +8175,8 @@ class ClaudeAccountSwitcher:
         if not slots:
             return None
         records = data.get("accounts") or {}
-        emails = [records[num].get("email", "") for num in self.graph_slots([], data)]
+        order = self.graph_slots([], data)
+        emails = [records[num].get("email", "") for num in order]
         roster = self.token_roster(data=data)
         ledger = token_ledger.ledger_for(self.backup_dir)
         reserve = _GRAPH_RESERVE_S + _GRAPH_RESERVE_PER_REQUEST_S * ledger.request_count()
@@ -8181,7 +8190,7 @@ class ClaudeAccountSwitcher:
             return _GraphInputs(slots, records, emails, None, now)
         identities = {
             num: (records[num].get("email", ""), records[num].get("organizationUuid") or "")
-            for num in slots
+            for num in (order if every else slots)
         }
         stored = self._subscription_store().load()
         plans = {}
@@ -8202,12 +8211,13 @@ class ClaudeAccountSwitcher:
                 resets_at = window.get("resets_at")
                 reset = poll_policy.parse_reset_ts(resets_at) if isinstance(resets_at, str) else None
                 ends[tag] = [reset] if reset is not None else []
-        five_hour = ledger.five_hour_history(
+        five_hour = {} if every else ledger.five_hour_history(
             {tag: history[tag][0] for tag in ends}, ends, usage_readings.first_row_at(self.backup_dir), now
         )
         settings = load_token_settings(self.backup_dir)
         return _GraphInputs(
             slots, records, emails, coverage, now,
+            order=order,
             tags=tags,
             entries=entries,
             plans=plans,
@@ -8269,6 +8279,63 @@ class ClaudeAccountSwitcher:
                 int(num), email, record.get("alias") or None, tag, inputs.plans.get(num), series,
             ))
         return token_series.TokenGraph(tuple(accounts), inputs.coverage, inputs.now, recording=inputs.recording)
+
+    def token_quota(
+        self, identifiers: list[str] | None = None, weeks: int | None = None
+    ) -> QuotaGraph | None:
+        """The weeks ``cswap tokens --graph --quota`` draws (``token_quota.blocks``).
+
+        :meth:`_graph_inputs` reads every account, since a plan's median,
+        the accounts it marks and its scale stand whichever accounts are
+        named; then the usage readings recorded from the week before the
+        later of when they begin and the time ``weeks`` weeks ago
+        (``token_series.MAX_WEEKS`` without it, as the clamped ``--weeks``
+        reaches) are read (``usage_readings.scoped_points``), newest month
+        first, until ``_QUOTA_READ_UNTIL_S`` after the command started. The
+        rows are those of the accounts ``identifiers`` names, every account
+        when none, each from the week that holds that later time. None when
+        no account is managed.
+
+        Raises:
+            AccountNotFoundError, ConfigError: as :meth:`graph_slots`.
+        """
+        from claude_swap import token_quota, token_series, usage_readings
+
+        origin = self._token_budget_from
+        if origin is None:
+            origin = time.monotonic()
+        inputs = self._graph_inputs(identifiers or [], every=True)
+        if inputs is None:
+            return None
+        if inputs.coverage is None:
+            return token_quota.QuotaGraph((), None, inputs.now, failed=inputs.failed)
+        readings_from = usage_readings.first_row_at(self.backup_dir)
+        if readings_from is None:
+            return token_quota.QuotaGraph((), inputs.coverage, inputs.now, recording=inputs.recording)
+        since = max(readings_from, inputs.now - (weeks or token_series.MAX_WEEKS) * token_series.WEEK_S)
+        points, complete_from = usage_readings.scoped_points(
+            self.backup_dir, since - token_series.WEEK_S, inputs.now, stop_at=origin + _QUOTA_READ_UNTIL_S
+        )
+        accounts = []
+        for num in inputs.order:
+            tag = inputs.tags.get(num)
+            if tag is None:
+                continue
+            entry = inputs.entries.get(num)
+            requests, cells = inputs.history.get(tag, ([], []))
+            accounts.append(token_quota.Account(
+                int(num), tag, inputs.plans.get(num),
+                entry.last_good if entry is not None else None,
+                entry.fetched_at if entry is not None else None,
+                token_series.TokenIndex(requests, cells, inputs.coverage.ingest_from),
+            ))
+        blocks = token_quota.blocks(
+            accounts, points, inputs.coverage, inputs.now, since, complete_from,
+            drawn={int(num) for num in inputs.slots},
+        )
+        return token_quota.QuotaGraph(
+            blocks, inputs.coverage, inputs.now, readings_from, inputs.recording, complete_from=complete_from
+        )
 
     def _build_list_payload(
         self,

@@ -13,8 +13,11 @@ from 40 to 200 columns, with colour in each palette and turned off by
 none, 20 and 400 days, while the read is complete, still reading, failed or
 without transcripts, with no account at all, and with past 5-hour windows
 rebuilt from requests that the recorded readings confirm for one account
-and not for another; and the graph's ``--json``, and ``--tall`` for one
-account, in most of those states. The clocks and the time zone are those
+and not for another; the graph's ``--json``, and ``--tall`` for one
+account, in most of those states; and ``--quota`` over ten weeks of usage
+readings recorded every two hours, in those states, with the read of the
+readings cut, with readings of a day or of none, and with ``tokens.show``
+off. The clocks and the time zone are those
 of ``tests/test_display_goldens.py``, whose builder writes the scenarios;
 the goldens and their update variable are this module's own.
 
@@ -257,6 +260,166 @@ def _gate_readings() -> list[usage_readings.Reading]:
     return readings
 
 
+# The weekly limit world: six accounts with a Fable window and one without,
+# their Fable use from this computer over ten weeks, and the readings cswap
+# took of every account every two hours over the two days more before it.
+_QUOTA_HISTORY_DAYS = 70
+_QUOTA_READ_DAYS = 72
+# A Fable request: 20k input, 4M cache read, 200k cache write, 80k output,
+# weighing 1.07M tokens (token_quota.WEIGHTS).
+_QUOTA_REQUEST = (20_000, 4 * MIL, 200_000, 80_000)
+_QUOTA_WEIGHT = 1_070_000
+
+
+@dataclass(frozen=True)
+class _QuotaAccount:
+    """One account of the world: its running week ends ``reset_in`` from
+    NOW's hour; its limit is ``limit`` weighted tokens, ``changed`` from the
+    week ``changed_at`` weeks before the running one on (0: none);
+    ``credited`` times its use is credited to it; its sessions start at
+    ``hour`` (UTC) each time; ``special`` maps a week (counted back from the
+    running one) to what happens in it."""
+
+    slot: str
+    email: str
+    org: str
+    plan: dict | None
+    reset_in: float
+    limit: int
+    hour: int
+    changed: int = 0
+    changed_at: int = 0
+    credited: int = 1
+    special: tuple = ()
+
+
+def _quota_accounts() -> tuple[_QuotaAccount, ...]:
+    team = display.plan("default_claude_max_5x", org_type="claude_team", name="Team")
+    ultra = display._ultra_plan()
+    return (
+        # Team's limit falls a fifth three weeks back; account 1 gets a grant
+        # one week, account 2 sends too little one week and is used elsewhere
+        # another, and account 3 is credited twice its use.
+        _QuotaAccount("1", "team1@example.com", "org-1", team, 2 * D + 5 * H, 30 * MIL, 1,
+                      changed=24 * MIL, changed_at=3, special=((7, "grant"),)),
+        _QuotaAccount("2", "team2@example.com", "org-2", team, 3 * D + 2 * H, 30 * MIL, 4,
+                      changed=24 * MIL, changed_at=3, special=((5, "little"), (3, "elsewhere"))),
+        _QuotaAccount("3", "team3@example.com", "org-3", team, 4 * D + 7 * H, 30 * MIL, 7,
+                      changed=24 * MIL, changed_at=3, credited=2),
+        # Ultra: account 4 goes from 55 % to its limit between two readings
+        # one week, account 5 is used only elsewhere one week.
+        _QuotaAccount("4", "ultra4@example.com", "org-4", ultra, D + 9 * H, 58 * MIL, 10, special=((6, "limit"),)),
+        _QuotaAccount("5", "ultra5@example.com", "org-5", ultra, 5 * D + 3 * H, 58 * MIL, 13,
+                      special=((4, "away"),)),
+        # A setup token reading Fable through the header probe has no plan record.
+        _QuotaAccount("6", "setup-token-6@token.local", "", None, 6 * D + 11 * H, 20 * MIL, 16),
+    )
+
+
+def _at_hour(ts: float, hour: int) -> float:
+    """The first time from ``ts`` on that is 25 minutes past ``hour`` (UTC)."""
+    at = ts // D * D + hour * H + 25 * M
+    return at if at >= ts else at + D
+
+
+def _quota_world() -> tuple[list, list[usage_readings.Reading], dict[str, tuple[dict, float]]]:
+    """The world's sessions (each ``(start, slot, requests)``, from NOW),
+    the readings taken every two hours, and each account's last reading and
+    its age.
+
+    An account's Fable reading is its use since its week began (or since a
+    grant restarted the count), its own credited share of its requests here
+    and its use elsewhere, in whole percents of its limit, up to 100.
+    """
+    start = NOW - _QUOTA_HISTORY_DAYS * D
+    polls = [NOW - _QUOTA_READ_DAYS * D + 13 * M + j * 2 * H for j in range(_QUOTA_READ_DAYS * 12)]
+    # Sized before anything is built: a reading per poll and account.
+    assert len(polls) * 7 < 7_000
+    sessions, readings, last = [], [], {}
+    for acct in _quota_accounts():
+        end = NOW // H * H + acct.reset_in
+        special = dict(acct.special)
+        # Per week, oldest first: its bounds and limit, the local requests'
+        # times and weights, use elsewhere, and when a grant restarted it.
+        weeks = []
+        for k in range(int((end - polls[0]) // (7 * D)) + 1, -1, -1):
+            week_end = end - k * 7 * D
+            week_start = week_end - 7 * D
+            limit = acct.changed if acct.changed and k <= acct.changed_at else acct.limit
+            kind = special.get(k)
+            scale = 10 if kind == "limit" else 1
+            local, elsewhere = [], []
+            for day in (1,) if kind in ("little", "limit") else () if kind == "away" else (1, 3, 5):
+                first = _at_hour(week_start + day * D, acct.hour)
+                count = 2 if kind == "little" else 6 if kind == "limit" else 4 + (k * 3 + int(acct.slot)) % 5
+                times = [first + i * 10 * M for i in range(count)]
+                if times[0] < start or times[-1] >= NOW:
+                    continue
+                local += [(t, _QUOTA_WEIGHT * scale) for t in times]
+                sessions.append((first - 5 * M, acct.slot, tuple(
+                    Req(t - NOW, display.FABLE, *(n * scale for n in _QUOTA_REQUEST)) for t in times)))
+            if kind == "elsewhere":
+                elsewhere.append((week_start + 2 * D + 12 * H, limit // 2))
+            if kind == "away":
+                elsewhere.append((week_start + 2 * D, limit * 2 // 5))
+            grant = week_start + 2 * D if kind == "grant" else None
+            weeks.append((week_start, week_end, limit, local, elsewhere, grant))
+        for ts in polls:
+            [(week_start, week_end, limit, local, elsewhere, grant)] = [w for w in weeks if w[0] <= ts < w[1]]
+            begin = grant if grant is not None and ts >= grant else week_start
+            used = sum(w for t, w in local if begin <= t < ts) / acct.credited
+            used += sum(w for t, w in elsewhere if begin <= t < ts)
+            pct = float(min(100, int(100 * used // limit)))
+            usage = {"seven_day": display.window(pct // 2, week_end - NOW),
+                     "scoped": [display.scoped("Fable", pct, week_end - NOW)]}
+            readings.append(usage_readings.Reading(acct.slot, acct.email, acct.org, usage, ts))
+            last[acct.slot] = (usage, NOW - ts)
+    for ts in polls:
+        usage = {"seven_day": display.window(5.0, 3 * D + 6 * H)}
+        readings.append(usage_readings.Reading("7", "max7@example.com", "org-7", usage, ts))
+        last["7"] = (usage, NOW - ts)
+    sessions.sort(key=lambda session: session[0])
+    # No session overlaps the next, so the switch log credits each request to its account.
+    assert all(a[2][-1].at + NOW < b[0] for a, b in zip(sessions, sessions[1:]))
+    return sessions, readings, last
+
+
+def _quota(**settings) -> Scenario:
+    """The weekly limit world's accounts, each with its last reading stored, and its sessions."""
+    sessions, _readings, last = _quota_world()
+    accounts = tuple(
+        Acct(acct.slot, acct.email, acct.org, plan=acct.plan, entry=display.reading(*last[acct.slot]))
+        for acct in _quota_accounts()
+    ) + (Acct("7", "max7@example.com", "org-7", plan=display._max_plan("2025-07-03T06:20:00Z"),
+              entry=display.reading(*last["7"])),)
+    intervals = tuple((start - NOW, slot, requests) for start, slot, requests in sessions)
+    return Scenario(accounts, "1", intervals, cleanup_days=_QUOTA_HISTORY_DAYS, settings=settings)
+
+
+def _quota_stored(since: float | None = None, until: float | None = None, **settings):
+    """Build the weekly limit world, with the readings taken from ``since``
+    on and before ``until`` recorded before the ledger's first read, as a
+    list that fetched them leaves them, and each account's last reading
+    stored."""
+    def built(home, monkeypatch):
+        sc = _quota(**settings)
+        sw = display.build(home, sc, monkeypatch, prescan=False)
+        rows = [
+            reading for reading in _quota_world()[1]
+            if (since is None or reading.ts >= since) and (until is None or reading.ts < until)
+        ]
+        if rows:
+            assert usage_readings.record(sw.backup_dir, rows, NOW) > 0
+        tokens.ledger_for(sw.backup_dir).refresh(sw.token_roster(), force=True)
+        sw._usage_store.adopt(
+            {a.slot: (a.entry.last_good, a.entry.age_s or 0.0) for a in sc.accounts},
+            {a.slot: (a.email, a.org_uuid) for a in sc.accounts},
+        )
+        return sw
+
+    return built
+
+
 def _stored(scenario, recorded=None):
     """Build ``scenario`` with each account's reading stored, as a list
     that fetched them leaves them, since the graph reads no other; with
@@ -293,6 +456,15 @@ SCENARIOS = {
     # Rebuilt 5-hour windows the recorded readings confirm for one account
     # and refute for the other.
     "graph-gate": _stored(_gate, _gate_readings),
+    # The weekly limit world with its readings of ten weeks and two days,
+    # of the last twenty hours only, and of none; with tokens.show turned
+    # off five days ago, so that the readings stop there while each
+    # account's stored one is fresh; and with it off and none recorded.
+    "quota": _quota_stored(),
+    "quota-young": _quota_stored(since=NOW - 20 * H),
+    "quota-empty": _quota_stored(since=NOW + 1),
+    "quota-off": _quota_stored(until=NOW - 5 * D, **{"tokens.show": "false"}),
+    "quota-empty-off": _quota_stored(since=NOW + 1, **{"tokens.show": "false"}),
     # No account is managed.
     "nobody": lambda home, monkeypatch: None,
     # Nothing written: the command stops in its parser.
@@ -340,12 +512,18 @@ def _empty(sw, monkeypatch, home):
     monkeypatch.setattr(tokens, "_LEDGERS", {})
 
 
+def _late(sw, monkeypatch, home):
+    """The read of the recorded usage readings has no time left past its newest month."""
+    monkeypatch.setattr(switcher, "_QUOTA_READ_UNTIL_S", -1000.0)
+
+
 STATES = {
     "complete": _complete,
     "kept": _kept,
     "reading": _reading,
     "failed": _failed,
     "empty": _empty,
+    "late": _late,
 }
 
 
@@ -529,6 +707,38 @@ CASES = [
     Case("graph--failed.txt", "graph", ("--graph", "1", "--tall"), state="failed"),
     Case("graph--empty.txt", "graph", ("--graph", "1", "--tall"), state="empty"),
     Case("graph--nobody.txt", "nobody", ("--graph", "--tall")),
+    # Each per-model weekly limit in this computer's tokens (--quota), over
+    # ten weeks of readings: in each argument form, piped 100 columns wide by
+    # COLUMNS or by default, on a terminal, with colour off by NO_COLOR over
+    # FORCE_COLOR, from what the ledger kept, over --weeks reaching past the
+    # readings, and 200 columns wide, which draws what 100 do; at 60 and 40
+    # columns, in each palette, for two accounts, over the last four weeks,
+    # during a cut read of the transcripts and of the readings, with the
+    # readings of the last twenty hours only, with none, with tokens.show
+    # off since, and where there is nothing to draw.
+    *_forms("quota.txt", ("--graph", "--quota"), ("--quota", "--graph"), ("--graph", "--q"),
+            ("--graph", "--quota", "--weeks", "1000"), scenario="quota"),
+    Case("quota.txt", "quota", ("--graph", "--quota"), columns=None),
+    Case("quota.txt", "quota", ("--graph", "--quota"), terminal=True),
+    Case("quota.txt", "quota", ("--graph", "--quota"), no_color=True),
+    Case("quota.txt", "quota", ("--graph", "--quota"), state="kept"),
+    Case("quota.txt", "quota", ("--graph", "--quota"), columns=200),
+    *[Case(f"quota--{width}.txt", "quota", ("--graph", "--quota"), columns=width) for width in (40, 60)],
+    Case("quota--dark.txt", "quota", ("--graph", "--quota"), colour=True),
+    Case("quota--light.txt", "quota", ("--graph", "--quota"), colour=True, palette="light"),
+    Case("quota--basic.txt", "quota", ("--graph", "--quota"), colour=True, palette="basic"),
+    *_forms("quota--named.txt", ("--graph", "1", "ultra4@example.com", "--quota"),
+            ("--graph", "4", "--graph", "1", "--quota"), scenario="quota"),
+    Case("quota--weeks4.txt", "quota", ("--graph", "--quota", "--weeks", "4")),
+    Case("quota--reading.txt", "quota", ("--graph", "--quota"), state="reading"),
+    Case("quota--late.txt", "quota", ("--graph", "--quota"), state="late"),
+    Case("quota--young.txt", "quota-young", ("--graph", "--quota")),
+    Case("quota--empty.txt", "quota-empty", ("--graph", "--quota")),
+    Case("quota--empty--off.txt", "quota-empty-off", ("--graph", "--quota")),
+    Case("quota--off.txt", "quota-off", ("--graph", "--quota")),
+    Case("graph--failed.txt", "quota", ("--graph", "--quota"), state="failed"),
+    Case("graph--empty.txt", "quota", ("--graph", "--quota"), state="empty"),
+    Case("graph--nobody.txt", "nobody", ("--graph", "--quota")),
 ]
 
 
@@ -720,6 +930,15 @@ REFUSALS = [
     (("--graph", "--limit", "3", "--tall"), "--limit cannot be combined with --graph"),
     (("--graph", "--tall", "--weeks", "0", "--json"), "--weeks must be a positive number of weeks"),
     (("--graph", "1", "--tall", "--json"), "--tall cannot be combined with --json"),
+    (("--quota",), "--quota can only be used with --graph"),
+    (("--quota", "--hours", "5"), "--quota can only be used with --graph"),
+    (("--tall", "--quota"), "--tall can only be used with --graph"),
+    (("--graph", "--hours", "1", "--quota"), "--hours cannot be combined with --graph"),
+    (("--graph", "--quota", "--weeks", "0"), "--weeks must be a positive number of weeks"),
+    (("--graph", "1", "--tall", "--quota"), "--tall cannot be combined with --quota"),
+    (("--graph", "--tall", "--quota", "--json"), "--tall cannot be combined with --quota"),
+    (("--graph", "--quota", "--json"), "--quota cannot be combined with --json"),
+    (("--json", "--q", "--graph", "3"), "--quota cannot be combined with --json"),
 ]
 
 

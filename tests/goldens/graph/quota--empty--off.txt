@@ -1,0 +1,3 @@
+Weekly limits in this computer's tokens: no usage reading is recorded. cswap|
+records the usage readings it fetches only while tokens.show is on, and it is|
+off: cswap config set tokens.show true turns it on.|

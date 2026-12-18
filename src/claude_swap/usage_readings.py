@@ -96,10 +96,12 @@ import math
 import os
 import re
 import time
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from operator import attrgetter
 from pathlib import Path
+from typing import NamedTuple
 
 from claude_swap.fsutil import make_private_dir
 from claude_swap.locking import FileLock
@@ -188,6 +190,15 @@ class Row:
     prev: float | None
 
 
+class Point(NamedTuple):
+    """One recorded reading of a per-model window, as :func:`scoped_points`
+    returns it: when it was taken, its percentage and its reset, Unix time."""
+
+    ts: float
+    pct: float
+    reset: float
+
+
 def record(backup_root: Path, readings: Iterable[Reading], now: float) -> int:
     """Append a row for each reading that changed, and return how many.
 
@@ -239,6 +250,32 @@ def first_row_at(backup_root: Path) -> float | None:
     except Exception:
         _logger.debug("Usage readings not read", exc_info=True)
     return None
+
+
+def scoped_points(
+    backup_root: Path,
+    since: float,
+    until: float,
+    stop_at: float | None = None,
+    clock: Callable[[], float] = time.monotonic,
+) -> tuple[dict[tuple[str, str], list[Point]], float]:
+    """Return each per-model window's readings stamped from ``since`` to
+    ``until`` inclusive, and the time from which none is missing.
+
+    Maps ``(identity tag, window name)`` to the readings of the rows that
+    give that window a percentage and a reset, oldest first. Month files
+    are read newest first; once ``clock()`` reaches ``stop_at``, between
+    two of them, no older one is read, so the readings are complete only
+    from the end of the newest month left unread; the newest month is
+    always read. A line that does not parse, such as a torn one, is skipped,
+    and so is a file that cannot be read. Takes no lock and never raises:
+    no reading, complete from ``since``, on any error.
+    """
+    try:
+        return _scoped_points(get_history_dir(backup_root), since, until, stop_at, clock)
+    except Exception:
+        _logger.debug("Usage readings not read", exc_info=True)
+        return {}, since
 
 
 def five_hour_resets(
@@ -596,6 +633,54 @@ def _lines_in(path: Path, low: bytes, high: bytes) -> list[bytes]:
     except OSError:
         _logger.debug("Usage readings: %s not read", path.name, exc_info=True)
         return []
+
+
+def _scoped_points(
+    directory: Path, since: float, until: float, stop_at: float | None, clock: Callable[[], float]
+) -> tuple[dict[tuple[str, str], list[Point]], float]:
+    """:func:`scoped_points` without its guard."""
+    low = _iso(math.floor(_clamp(since)))
+    high = _iso(math.ceil(_clamp(until)))
+    months = [(month, path) for month, path in _month_files(directory) if low[:7] <= month <= high[:7]]
+    found: dict[tuple[str, str], list[Point]] = {}
+    complete_from = since
+    for n, (month, path) in enumerate(reversed(months)):
+        if n and stop_at is not None and clock() >= stop_at:
+            complete_from = _month_end(month)
+            break
+        for line in _lines_in(path, low.encode("ascii"), high.encode("ascii")):
+            # Only a row with a per-model window is parsed.
+            scoped = _scoped_windows(line) if b'"models":' in line else None
+            if scoped is None or not since <= scoped[1] <= until:
+                continue
+            tag, ts, windows = scoped
+            for name, pct, reset in windows:
+                found.setdefault((tag, name), []).append(Point(ts, pct, reset))
+    for points in found.values():
+        points.sort(key=attrgetter("ts"))
+    return found, complete_from
+
+
+def _scoped_windows(line: bytes) -> tuple[str, float, list[tuple[str, float, float]]] | None:
+    """The tag, stamp and per-model windows with a percentage and a reset
+    of the row on one line, read as :func:`_parse_row` reads them; None when
+    the line is not a row with per-model windows."""
+    try:
+        data = json.loads(line)
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    tag, models, ts = data.get("tag"), data.get("models"), _time(data.get("ts"))
+    if not isinstance(tag, str) or not isinstance(models, dict) or ts is None:
+        return None
+    windows = []
+    for name, window in models.items():
+        if isinstance(window, dict):
+            pct, reset = _number(window.get("pct")), _reset_time(window.get("reset"))
+            if pct is not None and reset is not None:
+                windows.append((name, pct, reset))
+    return tag, ts, windows
 
 
 def _parse_row(line: bytes) -> Row | None:

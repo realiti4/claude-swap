@@ -653,6 +653,104 @@ def test_the_readers_take_a_fixed_history_line_by_line(tmp_path):
     assert usage_readings.five_hour_resets(root, at("2026-09-01T00:00:00Z"), at("2026-09-30T00:00:00Z")) == {}
 
 
+def _points_of(rows) -> dict:
+    """The per-model readings of ``rows`` that have a percentage and a reset, by tag and name."""
+    out: dict = {}
+    for row in rows:
+        for name, window in row.scoped.items():
+            if window.pct is not None and window.reset is not None:
+                out.setdefault((row.tag, name), []).append(usage_readings.Point(row.ts, window.pct, window.reset))
+    return out
+
+
+def _three_months(root) -> None:
+    """Readings of three accounts over three months, recorded pass by pass:
+    per-model windows that change, one without a figure, one without a
+    reset, and readings with no per-model window."""
+    def scoped(*windows):
+        return [{"name": name, "pct": pct, **({"resets_at": reset} if reset else {})}
+                for name, pct, reset in windows]
+
+    start = _at("2026-10-20T00:00:00Z")
+    for n in range(48):
+        ts = start + n * 36 * 3600
+        week = datetime.fromtimestamp(start + (n // 5 + 1) * 7 * 86400, timezone.utc).isoformat()
+        readings = [
+            Reading("1", "alice@example.com", "", {"scoped": scoped(("Fable", 10.0 + n % 5 * 20.5, week))}, ts),
+            Reading("2", "bob@example.com", "made-up-org-0f3a", {"seven_day": {"pct": float(n % 7)}, "scoped": scoped(
+                ("Fable", None if n % 4 == 0 else float(n % 9 * 11), week),
+                ("Opus 4.8", float(n % 3 * 30), None if n % 5 == 0 else week))}, ts + 1),
+            Reading("3", "carol@example.com", "", {"five_hour": {"pct": float(n % 6)}}, ts + 2),
+        ]
+        usage_readings.record(root, readings, ts + 2)
+
+
+@pytest.mark.parametrize("history", ["recorded", "fixed"])
+def test_scoped_points_are_the_per_model_readings_read_rows_gives(tmp_path, history):
+    root = tmp_path / "cswap"
+    (_three_months if history == "recorded" else _fixed_history)(root)
+    ranges = [(0, 2e9), (_at("2026-11-01T00:00:00Z"), _at("2026-11-30T23:59:59Z")),
+              (_at("2026-10-31T23:59:59Z") + 0.5, _at("2026-12-03T10:00:00Z") - 0.5)]
+    for since, until in ranges:
+        points, complete_from = usage_readings.scoped_points(root, since, until)
+        assert points == _points_of(usage_readings.read_rows(root, since, until)), (since, until)
+        assert complete_from == since
+    every = usage_readings.scoped_points(root, 0, 2e9)[0]
+    assert all(len(points) for points in every.values())
+    if history == "recorded":
+        names = {name for _tag, name in every}
+        assert names == {"Fable", "Opus 4.8"} and sum(map(len, every.values())) > 60
+    else:
+        assert every == {(_B, "Fable"): [
+            usage_readings.Point(_at("2026-10-31T23:59:59Z"), 55.5, _at("2026-11-05T10:00:00Z")),
+            usage_readings.Point(_at("2026-11-30T23:59:59Z"), 60.0, _at("2026-12-03T10:00:00Z")),
+        ]}
+
+
+def test_scoped_points_read_the_newest_month_first_and_stop_between_months(tmp_path):
+    root = tmp_path / "cswap"
+    _three_months(root)
+    assert [path.name for _month, path in usage_readings._month_files(_dir(root))] == [
+        "usage-2026-10.jsonl", "usage-2026-11.jsonl", "usage-2026-12.jsonl",
+    ]
+    since, until = _at("2026-10-01T00:00:00Z"), _at("2027-01-01T00:00:00Z")
+    rows = usage_readings.read_rows(root, since, until)
+    calls = []
+
+    def ticking():
+        calls.append(len(calls) + 1)
+        return float(len(calls))
+
+    # The clock is read before each month but the newest: 1 before November, 2 before October.
+    points, complete_from = usage_readings.scoped_points(root, since, until, stop_at=2.0, clock=ticking)
+    assert calls == [1, 2] and complete_from == _at("2026-11-01T00:00:00Z")
+    assert points == _points_of([row for row in rows if row.ts >= complete_from])
+    # A stop already reached reads the newest month alone.
+    points, complete_from = usage_readings.scoped_points(root, since, until, stop_at=0.0, clock=ticking)
+    assert complete_from == _at("2026-12-01T00:00:00Z")
+    assert points == _points_of([row for row in rows if row.ts >= complete_from]) != {}
+    # A range that starts within the month left unread, and one of the newest month alone.
+    for since_day, complete in (("2026-11-15", "2026-12-01"), ("2026-12-05", "2026-12-05")):
+        later = _at(f"{since_day}T00:00:00Z")
+        assert usage_readings.scoped_points(root, later, until, stop_at=0.0, clock=ticking)[1] == _at(
+            f"{complete}T00:00:00Z")
+    # Without a stop every month is read.
+    calls.clear()
+    assert usage_readings.scoped_points(root, since, until, clock=ticking) == (_points_of(rows), since)
+    assert calls == []
+
+
+def test_scoped_points_never_raise(tmp_path, monkeypatch):
+    root = tmp_path / "cswap"
+    _three_months(root)
+
+    def fail(_directory):
+        raise RuntimeError("listing failed")
+
+    monkeypatch.setattr(usage_readings, "_month_files", fail)
+    assert usage_readings.scoped_points(root, 5.0, 2e9) == ({}, 5.0)
+
+
 def test_polling_stays_under_100_kib_a_day(root):
     accounts, interval, days = 15, 300, 2
     passes = days * 86400 // interval

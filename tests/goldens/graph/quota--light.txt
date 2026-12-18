@@ -1,0 +1,22 @@
+Fable: weighted tokens this computer sent per 100 % of the weekly limit|
+                            \x1b[2m median   last   now change\x1b[0m|
+ \x1b[38;2;47;95;143mTeam\x1b[0m     \x1b[2m  1\x1b[0m    \x1b[38;2;43;39;35m██████▆▆▆\x1b[0m\x1b[2m│\x1b[0m\x1b[38;2;43;39;35m▆\x1b[0m  30.3M  24.1M\x1b[38;2;61;107;61m   44%\x1b[0m   -20%|
+          \x1b[2m  2\x1b[0m   \x1b[2m░\x1b[0m\x1b[38;2;43;39;35m████\x1b[0m \x1b[38;2;43;39;35m█▃▆▆\x1b[0m\x1b[2m│\x1b[0m\x1b[38;2;43;39;35m▆\x1b[0m  30.2M  24.2M\x1b[38;2;61;107;61m   53%\x1b[0m   -20%|
+          \x1b[2m  3\x1b[0m\x1b[38;2;121;89;17m?\x1b[0m  \x1b[2m░\x1b[0m\x1b[38;2;43;39;35m█████████\x1b[0m\x1b[2m│\x1b[0m   60.7M  48.6M\x1b[38;2;61;107;61m   15%\x1b[0m   -20%|
+ \x1b[1;38;2;149;76;42mUltra\x1b[0m    \x1b[2m  4\x1b[0m    \x1b[38;2;43;39;35m███\x1b[0m\x1b[2m░\x1b[0m\x1b[38;2;43;39;35m█████\x1b[0m\x1b[2m│\x1b[0m\x1b[38;2;43;39;35m█\x1b[0m  58.7M  58.4M\x1b[38;2;61;107;61m   29%\x1b[0m    -1%|
+          \x1b[2m  5\x1b[0m    \x1b[38;2;43;39;35m█████_███\x1b[0m\x1b[2m│\x1b[0m   58.7M  59.1M\x1b[38;2;61;107;61m    7%\x1b[0m    +1%|
+ \x1b[38;2;99;93;85munknown\x1b[0m  \x1b[2m  6\x1b[0m   \x1b[2m░\x1b[0m\x1b[38;2;43;39;35m█████████\x1b[0m\x1b[2m│\x1b[0m   20.1M  20.1M\x1b[38;2;61;107;61m    0%\x1b[0m     0%|
+\x1b[2m│ now: right of it the week still running. A week is the weighted tokens this\x1b[0m|
+\x1b[2mcomputer sent from its start until its usage reading stood at its highest whole\x1b[0m|
+\x1b[2mpercent from 20 to 99 (in a closed week, at a whole hour), × 100 ÷ that percent;\x1b[0m|
+\x1b[2mweights: input 1, cache write 1.25, cache read 0.1, output 5. Blank: no such\x1b[0m|
+\x1b[2mreading. change: the last week against the median of the weeks before it.\x1b[0m|
+\x1b[2mEach plan has a scale of its own. _ nothing sent from this computer.\x1b[0m|
+\x1b[2m░ not counted in full: began before the history (Oct 1), or no percent from 20\x1b[0m|
+\x1b[2mto 99 stood at a whole hour.\x1b[0m|
+\x1b[2m? over 1.5× from its plan's median: tokens credited to the wrong account, or use\x1b[0m|
+\x1b[2mthis computer cannot see.\x1b[0m|
+\x1b[2mWhole percents put a figure up to 1/pct off (5 % at 20 %); use elsewhere makes\x1b[0m|
+\x1b[2mit low. Readings recorded since Sep 29.\x1b[0m|
+\x1b[2mPer-account figures are an estimate: each request is credited from cswap's\x1b[0m|
+\x1b[2mswitch log, and the server's usage reading wins where they disagree.\x1b[0m|

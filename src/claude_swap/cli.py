@@ -539,14 +539,14 @@ _TOKENS_MAX_HOURS = 192.0
 
 def _tokens_command(argv: list[str]) -> None:
     """Handle `cswap tokens [--hours N] [--limit N] [--json]` and
-    `cswap tokens --graph [NUM|EMAIL|ALIAS ...] [--weeks N] [--tall | --json]`.
+    `cswap tokens --graph [NUM|EMAIL|ALIAS ...] [--weeks N] [--tall | --quota | --json]`.
 
     Shows how many tokens Claude Code on this computer sent and received,
     totalled per cswap account and listed per prompt, or with ``--graph``
-    per usage window over time (``_graph_command``). Counts are read from
-    Claude Code's local session logs (see tokens.py). Only numbers, model
-    names, times and project folder names are shown, never prompt or reply
-    text.
+    per usage window over time, and with ``--quota`` per per-model weekly
+    limit (``_graph_command``). Counts are read from Claude Code's local
+    session logs (see tokens.py). Only numbers, model names, times and
+    project folder names are shown, never prompt or reply text.
     """
     parser = argparse.ArgumentParser(
         prog=f"{_prog_name()} tokens",
@@ -558,7 +558,8 @@ Examples:
   cswap tokens --graph            each account's tokens per usage window
   cswap tokens --graph 3 dev      accounts 3 and dev only
   cswap tokens --graph --weeks 8  the last eight weeks
-  cswap tokens --graph 3 --tall   account 3, three rows per measure""",
+  cswap tokens --graph 3 --tall   account 3, three rows per measure
+  cswap tokens --graph --quota    each per-model weekly limit in tokens""",
     )
     # No default here, so that --hours or --limit given with --graph is refused.
     parser.add_argument(
@@ -579,6 +580,10 @@ Examples:
         "--tall", action="store_true",
         help="with --graph and one account: three rows per measure, a scale and dates",
     )
+    parser.add_argument(
+        "--quota", action="store_true",
+        help="with --graph: each per-model weekly limit in this computer's tokens, from the recorded usage readings",
+    )
     args = parser.parse_args(argv)
     if args.graph is not None:
         _graph_command(parser, args)
@@ -587,6 +592,8 @@ Examples:
         parser.error("--weeks can only be used with --graph")
     if args.tall:
         parser.error("--tall can only be used with --graph")
+    if args.quota:
+        parser.error("--quota can only be used with --graph")
 
     # Clamp rather than reject: the report states the hours it covers.
     hours = min(max(args.hours if args.hours is not None else 24.0, 0.1), _TOKENS_MAX_HOURS)
@@ -610,15 +617,21 @@ def _graph_command(parser: argparse.ArgumentParser, args: argparse.Namespace) ->
     """Draw `cswap tokens --graph`: each named account's tokens per usage
     window over time (``switcher.token_graph``, ``graph_view``), as wide as
     ``COLUMNS``, else the terminal, else 100 columns, piped output too, with
-    ``--tall`` one account three lines a measure; or with ``--json`` print
+    ``--tall`` one account three lines a measure, or with ``--quota`` each
+    per-model weekly limit in this computer's tokens
+    (``switcher.token_quota``, ``graph_quota``); or with ``--json`` print
     every window (``json_output.token_graph_to_json``)."""
     for flag, value in (("--hours", args.hours), ("--limit", args.limit)):
         if value is not None:
             parser.error(f"{flag} cannot be combined with --graph")
     if args.weeks is not None and args.weeks < 1:
         parser.error("--weeks must be a positive number of weeks")
+    if args.tall and args.quota:
+        parser.error("--tall cannot be combined with --quota")
     if args.tall and args.json:
         parser.error("--tall cannot be combined with --json")
+    if args.quota and args.json:
+        parser.error("--quota cannot be combined with --json")
     from claude_swap import token_series
 
     # Clamp rather than reject, as --hours: no row reaches back further.
@@ -628,7 +641,7 @@ def _graph_command(parser: argparse.ArgumentParser, args: argparse.Namespace) ->
         # Counted as resolved, so an account named twice, or the only one, passes.
         if args.tall and len(switcher.graph_slots(args.graph)) > 1:
             parser.error("--tall draws one account: name it after --graph")
-        graph = switcher.token_graph(args.graph, weeks)
+        graph = switcher.token_quota(args.graph, weeks) if args.quota else switcher.token_graph(args.graph, weeks)
         if args.json:
             print(json.dumps(token_graph_to_json(graph), indent=2))
         elif graph is None:
@@ -642,6 +655,10 @@ def _graph_command(parser: argparse.ArgumentParser, args: argparse.Namespace) ->
 
             columns = shutil.get_terminal_size((100, 24)).columns
             draw = graph_view.tall if args.tall else graph_view.compact
+            if args.quota:
+                from claude_swap import graph_quota
+
+                draw = graph_quota.draw
             for line in draw(graph, columns, list_view.palette()):
                 print(list_view.to_ansi(line))
     except ClaudeSwitchError as e:

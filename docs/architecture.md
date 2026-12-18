@@ -15,7 +15,7 @@ It works on the same files and Keychain items Claude Code uses, and takes Claude
 **Surfaces.** They parse input and render output, and hold no account logic.
 
 - `cli.py`: argument parsing and one function per command. `printer.py` styles the output; `json_output.py` owns the shapes of `--json` for list, status, switch and `cswap tokens --graph`.
-- `list_view.py`: the terminal layout of `cswap list` and `cswap status`, with a usage bar per window. Piped or captured output keeps the plain layout. `usage_rows.py` walks a measurement into the rows both layouts print, and `usage_bars.py` holds the bar and the palette that this layout and the TUI paint with. `graph_view.py` draws `cswap tokens --graph` in that palette, a row per measure or with `--tall` three, the one output fitted to `COLUMNS` also when piped.
+- `list_view.py`: the terminal layout of `cswap list` and `cswap status`, with a usage bar per window. Piped or captured output keeps the plain layout. `usage_rows.py` walks a measurement into the rows both layouts print, and `usage_bars.py` holds the bar and the palette that this layout and the TUI paint with. `graph_view.py` draws `cswap tokens --graph` in that palette, a row per measure or with `--tall` three, and `graph_quota.py` its `--quota` page; the graph is the one output fitted to `COLUMNS` also when piped.
 - `tui/`: the Textual dashboard. Blocking work runs in thread workers, never on the UI loop.
 - `menubar.py`: the macOS menu bar shell. `launch_agent.py` runs it under launchd and `app_bundle.py` gives it a bundle identifier.
 
@@ -30,7 +30,7 @@ It works on the same files and Keychain items Claude Code uses, and takes Claude
 - `usage_readings.py`: the usage readings that changed, kept to compare token use with the server's percentages over time.
 - `oauth.py`: the token, usage and profile endpoints, the header probe, and the formatting of reset times. `subscription.py` reads the plan label; `pace.py` computes the weekly pace marker.
 - `transfer.py`: export and import. `settings.py`: `settings.json`. `migrations.py`: one-time data migrations. `update_check.py`: the PyPI version check.
-- `tokens.py`: `Ledger`, the token counts read from Claude Code's transcripts and credited to accounts by the switch history, or a `cswap run` session to the account it runs as. `token_windows.py` decides which span of it each usage row and the billing period cover, as `pace.py` does for the pace marker, and `token_series.py` cuts it into each account's billing periods, weeks and 5-hour windows back through the history, summed in one pass.
+- `tokens.py`: `Ledger`, the token counts read from Claude Code's transcripts and credited to accounts by the switch history, or a `cswap run` session to the account it runs as. `token_windows.py` decides which span of it each usage row and the billing period cover, as `pace.py` does for the pace marker, and `token_series.py` cuts it into each account's billing periods, weeks and 5-hour windows back through the history, summed in one pass; `token_quota.py` sets each per-model week of it beside the recorded usage readings, as tokens per server percent.
 
 **Storage and platform.** Leaf modules that the core calls.
 
@@ -54,7 +54,7 @@ It is one class of about 8,000 lines. The methods sit in roughly this order:
 | Fetching usage | `_fetch_active_usage`, `_fetch_account_usage`, `_collect_usage_entries` |
 | What dashboards read | `accounts_snapshot` |
 | `cswap list` and `cswap status` | `list_accounts`, `status` |
-| Token figures beside the usage rows | `token_roster`, `_token_counts`, `token_report`, `token_graph` |
+| Token figures beside the usage rows | `token_roster`, `_token_counts`, `token_report`, `token_graph`, `token_quota` |
 | Switching | `switch`, `switch_to`, `_classify_outgoing_credential`, `_perform_switch` |
 
 ## State on disk
@@ -93,7 +93,7 @@ Read next: the module docstrings of `usage_store.py`, `poll_policy.py` and `snap
 
 ### Token figures
 
-With `tokens.show` on, `list_accounts` and `status` call `tokens.start_scan` right after the account list is built: a thread loads the ledger and starts a `tokens.Refresh` thread on it, so the ledger is loaded and the transcripts are read while usage is collected over the network. The refresh stops reading at a deadline counted from the start the CLI passes as `token_budget_from` for `list`, `status` and a switch (`tokens.deadline_for`); a switcher built without one, as the menu bar, the TUI and `cswap auto` hold, starts no scan. The refresh saves where it got to, and the next command continues; `_token_counts` waits for the load and then for the refresh (its docstring says how long), then joins each slot's usage reading, plan record and settings into spans (`token_windows.account_spans`) and sums them in one pass over the ledger (`Ledger.span_totals`). The row helpers draw the result; `json_output.tokens_to_json` owns its JSON. `cswap tokens` runs the same bounded refresh through `token_report`, and `cswap tokens --graph` through `token_graph`, which keeps part of the budget to sum every window of each account in one pass (`Ledger.history`, `token_series.TokenIndex`).
+With `tokens.show` on, `list_accounts` and `status` call `tokens.start_scan` right after the account list is built: a thread loads the ledger and starts a `tokens.Refresh` thread on it, so the ledger is loaded and the transcripts are read while usage is collected over the network. The refresh stops reading at a deadline counted from the start the CLI passes as `token_budget_from` for `list`, `status` and a switch (`tokens.deadline_for`); a switcher built without one, as the menu bar, the TUI and `cswap auto` hold, starts no scan. The refresh saves where it got to, and the next command continues; `_token_counts` waits for the load and then for the refresh (its docstring says how long), then joins each slot's usage reading, plan record and settings into spans (`token_windows.account_spans`) and sums them in one pass over the ledger (`Ledger.span_totals`). The row helpers draw the result; `json_output.tokens_to_json` owns its JSON. `cswap tokens` runs the same bounded refresh through `token_report`, and `cswap tokens --graph` through `token_graph`, which keeps part of the budget to sum every window of each account in one pass (`Ledger.history`, `token_series.TokenIndex`); with `--quota`, `token_quota` then reads the recorded usage readings (`usage_readings.scoped_points`), newest month first, until a time of its own.
 
 Every caller passes the ledger a `tokens.Roster` built by `token_roster`: each slot's identity today, the live slot and the stored logins (`_stored_logins`). The ledger replays the logged account changes from it to credit each request to an identity, and credits a `cswap run` session to the identity of the stored login its transcript names.
 
@@ -156,7 +156,7 @@ Read next: the module docstring of `autoswitch.py`. The rules as users see them 
 - **Polling numbers live in `poll_policy.py` only.**
 - **Collection and the engine tick never raise.** A failure becomes a state or an event.
 - **Surfaces hold no account logic.** Dashboards read through `SnapshotSource`; the engine does not print.
-- **Import direction.** `session.py`, `signin.py`, `desktop.py` and `credentials.py` do not import `switcher.py`. `fsutil.py` imports nothing from the package. The TUI's heavy imports stay inside `tui.run`, and `usage_bars.py` imports no Textual, so the CLI can draw bars without it. `tokens.py`, `token_windows.py`, `token_series.py`, `usage_readings.py` and `graph_view.py` are imported only on the paths that use them, so while `tokens.show` is off no command but `cswap tokens` loads them.
+- **Import direction.** `session.py`, `signin.py`, `desktop.py` and `credentials.py` do not import `switcher.py`. `fsutil.py` imports nothing from the package. The TUI's heavy imports stay inside `tui.run`, and `usage_bars.py` imports no Textual, so the CLI can draw bars without it. `tokens.py`, `token_windows.py`, `token_series.py`, `token_quota.py`, `usage_readings.py`, `graph_view.py` and `graph_quota.py` are imported only on the paths that use them, so while `tokens.show` is off no command but `cswap tokens` loads them.
 - **Paths come from `paths.py`.** Do not hardcode `~/.claude`; Claude Code's own resolution has cases that differ.
 - **`cache/` holds only what can be fetched or read again.** The move from `~/.claude-swap-backup` may wipe it. What cannot be rebuilt, the token ledger and the usage readings, lives in `history/` (`paths.get_history_dir`), which that move carries across instead of wiping.
 

@@ -1,0 +1,4 @@
+Weekly limits in this computer's tokens: no usage reading is recorded yet. cswap|
+records the usage readings it fetches while tokens.show is on (cswap list, cswap|
+status, cswap auto, the dashboard); a week counts once it has a reading from 20|
+to 99 %.|

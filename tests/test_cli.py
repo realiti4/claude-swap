@@ -3610,6 +3610,72 @@ class TestTokensCommand:
         assert exc.value.code == code
         assert {"out": out, "err": err}[stream] == text and {"out": err, "err": out}[stream] == ""
 
+    @pytest.mark.parametrize("argv, accounts, weeks", [
+        (["--graph", "--quota"], [], None),
+        (["--quota", "--graph", "3", "dev", "--weeks", "4"], ["3", "dev"], 4),
+        (["--graph", "3", "--q", "--weeks", "100000"], ["3"], 58),
+    ], ids=["every-account", "named", "abbreviated-weeks-clamped"])
+    def test_graph_quota_draws_the_switcher_s_weeks_and_nothing_else(self, capsys, monkeypatch, argv, accounts, weeks):
+        from claude_swap import graph_quota
+        from claude_swap.token_quota import QuotaGraph
+        from claude_swap.tokens import Coverage
+        from claude_swap.usage_bars import Palette
+
+        # The page is fitted to COLUMNS, also when piped, and compared with one drawn 100 wide.
+        monkeypatch.setenv("COLUMNS", "100")
+        quota = QuotaGraph((), Coverage(1_764_000_000.0, None, 0, 1_761_000_000.0, 0.0), 0.0, 1_762_000_000.0)
+        with patch("claude_swap.cli.ClaudeAccountSwitcher") as switcher_cls, \
+             patch.object(sys, "argv", ["claude-swap", "tokens", *argv]):
+            switcher_cls.return_value.token_quota.return_value = quota
+            switcher_cls.return_value.token_graph.side_effect = AssertionError("graph")
+            switcher_cls.return_value.token_report.side_effect = AssertionError("report")
+            cli.main()
+        switcher_cls.return_value.token_quota.assert_called_once_with(accounts, weeks)
+        assert isinstance(switcher_cls.call_args.kwargs["token_budget_from"], float)
+        out = capsys.readouterr().out
+        assert out == "".join(line.plain + "\n" for line in graph_quota.draw(quota, 100, Palette.DARK))
+
+    @pytest.mark.parametrize("quota, note", [
+        (None, "No accounts are managed yet."),
+        ("failed", "Token counts failed: an error stopped them this run (see claude-swap.log)."),
+        ("empty", "No Claude Code logs on this computer to count."),
+    ], ids=["no-account", "failed", "no-transcripts"])
+    def test_graph_quota_with_nothing_to_draw_says_why(self, capsys, quota, note):
+        from claude_swap.token_quota import QuotaGraph
+
+        result = None if quota is None else QuotaGraph((), None, 0.0, failed=quota == "failed")
+        with patch("claude_swap.cli.ClaudeAccountSwitcher") as switcher_cls, \
+             patch.object(sys, "argv", ["claude-swap", "tokens", "--graph", "--quota"]):
+            switcher_cls.return_value.token_quota.return_value = result
+            cli.main()
+        assert capsys.readouterr() == (note + "\n", "")
+
+    @pytest.mark.parametrize("raised, code, stream, text", [
+        (AccountNotFoundError("No account found with identifier: nobody"), 1, "err",
+         "Error: No account found with identifier: nobody\n"),
+        (KeyboardInterrupt(), 130, "out", "\nOperation cancelled\n"),
+    ], ids=["unknown-account", "interrupted"])
+    def test_graph_quota_ends_a_handled_error_with_its_exit_code(self, capsys, raised, code, stream, text):
+        with patch("claude_swap.cli.ClaudeAccountSwitcher") as switcher_cls, \
+             patch.object(sys, "argv", ["claude-swap", "tokens", "--graph", "nobody", "--quota"]), \
+             pytest.raises(SystemExit) as exc:
+            switcher_cls.return_value.token_quota.side_effect = raised
+            cli.main()
+        out, err = capsys.readouterr()
+        assert exc.value.code == code
+        assert {"out": out, "err": err}[stream] == text and {"out": err, "err": out}[stream] == ""
+
+    def test_the_graph_without_quota_never_reads_the_quota(self, capsys):
+        from claude_swap.token_series import TokenGraph
+
+        with patch("claude_swap.cli.ClaudeAccountSwitcher") as switcher_cls, \
+             patch.object(sys, "argv", ["claude-swap", "tokens", "--graph", "--tall"]):
+            switcher_cls.return_value.graph_slots.return_value = ["1"]
+            switcher_cls.return_value.token_graph.return_value = TokenGraph((), None, 0.0)
+            switcher_cls.return_value.token_quota.side_effect = AssertionError("quota")
+            cli.main()
+        assert capsys.readouterr().out == "No Claude Code logs on this computer to count.\n"
+
     @pytest.mark.parametrize("failed", [False, True], ids=["no-transcripts", "failed"])
     def test_human_report_without_a_read_says_only_whether_it_failed(self, capsys, failed):
         with patch("claude_swap.cli.ClaudeAccountSwitcher") as switcher_cls, \
