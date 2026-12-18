@@ -45,6 +45,7 @@ import json
 import logging
 import math
 import random
+import re
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
@@ -229,6 +230,10 @@ MESSAGE_ERROR_SHARE = 0.5
 # so the test exercising the cap can shrink it instead of writing >1 MiB of
 # fixture traffic to exercise the same code path.
 TRACE_READ_CAP_BYTES = 1024 * 1024
+# The request paths that run a model, the ones whose 529s count.
+_MODEL_CALL_ROUTE = re.compile(
+    rb"/v1/messages(/threads/[^/]+/messages|/evaluate_safeguards)?"
+)
 
 # How long the account just escaped for `overloaded` is barred from being a
 # landing spot again, so alternation does not rotate straight back into it
@@ -266,7 +271,7 @@ def _trace_path(switcher: ClaudeAccountSwitcher) -> Path | None:
 def _message_error_burst(
     path: Path | None, since: int | None
 ) -> tuple[int, int, int] | None:
-    """Server-error share on ``/v1/messages`` since byte offset ``since``.
+    """Server-error share on model-call routes since byte offset ``since``.
 
     Returns ``(server_errors, calls, new_offset)`` counted over trace bytes
     written after ``since``, or None when there is nothing to read: no trace
@@ -309,15 +314,13 @@ def _message_error_burst(
         if b"<- HTTP/1.1 " not in line:
             continue
         try:
-            # The route, not a prefix of it: `POST /v1/messages` is also a
-            # substring of `POST /v1/messages/count_tokens`, a real,
-            # high-volume route the pin logs the same way -- a bare
-            # substring match let a token-counting burst alone satisfy the
-            # 5-call sample.
             route = line.split(b"POST ", 1)[1].split(b" ", 1)[0].split(b"?", 1)[0]
         except IndexError:
             continue
-        if route != b"/v1/messages":
+        # Only model-call routes count, matched whole and never by prefix:
+        # `/v1/messages/count_tokens` is a high-volume route the pin logs the
+        # same way but runs no model, so its traffic must not fill the sample.
+        if not _MODEL_CALL_ROUTE.fullmatch(route):
             continue
         try:
             status = int(line.split(b"<- HTTP/1.1 ", 1)[1].split(b" ", 1)[0])

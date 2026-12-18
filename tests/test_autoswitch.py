@@ -14994,6 +14994,38 @@ class TestMessageErrorBurstMatchesTheExactRoute:
         )
         assert server_errors == 0
 
+    @pytest.mark.parametrize(
+        "route",
+        ["/v1/messages/threads/thread_1/messages", "/v1/messages/evaluate_safeguards"],
+    )
+    def test_model_call_subroutes_are_counted(self, tmp_path, route):
+        trace = tmp_path / "trace.log"
+        trace.write_bytes(
+            b"".join(_trace_line(529, path=f"{route}?beta=true") for _ in range(5))
+        )
+        server_errors, calls, _ = autoswitch._message_error_burst(trace, 0)
+        assert (server_errors, calls) == (5, 5)
+
+    @pytest.mark.parametrize(
+        "route",
+        [
+            "/v1/messages/batches",
+            "/v1/messages/threads",
+            "/v1/messages/threads/x",
+            "/v1/messages/threads//messages",
+            "/v1/messages/threads/a/b/messages",
+            "/v1/messages/threads/x/messages/y",
+            "/v1/messages/evaluate_safeguards/x",
+        ],
+    )
+    def test_other_subroutes_are_not_counted(self, tmp_path, route):
+        trace = tmp_path / "trace.log"
+        trace.write_bytes(
+            b"".join(_trace_line(529, path=f"{route}?beta=true") for _ in range(5))
+        )
+        server_errors, calls, _ = autoswitch._message_error_burst(trace, 0)
+        assert (server_errors, calls) == (0, 0)
+
     def test_control_messages_traffic_is_still_counted(self, tmp_path):
         """CONTROL. The exact-match fix must not stop matching the real
         route -- without this, requiring an exact but wrong comparison
