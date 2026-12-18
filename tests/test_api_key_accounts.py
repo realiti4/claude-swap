@@ -3,7 +3,7 @@
 Covers kind detection, ``--add-token`` auto-detection, the cross-kind collision
 guard, the ``add_account`` live-key guard, kind+platform-aware active credential
 read/write with OAuth↔API-key mutual exclusion, the "API key — no quota" usage
-display, the ``cswap run`` session guard, and export/import of raw keys.
+display, the ``cswap run`` session launch, and export/import of raw keys.
 """
 
 from __future__ import annotations
@@ -388,11 +388,11 @@ class TestAddAccountGuard:
 
 
 # ---------------------------------------------------------------------------
-# Session-mode guard
+# Session mode
 # ---------------------------------------------------------------------------
 
 
-class TestSessionGuard:
+class TestSessionMode:
     def _seed_api_key_account(self) -> ClaudeAccountSwitcher:
         s = _linux_switcher()
         s.add_account_from_token(API_KEY, slot=2)
@@ -403,11 +403,33 @@ class TestSessionGuard:
         with pytest.raises(SessionError, match="does not support API-key accounts"):
             mgr.setup_session("2", share=True)
 
-    def test_run_rejects_before_exec(self, temp_home: Path, monkeypatch):
+    def test_run_launches_in_a_profile_with_the_key_in_env(
+        self, temp_home: Path, monkeypatch
+    ):
         mgr = SessionManager(self._seed_api_key_account())
+        launched: dict = {}
+
+        def fake_exec(self, claude_bin, claude_args, env):
+            launched.update(args=claude_args, env=env)
+            raise SystemExit(0)
+
+        monkeypatch.setattr(session_mod.SessionManager, "_exec", fake_exec)
         monkeypatch.setattr(session_mod.shutil, "which", lambda name: "/fake/claude")
-        with pytest.raises(SessionError, match="does not support API-key accounts"):
-            mgr.run("2", [], share=True)
+        monkeypatch.setenv("ANTHROPIC_API_KEY", OTHER_KEY)
+        monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "other-token")
+
+        with pytest.raises(SystemExit):
+            mgr.run("2", ["--resume"], share=True)
+
+        session_dir = Path(launched["env"]["CLAUDE_CONFIG_DIR"])
+        assert launched["args"] == ["--resume"]
+        assert launched["env"]["ANTHROPIC_API_KEY"] == API_KEY
+        assert "ANTHROPIC_AUTH_TOKEN" not in launched["env"]
+        config = json.loads((session_dir / ".claude.json").read_text(encoding="utf-8"))
+        assert config["customApiKeyResponses"]["approved"] == [API_KEY[-20:]]
+        assert config["hasCompletedOnboarding"] is True
+        assert API_KEY not in (session_dir / ".claude.json").read_text(encoding="utf-8")
+        assert not (session_dir / ".credentials.json").exists()
 
 
 # ---------------------------------------------------------------------------
