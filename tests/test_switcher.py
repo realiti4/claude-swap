@@ -11721,8 +11721,8 @@ class TestUsageAwareSwitch:
     ):
         """Plain rotation (no strategy) does not anchor on the stale
         ``activeAccountNumber`` field: nothing keeps it in
-        sync with the live login. Only a switch, an add, a slot swap or
-        move, or an import into an unset one moves the field, so a bare
+        sync with the live login. Only a switch, an add, ``cswap login``, a slot
+        swap or move, or an import into an unset one moves the field, so a bare
         ``/login`` (or a login adopted into another managed slot) leaves it
         stale exactly like the next-available case above. Anchoring on the
         stale record here skips the live login's true "next" slot (4) and

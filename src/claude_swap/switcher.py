@@ -11772,7 +11772,7 @@ class ClaudeAccountSwitcher:
         # slot's stored backup may be stale or absent without blocking us.
         #
         # Every strategy anchors on the live account (current_num), not the
-        # recorded activeAccountNumber: only a switch (by hand or by the engine), an
+        # recorded activeAccountNumber: only a switch (by hand or engine), `cswap login`, an
         # add, a slot swap or move, or an import into an unset one moves that field (no
         # automatic credential refresh or login adoption resyncs it), so a bare
         # `/login`, or a login adopted into another managed slot, leaves it
