@@ -2431,22 +2431,37 @@ class ClaudeAccountSwitcher:
         return self.rotation_standing()[0]
 
     def rotation_standing(self) -> tuple[list[str], dict[str, str]]:
-        """``switchable_account_numbers``, and from the same read why each
-        other sequenced slot is held out: ``disabled``, or ``no usable
-        stored login``."""
+        """``switchable_account_numbers``, and why each other sequenced slot
+        is held out, from the same check of that slot
+        (``_rotation_hold``)."""
         data = self._get_sequence_data() or {}
         switchable: list[str] = []
         held_out: dict[str, str] = {}
         for num in (str(n) for n in data.get("sequence", [])):
-            if self._disabled_from_data(data, num):
-                held_out[num] = "disabled"
-            elif self._record_is_switchable(
-                num, data.get("accounts", {}).get(num)
-            ):
+            reason = self._rotation_hold(num)
+            if reason is None:
                 switchable.append(num)
             else:
-                held_out[num] = "no usable stored login"
+                held_out[num] = reason
         return switchable, held_out
+
+    def _rotation_hold(self, account_num: str) -> str | None:
+        """Why automatic rotation holds a slot out: ``disabled``, ``no usable
+        stored login``, or None when it is a candidate.
+
+        The disabled flag and the stored-login check both come from one read
+        of the slot's record, taken when the slot is judged. Backups are
+        keyed by slot and email, not organization, so a record read before
+        a swap can still find a backup in the slot while the disabled flag
+        it carries is the other occupant's."""
+        record = (self._get_sequence_data() or {}).get("accounts", {}).get(
+            account_num
+        )
+        if record and record.get("disabled"):
+            return "disabled"
+        if not self._record_is_switchable(account_num, record):
+            return "no usable stored login"
+        return None
 
     @staticmethod
     def _disabled_from_data(data: dict, account_num: str) -> bool:

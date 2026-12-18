@@ -11717,7 +11717,9 @@ class TestDisableEnableAccount:
         s._init_sequence_file()
         return s
 
-    def _seed(self, s: ClaudeAccountSwitcher, num: int, email: str) -> None:
+    def _seed(
+        self, s: ClaudeAccountSwitcher, num: int, email: str, org: str = ""
+    ) -> None:
         """Add a fully switchable slot (creds + config backups present)."""
         s._write_account_credentials(
             str(num),
@@ -11737,7 +11739,7 @@ class TestDisableEnableAccount:
         }
         data["accounts"][str(num)] = {
             "email": email, "uuid": f"uuid-{num}",
-            "organizationUuid": "", "organizationName": "",
+            "organizationUuid": org, "organizationName": "",
             "added": "2024-01-01T00:00:00Z",
         }
         if num not in data["sequence"]:
@@ -11817,17 +11819,27 @@ class TestDisableEnableAccount:
         assert s.is_account_disabled("2") is False
         assert s.switchable_account_numbers() == ["1", "2"]
 
-    def test_rotation_standing_judges_each_slot_on_the_roster_it_read(
-        self, temp_home
+    @pytest.mark.parametrize(
+        ("email_3", "org_3"),
+        [
+            ("c@example.com", ""),
+            # Backups are keyed by slot and email, not organization, so the
+            # swap leaves a backup at each slot under the old roster's email.
+            ("b@example.com", "org-3"),
+        ],
+        ids=["distinct-email", "same-email-other-org"],
+    )
+    def test_rotation_standing_judges_each_slot_on_one_read_of_it(
+        self, temp_home, email_3, org_3
     ):
-        """A swap lands after rotation_standing read the roster. Each slot's
-        disabled flag and its stored login come from that one read, so the
-        disabled account that the swap moved into slot 2 is not offered as
-        a candidate under the enabled account's flag."""
+        """A swap lands after rotation_standing read the roster order. Each
+        slot's disabled flag and its stored login come from one read of that
+        slot when it is judged, so the disabled account the swap moved into
+        slot 2 is held out, and the enabled one now in slot 3 is offered."""
         s = self._setup(temp_home)
         self._seed(s, 1, "a@example.com")
         self._seed(s, 2, "b@example.com")
-        self._seed(s, 3, "c@example.com")
+        self._seed(s, 3, email_3, org=org_3)
         s.set_account_disabled("3", True)
         read = s._get_sequence_data
         swapped = []
@@ -11842,9 +11854,12 @@ class TestDisableEnableAccount:
         with patch.object(s, "_get_sequence_data", side_effect=read_then_swap):
             switchable, held_out = s.rotation_standing()
 
-        assert s._get_sequence_data()["accounts"]["2"]["email"] == "c@example.com"
-        assert switchable == ["1"]
-        assert held_out["3"] == "disabled"
+        accounts = s._get_sequence_data()["accounts"]
+        assert (accounts["2"]["organizationUuid"], accounts["2"]["disabled"]) == (
+            org_3, True,
+        )
+        assert switchable == ["1", "3"]
+        assert held_out == {"2": "disabled"}
 
     def test_repeated_disable_is_noop(self, temp_home, capsys):
         s = self._setup(temp_home)
