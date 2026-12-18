@@ -11582,6 +11582,24 @@ class TestSwitchRemoveGatesAcceptAlias:
         assert "2" not in data["accounts"]
         assert "1" in data["accounts"]
 
+    def test_remove_account_assume_yes_refuses_an_ambiguous_address(
+        self, temp_home: Path, sample_sequence_data: dict, monkeypatch,
+    ):
+        accounts = sample_sequence_data["accounts"]
+        accounts["2"]["email"] = accounts["1"]["email"]
+        switcher = ClaudeAccountSwitcher()
+        switcher._setup_directories()
+        switcher._write_json(switcher.sequence_file, sample_sequence_data)
+
+        monkeypatch.setattr(
+            "builtins.input", lambda *a, **k: pytest.fail("prompt must not be reached")
+        )
+        with pytest.raises(ValidationError, match="remove one by its number"):
+            switcher.remove_account(accounts["1"]["email"], assume_yes=True)
+
+        data = switcher._get_sequence_data()
+        assert set(data["accounts"]) == {"1", "2"}
+
     def test_remove_account_invalid_identifier_still_raises_validation(
         self, temp_home: Path, sample_sequence_data: dict,
     ):

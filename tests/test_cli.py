@@ -3135,7 +3135,8 @@ class TestRcLaunchesClaude:
 
 class TestDisableEnableDispatch:
     """`cswap disable`/`cswap enable` (and the legacy --disable-account /
-    --enable-account flags) forward to switcher.set_account_disabled."""
+    --enable-account flags) forward to switcher.set_account_disabled, and
+    `cswap remove [--yes]` to switcher.remove_account."""
 
     def _run(self, argv):
         with patch("claude_swap.cli.ClaudeAccountSwitcher") as switcher_cls, \
@@ -3160,6 +3161,21 @@ class TestDisableEnableDispatch:
     def test_legacy_enable_flag_forwards(self):
         switcher = self._run(["--enable-account", "3"])
         switcher.set_account_disabled.assert_called_once_with("3", False)
+
+    def test_remove_asks_unless_yes(self):
+        switcher = self._run(["remove", "2"])
+        switcher.remove_account.assert_called_once_with("2", assume_yes=False)
+
+    def test_remove_yes_forwards_assume_yes(self):
+        switcher = self._run(["remove", "2", "--yes"])
+        switcher.remove_account.assert_called_once_with("2", assume_yes=True)
+
+    def test_yes_requires_remove(self, capsys):
+        with patch.object(sys, "argv", ["claude-swap", "disable", "2", "--yes"]):
+            with pytest.raises(SystemExit) as excinfo:
+                cli.main()
+        assert excinfo.value.code == 2
+        assert "--yes can only be used with 'remove'" in capsys.readouterr().err
 
     def test_disable_without_target_errors(self, capsys):
         with patch.object(sys, "argv", ["claude-swap", "disable"]):

@@ -226,6 +226,7 @@ cswap login --email me@x.com    # Sign in to another account, pre-filling its ad
 cswap add --slot 3              # Add account to a specific slot (prompts before overwrite)
 cswap add --alias dev           # Add account and give it a short alias
 cswap remove 2                  # Remove an account
+cswap remove 2 --yes            # Remove it without the confirmation prompt
 cswap disable 2                 # Hold an account out of auto-rotation (keeps its login)
 cswap enable 2                  # Return a disabled account to rotation
 cswap threshold 2 85            # Switch away from account 2 at 85%, not the global default

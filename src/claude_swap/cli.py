@@ -2245,6 +2245,11 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
         ),
     )
     parser.add_argument(
+        "--yes",
+        action="store_true",
+        help="With 'remove': remove without asking for confirmation",
+    )
+    parser.add_argument(
         "--full",
         action="store_true",
         help="Include full ~/.claude.json in export (default: oauthAccount only)",
@@ -2508,6 +2513,9 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
     if args.force and not (args.import_ or args.switch_to):
         parser.error("--force can only be used with 'import' or 'switch <num|email>'")
 
+    if args.yes and not args.remove_account:
+        parser.error("--yes can only be used with 'remove'")
+
     if args.full and not args.export:
         parser.error("--full can only be used with 'export'")
 
@@ -2586,7 +2594,7 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
                 open_browser=args.browser,
             )
         elif args.remove_account:
-            switcher.remove_account(args.remove_account)
+            switcher.remove_account(args.remove_account, assume_yes=args.yes)
         elif args.disable_account is not None:
             switcher.set_account_disabled(args.disable_account, True)
         elif args.enable_account is not None:
