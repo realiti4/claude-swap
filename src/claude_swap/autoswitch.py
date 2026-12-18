@@ -325,8 +325,8 @@ def _classify_dynamic_trigger(
     """`dynamic`'s own trigger classification: the bare `threshold` is not
     read, `_about_to_wall` (``wall``, SPENT_HEADROOM_PCT unless the active
     has its own switch threshold) is the only bar for the proactive arm;
-    a mutant that forces `proactive` and zeroes the cold floor is the
-    digest control (`TestWarmthBaseDigest`).
+    every other reading with headroom left is
+    `dynamic-healthy`.
     """
     if active_headroom <= 0:
         return "at-limit"
