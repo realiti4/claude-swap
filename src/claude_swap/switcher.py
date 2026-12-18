@@ -1261,7 +1261,14 @@ class ClaudeAccountSwitcher:
         entries that reference a removed account record.
         """
         data = self._get_sequence_data() or {}
-        record = data.get("accounts", {}).get(str(account_num))
+        return self._record_is_switchable(
+            account_num, data.get("accounts", {}).get(str(account_num))
+        )
+
+    def _record_is_switchable(self, account_num: str, record: dict | None) -> bool:
+        """``_account_is_switchable`` for a record from a roster the caller
+        already read, so eligibility and the caller's other reads come from
+        the same roster."""
         if not record:
             return False
         email = record.get("email", "")
@@ -2432,7 +2439,9 @@ class ClaudeAccountSwitcher:
         for num in (str(n) for n in data.get("sequence", [])):
             if self._disabled_from_data(data, num):
                 held_out[num] = "disabled"
-            elif self._account_is_switchable(num):
+            elif self._record_is_switchable(
+                num, data.get("accounts", {}).get(num)
+            ):
                 switchable.append(num)
             else:
                 held_out[num] = "no usable stored login"

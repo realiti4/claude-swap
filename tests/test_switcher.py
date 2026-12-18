@@ -11817,6 +11817,35 @@ class TestDisableEnableAccount:
         assert s.is_account_disabled("2") is False
         assert s.switchable_account_numbers() == ["1", "2"]
 
+    def test_rotation_standing_judges_each_slot_on_the_roster_it_read(
+        self, temp_home
+    ):
+        """A swap lands after rotation_standing read the roster. Each slot's
+        disabled flag and its stored login come from that one read, so the
+        disabled account that the swap moved into slot 2 is not offered as
+        a candidate under the enabled account's flag."""
+        s = self._setup(temp_home)
+        self._seed(s, 1, "a@example.com")
+        self._seed(s, 2, "b@example.com")
+        self._seed(s, 3, "c@example.com")
+        s.set_account_disabled("3", True)
+        read = s._get_sequence_data
+        swapped = []
+
+        def read_then_swap():
+            data = read()
+            if not swapped:
+                swapped.append(True)
+                s.swap_accounts("2", "3")
+            return data
+
+        with patch.object(s, "_get_sequence_data", side_effect=read_then_swap):
+            switchable, held_out = s.rotation_standing()
+
+        assert s._get_sequence_data()["accounts"]["2"]["email"] == "c@example.com"
+        assert switchable == ["1"]
+        assert held_out["3"] == "disabled"
+
     def test_repeated_disable_is_noop(self, temp_home, capsys):
         s = self._setup(temp_home)
         self._seed(s, 1, "a@example.com")

@@ -8409,12 +8409,12 @@ class TestSwitchLogNamesItsReason:
         h.switcher.set_account_priority("1", 100)
         h.switcher.set_account_priority("2", 1)
         now = h.clock.now
-        stored = h.switcher._account_is_switchable
+        stored = h.switcher._record_is_switchable
         with (
             caplog.at_level(logging.INFO, logger="claude-swap"),
             patch.object(
-                h.switcher, "_account_is_switchable",
-                side_effect=lambda num: num != "1" and stored(num),
+                h.switcher, "_record_is_switchable",
+                side_effect=lambda num, record: num != "1" and stored(num, record),
             ),
         ):
             h.tick_with_usage({
