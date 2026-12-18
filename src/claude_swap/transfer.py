@@ -25,6 +25,7 @@ from claude_swap.json_output import SCHEMA_VERSION as JSON_SCHEMA_VERSION
 from claude_swap.json_output import usage_from_json
 from claude_swap.models import Platform, get_timestamp, normalize_alias
 from claude_swap.oauth import credential_fingerprint
+from claude_swap.settings import load_token_settings
 
 if TYPE_CHECKING:
     from claude_swap.switcher import ClaudeAccountSwitcher
@@ -790,7 +791,26 @@ def import_usage(
         readings[num] = (usage, float(age_s))
         identities[num] = (email, org_uuid)
 
+    # adopt stamps fetchedAt with its own clock read less each reading's age;
+    # this read comes just before it, so the rows match the stored times to
+    # within the call. adopt does not return the fetchedAt it replaced, so the
+    # rows have no prev.
+    now = switcher._usage_store.clock()
     adopted = switcher._usage_store.adopt(readings, identities, hold_s=hold_s)
+    # As in the usage collector, only while the token figures are on.
+    if load_token_settings(switcher.backup_dir).show:
+        from claude_swap import usage_readings
+
+        usage_readings.record(
+            switcher.backup_dir,
+            [
+                usage_readings.Reading(
+                    num, *identities[num], readings[num][0], now - readings[num][1]
+                )
+                for num in sorted(adopted)
+            ],
+            now,
+        )
     for num, (email, _org_uuid) in identities.items():
         if num in adopted:
             _eprint(f"Adopted usage for {email} → slot {num}")

@@ -6,6 +6,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 import textwrap
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -15,6 +16,7 @@ import pytest
 from claude_swap import __version__
 from claude_swap import cli
 from claude_swap.credentials import ActiveCredentials
+from claude_swap.exceptions import AccountNotFoundError
 from claude_swap.printer import warning
 from claude_swap.settings import set_setting
 from claude_swap.switcher import ClaudeAccountSwitcher
@@ -3369,3 +3371,381 @@ class TestPersonAtTerminal:
         args = cli.argparse.Namespace(json=False, menubar=False)
         with patch.object(sys.stdin, "isatty", side_effect=ValueError("closed")):
             assert cli._person_at_terminal(args) is False
+
+
+class TestTokensCommand:
+    """`cswap tokens` prints what the switcher's bounded report returns."""
+
+    def _report(self):
+        from claude_swap.tokens import Coverage, Prompt
+
+        prompt = Prompt(key="s:1", session="s", ts=1_764_000_000.0, project="proj",
+                        account="1", calls=2, sent=300, received=40, cache_read=100,
+                        peak_context=200, models={"claude-opus-5-5": 2},
+                        accounts={"1": {"calls": 2, "sent": 300, "received": 40}})
+        totals = {"1": {"sent": 300, "received": 40, "calls": 2, "prompts": 1, "cache_read": 100,
+                        "uncertain_calls": 0, "uncertain_sent": 0}}
+        coverage = Coverage(1_764_000_100.0, 1_763_990_000.0, 5_000_000, 1_761_000_000.0, 0.0)
+        return totals, [prompt], coverage, False
+
+    def test_json_carries_the_report_and_the_scan_state(self, capsys):
+        with patch("claude_swap.cli.ClaudeAccountSwitcher") as switcher_cls, \
+             patch.object(sys, "argv", ["claude-swap", "tokens", "--json", "--hours", "12"]):
+            switcher_cls.return_value.token_report.return_value = self._report()
+            cli.main()
+        doc = json.loads(capsys.readouterr().out)
+        assert doc["hours"] == 12.0
+        assert doc["totals"]["1"]["sent"] == 300
+        assert doc["prompts"][0]["project"] == "proj"
+        assert doc["tokenScan"]["complete"] is False
+        since = switcher_cls.return_value.token_report.call_args.args[0]
+        assert abs((time.time() - 12 * 3600) - since) < 60
+
+    def test_human_report_says_when_the_read_is_not_complete(self, capsys):
+        with patch("claude_swap.cli.ClaudeAccountSwitcher") as switcher_cls, \
+             patch.object(sys, "argv", ["claude-swap", "tokens"]):
+            switcher_cls.return_value.token_report.return_value = self._report()
+            cli.main()
+        out = capsys.readouterr().out
+        assert "#1" in out and "300" in out
+        assert "Still reading this computer's Claude Code logs" in out
+
+    def test_json_has_camel_case_keys_iso_times_and_says_the_split_is_an_estimate(self, capsys):
+        with patch("claude_swap.cli.ClaudeAccountSwitcher") as switcher_cls, \
+             patch.object(sys, "argv", ["claude-swap", "tokens", "--json"]):
+            switcher_cls.return_value.token_report.return_value = self._report()
+            cli.main()
+        doc = json.loads(capsys.readouterr().out)
+        assert list(doc) == ["schemaVersion", "hours", "accountsEstimated", "totals", "prompts", "tokenScan"]
+        assert doc["accountsEstimated"] is True
+        assert doc["totals"] == {"1": {"sent": 300, "received": 40, "calls": 2, "prompts": 1, "cacheRead": 100,
+                                       "uncertainCalls": 0, "uncertainSent": 0}}
+        assert doc["prompts"][0]["ts"] == "2025-11-24T16:00:00Z"
+        assert doc["tokenScan"]["pendingUntil"] == "2025-11-24T13:13:20Z"
+
+    @pytest.mark.parametrize("pending_until", [None, 1_763_990_000.0], ids=["complete", "cut"])
+    def test_json_scan_state_of_a_complete_or_cut_read_has_its_four_fields_only(self, capsys, pending_until):
+        from claude_swap.tokens import Coverage
+
+        totals, prompts, _coverage, _failed = self._report()
+        coverage = Coverage(1_764_000_100.0, pending_until, 0 if pending_until is None else 5_000_000,
+                            1_761_000_000.0, 0.0)
+        with patch("claude_swap.cli.ClaudeAccountSwitcher") as switcher_cls, \
+             patch.object(sys, "argv", ["claude-swap", "tokens", "--json"]):
+            switcher_cls.return_value.token_report.return_value = (totals, prompts, coverage, False)
+            cli.main()
+        scan = json.loads(capsys.readouterr().out)["tokenScan"]
+        assert list(scan) == ["scannedAt", "complete", "pendingUntil", "historyFrom"]
+        assert scan["complete"] is (pending_until is None)
+
+    def test_json_without_a_scan_state_leaves_it_out(self):
+        assert "tokenScan" not in cli._tokens_json(24.0, {}, [])
+
+    @pytest.mark.parametrize("failed", [False, True], ids=["no-transcripts", "failed"])
+    def test_json_without_a_read_has_no_scan_state_or_says_it_failed(self, capsys, failed):
+        # No transcripts here: nothing was read. A failed read: null fields
+        # and "failed", as in list and status. No figures either way.
+        with patch("claude_swap.cli.ClaudeAccountSwitcher") as switcher_cls, \
+             patch.object(sys, "argv", ["claude-swap", "tokens", "--json"]):
+            switcher_cls.return_value.token_report.return_value = ({}, [], None, failed)
+            cli.main()
+        doc = json.loads(capsys.readouterr().out)
+        assert (doc["accountsEstimated"], doc["totals"], doc["prompts"]) == (True, {}, [])
+        if failed:
+            assert doc["tokenScan"] == {"scannedAt": None, "complete": False, "pendingUntil": None,
+                                        "historyFrom": None, "failed": True}
+        else:
+            assert "tokenScan" not in doc
+
+    def test_human_report_states_the_estimate_and_the_read_before_the_tables(self, capsys):
+        with patch("claude_swap.cli.ClaudeAccountSwitcher") as switcher_cls, \
+             patch.object(sys, "argv", ["claude-swap", "tokens"]):
+            switcher_cls.return_value.token_report.return_value = self._report()
+            cli.main()
+        lines = capsys.readouterr().out.splitlines()
+        # docs/tokens.md quotes this sentence.
+        assert lines[1] == (
+            "Per-account figures are an estimate: each request is credited from cswap's "
+            "switch log, and the server's usage reading wins where they disagree."
+        )
+        assert lines[2].startswith("Still reading this computer's Claude Code logs")
+        assert lines[3].lstrip().startswith("account")
+
+    def test_human_report_lists_the_share_sent_just_after_a_switch(self, capsys):
+        totals, prompts, coverage, failed = self._report()
+        totals["1"].update(uncertain_calls=1, uncertain_sent=120)
+        with patch("claude_swap.cli.ClaudeAccountSwitcher") as switcher_cls, \
+             patch.object(sys, "argv", ["claude-swap", "tokens"]):
+            switcher_cls.return_value.token_report.return_value = (totals, prompts, coverage, failed)
+            cli.main()
+        assert "1 calls (120 sent) left within 60s after a switch" in capsys.readouterr().out
+
+    @pytest.mark.parametrize("argv, accounts, weeks", [
+        (["--graph"], [], None),
+        (["--graph", "3", "dev", "--weeks", "8"], ["3", "dev"], 8),
+        (["--weeks", "2", "--graph", "3", "--graph", "4"], ["3", "4"], 2),
+        # No row reaches back further than the history keeps.
+        (["--graph", "--weeks", "100000"], [], 58),
+    ], ids=["every-account", "named", "named-twice", "weeks-clamped"])
+    def test_graph_draws_the_switcher_s_rows_and_never_runs_the_report(self, capsys, argv, accounts, weeks):
+        from claude_swap.token_series import TokenGraph
+
+        with patch("claude_swap.cli.ClaudeAccountSwitcher") as switcher_cls, \
+             patch.object(sys, "argv", ["claude-swap", "tokens", *argv]):
+            switcher_cls.return_value.token_graph.return_value = TokenGraph((), None, 0.0)
+            switcher_cls.return_value.token_report.side_effect = AssertionError("report")
+            cli.main()
+        switcher_cls.return_value.token_graph.assert_called_once_with(accounts, weeks)
+        assert isinstance(switcher_cls.call_args.kwargs["token_budget_from"], float)
+        assert capsys.readouterr().out == "No Claude Code logs on this computer to count.\n"
+
+    def test_the_report_never_draws_the_graph(self, capsys):
+        with patch("claude_swap.cli.ClaudeAccountSwitcher") as switcher_cls, \
+             patch.object(sys, "argv", ["claude-swap", "tokens"]):
+            switcher_cls.return_value.token_report.return_value = self._report()
+            switcher_cls.return_value.token_graph.side_effect = AssertionError("graph")
+            cli.main()
+        assert "#1" in capsys.readouterr().out
+
+    @pytest.mark.parametrize("graph, note", [
+        (None, "No accounts are managed yet."),
+        ("failed", "Token counts failed: an error stopped them this run (see claude-swap.log)."),
+        ("empty", "No Claude Code logs on this computer to count."),
+    ], ids=["no-account", "failed", "no-transcripts"])
+    def test_graph_with_nothing_to_draw_says_why(self, capsys, graph, note):
+        from claude_swap.token_series import TokenGraph
+
+        result = None if graph is None else TokenGraph((), None, 0.0, failed=graph == "failed")
+        with patch("claude_swap.cli.ClaudeAccountSwitcher") as switcher_cls, \
+             patch.object(sys, "argv", ["claude-swap", "tokens", "--graph"]):
+            switcher_cls.return_value.token_graph.return_value = result
+            cli.main()
+        out, err = capsys.readouterr()
+        assert (out, err) == (note + "\n", "")
+
+    @pytest.mark.parametrize("raised, code, stream, text", [
+        (AccountNotFoundError("No account found with identifier: nobody"), 1, "err",
+         "Error: No account found with identifier: nobody\n"),
+        (KeyboardInterrupt(), 130, "out", "\nOperation cancelled\n"),
+    ], ids=["unknown-account", "interrupted"])
+    def test_graph_ends_a_handled_error_with_its_exit_code(self, capsys, raised, code, stream, text):
+        with patch("claude_swap.cli.ClaudeAccountSwitcher") as switcher_cls, \
+             patch.object(sys, "argv", ["claude-swap", "tokens", "--graph", "nobody"]), \
+             pytest.raises(SystemExit) as exc:
+            switcher_cls.return_value.token_graph.side_effect = raised
+            cli.main()
+        out, err = capsys.readouterr()
+        assert exc.value.code == code
+        assert {"out": out, "err": err}[stream] == text and {"out": err, "err": out}[stream] == ""
+
+    @pytest.mark.parametrize("argv, slots", [
+        (["--graph", "3", "--tall"], ["3"]),
+        # The only account, and one account named twice.
+        (["--tall", "--graph"], ["1"]),
+        (["--graph", "3", "dev", "--t"], ["3"]),
+    ], ids=["named", "the-only-one", "named-twice"])
+    def test_graph_tall_draws_one_account_three_lines_a_measure(self, capsys, monkeypatch, argv, slots):
+        from claude_swap import graph_view
+        from claude_swap.token_series import TokenGraph
+        from claude_swap.tokens import Coverage
+
+        # The graph is fitted to COLUMNS, also when piped: wide enough that no sentence wraps.
+        monkeypatch.setenv("COLUMNS", "100")
+        graph = TokenGraph((), Coverage(1_764_000_000.0, None, 0, 1_761_000_000.0, 0.0), 0.0)
+        with patch("claude_swap.cli.ClaudeAccountSwitcher") as switcher_cls, \
+             patch.object(graph_view, "compact", side_effect=AssertionError("compact")), \
+             patch.object(sys, "argv", ["claude-swap", "tokens", *argv]):
+            switcher_cls.return_value.graph_slots.return_value = slots
+            switcher_cls.return_value.token_graph.return_value = graph
+            cli.main()
+        accounts = [a for a in argv if a not in ("--graph", "--tall", "--t")]
+        switcher_cls.return_value.graph_slots.assert_called_once_with(accounts)
+        switcher_cls.return_value.token_graph.assert_called_once_with(accounts, None)
+        out = capsys.readouterr().out
+        assert out.startswith(graph_view.TITLE) and "Each measure is scaled to the peak on its axis." in out
+
+    @pytest.mark.parametrize("argv", [["--graph", "--tall"], ["--graph", "3", "dev", "--tall"]])
+    def test_graph_tall_of_more_than_one_account_is_refused_before_the_read(self, capsys, argv):
+        with patch("claude_swap.cli.ClaudeAccountSwitcher") as switcher_cls, \
+             patch.object(sys, "argv", ["claude-swap", "tokens", *argv]), \
+             pytest.raises(SystemExit) as exc:
+            switcher_cls.return_value.graph_slots.return_value = ["1", "3"]
+            switcher_cls.return_value.token_graph.side_effect = AssertionError("read")
+            cli.main()
+        out, err = capsys.readouterr()
+        assert exc.value.code == 2 and out == ""
+        assert err.splitlines()[-1] == "claude-swap tokens: error: --tall draws one account: name it after --graph"
+
+    def test_graph_tall_of_an_unknown_account_ends_with_its_error(self, capsys):
+        with patch("claude_swap.cli.ClaudeAccountSwitcher") as switcher_cls, \
+             patch.object(sys, "argv", ["claude-swap", "tokens", "--graph", "nobody", "--tall"]), \
+             pytest.raises(SystemExit) as exc:
+            switcher_cls.return_value.graph_slots.side_effect = AccountNotFoundError(
+                "No account found with identifier: nobody")
+            cli.main()
+        out, err = capsys.readouterr()
+        assert (exc.value.code, out, err) == (1, "", "Error: No account found with identifier: nobody\n")
+
+    @pytest.mark.parametrize("argv", [["--graph", "--json"], ["--json", "--graph", "3"], ["--graph", "3", "--js"]],
+                             ids=["every-account", "named", "abbreviated"])
+    @pytest.mark.parametrize("state", ["drawn", "no-account", "failed"])
+    def test_graph_json_prints_the_document_of_the_switcher_s_rows(self, capsys, argv, state):
+        from claude_swap.json_output import token_graph_to_json
+        from claude_swap.token_series import TokenGraph
+        from claude_swap.tokens import Coverage
+
+        graph = {
+            "drawn": TokenGraph((), Coverage(1_764_000_000.0, None, 0, 1_761_000_000.0, 0.0), 0.0),
+            "no-account": None,
+            "failed": TokenGraph((), None, 0.0, failed=True),
+        }[state]
+        with patch("claude_swap.cli.ClaudeAccountSwitcher") as switcher_cls, \
+             patch.object(sys, "argv", ["claude-swap", "tokens", *argv]):
+            switcher_cls.return_value.token_graph.return_value = graph
+            switcher_cls.return_value.token_report.side_effect = AssertionError("report")
+            cli.main()
+        out, err = capsys.readouterr()
+        assert err == ""
+        assert out == json.dumps(token_graph_to_json(graph), indent=2) + "\n"
+        assert switcher_cls.return_value.token_graph.call_args.args[0] == [a for a in argv if a == "3"]
+
+    @pytest.mark.parametrize("raised, code, stream, text", [
+        (AccountNotFoundError("No account found with identifier: nobody"), 1, "out",
+         json.dumps({"schemaVersion": 1, "error": {"type": "AccountNotFoundError",
+                                                   "message": "No account found with identifier: nobody"}},
+                    indent=2) + "\n"),
+        (KeyboardInterrupt(), 130, "err", "\nOperation cancelled\n"),
+    ], ids=["unknown-account", "interrupted"])
+    def test_graph_json_keeps_its_output_a_json_document_on_a_handled_error(self, capsys, raised, code, stream, text):
+        with patch("claude_swap.cli.ClaudeAccountSwitcher") as switcher_cls, \
+             patch.object(sys, "argv", ["claude-swap", "tokens", "--graph", "nobody", "--json"]), \
+             pytest.raises(SystemExit) as exc:
+            switcher_cls.return_value.token_graph.side_effect = raised
+            cli.main()
+        out, err = capsys.readouterr()
+        assert exc.value.code == code
+        assert {"out": out, "err": err}[stream] == text and {"out": err, "err": out}[stream] == ""
+
+    @pytest.mark.parametrize("argv, accounts, weeks", [
+        (["--graph", "--quota"], [], None),
+        (["--quota", "--graph", "3", "dev", "--weeks", "4"], ["3", "dev"], 4),
+        (["--graph", "3", "--q", "--weeks", "100000"], ["3"], 58),
+    ], ids=["every-account", "named", "abbreviated-weeks-clamped"])
+    def test_graph_quota_draws_the_switcher_s_weeks_and_nothing_else(self, capsys, monkeypatch, argv, accounts, weeks):
+        from claude_swap import graph_quota
+        from claude_swap.token_quota import QuotaGraph
+        from claude_swap.tokens import Coverage
+        from claude_swap.usage_bars import Palette
+
+        # The page is fitted to COLUMNS, also when piped, and compared with one drawn 100 wide.
+        monkeypatch.setenv("COLUMNS", "100")
+        quota = QuotaGraph((), Coverage(1_764_000_000.0, None, 0, 1_761_000_000.0, 0.0), 0.0, 1_762_000_000.0)
+        with patch("claude_swap.cli.ClaudeAccountSwitcher") as switcher_cls, \
+             patch.object(sys, "argv", ["claude-swap", "tokens", *argv]):
+            switcher_cls.return_value.token_quota.return_value = quota
+            switcher_cls.return_value.token_graph.side_effect = AssertionError("graph")
+            switcher_cls.return_value.token_report.side_effect = AssertionError("report")
+            cli.main()
+        switcher_cls.return_value.token_quota.assert_called_once_with(accounts, weeks)
+        assert isinstance(switcher_cls.call_args.kwargs["token_budget_from"], float)
+        out = capsys.readouterr().out
+        assert out == "".join(line.plain + "\n" for line in graph_quota.draw(quota, 100, Palette.DARK))
+
+    @pytest.mark.parametrize("quota, note", [
+        (None, "No accounts are managed yet."),
+        ("failed", "Token counts failed: an error stopped them this run (see claude-swap.log)."),
+        ("empty", "No Claude Code logs on this computer to count."),
+    ], ids=["no-account", "failed", "no-transcripts"])
+    def test_graph_quota_with_nothing_to_draw_says_why(self, capsys, quota, note):
+        from claude_swap.token_quota import QuotaGraph
+
+        result = None if quota is None else QuotaGraph((), None, 0.0, failed=quota == "failed")
+        with patch("claude_swap.cli.ClaudeAccountSwitcher") as switcher_cls, \
+             patch.object(sys, "argv", ["claude-swap", "tokens", "--graph", "--quota"]):
+            switcher_cls.return_value.token_quota.return_value = result
+            cli.main()
+        assert capsys.readouterr() == (note + "\n", "")
+
+    @pytest.mark.parametrize("raised, code, stream, text", [
+        (AccountNotFoundError("No account found with identifier: nobody"), 1, "err",
+         "Error: No account found with identifier: nobody\n"),
+        (KeyboardInterrupt(), 130, "out", "\nOperation cancelled\n"),
+    ], ids=["unknown-account", "interrupted"])
+    def test_graph_quota_ends_a_handled_error_with_its_exit_code(self, capsys, raised, code, stream, text):
+        with patch("claude_swap.cli.ClaudeAccountSwitcher") as switcher_cls, \
+             patch.object(sys, "argv", ["claude-swap", "tokens", "--graph", "nobody", "--quota"]), \
+             pytest.raises(SystemExit) as exc:
+            switcher_cls.return_value.token_quota.side_effect = raised
+            cli.main()
+        out, err = capsys.readouterr()
+        assert exc.value.code == code
+        assert {"out": out, "err": err}[stream] == text and {"out": err, "err": out}[stream] == ""
+
+    def test_the_graph_without_quota_never_reads_the_quota(self, capsys):
+        from claude_swap.token_series import TokenGraph
+
+        with patch("claude_swap.cli.ClaudeAccountSwitcher") as switcher_cls, \
+             patch.object(sys, "argv", ["claude-swap", "tokens", "--graph", "--tall"]):
+            switcher_cls.return_value.graph_slots.return_value = ["1"]
+            switcher_cls.return_value.token_graph.return_value = TokenGraph((), None, 0.0)
+            switcher_cls.return_value.token_quota.side_effect = AssertionError("quota")
+            cli.main()
+        assert capsys.readouterr().out == "No Claude Code logs on this computer to count.\n"
+
+    @pytest.mark.parametrize("failed", [False, True], ids=["no-transcripts", "failed"])
+    def test_human_report_without_a_read_says_only_whether_it_failed(self, capsys, failed):
+        with patch("claude_swap.cli.ClaudeAccountSwitcher") as switcher_cls, \
+             patch.object(sys, "argv", ["claude-swap", "tokens"]):
+            switcher_cls.return_value.token_report.return_value = ({}, [], None, failed)
+            cli.main()
+        out = capsys.readouterr().out
+        lines = out.splitlines()
+        assert "Still reading" not in out
+        if failed:
+            assert lines[2] == "Token counts failed: an error stopped them this run (see claude-swap.log)."
+            lines.pop(2)
+        assert lines[2].lstrip().startswith("account")
+
+
+class TestTokenBudgetOrigin:
+    """The main dispatch gives the switcher a token read budget origin for the
+    views that show token figures; every other command reads no transcripts."""
+
+    @staticmethod
+    def _origin(argv: list[str]) -> float | None:
+        """Run ``cswap <argv>`` and return the ``token_budget_from`` its
+        switcher was built with."""
+        with patch("claude_swap.cli.ClaudeAccountSwitcher") as switcher_cls, \
+             patch("claude_swap.tui.run", return_value=0), \
+             patch.object(sys, "argv", ["claude-swap", *argv]), \
+             patch("os.geteuid", return_value=1000, create=True), \
+             patch("claude_swap.update_check.check_for_update", return_value=None):
+            for view in ("list_accounts", "status", "switch", "switch_to"):
+                getattr(switcher_cls.return_value, view).return_value = {}
+            try:
+                cli.main()
+            except SystemExit as exc:  # the TUI's exit status
+                assert exc.code == 0
+        return switcher_cls.call_args.kwargs["token_budget_from"]
+
+    @pytest.mark.parametrize("argv", [
+        ["list"], ["list", "--json"], ["status"], ["status", "--json"], ["switch"], ["switch", "2"],
+    ], ids=" ".join)
+    def test_one_shot_views_count_the_budget_from_the_command_start(self, argv):
+        before = time.monotonic()
+        origin = self._origin(argv)
+        assert before <= origin <= time.monotonic()
+
+    @pytest.mark.parametrize("argv", [["tui"], ["watch"]], ids=" ".join)
+    def test_long_lived_views_get_no_origin(self, argv):
+        assert self._origin(argv) is None
+
+    def test_cswap_tokens_counts_its_own_budget(self):
+        with patch("claude_swap.cli.ClaudeAccountSwitcher") as switcher_cls, \
+             patch.object(sys, "argv", ["claude-swap", "tokens", "--json"]):
+            switcher_cls.return_value.token_report.return_value = TestTokensCommand()._report()
+            before = time.monotonic()
+            cli.main()
+            after = time.monotonic()
+        origin = switcher_cls.call_args.kwargs["token_budget_from"]
+        assert isinstance(origin, float) and before <= origin <= after

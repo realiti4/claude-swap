@@ -1,0 +1,21 @@
+Tokens this computer sent per window (input + cache): the use, not the limit|
+  3  acme  dev@example.com  [Acme Corp]  · Team|
+     billing  1.6G ┤       │█  now 1.6G|
+                   ┤       │█|
+                 0 ┤░      │█|
+                    Nov 1  │Dec 1|
+     Fable    300M ┤       │█  now 300M  55%|
+                   ┤       │█  last 0|
+                 0 ┤ ░ _ _ │█|
+                           │Dec 5|
+     5h          0 ┤       │   now 0  12%|
+                   ┤       │|
+                 0 ┤   ░ ░ │_|
+                           │08:50|
+│ now: right of it the window still running. Columns: billing periods; weeks; 5h|
+windows.|
+Each measure is scaled to the peak on its axis. _ nothing sent.|
+░ began before the history (Nov 20), or rebuilt from requests, not confirmed by|
+the recorded readings.|
+Per-account figures are an estimate: each request is credited from cswap's|
+switch log, and the server's usage reading wins where they disagree.|

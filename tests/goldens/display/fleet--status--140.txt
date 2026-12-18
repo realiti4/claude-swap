@@ -1,0 +1,8 @@
+Status: Account-1 (max@example.com) · ↑5.2G ↓17.9M since Dec 3|
+  Total managed accounts: 13|
+  ├ 5h:       ━━━━━━━━━━─────────────────┃──  34%   ↑ 128.4M ↓ 692.0k   resets 13:00         in 3h 20m|
+  ├ 7d:       ━━━━━━━━━━━━━━━━━━╸────────┃──  62%   ↑   2.8G ↓  10.1M   resets Dec 15 21:40  in 5d 12h  (ahead of pace)|
+  ├ Fable:    ━━━━━━━━━━━━━━━━━━━━━━━━━━━┃━━ 100%   ↑ 318.4M ↓   1.3M   resets Dec 15 21:40  in 5d 12h  (!)|
+  ├ Opus 4.8: ━━━━━━━━━━━━───────────────┃──  41%   ↑  45.0M ↓ 210.0k   resets Dec 15 21:40  in 5d 12h  (ahead of pace)|
+  └ login:                                                             expires Dec 12 09:40  in 2d 0h|
+  A previous period less than 90 % covered is hidden; the logs here start Nov 20.|

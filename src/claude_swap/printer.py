@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import contextlib
 import os
+import shutil
 import sys
 import time
 from pathlib import Path
@@ -117,6 +118,18 @@ def stdout_is_terminal() -> bool:
         return bool(isatty and isatty())
     except (ValueError, OSError):
         return False
+
+
+def terminal_columns() -> int | None:
+    """Return the terminal's width in columns, or None when stdout is not a terminal.
+
+    The same source as the bar layout's width (``list_view.make_layout``):
+    ``COLUMNS`` first, then the terminal, else 100. Output that is piped or
+    captured is never fitted to a width, whatever ``COLUMNS`` says.
+    """
+    if not stdout_is_terminal():
+        return None
+    return shutil.get_terminal_size((100, 24)).columns
 
 
 def colors_enabled() -> bool:

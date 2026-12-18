@@ -7,12 +7,14 @@ import contextlib
 import json
 import math
 import os
+import shutil
 import sys
+import time
 from datetime import datetime, timezone
 
-from claude_swap import __version__, paths, printer
+from claude_swap import __version__, oauth, paths, printer
 from claude_swap.exceptions import ClaudeSwitchError, ConfigError, SessionError
-from claude_swap.json_output import error_envelope
+from claude_swap.json_output import error_envelope, token_graph_to_json, token_scan_to_json
 from claude_swap.models import (
     ACCOUNT_PRIORITY_MAX,
     ACCOUNT_THRESHOLD_MAX,
@@ -409,6 +411,19 @@ def _person_at_terminal(args: argparse.Namespace) -> bool:
         return False
 
 
+def _token_budget_origin(args: argparse.Namespace) -> float | None:
+    """When this command's token read budget starts, or None for no read.
+
+    The switcher's ``token_budget_from``: ``list``, ``status`` and a switch,
+    whose list after the switch shares the budget, count it from now. Every
+    other command, the TUI, ``watch`` and the menu bar among them, gets None
+    and reads no transcripts.
+    """
+    if args.list or args.status or args.switch or args.switch_to:
+        return time.monotonic()
+    return None
+
+
 def _map_command(argv: list[str]) -> None:
     """Handle `cswap map [NUM|EMAIL] [PATH]`.
 
@@ -518,82 +533,151 @@ def _unmap_command(argv: list[str]) -> None:
         sys.exit(130)
 
 
-# Longest look-back `cswap tokens --hours` accepts: the ledger keeps eight
-# days of history (tokens.RETENTION_S), so asking for more would only
-# return the same eight days.
+# Longest `cswap tokens --hours` look-back: the weekly window plus a day of slack.
 _TOKENS_MAX_HOURS = 192.0
 
 
 def _tokens_command(argv: list[str]) -> None:
-    """Handle `cswap tokens [--hours N] [--limit N] [--json]`.
+    """Handle `cswap tokens [--hours N] [--limit N] [--json]` and
+    `cswap tokens --graph [NUM|EMAIL|ALIAS ...] [--weeks N] [--tall | --quota | --json]`.
 
     Shows how many tokens Claude Code on this computer sent and received,
-    totalled per cswap account and listed per prompt. Counts are read from
-    Claude Code's local session logs (see tokens.py). Only numbers, model
-    names, times and project folder names are shown, never prompt or reply
-    text.
+    totalled per cswap account and listed per prompt, or with ``--graph``
+    per usage window over time, and with ``--quota`` per per-model weekly
+    limit (``_graph_command``). Counts are read from Claude Code's local
+    session logs (see tokens.py). Only numbers, model names, times and
+    project folder names are shown, never prompt or reply text.
     """
-    import time
-
-    from claude_swap import tokens
-
     parser = argparse.ArgumentParser(
         prog=f"{_prog_name()} tokens",
         description="Tokens sent and received per prompt, from this computer's Claude Code logs.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""\
+Examples:
+  cswap tokens --hours 48         the last two days, per prompt
+  cswap tokens --graph            each account's tokens per usage window
+  cswap tokens --graph 3 dev      accounts 3 and dev only
+  cswap tokens --graph --weeks 8  the last eight weeks
+  cswap tokens --graph 3 --tall   account 3, three rows per measure
+  cswap tokens --graph --quota    each per-model weekly limit in tokens""",
     )
+    # No default here, so that --hours or --limit given with --graph is refused.
     parser.add_argument(
-        "--hours", type=float, default=24.0,
+        "--hours", type=float,
         help=f"look back this many hours (default 24, max {_TOKENS_MAX_HOURS:g})",
     )
     parser.add_argument(
-        "--limit", type=int, default=25,
+        "--limit", type=int,
         help="how many recent prompts to list (default 25; 0 shows totals only)",
     )
     parser.add_argument("--json", action="store_true", help="machine-readable output")
+    parser.add_argument(
+        "--graph", nargs="*", action="extend", metavar="NUM|EMAIL|ALIAS",
+        help="instead, draw each account's tokens per usage window (all accounts, or those named)",
+    )
+    parser.add_argument("--weeks", type=int, metavar="N", help="with --graph: only the last N weeks")
+    parser.add_argument(
+        "--tall", action="store_true",
+        help="with --graph and one account: three rows per measure, a scale and dates",
+    )
+    parser.add_argument(
+        "--quota", action="store_true",
+        help="with --graph: each per-model weekly limit in this computer's tokens, from the recorded usage readings",
+    )
     args = parser.parse_args(argv)
+    if args.graph is not None:
+        _graph_command(parser, args)
+        return
+    if args.weeks is not None:
+        parser.error("--weeks can only be used with --graph")
+    if args.tall:
+        parser.error("--tall can only be used with --graph")
+    if args.quota:
+        parser.error("--quota can only be used with --graph")
 
-    # Clamp rather than reject: a too-large window just means "everything".
-    hours = min(max(args.hours, 0.1), _TOKENS_MAX_HOURS)
+    # Clamp rather than reject: the report states the hours it covers.
+    hours = min(max(args.hours if args.hours is not None else 24.0, 0.1), _TOKENS_MAX_HOURS)
+    limit = args.limit if args.limit is not None else 25
     since = time.time() - hours * 3600
 
-    switcher = ClaudeAccountSwitcher()
-    ledger = tokens.ledger_for(switcher.backup_dir)
-    ledger.refresh(force=True)  # a one-off command: always read the latest
-    current = switcher.current_account_number()
-    logins = _stored_logins(switcher)
-
-    prompts = ledger.prompts(since, current, logins)
-    totals = ledger.totals(since, current, logins)
+    switcher = ClaudeAccountSwitcher(token_budget_from=time.monotonic())
+    # A one-off command reads the latest lines, within the same budget as
+    # `cswap list` (tokens.SCAN_BUDGET_S from the command's start).
+    totals, prompts, coverage, failed = switcher.token_report(since)
     # `prompts[-0:]` would be the whole list, so 0 must be handled explicitly.
-    listed = prompts[-args.limit:] if args.limit > 0 else []
+    listed = prompts[-limit:] if limit > 0 else []
 
     if args.json:
-        print(json.dumps(_tokens_json(hours, totals, listed), indent=2))
+        print(json.dumps(_tokens_json(hours, totals, listed, coverage, failed), indent=2))
     else:
-        _print_tokens_report(hours, totals, listed)
+        _print_tokens_report(hours, totals, listed, coverage, failed)
 
 
-def _stored_logins(switcher: ClaudeAccountSwitcher) -> dict[tuple[str, str], str]:
-    """``(accountUuid, organizationUuid)`` -> slot for every stored account.
+def _graph_command(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
+    """Draw `cswap tokens --graph`: each named account's tokens per usage
+    window over time (``switcher.token_graph``, ``graph_view``), as wide as
+    ``COLUMNS``, else the terminal, else 100 columns, piped output too, with
+    ``--tall`` one account three lines a measure, or with ``--quota`` each
+    per-model weekly limit in this computer's tokens
+    (``switcher.token_quota``, ``graph_quota``); or with ``--json`` print
+    every window (``json_output.token_graph_to_json``)."""
+    for flag, value in (("--hours", args.hours), ("--limit", args.limit)):
+        if value is not None:
+            parser.error(f"{flag} cannot be combined with --graph")
+    if args.weeks is not None and args.weeks < 1:
+        parser.error("--weeks must be a positive number of weeks")
+    if args.tall and args.quota:
+        parser.error("--tall cannot be combined with --quota")
+    if args.tall and args.json:
+        parser.error("--tall cannot be combined with --json")
+    if args.quota and args.json:
+        parser.error("--quota cannot be combined with --json")
+    from claude_swap import token_series
 
-    Lets the token ledger credit a `cswap run` session to the account it ran
-    as (tokens.Ledger._own_login_sessions). Accounts stored without an
-    account id are left out; their sessions are credited by the switch log.
-    """
-    data = switcher._get_sequence_data() or {}
-    logins: dict[tuple[str, str], str] = {}
-    for slot, record in (data.get("accounts") or {}).items():
-        if not isinstance(record, dict):
-            continue
-        account_uuid = record.get("uuid") or ""
-        if account_uuid:
-            logins[(account_uuid, record.get("organizationUuid") or "")] = str(slot)
-    return logins
+    # Clamp rather than reject, as --hours: no row reaches back further.
+    weeks = min(args.weeks, token_series.MAX_WEEKS) if args.weeks is not None else None
+    try:
+        switcher = ClaudeAccountSwitcher(token_budget_from=time.monotonic())
+        # Counted as resolved, so an account named twice, or the only one, passes.
+        if args.tall and len(switcher.graph_slots(args.graph)) > 1:
+            parser.error("--tall draws one account: name it after --graph")
+        graph = switcher.token_quota(args.graph, weeks) if args.quota else switcher.token_graph(args.graph, weeks)
+        if args.json:
+            print(json.dumps(token_graph_to_json(graph), indent=2))
+        elif graph is None:
+            print(dimmed("No accounts are managed yet."))
+        elif graph.failed:
+            print(dimmed("Token counts failed: an error stopped them this run (see claude-swap.log)."))
+        elif graph.coverage is None:
+            print(dimmed("No Claude Code logs on this computer to count."))
+        else:
+            from claude_swap import graph_view, list_view
+
+            columns = shutil.get_terminal_size((100, 24)).columns
+            draw = graph_view.tall if args.tall else graph_view.compact
+            if args.quota:
+                from claude_swap import graph_quota
+
+                draw = graph_quota.draw
+            for line in draw(graph, columns, list_view.palette()):
+                print(list_view.to_ansi(line))
+    except ClaudeSwitchError as e:
+        # Under --json, stdout stays one JSON document: the error envelope.
+        if args.json:
+            print(json.dumps(error_envelope(e), indent=2))
+        else:
+            error(f"Error: {e}")
+        sys.exit(1)
+    except KeyboardInterrupt:
+        print(f"\n{dimmed('Operation cancelled')}", file=sys.stderr if args.json else sys.stdout)
+        sys.exit(130)
 
 
-def _tokens_json(hours: float, totals: dict, prompts: list) -> dict:
+def _tokens_json(
+    hours: float, totals: dict, prompts: list, coverage=None, failed: bool = False
+) -> dict:
     """The `cswap tokens --json` document. Field names are a contract: add, never rename."""
-    return {
+    out = {
         "schemaVersion": 1,
         "hours": hours,
         # The token counts are read from the transcripts. Which account each
@@ -639,23 +723,40 @@ def _tokens_json(hours: float, totals: dict, prompts: list) -> dict:
             for p in prompts
         ],
     }
+    # Absent when Claude Code has no transcripts here and none were ever
+    # read; null fields and "failed" when the read failed, as in list and
+    # status.
+    if coverage is not None or failed:
+        out["tokenScan"] = token_scan_to_json(coverage, failed=failed)
+    return out
 
 
-def _print_tokens_report(hours: float, totals: dict, prompts: list) -> None:
+def _print_tokens_report(
+    hours: float, totals: dict, prompts: list, coverage=None, failed: bool = False
+) -> None:
     """Print `cswap tokens` as two tables: totals per account, then recent prompts."""
     import time
 
-    from claude_swap.tokens import UNCERTAIN_AFTER_SWITCH_S, human, short_model
+    from claude_swap.tokens import ESTIMATE_NOTE, UNCERTAIN_AFTER_SWITCH_S, human, short_model
 
     print(
         f"Tokens from this computer's Claude Code logs, last {hours:g}h "
         "(sent = input + cache read + cache write; received = output)"
     )
 
-    print(dimmed(
-        "Per-account figures are an estimate: each request is credited from cswap's "
-        "switch log, and the server's usage reading wins where they disagree."
-    ))
+    # What qualifies every figure below goes first.
+    print(dimmed(ESTIMATE_NOTE))
+    if failed:
+        print(dimmed("Token counts failed: an error stopped them this run (see claude-swap.log)."))
+    elif coverage is not None and not coverage.complete:
+        back_to = (
+            oauth.login_expiry_clock(coverage.pending_until)
+            if coverage.pending_until is not None else "the start"
+        )
+        print(dimmed(
+            f"Still reading this computer's Claude Code logs (complete back to {back_to}); "
+            "later runs add the rest."
+        ))
 
     # Totals per account. "cache hit" is the share of sent tokens served from
     # the prompt cache: high is cheap, and a drop after a switch is the cost
@@ -2111,6 +2212,7 @@ Commands:
   %(prog)s config [set KEY VALUE]     show or change settings (settings.json)
   %(prog)s unclaimed [--purge ID]     list or drop stashed credential entries
   %(prog)s tokens [--hours N]         tokens sent/received per prompt (this computer)
+  %(prog)s tokens --graph [num ...]   each account's tokens per usage window (this computer)
   %(prog)s export <path>              export accounts
   %(prog)s import <path>              import accounts
   %(prog)s import-usage <path>        adopt usage another machine read (list --json)
@@ -2567,7 +2669,9 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
     payload: dict | None = None
     try:
         switcher = ClaudeAccountSwitcher(
-            debug=args.debug, interactive=_person_at_terminal(args)
+            debug=args.debug,
+            interactive=_person_at_terminal(args),
+            token_budget_from=_token_budget_origin(args),
         )
 
         # Check for root (unless in container) - POSIX only

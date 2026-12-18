@@ -1,0 +1,5 @@
+Tokens from this computer's Claude Code logs, last 24h (sent = input + cache read + cache write; received = output)|
+Per-account figures are an estimate: each request is credited from cswap's switch log, and the server's usage reading wins where they disagree.|
+Token counts failed: an error stopped them this run (see claude-swap.log).|
+  account       sent  received  prompts  calls cache hit|
+Only this computer is visible; claude.ai or other machines on the same accounts are not.|

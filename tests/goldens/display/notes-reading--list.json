@@ -1,0 +1,132 @@
+{
+  "keys": [
+    "schemaVersion",
+    "activeAccountNumber",
+    "accounts",
+    "tokenScan",
+    "accountsEstimated",
+    "lockstepUsageWarnings"
+  ],
+  "tokenScan": {
+    "scannedAt": "2026-12-10T08:40:00Z",
+    "complete": false,
+    "pendingUntil": "2026-12-08T08:40:02Z",
+    "historyFrom": "2026-11-20T08:00:00Z"
+  },
+  "rows": [
+    {
+      "number": 1,
+      "tokens": {
+        "anchor": "subscription",
+        "period": {
+          "start": "2026-12-03T06:00:00Z",
+          "sent": 2830003600,
+          "received": 9640000,
+          "complete": false
+        },
+        "previousPeriod": {
+          "start": "2026-11-03T06:00:00Z",
+          "end": "2026-12-03T06:00:00Z",
+          "sent": 0,
+          "received": 0,
+          "complete": false
+        },
+        "fiveHour": {
+          "start": "2026-12-10T07:00:00Z",
+          "sent": 120002000,
+          "received": 640000,
+          "complete": true
+        },
+        "sevenDay": {
+          "start": "2026-12-08T20:40:00Z",
+          "sent": 430002500,
+          "received": 1840000,
+          "complete": true
+        },
+        "scoped": [
+          {
+            "name": "Fable",
+            "start": "2026-12-08T20:40:00Z",
+            "sent": 310000500,
+            "received": 1200000,
+            "complete": true
+          }
+        ]
+      }
+    },
+    {
+      "number": 2,
+      "tokens": {
+        "anchor": "subscription",
+        "period": {
+          "start": "2026-11-14T07:00:00Z",
+          "sent": 1070002000,
+          "received": 4000000,
+          "complete": false
+        },
+        "previousPeriod": {
+          "start": "2026-10-14T07:00:00Z",
+          "end": "2026-11-14T07:00:00Z",
+          "sent": 0,
+          "received": 0,
+          "complete": false
+        },
+        "sevenDay": {
+          "start": "2026-12-05T08:40:00Z",
+          "sent": 1070002000,
+          "received": 4000000,
+          "complete": false
+        },
+        "scoped": [
+          {
+            "name": "Fable",
+            "start": "2026-12-05T08:40:00Z",
+            "sent": 250001000,
+            "received": 1000000,
+            "complete": false
+          }
+        ]
+      }
+    },
+    {
+      "number": 3,
+      "tokens": {
+        "anchor": "calendar",
+        "period": {
+          "start": "2026-11-30T23:00:00Z",
+          "sent": 5000400,
+          "received": 20000,
+          "complete": false
+        },
+        "previousPeriod": {
+          "start": "2026-10-31T23:00:00Z",
+          "end": "2026-11-30T23:00:00Z",
+          "sent": 0,
+          "received": 0,
+          "complete": false
+        },
+        "fiveHour": {
+          "start": "2026-12-10T07:00:00Z",
+          "sent": 0,
+          "received": 0,
+          "complete": true
+        },
+        "sevenDay": {
+          "start": "2026-12-08T20:40:00Z",
+          "sent": 0,
+          "received": 0,
+          "complete": true
+        },
+        "scoped": [
+          {
+            "name": "Fable",
+            "start": "2026-12-08T20:40:00Z",
+            "sent": 0,
+            "received": 0,
+            "complete": true
+          }
+        ]
+      }
+    }
+  ]
+}

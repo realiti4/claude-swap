@@ -1,0 +1,124 @@
+{
+  "schemaVersion": 1,
+  "hours": 192.0,
+  "accountsEstimated": true,
+  "totals": {
+    "1": {
+      "sent": 1500000,
+      "received": 15000,
+      "calls": 5,
+      "prompts": 5,
+      "cacheRead": 0,
+      "uncertainCalls": 0,
+      "uncertainSent": 0
+    }
+  },
+  "prompts": [
+    {
+      "ts": "2026-12-02T08:40:00Z",
+      "account": "1",
+      "accounts": {
+        "1": {
+          "calls": 1,
+          "sent": 500000,
+          "received": 5000
+        }
+      },
+      "project": "work",
+      "calls": 1,
+      "sent": 500000,
+      "received": 5000,
+      "cacheRead": 0,
+      "peakContext": 500000,
+      "models": {
+        "claude-opus-5-5": 1
+      }
+    },
+    {
+      "ts": "2026-12-02T08:41:00Z",
+      "account": "1",
+      "accounts": {
+        "1": {
+          "calls": 1,
+          "sent": 400000,
+          "received": 4000
+        }
+      },
+      "project": "work",
+      "calls": 1,
+      "sent": 400000,
+      "received": 4000,
+      "cacheRead": 0,
+      "peakContext": 400000,
+      "models": {
+        "claude-opus-5-5": 1
+      }
+    },
+    {
+      "ts": "2026-12-09T08:39:00Z",
+      "account": "1",
+      "accounts": {
+        "1": {
+          "calls": 1,
+          "sent": 300000,
+          "received": 3000
+        }
+      },
+      "project": "work",
+      "calls": 1,
+      "sent": 300000,
+      "received": 3000,
+      "cacheRead": 0,
+      "peakContext": 300000,
+      "models": {
+        "claude-opus-5-5": 1
+      }
+    },
+    {
+      "ts": "2026-12-09T08:40:00Z",
+      "account": "1",
+      "accounts": {
+        "1": {
+          "calls": 1,
+          "sent": 200000,
+          "received": 2000
+        }
+      },
+      "project": "work",
+      "calls": 1,
+      "sent": 200000,
+      "received": 2000,
+      "cacheRead": 0,
+      "peakContext": 200000,
+      "models": {
+        "claude-opus-5-5": 1
+      }
+    },
+    {
+      "ts": "2026-12-09T08:41:00Z",
+      "account": "1",
+      "accounts": {
+        "1": {
+          "calls": 1,
+          "sent": 100000,
+          "received": 1000
+        }
+      },
+      "project": "work",
+      "calls": 1,
+      "sent": 100000,
+      "received": 1000,
+      "cacheRead": 0,
+      "peakContext": 100000,
+      "models": {
+        "claude-opus-5-5": 1
+      }
+    }
+  ],
+  "tokenScan": {
+    "scannedAt": "2026-12-10T08:40:00Z",
+    "complete": true,
+    "pendingUntil": null,
+    "historyFrom": "2026-11-10T08:00:00Z"
+  }
+}

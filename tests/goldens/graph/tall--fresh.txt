@@ -1,0 +1,28 @@
+Tokens this computer sent per window (input + cache): the use, not the limit|
+  1  max@example.com  · Max 5x|
+     billing        ┤│   now ≥8.4M|
+                    ┤│|
+                  0 ┤│░|
+                     │Dec 3|
+     7d             ┤│   now ≥8.4M  62%|
+                    ┤│|
+                  0 ┤│░|
+                     │Dec 8|
+     Fable          ┤│   now ≥8.4M 100%|
+                    ┤│|
+                  0 ┤│░|
+                     │Dec 8|
+     Opus 4.8       ┤│   now ≥0  41%|
+                    ┤│|
+                  0 ┤│░|
+                     │Dec 8|
+     5h             ┤│   now ≥8.4M  34%|
+                    ┤│|
+                  0 ┤│░|
+                     │08:00|
+│ now: right of it the window still running. Columns: billing periods; weeks (7d|
+and scoped windows share them); the 5h row shows only the window still running.|
+Each measure is scaled to the peak on its axis.|
+░ began before the history (Dec 10).|
+Per-account figures are an estimate: each request is credited from cswap's|
+switch log, and the server's usage reading wins where they disagree.|

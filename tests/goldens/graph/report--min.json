@@ -1,0 +1,13 @@
+{
+  "schemaVersion": 1,
+  "hours": 0.1,
+  "accountsEstimated": true,
+  "totals": {},
+  "prompts": [],
+  "tokenScan": {
+    "scannedAt": "2026-12-10T08:40:00Z",
+    "complete": true,
+    "pendingUntil": null,
+    "historyFrom": "2026-11-20T08:00:00Z"
+  }
+}

@@ -1,0 +1,17 @@
+Accounts:|
+  1: max@example.com (active) · Max 5x · ↑5.2G ↓17.9M since Dec 3|
+     ├ 5h:        34%   ↑ 128.4M ↓ 692.0k   resets 13:00         in 3h 20m|
+     ├ 7d:        62%   ↑   2.8G ↓  10.1M   resets Dec 15 21:40  in 5d 12h  (ahead of pace)|
+     ├ Fable:    100%   ↑ 318.4M ↓   1.3M   resets Dec 15 21:40  in 5d 12h  (!)|
+     ├ Opus 4.8:  41%   ↑  45.0M ↓ 210.0k   resets Dec 15 21:40  in 5d 12h  (ahead of pace)|
+     └ login:                              expires Dec 12 09:40  in 2d 0h|
+|
+  3: acme (dev@example.com) · Team · ↑0 ↓0 since Dec 9|
+     ├ 5h:     12%   ↑      0 ↓      0   resets 13:50         in 4h 10m|
+     └ Fable:  55%   ↑ 300.0M ↓   2.0M   resets Dec 12 09:40  in 2d 0h|
+|
+  8: lapsed@example.com · Free · ↑2.0M ↓8.1k since Dec 9|
+     ├ 5h:   0%   ↑      0 ↓      0|
+     └ 7d:   3%   ↑   2.0M ↓   8.1k   resets Dec 16 09:40  in 6d 0h|
+|
+A previous period less than 90 % covered is hidden; the logs here start Nov 20.|

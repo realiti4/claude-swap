@@ -1,0 +1,29 @@
+Tokens this computer sent per window (input + cache): the use, not the limit|
+\x1b[2m  1  \x1b[0m\x1b[1mmax@example.com\x1b[0m\x1b[39m  · \x1b[0m\x1b[35mMax 5x\x1b[0m|
+     \x1b[39mbilling \x1b[0m \x1b[2m 5.2G ┤\x1b[0m       \x1b[2m│\x1b[0m\x1b[39m█\x1b[0m  \x1b[2mnow\x1b[0m 5.2G|
+              \x1b[2m      ┤\x1b[0m       \x1b[2m│\x1b[0m\x1b[39m█\x1b[0m|
+              \x1b[2m    0 ┤\x1b[0m\x1b[2m░\x1b[0m      \x1b[2m│\x1b[0m\x1b[39m█\x1b[0m|
+                     \x1b[2mNov 3  │Dec 3\x1b[0m|
+     \x1b[39m7d      \x1b[0m \x1b[2m 2.8G ┤\x1b[0m     \x1b[39m▅\x1b[0m \x1b[2m│\x1b[0m\x1b[39m█\x1b[0m  \x1b[2mnow\x1b[0m 2.8G\x1b[32m  62%\x1b[0m|
+              \x1b[2m      ┤\x1b[0m     \x1b[39m█\x1b[0m \x1b[2m│\x1b[0m\x1b[39m█\x1b[0m  \x1b[2mlast\x1b[0m 2.4G|
+              \x1b[2m    0 ┤\x1b[0m \x1b[2m░\x1b[0m \x1b[39m_\x1b[0m \x1b[39m█\x1b[0m \x1b[2m│\x1b[0m\x1b[39m█\x1b[0m|
+                     \x1b[2m       │Dec 8\x1b[0m|
+     \x1b[39mFable   \x1b[0m \x1b[2m 318M ┤\x1b[0m       \x1b[2m│\x1b[0m\x1b[39m█\x1b[0m  \x1b[2mnow\x1b[0m 318M\x1b[31m 100%\x1b[0m|
+              \x1b[2m      ┤\x1b[0m       \x1b[2m│\x1b[0m\x1b[39m█\x1b[0m  \x1b[2mlast\x1b[0m 0|
+              \x1b[2m    0 ┤\x1b[0m \x1b[2m░\x1b[0m \x1b[39m_\x1b[0m \x1b[39m_\x1b[0m \x1b[2m│\x1b[0m\x1b[39m█\x1b[0m|
+                     \x1b[2m       │Dec 8\x1b[0m|
+     \x1b[39mOpus 4.8\x1b[0m \x1b[2m  45M ┤\x1b[0m       \x1b[2m│\x1b[0m\x1b[39m█\x1b[0m  \x1b[2mnow\x1b[0m 45M\x1b[32m  41%\x1b[0m|
+              \x1b[2m      ┤\x1b[0m       \x1b[2m│\x1b[0m\x1b[39m█\x1b[0m  \x1b[2mlast\x1b[0m 0|
+              \x1b[2m    0 ┤\x1b[0m \x1b[2m░\x1b[0m \x1b[39m_\x1b[0m \x1b[39m_\x1b[0m \x1b[2m│\x1b[0m\x1b[39m█\x1b[0m|
+                     \x1b[2m       │Dec 8\x1b[0m|
+     \x1b[39m5h      \x1b[0m \x1b[2m 128M ┤\x1b[0m       \x1b[2m│\x1b[0m\x1b[39m█\x1b[0m  \x1b[2mnow\x1b[0m 128M\x1b[32m  34%\x1b[0m|
+              \x1b[2m      ┤\x1b[0m       \x1b[2m│\x1b[0m\x1b[39m█\x1b[0m|
+              \x1b[2m    0 ┤\x1b[0m   \x1b[2m░\x1b[0m \x1b[2m░\x1b[0m \x1b[2m│\x1b[0m\x1b[39m█\x1b[0m|
+                     \x1b[2m       │08:00\x1b[0m|
+\x1b[2m│ now: right of it the window still running. Columns: billing periods; weeks (7d\x1b[0m|
+\x1b[2mand scoped windows share them); 5h windows.\x1b[0m|
+\x1b[2mEach measure is scaled to the peak on its axis. _ nothing sent.\x1b[0m|
+\x1b[2m░ began before the history (Nov 20), or rebuilt from requests, not confirmed by\x1b[0m|
+\x1b[2mthe recorded readings.\x1b[0m|
+\x1b[2mPer-account figures are an estimate: each request is credited from cswap's\x1b[0m|
+\x1b[2mswitch log, and the server's usage reading wins where they disagree.\x1b[0m|

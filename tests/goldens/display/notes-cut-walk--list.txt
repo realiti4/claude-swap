@@ -1,0 +1,23 @@
+Accounts:|
+  1: max@example.com (active) · Max 5x · ↑≥2.8G ↓≥9.6M since Dec 3|
+     ├ 5h:     34%   ↑≥120.0M ↓≥640.0k   resets 13:00         in 3h 20m|
+     ├ 7d:     62%   ↑≥430.0M ↓≥  1.8M   resets Dec 15 21:40  in 5d 12h  (ahead of pace)|
+     └ Fable: 100%   ↑≥310.0M ↓≥  1.2M   resets Dec 15 21:40  in 5d 12h  (!)|
+|
+  2: ultra@example.com · Ultra · ↑≥1.1G ↓≥4.0M since Nov 14|
+     ├ 7d:     60%   ↑≥  1.1G ↓≥  4.0M   resets Dec 12 09:40  in 2d 0h|
+     └ Fable:  99%   ↑≥250.0M ↓≥  1.0M   resets Dec 12 09:40  in 2d 0h  (ahead of pace)|
+|
+  3: team@acme.example · Team · ↑≥5.0M ↓≥20.0k since Dec 1|
+     ├ 5h:     34%   ↑≥     0 ↓≥     0   resets 13:00         in 3h 20m|
+     ├ 7d:     62%   ↑≥     0 ↓≥     0   resets Dec 15 21:40  in 5d 12h  (ahead of pace)|
+     └ Fable: 100%   ↑≥     0 ↓≥     0   resets Dec 15 21:40  in 5d 12h  (!)|
+|
+≥ still reading this computer's Claude Code logs (complete back to 09:40); later runs add the rest|
+≥ Claude Code's logs on this computer start Nov 20 09:00|
+A previous period less than 90 % covered is hidden; the logs here start Nov 20.|
+|
+Account-1 and Account-3 report identical usage and matching reset times — they may be the same account (issue #117). If it persists, sign the missing account in again: cswap login N|
+|
+Running instances:|
+  ● CLI   /home/u/work  (1 session)|

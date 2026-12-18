@@ -1,0 +1,65 @@
+Switched to Account-2 (dev@example.com)|
+Accounts:|
+  1: max@example.com · Max 5x · ↑5.2G ↓17.9M since Dec 3|
+     ├ 5h:        34%   ↑ 128.4M ↓ 692.0k   resets 13:00         in 3h 20m|
+     ├ 7d:        62%   ↑   2.8G ↓  10.1M   resets Dec 15 21:40  in 5d 12h  (ahead of pace)|
+     ├ Fable:    100%   ↑ 318.4M ↓   1.3M   resets Dec 15 21:40  in 5d 12h  (!)|
+     ├ Opus 4.8:  41%   ↑  45.0M ↓ 210.0k   resets Dec 15 21:40  in 5d 12h  (ahead of pace)|
+     └ login:                              expires Dec 12 09:40  in 2d 0h|
+|
+  2: dev@example.com [personal] (active) · Pro · ↑1.4M ↓3.4k since Dec 8|
+     ├ $$:  15%                       resets Jan 1 01:00   $1.50 / $10.00|
+     ├ 5h:   8%   ↑   1.4M ↓   3.4k   resets 11:30         in 1h 50m|
+     └ 7d:  21%   ↑  32.4M ↓ 123.4k   resets Dec 13 09:40  in 3d 0h|
+|
+  3: acme (dev@example.com) [Acme Corp] · Team · ↑1.6G ↓5.1M since Dec 1|
+     ├ 5h:     12%   ↑      0 ↓      0   resets 13:50         in 4h 10m|
+     └ Fable:  55%   ↑ 300.0M ↓   2.0M   resets Dec 12 09:40  in 2d 0h|
+|
+  4: ops@globex.example · Enterprise · ↑41.0M ↓225.0k since Dec 6|
+     ├ 5h:       ?   ↑   3.0M ↓  11.0k   resets 11:40         in 2h 0m|
+     ├ 7d:     18%   ↑  41.0M ↓ 225.0k   resets Dec 16 09:40  in 6d 0h|
+     └ Fable:   9%   ↑  12.0M ↓  64.0k   resets Dec 16 09:40  in 6d 0h · 4m ago|
+|
+  5: ultra@example.com · Ultra · ↑≥1.7G ↓≥5.9M since Nov 14|
+     ├ 7d:     60%   ↑   1.1G ↓   4.0M   resets Dec 12 09:40  in 2d 0h|
+     └ Fable:  99%   ↑ 250.0M ↓   1.0M   resets Dec 12 09:40  in 2d 0h  (ahead of pace)|
+|
+  6: api-key-6@token.local · ↑45.0k ↓1.2k since Dec 1|
+     API key (no quota)|
+|
+  7: old-max@example.com (disabled) · Max 20x · ↑900.2k ↓7.0k since Dec 1|
+     ├ 5h:  20%   ↑ 900.2k ↓   7.0k   resets 10:10         in 30m|
+     └ 7d:    ?                       reset  08:40|
+|
+  8: lapsed@example.com · Free · ↑2.0M ↓8.1k since Dec 1|
+     ├ 5h:   0%   ↑      0 ↓      0|
+     └ 7d:   3%   ↑   2.0M ↓   8.1k   resets Dec 16 09:40  in 6d 0h|
+|
+  9: relogin@example.com · Max 5x · ↑88.0M ↓410.0k since Nov 22|
+     re-login needed — refresh token dead; run: cswap login 9|
+     └ last seen 41% used · 3h ago|
+|
+  10: busy@example.com · Max 5x · ↑72.0M ↓330.0k since Dec 1|
+     usage unavailable (http-429)|
+     └ login:       expires Dec 13 09:40  in 3d 0h|
+|
+  11: expired@example.com · ↑0 ↓0 since Dec 1|
+     token expired — refresh deferred this pass; retries automatically|
+     ├ last seen 41% used · 20m ago|
+     └ login:       expired 08:40         re-login needed|
+|
+  12: idle@example.com · Max 5x · ↑4.0M ↓45.2k since Dec 6|
+     last read 6h ago|
+     ├ 5h:   0%|
+     └ 7d:   5%   ↑   4.0M ↓  45.2k   resets Dec 13 09:40  in 3d 0h|
+|
+  13: setup-token-13@token.local · ↑812 ↓96 since Dec 1|
+     ├ 7d:    100%   ↑    812 ↓     96   resets Dec 11 09:40  in 1d 0h|
+     └ probe: rejected   until 10:40         in 1h 0m|
+|
+≥ Claude Code's logs on this computer start Nov 20 09:00|
+A previous period less than 90 % covered is hidden; the logs here start Nov 20.|
+|
+New account is active on your next message — no restart needed.|
+|

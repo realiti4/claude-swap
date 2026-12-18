@@ -1,0 +1,14 @@
+{
+  "schemaVersion": 1,
+  "hours": 24.0,
+  "accountsEstimated": true,
+  "totals": {},
+  "prompts": [],
+  "tokenScan": {
+    "scannedAt": null,
+    "complete": false,
+    "pendingUntil": null,
+    "historyFrom": null,
+    "failed": true
+  }
+}

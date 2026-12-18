@@ -1,0 +1,7 @@
+Accounts:|
+  1  max@example.com  [ACTIVE]  · Max 5x  · ↑1000.0G ↓1.0M since Dec 3|
+     ├ 5h:    ━━━━━━━━━━─────────────────┃──  34%   ↑   1.0G ↓   1.0M   resets 12:40         in 3h 0m|
+     ├ 7d:    ━━━━━━─────────────────────┃──  20%   ↑   2.0G ↓   1.0M   resets Dec 16 09:40  in 6d 0h|
+     └ Fable: ━━━────────────────────────┃──  10%   ↑ 999.9M ↓    999   resets Dec 16 09:40  in 6d 0h|
+|
+A previous period less than 90 % covered is hidden; the logs here start Nov 10.|

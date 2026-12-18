@@ -1,0 +1,6 @@
+Status: Account-1 (max@example.com) · ↑1.1G ↓5.0M since Dec 6|
+  previous: ↑≥2.3G ↓≥17.0M|
+  Total managed accounts: 7|
+  ├ 5h:  34%   ↑      0 ↓      0   resets 13:00         in 3h 20m|
+  └ 7d:  10%   ↑      0 ↓      0   resets Dec 16 09:40  in 6d 0h|
+  ≥ Claude Code's logs on this computer start Nov 8 09:00|

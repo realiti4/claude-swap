@@ -1,0 +1,30 @@
+{
+  "keys": [
+    "schemaVersion",
+    "activeAccountNumber",
+    "accounts",
+    "tokenScan",
+    "lockstepUsageWarnings"
+  ],
+  "tokenScan": {
+    "scannedAt": null,
+    "complete": false,
+    "pendingUntil": null,
+    "historyFrom": null,
+    "failed": true
+  },
+  "rows": [
+    {
+      "number": 1,
+      "tokens": "(absent)"
+    },
+    {
+      "number": 2,
+      "tokens": "(absent)"
+    },
+    {
+      "number": 3,
+      "tokens": "(absent)"
+    }
+  ]
+}

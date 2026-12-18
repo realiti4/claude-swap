@@ -1,0 +1,14 @@
+{
+  "schemaVersion": 1,
+  "graph": {
+    "accounts": []
+  },
+  "tokenScan": {
+    "scannedAt": null,
+    "complete": false,
+    "pendingUntil": null,
+    "historyFrom": null,
+    "modelsFrom": null,
+    "failed": true
+  }
+}

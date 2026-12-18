@@ -1,0 +1,129 @@
+{
+  "keys": [
+    "schemaVersion",
+    "activeAccountNumber",
+    "accounts",
+    "tokenScan",
+    "accountsEstimated"
+  ],
+  "tokenScan": {
+    "scannedAt": "2026-12-10T08:40:00Z",
+    "complete": true,
+    "pendingUntil": null,
+    "historyFrom": "2026-11-20T08:00:00Z"
+  },
+  "rows": [
+    {
+      "number": 1,
+      "tokens": {
+        "anchor": "subscription",
+        "period": {
+          "start": "2026-12-03T06:00:00Z",
+          "sent": 5183446300,
+          "received": 17902000,
+          "complete": true
+        },
+        "previousPeriod": {
+          "start": "2026-11-03T06:00:00Z",
+          "end": "2026-12-03T06:00:00Z",
+          "sent": 0,
+          "received": 0,
+          "complete": false
+        },
+        "fiveHour": {
+          "start": "2026-12-10T07:00:00Z",
+          "sent": 128402600,
+          "received": 692000,
+          "complete": true
+        },
+        "sevenDay": {
+          "start": "2026-12-08T20:40:00Z",
+          "sent": 2783445200,
+          "received": 10102000,
+          "complete": true
+        },
+        "scoped": [
+          {
+            "name": "Fable",
+            "start": "2026-12-08T20:40:00Z",
+            "sent": 318401100,
+            "received": 1252000,
+            "complete": true
+          },
+          {
+            "name": "Opus 4.8",
+            "start": "2026-12-08T20:40:00Z",
+            "sent": 45000900,
+            "received": 210000,
+            "complete": true
+          }
+        ]
+      }
+    },
+    {
+      "number": 3,
+      "tokens": {
+        "anchor": "setting",
+        "period": {
+          "start": "2026-12-08T23:00:00Z",
+          "sent": 0,
+          "received": 0,
+          "complete": true
+        },
+        "previousPeriod": {
+          "start": "2026-11-08T23:00:00Z",
+          "end": "2026-12-08T23:00:00Z",
+          "sent": 1555001900,
+          "received": 5120000,
+          "complete": false
+        },
+        "fiveHour": {
+          "start": "2026-12-10T07:50:00Z",
+          "sent": 0,
+          "received": 0,
+          "complete": true
+        },
+        "scoped": [
+          {
+            "name": "Fable",
+            "start": "2026-12-05T08:40:00Z",
+            "sent": 300000800,
+            "received": 2000000,
+            "complete": true
+          }
+        ]
+      }
+    },
+    {
+      "number": 8,
+      "tokens": {
+        "anchor": "setting",
+        "period": {
+          "start": "2026-12-08T23:00:00Z",
+          "sent": 2000300,
+          "received": 8100,
+          "complete": true
+        },
+        "previousPeriod": {
+          "start": "2026-11-08T23:00:00Z",
+          "end": "2026-12-08T23:00:00Z",
+          "sent": 0,
+          "received": 0,
+          "complete": false
+        },
+        "fiveHour": {
+          "start": "2026-12-10T08:38:00Z",
+          "sent": 0,
+          "received": 0,
+          "complete": true
+        },
+        "sevenDay": {
+          "start": "2026-12-09T08:40:00Z",
+          "sent": 2000300,
+          "received": 8100,
+          "complete": true
+        }
+      }
+    }
+  ]
+}

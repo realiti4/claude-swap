@@ -1,0 +1,58 @@
+Accounts:|
+  1: max@example.com (active) · Max 5x|
+     ├ 5h:        34%   resets 13:00         in 3h 20m|
+     ├ 7d:        62%   resets Dec 15 21:40  in 5d 12h  (ahead of pace)|
+     ├ Fable:    100%   resets Dec 15 21:40  in 5d 12h  (!)|
+     ├ Opus 4.8:  41%   resets Dec 15 21:40  in 5d 12h  (ahead of pace)|
+     └ login:          expires Dec 12 09:40  in 2d 0h|
+|
+  2: dev@example.com [personal] · Pro|
+     ├ $$:  15%   resets Jan 1 01:00   $1.50 / $10.00|
+     ├ 5h:   8%   resets 11:30         in 1h 50m|
+     └ 7d:  21%   resets Dec 13 09:40  in 3d 0h|
+|
+  3: acme (dev@example.com) [Acme Corp] · Team|
+     ├ 5h:     12%   resets 13:50         in 4h 10m|
+     └ Fable:  55%   resets Dec 12 09:40  in 2d 0h|
+|
+  4: ops@globex.example · Enterprise|
+     ├ 5h:       ?   resets 11:40         in 2h 0m|
+     ├ 7d:     18%   resets Dec 16 09:40  in 6d 0h|
+     └ Fable:   9%   resets Dec 16 09:40  in 6d 0h · 4m ago|
+|
+  5: ultra@example.com · Ultra|
+     ├ 7d:     60%   resets Dec 12 09:40  in 2d 0h|
+     └ Fable:  99%   resets Dec 12 09:40  in 2d 0h  (ahead of pace)|
+|
+  6: api-key-6@token.local|
+     API key (no quota)|
+|
+  7: old-max@example.com (disabled) · Max 20x|
+     ├ 5h:  20%   resets 10:10         in 30m|
+     └ 7d:    ?   reset  08:40|
+|
+  8: lapsed@example.com · Free|
+     ├ 5h:   0%|
+     └ 7d:   3%   resets Dec 16 09:40  in 6d 0h|
+|
+  9: relogin@example.com · Max 5x|
+     re-login needed — refresh token dead; run: cswap login 9|
+     └ last seen 41% used · 3h ago|
+|
+  10: busy@example.com · Max 5x|
+     usage unavailable (http-429)|
+     └ login:       expires Dec 13 09:40  in 3d 0h|
+|
+  11: expired@example.com|
+     token expired — refresh deferred this pass; retries automatically|
+     ├ last seen 41% used · 20m ago|
+     └ login:       expired 08:40         re-login needed|
+|
+  12: idle@example.com · Max 5x|
+     last read 6h ago|
+     ├ 5h:   0%|
+     └ 7d:   5%   resets Dec 13 09:40  in 3d 0h|
+|
+  13: setup-token-13@token.local|
+     ├ 7d:    100%   resets Dec 11 09:40  in 1d 0h|
+     └ probe: rejected   until 10:40         in 1h 0m|

@@ -976,3 +976,60 @@ class TestSnapshotSourceRefresh:
         source.refresh_plans()
         source.refresh_plans()
         assert len(calls) == 2
+
+
+@pytest.mark.no_oauth_profile_fake
+class TestBillingAnchor:
+    """``subscriptionCreatedAt``: the anchor of the billing period behind the
+    token figures of ``cswap list``."""
+
+    def test_the_subscription_date_is_kept_from_the_profile(self):
+        payload = {
+            "organization": {
+                "rate_limit_tier": "default_claude_max_20x",
+                "subscription_created_at": "2026-03-14T07:30:00.000Z",
+            }
+        }
+        with patch("urllib.request.urlopen", return_value=_response(payload)):
+            plan = subscription.fetch_plan("tok").plan
+        assert plan["subscriptionCreatedAt"] == "2026-03-14T07:30:00.000Z"
+        assert json_output.subscription_plan_fields({"plan": plan, "fetchedAt": 1.0})[
+            "subscriptionCreatedAt"
+        ] == "2026-03-14T07:30:00.000Z"
+
+    def test_a_record_without_the_date_is_not_due_for_it(self):
+        # The field arrives with the record's normal refresh; forcing one for
+        # it would send a profile request per slot in one command.
+        record = {"plan": dict(ACTIVE_MAX), "fetchedAt": 1000.0}
+        assert subscription.is_due(record, 1000.0 + 60) is False
+        assert "subscriptionCreatedAt" not in json_output.subscription_plan_fields(record)
+
+    def test_parses_the_date_as_an_epoch(self):
+        plan = {**ACTIVE_MAX, "subscriptionCreatedAt": "2026-03-14T07:30:00Z"}
+        assert subscription.billing_anchor({"plan": plan, "fetchedAt": 1.0}) == 1773473400.0
+
+    @pytest.mark.skipif(not hasattr(time, "tzset"), reason="the time zone needs time.tzset")
+    def test_a_time_without_a_zone_is_utc(self):
+        # Pinned to a zone off UTC: on a UTC machine a local reading would pass too.
+        with pytest.MonkeyPatch.context() as zone:
+            zone.setenv("TZ", "CET-1CEST,M3.5.0,M10.5.0/3")
+            time.tzset()
+            try:
+                plan = {**ACTIVE_MAX, "subscriptionCreatedAt": "2026-03-14T07:30:00"}
+                assert subscription.billing_anchor({"plan": plan, "fetchedAt": 1.0}) == 1773473400.0
+            finally:
+                zone.undo()
+                time.tzset()
+
+    @pytest.mark.parametrize("value", [None, "", "not a date", 42])
+    def test_missing_or_unreadable_is_none(self, value):
+        plan = {**ACTIVE_MAX, "subscriptionCreatedAt": value}
+        assert subscription.billing_anchor({"plan": plan, "fetchedAt": 1.0}) is None
+
+    def test_a_lapsed_subscription_has_no_anchor(self):
+        plan = {**LAPSED, "subscriptionCreatedAt": "2026-03-14T07:30:00Z"}
+        assert subscription.billing_anchor({"plan": plan, "fetchedAt": 1.0}) is None
+
+    def test_an_invalid_record_has_no_anchor(self):
+        assert subscription.billing_anchor(None) is None
+        assert subscription.billing_anchor({"plan": {}}) is None
