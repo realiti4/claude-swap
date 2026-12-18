@@ -473,10 +473,10 @@ class TestDecisionTable:
         """Landing on a spent account is only ever justified by a SOONER
         return; without that it is a strictly worse place to be stuck.
 
-        NOT the control for the spent guard, though it was labelled one: on
+        NOT the control for the spent guard: on
         `at-limit` the ranking loop applies the same margin a few lines below,
-        so this case passes with the guard deleted outright, and passes on the
-        commit before the guard existed. What actually pins the guard is
+        so this case passes with the guard deleted
+        outright. What actually pins the guard is
         `test_a_disabled_active_keeps_the_recovery_margin`, on the one trigger
         that skips that second check.
         """
@@ -5516,7 +5516,7 @@ class TestAModelWindowIsNotABlackout:
         passes disagree: the active's ONLY knowable reset is Fable's scoped
         window, so the model-gated pass can name a recovery moment
         (`waiting=True`) while the 5h/7d-only retry sees no knowable reset at
-        all and reports `waiting=False`. Returning the retry's tuple here —
+        all and reports `waiting=False`. Returning the retry's tuple here
         would silently drop the wait."""
         h = EngineHarness(temp_home, model="Fable", threshold=90.0)
         now = h.clock.now
@@ -7156,7 +7156,7 @@ class TestConsumeFirstProbesAnUnknownReset:
         `_perform` is never called, so this assertion can only pass through
         `_tick_inner`'s own read. A fleet that switches passes even with
         that read deleted -- `_perform` writes the
-        same filtered copy of the map to `_last_probe_cooldown` again on the
+        map through the same filter to `_last_probe_cooldown` again on the
         SAME tick right afterward (see the note by its own write),
         which is indistinguishable here from the cache this test means to
         check."""

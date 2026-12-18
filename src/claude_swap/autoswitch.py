@@ -3764,8 +3764,8 @@ class AutoSwitchEngine:
                 else None
             )
             # A forced (proactive) move first prefers targets with the
-            # hysteresis margin of room (#504). `dynamic` keeps its own keys
-            # (adr/0009), so for it this is False on every candidate and
+            # hysteresis margin of room (#504). `dynamic` keeps its own bar and
+            # keys, so for it this is False on every candidate and
             # orders nothing.
             tight = (
                 not dynamic_landing
@@ -4431,13 +4431,13 @@ class AutoSwitchEngine:
             if trigger == "probe":
                 probe_cooldown[number] = self.clock() + PROBE_COOLDOWN_S
             # Refresh the panel's cache HERE too, not only on the next tick's
-            # `_rank_candidates` read: a hand switch (or any other trigger)
+            # `_tick_inner` read: a hand switch (or any other trigger)
             # that lands on a cooling-down account releases its cooldown on
             # this same write, and a tick that returns early on `_in_cooldown`
             # never reaches the other refresh -- leaving the panel naming a
             # released account as still cooling down, or vice versa.
             #
-            # TYPE-GUARDED THE SAME WAY as `_rank_candidates`'s read
+            # TYPE-GUARDED THE SAME WAY as `_tick_inner`'s read
             # (`_numeric_probe_cooldown`): this method only pops/sets the
             # ONE account it just switched to, so a non-numeric entry for
             # any OTHER account (a hand-edited state file) survives
@@ -4456,9 +4456,9 @@ class AutoSwitchEngine:
         # account it authenticates as cannot be moved from out here: escaping
         # a limit helps the NEXT session and leaves that one as blocked as it
         # was. `_freshen_target` asks about live sessions on the slot being
-        # switched TO; nobody asked about the one being LEFT, which is the
-        # session that is actually stuck. The switch is still right; the
-        # silence was not.
+        # switched TO; this asks about the one being LEFT, which is the
+        # session that is actually stuck. The switch is still right, and
+        # the warning names what it cannot reach.
         departing = result.get("from") or {}
         dep_num, dep_email = departing.get("number"), departing.get("email")
         if dep_num and dep_email:

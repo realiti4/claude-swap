@@ -8366,8 +8366,8 @@ class TestSwitchSkipsBrokenSlots:
         The residual test above covers a Keychain that goes UNREADABLE, where
         `keychain_unavailable` is the witness. This is the other shape: an
         earlier write fell back and pinned file mode, so `_use_keychain()` is
-        False and no later read asks the Keychain. The pin's record of its failed
-        delete (`_residual_verdict`) keeps every such read `degraded` or
+        False and no active read asks the Keychain while the pin holds. Its failed
+        delete's record (`_residual_verdict`) keeps every such read `degraded` or
         `keychain_unavailable`, even once a later Keychain success has cleared
         `_keychain_op_failed`. Claude Code reads a surviving item first.
 
@@ -21326,11 +21326,11 @@ class TestALoginLandsInItsOwnSlot:
         self, temp_home: Path, mock_claude_config: Path,
         sample_sequence_data: dict,
     ):
-        """MEASURED: a recovery had restored slot 1's stored grant into the
-        live store while the roster named another slot. Every pass read
-        "same lineage, nothing drifted" and returned, so the roster never
-        followed and row 12 of the gate stayed red on a machine whose login
-        was exactly what the engine reported."""
+        """A recovery can restore slot 1's stored grant into the live
+        store while the roster names another slot. A pass that stops at
+        "same lineage, nothing drifted" would leave the roster naming that
+        other slot on a machine whose login is slot 1's, so the roster
+        must follow the live login."""
         sample_sequence_data["activeAccountNumber"] = 2
         s = self._owner_slot_fixture(sample_sequence_data)
         live = self._blob("rt-own")
