@@ -9028,6 +9028,31 @@ class TestSwitchLogNamesItsReason:
             "headroom 80%"
         ]
 
+    def test_a_relabelled_config_names_the_slot_it_named(
+        self, harness, caplog
+    ):
+        # #489's steady state: .claude.json names slot 1 while the live
+        # login is slot 2's. The check judges slot 2, from the login, and
+        # the switch leaves slot 2's login, so the account left is the one
+        # judged; the line still says .claude.json named another.
+        (harness.temp_home / ".claude" / ".credentials.json").write_text(
+            json.dumps({"claudeAiOauth": {
+                "accessToken": "sk-other", "refreshToken": "rt-other",
+                "accountUuid": "uuid-2",
+            }})
+        )
+        with caplog.at_level(logging.INFO, logger="claude-swap"):
+            harness.tick_with_usage({
+                "1": _usage(40), "2": _usage(95), "3": _usage(20),
+            })
+        assert self._lines(caplog) == [
+            "Auto switch 2 -> 3: the live login was account 2's, not account "
+            "1's that .claude.json named; the check judged account 2: "
+            "proactive (strategy best): account 2 5h 95% used (>= line 90%), "
+            "line headroom 5%; account 3 5h 20% used (< line 90%), line "
+            "headroom 80%"
+        ]
+
     def test_resets_apart_by_under_a_second_print_apart(self, temp_home, caplog):
         h = self._three(temp_home, strategy="consume-first")
         now = h.clock.now
