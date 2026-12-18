@@ -4684,8 +4684,8 @@ class TestUnswitchableRowsAreListed:
 
     def test_a_spend_only_account_shows_its_spend_not_usage_unknown(self):
         """An extra-usage (pay-as-you-go) account has no 5h/7d window, so the
-        binding-window helper answers None and the row read "usage unknown"
-        while the watch screen showed `$$ 51%  $10.29 / $20.00` for the same
+        binding-window helper answers None, and a row left at "usage unknown"
+        would contradict the watch screen's `$$ 51%  $10.29 / $20.00` for the same
         account from the same `last_good`. One account cannot read two ways.
 
         `relevant_windows` excludes `spend` deliberately — it is a separate
@@ -4729,8 +4729,8 @@ class TestUnswitchableRowsAreListed:
 
     def test_a_disabled_spend_only_account_names_why_it_is_never_chosen(self):
         """Every other Next-best row says why it is excluded (no login,
-        API key, blocked window); a spend-only account held out of auto
-        rotation was the one silent exception — nothing next to it said
+        API key, blocked window), so a spend-only account held out of auto
+        rotation must say so too: without a label nothing next to it says
         why it never gets picked."""
         out = self._render(self._snap(
             self._acct("1", "a@x.com", switchable=True),
@@ -4873,14 +4873,14 @@ class TestUnswitchableRowsAreListed:
 
     def test_dynamic_ranks_two_cold_candidates_by_soonest_weekly_reset(self):
         """The engine's own `_rank_dynamic_candidates` ranks a `dynamic`
-        proactive/healthy tick's candidates by SOONEST WEEKLY (7-day)
-        reset, never by `_binding_recovery_ts` (whichever window actually
+        proactive/healthy tick's candidates by a 7d reset within 24 h first,
+        then most headroom, never by `_binding_recovery_ts` (whichever window actually
         blocks THIS account -- the waiting tier's own key, for a candidate
         the pass never ranked at all). "2" is 5h 60% (its OWN binding
         window, back in 1h) and 7d 20% (back in 6d); "3" is 5h 5% and 7d
         30% (its OWN binding window, back in 1d). Both are cold (no cached
         org context) and both clear `SPENT_HEADROOM_PCT` -- the engine
-        ranks [3, 2] (soonest 7-day reset first); `_binding_recovery_ts`
+        ranks [3, 2] (3's 7d reset is within 24 h); `_binding_recovery_ts`
         reads [2, 3] instead (1h < 1d on each account's own binding
         window) -- the wrong key for this state.
         """
@@ -4967,11 +4967,11 @@ class TestUnswitchableRowsAreListed:
         (no `last_active_at`); #4
         (`close@x.com`, headroom 5) is below `cold_switch_cost_pct` (the
         20.0 default) and #2 (`far@x.com`, headroom 60) clears it, so the
-        floor-clearer must rank first even though its reset is the later
-        one. A mutant collapsing the partition to `ordered = warm + cold`
+        floor-clearer must rank first even though its reset is not
+        known. A mutant collapsing the partition to `ordered = warm + cold`
         for `trigger == "proactive"` too falls back to `_rank_dynamic_
-        candidates`' own soonest-reset order (close's reset is hours out,
-        far's is days out) and reads close before far instead.
+        candidates`' own order, a 7d reset within 24 h first (close's is
+        hours out), and reads close before far instead.
         """
         from claude_swap.settings import AutoSwitchSettings
         from tests.test_autoswitch import _iso_at
@@ -5626,8 +5626,8 @@ class TestUnswitchableRowsAreListed:
         full` against the configured threshold of 90 -- a claim of
         nothing-left that was false. `full` means nothing left (pct
         >= 100); a window under 100 prints no marker at all, however close
-        it sits to the landing bar (the `98% >= 97%`
-        wording was noise).
+        it sits to the landing bar (a `98% >= 97%`
+        form is noise).
 
         Parametrized so the rule holds under every strategy.
         """

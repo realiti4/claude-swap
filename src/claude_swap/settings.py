@@ -96,7 +96,7 @@ class AutoSwitchSettings:
     # 5h/7d windows still have headroom. None = account-wide 5h/7d only
     # (default).
     model: str | None = None
-    # `dynamic` only (#375): how long a departed account's cached org
+    # `dynamic` only: how long a departed account's cached org
     # context stays "warm" — a candidate never touched inside this window
     # is "cold" and pays the re-write cost on landing.
     cache_ttl_seconds: float = 3600.0

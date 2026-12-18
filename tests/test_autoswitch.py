@@ -358,10 +358,10 @@ class TestDecisionTable:
         """Landing on a spent account is only ever justified by a SOONER
         return; without that it is a strictly worse place to be stuck.
 
-        NOT the control for the spent guard, though it was labelled one: on
+        NOT the control for the spent guard: on
         `at-limit` the ranking loop applies the same margin a few lines below,
-        so this case passes with the guard deleted outright, and passes on the
-        commit before the guard existed. What actually pins the guard is
+        so this case passes with the guard deleted
+        outright. What actually pins the guard is
         `test_a_disabled_active_keeps_the_recovery_margin`, on the one trigger
         that skips that second check.
         """
@@ -3719,7 +3719,7 @@ class TestFailoverSkipsAStaleTopCandidate:
         assert "stale-candidate-skipped" in reasons
 
 
-_PR_321_BASE_SHA = "f227dffb76b1086b05c3e35ba07f275bbc9a41a1"
+_DIGEST_BASE_SHA = "f227dffb76b1086b05c3e35ba07f275bbc9a41a1"
 
 # Per worker, `{base sha: {job: results}}`: one child per sha answers every job
 # the digest cases read (measured: 0.32 s for two jobs, 0.47 s for five).
@@ -3740,7 +3740,7 @@ def _digest_job(strategy: str, settings=None, fleets=None) -> str:
 def _base_jobs(base_sha: str) -> list[str]:
     """Every job the digest cases read at `base_sha`."""
     jobs = [_digest_job(s) for s in ("best", "consume-first")]
-    if base_sha == _ROUND_375_BASE_SHA:
+    if base_sha == _WARMTH_BASE_SHA:
         jobs += [_digest_job(s, _RAISED_THRESHOLD) for s in ("best", "consume-first")]
     return jobs
 
@@ -3853,7 +3853,7 @@ def _start_base_child(
 
 def _base_engine_results(
     tmp_path: Path, strategy: str,
-    *, base_sha: str = _PR_321_BASE_SHA, custom_fleets: list[dict] | None = None,
+    *, base_sha: str = _DIGEST_BASE_SHA, custom_fleets: list[dict] | None = None,
     settings_kwargs: dict | None = None,
 ):
     """One job's results from the cached base child: the fixed-seed fleets of
@@ -3877,7 +3877,7 @@ def _base_children_started(tmp_path_factory):
     the cases that need no base (the mutant ones) instead of in front of the
     first that does. Per test, not per class: a class fixture would copy the
     child's environment before conftest's per-test HOME isolation is in force."""
-    for sha in (_PR_321_BASE_SHA, _ROUND_375_BASE_SHA):
+    for sha in (_DIGEST_BASE_SHA, _WARMTH_BASE_SHA):
         if sha not in _BASE_RESULTS and sha not in _BASE_PENDING:
             _BASE_PENDING[sha] = _start_base_child(
                 tmp_path_factory.mktemp("base"), sha
@@ -3898,8 +3898,8 @@ class TestOutcomeDigestAgainstBase:
     that one function and nothing else moved.
     """
 
-    # EIGHT, not forty (#414, the owner's suite-time bar). Every control in
-    # this class and in `TestOutcomeDigest375` still holds on the first eight
+    # EIGHT, not forty, to keep the suite short. Every control in
+    # this class and in `TestWarmthBaseDigest` still holds on the first eight
     # fleets of this seed, MEASURED rather than assumed: head/base diverge on
     # fleet 1 for `best` (5 of 40 fleets) and on fleets 0/1/4/7 for
     # `consume-first` (6 of 40), and the stale-exclusion mutant still diverges
@@ -3983,15 +3983,15 @@ class TestOutcomeDigestAgainstBase:
         ), "the mutant must move the digest: a no-op injection proves nothing"
 
     # `dynamic` excluded here: this compares the base commit pinned in
-    # ``_PR_321_BASE_SHA`` with head, on the invariant "nothing
+    # ``_DIGEST_BASE_SHA`` with head, on the invariant "nothing
     # but the stale-candidate exclusion moved". `dynamic` diverges from
     # that base on many more fleets than the
     # exclusion alone explains: its proactive trigger
     # needs `about_to_wall` and it alternates,
     # which is expected, not a regression.
-    # `TestOutcomeDigest375` below proves the SAME shape of
+    # `TestWarmthBaseDigest` below proves the SAME shape of
     # invariant for the later base pinned in
-    # ``_ROUND_375_BASE_SHA``.
+    # ``_WARMTH_BASE_SHA``.
     @pytest.mark.parametrize("strategy", ["best", "consume-first"])
     def test_digest_matches_base_except_the_stale_exclusion(
         self, tmp_path, strategy, head_digest, base_digest
@@ -4096,13 +4096,13 @@ class TestOutcomeDigestAgainstBase:
                 )
 
 
-_ROUND_375_BASE_SHA = "a32a34d779ac5cb2838afe49df1cc41ec801be27"
+_WARMTH_BASE_SHA = "a32a34d779ac5cb2838afe49df1cc41ec801be27"
 _RAISED_THRESHOLD = {"threshold": 99.0}
 
 
 @pytest.mark.xdist_group("outcome-digests")
-class TestOutcomeDigest375:
-    """`best`/`consume-first` stay byte-identical against #375's base commit (`_ROUND_375_BASE_SHA`)
+class TestWarmthBaseDigest:
+    """`best`/`consume-first` stay byte-identical against the pinned base (`_WARMTH_BASE_SHA`)
     over the fixed-seed fleets, with the same stale-exclusion mutant control still moving
     them. Composes (never subclasses, which would re-collect every one of its own tests
     under this class too) `TestOutcomeDigestAgainstBase`'s `_fleet`/`_run`/`_mutant`/`_head`
@@ -4112,16 +4112,16 @@ class TestOutcomeDigest375:
     _base = TestOutcomeDigestAgainstBase()
 
     @pytest.mark.parametrize("strategy", ["best", "consume-first"])
-    def test_best_and_consume_first_digest_identical_against_this_rounds_base(
+    def test_best_and_consume_first_digest_identical_against_the_warmth_base(
         self, tmp_path, strategy
     ):
         fleets, stale_by_fleet, head_results = self._base._head(tmp_path, strategy)
         base_results = _base_engine_results(
-            tmp_path, strategy, base_sha=_ROUND_375_BASE_SHA
+            tmp_path, strategy, base_sha=_WARMTH_BASE_SHA
         )
         assert head_results == base_results, (
             f"{strategy} must be byte-identical against the pinned "
-            f"base commit — #375 touches `dynamic` only"
+            f"base commit: the warmth rules touch `dynamic` only"
         )
         assert self._base._mutant_moves_the_digest(
             tmp_path, fleets, head_results, strategy
@@ -4163,7 +4163,7 @@ class TestOutcomeDigest375:
         )
         base_results = _base_engine_results(
             tmp_path, strategy,
-            base_sha=_ROUND_375_BASE_SHA, settings_kwargs=raised,
+            base_sha=_WARMTH_BASE_SHA, settings_kwargs=raised,
         )
         assert head_results == base_results, (
             f"{strategy} must be byte-identical against the pinned "
@@ -6164,7 +6164,7 @@ class TestModelAwareSwitch:
             "seven_day": {"pct": 0.0},
             "scoped": [{"name": "Fable", "pct": 100.0, "resets_at": fable_reset}],
         }
-        # Active headroom 3 (#375's `about_to_wall` bar — its own 5h/7d
+        # Active headroom 3 (`dynamic`'s `about_to_wall` bar: its own 5h/7d
         # windows are otherwise wide open too, same as #2/#3, so this is
         # about the model-window retry, not about being genuinely spent).
         outcome = h.tick_with_usage({
@@ -6454,7 +6454,7 @@ class TestAModelWindowIsNotABlackout:
         passes disagree: the active's ONLY knowable reset is Fable's scoped
         window, so the model-gated pass can name a recovery moment
         (`waiting=True`) while the 5h/7d-only retry sees no knowable reset at
-        all and reports `waiting=False`. Returning the retry's tuple here —
+        all and reports `waiting=False`. Returning the retry's tuple here
         would silently drop the wait."""
         h = EngineHarness(temp_home, model="Fable", threshold=90.0)
         now = h.clock.now
@@ -7203,10 +7203,10 @@ class TestDynamicStrategy:
         (headroom 8, same as the test above -- NOT `about_to_wall`) while
         the ONLY candidate is itself still walled (headroom 2, inside
         `SPENT_HEADROOM_PCT`). `best_candidate_headroom <=
-        SPENT_HEADROOM_PCT` alone made `by_recovery_axis`'s at-limit
-        disjunct true, and an escape gated on that alone bypassed the
+        SPENT_HEADROOM_PCT` makes `by_recovery_axis`'s at-limit
+        disjunct true, and an escape gated on that alone would bypass the
         landing-health gate onto a still-walled candidate for an active
-        that was never actually stuck. The escape earns its bypass from
+        that is not stuck. The escape earns its bypass from
         the ACTIVE being walled, not from the candidate being spent."""
         h = EngineHarness(temp_home, strategy="dynamic")
         now = h.clock.now
@@ -7502,7 +7502,7 @@ class TestDynamicStrategy:
             "7's later-resetting weekly window must not admit it either"
         )
         assert h.active_number() == 5
-        # Every hold reads as `below-threshold` (#375: `dynamic`'s
+        # Every hold reads as `below-threshold` (`dynamic`'s
         # proactive arm needs `about_to_wall` (SPENT_HEADROOM_PCT=3.0),
         # and account 5's headroom (10, not widened past its real
         # reading) is nowhere near it either; account 7 is a real admissible
@@ -7538,7 +7538,7 @@ class TestDynamicStrategy:
         assert outcome is TickOutcome.NO_ACTION, (
             f"got {outcome} — account 2's headroom (6) is not "
             "`about_to_wall`, and no peer clears the 20-point floor, so "
-            "#375's `dynamic` must not move"
+            "`dynamic` must not move"
         )
         assert h.active_number() == 2
 
@@ -7584,12 +7584,12 @@ class TestDynamicStrategy:
         self, temp_home
     ):
         """Outside the model-window retry, `dynamic`'s `proactive` arm only
-        sorts cold ones by the floor (`cold_switch_cost_pct`), no hysteresis
-        MARGIN against the active, so this is not a "which basis"
+        sorts cold candidates by the floor (`cold_switch_cost_pct`), with no
+        hysteresis MARGIN against the active, so this is not a "which basis"
         question (the floor does not read `active_headroom` at all). What
-        it pins: the floor itself must read the SAME axis the retry
-        rescued a candidate on. Active #1 is blocked on Fable alone
-        (model-gated headroom 1, widened/unmodeled 3 -- `about_to_wall`).
+        it pins: the floor reads the model-gated axis the candidates were
+        ranked on. Active #1 is at 7d 97% and Fable 99%
+        (model-gated headroom 1, unmodeled 3 -- `about_to_wall`).
         #2 and #3 are both healthy candidates that clear the floor (25 and
         30); #3 resets far sooner (5h vs 60h) and must win.
         """
@@ -7685,13 +7685,13 @@ class TestDynamicStrategy:
     def test_a_peer_with_real_headroom_beats_a_fully_spent_one_under_dynamic(
         self, temp_home
     ):
-        """The at-limit escape's tier-0 key ranked two candidates
-        purely by which recovers sooner, even when one of them (headroom 0,
+        """An at-limit escape key that ranks two candidates purely
+        by which recovers sooner does so even when one of them (headroom 0,
         every window gone) cannot serve at all until then and the other
-        (headroom > 0) can serve right now. Measured live:
+        (headroom > 0) can serve right now. The measured shape:
         active spent on 5h, account 2
         at 5h 97%/7d 72% (3 points of real headroom, 5h resetting in 30
-        minutes) lost to account 6 fully spent on its own 7d window (5h
+        minutes) would lose to account 6 fully spent on its own 7d window (5h
         0%/7d 100%, resetting in 10 minutes) purely because 10 minutes beats
         30. A full account serves nothing until it resets, however soon; an
         account at 0 < h serves now and must win regardless of whose reset
@@ -7761,11 +7761,11 @@ class TestDynamicStrategy:
         )
 
 
-class TestWarmthAndAlternation375:
-    """#375: `dynamic` drops the bare
-    threshold (its proactive arm now needs `about_to_wall`) and gains a
-    reset-TTL-aware, warm-preferred admission (item 3) plus a healthy-
-    active alternation arm (item 4) so a healthy fleet spends quota by
+class TestWarmthAndAlternation:
+    """`dynamic` does not read the bare
+    threshold (its proactive arm needs `about_to_wall`) and has a
+    cache-TTL-aware, warm-preferred admission plus a healthy-
+    active alternation arm, so a healthy fleet spends quota by
     rotating between accounts whose cached context is still warm, rather
     than by chasing whichever weekly window resets soonest regardless of
     cost.
@@ -7887,9 +7887,9 @@ class TestWarmthAndAlternation375:
         """Once the active is walled (headroom
         in `(0, SPENT_HEADROOM_PCT]`), staying put is not an alternative --
         the ordinary `cold_switch_cost_pct` floor never vetoes a cold
-        candidate here (ADR 0010, "Why never-wall beats warm-cache": "the
-        cold floor is a preference, never a veto" -- not R1, which is the
-        unrelated land-bar/hold-bar rule). A veto here would hold at
+        candidate here (never walling beats keeping a warm cache, so the
+        cold floor is a preference, never a veto. It is unrelated to the
+        land-bar/hold-bar rule). A veto here would hold at
         `below-floor` tick after tick
         and move only once the active hits 100%
         (`at-limit`, onto the very candidate the floor had refused)."""
@@ -7923,8 +7923,8 @@ class TestWarmthAndAlternation375:
     def test_f2_walled_active_prefers_the_floor_clearing_cold_candidate(
         self, temp_home
     ):
-        """The floor is a preference (ADR 0010, "Why never-wall beats
-        warm-cache": "a preference, never a veto"), so it must still ORDER
+        """The floor is a preference (never walling beats keeping a
+        warm cache), never a veto, so it must still ORDER
         cold candidates, not just refuse to veto them. #2 is below the
         floor (headroom 4) but resets soonest; #3 clears the floor
         (headroom 50) but resets later. Landing on #2 risks a wall on
@@ -8424,7 +8424,7 @@ class TestWarmthAndAlternation375:
         assert h.active_number() == 1
 
     def test_the_default_chunk_stays_well_under_half_the_ttl(self, temp_home):
-        """Item 4's own precondition: `alternation_chunk_seconds` must stay
+        """Alternation's own precondition: `alternation_chunk_seconds` must stay
         well under `cache_ttl_seconds / 2`, so a partner alternated away
         from never goes cold before the NEXT chunk boundary alternates
         back to it (the alternation test's "next chunk -> returns")."""
@@ -8437,7 +8437,7 @@ class TestWarmthAndAlternation375:
 
     # -- alternation admits any partner past the landing floor -----------
 
-    def test_owner_20260919_alternates_at_a_wide_headroom_gap(
+    def test_alternates_at_a_wide_headroom_gap(
         self, temp_home
     ):
         """The owner's ask: periodic cache-warm
@@ -8501,8 +8501,8 @@ class TestWarmthAndAlternation375:
         below `cold_switch_cost_pct`, with no reset info to perish
         sooner on either side -- is never swapped to, even once the
         dwell chunk has fully elapsed. Must go red if a later author
-        drops the landing floor, the only headroom bar on this
-        move.
+        drops the landing floor, the only headroom bar that refuses
+        this partner (its 15 is above `SPENT_HEADROOM_PCT`).
         """
         h = self._harness(temp_home)
         chunk = h.engine.settings.alternation_chunk_seconds
@@ -8543,13 +8543,13 @@ class TestWarmthAndAlternation375:
         })
         assert outcome is TickOutcome.SWITCHED, (
             f"got {outcome} — a near-equal warm partner is exactly the "
-            "alternation #375 asked for"
+            "move alternation exists for"
         )
         sw = next(e for e in h.events if isinstance(e, SwitchEvent))
         assert sw.trigger == "alternation", sw.trigger
         assert h.active_number() == 2
 
-    # -- item 5: a perishing window is exempt from the floor,
+    # -- a perishing window is exempt from the floor,
     # and from warm-only sourcing -----------------------------------------
 
     def test_the_owners_row_a_perishing_candidate_is_taken_over_a_distant_reset(
@@ -8773,16 +8773,16 @@ class TestConsumeFirstStrategy:
         threshold (99.9, still literally the `consume-first` trigger) take
         ANY real-headroom candidate regardless of reset order — an
         unauthorized change to `consume-first`'s own admission (pinned
-        byte-identical to base, adr/0009): `consume-first`'s trigger is
+        byte-identical to base): `consume-first`'s trigger is
         never produced by `dynamic`'s own classification, so the escape
         would change only `consume-first`, whose admission is pinned
         to the base behaviour. The guard is gated to `dynamic_landing`, so a walled
         consume-first active still declines a candidate whose weekly reset
-        is merely later, exactly as base. Prompted by
-        the usage census's §9 171-row reset-preference
-        bucket, but NOT a replay of it: that census's own rows, at their
-        annotated threshold (90), already switch on the existing admission
-        without this guard (`TestUsageCensus20260907Replay`).
+        is merely later, exactly as base. At threshold
+        90 the ordinary admission already switches off an
+        active over the threshold without this guard, so
+        those shapes do not rest on it
+        (`TestUsageCensusReplay`).
         """
         h = EngineHarness(temp_home, strategy="consume-first", threshold=99.9)
         h.seed(1, "a@example.com")
@@ -9170,8 +9170,8 @@ class TestConsumeFirstStrategy:
         # at-limit and escapes normally (no freshness gate on escapes).
         # (`_walled_may_take_any_room`'s below-threshold consume-first
         # override must not make this tick escape immediately
-        # instead — an unauthorized `consume-first` behaviour change per
-        # adr/0009, so that guard is gated to `dynamic_landing`,
+        # instead: `consume-first`'s behaviour is pinned to the base
+        # revision's, so that guard is gated to `dynamic_landing`,
         # which `consume-first`'s literal trigger can never satisfy.)
         h = self._harness(temp_home)
         stored = {
@@ -9196,36 +9196,36 @@ class TestConsumeFirstStrategy:
         assert outcome is TickOutcome.SWITCHED
 
 
-class TestUsageCensus20260907Replay:
-    """The usage census §9 names 225 "reachable wall" rows
-    and annotates every one "(trig 90)" -- the fleet's own printed
-    threshold. Replayed at that SAME threshold (not the higher one
+class TestUsageCensusReplay:
+    """`consume-first` switches off an active that is over the threshold
+    even though the peer's weekly window resets later. Replayed at
+    threshold 90 (not the higher one
     ``test_walled_consume_first_still_holds_for_a_merely_later_reset``
-    needs to reach ``_walled_may_take_any_room`` at all -- a reach this
-    guard does not have for `consume-first`, gated to `dynamic_landing`),
-    the active's own utilization is already >= 90 in every row, so `tick()`
-    classifies `proactive`/`at-limit` -- not the literal `consume-first`
-    trigger the strict reset-order filter gates on -- and the existing
-    admission, unchanged from base, already switches. Mutation-checked (guard
-    removed, still green): these 3 rows do not exercise this guard;
-    they confirm the existing admission already closes
-    the exact numeric shapes the census measured, on the census's own
-    stated threshold. The gap `_walled_may_take_any_room` was built for
-    (`about_to_wall`, <=3pt headroom, literal `consume-first` trigger)
-    needs a departure threshold configured ABOVE ~97% to keep that literal
-    trigger while genuinely walled -- a shape the census's threshold=90
-    fleet cannot produce, and not represented in these 225 rows; it is
-    also `consume-first`'s own admission, not `dynamic`'s, so the guard
-    stays inert there. See that test for why.
+    needs to reach ``_walled_may_take_any_room`` at all, a reach this
+    guard does not have for `consume-first`, gated to `dynamic_landing`).
+    Every active here is at 90 or more, so `tick()` classifies
+    `proactive`/`at-limit`, not the literal `consume-first` trigger the
+    strict reset-order filter gates on, and the ordinary admission
+    switches.
 
-    Coverage: 3 of 225 rows (a representative sample of the 171-row
-    reset-preference class: rows 39, 171, 224, its no-model,
-    model-and-walled, and model-and-partial-headroom shapes). The 27-row
-    model-window-as-wall and 1-row stale-usage classes are
-    ``TestTheModelWindowBindsUnlessItBindsEverywhere``'s own
-    territory; a 2-account reduction of one of those rows hits
-    `AllExhaustedEvent` before that retry runs (needs the original fleet's
-    account count), so it is not replayed here.
+    These cases do not exercise the guard. It is for a walled active
+    (`about_to_wall`, at most 3 points of headroom) that still carries
+    the literal `consume-first` trigger, which needs a departure
+    threshold configured above 97: at 90, a walled active is already
+    over the threshold. The guard is gated to `dynamic_landing`, so it
+    stays inert for `consume-first`'s own admission (see that test).
+
+    Three shapes are replayed, each with two accounts:
+
+    - no model: the weekly window alone is over the threshold.
+    - a walled model window on the active, and a peer with room.
+    - a walled model window on the active, and a partly used peer.
+
+    In all three the peer's weekly reset is the later one, so a
+    reset-order filter on its own would decline the switch.
+
+    The model window binding on every account is covered by
+    ``TestTheModelWindowBindsUnlessItBindsEverywhere``.
     """
 
     @staticmethod
@@ -9249,25 +9249,25 @@ class TestUsageCensus20260907Replay:
         outcome = h.tick_with_usage({"1": active, "2": peer})
         return outcome, h
 
-    def test_row_39_reset_preference(self, temp_home):
-        # usage census §9 row 39: active #4 91% (0/64/91), best candidate #6
-        # (1/55/77). No candidate resets sooner -> a reset-order filter declines.
+    def test_a_weekly_window_over_the_threshold_switches_without_a_model(self, temp_home):
+        # Active (5h 0, 7d 91), peer (5h 1, 7d 77), no model. The peer resets
+        # later, so a reset-order filter would decline it.
         outcome, h = self._replay(temp_home, (0.0, 91.0), (1.0, 77.0))
         assert outcome is TickOutcome.SWITCHED, outcome
         assert h.active_number() == 2
 
-    def test_row_171_reset_preference(self, temp_home):
-        # usage census §9 row 171: active #4 100% (94/85/100), best candidate
-        # #2 (0/37/51).
+    def test_a_walled_model_window_switches_to_a_peer_with_room(self, temp_home):
+        # Active (5h 94, 7d 85, Fable 100), peer (5h 0, 7d 37, Fable 51): the
+        # active's model window is walled and the peer has room.
         outcome, h = self._replay(
             temp_home, (94.0, 85.0, 100.0), (0.0, 37.0, 51.0), model="Fable"
         )
         assert outcome is TickOutcome.SWITCHED, outcome
         assert h.active_number() == 2
 
-    def test_row_224_reset_preference(self, temp_home):
-        # usage census §9 row 224: active #4 100% (8/86/100), best candidate
-        # #2 (15/60/82).
+    def test_a_walled_model_window_switches_to_a_partly_used_peer(self, temp_home):
+        # Active (5h 8, 7d 86, Fable 100), peer (5h 15, 7d 60, Fable 82): the
+        # active's model window is walled and the peer is partly used.
         outcome, h = self._replay(
             temp_home, (8.0, 86.0, 100.0), (15.0, 60.0, 82.0), model="Fable"
         )
@@ -16668,7 +16668,7 @@ class TestTheModelWindowBindsUnlessItBindsEverywhere:
         }
 
     def test_f1_never_switch_into_a_wall(self, temp_home):
-        """The census verbatim: active #2 (5h 15/7d 60/Fable 82,
+        """Four accounts: active #2 (5h 15/7d 60/Fable 82,
         genuinely open on the model axis) must not have #4 (Fable 100)
         rescued into the ranking just because #4/#1/#3 are all model-walled
         — the model window does not bind everywhere while #2 is open.
@@ -16842,19 +16842,19 @@ class TestTheModelWindowBindsUnlessItBindsEverywhere:
 
 
 class TestBoundedWalledEscapeUnderDynamicHealthy:
-    """#403: the owner's live specimen, a Fable-
-    walled active whose OWN 5h/7d widen it to `dynamic-healthy` (#375's
-    widening is untouched, and correctly reads it that way: this active's
-    5h/7d genuinely have room) — but every real peer is ALSO blocked on
-    some axis, so #375's alternation arm (which only ever considers a WARM
-    partner) held forever with real quota sitting idle. `dynamic-healthy`
-    gains a bounded escape: when no warm partner qualifies AND the active
+    """The owner's live specimen, a Fable-
+    walled active whose OWN 5h/7d widen it to `dynamic-healthy` (the
+    widening reads it that way correctly: this active's
+    5h/7d genuinely have room), but every real peer is ALSO blocked on
+    some axis, so the alternation arm finds no partner over its floor and
+    alone would hold with real quota sitting idle. `dynamic-healthy`
+    has a bounded escape: when no warm partner qualifies AND the active
     is genuinely walled on its own (never-widened) model-gated axis, land
     on whichever admissible peer (real headroom, no fixed percentage bar)
     recovers soonest — cold or warm, ranked by time-to-reset, warmth
     breaking only an exact tie. Never reachable while the active has real
     room (the owner-fixture tests in ``TestTheModelWindowBindsUnlessIt
-    BindsEverywhere`` and ``TestWarmthAndAlternation375`` pin exactly that
+    BindsEverywhere`` and ``TestWarmthAndAlternation`` pin exactly that
     boundary and must stay green).
     """
 
@@ -16874,7 +16874,7 @@ class TestBoundedWalledEscapeUnderDynamicHealthy:
 
     def test_the_owners_specimen_switches_to_7(self, temp_home):
         """The reported fleet, exactly as measured: active #4 walled on
-        Fable (100%) and effectively spent on 7d (90%) — #375's widen
+        Fable (100%) and effectively spent on 7d (90%). The widening
         reads it `dynamic-healthy` off its real 18% 5h room, correctly.
         Every real peer is ALSO blocked on some axis (#3/#2 on Fable,
         #7 on its own 5h, #1/#5/#6 on 7d) so no WARM partner exists and
@@ -17005,7 +17005,7 @@ class TestBoundedWalledEscapeUnderDynamicHealthy:
         (Fable at 50%, not 100%) — not walled — so the escape must not
         engage even though no warm partner exists and every peer is
         blocked on some axis. Mirrors the pinned owner-fixture holds in
-        ``TestWarmthAndAlternation375``/``TestTheModelWindowBindsUnless
+        ``TestWarmthAndAlternation``/``TestTheModelWindowBindsUnless
         ItBindsEverywhere``, scoped to this class so a regression here is
         caught beside the new arm it could otherwise silently override.
         """
@@ -17343,13 +17343,13 @@ class TestASpendOnlyAccountNeverDisarmsTheBlackoutPredicate:
     (headroom 3, `proactive` trigger). Every real peer is ALSO blocked —
     #1/#4/#5/#6/#7 on 5h/7d itself, #3 on Fable alone (5h 43%/7d 88%, real
     unmodeled headroom 12) — and #8 is spend-only (no 5h/7d/model window at
-    all). `_model_window_binds_everywhere` folded #8's empty window list
-    into the SAME "open" outcome a genuinely-open account produces
-    (`classify_candidate_block([], threshold)` always returns "open"), so
-    one unreadable/spend-only account in the fleet disarmed the retry for
+    all). `_model_window_binds_everywhere` must skip #8, not fold its empty
+    window list into the SAME "open" outcome a genuinely-open account has
+    (`classify_candidate_block([], threshold)` always returns "open"), or
+    one unreadable/spend-only account in the fleet would disarm the retry for
     every genuinely model-only-walled account, `all accounts exhausted`
-    fired with Opus (the 5h/7d axis) open on #3 the whole time, and the
-    engine slept ten minutes instead of landing there.
+    would fire with Opus (the 5h/7d axis) open on #3 the whole time, and the
+    engine would sleep ten minutes instead of landing there.
     """
 
     @staticmethod
@@ -17473,8 +17473,8 @@ class TestASpendOnlyAccountNeverDisarmsTheBlackoutPredicate:
         )
 
 
-class TestDynamicNeverWalls0010:
-    """adr/0010: `dynamic` must never wall while any account can serve.
+class TestDynamicNeverWalls:
+    """`dynamic` must never wall while any account can serve.
 
     R1 the cooldown yields once the active is at or under the spent bar,
     R2 the sleep is bounded while the active is within two margins of that
@@ -18233,8 +18233,8 @@ class TestPerAccountSwitchThreshold:
         self, temp_home
     ):
         # Both peers sit at 5h 50 / 7d 93: 18.5 policy points against the
-        # active's 10, short of the margin. 3's own 70 once rescaled its 7d
-        # window to 32.9 and got it admitted.
+        # active's 10, short of the margin. Rescaling 3's 7d window to its
+        # own 70 would read 32.9 and admit it.
         h = self._composed_harness(temp_home, "best")
         self._set(h, 3, 70.0)
         outcome = h.tick_with_usage({
@@ -18247,7 +18247,7 @@ class TestPerAccountSwitchThreshold:
     def test_a_peers_own_line_does_not_inflate_its_weekly_window_in_the_rank(
         self, temp_home, strategy
     ):
-        # Equal peers rank by sequence order (2); 3's own 70 once put it first.
+        # Equal peers rank by sequence order (2); scaled to its own 70, 3 would lead.
         h = self._composed_harness(temp_home, strategy, hysteresis_pct=5.0)
         self._set(h, 3, 70.0)
         outcome = h.tick_with_usage({
@@ -18260,7 +18260,7 @@ class TestPerAccountSwitchThreshold:
         self, temp_home
     ):
         # 7d 98 over W97 is 10 policy points whatever the active's own 5h
-        # line (60 once made it 26.7 and refused the 30-point peer).
+        # line (scaled to 60 it would read 26.7 and refuse the 30-point peer).
         h = self._composed_harness(temp_home, "best")
         self._set(h, 1, 60.0)
         outcome = h.tick_with_usage({
