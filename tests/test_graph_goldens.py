@@ -1,4 +1,4 @@
-"""Byte-for-byte goldens of ``cswap tokens``.
+"""Byte-for-byte goldens of ``cswap tokens`` and its graph.
 
 Each case runs ``cswap tokens`` end to end (``cli._tokens_command``) in the
 temporary home, over made-up transcripts and switch log lines, checks that
@@ -6,10 +6,14 @@ it writes nothing to stderr and compares what it prints with its file under
 ``tests/goldens/graph``: the report and its ``--json`` in each argument form
 the command takes, past the default ``--limit`` and at the edges of the
 window, while the read is complete, still reading, failed or without
-transcripts, in colour and on a terminal, and ``--help`` 100 columns wide.
-The clocks and the time zone are those of ``tests/test_display_goldens.py``,
-whose builder writes the scenarios; the goldens and their update variable
-are this module's own.
+transcripts, in colour and on a terminal, and ``--help`` 100 columns wide;
+and ``--graph`` over the stored usage readings, piped and on a terminal,
+from 40 to 200 columns, with colour in each palette and turned off by
+``NO_COLOR``, for one account and for twelve or thirteen, over histories of
+none, 20 and 400 days, while the read is complete, still reading, failed or
+without transcripts, and with no account at all. The clocks and the time
+zone are those of ``tests/test_display_goldens.py``, whose builder writes
+the scenarios; the goldens and their update variable are this module's own.
 
 A ``.txt`` golden ends every line in ``|``, so trailing blanks stay visible,
 and writes each ESC byte as the four characters ``\\x1b``. A ``.json``
@@ -38,7 +42,10 @@ from unittest.mock import patch
 
 import pytest
 
-from claude_swap import cli, printer, tokens
+from rich.style import Style
+
+from claude_swap import cli, json_output, list_view, printer, switcher, tokens
+from claude_swap.usage_store import UsageStore
 from tests import test_display_goldens as display
 from tests.test_display_goldens import frozen  # noqa: F401 - the fixture, used by name
 
@@ -141,12 +148,97 @@ def _edges() -> Scenario:
     return Scenario((Acct("1", "one@example.com", "org-one"),), "1", ((-193 * H, "1", requests),))
 
 
+def _year() -> Scenario:
+    """Twelve accounts over 400 days of history, each in turn for fourteen
+    hours with three requests of sizes of their own: a Max account with two
+    per-model windows, one of them on its own reset, Team with and without
+    a weekly window, Ultra, Pro and Enterprise, a reading three hours old, a
+    weekly window whose reset has passed, an idle 5-hour window, and an
+    account without a reading."""
+    max_plan = display._max_plan("2025-07-03T06:20:00Z")
+    team = display.plan("default_claude_max_5x", org_type="claude_team", name="Team")
+    window, scoped, reading = display.window, display.scoped, display.reading
+    week = display.WEEK
+    accounts = (
+        Acct("1", "max1@example.com", "org-1", plan=max_plan, entry=reading({
+            "five_hour": window(34, 3 * H + 20 * M), "seven_day": window(62, week),
+            "scoped": [scoped("Fable", 100, week), scoped("Opus 4.8", 41, week)]})),
+        Acct("2", "team2@example.com", "org-2", "Acme", plan=team, entry=reading({
+            "five_hour": window(12, 4 * H + 10 * M), "seven_day": window(55, 2 * D),
+            "scoped": [scoped("Fable", 40, 2 * D)]})),
+        Acct("3", "ultra3@example.com", "org-3", plan=display._ultra_plan(), entry=reading({
+            "seven_day": window(60, 2 * D), "scoped": [scoped("Fable", 99, 2 * D)]})),
+        Acct("4", "team4@example.com", "org-4", plan=team, entry=reading({
+            "five_hour": window(8, H + 50 * M), "scoped": [scoped("Fable", 20, 6 * D)]})),
+        Acct("5", "max5@example.com", "org-5", plan=display._max_plan("2025-04-06T09:00:00Z"), entry=reading({
+            "five_hour": window(41, 4 * H), "seven_day": window(30, 4 * D)}, age=3 * H)),
+        Acct("6", "pro6@example.com", "org-6",
+             plan=display.plan("default_claude_ai", org_type="claude_pro", name="Pro",
+                               created="2024-11-08T14:05:00Z"),
+             entry=reading({"five_hour": window(5, 2 * H), "seven_day": window(10, 3 * D)})),
+        Acct("7", "max7@example.com", "org-7", plan=max_plan, entry=reading({
+            "five_hour": window(20, 30 * M), "seven_day": window(50, -H)}, age=120)),
+        Acct("8", "max8@example.com", "org-8", plan=max_plan, entry=reading({
+            "five_hour": {"pct": 0.0}, "seven_day": window(3, 6 * D)})),
+        Acct("9", "busy9@example.com", "org-9", plan=max_plan),
+        Acct("10", "ent10@example.com", "org-10", "Globex",
+             plan=display.plan("default_claude_zero", org_type="claude_enterprise",
+                               created="2025-01-05T23:20:00Z"),
+             entry=reading({"five_hour": window(None, 2 * H), "seven_day": window(18, 6 * D),
+                            "scoped": [scoped("Fable", 9, 6 * D)]})),
+        Acct("11", "ultra11@example.com", "org-11", plan=display._ultra_plan("2025-12-01T10:00:00Z"), entry=reading({
+            "seven_day": window(20, 4 * D), "scoped": [scoped("Fable", 25, 4 * D)]})),
+        Acct("12", "max12@example.com", "org-12", plan=max_plan, entry=reading({
+            "five_hour": window(66, 3 * H), "seven_day": window(70, D),
+            "scoped": [scoped("Fable", 80, D), scoped("Opus 4.8", 10, D - 3 * H)]})),
+    )
+    turns = int(400 * D // (14 * H))
+    # Sized before they are built: three requests a turn.
+    assert turns * 3 < 3_000
+    intervals = []
+    for k in range(turns):
+        start = -400 * D + H + k * 14 * H
+        slot = str(k % 12 + 1)
+        size = 5 + (k * k * 7 + int(slot) * 11) % 50
+        requests = tuple(
+            Req(start + at, model, inp=1_000 * (1 + k % 7), cache_read=size * MIL * share,
+                out=10_000 * (1 + (k + int(slot)) % 9))
+            for at, model, share in ((H, "claude-opus-5-5", 3), (4 * H, display.FABLE, 2),
+                                     (9 * H, display.OPUS_48, 1))
+        )
+        intervals.append((start, slot, requests))
+    return Scenario(accounts, "1", tuple(intervals), cleanup_days=400)
+
+
+def _stored(scenario):
+    """Build ``scenario`` with each account's reading stored, as a list
+    that fetched them leaves them, since the graph reads no other."""
+    def built(home, monkeypatch):
+        sc = scenario()
+        sw = display.build(home, sc, monkeypatch)
+        readings = {
+            a.slot: (a.entry.last_good, a.entry.age_s or 0.0)
+            for a in sc.accounts if a.entry is not None and isinstance(a.entry.last_good, dict)
+        }
+        sw._usage_store.adopt(readings, {a.slot: (a.email, a.org_uuid) for a in sc.accounts})
+        return sw
+
+    return built
+
+
 SCENARIOS = {
     # The display goldens' thirteen accounts over a 20-day history.
     "fleet": lambda home, monkeypatch: display.build(home, display.fleet(), monkeypatch),
     "switches": _build_switches,
     "busy": lambda home, monkeypatch: display.build(home, _busy(), monkeypatch),
     "edges": lambda home, monkeypatch: display.build(home, _edges(), monkeypatch),
+    # The same with every reading stored, for the graph.
+    "graph": _stored(display.fleet),
+    # A history that begins this hour.
+    "graph-fresh": _stored(lambda: replace(display.fleet(), cleanup_days=0)),
+    "graph-year": _stored(_year),
+    # No account is managed.
+    "nobody": lambda home, monkeypatch: None,
     # Nothing written: the command stops in its parser.
     "none": lambda home, monkeypatch: None,
 }
@@ -174,7 +266,7 @@ def _reading(sw, monkeypatch, home):
     monkeypatch.setattr(tokens, "MIN_SCAN_S", 0.0)
     # The walk lists fewer than 500 entries, so it is not cut; the read stops
     # before the file's first piece.
-    monkeypatch.setattr(tokens, "deadline_for", lambda started: time.monotonic() - 10)
+    monkeypatch.setattr(tokens, "deadline_for", lambda started, budget=0.0: time.monotonic() - 10)
 
 
 def _failed(sw, monkeypatch, home):
@@ -211,7 +303,13 @@ class Case:
     ``argv`` follows ``cswap tokens``. ``state`` sets up the read before
     the run, ``colour`` turns the styling on, ``terminal`` makes stdout a
     terminal, and ``columns`` is ``COLUMNS``: the width argparse wraps the
-    help to and, with ``terminal``, the terminal's.
+    help to and the graph is drawn at, also the terminal's with
+    ``terminal``; None leaves it unset on a stdout of no size. Without
+    ``exported``, ``COLUMNS`` is unset and the terminal alone is
+    ``columns`` wide, as under a shell that does not export it.
+    ``palette`` is the graph's: ``dark`` and ``light`` by the CLI theme on
+    a terminal of every colour, ``basic`` on one of 16. ``no_color`` sets
+    ``NO_COLOR`` and ``FORCE_COLOR`` for the colour detection to read.
     """
 
     golden: str
@@ -219,8 +317,11 @@ class Case:
     argv: tuple[str, ...] = ()
     state: str = "complete"
     colour: bool = False
-    columns: int = 100
+    columns: int | None = 100
     terminal: bool = False
+    palette: str = "dark"
+    no_color: bool = False
+    exported: bool = True
 
 
 def _forms(golden: str, *forms: tuple[str, ...], scenario: str = "fleet", **kw) -> list[Case]:
@@ -280,6 +381,45 @@ CASES = [
                                      ("report.json", "fleet", ("--json",)))
       for columns in (60, 80)],
     *_forms("help--100.txt", ("--help",), ("-h",), scenario="none"),
+    # The graph of every account's tokens per usage window, piped 100 columns
+    # wide by COLUMNS or by default, on a terminal of that width, with colour
+    # off by NO_COLOR over FORCE_COLOR, with --weeks reaching past the
+    # history, and from what the ledger kept once projects/ is gone. No line
+    # of the fleet's page is wider than 80 columns; the year's below tells
+    # the widths apart.
+    *_forms("graph.txt", ("--graph",), ("--g",), ("--graph", "--weeks", "58"), ("--graph", "--weeks", "1000"),
+            scenario="graph"),
+    Case("graph.txt", "graph", ("--graph",), columns=None),
+    Case("graph.txt", "graph", ("--graph",), terminal=True),
+    Case("graph.txt", "graph", ("--graph",), no_color=True),
+    Case("graph.txt", "graph", ("--graph",), state="kept"),
+    *[Case(f"graph--{width}.txt", "graph", ("--graph",), columns=width) for width in (40, 52, 60, 80, 200)],
+    Case("graph--dark.txt", "graph", ("--graph",), colour=True),
+    Case("graph--light.txt", "graph", ("--graph",), colour=True, palette="light"),
+    Case("graph--basic.txt", "graph", ("--graph",), colour=True, palette="basic"),
+    Case("graph--reading.txt", "graph", ("--graph",), state="reading"),
+    Case("graph--reading--dark.txt", "graph", ("--graph",), state="reading", colour=True),
+    *_forms("graph--one.txt", ("--graph", "1"), ("--graph", "max@example.com"), ("--graph", "1", "1"),
+            scenario="graph"),
+    *_forms("graph--two.txt", ("--graph", "acme", "1"), ("--graph", "1", "3"), ("--graph", "3", "--graph", "1"),
+            scenario="graph"),
+    *_forms("graph--weeks2.txt", ("--graph", "--weeks", "2"), ("--weeks", "2", "--graph"), ("--graph", "--we=2"),
+            scenario="graph"),
+    # A history that begins this hour; one of 400 days at three widths, 100
+    # columns wide by default and on a terminal, as wide as the terminal
+    # without COLUMNS, and for one account.
+    Case("graph--fresh.txt", "graph-fresh", ("--graph",)),
+    Case("year.txt", "graph-year", ("--graph",)),
+    Case("year.txt", "graph-year", ("--graph",), columns=None),
+    Case("year.txt", "graph-year", ("--graph",), terminal=True),
+    Case("year--60.txt", "graph-year", ("--graph",), columns=60),
+    Case("year--60.txt", "graph-year", ("--graph",), columns=60, terminal=True, exported=False),
+    Case("year--200.txt", "graph-year", ("--graph",), columns=200),
+    Case("year--one.txt", "graph-year", ("--graph", "3")),
+    # Nothing to draw.
+    Case("graph--failed.txt", "graph", ("--graph",), state="failed"),
+    Case("graph--empty.txt", "graph", ("--graph",), state="empty"),
+    Case("graph--nobody.txt", "nobody", ("--graph",)),
 ]
 
 
@@ -289,15 +429,52 @@ def _encode(out: str) -> str:
     return "".join(line.replace("\x1b", "\\x1b") + "|\n" for line in out[:-1].split("\n"))
 
 
+class _FrozenStore(UsageStore):
+    """The usage store a command builds, on the frozen clock: its default
+    clock is bound to time.time where the class is defined."""
+
+    def __init__(self, cache_dir: Path, clock=None):
+        super().__init__(cache_dir, clock=lambda: NOW)
+
+
+def _fresh_styles() -> None:
+    """Empty Rich's caches of parsed styles: each keeps the colour codes of
+    the depth it was first drawn at, which another test may have chosen."""
+    for cached in (Style.parse, Style.normalize, Style._add, Style.clear_meta_and_links):
+        cached.cache_clear()
+
+
 def render(case: Case, home: Path, monkeypatch, capsys) -> str:
     """What ``cswap tokens`` prints for the case, encoded as its golden holds it."""
     sw = SCENARIOS[case.scenario](home, monkeypatch)
     STATES[case.state](sw, monkeypatch, home)
-    monkeypatch.setattr(printer, "_colors_enabled", case.colour)
+    monkeypatch.setattr(switcher, "UsageStore", _FrozenStore)
+    if case.no_color:
+        monkeypatch.setenv("NO_COLOR", "1")
+        monkeypatch.setenv("FORCE_COLOR", "1")
+        monkeypatch.setattr(printer, "_colors_enabled", None)
+    else:
+        monkeypatch.setattr(printer, "_colors_enabled", case.colour)
+    if case.palette == "light":
+        monkeypatch.setattr(printer, "_theme", "light")
+    elif case.palette == "basic":
+        monkeypatch.setattr(list_view, "_COLOR_SYSTEM", "standard")
+    if case.colour:
+        _fresh_styles()
     # The program name in the help and errors comes from argv[0]; argparse
     # wraps to COLUMNS.
     monkeypatch.setattr(sys, "argv", ["cswap", "tokens", *case.argv])
-    monkeypatch.setenv("COLUMNS", str(case.columns))
+    if case.columns is None or not case.exported:
+        monkeypatch.delenv("COLUMNS", raising=False)
+
+        def size(*_args):
+            if case.columns is None:
+                raise OSError("not a terminal")
+            return os.terminal_size((case.columns, 24))
+
+        monkeypatch.setattr(os, "get_terminal_size", size)
+    else:
+        monkeypatch.setenv("COLUMNS", str(case.columns))
     capsys.readouterr()
     if case.terminal:
         # Captured stdout that says it is a terminal, which printer asks.
@@ -355,8 +532,11 @@ def _check_golden(case: Case, actual: str, update: bool) -> None:
 
 
 def _case_id(case: Case) -> str:
+    width = f"@columns-{case.columns}" if case.columns not in (None, 100) and not case.terminal else ""
     terminal = f"@terminal-{case.columns}" if case.terminal else ""
-    return f"{case.golden}@{case.state}{terminal}:{' '.join(case.argv) or 'no-args'}"
+    unset = "@no-columns" if case.columns is None or not case.exported else ""
+    no_color = "@no-color" if case.no_color else ""
+    return f"{case.golden}@{case.state}{width}{terminal}{unset}{no_color}:{' '.join(case.argv) or 'no-args'}"
 
 
 def _update() -> bool:
@@ -390,6 +570,18 @@ def test_every_case_has_an_id_of_its_own():
     assert sorted(ids) == sorted(set(ids))
 
 
+@needs_tzset
+@pytest.mark.parametrize("case", [case for case in CASES if case.scenario == "nobody"], ids=_case_id)
+def test_the_graph_of_no_account_writes_nothing(case, temp_home, frozen, monkeypatch, capsys):
+    """Each form of the graph run with no account managed leaves the temporary home as it was."""
+    def tree():
+        return {path: (path.stat().st_mtime_ns, path.stat().st_size) for path in temp_home.rglob("*")}
+
+    before = tree()
+    render(case, temp_home, monkeypatch, capsys)
+    assert tree() == before
+
+
 # -- Refusals -----------------------------------------------------------------
 
 
@@ -402,6 +594,18 @@ REFUSALS = [
     (("--limit", "2.5"), "argument --limit: invalid int value: '2.5'"),
     (("--hours",), "argument --hours: expected one argument"),
     (("--limit",), "argument --limit: expected one argument"),
+    # The graph's options, in the order they are checked.
+    (("--weeks", "2"), "--weeks can only be used with --graph"),
+    (("--hours", "24", "--graph"), "--hours cannot be combined with --graph"),
+    (("--graph", "1", "--li", "3"), "--limit cannot be combined with --graph"),
+    (("--graph", "--limit", "1", "--hours", "1"), "--hours cannot be combined with --graph"),
+    (("--graph", "--hours", "1", "--json"), "--hours cannot be combined with --graph"),
+    (("--graph", "--limit", "1", "--json"), "--limit cannot be combined with --graph"),
+    (("--graph", "--json"), "--json cannot be combined with --graph"),
+    (("--graph", "--weeks", "0"), "--weeks must be a positive number of weeks"),
+    (("--graph", "--weeks", "-3", "--json"), "--json cannot be combined with --graph"),
+    (("--graph", "--weeks", "two"), "argument --weeks: invalid int value: 'two'"),
+    (("--graph", "1", "--weeks", "2", "3"), "unrecognized arguments: 3"),
 ]
 
 
@@ -419,6 +623,57 @@ def test_a_refused_form_keeps_its_error_text(argv, error, monkeypatch, capsys):
     out, err = capsys.readouterr()
     assert exc.value.code == 2 and out == ""
     assert err.splitlines()[-1] == f"cswap tokens: error: {error}"
+
+
+# -- The graph against the list -----------------------------------------------
+
+
+def _figure(window, closed: bool) -> dict:
+    """A graph window as the list's ``--json`` gives a token figure."""
+    fields = {"start": json_output._timestamp(window.start)}
+    if closed:
+        fields["end"] = json_output._timestamp(window.end)
+    return {**fields, "sent": window.sent, "received": window.received, "complete": window.complete}
+
+
+@needs_tzset
+@pytest.mark.parametrize(("scenario", "count"), [(display.fleet, 36), (display.billing_day, 13)],
+                         ids=["fleet", "billing-day"])
+def test_each_window_the_list_shows_is_the_same_on_the_graph(scenario, count, temp_home, frozen, monkeypatch):
+    """The list and the graph sum one ledger over the same spans.
+
+    On the fleet, and on three of its accounts with ``tokens.billingDay``
+    set, every account the list shows usage for (a sentinel aside): the
+    billing period and the one before it, while it is on the graph, and
+    each running window. A window whose reset has passed (the graph rolls it
+    forward) and a 5-hour reading with no window open (the list counts it
+    from the reading) have no list figure or no graph window to compare.
+    """
+    sw = _stored(scenario)(temp_home, monkeypatch)
+    sentinels = {a.slot for a in scenario().accounts if a.entry is not None and a.entry.sentinel is not None}
+    listed = {str(row["number"]): row["tokens"] for row in sw.list_accounts(json_output=True)["accounts"]}
+    compared = []
+    for account in sw.token_graph().accounts:
+        slot, series = str(account.number), account.series
+        if slot in sentinels:
+            continue
+        figures = listed[slot]
+        billing = series.billing.windows
+        pairs = [("period", billing[-1])]
+        if len(billing) > 1:
+            pairs.append(("previousPeriod", billing[-2]))
+        if "sevenDay" in figures:
+            pairs.append(("sevenDay", series.seven_day.now))
+        if "fiveHour" in figures and series.five_hour is not None and series.five_hour.windows:
+            pairs.append(("fiveHour", series.five_hour.now))
+        for key, window in pairs:
+            assert figures[key] == _figure(window, key == "previousPeriod"), (slot, key)
+            compared.append(key)
+        for figure in figures.get("scoped", []):
+            row = next(row for row in series.scoped if row.label == figure["name"])
+            assert {**figure, "name": None} == {"name": None, **_figure(row.now, False)}, (slot, figure["name"])
+            compared.append(figure["name"])
+    assert len(compared) == count, compared
 
 
 # -- The update ---------------------------------------------------------------

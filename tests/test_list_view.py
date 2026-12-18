@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import re
 import subprocess
@@ -12,6 +13,8 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
+from rich.console import Console, Group
+from rich.text import Span, Text
 
 from claude_swap import list_view, printer
 from claude_swap.json_output import USAGE_API_KEY, USAGE_RELOGIN_REQUIRED
@@ -346,6 +349,96 @@ class TestTerminal:
         )
         out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
         assert out.stdout.split() == ["False", "False"]
+
+
+class TestPalette:
+    @pytest.mark.parametrize("color_system, dark, light", [
+        ("truecolor", Palette.DARK, Palette.LIGHT),
+        ("256", Palette.DARK, Palette.LIGHT),
+        ("standard", Palette.BASIC, Palette.BASIC),
+    ])
+    def test_the_terminal_and_theme_choose_the_palette(self, monkeypatch, color_system, dark, light):
+        monkeypatch.setattr(list_view, "_COLOR_SYSTEM", color_system)
+        assert list_view.palette() == dark
+        printer.set_theme("light")
+        try:
+            assert list_view.palette() == light
+        finally:
+            printer.set_theme("dark")
+
+    def test_the_bar_layout_takes_its_palette_from_it(self, monkeypatch):
+        monkeypatch.setattr(list_view, "palette", lambda: Palette.LIGHT)
+        assert list_view.make_layout(5, 90.0, None, ["5h", "7d"], [38]).palette == Palette.LIGHT
+
+
+class TestWrap:
+    TITLE = "Tokens this computer sent per window (input + cache): the use, not the limit"
+
+    @pytest.mark.parametrize("columns, lines", [
+        (40, ["Tokens this computer sent per window", "(input + cache): the use, not the limit"]),
+        (60, ["Tokens this computer sent per window (input + cache): the", "use, not the limit"]),
+        (80, [TITLE]),
+    ])
+    def test_prose_wraps_at_words_within_the_width_and_keeps_no_trailing_blank(self, columns, lines):
+        wrapped = list_view.wrap(self.TITLE, columns)
+        assert [line.plain for line in wrapped] == lines
+        assert all(line.cell_len <= columns for line in wrapped)
+
+    def test_a_word_longer_than_the_width_is_folded(self):
+        assert [line.plain for line in list_view.wrap("a" * 25 + " b", 10)] == ["a" * 10, "a" * 10, "aaaaa b"]
+
+    def test_styles_carry_to_the_lines_they_fall_on_and_the_text_is_left_as_it_was(self):
+        text = Text.assemble(("│ now:", "dim"), " right of it the window still running.", style="bold")
+        wrapped = list_view.wrap(text, 12)
+        assert [line.plain for line in wrapped] == ["│ now: right", "of it the", "window still", "running."]
+        assert wrapped[0].spans == [Span(0, 6, "dim")] and not any(line.spans for line in wrapped[1:])
+        assert {line.style for line in wrapped} == {"bold"}
+        assert text.plain == "│ now: right of it the window still running."
+
+    def test_a_line_break_starts_a_new_line(self):
+        assert [line.plain for line in list_view.wrap("two\nlines here", 40)] == ["two", "lines here"]
+
+    @pytest.mark.parametrize("settings", [
+        {"overflow": "ellipsis"}, {"overflow": "crop"}, {"no_wrap": True},
+        {"justify": "right"}, {"justify": "center"}, {"justify": "full"},
+    ], ids=["ellipsis", "crop", "no-wrap", "right", "center", "full"])
+    def test_the_text_s_own_alignment_and_overflow_change_no_line(self, settings):
+        prose = "Tokens this computer sent per window " + "x" * 45 + " end"
+        lines = ["Tokens this computer sent per window", "x" * 40, "xxxxx end"]
+        assert [line.plain for line in list_view.wrap(prose, 40)] == lines
+        assert [line.plain for line in list_view.wrap(Text(prose, **settings), 40)] == lines
+
+    @pytest.mark.parametrize("columns", [0, -1])
+    def test_a_width_under_one_cell_is_taken_as_one(self, columns):
+        assert [line.plain for line in list_view.wrap("ab", columns)] == ["a", "b"]
+
+    @pytest.mark.parametrize("settings", [
+        {"overflow": "ellipsis"}, {"overflow": "crop"}, {"overflow": "ignore"}, {"no_wrap": True},
+        {"justify": "right"}, {"justify": "center"}, {"justify": "full"},
+        {"justify": "right", "overflow": "ellipsis", "no_wrap": True},
+    ], ids=["ellipsis", "crop", "ignore", "no-wrap", "right", "center", "full", "all-three"])
+    def test_the_lines_carry_none_of_the_text_s_layout_to_where_they_are_drawn(self, settings):
+        # Drawn on its own, as a Group draws each line, a line would apply what it carries.
+        prose = "Tokens this computer sent per window " + "x" * 45 + " end"
+
+        def drawn(lines, width):
+            out = io.StringIO()
+            Console(file=out, width=width, color_system=None).print(Group(*lines))
+            return out.getvalue()
+
+        text = Text(prose, **settings)
+        lines = list_view.wrap(text, 40)
+        assert {(line.justify, line.overflow, line.no_wrap) for line in lines} == {(None, None, None)}
+        # The Text given keeps its own.
+        assert (text.justify, text.overflow, text.no_wrap) == (
+            settings.get("justify"), settings.get("overflow"), settings.get("no_wrap"))
+        for width in (30, 60):
+            assert drawn(lines, width) == drawn(list_view.wrap(prose, 40), width)
+
+    @pytest.mark.parametrize("columns", [1, 0])
+    def test_a_character_wider_than_the_width_keeps_a_line_of_its_own(self, columns):
+        assert [line.plain for line in list_view.wrap("中文字", columns)] == ["中", "文", "字"]
+        assert [line.plain for line in list_view.wrap("a中b", columns)] == ["a", "中", "b"]
 
 
 # ---------------------------------------------------------------------------

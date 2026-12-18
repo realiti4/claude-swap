@@ -20,7 +20,7 @@ from datetime import datetime, timezone
 
 import pytest
 
-from claude_swap import subscription, token_windows, tokens
+from claude_swap import subscription, token_series, token_windows, tokens
 from claude_swap.locking import FileLock
 
 DAY = 86400
@@ -99,6 +99,34 @@ def _utc():
         finally:
             zone.undo()
             time.tzset()
+
+
+# Half an hour off UTC's hours and no clock change, as a POSIX rule: log
+# stamps read back unchanged, and a local time taken for UTC is 5:30 off.
+KOLKATA = "IST-5:30"
+
+
+@pytest.fixture
+def zone(request):
+    """The local zone ``request.param`` for one test, over the module's UTC
+    (None keeps UTC); skipped where there is no ``time.tzset``. Hour starts
+    cached in another zone are dropped, so the test computes its own."""
+    spec = getattr(request, "param", None)
+    if spec is None:
+        yield
+        return
+    if not hasattr(time, "tzset"):
+        pytest.skip("no time.tzset")
+    with pytest.MonkeyPatch.context() as local:
+        local.setenv("TZ", spec)
+        time.tzset()
+        tokens._hour_start.cache_clear()
+        try:
+            yield
+        finally:
+            local.undo()
+            time.tzset()
+            tokens._hour_start.cache_clear()
 
 
 @pytest.fixture
@@ -2571,6 +2599,17 @@ def test_a_scan_takes_its_deadline_once_the_ledger_is_loaded(env, monkeypatch, s
     assert refresh.deadline <= max(budget_end, after + tokens.MIN_SCAN_S)
 
 
+@pytest.mark.parametrize("budget", [None, 1.25, -0.5], ids=["whole-budget", "part-kept", "all-kept"])
+def test_a_deadline_ends_the_budget_after_the_start_or_reads_a_little_once_it_is_spent(monkeypatch, budget):
+    # A command that keeps part of the budget for work after the read passes
+    # the rest; what it keeps never stops a read before MIN_SCAN_S.
+    monkeypatch.setattr(tokens.time, "monotonic", lambda: 1000.0)
+    kept = {} if budget is None else {"budget": budget}
+    reads = tokens.SCAN_BUDGET_S if budget is None else budget
+    assert tokens.deadline_for(999.0, **kept) == max(999.0 + reads, 1000.0 + tokens.MIN_SCAN_S)
+    assert tokens.deadline_for(990.0, **kept) == 1000.0 + tokens.MIN_SCAN_S
+
+
 def test_a_scan_loads_the_config_home_of_when_it_started(env, monkeypatch, tmp_path):
     # The load thread takes no path from the environment, so one that
     # outlives its command, or its test, still reads the ledger it was
@@ -3014,6 +3053,20 @@ def test_old_requests_are_folded_into_hourly_sums_and_the_period_sum_is_unchange
     assert ledger.totals(0)["1"]["calls"] == 1  # the per-prompt views keep 8 days
     [after] = tokens.Ledger(backup, config_dir=config).span_totals([span], ROSTER)
     assert (after.sent, after.received) == (107, 4)
+
+
+def test_the_requests_held_are_those_kept_one_by_one_and_a_load_holds_them(env):
+    # What cswap tokens --graph sizes its read reserve by before it reads:
+    # a folded request does not count, and a response seen twice counts once.
+    backup, config, project = env
+    now = time.time()
+    old, recent = now - 20 * DAY, now - 2 * DAY
+    _write(project / "s.jsonl", [_user(old), _reply(old + 1, "m1"), _reply(old + 2, "m2"),
+                                 _user(recent), _reply(recent + 1, "m3"), _reply(recent + 1, "m3"),
+                                 _reply(recent + 2, "m4")])
+    ledger = _ledger(backup, config, clock=_clock(now))
+    assert ledger._hours and ledger.request_count() == 2
+    assert tokens.Ledger(backup, config_dir=config, clock=_clock(now)).request_count() == 2
 
 
 def test_the_fold_waits_for_a_complete_scan(env, monkeypatch):
@@ -4087,6 +4140,173 @@ def test_requests_are_kept_one_by_one_for_eight_days(env):
     ledger = _ledger(backup, config, clock=_clock(now))
     assert tokens.RETENTION_S == 8 * DAY
     assert [r.msg_id for r in ledger._requests] == ["m2"]
+
+
+# -- Every window of an account in one pass (Ledger.history) -------------------
+
+
+def _recount(requests, cells, ingest_from, span):
+    """Sum a history over ``span`` one entry at a time, by span_totals' rule."""
+    sums = [0, 0, 0, 0]
+    entries = [(r.sent_ts, r.model or "", r.input_tokens, r.cache_read, r.cache_write, r.output_tokens)
+               for r in requests if span.start <= r.sent_ts < span.end]
+    if span.start < ingest_from:
+        entries += [cell for cell in cells
+                    if tokens._floor_hour(span.start) <= cell[0] < tokens._floor_hour(span.end)]
+    for _at, model, inp, read, write, out in entries:
+        if span.fragment is None or span.fragment in model:
+            sums[0] += inp + read + write
+            sums[1] += out
+            sums[2] += read
+            sums[3] += write
+    return tuple(sums)
+
+
+@pytest.mark.parametrize("zone", [None, KOLKATA], indirect=True, ids=["utc", "kolkata"])
+def test_the_history_sums_what_span_totals_sums_with_a_cswap_run_session_pinned(env, zone):
+    # 20 days of seeded requests: default-login sessions that the switch log
+    # credits to slots 1 and 3, and a `cswap run 2` session and its resume
+    # five days ago, which copies it up to then and goes on beside it, both
+    # credited to account 2 by their owner record. The fold at eight days
+    # puts the older ones into hourly sums. A TokenIndex over each account's
+    # history sums what span_totals sums, so a graph and the list credit
+    # every request alike.
+    backup, config, project = env
+    # A fixed clock off the whole hour, so the seed decides every time.
+    now = _when(2026, 12, 20, 8, 40, 17)
+    rng = random.Random(23)
+    roster = _with_logins()
+    tags = roster.tags()
+    two = tags["2"]
+    models = ("claude-opus-5-5", "claude-fable-5-1", "claude-sonnet-4-5")
+
+    def prompts(count, first, last, name):
+        records = []
+        for i, at in enumerate(sorted(rng.uniform(first, last) for _ in range(count))):
+            usage = dict(inp=rng.randrange(1, 2000), cache_read=rng.randrange(20000),
+                         cache_write=rng.randrange(3000), out=rng.randrange(1, 500), model=rng.choice(models))
+            records += [_user(at, f"{name}{i}"), _reply(at + 1, f"{name}-{i}", **usage)]
+        return records
+
+    early = [_owner("acct-2"), *prompts(110, now - 19 * DAY, now - 5 * DAY, "r")]
+    files = {f"default{n}": prompts(200, now - 20 * DAY, now - 60, f"d{n}") for n in range(3)}
+    files["run"] = early + prompts(40, now - 5 * DAY + 300, now - 60, "s")
+    files["resume"] = early + prompts(30, now - 5 * DAY + 600, now - 60, "x")
+    switches = [(now - 20 * DAY + k * 37 * 3600 + 0.5, *(("3", "1") if k % 2 else ("1", "3")))
+                for k in range(13)]
+    assert sum(len(json.dumps(r, separators=(",", ":"))) + 1 for records in files.values() for r in records) < 1_000_000
+    _log_switches(backup, *switches)
+    for name, records in files.items():
+        _write(project / f"{name}.jsonl", records)
+        os.utime(project / f"{name}.jsonl", (now - 30, now - 30))
+    _ledger(backup, config, roster, clock=_clock(now))
+    # Sums per model from later on than the history start.
+    own = backup / "history" / tokens.CACHE_FILENAME
+    raw = json.loads(own.read_text(encoding="utf-8"))
+    raw["modelsFrom"] = now - 15 * DAY
+    own.write_text(json.dumps(raw), encoding="utf-8")
+    ledger = tokens.Ledger(backup, config_dir=config, clock=_clock(now))
+    coverage = ledger.coverage()
+    assert ledger._requests and ledger._hours and ledger._copies
+    assert coverage.models_from == now - 15 * DAY > coverage.history_from
+
+    history = ledger.history(roster, tags.values())
+    assert sum(len(requests) for requests, _cells in history.values()) == len(ledger._requests)
+    # The run session pays with account 2, which the switch log never made live.
+    timeline = ledger._timeline(roster)
+    assert len(history[two][0]) > 50 and all(timeline.at(r.sent_ts) != two for r in history[two][0])
+    assert history[two][1]
+
+    points = [now - 32 * DAY + rng.random() * 33 * DAY for _ in range(60)]
+    points += [coverage.ingest_from, coverage.history_from, coverage.models_from, now]
+    spans = []
+    for _ in range(160):
+        start, end = sorted(rng.sample(points, 2))
+        spans += [tokens.Span(tag, start, rng.choice((None, "fable", "opus")), end) for tag in tags.values()]
+    indexes = {tag: token_series.TokenIndex(requests, cells, coverage.ingest_from)
+               for tag, (requests, cells) in history.items()}
+    counts = ledger.span_totals(spans, roster)
+    assert sum(count.sent > 0 for count in counts) > 240
+    for span, count in zip(spans, counts):
+        sums = indexes[span.tag].window(span.start, span.end, span.fragment)
+        assert sums[:2] == (count.sent, count.received), span
+        assert sums == _recount(*history[span.tag], coverage.ingest_from, span), span
+        assert token_series.complete(span.start, span.end, coverage, span.fragment) == count.complete, span
+
+    # With a transcript written two days ago still unread, a span that ended
+    # by the fold line stays complete, as nothing sent before it is read.
+    ledger._pending_until = now - 2 * DAY
+    coverage = ledger.coverage()
+    for span, count in zip(spans, ledger.span_totals(spans, roster)):
+        expected = count.complete
+        if span.end <= coverage.ingest_from:
+            expected = span.start >= coverage.history_from and (
+                span.fragment is None or span.start >= coverage.models_from)
+        assert token_series.complete(span.start, span.end, coverage, span.fragment) == expected, span
+
+
+def test_the_history_holds_the_requests_by_send_time_and_the_hourly_sums_by_hour(env):
+    backup, config, project = env
+    now = float(int(time.time()))
+    one = ROSTER.tags()["1"]
+    _write(project / "s.jsonl", [
+        _user(now - 9 * DAY), _reply(now - 9 * DAY + 1, "m1", inp=10, cache_read=20, cache_write=30, out=40),
+        _user(now - 10 * DAY), _reply(now - 10 * DAY + 1, "m2", inp=1, cache_read=2, cache_write=3, out=4,
+                                      model="claude-fable-5-1"),
+        _user(now - 60), _reply(now - 59, "m3"), _user(now - 120), _reply(now - 119, "m4"),
+    ])
+    ledger = _ledger(backup, config, clock=_clock(now))
+    saved = _files_as_they_are(backup)
+    history = ledger.history(ROSTER, [one, ROSTER.tags()["2"]])
+    requests, cells = history[one]
+    assert [r.msg_id for r in requests] == ["m4", "m3"]
+    assert cells == [(tokens._floor_hour(now - 10 * DAY), "claude-fable-5-1", 1, 2, 3, 4),
+                     (tokens._floor_hour(now - 9 * DAY), "claude-opus-5-5", 10, 20, 30, 40)]
+    assert history[ROSTER.tags()["2"]] == ([], [])
+    assert set(history) == {one, ROSTER.tags()["2"]}
+    assert ledger.history(ROSTER, []) == {}
+    # Reading the history writes nothing.
+    assert _files_as_they_are(backup) == saved
+
+
+def _files_as_they_are(root):
+    """Each file under ``root`` with its inode and modification time."""
+    return {path: (path.stat().st_ino, path.stat().st_mtime_ns) for path in root.rglob("*") if path.is_file()}
+
+
+@pytest.mark.parametrize("zone", [None, KOLKATA], indirect=True, ids=["utc", "kolkata"])
+def test_an_hour_key_reads_back_as_the_hour_it_names(zone):
+    start = _when(2027, 12, 31, 20)
+    for hour in range(0, 2 * 366 * 24, 7):
+        ts = start + hour * 3600 + 1799.5
+        assert tokens._hour_start(tokens._hour_key(ts)) == tokens._floor_hour(ts)
+    assert tokens._hour_start("2028-02-29T05") == _when(2028, 2, 29, 5)
+    assert tokens._hour_start("2026-02-30T05") == _when(2026, 2, 28, 23, 30)
+
+
+def test_a_damaged_hour_key_sums_in_the_history_as_span_totals_sums_it(env):
+    # The load checks a key's shape only, and span_totals compares keys as
+    # text: February 30 counts in a span that holds February's last hour.
+    backup, config, project = env
+    now = float(int(time.time()))
+    _write(project / "s.jsonl", [_user(now - 60), _reply(now - 59, "m1")])
+    _ledger(backup, config, clock=_clock(now))
+    one = ROSTER.tags()["1"]
+    keys = ("2026-02-28T22", "2026-02-28T23", "2026-02-30T05", "2025-02-29T05", "2026-03-01T00", "0000-01-01T00")
+    _with_hours(backup, {one: {key: {"claude-opus-5-5": [10**n, 0, 0, n]} for n, key in enumerate(keys)}})
+    ledger = tokens.Ledger(backup, config_dir=config, clock=_clock(now))
+    requests, cells = ledger.history(ROSTER, [one])[one]
+    assert [(cell[0], cell[2]) for cell in cells] == [
+        (_when(2025, 2, 28, 23, 30), 1000), (_when(2026, 2, 28, 22), 1), (_when(2026, 2, 28, 23), 10),
+        (_when(2026, 2, 28, 23, 30), 100), (_when(2026, 3, 1), 10000)]
+    index = token_series.TokenIndex(requests, cells, ledger.coverage().ingest_from)
+    edges = [_when(2025, 2, 28, 23), _when(2025, 3, 1), _when(2026, 2, 28, 22, 30), _when(2026, 2, 28, 23),
+             _when(2026, 2, 28, 23, 59), _when(2026, 3, 1), _when(2026, 3, 1, 0, 30), _when(2026, 3, 2)]
+    spans = [tokens.Span(one, start, None, end) for start, end in itertools.combinations(edges, 2)]
+    counts = ledger.span_totals(spans, ROSTER)
+    assert {count.sent for count in counts} >= {1, 110, 1000, 10000}
+    for span, count in zip(spans, counts):
+        assert index.window(span.start, span.end)[:2] == (count.sent, count.received), span
 
 
 H = 3600

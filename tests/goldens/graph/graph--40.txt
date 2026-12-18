@@ -1,0 +1,74 @@
+Tokens this computer sent per window|
+(input + cache): the use, not the limit|
+  1  max@example.com  · Max 5x|
+                        peak    now|
+     ├ billing    ░│█   5.2G   5.2G|
+     ├ 7d       ░_▇│█   2.8G   2.8G  62%|
+     ├ Fable    ░__│█   318M   318M 100%|
+     ├ Opus 4.8 ░__│█    45M    45M  41%|
+     └ 5h          │█   128M   128M  34%|
+  2  dev@example.com  [personal]  · Pro|
+                        peak    now|
+     ├ billing    ░│█   1.4M   1.4M|
+     ├ 7d       ░__│█    32M    32M  21%|
+     └ 5h          │█   1.4M   1.4M   8%|
+  3  acme  dev@exa…  [Acme Corp]  · Team|
+                        peak    now|
+     ├ billing    ░│█   1.6G   1.6G|
+     ├ Fable    ░__│█   300M   300M  55%|
+     └ 5h          │_      0      0  12%|
+  4  ops@globex.example  · Enterprise|
+                        peak    now|
+     ├ billing    ░│█    41M    41M|
+     ├ 7d       ░__│█    41M    41M  18%|
+     ├ Fable    ░__│█    12M    12M   9%|
+     └ 5h          │█   3.0M   3.0M|
+  5  ultra@example.com  · Ultra|
+                        peak    now|
+     ├ billing     │░         ≥1.7G|
+     ├ 7d       ░▅_│█   1.1G   1.1G  60%|
+     └ Fable    ░__│█   250M   250M  99%|
+  6  api-key-6@token.local|
+                        peak    now|
+     └ billing    ░│█    45k    45k|
+  7  old-max@example.com  · Max 20x|
+                        peak    now|
+     ├ billing    ░│█   900k   900k|
+     ├ 7d       ░_█│_   900k      0|
+     └ 5h          │█   900k   900k  20%|
+  8  lapsed@example.com  · Free|
+                        peak    now|
+     ├ billing    ░│█   2.0M   2.0M|
+     └ 7d       ░__│█   2.0M   2.0M   3%|
+  9  relo…  · Max 5x  · last read 3h ago|
+                        peak    now|
+     ├ billing    ░│█    88M    88M|
+     ├ 7d       ░█_│_    88M      0  41%|
+     └ 5h          │_      0      0  41%|
+ 10  busy@example.com  · Max 5x|
+                        peak    now|
+     └ billing    ░│█    72M    72M|
+ 11  expired@example.com|
+                        peak    now|
+     ├ billing    ░│_      0      0|
+     ├ 7d       ░__│_      0      0  41%|
+     └ 5h          │_      0      0  41%|
+ 12  idle…  · Max 5x  · last read 6h ago|
+                        peak    now|
+     ├ billing    ░│█   4.0M   4.0M|
+     └ 7d       ░__│█   4.0M   4.0M   5%|
+ 13  setup-token-13@token.local|
+                        peak    now|
+     ├ billing    ░│█    812    812|
+     └ 7d       ░__│█    812    812 100%|
+│ now: right of it the window still|
+running. Columns: billing periods; weeks|
+(each row by its own reset); the 5h row|
+shows only the window still running.|
+Each row is scaled to its peak. _|
+nothing sent.|
+░ began before the history (Nov 20).|
+Per-account figures are an estimate:|
+each request is credited from cswap's|
+switch log, and the server's usage|
+reading wins where they disagree.|

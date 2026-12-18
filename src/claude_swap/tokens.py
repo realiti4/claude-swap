@@ -250,6 +250,8 @@ for the throttle and for the pause rule above.
 from __future__ import annotations
 
 import bisect
+import calendar
+import functools
 import hashlib
 import json
 import logging
@@ -260,9 +262,10 @@ import sys
 import threading
 import time
 from collections import defaultdict
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from operator import attrgetter, itemgetter
 from pathlib import Path
 from stat import S_ISREG
 from typing import NamedTuple
@@ -327,6 +330,13 @@ _MAX_REQUEST_S = 15 * 60
 # *uncertain*: their account rests on Claude Code having adopted the new
 # login at once (see "Known limitation" above).
 UNCERTAIN_AFTER_SWITCH_S = 60.0
+
+# The sentence cswap tokens and its graph state the estimate in
+# (docs/tokens.md, "Which account a request is charged to").
+ESTIMATE_NOTE = (
+    "Per-account figures are an estimate: each request is credited from cswap's "
+    "switch log, and the server's usage reading wins where they disagree."
+)
 
 # The model id Claude Code writes on records it made up locally (for example
 # an interruption notice). These made no API request, so none is counted for
@@ -965,6 +975,25 @@ def _floor_hour(ts: float) -> float:
 def _hour_key(ts: float) -> str:
     """The UTC hour a request falls in, as the ``hours`` key ("2026-11-14T07")."""
     return datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%dT%H")
+
+
+@functools.lru_cache(maxsize=16384)
+def _hour_start(key: str) -> float | None:
+    """When the hour an ``hours`` key names began, placed where
+    :meth:`Ledger.span_totals`, which compares keys as text, orders it.
+
+    The load checks a key's shape only (``_HOUR_KEY``), so a damaged file
+    can hold a day its month lacks (February 30). Such a key sorts after
+    the month's last hour and is placed half an hour into it; one of year 0
+    sorts before every time and is None.
+    """
+    year, month, day, hour = int(key[0:4]), int(key[5:7]), int(key[8:10]), int(key[11:13])
+    if year < 1:
+        return None
+    last = calendar.monthrange(year, month)[1]
+    if day > last:
+        return float(calendar.timegm((year, month, last, 23, 30, 0)))
+    return float(calendar.timegm((year, month, day, hour, 0, 0)))
 
 
 def _cleanup_period_s(config_home: Path) -> float:
@@ -2225,6 +2254,11 @@ class Ledger:
 
         return timeline, credit
 
+    def request_count(self) -> int:
+        """How many requests the ledger holds one by one (:data:`RETENTION_S`):
+        what the time of a save, or of sums over many windows, grows with."""
+        return len(self._requests)
+
     def coverage(self) -> Coverage:
         """How far the ledger has read (see :class:`Coverage`)."""
         return Coverage(
@@ -2280,6 +2314,40 @@ class Ledger:
                     counts[i].complete = False
             counts[i].complete = counts[i].complete and coverage.covers(span.start)
         return counts
+
+    def history(
+        self, roster: Roster, tags: Collection[str]
+    ) -> dict[str, tuple[list[_Request], list[tuple[float, str, int, int, int, int]]]]:
+        """Each of ``tags``' token history, for sums over many windows
+        (``token_series.TokenIndex``).
+
+        Per tag: its raw requests by send time, credited as
+        :meth:`span_totals` credits them with ``roster`` (a ``cswap run``
+        session's to its owner's identity), and its hourly sums by hour, each
+        ``(hour start, model, input, cache read, cache write, output)`` with
+        the hour placed as :func:`_hour_start` says. One pass credits every
+        raw request once.
+        """
+        wanted = set(tags)
+        requests: dict[str, list[_Request]] = {tag: [] for tag in wanted}
+        if wanted:
+            credit = self._crediting(roster)[1]
+            for request in self._requests:
+                kept = requests.get(credit(request)[0])
+                if kept is not None:
+                    kept.append(request)
+        hours = self._hours
+        out = {}
+        for tag in wanted:
+            cells = [
+                (hour, model, *counts)
+                for key, models in (hours.get(tag) or {}).items()
+                if (hour := _hour_start(key)) is not None
+                for model, counts in models.items()
+            ]
+            cells.sort(key=itemgetter(0))
+            out[tag] = (sorted(requests[tag], key=attrgetter("sent_ts")), cells)
+        return out
 
     def prompts(self, since: float = 0.0, roster: Roster | None = None) -> list[Prompt]:
         """Every prompt with a request sent at or after ``since``, oldest
@@ -2414,11 +2482,13 @@ def transcripts_present(config_dir: Path | None = None) -> bool:
     return (home / "projects").is_dir()
 
 
-def deadline_for(started: float) -> float:
+def deadline_for(started: float, budget: float = SCAN_BUDGET_S) -> float:
     """The ``time.monotonic`` instant a refresh begun for a command that
-    started at ``started`` must stop reading by: :data:`SCAN_BUDGET_S` after
-    the start, or :data:`MIN_SCAN_S` from now when that has passed."""
-    return max(started + SCAN_BUDGET_S, time.monotonic() + MIN_SCAN_S)
+    started at ``started`` must stop reading by: ``budget`` seconds after
+    the start, :data:`SCAN_BUDGET_S` unless the command keeps some of it for
+    work of its own after the read, or :data:`MIN_SCAN_S` from now when that
+    has passed."""
+    return max(started + budget, time.monotonic() + MIN_SCAN_S)
 
 
 class Refresh:

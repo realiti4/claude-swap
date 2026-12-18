@@ -16,6 +16,7 @@ import pytest
 from claude_swap import __version__
 from claude_swap import cli
 from claude_swap.credentials import ActiveCredentials
+from claude_swap.exceptions import AccountNotFoundError
 from claude_swap.printer import warning
 from claude_swap.settings import set_setting
 from claude_swap.switcher import ClaudeAccountSwitcher
@@ -3462,6 +3463,64 @@ class TestTokensCommand:
             switcher_cls.return_value.token_report.return_value = (totals, prompts, coverage, failed)
             cli.main()
         assert "1 calls (120 sent) left within 60s after a switch" in capsys.readouterr().out
+
+    @pytest.mark.parametrize("argv, accounts, weeks", [
+        (["--graph"], [], None),
+        (["--graph", "3", "dev", "--weeks", "8"], ["3", "dev"], 8),
+        (["--weeks", "2", "--graph", "3", "--graph", "4"], ["3", "4"], 2),
+        # No row reaches back further than the history keeps.
+        (["--graph", "--weeks", "100000"], [], 58),
+    ], ids=["every-account", "named", "named-twice", "weeks-clamped"])
+    def test_graph_draws_the_switcher_s_rows_and_never_runs_the_report(self, capsys, argv, accounts, weeks):
+        from claude_swap.token_series import TokenGraph
+
+        with patch("claude_swap.cli.ClaudeAccountSwitcher") as switcher_cls, \
+             patch.object(sys, "argv", ["claude-swap", "tokens", *argv]):
+            switcher_cls.return_value.token_graph.return_value = TokenGraph((), None, 0.0)
+            switcher_cls.return_value.token_report.side_effect = AssertionError("report")
+            cli.main()
+        switcher_cls.return_value.token_graph.assert_called_once_with(accounts, weeks)
+        assert isinstance(switcher_cls.call_args.kwargs["token_budget_from"], float)
+        assert capsys.readouterr().out == "No Claude Code logs on this computer to count.\n"
+
+    def test_the_report_never_draws_the_graph(self, capsys):
+        with patch("claude_swap.cli.ClaudeAccountSwitcher") as switcher_cls, \
+             patch.object(sys, "argv", ["claude-swap", "tokens"]):
+            switcher_cls.return_value.token_report.return_value = self._report()
+            switcher_cls.return_value.token_graph.side_effect = AssertionError("graph")
+            cli.main()
+        assert "#1" in capsys.readouterr().out
+
+    @pytest.mark.parametrize("graph, note", [
+        (None, "No accounts are managed yet."),
+        ("failed", "Token counts failed: an error stopped them this run (see claude-swap.log)."),
+        ("empty", "No Claude Code logs on this computer to count."),
+    ], ids=["no-account", "failed", "no-transcripts"])
+    def test_graph_with_nothing_to_draw_says_why(self, capsys, graph, note):
+        from claude_swap.token_series import TokenGraph
+
+        result = None if graph is None else TokenGraph((), None, 0.0, failed=graph == "failed")
+        with patch("claude_swap.cli.ClaudeAccountSwitcher") as switcher_cls, \
+             patch.object(sys, "argv", ["claude-swap", "tokens", "--graph"]):
+            switcher_cls.return_value.token_graph.return_value = result
+            cli.main()
+        out, err = capsys.readouterr()
+        assert (out, err) == (note + "\n", "")
+
+    @pytest.mark.parametrize("raised, code, stream, text", [
+        (AccountNotFoundError("No account found with identifier: nobody"), 1, "err",
+         "Error: No account found with identifier: nobody\n"),
+        (KeyboardInterrupt(), 130, "out", "\nOperation cancelled\n"),
+    ], ids=["unknown-account", "interrupted"])
+    def test_graph_ends_a_handled_error_with_its_exit_code(self, capsys, raised, code, stream, text):
+        with patch("claude_swap.cli.ClaudeAccountSwitcher") as switcher_cls, \
+             patch.object(sys, "argv", ["claude-swap", "tokens", "--graph", "nobody"]), \
+             pytest.raises(SystemExit) as exc:
+            switcher_cls.return_value.token_graph.side_effect = raised
+            cli.main()
+        out, err = capsys.readouterr()
+        assert exc.value.code == code
+        assert {"out": out, "err": err}[stream] == text and {"out": err, "err": out}[stream] == ""
 
     @pytest.mark.parametrize("failed", [False, True], ids=["no-transcripts", "failed"])
     def test_human_report_without_a_read_says_only_whether_it_failed(self, capsys, failed):

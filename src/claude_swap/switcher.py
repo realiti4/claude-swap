@@ -126,6 +126,7 @@ if TYPE_CHECKING:
     # Imported at run time only where the token figures are on (tokens.show).
     from claude_swap import token_windows
     from claude_swap import tokens as token_ledger
+    from claude_swap.token_series import TokenGraph
     from claude_swap.token_windows import AccountTokens
 
 from claude_swap.usage_store import (
@@ -399,6 +400,11 @@ _TOKEN_WAIT_SLACK_S = 1.0
 # How long after a command started a late refresh may still save its progress
 # before it is cancelled.
 _TOKEN_SAVE_WAIT_S = 4.5
+# Kept from the read budget of cswap tokens --graph for crediting and summing
+# every window after the read, a floor plus a share per request the ledger
+# holds one by one, which that work grows with (tokens.deadline_for).
+_GRAPH_RESERVE_S = 0.3
+_GRAPH_RESERVE_PER_REQUEST_S = 3e-6
 
 
 @dataclass
@@ -412,6 +418,30 @@ class TokenView:
     coverage: token_ledger.Coverage | None
     skipped: bool = False
     failed: bool = False
+
+
+@dataclass
+class _GraphInputs:
+    """What ``cswap tokens --graph`` draws from, read once
+    (``ClaudeAccountSwitcher._graph_inputs``): the named slots in list
+    order, every slot's record and every managed email in list order, how
+    far the ledger has read (None when nothing was: ``failed`` when an error
+    stopped the read, else Claude Code has no transcripts here) and when;
+    then per named slot its identity tag, stored usage reading and plan
+    record, the billing day setting, and each tag's history
+    (``tokens.Ledger.history``)."""
+
+    slots: list[str]
+    records: dict[str, dict]
+    emails: list[str]
+    coverage: token_ledger.Coverage | None
+    now: float
+    failed: bool = False
+    tags: dict[str, str] = dataclasses.field(default_factory=dict)
+    entries: dict[str, UsageEntry] = dataclasses.field(default_factory=dict)
+    plans: dict[str, dict] = dataclasses.field(default_factory=dict)
+    billing_day: int | None = None
+    history: dict[str, tuple[list, list]] = dataclasses.field(default_factory=dict)
 
 
 def _stored_logins(data: dict) -> dict[tuple[str, str], str]:
@@ -8056,6 +8086,134 @@ class ClaudeAccountSwitcher:
         if coverage.scanned_at is None and not token_ledger.transcripts_present():
             return {}, [], None, False
         return ledger.totals(since, roster), ledger.prompts(since, roster), coverage, False
+
+    def graph_slots(self, identifiers: list[str], data: dict) -> list[str]:
+        """The slots ``identifiers`` name in the account list ``data``, by
+        number, alias or email: in list order, each once; every slot when
+        none is named.
+
+        Raises:
+            AccountNotFoundError: an identifier names no account.
+            ConfigError: an email names several accounts.
+        """
+        accounts = data.get("accounts") or {}
+        order = [str(num) for num in data.get("sequence") or [] if str(num) in accounts]
+        if not identifiers:
+            return order
+        named = set()
+        for identifier in identifiers:
+            num = self._resolve_account_identifier(identifier, data)
+            if not num:
+                raise AccountNotFoundError(f"No account found with identifier: {identifier}")
+            if num not in accounts:
+                raise AccountNotFoundError(f"Account-{num} does not exist")
+            named.add(num)
+        return [num for num in order if num in named]
+
+    def _graph_inputs(self, identifiers: list[str]) -> _GraphInputs | None:
+        """Read what ``cswap tokens --graph`` draws from, once (``_GraphInputs``).
+
+        First the accounts ``identifiers`` names (:meth:`graph_slots`); then
+        one bounded refresh of the ledger, as :meth:`token_report` runs it,
+        save that its read stops ``_GRAPH_RESERVE_S`` and a share per request
+        the ledger holds earlier, for the sums after it; then each named
+        account's stored usage reading (the last good one, whatever its age,
+        read without a fetch), plan record and history. No network: the live
+        login is read once to tell the active slot, as for ``cswap tokens``.
+        None when no account is managed, before anything else is read.
+
+        Raises:
+            AccountNotFoundError, ConfigError: as :meth:`graph_slots`.
+        """
+        from claude_swap import tokens as token_ledger
+
+        origin = self._token_budget_from
+        if origin is None:
+            origin = time.monotonic()
+        data = self._get_sequence_data_migrated() or {}
+        slots = self.graph_slots(identifiers, data)
+        if not slots:
+            return None
+        records = data.get("accounts") or {}
+        emails = [records[num].get("email", "") for num in self.graph_slots([], data)]
+        roster = self.token_roster(data=data)
+        ledger = token_ledger.ledger_for(self.backup_dir)
+        reserve = _GRAPH_RESERVE_S + _GRAPH_RESERVE_PER_REQUEST_S * ledger.request_count()
+        deadline = token_ledger.deadline_for(origin, budget=token_ledger.SCAN_BUDGET_S - reserve)
+        # Without transcripts the refresh reads only the account changes logged.
+        if not ledger.refresh(roster, deadline=deadline, force=True):
+            return _GraphInputs(slots, records, emails, None, self._usage_store.clock(), failed=True)
+        now = self._usage_store.clock()
+        coverage = ledger.coverage()
+        if coverage.scanned_at is None and not token_ledger.transcripts_present():
+            return _GraphInputs(slots, records, emails, None, now)
+        identities = {
+            num: (records[num].get("email", ""), records[num].get("organizationUuid") or "")
+            for num in slots
+        }
+        stored = self._subscription_store().load()
+        plans = {}
+        for num, (email, org_uuid) in identities.items():
+            record = stored.get(subscription.identity_key(email, org_uuid))
+            if subscription.valid_record(record):
+                plans[num] = record
+        tags = {num: tag for num, tag in roster.tags().items() if num in identities}
+        return _GraphInputs(
+            slots, records, emails, coverage, now,
+            tags=tags,
+            entries=self._usage_store.entries(identities),
+            plans=plans,
+            billing_day=load_token_settings(self.backup_dir).billing_day,
+            history=ledger.history(roster, set(tags.values())),
+        )
+
+    def token_graph(self, identifiers: list[str] | None = None, weeks: int | None = None) -> TokenGraph | None:
+        """The rows ``cswap tokens --graph`` draws, from :meth:`_graph_inputs`.
+
+        Per account ``identifiers`` names, every account when none, in list
+        order: its billing periods, its weekly and per-model windows and the
+        5-hour window its stored reading names
+        (``token_series.account_series``), each row from the window that
+        holds the time ``weeks`` weeks ago, else from the history start. The
+        header's organization tag shows as the list shows it among every
+        managed account. None when no account is managed.
+
+        Raises:
+            AccountNotFoundError, ConfigError: as :meth:`graph_slots`.
+        """
+        from claude_swap import token_series
+
+        inputs = self._graph_inputs(identifiers or [])
+        if inputs is None:
+            return None
+        if inputs.coverage is None:
+            return token_series.TokenGraph((), None, inputs.now, failed=inputs.failed)
+        since = inputs.now - weeks * token_series.WEEK_S if weeks else None
+        tag_mode = load_ui_settings(self.backup_dir).org_tag
+        accounts = []
+        for num in inputs.slots:
+            record = inputs.records[num]
+            email = record.get("email", "")
+            entry = inputs.entries.get(num)
+            requests, cells = inputs.history.get(inputs.tags.get(num, ""), ([], []))
+            series = token_series.account_series(
+                token_series.TokenIndex(requests, cells, inputs.coverage.ingest_from),
+                entry.last_good if entry is not None else None,
+                entry.fetched_at if entry is not None else None,
+                subscription.billing_anchor(inputs.plans.get(num)),
+                inputs.billing_day,
+                inputs.coverage,
+                inputs.now,
+                since=since,
+            )
+            tag = self._tag_text(
+                tag_mode, inputs.emails, email,
+                record.get("organizationName") or "", record.get("organizationUuid") or "",
+            )
+            accounts.append(token_series.GraphAccount(
+                int(num), email, record.get("alias") or None, tag, inputs.plans.get(num), series,
+            ))
+        return token_series.TokenGraph(tuple(accounts), inputs.coverage, inputs.now)
 
     def _build_list_payload(
         self,

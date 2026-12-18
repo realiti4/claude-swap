@@ -41,6 +41,11 @@ as a lower bound while it starts before then or transcripts are unread.
 Below that they leave it out, with one note naming the day the history
 starts; while that start is unknown, they leave it out under the
 still-reading note.
+
+The periods before those two (``billing_periods``) follow the current
+period's rule month by month: by the anniversary, also before the
+subscription began, as for the month before a first period; else by the
+setting's or the calendar's local midnight.
 """
 
 from __future__ import annotations
@@ -192,6 +197,42 @@ def period_bounds(
         return _floor_hour(_anniversary(created, year, month).timestamp()), start, anchor
     previous, _anchor = period_start(anchor_ts, billing_day, start - 1)
     return previous, start, anchor
+
+
+def billing_periods(
+    anchor_ts: float | None, billing_day: int | None, now: float, since: float
+) -> tuple[list[tuple[float, float]], str]:
+    """Return the billing periods that end after ``since``, oldest first, and their anchor.
+
+    Each period is ``(start, end)``. The last is the current one, which ends
+    where the next begins, and the one before it is :func:`period_bounds`'
+    previous period; the others step back month by month by the same rule
+    (module docstring). ``since`` is a time, not minus infinity.
+    """
+    start, anchor = period_start(anchor_ts, billing_day, now)
+    if anchor == ANCHOR_SUBSCRIPTION:
+        created = datetime.fromtimestamp(anchor_ts, tz=timezone.utc)
+        current = datetime.fromtimestamp(start, tz=timezone.utc)
+
+        def begins(year: int, month: int) -> float:
+            return _floor_hour(_anniversary(created, year, month).timestamp())
+    else:
+        day = billing_day if billing_day is not None else 1
+        current = datetime.fromtimestamp(start)
+
+        def begins(year: int, month: int) -> float:
+            return _local_midnight(year, month, day)
+
+    year, month = current.year, current.month
+    end = begins(*((year, month + 1) if month < 12 else (year + 1, 1)))
+    if anchor != ANCHOR_SUBSCRIPTION and anchor_ts is not None and _floor_hour(anchor_ts) < end:
+        end = _floor_hour(anchor_ts)  # a subscription that begins first starts the next period
+    periods = [(start, end)]
+    while periods[-1][0] > since:
+        year, month = _month_before(year, month)
+        periods.append((begins(year, month), periods[-1][0]))
+    periods.reverse()
+    return periods, anchor
 
 
 def shows_previous(previous: Figure, history_from: float | None) -> bool:

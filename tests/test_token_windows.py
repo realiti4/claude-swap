@@ -343,6 +343,91 @@ class TestPeriodBounds:
             assert (first_periods > 0) == (anchor_ts in _ANCHORS_DURING), (zone, anchor_ts, day)
 
 
+class TestBillingPeriods:
+    """Every billing period back to a given time (``billing_periods``)."""
+
+    def test_the_periods_end_on_the_current_and_previous_one_and_step_back_by_the_same_rule(self, local_zone):
+        # Two years in 37-hour steps, each reaching back 100 days, under every
+        # rule of the previous-period walk: each period starts a month before
+        # the next by the current period's rule, as period_bounds takes the
+        # one before the current, and the current one ends where the next starts.
+        nows = [_utc(2026, 1, 1) + k * 37 * 3600 for k in range(474)]
+        rules = [(ZURICH, anchor, None) for anchor in _ANCHORS_BEFORE]
+        rules += [(ZURICH, anchor, day) for anchor in _ANCHORS_DURING for day in (None, 31)]
+        rules += [
+            (zone, None, day)
+            for zone in ("UTC0", ZURICH, KOLKATA, LOS_ANGELES, NEPAL, NEWFOUNDLAND, MISSING_MIDNIGHT, LORD_HOWE)
+            for day in (None, 6, 31)
+        ]
+        assert len(rules) * len(nows) < 30_000
+        for zone, anchor_ts, day in rules:
+            local_zone(zone)
+            for now in nows:
+                since = now - 100 * DAY
+                periods, label = token_windows.billing_periods(anchor_ts, day, now, since)
+                previous, start, anchor = token_windows.period_bounds(anchor_ts, day, now)
+                case = (zone, anchor_ts, day, now)
+                assert label == anchor, case
+                assert [period[0] for period in periods[-2:]] == [previous, start], case
+                assert periods[0][0] <= since < periods[0][1], case
+                assert token_windows.period_start(anchor_ts, day, periods[-1][1])[0] == periods[-1][1], case
+                for (begin, end), (following, _end) in zip(periods, periods[1:]):
+                    assert end == following, case
+                for begin, end in periods:
+                    assert begin % 3600 == 0 and end % 3600 == 0 and end - begin <= 745 * 3600, case
+                    # Only a subscription that begins during it cuts a period short.
+                    assert end - begin >= 671 * 3600 or end == anchor_ts // 3600 * 3600 > now, case
+                for (begin, _end), (following, _next_end) in zip(periods, periods[1:]):
+                    if label == "subscription":
+                        assert begin == _anniversary_a_month_before(anchor_ts, following), case
+                    else:
+                        assert begin == _local_midnight_a_month_before(day, following), case
+
+    @pytest.mark.parametrize("day", [None, 20], ids=["calendar", "setting"])
+    def test_the_anniversary_steps_back_past_the_subscription_s_start(self, local_zone, day):
+        local_zone(ZURICH)
+        created = _utc(2026, 12, 5, 10, 20)
+        periods, label = token_windows.billing_periods(created, day, _utc(2026, 12, 12), _utc(2026, 9, 20))
+        assert label == "subscription"
+        assert periods == [
+            (_utc(2026, 9, 5, 10), _utc(2026, 10, 5, 10)),
+            (_utc(2026, 10, 5, 10), _utc(2026, 11, 5, 10)),
+            (_utc(2026, 11, 5, 10), _utc(2026, 12, 5, 10)),
+            (_utc(2026, 12, 5, 10), _utc(2027, 1, 5, 10)),
+        ]
+
+    def test_a_subscription_that_begins_during_the_current_period_ends_it_there(self, local_zone):
+        local_zone(ZURICH)
+        created = _utc(2026, 12, 20, 9, 30)
+        periods, label = token_windows.billing_periods(created, None, _utc(2026, 12, 10), _utc(2026, 11, 15))
+        assert label == "calendar"
+        assert periods == [
+            (datetime(2026, 11, 1).timestamp(), datetime(2026, 12, 1).timestamp()),
+            (datetime(2026, 12, 1).timestamp(), _utc(2026, 12, 20, 9)),
+        ]
+
+    def test_calendar_periods_step_across_a_clock_change(self, local_zone):
+        local_zone(ZURICH)
+        periods, label = token_windows.billing_periods(
+            None, None, datetime(2026, 12, 11, 12).timestamp(), datetime(2026, 9, 15).timestamp()
+        )
+        assert label == "calendar"
+        months = [datetime(year, month, 1).timestamp()
+                  for year, month in ((2026, 9), (2026, 10), (2026, 11), (2026, 12), (2027, 1))]
+        assert periods == list(zip(months, months[1:]))
+        assert [(end - begin) // 3600 for begin, end in periods] == [720, 745, 720, 744]
+
+    def test_a_period_that_ends_at_the_given_time_is_left_out(self, local_zone):
+        local_zone("UTC0")
+        now = _utc(2026, 12, 11, 12)
+        assert token_windows.billing_periods(None, None, now, _utc(2026, 11, 1)) == (
+            [(_utc(2026, 11, 1), _utc(2026, 12, 1)), (_utc(2026, 12, 1), _utc(2027, 1, 1))], "calendar")
+        assert token_windows.billing_periods(None, 20, now, _utc(2026, 11, 20, 0, 0, 1)) == (
+            [(_utc(2026, 11, 20), _utc(2026, 12, 20))], "setting")
+        assert token_windows.billing_periods(None, None, now, now) == (
+            [(_utc(2026, 12, 1), _utc(2027, 1, 1))], "calendar")
+
+
 class TestShowsPrevious:
     """Whether the views show the previous period's figure (``shows_previous``)."""
 

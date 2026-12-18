@@ -1,0 +1,58 @@
+Tokens this computer sent per window (input + cache): the use, not the limit|
+  1  max1@example.com  · Max 5x                                              peak   last    now|
+     ├ billing                                             ░▆▃▃▆▅▆▅▃▄▆▄█│▁   1.2G   1.2G    48M|
+     ├ 7d       ‹▇▆▇▂█▁▄▂▂▅▃▃▅▂▂▄▁█▂▇▆▇▄▂▄▇▆▇▂█▁▄▂▂▅▃▃▅▂▂▄▁█▂▇▆▇▄▂▄▇▆▇▂█│▁   324M   324M    48M  62%|
+     ├ Fable    ‹▇▆▇▂█▁▄▂▂▅▃▃▅▂▂▄▁█▂▇▆▇▄▂▄▇▆▇▂█▁▄▂▂▅▃▃▅▂▂▄▁█▂▇▆▇▄▂▄▇▆▇▂█│▁   108M   108M    16M 100%|
+     ├ Opus 4.8 ‹▇▆▇▂█▁▄▂▂▅▃▃▅▂▂▄▁█▂▇▆▇▄▂▄▇▆▇▂█▁▄▂▂▅▃▃▅▂▂▄▁█▂▇▆▇▄▂▄▇▆▇▂█│▁    54M    54M   8.0M  41%|
+     └ 5h                                                               │_      0             0  34%|
+  2  team2@example.com  · Team                                               peak   last    now|
+     ├ billing                                             ░▆█▆▆▇▄▆▇▇▆▆▅│▁   1.2G   720M   180M|
+     ├ 7d       ‹█▁▅▄▄█▆▇▂▇█▃██▃█▇▂▇▆█▄▄▅▁█▁▅▄▄█▆▇▂▇█▃██▃█▇▂▇▆█▄▄▅▁█▁▅▄▄│_   324M   180M      0  55%|
+     ├ Fable    ‹█▁▅▄▄█▆▇▂▇█▃██▃█▇▂▇▆█▄▄▅▁█▁▅▄▄█▆▇▂▇█▃██▃█▇▂▇▆█▄▄▅▁█▁▅▄▄│_   108M    60M      0  40%|
+     └ 5h                                                               │_      0             0  12%|
+  3  ultra3@example.com  · Ultra                                             peak   last    now|
+     ├ billing                                             ░▇▄█▄▇▄█▄▇▆▆▆│▅   1.1G   780M   624M|
+     ├ 7d       ‹▃▇▆▇▃▂▃▆▄▅█▆▆▁▆▆▁▆▆█▅▄▆▃▂▃▇▆▇▃▂▃▆▄▅█▆▆▁▆▆▁▆▆█▅▄▆▃▂▃▇▆▇▃│_   300M   120M      0  60%|
+     └ Fable    ‹▃▇▆▇▃▂▃▆▄▅█▆▆▁▆▆▁▆▆█▅▄▆▃▂▃▇▆▇▃▂▃▆▄▅█▆▆▁▆▆▁▆▆█▅▄▆▃▂▃▇▆▇▃│_   100M    40M      0  99%|
+  4  team4@example.com  · Team                                               peak   last    now|
+     ├ billing                                             ░▅▇▅▇▅▇▅█▇▆▆▇│▁   900M   816M   144M|
+     ├ Fable    ‹█▇▁▅▄▅▁▇█▄▂▂▆▃▄▆▄▄▆▄▃▆▂▂▄█▇▁▅▄▅▁▇█▄▂▂▆▃▄▆▄▄▆▄▃▆▂▂▄█▇▁▅▄│_   104M    48M      0  20%|
+     └ 5h                                                               │_      0             0   8%|
+  5  max5@example.com  · Max 5x  · last read 3h ago                          peak   last    now|
+     ├ billing                                            ░█▅▆▆▃▃█▄▅▆▄▄█│_   1.1G   1.0G      0|
+     ├ 7d       ‹▇▂▆▅▆▃▂▃▆▅▆▂▇█▃▁▂▄▂▂▄▂▁▃█▇▂▆▅▆▃▂▃▆▅▆▂▇█▃▁▂▄▂▂▄▂▁▃█▇▂▆▅▆│_   312M   252M      0  30%|
+     └ 5h                                                               │_      0             0  41%|
+  6  pro6@example.com  · Pro                                                 peak   last    now|
+     ├ billing                                            ░▅▅█▆▄▆▇▅▇▅▆▆▆│_   1.2G   852M      0|
+     ├ 7d       ‹▁▆▅▇▄▃▄█▇█▄▃▄▇▅▆▁▇▇▂▇▇▂▇▇▁▆▅▇▄▃▄█▇█▄▃▄▇▅▆▁▇▇▂▇▇▂▇▇▁▆▅▇▄│_   324M   144M      0  10%|
+     └ 5h                                                               │_      0             0   5%|
+  7  max7@example.com  · Max 5x                                              peak   last    now|
+     ├ billing                                             ░▅▆▅▅▇▆▃▇▄▅█▅│▁   1.2G   780M   120M|
+     ├ 7d       ‹▅▄▇▄▃▅▁█▂▆▅▆▂█▁▅▃▄▇▄▅▇▅▅▇▅▄▇▄▃▅▁█▂▆▅▆▂█▁▅▃▄▇▄▅▇▅▅▇▅▄▇▄▃│_   324M   120M      0|
+     └ 5h                                                               │_      0             0  20%|
+  8  max8@example.com  · Max 5x                                              peak   last    now|
+     ├ billing                                             ░▃▇▅▅▃▆▃█▆▄▅▄│▁   1.1G   540M   180M|
+     └ 7d       ‹▃▆▃▃▅▂▁▃▇▆█▄▃▄█▆▇▃▁▂▅▃▃▆▃▃▆▃▃▅▂▁▃▇▆█▄▃▄█▆▇▃▁▂▅▃▃▆▃▃▆▃▃▅│_   300M   180M      0   3%|
+  9  busy9@example.com  · Max 5x                                             peak   last    now|
+     └ billing                                             ░▅▇▅▄▆▅▅▇▅▆█▂│▂   1.3G   336M   324M|
+ 10  ent10@example.com  · Enterprise                                         peak   last    now|
+     ├ billing                                            ░▇▆▇▄▇▅▆▆█▄▆▇▅│▂   1.1G   768M   252M|
+     ├ 7d       ‹▆▆▁▆▆▁▆▆█▅▄▆▃▂▃▇▆▇▃▂▃▆▄▅█▆▆▁▆▆▁▆▆█▅▄▆▃▂▃▇▆▇▃▂▃▆▄▅█▆▆▁▆▆│_   312M   252M      0  18%|
+     ├ Fable    ‹▆▆▁▆▆▁▆▆█▅▄▆▃▂▃▇▆▇▃▂▃▆▄▅█▆▆▁▆▆▁▆▆█▅▄▆▃▂▃▇▆▇▃▂▃▆▄▅█▆▆▁▆▆│_   104M    84M      0   9%|
+     └ 5h                                                               │_      0             0|
+ 11  ultra11@example.com  · Ultra                                            peak   last    now|
+     ├ billing                                             ░█▆▅█▇▅▇▆▇▅▆▅│▂   1.0G   694M   290M|
+     ├ 7d       ‹▂▃▆▄▄▇▄▄▇▄▄▆▃▂▄█▇▁▅▄▅▁▇█▄▂▃▆▄▄▇▄▄▇▄▄▆▃▂▄█▇▁▅▄▅▁▇█▄▂▃▆▄▄│▇   324M   156M   264M  20%|
+     └ Fable    ‹▂▃▆▄▄▇▄▄▇▄▄▆▃▂▄█▇▁▅▄▅▁▇█▄▂▃▆▄▄▇▄▄▇▄▄▆▃▂▄█▇▁▅▄▅▁▇█▄▂▃▆▄▄│▇   108M    52M    88M  25%|
+ 12  max12@example.com  · Max 5x                                             peak   last    now|
+     ├ billing                                             ░▄▄▄█▄█▃▃▆▆▅█│▁   1.1G   1.1G    60M|
+     ├ 7d       ‹▆▂▇█▄▁▂▄▂▂▄▂▁▄█▇▂▆▅▇▃▂▃▇▅▆▂▇█▄▁▂▄▂▂▄▂▁▄█▇▂▆▅▇▃▂▃▇▅▆▂▇█▄│▁   324M   144M    60M  70%|
+     ├ Fable    ‹▆▂▇█▄▁▂▄▂▂▄▂▁▄█▇▂▆▅▇▃▂▃▇▅▆▂▇█▄▁▂▄▂▂▄▂▁▄█▇▂▆▅▇▃▂▃▇▅▆▂▇█▄│▁   108M    48M    20M  80%|
+     ├ Opus 4.8 ‹▆▂▇█▄▁▂▄▂▂▄▂▁▄█▇▂▆▅▇▃▂▃▇▅▆▂▇█▄▁▂▄▂▂▄▂▁▄█▇▂▆▅▇▃▂▃▇▅▆▂▇█▄│▁    54M    24M    10M  10%|
+     └ 5h                                                               │_      0             0  66%|
+│ now: right of it the window still running. Columns: billing periods; weeks|
+(each row by its own reset); the 5h row shows only the window still running.|
+Each row is scaled to its peak. _ nothing sent. ‹ older windows left out.|
+░ began before the history (Nov 5).|
+Per-account figures are an estimate: each request is credited from cswap's|
+switch log, and the server's usage reading wins where they disagree.|

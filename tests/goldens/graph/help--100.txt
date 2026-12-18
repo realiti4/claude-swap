@@ -1,9 +1,20 @@
-usage: cswap tokens [-h] [--hours HOURS] [--limit LIMIT] [--json]|
+usage: cswap tokens [-h] [--hours HOURS] [--limit LIMIT] [--json] [--graph [NUM|EMAIL|ALIAS ...]]|
+                    [--weeks N]|
 |
 Tokens sent and received per prompt, from this computer's Claude Code logs.|
 |
 options:|
-  -h, --help     show this help message and exit|
-  --hours HOURS  look back this many hours (default 24, max 192)|
-  --limit LIMIT  how many recent prompts to list (default 25; 0 shows totals only)|
-  --json         machine-readable output|
+  -h, --help            show this help message and exit|
+  --hours HOURS         look back this many hours (default 24, max 192)|
+  --limit LIMIT         how many recent prompts to list (default 25; 0 shows totals only)|
+  --json                machine-readable output|
+  --graph [NUM|EMAIL|ALIAS ...]|
+                        instead, draw each account's tokens per usage window (all accounts, or|
+                        those named)|
+  --weeks N             with --graph: only the last N weeks|
+|
+Examples:|
+  cswap tokens --hours 48         the last two days, per prompt|
+  cswap tokens --graph            each account's tokens per usage window|
+  cswap tokens --graph 3 dev      accounts 3 and dev only|
+  cswap tokens --graph --weeks 8  the last eight weeks|
