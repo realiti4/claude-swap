@@ -285,7 +285,7 @@ class TestJitter:
 class TestBudgetInvariants:
     """Relationships the measured rate limit demands of the constants.
 
-    Measured 2026-07-11 (probe3): a rolling ~60-minute window of ~28-30
+    Measured (probe3): a rolling ~60-minute window of ~28-30
     requests per token × UA-class — not a refilling bucket. Capacity returns
     only as old requests age out of the trailing hour, so a saturated window
     needs up to 60 minutes to recover. These invariants lean only on the
