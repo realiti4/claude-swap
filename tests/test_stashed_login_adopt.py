@@ -348,7 +348,7 @@ class TestAdoptStashedLoginForSlot:
 
     def _sibling_org_setup(self, sample_sequence_data, stash_org):
         """Two slots share ONE account uuid under two different orgs — the
-        same person's account, in two organizations (queue row #474). Slot
+        same person's account, in two organizations. Slot
         1 owns org-A, slot 2 (dead, the adopt target) owns org-B; the
         stashed login resolves to `stash_org`."""
         sample_sequence_data["accounts"]["1"]["uuid"] = "uuid-owner"
@@ -382,7 +382,7 @@ class TestAdoptStashedLoginForSlot:
         identity`'s own docstring). Matching on uuid alone, the naive
         check, would adopt the OTHER org's login into this
         slot, planting the same refresh token behind two slots at once and
-        burning it twice as fast (issue #400, queue row #474)."""
+        burning it twice as fast."""
         sw, entry_id = self._sibling_org_setup(sample_sequence_data,
                                                stash_org="org-A")
 
@@ -855,9 +855,9 @@ class TestALaterLoginDoesNotWaitForTheSlotToDie:
 
     def test_CONTROL_an_older_but_UNEXPIRED_credential_is_still_refused(
             self, switcher):
-        """THE CONTROL THAT ACTUALLY TESTS THE COMPARISON. The first draft
-        used `EXPIRED` here, which the spent guard already refuses -- so it
-        passed a build with the recency check deleted. Both sides must be
+        """THE CONTROL THAT ACTUALLY TESTS THE COMPARISON. With `EXPIRED`
+        here the spent guard already refuses, so the case would
+        pass a build with the recency check deleted. Both sides must be
         live-dated for the comparison to be the only thing deciding."""
         older = _dated("rt-older-live", _NOW_MS + 10 * _DAY_MS)
         newer = _dated("rt-newer-live", _NOW_MS + 40 * _DAY_MS)

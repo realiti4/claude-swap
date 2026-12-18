@@ -506,10 +506,10 @@ class TestDecisionTable:
         """Landing on a spent account is only ever justified by a SOONER
         return; without that it is a strictly worse place to be stuck.
 
-        NOT the control for the spent guard, though it was labelled one: on
+        NOT the control for the spent guard: on
         `at-limit` the ranking loop applies the same margin a few lines below,
-        so this case passes with the guard deleted outright, and passes on the
-        commit before the guard existed. What actually pins the guard is
+        so this case passes with the guard deleted
+        outright. What actually pins the guard is
         `test_a_disabled_active_keeps_the_recovery_margin`, on the one trigger
         that skips that second check.
         """
@@ -13450,8 +13450,8 @@ class TestABrokenPipeEndsTheLoopInsteadOfOrphaningIt:
 
     @pytest.mark.usefixtures("no_usage_fetch")
     def test_a_broken_pipe_drops_the_live_lock(self, harness, monkeypatch):
-        """The process outlives the loop with nothing left to release it —
-        #522's signature. A dead engine holding LIVE blocks every later
+        """The process outlives the loop with nothing left to release it.
+        A dead engine holding LIVE blocks every later
         promotion, so the exit itself must drop `.auto-live.lock`."""
         engine = harness.engine
         self._no_waiting(engine, monkeypatch)

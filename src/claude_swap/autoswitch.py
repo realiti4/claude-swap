@@ -4514,9 +4514,9 @@ class AutoSwitchEngine:
         # account it authenticates as cannot be moved from out here: escaping
         # a limit helps the NEXT session and leaves that one as blocked as it
         # was. `_freshen_target` asks about live sessions on the slot being
-        # switched TO; nobody asked about the one being LEFT, which is the
-        # session that is actually stuck. The switch is still right; the
-        # silence was not.
+        # switched TO; this asks about the one being LEFT, which is the
+        # session that is actually stuck. The switch is still right, and
+        # the warning names what it cannot reach.
         departing = result.get("from") or {}
         dep_num, dep_email = departing.get("number"), departing.get("email")
         if dep_num and dep_email:

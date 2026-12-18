@@ -3592,7 +3592,7 @@ class ClaudeAccountSwitcher:
                 # A Claude Code self-rotation never dates as a newer login
                 # (`_refresh_expiry`'s own docstring: a refresh does not
                 # extend it), so `_adopt_login_into_slot`'s `newer_login`
-                # check refuses to update this slot's backup for it (#408).
+                # check refuses to update this slot's backup for it.
                 # The fingerprint check above then stops matching -- backup
                 # fp is the pre-rotation grant, live fp is the rotated one
                 # -- even though the live store is still THIS slot's own
@@ -11772,8 +11772,8 @@ class ClaudeAccountSwitcher:
         # slot's stored backup may be stale or absent without blocking us.
         #
         # Every strategy anchors on the live account (current_num), not the
-        # recorded activeAccountNumber: only an explicit command (switch, add,
-        # slot swap or move, or an import into an unset one) moves that field (no
+        # recorded activeAccountNumber: only a switch (by hand or by the engine), an
+        # add, a slot swap or move, or an import into an unset one moves that field (no
         # automatic credential refresh or login adoption resyncs it), so a bare
         # `/login`, or a login adopted into another managed slot, leaves it
         # stale exactly like the usage-aware drift case below. Anchoring

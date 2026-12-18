@@ -10543,8 +10543,8 @@ class TestSwitchSkipsBrokenSlots:
         The residual test above covers a Keychain that goes UNREADABLE, where
         `keychain_unavailable` is the witness. This is the other shape: an
         earlier write fell back and pinned file mode, so `_use_keychain()` is
-        False and no later read asks the Keychain. The pin's record of its failed
-        delete (`_residual_verdict`) keeps every such read `degraded` or
+        False and no active read asks the Keychain while the pin holds. Its failed
+        delete's record (`_residual_verdict`) keeps every such read `degraded` or
         `keychain_unavailable`, even once a later Keychain success has cleared
         `_keychain_op_failed`. Claude Code reads a surviving item first.
 
@@ -11721,8 +11721,8 @@ class TestUsageAwareSwitch:
     ):
         """Plain rotation (no strategy) does not anchor on the stale
         ``activeAccountNumber`` field: nothing keeps it in
-        sync with the live login. Only
-        explicit switches move the field, so a bare
+        sync with the live login. Only a switch, an add, a slot swap or
+        move, or an import into an unset one moves the field, so a bare
         ``/login`` (or a login adopted into another managed slot) leaves it
         stale exactly like the next-available case above. Anchoring on the
         stale record here skips the live login's true "next" slot (4) and
@@ -19830,7 +19830,7 @@ class TestConsumeGate:
         self, temp_home: Path, sample_sequence_data: dict,
         mock_claude_config: Path,
     ):
-        """Task #408: a Claude Code self-rotation never dates as a newer
+        """A Claude Code self-rotation never dates as a newer
         login (`_refresh_expiry`'s own docstring), so `_adopt_login_into_slot`
         refuses to update this INACTIVE slot's backup for it -- the backup
         stays on the pre-rotation grant while the live store moves to the
@@ -21988,7 +21988,7 @@ class TestGateUltraReviewFixes:
         the OSError test above, but nothing there catches THIS. The grant IS
         consumed (the POST already happened), so the successor must reach
         the stash before the interrupt is allowed to propagate, or it is
-        lost for good (issue #400's E9)."""
+        lost for good."""
         s = self._switcher(sample_sequence_data)
         s._write_account_credentials("1", "test@example.com", self._OLD)
 
