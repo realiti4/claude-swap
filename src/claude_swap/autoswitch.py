@@ -1774,7 +1774,8 @@ class AutoSwitchEngine:
             return lambda left: self._switch_reason(
                 trigger, current, num, left=left, usage=usage,
                 headroom=headroom, failure=active_failure,
-                unhealthy_ticks=unhealthy_ticks, settings=settings,
+                unhealthy_ticks=unhealthy_ticks,
+                active_in_rotation=current in switchable, settings=settings,
                 thresholds=thresholds, policies=policies, now=decided_now,
             )
 
@@ -2921,6 +2922,7 @@ class AutoSwitchEngine:
         headroom: Mapping[str, float | None],
         failure: str | None,
         unhealthy_ticks: int,
+        active_in_rotation: bool,
         settings: AutoSwitchSettings,
         thresholds: Mapping[str, float],
         policies: Mapping[str, AccountPolicy],
@@ -2939,7 +2941,11 @@ class AutoSwitchEngine:
         ``failover`` trigger, read before a refetch replaced ``usage``.
         ``unhealthy_ticks`` counts the checks in a row on which the active
         account was unhealthy, of either kind, so it is printed apart from
-        the failure of this check."""
+        the failure of this check. ``active_in_rotation`` is whether the
+        active account was switchable when the tick ranked;
+        priority-consume-first does not compare an active account out of
+        rotation with the candidates, whatever its tier, so the line says
+        so."""
         if trigger in ("active-stale", "failover"):
             verb = "refused" if trigger == "active-stale" else "unreadable"
             from_side = (
@@ -2963,6 +2969,12 @@ class AutoSwitchEngine:
             to_side += self._reset_label(usage.get(target), now)
         if settings.strategy == "priority-consume-first":
             from_side += f", priority {policies.get(current, AccountPolicy()).priority}"
+            if not active_in_rotation:
+                why = (
+                    "disabled" if self.switcher.is_account_disabled(current)
+                    else "no usable stored login"
+                )
+                from_side += f", out of rotation ({why}) so not ranked"
             to_side += f", priority {policies.get(target, AccountPolicy()).priority}"
         reason = f"{trigger} (strategy {settings.strategy}): {from_side}; {to_side}"
         if left is not None and left != current:

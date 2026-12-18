@@ -8372,6 +8372,58 @@ class TestSwitchLogNamesItsReason:
             "1970-01-12T15:46:40Z (in 2h00m), priority 100"
         ]
 
+    def test_a_disabled_active_account_is_named_as_out_of_rotation(
+        self, temp_home, caplog
+    ):
+        """A disabled active account is not ranked, so a lower tier with a
+        later reset takes over from a healthy tier 100. Without saying so,
+        the line would contradict the strategy."""
+        h = self._three(temp_home, strategy="priority-consume-first")
+        h.switcher.set_account_priority("1", 100)
+        h.switcher.set_account_priority("2", 1)
+        h.switcher.set_account_disabled("1", True)
+        now = h.clock.now
+        with caplog.at_level(logging.INFO, logger="claude-swap"):
+            h.tick_with_usage({
+                "1": _usage7(20, 20, _iso_at(now + 3600)),
+                "2": _usage7(10, 10, _iso_at(now + 7200)),
+                "3": _usage7(10, 10, _iso_at(now + 9000)),
+            })
+        assert self._lines(caplog) == [
+            "Auto switch 1 -> 2: priority (strategy priority-consume-first): "
+            "account 1 5h 20% used (< line 90%), line headroom 80%, weekly "
+            "reset 1970-01-12T14:46:40Z (in 1h00m), priority 100, out of "
+            "rotation (disabled) so not ranked; account 2 5h 10% used (< line "
+            "90%), line headroom 90%, weekly reset 1970-01-12T15:46:40Z (in "
+            "2h00m), priority 1"
+        ]
+
+    def test_an_active_account_without_a_stored_login_is_named(
+        self, temp_home, caplog
+    ):
+        h = self._three(temp_home, strategy="priority-consume-first")
+        h.switcher.set_account_priority("1", 100)
+        h.switcher.set_account_priority("2", 1)
+        now = h.clock.now
+        stored = h.switcher._account_is_switchable
+        with (
+            caplog.at_level(logging.INFO, logger="claude-swap"),
+            patch.object(
+                h.switcher, "_account_is_switchable",
+                side_effect=lambda num: num != "1" and stored(num),
+            ),
+        ):
+            h.tick_with_usage({
+                "1": _usage7(20, 20, _iso_at(now + 3600)),
+                "2": _usage7(10, 10, _iso_at(now + 7200)),
+                "3": _usage7(10, 10, _iso_at(now + 9000)),
+            })
+        [line] = self._lines(caplog)
+        assert (
+            ", priority 100, out of rotation (no usable stored login) so not "
+            "ranked; " in line
+        )
+
     def test_active_stale(self, temp_home, caplog):
         h = self._three(temp_home, unhealthy_ticks=1)
         now = h.clock.now
