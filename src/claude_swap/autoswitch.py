@@ -39,6 +39,7 @@ read-modify-write under a dedicated file lock.
 
 from __future__ import annotations
 
+import contextlib
 import enum
 import json
 import logging
@@ -1758,6 +1759,14 @@ class AutoSwitchEngine:
                 scale=settings.threshold,
             ),
         )
+
+        def explain(num: str) -> Callable[[str | None], str]:
+            return lambda left: self._switch_reason(
+                trigger, current, num, left=left, usage=usage,
+                headroom=headroom, entries=entries, settings=settings,
+                thresholds=thresholds, policies=policies, now=decided_now,
+            )
+
         transient_failure = False
         systemic = ""
         for num in ordered:
@@ -1789,7 +1798,7 @@ class AutoSwitchEngine:
             if self.dry_run:
                 # Dry-run stops at the decision: no token refresh, no
                 # quarantine writes — freshening is a mutation.
-                return self._perform(num, email, trigger, left_snapshot)
+                return self._perform(num, email, trigger, left_snapshot, explain(num))
             status = self._freshen_target(num, email)
             if status == "identity-conflict":
                 # The slot's credential is alive but belongs to a different
@@ -1820,7 +1829,7 @@ class AutoSwitchEngine:
                 continue
             if status in ("skip-live-session", "skip-live-login"):
                 continue
-            return self._perform(num, email, trigger, left_snapshot)
+            return self._perform(num, email, trigger, left_snapshot, explain(num))
 
         if systemic or transient_failure:
             self._emit(
@@ -2790,6 +2799,7 @@ class AutoSwitchEngine:
         email: str,
         trigger: str,
         left: tuple[float | None, float],
+        explain: Callable[[str | None], str],
     ) -> TickOutcome:
         if self.dry_run:
             current = self.switcher.current_account_number()
@@ -2841,6 +2851,21 @@ class AutoSwitchEngine:
                 )
                 return TickOutcome.NO_ACTION
 
+            # Logged before the state write, so a failed write cannot leave
+            # a switch unexplained, and only after the switch, so building
+            # the reason can never stop one.
+            departed = (result.get("from") or {}).get("number")
+            left_number = None if departed is None else str(departed)
+            try:
+                why = explain(left_number)
+            except Exception:
+                why = f"{trigger} (reason unavailable)"
+                with contextlib.suppress(Exception):
+                    _logger.debug("Could not build the switch reason", exc_info=True)
+            # A handler that raises must not cost the switch its state write.
+            with contextlib.suppress(Exception):
+                _logger.info("Auto switch %s -> %s: %s", left_number, number, why)
+
             state["schemaVersion"] = STATE_SCHEMA_VERSION
             state["lastSwitchAt"] = self.clock()
             state["lastSwitchTo"] = number
@@ -2873,6 +2898,120 @@ class AutoSwitchEngine:
             )
         )
         return TickOutcome.SWITCHED
+
+    def _switch_reason(
+        self,
+        trigger: str,
+        current: str,
+        target: str,
+        *,
+        left: str | None,
+        usage: Mapping[str, dict | str | None],
+        headroom: Mapping[str, float | None],
+        entries: Mapping[str, UsageEntry],
+        settings: AutoSwitchSettings,
+        thresholds: Mapping[str, float],
+        policies: Mapping[str, AccountPolicy],
+        now: float,
+    ) -> str:
+        """Why the tick leaves ``current`` for ``target``, from the snapshot
+        it decided on, for the line ``_perform`` logs. Account numbers only:
+        the log is the record that explains a night of switches later.
+
+        ``left`` is the account the switch actually left. A manual switch
+        during the tick can make it another than ``current``, and the line
+        then names both. An unnumbered ``left`` (the config named an
+        account cswap does not manage) adds no note."""
+        if trigger in ("active-stale", "failover"):
+            entry = entries.get(current)
+            value = usage.get(current)
+            cause = (entry.last_error if entry is not None else None) or (
+                value if isinstance(value, str) else "no reading"
+            )
+            verb = "refused" if trigger == "active-stale" else "unreadable"
+            from_side = (
+                f"account {current} usage {verb} ({cause}) for "
+                f"{self._unhealthy_ticks}/{settings.unhealthy_ticks} ticks"
+            )
+        else:
+            from_side = f"account {current} " + self._standing(
+                usage.get(current), headroom.get(current), settings,
+                thresholds[current],
+            )
+        to_side = f"account {target}"
+        if trigger == "active-stale":
+            to_side += " has a fresh reading,"
+        to_side += " " + self._standing(
+            usage.get(target), headroom.get(target), settings, thresholds[target]
+        )
+        if settings.strategy != "best":
+            from_side += self._reset_label(usage.get(current), now)
+            to_side += self._reset_label(usage.get(target), now)
+        if settings.strategy == "priority-consume-first":
+            from_side += f", priority {policies.get(current, AccountPolicy()).priority}"
+            to_side += f", priority {policies.get(target, AccountPolicy()).priority}"
+        reason = f"{trigger} (strategy {settings.strategy}): {from_side}; {to_side}"
+        if left is not None and left != current:
+            reason = (
+                f"the switch left account {left}; the check judged account "
+                f"{current}: {reason}"
+            )
+        return reason
+
+    def _standing(
+        self,
+        value: dict | str | None,
+        headroom: float | None,
+        settings: AutoSwitchSettings,
+        line: float,
+    ) -> str:
+        """An account's binding window against its own line, and its line
+        headroom: the room under its own lines on the global line's scale
+        (``lines.line_headroom``), which the ranking and the hysteresis
+        margin compare. Raw headroom follows where it differs, since with
+        every account at or over its lines the ranking compares that."""
+        binding = self._binding(value, settings, line)
+        if binding is None:
+            return "headroom unknown"
+        side = ">=" if binding.over else "<"
+        shown = pct_label(round(binding.line_headroom, 1))
+        text = (
+            f"{self._window_label(binding.label)} {pct_label(binding.pct)}% used "
+            f"({side} line {pct_label(binding.line)}%), "
+            f"line headroom {shown}%"
+        )
+        if headroom is not None and pct_label(round(headroom, 1)) != shown:
+            text += f", raw headroom {pct_label(round(headroom, 1))}%"
+        return text
+
+    def _window_label(self, label: str) -> str:
+        """A window's label as the log prints it. A per-model window carries
+        the display name the API reported, which under ``--model all`` no
+        setting controls and could hold a line break or text a log reader
+        matches, so it prints as the configured name it matched, else as
+        ``per-model``."""
+        if label in (oauth.FIVE_HOUR_LABEL, "7d", oauth.REJECTED_LABEL):
+            return label
+        for name in self._models:
+            if name.lower() != "all" and name.lower() == label.lower():
+                return name
+        return "per-model"
+
+    @staticmethod
+    def _reset_label(value: dict | str | None, now: float) -> str:
+        """To the second, and below it when the reset has a fraction, since
+        the ranking compares the exact time a consume-first or priority
+        switch decides on."""
+        reset = _seven_day_reset_ts(value, now)
+        if reset is None:
+            return ", weekly reset unknown"
+        minutes = int(reset - now) // 60
+        at = (
+            datetime.fromtimestamp(reset, timezone.utc)
+            .isoformat()
+            .replace("+00:00", "Z")
+        )
+        return f", weekly reset {at} (in {minutes // 60}h{minutes % 60:02d}m)"
 
     # -- helpers --------------------------------------------------------------
 

@@ -280,7 +280,7 @@ Session-mode profiles (`cswap run`) live under the backup directory in `sessions
 
 On Linux/WSL, set `XDG_DATA_HOME` to override the default location.
 
-The log file, `claude-swap.log`, is in the backup directory too. Add `--debug` to a command (`cswap list --debug`) to record debug detail and print it to the terminal.
+The log file, `claude-swap.log`, is in the backup directory too. Each automatic switch writes one `Auto switch A -> B` line that names its trigger, the strategy and the numbers it decided on ([Why a switch happened](https://github.com/realiti4/claude-swap/blob/main/docs/auto-switch.md#why-a-switch-happened)). Add `--debug` to a command (`cswap list --debug`) to record debug detail and print it to the terminal.
 
 <details>
 <summary>Shared home directories (NFS, clusters)</summary>

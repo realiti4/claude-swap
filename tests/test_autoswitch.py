@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import os
@@ -8278,3 +8279,490 @@ class TestHeaderProbeReadings:
         })
         assert outcome is TickOutcome.SWITCHED
         assert h.active_number() == 3
+
+
+class TestSwitchLogNamesItsReason:
+    """Each real switch writes one INFO line to claude-swap.log naming its
+    trigger and the numbers behind it, so a run of switches can be read back
+    without matching 429 warnings to them by hand."""
+
+    @staticmethod
+    def _lines(caplog) -> list[str]:
+        return [
+            r.getMessage() for r in caplog.records
+            if r.name == "claude-swap" and r.getMessage().startswith("Auto switch")
+        ]
+
+    @staticmethod
+    def _three(temp_home, **settings) -> EngineHarness:
+        h = EngineHarness(temp_home, **settings)
+        for num, email in ((1, "a@example.com"), (2, "b@example.com"),
+                           (3, "c@example.com")):
+            h.seed(num, email)
+        h.make_live("a@example.com", 1)
+        return h
+
+    def test_proactive(self, harness, caplog):
+        with caplog.at_level(logging.INFO, logger="claude-swap"):
+            harness.tick_with_usage({
+                "1": _usage(95), "2": _usage(40), "3": _usage(20),
+            })
+        assert self._lines(caplog) == [
+            "Auto switch 1 -> 3: proactive (strategy best): account 1 5h 95% "
+            "used (>= line 90%), line headroom 5%; account 3 5h 20% used "
+            "(< line 90%), line headroom 80%"
+        ]
+
+    def test_at_limit(self, harness, caplog):
+        with caplog.at_level(logging.INFO, logger="claude-swap"):
+            harness.tick_with_usage({
+                "1": _usage(100), "2": _usage(40), "3": _usage(20),
+            })
+        assert self._lines(caplog) == [
+            "Auto switch 1 -> 3: at-limit (strategy best): account 1 5h 100% "
+            "used (>= line 90%), line headroom 0%; account 3 5h 20% used "
+            "(< line 90%), line headroom 80%"
+        ]
+
+    def test_failover(self, harness, caplog):
+        usage = {"1": None, "2": _usage(10), "3": _usage(50)}
+        with caplog.at_level(logging.INFO, logger="claude-swap"):
+            for _ in range(3):
+                harness.tick_with_usage(usage)
+        assert self._lines(caplog) == [
+            "Auto switch 1 -> 2: failover (strategy best): account 1 usage "
+            "unreadable (no reading) for 3/3 ticks; account 2 5h 10% used "
+            "(< line 90%), line headroom 90%"
+        ]
+
+    def test_consume_first(self, temp_home, caplog):
+        # Account 2 resets ten minutes sooner, which is the whole reason.
+        h = self._three(temp_home, strategy="consume-first")
+        now = h.clock.now
+        with caplog.at_level(logging.INFO, logger="claude-swap"):
+            h.tick_with_usage({
+                "1": _usage7(20, 20, _iso_at(now + 100 * 3600)),
+                "2": _usage7(10, 10, _iso_at(now + 99 * 3600 + 50 * 60)),
+                "3": _usage7(10, 10, _iso_at(now + 200 * 3600)),
+            })
+        assert self._lines(caplog) == [
+            "Auto switch 1 -> 2: consume-first (strategy consume-first): "
+            "account 1 5h 20% used (< line 90%), line headroom 80%, weekly "
+            "reset 1970-01-16T17:46:40Z (in 100h00m); account 2 5h 10% used "
+            "(< line 90%), line headroom 90%, weekly reset "
+            "1970-01-16T17:36:40Z (in 99h50m)"
+        ]
+
+    def test_priority(self, temp_home, caplog):
+        h = self._three(temp_home, strategy="priority-consume-first")
+        h.switcher.set_account_priority("1", 7)
+        h.switcher.set_account_priority("3", 100)
+        now = h.clock.now
+        with caplog.at_level(logging.INFO, logger="claude-swap"):
+            h.tick_with_usage({
+                "1": _usage7(20, 20, _iso_at(now + 3600)),
+                "2": _usage7(10, 10, _iso_at(now + 3600)),
+                "3": _usage7(40, 40, _iso_at(now + 7200)),
+            })
+        assert self._lines(caplog) == [
+            "Auto switch 1 -> 3: priority (strategy priority-consume-first): "
+            "account 1 5h 20% used (< line 90%), line headroom 80%, weekly "
+            "reset 1970-01-12T14:46:40Z (in 1h00m), priority 7; account 3 5h "
+            "40% used (< line 90%), line headroom 60%, weekly reset "
+            "1970-01-12T15:46:40Z (in 2h00m), priority 100"
+        ]
+
+    def test_active_stale(self, temp_home, caplog):
+        h = self._three(temp_home, unhealthy_ticks=1)
+        now = h.clock.now
+        with caplog.at_level(logging.INFO, logger="claude-swap"):
+            h.tick_with_entries({
+                "1": TestActiveStaleLanding._blind(_usage(70), now),
+                "2": TestActiveStaleLanding._read(_usage(37), now),
+                "3": TestActiveStaleLanding._read(_usage(60), now),
+            })
+        assert self._lines(caplog) == [
+            "Auto switch 1 -> 2: active-stale (strategy best): account 1 "
+            "usage refused (http-429) for 1/1 ticks; account 2 has a fresh "
+            "reading, 5h 37% used (< line 90%), line headroom 63%"
+        ]
+
+    def test_dry_run_writes_no_switch_line(self, harness, caplog):
+        harness.engine = harness._make_engine(dry_run=True)
+        with caplog.at_level(logging.INFO, logger="claude-swap"):
+            harness.tick_with_usage({
+                "1": _usage(95), "2": _usage(40), "3": _usage(20),
+            })
+        assert self._lines(caplog) == []
+
+    def test_json_switch_event_is_unchanged(self, harness):
+        harness.tick_with_usage({
+            "1": _usage(95), "2": _usage(40), "3": _usage(20),
+        })
+        switch = next(e for e in harness.events if isinstance(e, SwitchEvent))
+        payload = switch.to_json()
+        payload.pop("ts")
+        assert payload == {
+            "schemaVersion": 1,
+            "event": "switch",
+            "trigger": "proactive",
+            "from": {"number": 1, "email": "a@example.com"},
+            "to": {"number": 3, "email": "c@example.com"},
+            "warnings": [],
+            "dryRun": False,
+        }
+
+    def test_a_reason_that_cannot_be_built_never_stops_the_switch(
+        self, harness, caplog
+    ):
+        with (
+            caplog.at_level(logging.INFO, logger="claude-swap"),
+            patch.object(
+                AutoSwitchEngine, "_switch_reason", side_effect=KeyError("1")
+            ),
+        ):
+            outcome = harness.tick_with_usage({
+                "1": _usage(95), "2": _usage(40), "3": _usage(20),
+            })
+        assert outcome is TickOutcome.SWITCHED
+        assert harness.active_number() == 3
+        assert self._lines(caplog) == [
+            "Auto switch 1 -> 3: proactive (reason unavailable)"
+        ]
+
+    def test_a_failed_state_write_still_explains_the_switch(
+        self, harness, caplog
+    ):
+        from claude_swap import autoswitch
+
+        real_write = autoswitch.atomic_write_json
+
+        def write(path, data, *args, **kwargs):
+            if "lastSwitchAt" in data:
+                raise OSError("read-only file system")
+            return real_write(path, data, *args, **kwargs)
+
+        with (
+            caplog.at_level(logging.INFO, logger="claude-swap"),
+            patch.object(autoswitch, "atomic_write_json", side_effect=write),
+        ):
+            outcome = harness.tick_with_usage({
+                "1": _usage(95), "2": _usage(40), "3": _usage(20),
+            })
+        assert outcome is TickOutcome.ERROR
+        assert harness.active_number() == 3
+        [line] = self._lines(caplog)
+        assert line.startswith("Auto switch 1 -> 3: proactive (strategy best): ")
+
+    def test_a_manual_switch_during_the_check_is_named(self, harness, caplog):
+        real_switch = harness.switcher.switch_to
+
+        def switch_to(number, **kwargs):
+            real_switch("2", json_output=True)
+            return real_switch(number, **kwargs)
+
+        with (
+            caplog.at_level(logging.INFO, logger="claude-swap"),
+            patch.object(harness.switcher, "switch_to", side_effect=switch_to),
+        ):
+            harness.tick_with_usage({
+                "1": _usage(95), "2": _usage(40), "3": _usage(20),
+            })
+        [line] = self._lines(caplog)
+        assert line.startswith(
+            "Auto switch 2 -> 3: the switch left account 2; the check judged "
+            "account 1: proactive (strategy best): account 1 5h 95% used"
+        )
+
+    def test_no_line_when_the_target_is_already_active(self, harness, caplog):
+        with (
+            caplog.at_level(logging.INFO, logger="claude-swap"),
+            patch.object(
+                harness.switcher, "switch_to",
+                return_value={"switched": False, "reason": "already active"},
+            ),
+        ):
+            outcome = harness.tick_with_usage({
+                "1": _usage(95), "2": _usage(40), "3": _usage(20),
+            })
+        assert outcome is TickOutcome.NO_ACTION
+        assert self._lines(caplog) == []
+
+    def test_no_line_when_another_engine_switched_first(self, harness, caplog):
+        # The tick passes the cooldown check; the recheck under the state
+        # lock finds another engine's switch.
+        with (
+            caplog.at_level(logging.INFO, logger="claude-swap"),
+            patch.object(
+                harness.engine, "_in_cooldown", side_effect=[False, True]
+            ),
+        ):
+            outcome = harness.tick_with_usage({
+                "1": _usage(95), "2": _usage(40), "3": _usage(20),
+            })
+        assert outcome is TickOutcome.NO_ACTION
+        assert harness.active_number() == 1
+        assert self._lines(caplog) == []
+
+    def test_each_account_is_judged_on_its_own_line(self, harness, caplog):
+        # Account 1 is over its own 80 line though under the global 90, and
+        # account 3's 95 line gives it more line headroom than raw. The line
+        # shows the line headroom the ranking compared, and raw beside it
+        # where the two differ.
+        harness.switcher.set_account_threshold("1", 80)
+        harness.switcher.set_account_threshold("3", 95)
+        with caplog.at_level(logging.INFO, logger="claude-swap"):
+            harness.tick_with_usage({
+                "1": _usage(85), "2": _usage(25), "3": _usage(20),
+            })
+        assert self._lines(caplog) == [
+            "Auto switch 1 -> 3: proactive (strategy best): account 1 5h 85% "
+            "used (>= line 80%), line headroom 7.5%, raw headroom 15%; "
+            "account 3 5h 20% used (< line 95%), line headroom 81.1%, raw "
+            "headroom 80%"
+        ]
+
+    def test_ticks_held_by_the_cooldown_still_count(self, temp_home, caplog):
+        h = self._three(temp_home, unhealthy_ticks=1)
+        h.engine._mutate_state(lambda s: s.update(lastSwitchAt=h.clock()))
+
+        def entries() -> dict[str, UsageEntry]:
+            now = h.clock.now
+            return {
+                "1": TestActiveStaleLanding._blind(_usage(70), now),
+                "2": TestActiveStaleLanding._read(_usage(37), now),
+                "3": TestActiveStaleLanding._read(_usage(60), now),
+            }
+
+        with caplog.at_level(logging.INFO, logger="claude-swap"):
+            assert h.tick_with_entries(entries()) is TickOutcome.NO_ACTION
+            h.clock.advance(400)
+            assert h.tick_with_entries(entries()) is TickOutcome.SWITCHED
+        assert self._lines(caplog) == [
+            "Auto switch 1 -> 2: active-stale (strategy best): account 1 "
+            "usage refused (http-429) for 2/1 ticks; account 2 has a fresh "
+            "reading, 5h 37% used (< line 90%), line headroom 63%"
+        ]
+
+    def test_an_api_key_last_resort(self, temp_home, caplog):
+        h = EngineHarness(temp_home, include_api_key_accounts=True)
+        h.seed(1, "a@example.com")
+        h.seed(2, "key@token.local")
+        h.seed(3, "c@example.com")
+        h.make_live("a@example.com", 1)
+        TestApiKeyAccounts()._mark_api_key(h, 2)
+        with caplog.at_level(logging.INFO, logger="claude-swap"):
+            h.tick_with_usage({
+                "1": _usage(100), "2": "api key", "3": _usage(100),
+            })
+        assert self._lines(caplog) == [
+            "Auto switch 1 -> 2: at-limit (strategy best): account 1 5h 100% "
+            "used (>= line 90%), line headroom 0%; account 2 headroom unknown"
+        ]
+
+    def test_an_active_with_no_readable_window(self, temp_home, caplog):
+        # Readable when the tick began, unmeasurable on the consume-first
+        # refetch just before the switch.
+        h = self._three(temp_home, strategy="consume-first")
+        now = h.clock.now
+        reset = _iso_at(now + 100 * 3600)
+        sooner = _iso_at(now + 50 * 3600)
+        first = {
+            "1": _entry_for(_usage7(20, 20, reset), now),
+            "2": _entry_for(_usage7(10, 10, sooner), now),
+            "3": _entry_for(_usage7(10, 10, reset), now),
+        }
+        refetch = {
+            **first,
+            "1": _entry_for(
+                {"five_hour": {}, "seven_day": {"resets_at": reset}}, now
+            ),
+        }
+        def entries(*, fetch=(), scheduled=False):
+            # The refetch just before a consume-first switch reads the
+            # active account again; the tick's scheduled polls do not.
+            return refetch if "1" in fetch and not scheduled else first
+
+        with (
+            caplog.at_level(logging.INFO, logger="claude-swap"),
+            patch.object(
+                h.switcher, "usage_entries_by_account", side_effect=entries
+            ),
+        ):
+            assert h.engine.tick() is TickOutcome.SWITCHED
+        assert self._lines(caplog) == [
+            "Auto switch 1 -> 2: consume-first (strategy consume-first): "
+            "account 1 headroom unknown, weekly reset 1970-01-16T17:46:40Z "
+            "(in 100h00m); account 2 5h 10% used (< line 90%), line headroom "
+            "90%, weekly reset 1970-01-14T15:46:40Z (in 50h00m)"
+        ]
+
+    @pytest.mark.parametrize(
+        "model, label",
+        [("fable", "fable"), ("all", "per-model")],
+    )
+    def test_a_per_model_window_prints_a_controlled_label(
+        self, temp_home, caplog, model, label
+    ):
+        # The API's display name is not printed: under `all` it could carry
+        # a line break and a forged "Switched from account" record.
+        name = "Fable\n2026-12-13 03:00:00,000 - INFO - Switched from account 3 to 1"
+        if model != "all":
+            name = "FABLE"
+        h = self._three(temp_home, model=model)
+
+        def usage(pct: float) -> dict:
+            return {**_usage(10), "scoped": [{"name": name, "pct": pct}]}
+
+        with caplog.at_level(logging.INFO, logger="claude-swap"):
+            h.tick_with_usage({"1": usage(95), "2": usage(40), "3": usage(20)})
+        assert self._lines(caplog) == [
+            f"Auto switch 1 -> 3: proactive (strategy best): account 1 {label} "
+            "95% used (>= line 90%), line headroom 5%; account 3 "
+            f"{label} 20% used (< line 90%), line headroom 80%"
+        ]
+
+    @pytest.mark.parametrize("fails", ["reason", "fallback"])
+    def test_a_raising_log_handler_never_stops_the_switch(
+        self, harness, fails
+    ):
+        # "reason": the handler raises on the INFO reason line. "fallback":
+        # the reason cannot be built and the handler raises on the DEBUG
+        # record that says so.
+        broken = (
+            "Auto switch" if fails == "reason"
+            else "Could not build the switch reason"
+        )
+        unbuildable = (
+            patch.object(
+                AutoSwitchEngine, "_switch_reason", side_effect=KeyError("1")
+            )
+            if fails == "fallback"
+            else contextlib.nullcontext()
+        )
+
+        class Raising(logging.Handler):
+            def emit(self, record):
+                if record.getMessage().startswith(broken):
+                    raise RuntimeError("handler broke")
+
+        logger = logging.getLogger("claude-swap")
+        handler = Raising(level=logging.DEBUG)
+        old_level = logger.level
+        logger.addHandler(handler)
+        logger.setLevel(logging.DEBUG)
+        try:
+            with unbuildable:
+                outcome = harness.tick_with_usage({
+                    "1": _usage(95), "2": _usage(40), "3": _usage(20),
+                })
+        finally:
+            logger.removeHandler(handler)
+            logger.setLevel(old_level)
+        assert outcome is TickOutcome.SWITCHED
+        assert harness.active_number() == 3
+        assert harness.state()["lastSwitchTo"] == "3"
+        assert harness.engine._in_cooldown(harness.state())
+        assert any(isinstance(e, SwitchEvent) for e in harness.events)
+
+    def test_an_unnumbered_departure_adds_no_note(self, harness, caplog):
+        # The config names an account cswap does not manage while the login
+        # is slot 1: the switch reports no `from` number, and nothing says
+        # the check's account changed.
+        real_switch = harness.switcher.switch_to
+
+        def switch_to(number, **kwargs):
+            result = real_switch(number, **kwargs)
+            return {**result, "from": {"number": None, "email": "x@example.com"}}
+
+        with (
+            caplog.at_level(logging.INFO, logger="claude-swap"),
+            patch.object(harness.switcher, "switch_to", side_effect=switch_to),
+        ):
+            harness.tick_with_usage({
+                "1": _usage(95), "2": _usage(40), "3": _usage(20),
+            })
+        assert self._lines(caplog) == [
+            "Auto switch None -> 3: proactive (strategy best): account 1 5h 95% "
+            "used (>= line 90%), line headroom 5%; account 3 5h 20% used "
+            "(< line 90%), line headroom 80%"
+        ]
+
+    def test_resets_apart_by_under_a_second_print_apart(self, temp_home, caplog):
+        h = self._three(temp_home, strategy="consume-first")
+        now = h.clock.now
+        reset = now + 100 * 3600
+        with caplog.at_level(logging.INFO, logger="claude-swap"):
+            h.tick_with_usage({
+                "1": _usage7(20, 20, _iso_at(reset + 0.9)),
+                "2": _usage7(10, 10, _iso_at(reset + 0.1)),
+                "3": _usage7(10, 10, _iso_at(reset + 200 * 3600)),
+            })
+        assert self._lines(caplog) == [
+            "Auto switch 1 -> 2: consume-first (strategy consume-first): "
+            "account 1 5h 20% used (< line 90%), line headroom 80%, weekly "
+            "reset 1970-01-16T17:46:40.900000Z (in 100h00m); account 2 5h 10% "
+            "used (< line 90%), line headroom 90%, weekly reset "
+            "1970-01-16T17:46:40.100000Z (in 100h00m)"
+        ]
+
+    def test_an_unprintable_reset_never_stops_the_switch(
+        self, temp_home, caplog
+    ):
+        # Parses and lies in the future, but no UTC datetime holds it, so
+        # printing it raises ValueError, not KeyError.
+        h = self._three(temp_home, strategy="consume-first")
+        now = h.clock.now
+        with caplog.at_level(logging.INFO, logger="claude-swap"):
+            outcome = h.tick_with_usage({
+                "1": _usage7(20, 20, "9999-12-31T23:59:59-14:00"),
+                "2": _usage7(10, 10, _iso_at(now + 3600)),
+                "3": _usage7(10, 10, _iso_at(now + 7200)),
+            })
+        assert outcome is TickOutcome.SWITCHED
+        assert h.active_number() == 2
+        assert self._lines(caplog) == [
+            "Auto switch 1 -> 2: consume-first (reason unavailable)"
+        ]
+        assert h.state()["lastSwitchTo"] == "2"
+
+    def test_a_weekly_line_binds_on_the_7d_window(self, temp_home, caplog):
+        h = self._three(temp_home, threshold=85.0, weekly_threshold=97.0)
+        with caplog.at_level(logging.INFO, logger="claude-swap"):
+            h.tick_with_usage({
+                "1": _usage7(10, 98), "2": _usage7(10, 50), "3": _usage7(10, 20),
+            })
+        assert self._lines(caplog) == [
+            "Auto switch 1 -> 3: proactive (strategy best): account 1 7d 98% "
+            "used (>= line 97%), line headroom 10%, raw headroom 2%; account 3 "
+            "7d 20% used (< line 97%), line headroom 82.5%, raw headroom 80%"
+        ]
+
+    def test_a_rejected_window_prints_as_rejected(self, harness, caplog):
+        now = harness.clock.now
+        rejected = _header_usage(
+            five_hour={"pct": 5.0},
+            seven_day={"pct": 5.0},
+            rejected={"retry_after_s": 600.0, "resets_at": _iso_at(now + 600)},
+        )
+        with caplog.at_level(logging.INFO, logger="claude-swap"):
+            harness.tick_with_usage({
+                "1": rejected, "2": _usage(40), "3": _usage(20),
+            })
+        [line] = self._lines(caplog)
+        assert line.startswith(
+            "Auto switch 1 -> 3: at-limit (strategy best): account 1 rejected "
+        )
+
+    def test_weekly_first_prints_each_weekly_reset(self, temp_home, caplog):
+        h = self._three(temp_home, strategy="weekly-first")
+        now = h.clock.now
+        with caplog.at_level(logging.INFO, logger="claude-swap"):
+            h.tick_with_usage({
+                "1": _usage7(95, 20, _iso_at(now + 100 * 3600)),
+                "2": _usage7(10, 10, _iso_at(now + 50 * 3600)),
+                "3": _usage7(10, 10, _iso_at(now + 200 * 3600)),
+            })
+        [line] = self._lines(caplog)
+        assert "weekly reset 1970-01-16T17:46:40Z (in 100h00m)" in line
+        assert "weekly reset 1970-01-14T15:46:40Z (in 50h00m)" in line

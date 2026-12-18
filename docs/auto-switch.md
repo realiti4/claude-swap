@@ -59,6 +59,18 @@ The active account is the exception while its usage checks are being rate-limite
 
 An account whose refresh token has died is quarantined and reported until you either sign it in again with `cswap login N`, or replace its stored credentials from a known-good export — a plain `cswap import backup.cswap` replaces dead-token slots on its own (`--force` is still required to replace other existing accounts; note a stale export can carry an already-superseded token). When the new login is the active one, a later usage check saves it without `cswap add`, once the profile endpoint confirms it belongs to that account; until then the account stays reported and the check is retried with the usual backoff. API-key accounts are never rotated onto unless you pass `--include-api-key-accounts`.
 
+## Why a switch happened
+
+Each automatic switch writes one line to `claude-swap.log`, from the numbers the check decided on, with no new fetch:
+
+```
+Auto switch 1 -> 3: proactive (strategy best): account 1 5h 95% used (>= line 90%), line headroom 5%; account 3 5h 20% used (< line 90%), line headroom 80%
+```
+
+It names the trigger and the strategy, then each side: the window that binds against its own line and the line headroom, or for `failover` and `active-stale` the fetch error and how many checks in a row failed. Strategies that rank by weekly reset add each account's reset, to the second, and `priority-consume-first` adds each tier. A per-model window is named by its configured `--model` name, or `per-model` under `--model all`. The line names account numbers only, and a dry run writes none.
+
+Line headroom is usage rescaled so that each account's own line sits where the global line does: it equals 100 minus the global line when the account is at its line and reaches zero only at 100% used, so it is not the points left before that account's line. Where it differs from raw headroom (100 minus usage), the line shows raw headroom too, which the ranking compares when every account is at or over its lines.
+
 ## Running alongside Claude Code
 
 Runs safely alongside Claude Code: switches take the same credential locks Claude Code uses, so a swap never collides with a token refresh.
