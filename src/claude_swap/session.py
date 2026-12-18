@@ -863,6 +863,17 @@ class SessionManager:
             and current == (email, org_uuid)
             and self._default_login_signed_out()
         )
+        # The account was signed in again (cswap login, or a re-add) while a
+        # running claude held the default profile, so its new login reached
+        # only the slot. The default login is the old, expired one, and
+        # plain claude on it stops at "OAuth session expired" until that
+        # claude exits.
+        superseded = (
+            not signed_out
+            and current is not None
+            and current == (email, org_uuid)
+            and self._default_login_superseded(account_num, email)
+        )
         if signed_out:
             print(
                 dimmed(
@@ -871,7 +882,19 @@ class SessionManager:
                     "the stored login in a session profile."
                 )
             )
-        if current is not None and current == (email, org_uuid) and not signed_out:
+        if superseded:
+            print(
+                dimmed(
+                    f"Account-{account_num} ({email}) is the default login, "
+                    "but that login has expired and a newer one is stored; "
+                    "launching from the stored login in a session profile."
+                )
+            )
+        if (
+            current is not None
+            and current == (email, org_uuid)
+            and not (signed_out or superseded)
+        ):
             if require_session:
                 raise SessionError(
                     f"Account-{account_num} ({email}) is the active default "
@@ -1064,6 +1087,49 @@ class SessionManager:
             isinstance(expires_at, (int, float))
             and not isinstance(expires_at, bool)
             and expires_at <= time.time() * 1000
+        )
+
+    def _default_login_superseded(self, account_num: str, email: str) -> bool:
+        """True when the default login has expired and the slot stores a newer one.
+
+        Signing in again writes the new login to the slot, and to the default
+        profile only when no running claude holds it. Until that claude exits,
+        the default login keeps the old grant, which the server may already
+        have revoked, and the fast path would keep launching on it.
+
+        Read like ``_default_login_signed_out``: the default profile, whatever
+        ``CLAUDE_CONFIG_DIR`` says, and anything that cannot be read with
+        certainty answers False and keeps the fast path. Both logins are
+        separate grants, so a session profile on the stored one does not spend
+        the default login's refresh token.
+        """
+        from claude_swap import oauth as _oauth
+
+        if os.environ.get("CLAUDE_SECURESTORAGE_CONFIG_DIR"):
+            return False
+        preset = os.environ.pop("CLAUDE_CONFIG_DIR", None)
+        try:
+            active = self.switcher._read_active_credentials()
+        finally:
+            if preset is not None:
+                os.environ["CLAUDE_CONFIG_DIR"] = preset
+        if not active.value or active.keychain_unavailable or active.degraded:
+            return False
+        live = _oauth.extract_oauth_data(active.value)
+        if not live or not _oauth.is_oauth_token_expired(live.get("expiresAt")):
+            return False
+        stored_value = self.switcher.read_account_credentials(account_num, email)
+        stored = _oauth.extract_oauth_data(stored_value) if stored_value else None
+        if not stored or not stored.get("accessToken") or not stored.get("refreshToken"):
+            return False
+        stored_expiry = stored.get("expiresAt")
+        live_expiry = live.get("expiresAt")
+        if not isinstance(stored_expiry, (int, float)) or isinstance(stored_expiry, bool):
+            return False
+        return (
+            _oauth.credential_fingerprint(stored_value)
+            != _oauth.credential_fingerprint(active.value)
+            and stored_expiry > live_expiry
         )
 
     def exec_default(self, claude_args: list[str]) -> NoReturn:
