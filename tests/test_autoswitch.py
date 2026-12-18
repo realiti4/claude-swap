@@ -8785,15 +8785,26 @@ class TestSwitchLogNamesItsReason:
         assert harness.engine._in_cooldown(harness.state())
         assert any(isinstance(e, SwitchEvent) for e in harness.events)
 
-    def test_an_unnumbered_departure_adds_no_note(self, harness, caplog):
-        # The config names an account cswap does not manage while the login
-        # is slot 1: the switch reports no `from` number, and nothing says
-        # the check's account changed.
+    @pytest.mark.parametrize(
+        ("departed", "left", "found"),
+        [
+            ({"number": None, "email": "x@example.com"}, "unmanaged",
+             "the switch left an account cswap does not manage"),
+            (None, "none", "the switch found no live login"),
+        ],
+        ids=["unmanaged", "no-live-login"],
+    )
+    def test_a_departure_with_no_account_number_is_named(
+        self, harness, caplog, departed, left, found
+    ):
+        # The live login is no managed account by the time the switch runs,
+        # though the check judged slot 1: the switch reports a `from` with no
+        # number, or none at all.
         real_switch = harness.switcher.switch_to
 
         def switch_to(number, **kwargs):
             result = real_switch(number, **kwargs)
-            return {**result, "from": {"number": None, "email": "x@example.com"}}
+            return {**result, "from": departed}
 
         with (
             caplog.at_level(logging.INFO, logger="claude-swap"),
@@ -8803,9 +8814,10 @@ class TestSwitchLogNamesItsReason:
                 "1": _usage(95), "2": _usage(40), "3": _usage(20),
             })
         assert self._lines(caplog) == [
-            "Auto switch None -> 3: proactive (strategy best): account 1 5h 95% "
-            "used (>= line 90%), line headroom 5%; account 3 5h 20% used "
-            "(< line 90%), line headroom 80%"
+            f"Auto switch {left} -> 3: {found}; the check judged account 1: "
+            "proactive (strategy best): account 1 5h 95% used (>= line 90%), "
+            "line headroom 5%; account 3 5h 20% used (< line 90%), line "
+            "headroom 80%"
         ]
 
     def test_resets_apart_by_under_a_second_print_apart(self, temp_home, caplog):

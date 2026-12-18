@@ -1770,7 +1770,7 @@ class AutoSwitchEngine:
             ),
         )
 
-        def explain(num: str) -> Callable[[str | None], str]:
+        def explain(num: str) -> Callable[[str], str]:
             return lambda left: self._switch_reason(
                 trigger, current, num, left=left, usage=usage,
                 headroom=headroom, failure=active_failure,
@@ -2811,7 +2811,7 @@ class AutoSwitchEngine:
         email: str,
         trigger: str,
         left: tuple[float | None, float],
-        explain: Callable[[str | None], str],
+        explain: Callable[[str], str],
     ) -> TickOutcome:
         if self.dry_run:
             current = self.switcher.current_account_number()
@@ -2866,17 +2866,22 @@ class AutoSwitchEngine:
             # Logged before the state write, so a failed write cannot leave
             # a switch unexplained, and only after the switch, so building
             # the reason can never stop one.
-            departed = (result.get("from") or {}).get("number")
-            left_number = None if departed is None else str(departed)
+            departed = result.get("from")
+            if departed is None:
+                left_label = "none"
+            elif departed.get("number") is None:
+                left_label = "unmanaged"
+            else:
+                left_label = str(departed["number"])
             try:
-                why = explain(left_number)
+                why = explain(left_label)
             except Exception:
                 why = f"{trigger} (reason unavailable)"
                 with contextlib.suppress(Exception):
                     _logger.debug("Could not build the switch reason", exc_info=True)
             # A handler that raises must not cost the switch its state write.
             with contextlib.suppress(Exception):
-                _logger.info("Auto switch %s -> %s: %s", left_number, number, why)
+                _logger.info("Auto switch %s -> %s: %s", left_label, number, why)
 
             state["schemaVersion"] = STATE_SCHEMA_VERSION
             state["lastSwitchAt"] = self.clock()
@@ -2917,7 +2922,7 @@ class AutoSwitchEngine:
         current: str,
         target: str,
         *,
-        left: str | None,
+        left: str,
         usage: Mapping[str, dict | str | None],
         headroom: Mapping[str, float | None],
         failure: str | None,
@@ -2932,10 +2937,11 @@ class AutoSwitchEngine:
         it decided on, for the line ``_perform`` logs. Account numbers only:
         the log is the record that explains a night of switches later.
 
-        ``left`` is the account the switch actually left. A manual switch
+        ``left`` is the account the switch actually left: its number,
+        ``unmanaged`` when the live login is an account cswap does not
+        manage, or ``none`` when there was no live login. A manual switch
         during the tick can make it another than ``current``, and the line
-        then names both. An unnumbered ``left`` (the config named an
-        account cswap does not manage) adds no note.
+        then names both.
 
         ``failure`` is the failure that set an ``active-stale`` or
         ``failover`` trigger, read before a refetch replaced ``usage``.
@@ -2977,11 +2983,12 @@ class AutoSwitchEngine:
                 from_side += f", out of rotation ({why}) so not ranked"
             to_side += f", priority {policies.get(target, AccountPolicy()).priority}"
         reason = f"{trigger} (strategy {settings.strategy}): {from_side}; {to_side}"
-        if left is not None and left != current:
-            reason = (
-                f"the switch left account {left}; the check judged account "
-                f"{current}: {reason}"
-            )
+        if left != current:
+            found = {
+                "unmanaged": "the switch left an account cswap does not manage",
+                "none": "the switch found no live login",
+            }.get(left, f"the switch left account {left}")
+            reason = f"{found}; the check judged account {current}: {reason}"
         return reason
 
     def _standing(
