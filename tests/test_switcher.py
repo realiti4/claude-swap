@@ -1446,6 +1446,62 @@ class TestActiveSlotFromLogin:
         assert ClaudeAccountSwitcher._find_account_slot({}, "user@example.com", "") is None
 
 
+class TestAdoptSyncsCredentialsFile:
+    """A live login stored into a slot backup is the plaintext file's login too."""
+
+    @pytest.fixture(params=["uuid-2", "uuid-new"], ids=["owning-slot", "new-slot"])
+    def adopt(self, request, temp_home, sample_sequence_data):
+        """``(switcher, new login, resolved profile)`` on macOS: slot 2 and the
+        file hold the previous login, the Keychain holds the new one."""
+        email = "account2@example.com"
+        sample_sequence_data["accounts"]["2"].update(email=email, uuid="uuid-2")
+        s = ClaudeAccountSwitcher()
+        s.platform = Platform.MACOS
+        s._setup_directories()
+        s._write_json(s.sequence_file, sample_sequence_data)
+        old, new = (
+            json.dumps({"claudeAiOauth": {
+                "accessToken": f"at-{n}", "refreshToken": f"rt-{n}",
+                "expiresAt": 9_999_999_999_000,
+                "refreshTokenExpiresAt": stamp,
+            }})
+            for n, stamp in (("old", 1_000_000_000), ("new", 2_000_000_000))
+        )
+        s._write_account_credentials("2", email, old)
+        path = get_credentials_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(old)
+        os.utime(path, (1_000, 1_000))
+        macos_keychain.set_password(
+            CLAUDE_CODE_KEYCHAIN_SERVICE, macos_keychain.keychain_account_name(), new,
+        )
+        if request.param != "uuid-2":
+            email = "new@example.com"
+        return s, new, {"uuid": request.param, "email": email, "organizationUuid": ""}
+
+    def test_the_file_ends_on_the_adopted_login(self, adopt):
+        s, new, resolved = adopt
+        assert s._adopt_login_into_owner("1", new, resolved)
+        assert json.loads(get_credentials_path().read_text()) == json.loads(new)
+
+    def test_a_file_already_holding_the_login_is_not_rewritten(self, adopt):
+        s, new, resolved = adopt
+        get_credentials_path().write_text(new)
+        with patch.object(s._store, "_write_active_credentials_file") as write:
+            assert s._adopt_login_into_owner("1", new, resolved)
+        write.assert_not_called()
+
+    def test_a_login_no_longer_live_does_not_reach_the_file(self, adopt):
+        s, new, resolved = adopt
+        before = get_credentials_path().read_text()
+        macos_keychain.set_password(
+            CLAUDE_CODE_KEYCHAIN_SERVICE, macos_keychain.keychain_account_name(),
+            new.replace("rt-new", "rt-landed"),
+        )
+        assert s._adopt_login_into_owner("1", new, resolved)
+        assert get_credentials_path().read_text() == before
+
+
 class TestPlatformDetection:
     """Test platform detection."""
 

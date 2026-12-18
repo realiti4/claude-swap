@@ -5031,6 +5031,9 @@ class ClaudeAccountSwitcher:
         # `uuid` come from `resolved` -- the same identity resolution the
         # sibling adopt methods verify against.
         self._write_account_credentials(num, email, creds, attributed=True)
+        self._store._sync_active_credentials_file_to_adopted_login(
+            creds, slot=num, email=email
+        )
         data.setdefault("accounts", {})[num] = {
             "email": email,
             "uuid": uuid,
@@ -5260,6 +5263,16 @@ class ClaudeAccountSwitcher:
             self._write_account_credentials(
                 owner, owner_email, creds, attributed=True
             )
+            # The plaintext file follows only the login that is still live: a
+            # switch may have landed since ``creds`` was read.
+            with macos_keychain.fresh_reads():
+                live = self._read_credentials()
+            if oauth.credential_fingerprint(live or "") == (
+                oauth.credential_fingerprint(creds)
+            ):
+                self._store._sync_active_credentials_file_to_adopted_login(
+                    creds, slot=owner, email=owner_email
+                )
             # The strike condemned the generation this write just replaced.
             # `_row_eligible` gates the fetch on the RAW count, so a strike
             # left standing keeps a slot that now holds a working login out of
