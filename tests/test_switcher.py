@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+import socket
 import sys
 import time
 import urllib.error
@@ -3497,6 +3498,37 @@ class TestActiveAccountRefresh:
             switcher._fetch_active_usage("1", "test@example.com", self._EXPIRED)
 
         assert post.call_args.kwargs == {"timeout_s": 6.0}
+
+    @pytest.mark.parametrize(
+        "failure, expected",
+        [
+            (urllib.error.URLError(ConnectionRefusedError()), "network"),
+            (urllib.error.URLError(socket.gaierror()), "network"),
+            (urllib.error.URLError(TimeoutError()), "refresh-failed"),
+            (TimeoutError(), "refresh-failed"),
+        ],
+    )
+    def test_the_active_refresh_keeps_a_never_sent_failure_as_network(
+        self, temp_home: Path, mock_claude_config: Path,
+        sample_sequence_data: dict, failure, expected,
+    ):
+        """A POST that never left the machine says the network is down, not
+        that the token is dead; a failure that may have reached the server
+        stays the generic refresh failure."""
+        switcher = self._switcher(sample_sequence_data)
+
+        with patch.object(switcher, "_read_credentials", return_value=self._EXPIRED), \
+             patch.object(
+                 switcher, "_read_account_credentials", return_value=self._EXPIRED
+             ), \
+             patch.object(switcher, "_write_credentials"), \
+             patch.object(switcher, "_write_account_credentials"), \
+             patch("claude_swap.oauth.urllib.request.urlopen", side_effect=failure):
+            result = switcher._fetch_active_usage(
+                "1", "test@example.com", self._EXPIRED
+            )
+
+        assert result.error == expected
 
     @pytest.mark.parametrize(
         "outcome, ending",
@@ -13592,6 +13624,31 @@ class TestConsumeGateLockFailures:
             out = s.consume_backup_grant("1", "test@example.com", self._OLD)
         post.assert_not_called()          # nothing consumed
         assert out.error == "transient"   # clean defer, no raise
+
+    def test_a_consume_lock_that_cannot_be_taken_is_transient(
+        self, temp_home: Path, sample_sequence_data: dict, monkeypatch
+    ):
+        """The consume lock failing outright, not held by another gate.
+
+        Not `consume-busy` then, and no raise either: nothing is consumed and
+        the gate's callers run in the never-raises collect pass.
+        """
+        s = self._switcher(sample_sequence_data)
+        s._write_account_credentials("1", "test@example.com", self._OLD)
+
+        from claude_swap.locking import FileLock as real_lock
+
+        class ConsumeLockBroken(real_lock):
+            def acquire(self, timeout=None):
+                if ".consume-" in str(self.lock_path):
+                    raise LockError(f"Could not lock {self.lock_path}: broken")
+                return super().acquire(timeout)
+
+        monkeypatch.setattr("claude_swap.switcher.FileLock", ConsumeLockBroken)
+        with patch("claude_swap.oauth.try_refresh_oauth_credentials") as post:
+            out = s.consume_backup_grant("1", "test@example.com", self._OLD)
+        post.assert_not_called()
+        assert out.error == "transient"
 
     def test_lock_failure_after_post_stashes_successor(
         self, temp_home: Path, sample_sequence_data: dict, monkeypatch

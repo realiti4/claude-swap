@@ -2876,7 +2876,17 @@ class ClaudeAccountSwitcher:
         consume_lock = FileLock(
             self.credentials_dir / f".consume-{account_num}.lock"
         )
-        if not consume_lock.acquire():
+        try:
+            free = consume_lock.acquire()
+        except LockError as e:
+            # The lock cannot be taken at all, not held by another gate.
+            # Nothing is consumed yet, and callers run in the never-raises
+            # collect pass: defer as the slot lock's LockError below does.
+            self._logger.warning(
+                "Deferring account %s's backup refresh: %s", account_num, e
+            )
+            return oauth.RefreshOutcome(None, "transient")
+        if not free:
             self._logger.info(
                 "Another consume is in flight for account %s; deferring to "
                 "the next pass.", account_num,
@@ -6291,8 +6301,15 @@ class ClaudeAccountSwitcher:
                                 ),
                             )
                         if result.error is not None:
-                            # Transient (network) failure: backoff via store.
-                            return FetchRecord(error="refresh-failed")
+                            # Transient failure: backoff via store. A network
+                            # failure keeps its kind so callers can tell it
+                            # from a dead token.
+                            return FetchRecord(
+                                error=(
+                                    "network" if result.offline
+                                    else "refresh-failed"
+                                )
+                            )
                         working = result.credentials
                         posted = True
                         # Our own POST produced this lineage — self-attributed,

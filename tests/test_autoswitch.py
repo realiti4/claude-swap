@@ -30,7 +30,7 @@ from claude_swap.autoswitch import (
     pct_label,
 )
 from claude_swap.json_output import USAGE_FOREIGN_CREDENTIAL, USAGE_TOKEN_EXPIRED
-from claude_swap.usage_store import FetchRecord, UsageEntry
+from claude_swap.usage_store import BACKOFF_CAP_S, FetchRecord, UsageEntry
 from claude_swap.models import Platform
 from claude_swap.settings import AutoSwitchSettings, settings_path
 from claude_swap.switcher import ClaudeAccountSwitcher
@@ -803,6 +803,174 @@ class TestIdleHold:
         assert harness.tick_with_usage(unknown) is TickOutcome.NO_ACTION
         assert harness.engine._unhealthy_ticks == 1
         assert harness.engine._idle_hold_since is None
+
+    @staticmethod
+    def _expired_entries(last_error, backoff_until=None):
+        return {
+            "1": UsageEntry(
+                sentinel=USAGE_TOKEN_EXPIRED,
+                last_error=last_error,
+                backoff_until=backoff_until,
+                consecutive_failures=3,
+            ),
+            "2": UsageEntry(last_good=_usage(10), fetched_at=0.0, age_s=0.0),
+            "3": UsageEntry(last_good=_usage(20), fetched_at=0.0, age_s=0.0),
+        }
+
+    @classmethod
+    def _outage(cls, harness):
+        # An outage keeps retrying, so each failure record pushes backoff_until.
+        return cls._expired_entries("network", harness.clock.now)
+
+    def test_backoff_cap_is_inside_the_network_hold_window(self):
+        from claude_swap.usage_store import BACKOFF_CAP_S
+
+        assert BACKOFF_CAP_S < IDLE_HOLD_MAX_S
+
+    def test_network_cause_keeps_holding_past_the_cap(self, harness, caplog):
+        """A refresh that failed for lack of network is not a dead token:
+        no unhealthy count, no dead-token line, the cause named once."""
+        with caplog.at_level("INFO", logger="claude-swap"):
+            harness.tick_with_entries(self._outage(harness))
+            harness.clock.advance(IDLE_HOLD_MAX_S + 1)
+            for _ in range(5):
+                outcome = harness.tick_with_entries(self._outage(harness))
+                assert outcome is TickOutcome.NO_ACTION
+                harness.clock.advance(60)
+        assert harness.engine._unhealthy_ticks == 0
+        assert harness.active_number() == 1
+        text = [r.getMessage() for r in caplog.records]
+        assert not any("dead refresh token" in t for t in text)
+        assert sum("network" in t for t in text) == 1
+
+    def test_network_line_returns_for_a_new_outage(self, harness, caplog):
+        healthy = {"1": _usage(50), "2": _usage(10), "3": _usage(20)}
+        with caplog.at_level("INFO", logger="claude-swap"):
+            harness.tick_with_entries(self._outage(harness))
+            harness.clock.advance(IDLE_HOLD_MAX_S + 1)
+            harness.tick_with_entries(self._outage(harness))
+            harness.tick_with_usage(healthy)
+            harness.tick_with_entries(self._outage(harness))
+            harness.clock.advance(IDLE_HOLD_MAX_S + 1)
+            harness.tick_with_entries(self._outage(harness))
+        text = [r.getMessage() for r in caplog.records]
+        assert sum("network" in t for t in text) == 2
+
+    def test_stale_network_mark_past_the_cap_counts_and_logs(
+        self, harness, caplog
+    ):
+        """The network is back and the refresh stays deferred: the old mark
+        must not hold for ever."""
+        store = harness.switcher._usage_store
+        identities = {"1": ("a@example.com", "")}
+        # Before expiry the usage fetch failed for lack of network.
+        claims = store.reserve(["1"], identities, respect_plans=False)
+        store.record({"1": FetchRecord(error="network")}, identities, claims)
+        first = store.entries(identities)["1"]
+        harness.tick_with_entries({
+            **self._expired_entries("network"),
+            "1": replace(first, sentinel=USAGE_TOKEN_EXPIRED),
+        })
+        # Past the failure's own backoff and the hold cap.
+        harness.clock.advance(IDLE_HOLD_MAX_S + BACKOFF_CAP_S + 1)
+        # The network is back; the refresh defers each pass (reserve stamps
+        # lastAttemptAt, the sentinel record leaves lastError alone).
+        claims = store.reserve(["1"], identities, respect_plans=False)
+        store.record(
+            {"1": FetchRecord(sentinel=USAGE_TOKEN_EXPIRED)},
+            identities,
+            claims,
+        )
+        entry = store.entries(identities)["1"]
+        assert entry.last_error == "network"
+        entry = replace(entry, sentinel=USAGE_TOKEN_EXPIRED)
+        entries = self._expired_entries("network")
+        entries["1"] = entry
+        with caplog.at_level("WARNING", logger="claude-swap"):
+            assert harness.tick_with_entries(entries) is TickOutcome.NO_ACTION
+        assert harness.engine._unhealthy_ticks == 1
+        assert any(
+            "dead refresh token" in r.getMessage() for r in caplog.records
+        )
+
+    def test_deferred_ticks_do_not_stretch_the_grace_past_the_failure(
+        self, harness, caplog
+    ):
+        """One network failure, then deferred passes every minute: the hold
+        ends IDLE_HOLD_MAX_S after the failure's backoff_until, not after a
+        second window counted from the last tick."""
+        store = harness.switcher._usage_store
+        identities = {"1": ("a@example.com", "")}
+        claims = store.reserve(["1"], identities, respect_plans=False)
+        store.record({"1": FetchRecord(error="network")}, identities, claims)
+        backoff_until = store.entries(identities)["1"].backoff_until
+        deadline = backoff_until + IDLE_HOLD_MAX_S
+
+        def deferred_tick():
+            claims = store.reserve(["1"], identities, respect_plans=False)
+            store.record(
+                {"1": FetchRecord(sentinel=USAGE_TOKEN_EXPIRED)},
+                identities,
+                claims,
+            )
+            entries = self._expired_entries("network")
+            entries["1"] = replace(
+                store.entries(identities)["1"], sentinel=USAGE_TOKEN_EXPIRED
+            )
+            return harness.tick_with_entries(entries)
+
+        with caplog.at_level("INFO", logger="claude-swap"):
+            assert deferred_tick() is TickOutcome.NO_ACTION
+            while harness.clock.now + 60 <= deadline:
+                harness.clock.advance(60)
+                assert deferred_tick() is TickOutcome.NO_ACTION
+                assert harness.engine._unhealthy_ticks == 0
+            harness.clock.advance(deadline - harness.clock.now + 1)
+            assert deferred_tick() is TickOutcome.NO_ACTION
+        assert harness.engine._unhealthy_ticks == 1
+        assert any(
+            "dead refresh token" in r.getMessage() for r in caplog.records
+        )
+
+    def test_network_hold_restarts_the_grace_clock(self, harness):
+        harness.tick_with_entries(self._outage(harness))
+        harness.clock.advance(IDLE_HOLD_MAX_S + 1)
+        harness.tick_with_entries(self._outage(harness))
+        # The network returns and the failure is of another kind: the full
+        # grace applies from here, not from the start of the outage.
+        harness.clock.advance(60)
+        assert harness.tick_with_entries(
+            self._expired_entries("refresh-failed", harness.clock.now)
+        ) is TickOutcome.NO_ACTION
+        assert harness.engine._unhealthy_ticks == 0
+
+    def test_network_line_once_when_ticks_alternate_with_unknown(
+        self, harness, caplog
+    ):
+        unknown = {"1": None, "2": _usage(10), "3": _usage(20)}
+        with caplog.at_level("INFO", logger="claude-swap"):
+            for _ in range(3):
+                harness.tick_with_entries(self._outage(harness))
+                harness.tick_with_usage(unknown)
+        text = [r.getMessage() for r in caplog.records]
+        assert sum("network" in t for t in text) == 1
+
+    def test_network_hold_detail_names_the_network(self, harness):
+        harness.tick_with_entries(self._outage(harness))
+        detail = harness.events[-1].detail
+        assert "network" in detail
+        assert "idle" not in detail
+
+    def test_dead_grant_past_the_cap_still_counts_and_logs(self, harness, caplog):
+        entries = self._expired_entries("invalid_grant")
+        with caplog.at_level("INFO", logger="claude-swap"):
+            harness.tick_with_entries(entries)
+            harness.clock.advance(IDLE_HOLD_MAX_S + 1)
+            harness.tick_with_entries(entries)
+        assert harness.engine._unhealthy_ticks == 1
+        assert any(
+            "dead refresh token" in r.getMessage() for r in caplog.records
+        )
 
     def test_foreign_credential_sentinel_fails_over_instead_of_holding(
         self, harness
