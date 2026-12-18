@@ -1,5 +1,5 @@
 usage: cswap tokens [-h] [--hours HOURS] [--limit LIMIT] [--json] [--graph [NUM|EMAIL|ALIAS ...]]|
-                    [--weeks N]|
+                    [--weeks N] [--tall]|
 |
 Tokens sent and received per prompt, from this computer's Claude Code logs.|
 |
@@ -12,9 +12,11 @@ options:|
                         instead, draw each account's tokens per usage window (all accounts, or|
                         those named)|
   --weeks N             with --graph: only the last N weeks|
+  --tall                with --graph and one account: three rows per measure, a scale and dates|
 |
 Examples:|
   cswap tokens --hours 48         the last two days, per prompt|
   cswap tokens --graph            each account's tokens per usage window|
   cswap tokens --graph 3 dev      accounts 3 and dev only|
   cswap tokens --graph --weeks 8  the last eight weeks|
+  cswap tokens --graph 3 --tall   account 3, three rows per measure|

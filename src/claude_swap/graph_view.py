@@ -52,6 +52,24 @@ are, how a row is scaled, and only the marks a drawn cell shows (``_``,
 rebuilt window names the setting, since no usage reading is then recorded
 to confirm it); the still-reading line while transcripts are unread; and
 last the sentence ``cswap tokens`` states the estimate in.
+
+Tall
+----
+:func:`tall` draws the same rows three lines high, for ``--tall``: a
+window's height is :data:`TALL_STEPS` steps of the row's peak, eight a
+line, and ``░`` and ``_`` sit on the lowest line. The peak and 0 label an
+axis left of the windows, and a line under them gives the start of some:
+every billing period's, the first week's of each month, the first 5-hour
+window's of each day, the newest first wherever a date fits before the
+next one, and right of the rule the running window's (its time of day for
+a 5-hour window whose bounds stand). A window takes two cells and a
+billing period :data:`BILLING_CELLS`, so its date fits under it, while
+that leaves room for three periods beside the ``‹`` of a cut row, or for
+each where there are fewer. ``now`` and the percentage follow the running
+window on the first line and ``last`` on the second while that leaves the
+windows :data:`MIN_TALL_CELLS` cells, or all the longest row takes; else
+the percentage alone stays. A row cut to its newest windows shows ``‹`` on
+its lowest line.
 """
 
 from __future__ import annotations
@@ -92,6 +110,21 @@ _FIGURE_SETS = (("peak", "last", "now"), ("peak", "now"), ("now",), ())
 
 # The causes of a ░ cell, in the order the legend names them.
 _BEFORE, _UNREAD, _REBUILT = "before", "unread", "rebuilt"
+
+# The steps of a window's height in the tall form, eight on each of its lines.
+TALL_STEPS = 24
+# The cells a billing period takes in the tall form, its date under it.
+BILLING_CELLS = 7
+# The fewest cells of windows the tall form keeps before its figures give way.
+MIN_TALL_CELLS = 16
+# Cells before a measure's label in the tall form, of its axis label, and of
+# any other window.
+_TALL_INDENT = 5
+_AXIS_W = 5
+_WINDOW_CELLS = 2
+
+_ROW_SCALE = "Each row is scaled to its peak."
+_TALL_SCALE = "Each measure is scaled to the peak on its axis."
 
 
 def figure(n: int) -> str:
@@ -378,9 +411,13 @@ def _shares_weeks(accounts: Sequence[tuple[GraphAccount, list[_Row]]]) -> bool:
 
 
 def _legend(
-    graph: TokenGraph, accounts: Sequence[tuple[GraphAccount, list[_Row]]], marks: _Marks
+    graph: TokenGraph,
+    accounts: Sequence[tuple[GraphAccount, list[_Row]]],
+    marks: _Marks,
+    scale: str = _ROW_SCALE,
 ) -> list[str]:
-    """The prose under the rows, one paragraph per string (module docstring, "Legend")."""
+    """The prose under the rows, one paragraph per string, ``scale`` saying
+    how they are scaled (module docstring, "Legend")."""
     kinds = {row.kind for _account, rows in accounts for row in rows}
     columns = ["billing periods"]
     if "7d" in kinds and "scoped" in kinds:
@@ -397,7 +434,6 @@ def _legend(
     elif five_hour:
         columns.append("the 5h row shows only the window still running")
     out = ["│ now: right of it the window still running. Columns: " + "; ".join(columns) + "."]
-    scale = "Each row is scaled to its peak."
     if marks.nothing:
         scale += " _ nothing sent."
     if marks.cut:
@@ -427,14 +463,20 @@ def _legend(
     return out
 
 
-def _plan(
-    graph: TokenGraph, columns: int, palette: Palette
-) -> tuple[list[tuple[GraphAccount, list[_Row], Text]], Layout]:
-    """Each account with its drawn rows and its header, and the page's layout."""
+def _accounts(graph: TokenGraph, columns: int, palette: Palette) -> list[tuple[GraphAccount, list[_Row], Text]]:
+    """Each account with its drawn rows and its header, ``columns`` wide at most."""
     accounts = []
     for account in graph.accounts:
         rows = _rows(account, graph.now)
         accounts.append((account, rows, _header(account, _reading_age(account, rows, graph.now), columns, palette)))
+    return accounts
+
+
+def _plan(
+    graph: TokenGraph, columns: int, palette: Palette
+) -> tuple[list[tuple[GraphAccount, list[_Row], Text]], Layout]:
+    """Each account with its drawn rows and its header, and the page's layout."""
+    accounts = _accounts(graph, columns, palette)
     page = _layout(
         [row for _account, rows, _head in accounts for row in rows],
         [head.cell_len for *_rest, head in accounts],
@@ -475,5 +517,196 @@ def compact(graph: TokenGraph, columns: int, palette: Palette) -> list[Text]:
             line.rstrip()
             lines.append(line)
     for paragraph in _legend(graph, [(account, rows) for account, rows, _head in accounts], marks):
+        lines.extend(list_view.wrap(Text(paragraph, style="dim"), prose))
+    return lines
+
+
+# -- The tall form ----------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class TallLayout:
+    """Where the lines of every measure go in the tall form: the width of
+    the labels, the cells before the rule (``area``), the cells a billing
+    period takes, and whether ``now`` and ``last`` follow the running
+    window (``figures``) or the percentage alone does."""
+
+    label_width: int
+    area: int
+    billing_cells: int
+    figures: bool
+
+    @property
+    def lead(self) -> int:
+        """The column the windows start at, after the label and the axis."""
+        return _TALL_INDENT + self.label_width + 1 + _AXIS_W + 2
+
+    @property
+    def rule(self) -> int:
+        """The column of the ``│`` rule."""
+        return self.lead + self.area
+
+    def cells(self, row: _Row) -> int:
+        """The cells each window of ``row`` takes."""
+        return self.billing_cells if row.kind == "billing" else _WINDOW_CELLS
+
+
+def _tails(row: _Row, figures: bool, palette: Palette) -> tuple[Text, Text]:
+    """What follows the running window on the first two lines of ``row``:
+    ``now`` and the percentage, and ``last``; the percentage alone without
+    ``figures``."""
+    first, second = Text(), Text()
+    if figures and row.now:
+        first.append("  ")
+        first.append("now", style="dim")
+        first.append(f" {row.now}")
+    if row.pct is not None:
+        first.append(f"{row.pct:>{_PCT_W - 1}.0f}%", style=palette.severity(row.pct))
+    if figures and row.last:
+        second.append("  ")
+        second.append("last", style="dim")
+        second.append(f" {row.last}")
+    return first, second
+
+
+def _running_start(row: _Row) -> str:
+    """When the running window of ``row`` began, for the line under it: its
+    day, or its time for a 5-hour window; nothing while it has no bounds
+    that stand."""
+    running = row.series.now_confirmed
+    if running is None:
+        return ""
+    if row.kind == "5h":
+        return f"{datetime.fromtimestamp(running.start):%H:%M}"
+    return local_day(running.start)
+
+
+def _dated(row: _Row) -> list[bool]:
+    """Whether each closed window of ``row`` may carry its start date: every
+    billing period, the first week of each local month, and the first
+    5-hour window of each local day."""
+    if row.kind == "billing":
+        return [True] * len(row.past)
+    fields = 3 if row.kind == "5h" else 2
+    keys = [datetime.fromtimestamp(window.start).timetuple()[:fields] for window in row.past]
+    return [i == 0 or key != keys[i - 1] for i, key in enumerate(keys)]
+
+
+def _tall_layout(rows: Sequence[_Row], columns: int) -> TallLayout:
+    """The tall layout of ``rows``, ``columns`` wide (module docstring, "Tall").
+
+    The figures stay while the area keeps the longest row's windows, or
+    :data:`MIN_TALL_CELLS` cells of them; a billing period takes
+    :data:`BILLING_CELLS` while three periods fit so beside the ``‹`` of a
+    cut row, or every period where there are fewer.
+    """
+    label_width = max((cell_len(row.label) for row in rows), default=0)
+    room = columns - (_TALL_INDENT + label_width + 1 + _AXIS_W + 2) - 1
+    starts = max((len(_running_start(row)) for row in rows), default=0)
+    periods = max((len(row.past) for row in rows if row.kind == "billing"), default=0)
+    for figures in (True, False):
+        tail = max((text.cell_len for row in rows for text in _tails(row, figures, Palette.DARK)), default=0)
+        space = room - max(1 + tail, starts)
+        slots = space // BILLING_CELLS
+        # A cut row gives one slot to its ‹.
+        shown = slots if periods <= slots else slots - 1
+        billing = BILLING_CELLS if shown >= min(periods, 3) else _WINDOW_CELLS
+        need = max(
+            (len(row.past) * (billing if row.kind == "billing" else _WINDOW_CELLS) for row in rows), default=0
+        )
+        page = TallLayout(label_width, max(0, min(space, need)), billing, figures)
+        if space >= min(need, MIN_TALL_CELLS):
+            break
+    return page
+
+
+def tall_layout(graph: TokenGraph, columns: int) -> TallLayout:
+    """The layout :func:`tall` draws ``graph`` in, ``columns`` wide; only the
+    tests call it, to measure a page."""
+    accounts = _accounts(graph, max(columns, MIN_COLUMNS), Palette.DARK)
+    return _tall_layout([row for _account, rows, _head in accounts for row in rows], max(columns, MIN_COLUMNS))
+
+
+def _tall_cells(
+    row: _Row, window: Window, graph: TokenGraph, palette: Palette, marks: _Marks
+) -> tuple[tuple[str, str], ...]:
+    """The cells of ``window`` on the three lines of ``row``, the top one
+    first, each a glyph and its style, noted in ``marks`` (module
+    docstring, "Tall")."""
+    blank = (" ", "")
+    glyph, style = _cell(row, window, graph, palette, marks)
+    if glyph in ("░", "_"):
+        return blank, blank, (glyph, style)
+    steps = height(window.sent, row.scale, TALL_STEPS)
+    eighths = (max(0, min(8, steps - 8 * line)) for line in (2, 1, 0))
+    return tuple((_BLOCKS[n - 1], style) if n else blank for n in eighths)
+
+
+def _tall_row(row: _Row, page: TallLayout, graph: TokenGraph, palette: Palette, marks: _Marks) -> list[Text]:
+    """The four lines of ``row`` in the tall form: three of bars, then the
+    dates under them."""
+    width = page.cells(row)
+    slots = page.area // width
+    past, dated = row.past, _dated(row)
+    bars = [[(" ", "")] * page.area for _line in range(3)]
+    if len(past) > slots:
+        marks.cut = True
+        keep = max(0, slots - 1)
+        past, dated = past[len(past) - keep:], dated[len(dated) - keep:]
+        if slots:
+            bars[2][page.area - slots * width] = ("‹", "dim")
+    first = page.area - len(past) * width
+    for i, window in enumerate(past):
+        for line, cell in zip(bars, _tall_cells(row, window, graph, palette, marks)):
+            line[first + i * width] = cell
+    running = row.series.now
+    ends = (
+        _tall_cells(row, running, graph, palette, marks) if running is not None else ((" ", ""),) * 3
+    )
+    # Dates newest first, each where it ends a blank before the next one or the rule.
+    dates, limit = [" "] * page.area, page.area
+    for i in reversed(range(len(past))):
+        at, label = first + i * width, local_day(past[i].start)
+        if dated[i] and at + len(label) < limit:
+            dates[at:at + len(label)] = label
+            limit = at
+    tails = _tails(row, page.figures, palette)
+    lefts = (
+        Text.assemble(
+            " " * _TALL_INDENT,
+            (row.label + " " * (page.label_width - cell_len(row.label)), palette.muted),
+            " ",
+            (f"{row.peak:>{_AXIS_W}} ┤", "dim"),
+        ),
+        Text.assemble(" " * (_TALL_INDENT + page.label_width + 1), (f"{'':>{_AXIS_W}} ┤", "dim")),
+        Text.assemble(" " * (_TALL_INDENT + page.label_width + 1), (f"{'0':>{_AXIS_W}} ┤", "dim")),
+    )
+    lines = []
+    for left, cells, end, tail in zip(lefts, bars, ends, (*tails, Text())):
+        append_runs(left, [*cells, ("│", "dim"), end])
+        left.append_text(tail)
+        left.rstrip()
+        lines.append(left)
+    under = Text.assemble(" " * page.lead, ("".join(dates) + "│" + _running_start(row), "dim"))
+    under.rstrip()
+    lines.append(under)
+    return lines
+
+
+def tall(graph: TokenGraph, columns: int, palette: Palette) -> list[Text]:
+    """The page for ``graph`` with each measure three lines high,
+    ``columns`` wide (:data:`MIN_COLUMNS` at least), one ``Text`` per line,
+    styled in ``palette`` (module docstring, "Tall")."""
+    columns = max(columns, MIN_COLUMNS)
+    accounts = _accounts(graph, columns, palette)
+    page = _tall_layout([row for _account, rows, _head in accounts for row in rows], columns)
+    prose = min(columns, PROSE_COLUMNS)
+    lines = list_view.wrap(TITLE, prose)
+    marks = _Marks()
+    for _account, rows, head in accounts:
+        lines.append(head)
+        for row in rows:
+            lines.extend(_tall_row(row, page, graph, palette, marks))
+    for paragraph in _legend(graph, [(account, rows) for account, rows, _head in accounts], marks, _TALL_SCALE):
         lines.extend(list_view.wrap(Text(paragraph, style="dim"), prose))
     return lines

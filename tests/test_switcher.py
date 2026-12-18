@@ -17921,6 +17921,16 @@ class TestTokenGraph:
         with pytest.raises(error, match=message):
             ClaudeAccountSwitcher().graph_slots(["1", identifier], self.DATA)
 
+    def test_without_an_account_list_the_stored_one_is_read(self, temp_home: Path, sample_sequence_data: dict):
+        switcher = ClaudeAccountSwitcher()
+        assert switcher.graph_slots([]) == []
+        switcher._setup_directories()
+        switcher._write_json(switcher.sequence_file, sample_sequence_data)
+        assert switcher.graph_slots([]) == ["1", "2"]
+        assert switcher.graph_slots(["account2@example.com", "2"]) == ["2"]
+        with pytest.raises(AccountNotFoundError):
+            switcher.graph_slots(["3"])
+
     def _graph_switcher(self, temp_home: Path, sample_sequence_data: dict, now: float) -> ClaudeAccountSwitcher:
         """``TestTokenFigures``' two slots, slot 2 credited with the transcript's
         2,100 tokens sent, and a stored reading for each with a weekly

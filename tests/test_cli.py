@@ -3522,6 +3522,54 @@ class TestTokensCommand:
         assert exc.value.code == code
         assert {"out": out, "err": err}[stream] == text and {"out": err, "err": out}[stream] == ""
 
+    @pytest.mark.parametrize("argv, slots", [
+        (["--graph", "3", "--tall"], ["3"]),
+        # The only account, and one account named twice.
+        (["--tall", "--graph"], ["1"]),
+        (["--graph", "3", "dev", "--t"], ["3"]),
+    ], ids=["named", "the-only-one", "named-twice"])
+    def test_graph_tall_draws_one_account_three_lines_a_measure(self, capsys, monkeypatch, argv, slots):
+        from claude_swap import graph_view
+        from claude_swap.token_series import TokenGraph
+        from claude_swap.tokens import Coverage
+
+        # The graph is fitted to COLUMNS, also when piped: wide enough that no sentence wraps.
+        monkeypatch.setenv("COLUMNS", "100")
+        graph = TokenGraph((), Coverage(1_764_000_000.0, None, 0, 1_761_000_000.0, 0.0), 0.0)
+        with patch("claude_swap.cli.ClaudeAccountSwitcher") as switcher_cls, \
+             patch.object(graph_view, "compact", side_effect=AssertionError("compact")), \
+             patch.object(sys, "argv", ["claude-swap", "tokens", *argv]):
+            switcher_cls.return_value.graph_slots.return_value = slots
+            switcher_cls.return_value.token_graph.return_value = graph
+            cli.main()
+        accounts = [a for a in argv if a not in ("--graph", "--tall", "--t")]
+        switcher_cls.return_value.graph_slots.assert_called_once_with(accounts)
+        switcher_cls.return_value.token_graph.assert_called_once_with(accounts, None)
+        out = capsys.readouterr().out
+        assert out.startswith(graph_view.TITLE) and "Each measure is scaled to the peak on its axis." in out
+
+    @pytest.mark.parametrize("argv", [["--graph", "--tall"], ["--graph", "3", "dev", "--tall"]])
+    def test_graph_tall_of_more_than_one_account_is_refused_before_the_read(self, capsys, argv):
+        with patch("claude_swap.cli.ClaudeAccountSwitcher") as switcher_cls, \
+             patch.object(sys, "argv", ["claude-swap", "tokens", *argv]), \
+             pytest.raises(SystemExit) as exc:
+            switcher_cls.return_value.graph_slots.return_value = ["1", "3"]
+            switcher_cls.return_value.token_graph.side_effect = AssertionError("read")
+            cli.main()
+        out, err = capsys.readouterr()
+        assert exc.value.code == 2 and out == ""
+        assert err.splitlines()[-1] == "claude-swap tokens: error: --tall draws one account: name it after --graph"
+
+    def test_graph_tall_of_an_unknown_account_ends_with_its_error(self, capsys):
+        with patch("claude_swap.cli.ClaudeAccountSwitcher") as switcher_cls, \
+             patch.object(sys, "argv", ["claude-swap", "tokens", "--graph", "nobody", "--tall"]), \
+             pytest.raises(SystemExit) as exc:
+            switcher_cls.return_value.graph_slots.side_effect = AccountNotFoundError(
+                "No account found with identifier: nobody")
+            cli.main()
+        out, err = capsys.readouterr()
+        assert (exc.value.code, out, err) == (1, "", "Error: No account found with identifier: nobody\n")
+
     @pytest.mark.parametrize("argv", [["--graph", "--json"], ["--json", "--graph", "3"], ["--graph", "3", "--js"]],
                              ids=["every-account", "named", "abbreviated"])
     @pytest.mark.parametrize("state", ["drawn", "no-account", "failed"])

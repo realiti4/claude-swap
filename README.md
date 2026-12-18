@@ -240,7 +240,7 @@ cswap alias                     # List all aliases
 cswap move 2 1                  # Assign an account to a slot (relocates to an empty slot, swaps if taken)
 cswap swap 2 3                  # Exchange two accounts' slot numbers
 cswap tokens [--hours N]        # Tokens sent/received per account and prompt, from this computer's Claude Code logs
-cswap tokens --graph            # Each account's tokens per usage window over time (see docs/tokens.md)
+cswap tokens --graph            # Each account's tokens per usage window over time (--tall; see docs/tokens.md)
 cswap unclaimed                 # List stashed credential entries (slot + why they were stashed)
 cswap unclaimed --purge ID      # Drop one (deletes its bytes; recover with `cswap login`)
 cswap tui                       # Interactive dashboard (also: bare `cswap`)

@@ -8113,15 +8113,17 @@ class ClaudeAccountSwitcher:
             return {}, [], None, False
         return ledger.totals(since, roster), ledger.prompts(since, roster), coverage, False
 
-    def graph_slots(self, identifiers: list[str], data: dict) -> list[str]:
-        """The slots ``identifiers`` name in the account list ``data``, by
-        number, alias or email: in list order, each once; every slot when
-        none is named.
+    def graph_slots(self, identifiers: list[str], data: dict | None = None) -> list[str]:
+        """The slots ``identifiers`` name in the account list ``data``, read
+        when not given, by number, alias or email: in list order, each once;
+        every slot when none is named.
 
         Raises:
             AccountNotFoundError: an identifier names no account.
             ConfigError: an email names several accounts.
         """
+        if data is None:
+            data = self._get_sequence_data_migrated() or {}
         accounts = data.get("accounts") or {}
         order = [str(num) for num in data.get("sequence") or [] if str(num) in accounts]
         if not identifiers:

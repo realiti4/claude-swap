@@ -70,7 +70,7 @@ The two projections stay `--json`-only, since a linear projection is too rough t
 
 ## `cswap tokens --graph --json`
 
-`{"schemaVersion": 1, "accountsEstimated": true, "graph": {"accounts": […]}, "tokenScan": {…}}`: every window `cswap tokens --graph` can draw, oldest first, each row from the window that holds the later of the history start and, with `--weeks N`, the time N weeks ago, never more than 400 days back. Until a read has listed every transcript, `tokenScan.historyFrom` is `null` and the rows start where the first read reaches back to, Claude Code's session cleanup period (`cleanupPeriodDays`) before that read began ([tokens.md](tokens.md#the-first-run-reads-in-slices)). What the windows are, and when one counts in full, is in [tokens.md](tokens.md#token-use-over-time).
+`{"schemaVersion": 1, "accountsEstimated": true, "graph": {"accounts": […]}, "tokenScan": {…}}`: every window `cswap tokens --graph` can draw, oldest first, each row from the window that holds the later of the history start and, with `--weeks N`, the time N weeks ago, never more than 400 days back. Until a read has listed every transcript, `tokenScan.historyFrom` is `null` and the rows start where the first read reaches back to, Claude Code's session cleanup period (`cleanupPeriodDays`) before that read began ([tokens.md](tokens.md#the-first-run-reads-in-slices)). What the windows are, and when one counts in full, is in [tokens.md](tokens.md#token-use-over-time). `--tall` takes no `--json`.
 
 Each account, in list order, has `number`, `email` and `alias` (when one is set), then:
 

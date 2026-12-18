@@ -62,7 +62,7 @@ Tokens this computer sent per window (input + cache): the use, not the limit
 - **The figures.** `peak` is the largest window drawn, `last` the latest closed one, `now` the running one (`≥` while it is a lower bound; a running 5-hour window rebuilt from requests has none until its bar would be drawn, since an unread request could open it earlier); the header says how old the reading is once that is over an hour.
 - **The width.** The newest windows that fit are drawn, older ones behind `‹`; below about 60 columns the figures give way, `last` first, before the windows do. Piped output is drawn `COLUMNS` wide, or 100 columns, and has no colour unless `FORCE_COLOR` is set.
 
-`cswap tokens --graph 3 dev` draws only the accounts named (numbers, aliases or emails), in list order, and `--weeks N` only the last N weeks; `--json` prints every window it can draw, with the readings behind them ([json-output.md](json-output.md#cswap-tokens---graph---json)). Requests credited to no managed account are on no row.
+`cswap tokens --graph 3 dev` draws only the accounts named (numbers, aliases or emails), in list order, and `--weeks N` only the last N weeks; `--tall` draws one account with three rows per measure, its peak on an axis and the dates its windows start under them, and `--json` prints every window it can draw, with the readings behind them ([json-output.md](json-output.md#cswap-tokens---graph---json)). Requests credited to no managed account are on no row.
 
 ## Not visible here
 

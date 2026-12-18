@@ -13,10 +13,10 @@ from 40 to 200 columns, with colour in each palette and turned off by
 none, 20 and 400 days, while the read is complete, still reading, failed or
 without transcripts, with no account at all, and with past 5-hour windows
 rebuilt from requests that the recorded readings confirm for one account
-and not for another; and the graph's ``--json`` in most of those states.
-The clocks and the time zone are those of
-``tests/test_display_goldens.py``, whose builder writes the scenarios; the
-goldens and their update variable are this module's own.
+and not for another; and the graph's ``--json``, and ``--tall`` for one
+account, in most of those states. The clocks and the time zone are those
+of ``tests/test_display_goldens.py``, whose builder writes the scenarios;
+the goldens and their update variable are this module's own.
 
 A ``.txt`` golden ends every line in ``|``, so trailing blanks stay visible,
 and writes each ESC byte as the four characters ``\\x1b``. A ``.json``
@@ -497,6 +497,38 @@ CASES = [
     Case("graph--failed.json", "graph", ("--graph", "--json"), state="failed"),
     Case("graph--empty.json", "graph", ("--graph", "--json"), state="empty"),
     Case("graph--empty.json", "nobody", ("--graph", "--json")),
+    # One account three lines a measure (--tall): named in each form, piped
+    # and on a terminal 100 columns wide, with colour off by NO_COLOR over
+    # FORCE_COLOR, from what the ledger kept, in colour, during a cut read;
+    # an account named by alias and number at once; one of 400 days at four
+    # widths, one whose history begins this hour, rebuilt 5-hour windows the
+    # readings confirm and refute, and the only account of a fleet of one.
+    *_forms("tall.txt", ("--graph", "1", "--tall"), ("--tall", "--graph", "max@example.com"),
+            ("--graph", "1", "1", "--t"), scenario="graph"),
+    Case("tall.txt", "graph", ("--graph", "1", "--tall"), terminal=True),
+    Case("tall.txt", "graph", ("--graph", "1", "--tall"), no_color=True),
+    Case("tall.txt", "graph", ("--graph", "1", "--tall"), state="kept"),
+    Case("tall--dark.txt", "graph", ("--graph", "1", "--tall"), colour=True),
+    Case("tall--basic.txt", "graph", ("--graph", "1", "--tall"), colour=True, palette="basic"),
+    Case("tall--reading.txt", "graph", ("--graph", "1", "--tall"), state="reading"),
+    *_forms("tall--acme.txt", ("--graph", "acme", "3", "--tall"), ("--graph", "3", "--tall"), scenario="graph"),
+    Case("tall--year.txt", "graph-year", ("--graph", "1", "--tall")),
+    Case("tall--year.txt", "graph-year", ("--graph", "1", "--tall"), columns=None),
+    *[Case(f"tall--year--{width}.txt", "graph-year", ("--graph", "1", "--tall"), columns=width)
+      for width in (40, 60, 200)],
+    Case("tall--fresh.txt", "graph-fresh", ("--graph", "1", "--tall")),
+    Case("tall--gate.txt", "graph-gate", ("--graph", "1", "--tall")),
+    Case("tall--gate--2.txt", "graph-gate", ("--graph", "2", "--tall")),
+    Case("tall--alone.txt", "busy", ("--graph", "--tall")),
+    # --tall over the last two weeks, and as --graph where there is nothing
+    # to draw: after a failed read, without transcripts or a ledger, and
+    # with no account.
+    *_forms("tall--weeks2.txt", ("--graph", "1", "--tall", "--weeks", "2"),
+            ("--weeks", "2", "--t", "--graph", "max@example.com"), scenario="graph"),
+    Case("tall.txt", "graph", ("--graph", "1", "--tall", "--weeks", "1000")),
+    Case("graph--failed.txt", "graph", ("--graph", "1", "--tall"), state="failed"),
+    Case("graph--empty.txt", "graph", ("--graph", "1", "--tall"), state="empty"),
+    Case("graph--nobody.txt", "nobody", ("--graph", "--tall")),
 ]
 
 
@@ -682,6 +714,12 @@ REFUSALS = [
     (("--graph", "--weeks", "-3", "--json"), "--weeks must be a positive number of weeks"),
     (("--graph", "--weeks", "two"), "argument --weeks: invalid int value: 'two'"),
     (("--graph", "1", "--weeks", "2", "3"), "unrecognized arguments: 3"),
+    (("--tall",), "--tall can only be used with --graph"),
+    (("--tall", "--hours", "5"), "--tall can only be used with --graph"),
+    (("--weeks", "2", "--tall"), "--weeks can only be used with --graph"),
+    (("--graph", "--limit", "3", "--tall"), "--limit cannot be combined with --graph"),
+    (("--graph", "--tall", "--weeks", "0", "--json"), "--weeks must be a positive number of weeks"),
+    (("--graph", "1", "--tall", "--json"), "--tall cannot be combined with --json"),
 ]
 
 
@@ -699,6 +737,23 @@ def test_a_refused_form_keeps_its_error_text(argv, error, monkeypatch, capsys):
     out, err = capsys.readouterr()
     assert exc.value.code == 2 and out == ""
     assert err.splitlines()[-1] == f"cswap tokens: error: {error}"
+
+
+@needs_tzset
+@pytest.mark.parametrize("argv", [("--graph", "--tall"), ("--graph", "1", "3", "--tall"), ("--graph", "acme", "2", "--t")],
+                         ids=["every-account", "two-numbers", "alias-and-number"])
+def test_tall_of_more_than_one_account_is_refused_before_the_ledger_is_read(argv, temp_home, frozen, monkeypatch, capsys):
+    """The accounts are counted as named, after the account list resolves
+    them, and the refusal comes before any transcript or ledger is read."""
+    SCENARIOS["graph"](temp_home, monkeypatch)
+    monkeypatch.setattr(tokens, "ledger_for", lambda *_a, **_kw: pytest.fail("ledger opened"))
+    monkeypatch.setattr(sys, "argv", ["cswap", "tokens", *argv])
+    capsys.readouterr()
+    with pytest.raises(SystemExit) as exc:
+        cli._tokens_command(list(argv))
+    out, err = capsys.readouterr()
+    assert exc.value.code == 2 and out == ""
+    assert err.splitlines()[-1] == "cswap tokens: error: --tall draws one account: name it after --graph"
 
 
 # -- The graph against the list -----------------------------------------------

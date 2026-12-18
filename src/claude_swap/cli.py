@@ -539,7 +539,7 @@ _TOKENS_MAX_HOURS = 192.0
 
 def _tokens_command(argv: list[str]) -> None:
     """Handle `cswap tokens [--hours N] [--limit N] [--json]` and
-    `cswap tokens --graph [NUM|EMAIL|ALIAS ...] [--weeks N] [--json]`.
+    `cswap tokens --graph [NUM|EMAIL|ALIAS ...] [--weeks N] [--tall | --json]`.
 
     Shows how many tokens Claude Code on this computer sent and received,
     totalled per cswap account and listed per prompt, or with ``--graph``
@@ -557,7 +557,8 @@ Examples:
   cswap tokens --hours 48         the last two days, per prompt
   cswap tokens --graph            each account's tokens per usage window
   cswap tokens --graph 3 dev      accounts 3 and dev only
-  cswap tokens --graph --weeks 8  the last eight weeks""",
+  cswap tokens --graph --weeks 8  the last eight weeks
+  cswap tokens --graph 3 --tall   account 3, three rows per measure""",
     )
     # No default here, so that --hours or --limit given with --graph is refused.
     parser.add_argument(
@@ -574,12 +575,18 @@ Examples:
         help="instead, draw each account's tokens per usage window (all accounts, or those named)",
     )
     parser.add_argument("--weeks", type=int, metavar="N", help="with --graph: only the last N weeks")
+    parser.add_argument(
+        "--tall", action="store_true",
+        help="with --graph and one account: three rows per measure, a scale and dates",
+    )
     args = parser.parse_args(argv)
     if args.graph is not None:
         _graph_command(parser, args)
         return
     if args.weeks is not None:
         parser.error("--weeks can only be used with --graph")
+    if args.tall:
+        parser.error("--tall can only be used with --graph")
 
     # Clamp rather than reject: the report states the hours it covers.
     hours = min(max(args.hours if args.hours is not None else 24.0, 0.1), _TOKENS_MAX_HOURS)
@@ -602,19 +609,25 @@ Examples:
 def _graph_command(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
     """Draw `cswap tokens --graph`: each named account's tokens per usage
     window over time (``switcher.token_graph``, ``graph_view``), as wide as
-    ``COLUMNS``, else the terminal, else 100 columns, piped output too; or
-    with ``--json`` print every window (``json_output.token_graph_to_json``)."""
+    ``COLUMNS``, else the terminal, else 100 columns, piped output too, with
+    ``--tall`` one account three lines a measure; or with ``--json`` print
+    every window (``json_output.token_graph_to_json``)."""
     for flag, value in (("--hours", args.hours), ("--limit", args.limit)):
         if value is not None:
             parser.error(f"{flag} cannot be combined with --graph")
     if args.weeks is not None and args.weeks < 1:
         parser.error("--weeks must be a positive number of weeks")
+    if args.tall and args.json:
+        parser.error("--tall cannot be combined with --json")
     from claude_swap import token_series
 
     # Clamp rather than reject, as --hours: no row reaches back further.
     weeks = min(args.weeks, token_series.MAX_WEEKS) if args.weeks is not None else None
     try:
         switcher = ClaudeAccountSwitcher(token_budget_from=time.monotonic())
+        # Counted as resolved, so an account named twice, or the only one, passes.
+        if args.tall and len(switcher.graph_slots(args.graph)) > 1:
+            parser.error("--tall draws one account: name it after --graph")
         graph = switcher.token_graph(args.graph, weeks)
         if args.json:
             print(json.dumps(token_graph_to_json(graph), indent=2))
@@ -628,7 +641,8 @@ def _graph_command(parser: argparse.ArgumentParser, args: argparse.Namespace) ->
             from claude_swap import graph_view, list_view
 
             columns = shutil.get_terminal_size((100, 24)).columns
-            for line in graph_view.compact(graph, columns, list_view.palette()):
+            draw = graph_view.tall if args.tall else graph_view.compact
+            for line in draw(graph, columns, list_view.palette()):
                 print(list_view.to_ansi(line))
     except ClaudeSwitchError as e:
         # Under --json, stdout stays one JSON document: the error envelope.
