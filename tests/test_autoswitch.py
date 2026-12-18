@@ -8936,6 +8936,49 @@ class TestSwitchLogNamesItsReason:
             "headroom 80%"
         ]
 
+    @pytest.mark.parametrize(
+        ("account_uuid", "left", "found"),
+        [
+            ("uuid-x", "unidentified",
+             "the live login was not account 1's that .claude.json named, "
+             "and the switch tied it to no slot"),
+            ("uuid-2", "2",
+             "the live login was account 2's, not account 1's that "
+             ".claude.json named"),
+        ],
+        ids=["unmanaged-login", "another-slots-login"],
+    )
+    def test_a_departure_names_whose_live_login_the_switch_found(
+        self, harness, caplog, account_uuid, left, found
+    ):
+        # The check judged slot 1, and .claude.json still names it. Before
+        # the switch runs, the live login is replaced by one whose account
+        # ids name no slot, or slot 2. The switch classifies that login, so
+        # the line says whose it was, not the slot the config named.
+        real_switch = harness.switcher.switch_to
+        live_path = harness.temp_home / ".claude" / ".credentials.json"
+
+        def switch_to(number, **kwargs):
+            live_path.write_text(json.dumps({"claudeAiOauth": {
+                "accessToken": "sk-other", "refreshToken": "rt-other",
+                "accountUuid": account_uuid,
+            }}))
+            return real_switch(number, **kwargs)
+
+        with (
+            caplog.at_level(logging.INFO, logger="claude-swap"),
+            patch.object(harness.switcher, "switch_to", side_effect=switch_to),
+        ):
+            harness.tick_with_usage({
+                "1": _usage(95), "2": _usage(40), "3": _usage(20),
+            })
+        assert self._lines(caplog) == [
+            f"Auto switch {left} -> 3: {found}; the check judged account 1: "
+            "proactive (strategy best): account 1 5h 95% used (>= line 90%), "
+            "line headroom 5%; account 3 5h 20% used (< line 90%), line "
+            "headroom 80%"
+        ]
+
     def test_resets_apart_by_under_a_second_print_apart(self, temp_home, caplog):
         h = self._three(temp_home, strategy="consume-first")
         now = h.clock.now

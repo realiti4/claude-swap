@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum, auto
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from claude_swap.fsutil import atomic_write_text
 from claude_swap.usage_store import UsageEntry
@@ -280,6 +280,37 @@ class AccountsSnapshot:
     active_number: str | None
     accounts: tuple[AccountSnapshot, ...]
     taken_at: float
+
+
+@dataclass(frozen=True)
+class Departure:
+    """The login a switch left, as the switch itself decided it.
+
+    ``named`` is the slot ``.claude.json`` named. ``source`` says what
+    identified the login left, and ``left`` is its slot when there is one:
+
+    - ``config``: the slot ``.claude.json`` named. The switch did not
+      attribute the live credential to anyone else; ``left`` is ``named``.
+    - ``foreign-slot``: the live credential belongs to slot ``left``, not to
+      the one ``.claude.json`` named.
+    - ``unidentified``: the live credential is not the named slot's, and the
+      switch tied it to no slot (``alien``, or ``known-foreign`` from an
+      earlier probe).
+    - ``unmatched``: ``.claude.json`` named an account no slot holds.
+    - ``none``: ``.claude.json`` named no account.
+
+    The last two activate without classifying the live credential, so they
+    say nothing about whether a live login was there.
+    """
+
+    source: Literal["config", "foreign-slot", "unidentified", "unmatched", "none"]
+    left: str | None = None
+    named: str | None = None
+
+    @property
+    def label(self) -> str:
+        """The slot left, or the source when no slot was."""
+        return self.left or self.source
 
 
 @dataclass

@@ -67,6 +67,7 @@ from claude_swap.models import (
     AccountPolicy,
     AccountSnapshot,
     AccountsSnapshot,
+    Departure,
     Platform,
     SwitchTransaction,
     get_timestamp,
@@ -8546,13 +8547,22 @@ class ClaudeAccountSwitcher:
         )
 
     def switch_to(
-        self, identifier: str, json_output: bool = False, force: bool = False
+        self,
+        identifier: str,
+        json_output: bool = False,
+        force: bool = False,
+        *,
+        with_departure: bool = False,
     ) -> dict | None:
         """Switch to specific account.
 
         ``force`` activates the target's stored credentials directly, skipping
         both the already-active no-op guard and the backup-current step —
         the recovery path for a live login gone stale (e.g. after --import).
+
+        ``with_departure`` adds the switch's ``Departure`` to a JSON-mode
+        result of a switch that ran, for the auto-switch log line. It is not
+        JSON, so the CLI never asks for it.
         """
         if not self.sequence_file.exists():
             raise ConfigError("No accounts are managed yet")
@@ -8658,6 +8668,8 @@ class ClaudeAccountSwitcher:
             provenance=provenance,
         )
         result = self._switch_result_from_op(op, "direct") if json_output else None
+        if result is not None and with_departure:
+            result["departure"] = op["departure"]
         # A forced self-activation really rewrote the live credentials from the
         # stored backup — "already-active" would misdescribe that mutation.
         # A cross-slot force stays "switched": reason reports the outcome, not
@@ -9269,9 +9281,11 @@ class ClaudeAccountSwitcher:
     ) -> dict:
         """Perform the actual account switch with transaction support.
 
-        Returns ``{"from": ref|None, "to": ref, "warnings": [...]}``, capturing the
-        left/landed identities under the lock so callers don't reconstruct ``from``
-        after the mutation. When ``emit_output`` is False (JSON mode) all human
+        Returns ``{"from": ref|None, "to": ref, "warnings": [...], "departure":
+        Departure}``, capturing the left/landed identities under the lock so
+        callers don't reconstruct ``from`` after the mutation. ``departure``
+        says what identified the login left (``Departure``); it stays out of
+        the JSON payloads. When ``emit_output`` is False (JSON mode) all human
         output is suppressed — the live-session warning, the "Switched"/"Activated"
         lines, the nested list_accounts() summary and the followup — and the
         live-session warning rides back in ``warnings`` instead.
@@ -9456,6 +9470,7 @@ class ClaudeAccountSwitcher:
                     current_account, current_email, original_creds,
                     provenance, data,
                 )
+                departure = Departure("config", current_account, current_account)
                 if foreign_slot is not None:
                     # The login being left is that slot's, whichever account
                     # the config names.
@@ -9463,6 +9478,11 @@ class ClaudeAccountSwitcher:
                         int(foreign_slot),
                         data["accounts"][foreign_slot].get("email", ""),
                     )
+                    departure = Departure(
+                        "foreign-slot", foreign_slot, current_account
+                    )
+                elif kind in ("alien", "known-foreign"):
+                    departure = Departure("unidentified", None, current_account)
                 if kind in ("foreign", "alien", "known-foreign"):
                     # Positively not this slot's bytes: never into this slot;
                     # never silently destroyed. The safety copy (which raises
@@ -9731,7 +9751,10 @@ class ClaudeAccountSwitcher:
             target_email,
             data["accounts"][target_account].get("organizationUuid", ""),
         )
-        return {"from": from_ref, "to": to_ref, "warnings": warnings_out}
+        return {
+            "from": from_ref, "to": to_ref, "warnings": warnings_out,
+            "departure": departure,
+        }
 
     def _activate_stored_login(
         self,
@@ -9765,10 +9788,13 @@ class ClaudeAccountSwitcher:
         # managed live login.
         if current_identity is None:
             from_ref = None
+            departure = Departure("none")
         elif current_account is None:
             from_ref = account_ref(None, current_identity[0])
+            departure = Departure("unmatched")
         else:
             from_ref = account_ref(int(current_account), current_identity[0])
+            departure = Departure("config", current_account, current_account)
         target_creds = self._read_target_credentials(
             target_account, target_email
         )
@@ -9943,7 +9969,10 @@ class ClaudeAccountSwitcher:
             target_email,
             data["accounts"][target_account].get("organizationUuid", ""),
         )
-        return {"from": from_ref, "to": to_ref, "warnings": warnings_out}
+        return {
+            "from": from_ref, "to": to_ref, "warnings": warnings_out,
+            "departure": departure,
+        }
 
     def _print_switch_followup(self) -> None:
         """Print the note after a successful switch, keyed to where the active

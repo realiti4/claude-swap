@@ -58,7 +58,7 @@ from claude_swap.exceptions import ClaudeSwitchError
 from claude_swap.json_output import SCHEMA_VERSION, USAGE_TOKEN_EXPIRED
 from claude_swap.lines import BindingWindow, binding_window, line_room, window_line
 from claude_swap.locking import FileLock
-from claude_swap.models import AccountPolicy
+from claude_swap.models import AccountPolicy, Departure
 from claude_swap.poll_policy import (
     ESCALATION_MARGIN_PCT,
     RESET_SLACK_S,
@@ -1779,9 +1779,9 @@ class AutoSwitchEngine:
             ),
         )
 
-        def explain(num: str) -> Callable[[str], str]:
-            return lambda left: self._switch_reason(
-                trigger, current, num, left=left, usage=usage,
+        def explain(num: str) -> Callable[[Departure], str]:
+            return lambda departure: self._switch_reason(
+                trigger, current, num, departure=departure, usage=usage,
                 headroom=headroom, failure=active_failure,
                 unhealthy_ticks=unhealthy_ticks,
                 active_held_out=(
@@ -2824,7 +2824,7 @@ class AutoSwitchEngine:
         email: str,
         trigger: str,
         left: tuple[float | None, float],
-        explain: Callable[[str], str],
+        explain: Callable[[Departure], str],
     ) -> TickOutcome:
         if self.dry_run:
             current = self.switcher.current_account_number()
@@ -2866,7 +2866,9 @@ class AutoSwitchEngine:
                 )
                 return TickOutcome.NO_ACTION
 
-            result = self.switcher.switch_to(number, json_output=True)
+            result = self.switcher.switch_to(
+                number, json_output=True, with_departure=True
+            )
             if not result or not result.get("switched"):
                 self._emit(
                     NoSwitchEvent(
@@ -2879,15 +2881,10 @@ class AutoSwitchEngine:
             # Logged before the state write, so a failed write cannot leave
             # a switch unexplained, and only after the switch, so building
             # the reason can never stop one.
-            departed = result.get("from")
-            if departed is None:
-                left_label = "none"
-            elif departed.get("number") is None:
-                left_label = "unmatched"
-            else:
-                left_label = str(departed["number"])
+            left_label = "?"
             try:
-                why = explain(left_label)
+                left_label = result["departure"].label
+                why = explain(result["departure"])
             except Exception:
                 why = f"{trigger} (reason unavailable)"
                 with contextlib.suppress(Exception):
@@ -2935,7 +2932,7 @@ class AutoSwitchEngine:
         current: str,
         target: str,
         *,
-        left: str,
+        departure: Departure,
         usage: Mapping[str, dict | str | None],
         headroom: Mapping[str, float | None],
         failure: str | None,
@@ -2950,12 +2947,11 @@ class AutoSwitchEngine:
         it decided on, for the line ``_perform`` logs. Account numbers only:
         the log is the record that explains a night of switches later.
 
-        ``left`` is the account the switch actually left: its number,
-        ``unmatched`` when the account ``.claude.json`` named matched no
-        slot, or ``none`` when it named no account. Neither says whether a
-        live login was there: the switch reads the config's label, not the
-        login. A manual switch during the tick can make ``left`` another
-        than ``current``, and the line then names both.
+        ``departure`` is what the switch found it left (``Departure``). The
+        line names it ahead of the account the check judged whenever the
+        switch did not leave that account by the slot ``.claude.json``
+        named: a manual switch during the tick, a live login that belonged
+        to another slot or to none, or a config that named no slot.
 
         ``failure`` is the failure that set an ``active-stale`` or
         ``failover`` trigger, read before a refetch replaced ``usage``.
@@ -2996,11 +2992,21 @@ class AutoSwitchEngine:
                 from_side += f", out of rotation ({active_held_out}) so not ranked"
             to_side += f", priority {policies.get(target, AccountPolicy()).priority}"
         reason = f"{trigger} (strategy {settings.strategy}): {from_side}; {to_side}"
-        if left != current:
+        if departure.source != "config" or departure.left != current:
             found = {
+                "config": f"the switch left account {departure.left}",
+                "foreign-slot": (
+                    f"the live login was account {departure.left}'s, not "
+                    f"account {departure.named}'s that .claude.json named"
+                ),
+                "unidentified": (
+                    f"the live login was not account {departure.named}'s "
+                    "that .claude.json named, and the switch tied it to no "
+                    "slot"
+                ),
                 "unmatched": "the account .claude.json named matched no slot",
                 "none": ".claude.json named no account",
-            }.get(left, f"the switch left account {left}")
+            }[departure.source]
             reason = f"{found}; the check judged account {current}: {reason}"
         return reason
 

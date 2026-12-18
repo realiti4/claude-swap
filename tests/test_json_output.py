@@ -630,6 +630,9 @@ class TestSwitchJson:
         assert result["from"] == {"number": 1, "email": "test@example.com"}
         assert result["to"] == {"number": 2, "email": "account2@example.com"}
         assert result["warnings"] == []
+        # The auto-switch log line's departure stays out of the CLI payload.
+        assert "departure" not in result
+        json.dumps(result)
 
     def test_switch_to_already_active_short_circuits(
         self, temp_home: Path, mock_claude_config: Path,
