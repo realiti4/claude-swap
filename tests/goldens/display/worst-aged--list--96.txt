@@ -4,3 +4,5 @@ Accounts:|
      ├ 7d:     62%   ↑   1.1G ↓ 109.8M   resets Dec 15 21:40  in 5d 12h  (ahead of pace)|
      ├ Fable:  62%   ↑  99.0M ↓   9.9M   resets Dec 15 21:40  in 5d 12h  (ahead of pace) · 4m ago|
      └ login:                           expires Dec 12 09:40  in 2d 0h|
+|
+A previous period less than 90 % covered is hidden; the logs here start Nov 10.|

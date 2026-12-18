@@ -14,6 +14,7 @@ Accounts:|
      └ Fable: 100%   ↑      0 ↓      0   resets Dec 15 21:40  in 5d 12h  (!)|
 |
 ≥ Claude Code's logs on this computer start Dec 5 09:00|
+A previous period less than 90 % covered is hidden; the logs here start Dec 5.|
 |
 Account-1 and Account-3 report identical usage and matching reset times — they may be the same account (issue #117). If it persists, sign the missing account in again: cswap login N|
 |

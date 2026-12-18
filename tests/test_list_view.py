@@ -754,6 +754,27 @@ class TestTokenCells:
         )
         assert header.endswith("· ↑9.8G ↓41.2M since Nov 14")
 
+    def test_the_bar_header_ends_with_the_previous_period(self):
+        parts = dict(alias=None, tag=None, active=False, disabled=False, plan=None, plan_age=None,
+                     tokens=("↑9.8G ↓41.2M", "Nov 14"))
+        header = list_view.account_header(Palette.DARK, 8, "name@example.com", **parts, previous="↑≥3.1G ↓≥22.6M")
+        line = list_view.previous_line("↑2.3G ↓17.0M", 5)
+        printer._colors_enabled = False
+        assert list_view.to_ansi(header) == (
+            "  8  name@example.com  · ↑9.8G ↓41.2M since Nov 14  · previous: ↑≥3.1G ↓≥22.6M"
+        )
+        assert list_view.to_ansi(line) == "     previous: ↑2.3G ↓17.0M"
+        printer._colors_enabled = True
+        assert list_view.to_ansi(header).endswith(
+            "\x1b[2m since Nov 14\x1b[0m\x1b[38;2;138;138;138m  · \x1b[0m\x1b[2mprevious: \x1b[0m↑≥3.1G ↓≥22.6M"
+        )
+        assert list_view.to_ansi(line) == "     \x1b[2mprevious: \x1b[0m↑2.3G ↓17.0M"
+        assert list_view.visible_width(list_view.to_ansi(line)) == 27
+        # Without the figure the header is what it was.
+        assert list_view.account_header(Palette.DARK, 8, "name@example.com", **parts, previous=None) == (
+            list_view.account_header(Palette.DARK, 8, "name@example.com", **parts)
+        )
+
 
 def _clock_column(line: str) -> int:
     """Where the reset or expiry clock starts on a line, whether it shows a

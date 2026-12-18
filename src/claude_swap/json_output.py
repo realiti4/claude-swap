@@ -387,25 +387,33 @@ def subscription_plan_fields(record: dict) -> dict:
 
 
 def _token_figure_fields(figure) -> dict:
-    """One token figure (``token_windows.Figure``) as JSON."""
-    return {
-        "start": _timestamp(figure.start),
-        "sent": figure.sent,
-        "received": figure.received,
-        "complete": figure.complete,
-    }
+    """One token figure (``token_windows.Figure``) as JSON.
+
+    Only a period that has closed has an ``end``.
+    """
+    fields = {"start": _timestamp(figure.start)}
+    if figure.end is not None:
+        fields["end"] = _timestamp(figure.end)
+    fields.update(sent=figure.sent, received=figure.received, complete=figure.complete)
+    return fields
 
 
 def tokens_to_json(account_tokens) -> dict:
-    """The additive ``tokens`` field of a list or status row
-    (``token_windows.AccountTokens``): tokens sent and received from this
-    computer since each window began, and since the billing period began
+    """Return the additive ``tokens`` field of a list or status row.
+
+    From ``token_windows.AccountTokens``: tokens sent and received from this
+    computer since each window began, since the billing period began
     (``period``, with the ``anchor`` that decided its start: ``subscription``,
-    ``setting`` or ``calendar``). A window with no figure omits its key.
-    Documented in docs/json-output.md."""
+    ``setting`` or ``calendar``), and in the billing period before it
+    (``previousPeriod``, with an exclusive ``end`` where ``period`` starts),
+    which the views may leave out when too little of it was read. A window
+    with no figure omits its key. Documented in docs/json-output.md.
+    """
     out: dict = {"anchor": account_tokens.anchor}
     if account_tokens.period is not None:
         out["period"] = _token_figure_fields(account_tokens.period)
+    if account_tokens.previous is not None:
+        out["previousPeriod"] = _token_figure_fields(account_tokens.previous)
     if account_tokens.five_hour is not None:
         out["fiveHour"] = _token_figure_fields(account_tokens.five_hour)
     if account_tokens.seven_day is not None:

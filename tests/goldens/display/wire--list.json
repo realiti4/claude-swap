@@ -59,6 +59,13 @@
           "received": 12000,
           "complete": true
         },
+        "previousPeriod": {
+          "start": "2026-10-31T23:00:00Z",
+          "end": "2026-11-30T23:00:00Z",
+          "sent": 0,
+          "received": 0,
+          "complete": false
+        },
         "fiveHour": {
           "start": "2026-12-10T06:40:30Z",
           "sent": 10002000,
@@ -135,6 +142,13 @@
           "sent": 0,
           "received": 0,
           "complete": true
+        },
+        "previousPeriod": {
+          "start": "2026-10-14T07:00:00Z",
+          "end": "2026-11-14T07:00:00Z",
+          "sent": 0,
+          "received": 0,
+          "complete": false
         },
         "sevenDay": {
           "start": "2026-12-07T08:40:30Z",

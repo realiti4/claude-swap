@@ -15,6 +15,7 @@
      \x1b[2m└\x1b[0m \x1b[38;2;138;138;138mFable: \x1b[0m\x1b[38;2;215;95;95m━\x1b[0m\x1b[38;2;215;95;95m━\x1b[0m\x1b[38;2;215;95;95m━\x1b[0m\x1b[38;2;215;95;95m━\x1b[0m\x1b[38;2;215;95;95m━\x1b[0m\x1b[38;2;215;95;95m━\x1b[0m\x1b[38;2;215;95;95m━\x1b[0m\x1b[38;2;215;95;95m━\x1b[0m\x1b[38;2;215;95;95m━\x1b[0m\x1b[38;2;215;95;95m━\x1b[0m\x1b[38;2;215;175;95m┃\x1b[0m \x1b[38;2;215;95;95m100%\x1b[0m   ↑      0 ↓      0\x1b[38;2;138;138;138m   resets Dec 15 21:40  \x1b[0m\x1b[2min 5d 12h\x1b[0m\x1b[38;2;215;95;95m  (!)\x1b[0m|
 |
 \x1b[2m≥ Claude Code's logs on this computer start Nov 20 09:00\x1b[0m|
+\x1b[2mA previous period less than 90 % covered is hidden; the logs here start Nov 20.\x1b[0m|
 |
 \x1b[33mAccount-1 and Account-3 report identical usage and matching reset times — they may be the same account (issue #117). If it persists, sign the missing account in again: cswap login N\x1b[0m|
 |

@@ -999,6 +999,33 @@ class TestTokenFields:
             "scoped": [{"name": "Fable", "start": "2025-11-25T19:46:40Z", "sent": 3, "received": 1, "complete": True}],
         }
 
+    def test_tokens_to_json_carries_the_previous_period_after_the_period(self):
+        from dataclasses import replace
+
+        from claude_swap.token_windows import AccountTokens, Figure
+
+        def at(*args):
+            return datetime(*args, tzinfo=timezone.utc).timestamp()
+
+        account_tokens = AccountTokens(
+            period=Figure(at(2026, 12, 3, 6), 10, 1, True),
+            anchor="subscription",
+            five_hour=None,
+            seven_day=Figure(at(2026, 12, 5, 6), 5, 2, False),
+            scoped={},
+            previous=Figure(at(2026, 11, 3, 6), 0, 0, False, at(2026, 12, 3, 6)),
+        )
+        out = json_output.tokens_to_json(account_tokens)
+        assert list(out) == ["anchor", "period", "previousPeriod", "sevenDay"]
+        assert out["previousPeriod"] == {
+            "start": "2026-11-03T06:00:00Z", "end": "2026-12-03T06:00:00Z", "sent": 0, "received": 0,
+            "complete": False,
+        }
+        assert list(out["previousPeriod"]) == ["start", "end", "sent", "received", "complete"]
+        # Only a period that has closed has an end.
+        assert list(out["period"]) == ["start", "sent", "received", "complete"]
+        assert "previousPeriod" not in json_output.tokens_to_json(replace(account_tokens, previous=None))
+
     def test_account_row_carries_tokens_only_when_given(self):
         base = dict(number=1, email="a@x", org_name="", org_uuid="", active=False, usage_entry=None)
         assert "tokens" not in json_output.account_row(**base)

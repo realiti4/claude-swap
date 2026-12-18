@@ -201,12 +201,15 @@ Requests are kept one by one for :data:`RETENTION_S`. Older ones are folded
 into hourly sums per account and model (``hours``: input, cache-read,
 cache-write and output tokens) kept for :data:`HISTORY_DAYS`; a span that
 starts before the fold line (``ingestFrom``) adds them
-(:meth:`Ledger.span_totals`). The fold runs only after a scan that read every
-transcript to its end, so a copy of a response read later is still
-recognised; a request older than the fold line is dropped at ingest as a copy
-of one already counted. A scan after a pause longer than Claude Code's
-``cleanupPeriodDays`` moves ``historyFrom`` up to the cleanup line: a
-transcript written during the pause may have been deleted unread.
+(:meth:`Ledger.span_totals`). Hourly sums count whole hours: a span adds the
+hour that holds its start and leaves out the hour that holds its end, even
+when that hour also holds its start, so spans that meet share no hour. The
+fold runs only after a scan that read every transcript to its end, so a copy
+of a response read later is still recognised; a request older than the fold
+line is dropped at ingest as a copy of one already counted. A scan after a
+pause longer than Claude Code's ``cleanupPeriodDays`` moves ``historyFrom``
+up to the cleanup line: a transcript written during the pause may have been
+deleted unread.
 
 The hourly sums exist nowhere else once Claude Code has deleted the
 transcripts behind them, so the ledger is kept in the backup root's
@@ -451,13 +454,18 @@ class Roster:
 
 @dataclass(frozen=True)
 class Span:
-    """A per-account interval to sum: requests of identity ``tag`` sent at or
-    after ``start``, restricted to models whose id contains ``fragment``
-    when one is given."""
+    """A per-account interval to sum.
+
+    The span holds the requests of identity ``tag`` sent at or after
+    ``start`` and, when ``end`` is given, before it, restricted to models
+    whose id contains ``fragment`` when one is given. Hourly sums count
+    whole hours (module docstring, "Older history").
+    """
 
     tag: str
     start: float
     fragment: str | None = None
+    end: float | None = None
 
 
 @dataclass
@@ -2228,9 +2236,11 @@ class Ledger:
         """The sum over each span, in one pass over the ledger.
 
         A span that starts before ``ingestFrom`` adds the hourly sums of its
-        identity from its start hour on, of the models its filter selects; one
-        with a filter that starts before ``modelsFrom`` is incomplete (module
-        docstring, "Older history").
+        identity from the hour that holds its start up to the hour that holds
+        its end, of the models its filter selects; one with a filter that
+        starts before ``modelsFrom`` is incomplete (module docstring, "Older
+        history"). An end never makes a span complete: an unread file can
+        hold requests from any time before it was last written.
         """
         counts = [Count() for _ in spans]
         by_tag: dict[str, list[int]] = defaultdict(list)
@@ -2246,6 +2256,8 @@ class Ledger:
                     span = spans[i]
                     if request.sent_ts < span.start:
                         continue
+                    if span.end is not None and request.sent_ts >= span.end:
+                        continue
                     if span.fragment is not None and span.fragment not in (request.model or ""):
                         continue
                     counts[i].sent += request.sent
@@ -2254,8 +2266,9 @@ class Ledger:
         for i, span in enumerate(spans):
             if span.start < self._ingest_from:
                 start_key = _hour_key(span.start)
+                end_key = _hour_key(span.end) if span.end is not None else None
                 for key, models in (self._hours.get(span.tag) or {}).items():
-                    if key < start_key:
+                    if key < start_key or (end_key is not None and key >= end_key):
                         continue
                     for model, (inp, read, write, out) in models.items():
                         if span.fragment is None or span.fragment in model:

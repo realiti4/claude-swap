@@ -1,5 +1,5 @@
 Accounts:|
-  1: anchor1@example.com (active) · Max 5x · ↑3.0k ↓30 since Dec 10|
+  1: anchor1@example.com (active) · Max 5x · ↑3.0k ↓30 since Dec 10 · previous: ↑4.0k ↓40|
      └ 7d:  20%   ↑   3.0k ↓     30   resets Dec 16 09:40  in 6d 0h|
 |
   2: anchor2@example.com · Max 5x · ↑0 ↓0 since Dec 1|
@@ -10,3 +10,5 @@ Accounts:|
 |
   4: anchor4@example.com · Max 5x · ↑6.0k ↓60 since Nov 30|
      └ 7d:  20%   ↑      0 ↓      0   resets Dec 16 09:40  in 6d 0h|
+|
+A previous period less than 90 % covered is hidden; the logs here start Nov 10.|

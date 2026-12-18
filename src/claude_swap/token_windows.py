@@ -28,6 +28,19 @@ yet. Otherwise the period starts at local midnight of the
 own UTC offset; where that offset is not a whole number of hours, at the
 next whole hour, so the hourly sums hold the period's first hour whole and
 ``since`` still names the local date.
+
+The previous billing period is the one in force a second before the
+current one began, by the same rules, and ends where the current one
+begins; both bounds are whole hours, so the hourly sums hold it exactly.
+For a subscription whose current period is its first, it is the month
+before instead, by the same anniversary, so that it too spans a month and
+not the setting's or the calendar's stretch before the subscription began.
+The views show its figure only while at least ``PREVIOUS_MIN_PERCENT`` of
+it lies at or after the history start (``tokens.Coverage.history_from``),
+as a lower bound while it starts before then or transcripts are unread.
+Below that they leave it out, with one note naming the day the history
+starts; while that start is unknown, they leave it out under the
+still-reading note.
 """
 
 from __future__ import annotations
@@ -47,29 +60,42 @@ ANCHOR_SUBSCRIPTION = "subscription"
 ANCHOR_SETTING = "setting"
 ANCHOR_CALENDAR = "calendar"
 
+# Least percent of the previous period at or after the history start for its figure to show.
+PREVIOUS_MIN_PERCENT = 90
+
 
 @dataclass(frozen=True)
 class Figure:
-    """One figure of the views: tokens sent and received since ``start``.
-    ``complete`` is False while unread transcripts could add to it."""
+    """One figure of the views.
+
+    Tokens sent and received since ``start``, or from ``start`` to ``end``
+    for a period that has closed. ``complete`` is False while unread
+    transcripts could add to it.
+    """
 
     start: float
     sent: int
     received: int
     complete: bool
+    end: float | None = None
 
 
 @dataclass(frozen=True)
 class AccountTokens:
-    """One account's figures: the billing period (``anchor`` says what
-    started it), the 5h and 7d windows, and the per-model windows by name.
-    A window without a span has no figure (None)."""
+    """One account's figures.
+
+    The billing period (``anchor`` says what started it), the 5h and 7d
+    windows, the per-model windows by name, and the billing period before
+    the current one (``previous``). A window without a span has no figure
+    (None).
+    """
 
     period: Figure | None
     anchor: str
     five_hour: Figure | None
     seven_day: Figure | None
     scoped: dict[str, Figure]
+    previous: Figure | None = None
 
     def figure(self, label: str) -> Figure | None:
         """The figure of a usage row by its label (``oauth.FIVE_HOUR_LABEL``,
@@ -81,7 +107,11 @@ class AccountTokens:
         return self.scoped.get(label)
 
     def figures(self) -> list[Figure]:
-        """Return every figure the account shows: the period, then its windows."""
+        """Return every figure the account shows: the period, then its windows.
+
+        The previous period is left out: the views show it only when enough
+        of it was read (``shows_previous``).
+        """
         return [
             figure
             for figure in (self.period, self.five_hour, self.seven_day, *self.scoped.values())
@@ -145,6 +175,38 @@ def period_start(
     return start, label
 
 
+def period_bounds(
+    anchor_ts: float | None, billing_day: int | None, now: float
+) -> tuple[float, float, str]:
+    """Return the previous period's start, the current one's, and its anchor.
+
+    The previous billing period ends where the current one begins (module
+    docstring).
+    """
+    start, anchor = period_start(anchor_ts, billing_day, now)
+    if anchor == ANCHOR_SUBSCRIPTION and start == _floor_hour(anchor_ts):
+        # The subscription's first period: the month before, by its anniversary.
+        first = datetime.fromtimestamp(start, tz=timezone.utc)
+        year, month = _month_before(first.year, first.month)
+        created = datetime.fromtimestamp(anchor_ts, tz=timezone.utc)
+        return _floor_hour(_anniversary(created, year, month).timestamp()), start, anchor
+    previous, _anchor = period_start(anchor_ts, billing_day, start - 1)
+    return previous, start, anchor
+
+
+def shows_previous(previous: Figure, history_from: float | None) -> bool:
+    """Whether the views show the previous period's figure.
+
+    They do while at least ``PREVIOUS_MIN_PERCENT`` of it lies at or after
+    ``history_from``, compared in whole seconds so that exactly that share
+    shows; never while the history start is unknown.
+    """
+    if history_from is None or previous.end is None or previous.end <= previous.start:
+        return False
+    covered = max(0.0, previous.end - max(previous.start, history_from))
+    return covered * 100 >= (previous.end - previous.start) * PREVIOUS_MIN_PERCENT
+
+
 def _floor_hour(ts: float) -> float:
     """``ts`` floored to the whole hour, as the ledger's hourly sums are."""
     return float(int(ts // _HOUR_S) * _HOUR_S)
@@ -179,13 +241,18 @@ def account_spans(
     billing_day: int | None,
     now: float,
 ) -> tuple[dict[str, Span], str]:
-    """The spans one account's rows show, keyed ``period``, ``five_hour``,
-    ``seven_day`` and ``scoped:<name>``, and the period's anchor label.
-    ``usage`` is the account's last good reading, or None when it has none
-    (then only the period is shown)."""
+    """Return the spans one account's rows show, and the period's anchor label.
+
+    The spans are keyed ``period``, ``previous``, ``five_hour``,
+    ``seven_day`` and ``scoped:<name>``. ``previous`` is the billing period
+    before the current one, which ends where ``period`` starts. ``usage`` is
+    the account's last good reading, or None when it has none (then only the
+    two periods are counted).
+    """
     spans: dict[str, Span] = {}
-    start, anchor = period_start(anchor_ts, billing_day, now)
+    previous, start, anchor = period_bounds(anchor_ts, billing_day, now)
     spans["period"] = Span(tag, start)
+    spans["previous"] = Span(tag, previous, end=start)
     if not isinstance(usage, dict):
         return spans, anchor
     for key, label, length in (
@@ -210,7 +277,7 @@ def assemble(spans: dict[str, Span], counts: dict[str, Count], anchor: str) -> A
         span, count = spans.get(key), counts.get(key)
         if span is None or count is None:
             return None
-        return Figure(span.start, count.sent, count.received, count.complete)
+        return Figure(span.start, count.sent, count.received, count.complete, span.end)
 
     scoped = {
         key.removeprefix("scoped:"): fig
@@ -223,4 +290,5 @@ def assemble(spans: dict[str, Span], counts: dict[str, Count], anchor: str) -> A
         five_hour=figure("five_hour"),
         seven_day=figure("seven_day"),
         scoped=scoped,
+        previous=figure("previous"),
     )

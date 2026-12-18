@@ -13,3 +13,5 @@ Accounts:|
   8: lapsed@example.com · Free · ↑2.0M ↓8.1k since Dec 9|
      ├ 5h:   0%   ↑      0 ↓      0|
      └ 7d:   3%   ↑   2.0M ↓   8.1k   resets Dec 16 09:40  in 6d 0h|
+|
+A previous period less than 90 % covered is hidden; the logs here start Nov 20.|

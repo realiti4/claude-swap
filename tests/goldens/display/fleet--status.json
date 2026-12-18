@@ -60,6 +60,13 @@
         "received": 17902000,
         "complete": true
       },
+      "previousPeriod": {
+        "start": "2026-11-03T06:00:00Z",
+        "end": "2026-12-03T06:00:00Z",
+        "sent": 0,
+        "received": 0,
+        "complete": false
+      },
       "fiveHour": {
         "start": "2026-12-10T07:00:00Z",
         "sent": 128402600,

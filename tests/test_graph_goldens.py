@@ -302,8 +302,7 @@ def render(case: Case, home: Path, monkeypatch, capsys) -> str:
     if case.terminal:
         # Captured stdout that says it is a terminal, which printer asks.
         monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
-        assert printer.stdout_is_terminal()
-        assert shutil.get_terminal_size((100, 24)).columns == case.columns
+        assert printer.terminal_columns() == case.columns
     try:
         cli._tokens_command(list(case.argv))
     except SystemExit as exc:  # --help

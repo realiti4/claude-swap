@@ -72,6 +72,13 @@
           "received": 17902000,
           "complete": true
         },
+        "previousPeriod": {
+          "start": "2026-11-03T06:00:00Z",
+          "end": "2026-12-03T06:00:00Z",
+          "sent": 0,
+          "received": 0,
+          "complete": false
+        },
         "fiveHour": {
           "start": "2026-12-10T07:00:00Z",
           "sent": 128402600,
@@ -158,6 +165,13 @@
           "received": 3400,
           "complete": true
         },
+        "previousPeriod": {
+          "start": "2026-11-08T14:00:00Z",
+          "end": "2026-12-08T14:00:00Z",
+          "sent": 31001500,
+          "received": 120000,
+          "complete": false
+        },
         "fiveHour": {
           "start": "2026-12-10T05:30:00Z",
           "sent": 1400420,
@@ -221,6 +235,13 @@
           "sent": 1555001900,
           "received": 5120000,
           "complete": true
+        },
+        "previousPeriod": {
+          "start": "2026-10-31T23:00:00Z",
+          "end": "2026-11-30T23:00:00Z",
+          "sent": 0,
+          "received": 0,
+          "complete": false
         },
         "fiveHour": {
           "start": "2026-12-10T07:50:00Z",
@@ -289,6 +310,13 @@
           "sent": 41001550,
           "received": 225000,
           "complete": true
+        },
+        "previousPeriod": {
+          "start": "2026-11-05T23:00:00Z",
+          "end": "2026-12-05T23:00:00Z",
+          "sent": 0,
+          "received": 0,
+          "complete": false
         },
         "fiveHour": {
           "start": "2026-12-10T05:40:00Z",
@@ -367,6 +395,13 @@
           "received": 5900000,
           "complete": false
         },
+        "previousPeriod": {
+          "start": "2026-10-14T07:00:00Z",
+          "end": "2026-11-14T07:00:00Z",
+          "sent": 0,
+          "received": 0,
+          "complete": false
+        },
         "sevenDay": {
           "start": "2026-12-05T08:40:00Z",
           "sent": 1070004000,
@@ -402,6 +437,13 @@
           "sent": 45000,
           "received": 1200,
           "complete": true
+        },
+        "previousPeriod": {
+          "start": "2026-10-31T23:00:00Z",
+          "end": "2026-11-30T23:00:00Z",
+          "sent": 0,
+          "received": 0,
+          "complete": false
         }
       }
     },
@@ -445,6 +487,13 @@
           "sent": 900250,
           "received": 7000,
           "complete": true
+        },
+        "previousPeriod": {
+          "start": "2026-10-31T23:00:00Z",
+          "end": "2026-11-30T23:00:00Z",
+          "sent": 0,
+          "received": 0,
+          "complete": false
         },
         "fiveHour": {
           "start": "2026-12-10T04:10:00Z",
@@ -492,6 +541,13 @@
           "received": 8100,
           "complete": true
         },
+        "previousPeriod": {
+          "start": "2026-10-31T23:00:00Z",
+          "end": "2026-11-30T23:00:00Z",
+          "sent": 0,
+          "received": 0,
+          "complete": false
+        },
         "fiveHour": {
           "start": "2026-12-10T08:38:00Z",
           "sent": 0,
@@ -535,6 +591,13 @@
           "sent": 88001000,
           "received": 410000,
           "complete": true
+        },
+        "previousPeriod": {
+          "start": "2026-10-22T05:00:00Z",
+          "end": "2026-11-22T05:00:00Z",
+          "sent": 0,
+          "received": 0,
+          "complete": false
         }
       },
       "lastGoodUsage": {
@@ -586,6 +649,13 @@
           "sent": 72000900,
           "received": 330000,
           "complete": true
+        },
+        "previousPeriod": {
+          "start": "2026-11-01T12:00:00Z",
+          "end": "2026-12-01T12:00:00Z",
+          "sent": 0,
+          "received": 0,
+          "complete": false
         }
       },
       "usageError": "http-429"
@@ -607,6 +677,13 @@
           "sent": 0,
           "received": 0,
           "complete": true
+        },
+        "previousPeriod": {
+          "start": "2026-10-31T23:00:00Z",
+          "end": "2026-11-30T23:00:00Z",
+          "sent": 0,
+          "received": 0,
+          "complete": false
         }
       },
       "lastGoodUsage": {
@@ -657,6 +734,13 @@
           "sent": 4000600,
           "received": 45200,
           "complete": true
+        },
+        "previousPeriod": {
+          "start": "2026-11-06T09:00:00Z",
+          "end": "2026-12-06T09:00:00Z",
+          "sent": 0,
+          "received": 0,
+          "complete": false
         },
         "sevenDay": {
           "start": "2026-12-06T08:40:00Z",
@@ -716,6 +800,13 @@
           "sent": 812,
           "received": 96,
           "complete": true
+        },
+        "previousPeriod": {
+          "start": "2026-10-31T23:00:00Z",
+          "end": "2026-11-30T23:00:00Z",
+          "sent": 0,
+          "received": 0,
+          "complete": false
         },
         "sevenDay": {
           "start": "2026-12-04T08:40:00Z",

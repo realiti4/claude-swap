@@ -4,3 +4,4 @@ Status: Account-1 (max@example.com) · ↑≥2.8G ↓≥9.6M since Dec 3|
   ├ 7d:     62%   ↑≥430.0M ↓≥  1.8M   resets Dec 15 21:40  in 5d 12h  (ahead of pace)|
   └ Fable: 100%   ↑≥310.0M ↓≥  1.2M   resets Dec 15 21:40  in 5d 12h  (!)|
   ≥ still reading this computer's Claude Code logs (complete back to 09:40); later runs add the rest|
+  A previous period less than 90 % covered is hidden; the logs here start Nov 20.|

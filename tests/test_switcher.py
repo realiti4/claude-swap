@@ -17490,6 +17490,187 @@ class TestTokenFigures:
         notes = _token_notes(TokenView({"1": acct}, short))
         assert len(notes) == 1 and "logs on this computer start" in notes[0]
 
+    # The billing period before the current one, Nov 3 to Dec 3 at 12:00 UTC.
+    # Its local dates depend on the zone, so the tests that name them pin Zurich.
+    _PREVIOUS = (datetime(2026, 11, 3, 12, tzinfo=timezone.utc).timestamp(),
+                 datetime(2026, 12, 3, 12, tzinfo=timezone.utc).timestamp())
+    _HIDDEN_NOTE = "A previous period less than 90 % covered is hidden; the logs here start "
+
+    @pytest.fixture
+    def zurich(self):
+        """Pin the local zone to Zurich, an hour ahead of UTC in winter."""
+        if not hasattr(time, "tzset"):
+            pytest.skip("the time zone needs time.tzset")
+        with pytest.MonkeyPatch.context() as zone:
+            zone.setenv("TZ", "CET-1CEST,M3.5.0,M10.5.0/3")
+            time.tzset()
+            try:
+                yield
+            finally:
+                zone.undo()
+                time.tzset()
+
+    def _account(self, sent=0, received=0, complete=False, previous=True):
+        """An account whose period began Dec 3, with the previous period's
+        figure unless ``previous`` is False."""
+        from claude_swap.token_windows import AccountTokens, Figure
+
+        start, end = self._PREVIOUS
+        figure = Figure(start, sent, received, complete, end) if previous else None
+        return AccountTokens(Figure(end, 5_200_000_000, 17_900_000, True), "subscription", None, None, {}, figure)
+
+    def _coverage(self, history_from, pending_until=None):
+        from claude_swap.tokens import Coverage
+
+        return Coverage(self._PREVIOUS[1], pending_until, 0 if pending_until is None else 10, history_from, 0.0)
+
+    def test_the_plain_marker_carries_the_previous_period(self, monkeypatch, zurich):
+        from claude_swap import printer
+        from claude_swap.switcher import _previous_figures, _previous_marker, _tokens_marker
+
+        monkeypatch.setattr(printer, "_colors_enabled", False)
+        start, _end = self._PREVIOUS
+
+        def marker(account_tokens, coverage):
+            previous = _previous_figures(account_tokens, coverage)
+            return _tokens_marker(account_tokens) + ("" if previous is None else _previous_marker(previous))
+
+        head = " · ↑5.2G ↓17.9M since Dec 3"
+        whole = self._account(2_300_000_000, 17_000_000, True)
+        part = self._account(3_100_000_000, 22_600_000)
+        assert marker(whole, self._coverage(start)) == f"{head} · previous: ↑2.3G ↓17.0M"
+        # 674 of its 720 hours inside the history: 93.6 %, a lower bound.
+        assert marker(part, self._coverage(start + 46 * 3600)) == f"{head} · previous: ↑≥3.1G ↓≥22.6M"
+        # 600 of 720 hours: 83.3 %, hidden.
+        assert marker(part, self._coverage(start + 120 * 3600)) == head
+        assert marker(self._account(previous=False), self._coverage(start)) == head
+        assert marker(whole, None) == head
+        assert _previous_figures(None, self._coverage(start)) is None
+        monkeypatch.setattr(printer, "_colors_enabled", True)
+        assert _previous_marker("↑2.3G ↓17.0M") == (
+            " \x1b[38;5;250m·\x1b[0m \x1b[2mprevious:\x1b[0m \x1b[38;5;250m↑2.3G ↓17.0M\x1b[0m"
+        )
+
+    def test_a_hidden_previous_period_adds_one_note_naming_the_local_day(self, zurich):
+        from claude_swap.switcher import TokenView, _token_notes
+
+        start, end = self._PREVIOUS
+        # 23:30 UTC on Nov 9 is past midnight in Zurich.
+        history = datetime(2026, 11, 9, 23, 30, tzinfo=timezone.utc).timestamp()
+        note = f"{self._HIDDEN_NOTE}Nov 10."
+        hidden = self._account()
+        assert _token_notes(TokenView({"1": hidden}, self._coverage(history))) == [note]
+        assert _token_notes(TokenView({"1": hidden, "2": self._account()}, self._coverage(history))) == [note]
+        assert _token_notes(TokenView({"1": self._account(complete=True)}, self._coverage(start))) == []
+        assert _token_notes(TokenView({"1": self._account(previous=False)}, self._coverage(history))) == []
+        # Before the first complete walk the history start is unknown: the
+        # still-reading note explains every figure.
+        notes = _token_notes(TokenView({"1": hidden}, self._coverage(None, end - 3600)))
+        assert len(notes) == 1 and "still reading" in notes[0]
+
+    def test_a_shown_lower_bound_previous_period_raises_the_logs_start_note_and_a_hidden_one_does_not(
+        self, zurich
+    ):
+        from claude_swap.switcher import TokenView, _token_notes
+        from claude_swap.token_windows import AccountTokens, Figure
+
+        start, end = self._PREVIOUS
+        most, less = start + 46 * 3600, start + 120 * 3600
+        logs = "≥ Claude Code's logs on this computer start Nov 5 11:00"
+        hidden = f"{self._HIDDEN_NOTE}Nov 8."
+        assert _token_notes(TokenView({"1": self._account()}, self._coverage(most))) == [logs]
+        assert _token_notes(TokenView({"1": self._account()}, self._coverage(less))) == [hidden]
+        # A current period that starts before the history, with files still unread.
+        early = AccountTokens(Figure(start, 1, 1, False), "calendar", None, None, {})
+        notes = _token_notes(TokenView({"1": early, "2": self._account()}, self._coverage(less, end - 3600)))
+        assert [note.split(" ")[1] for note in notes] == ["still", "Claude", "previous"]
+        assert notes[1:] == ["≥ Claude Code's logs on this computer start Nov 8 13:00", hidden]
+
+    def test_previous_moves_to_its_own_line_only_when_the_line_with_it_does_not_fit(self, monkeypatch):
+        from claude_swap import printer
+        from claude_swap.switcher import _with_previous
+
+        monkeypatch.setattr(printer, "_colors_enabled", False)
+        line = "  8: name@example.com · Team · ↑9.8G ↓41.2M since Nov 14"
+        figures = "↑≥3.1G ↓≥22.6M"
+        joined = f"{line} · previous: {figures}"
+        width = len(joined)  # every character here takes one column
+        assert _with_previous(line, figures, 5, None) == [joined]
+        assert _with_previous(line, figures, 5, width) == [joined]
+        assert _with_previous(line, figures, 5, width - 1) == [line, f"     previous: {figures}"]
+        # A line too wide on its own wraps as it does without the figure.
+        assert _with_previous(line, figures, 2, 20) == [line, f"  previous: {figures}"]
+        assert _with_previous(line, None, 5, 20) == [line]
+        # Colour codes take no columns.
+        monkeypatch.setattr(printer, "_colors_enabled", True)
+        assert _with_previous(line, figures, 5, width) == [
+            f"{line} \x1b[38;5;250m·\x1b[0m \x1b[2mprevious:\x1b[0m \x1b[38;5;250m{figures}\x1b[0m"
+        ]
+        assert _with_previous(line, figures, 5, width - 1) == [
+            line, f"     \x1b[2mprevious:\x1b[0m \x1b[38;5;250m{figures}\x1b[0m"
+        ]
+
+    def test_piped_output_is_never_fitted(self, monkeypatch):
+        from claude_swap import printer
+
+        monkeypatch.setenv("COLUMNS", "20")
+        monkeypatch.setattr(printer, "stdout_is_terminal", lambda: False)
+        assert printer.terminal_columns() is None
+        monkeypatch.setattr(printer, "stdout_is_terminal", lambda: True)
+        assert printer.terminal_columns() == 20
+
+    def test_list_and_status_json_carry_the_previous_period(
+        self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict, zurich
+    ):
+        now = time.time()
+        self._transcript(temp_home, now)
+        switcher = self._switcher(sample_sequence_data, now)
+        with self._patched(switcher, now):
+            listed = switcher.list_accounts(json_output=True)
+            status = switcher.status(json_output=True)
+        first, second = (row["tokens"] for row in listed["accounts"])
+        active = status["active"]["tokens"]
+        assert list(first) == ["anchor", "period", "previousPeriod"]
+        assert list(second) == ["anchor", "period", "previousPeriod", "fiveHour", "sevenDay"]
+        assert list(active) == ["anchor", "period", "previousPeriod"]
+        for figures in (first, second, active):
+            previous = figures["previousPeriod"]
+            assert list(previous) == ["start", "end", "sent", "received", "complete"]
+            assert list(figures["period"]) == ["start", "sent", "received", "complete"]
+            assert previous["start"] < previous["end"] == figures["period"]["start"]
+            # Every request here was sent after the period began.
+            assert (previous["sent"], previous["received"]) == (0, 0)
+
+    def test_status_notes_only_the_active_accounts_previous_period(
+        self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict, capsys, zurich
+    ):
+        from claude_swap import subscription
+
+        now = time.time()
+        self._transcript(temp_home, now)
+        switcher = self._switcher(sample_sequence_data, now, switched=False)
+        # Slot 2 renewed about 25 days ago, so its previous period lies mostly
+        # before the 30-day history: hidden. Slot 1's, by the billing day, is
+        # at least 93 % inside it: shown.
+        renewed = datetime.fromtimestamp(now - 25 * 86400, tz=timezone.utc)
+        created = renewed.replace(year=renewed.year - 2, day=min(renewed.day, 28))
+        plans = switcher.backup_dir / "cache" / "subscription_plans.json"
+        plans.parent.mkdir(parents=True, exist_ok=True)
+        plans.write_text(json.dumps({subscription.identity_key("account2@example.com", ""): {
+            "plan": {"tier": "default_claude_max_5x", "organizationType": "claude_max",
+                     "billingType": "stripe_subscription", "subscriptionStatus": "active",
+                     "planDisplayName": "Max", "subscriptionCreatedAt": f"{created:%Y-%m-%dT%H:%M:%SZ}"},
+            "fetchedAt": now - 600,
+        }}), encoding="utf-8")
+        with self._patched(switcher, now):
+            switcher.status()
+            status = capsys.readouterr().out
+            switcher.list_accounts()
+            listed = capsys.readouterr().out
+        assert " · previous: ↑" in status.splitlines()[0]
+        assert self._HIDDEN_NOTE not in status
+        assert listed.count(self._HIDDEN_NOTE) == 1
+
 
 class TestTokenBudgetOrigin:
     """The token read budget counts from the origin the command line passes;

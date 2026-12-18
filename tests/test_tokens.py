@@ -10,6 +10,7 @@ import functools
 import itertools
 import json
 import os
+import random
 import shutil
 import stat
 import sys
@@ -19,7 +20,7 @@ from datetime import datetime, timezone
 
 import pytest
 
-from claude_swap import subscription, tokens
+from claude_swap import subscription, token_windows, tokens
 from claude_swap.locking import FileLock
 
 DAY = 86400
@@ -3174,10 +3175,68 @@ def _when(*args) -> float:
     return datetime(*args, tzinfo=timezone.utc).timestamp()
 
 
+# A subscription that renews on the 3rd at 06:00 UTC.
+_RENEWS_ON_THE_3RD = _when(2025, 6, 3, 6)
+
+
 def _append(path, sent, msg_id, **usage):
     """One prompt and its reply at ``sent``, the file's mtime just after them."""
     _write(path, [_user(sent), _reply(sent + 1, msg_id, **usage)], mode="a")
     os.utime(path, (sent + 2, sent + 2))
+
+
+def _previous_period(ledger, now):
+    """The previous billing period's figure at ``now``, and the history start."""
+    previous, start, _anchor = token_windows.period_bounds(_RENEWS_ON_THE_3RD, None, now)
+    [count] = ledger.span_totals([tokens.Span(ROSTER.tags()["1"], previous, end=start)], ROSTER)
+    figure = token_windows.Figure(previous, count.sent, count.received, count.complete, start)
+    return figure, ledger.coverage().history_from
+
+
+def test_a_pause_longer_than_the_cleanup_hides_a_previous_period_it_overlaps(env):
+    # A transcript written during the pause may have been deleted unread, so
+    # the history start rises to the cleanup line and a previous period the
+    # pause overlaps falls below 90 % covered; its sums are kept.
+    backup, config, project = env
+    (config / "settings.json").write_text(json.dumps({"cleanupPeriodDays": 30}))
+    _append(project / "s.jsonl", _when(2026, 12, 10, 12), "m1", inp=4000, out=40)
+    before = _ledger(backup, config, clock=_clock(_when(2026, 12, 20)))
+    assert before.coverage().history_from == _when(2026, 11, 20)
+    later = _when(2027, 1, 21)  # 32 days on
+    figure, history_from = _previous_period(_ledger(backup, config, clock=_clock(later)), later)
+    assert history_from == _when(2026, 12, 22)
+    assert (figure.start, figure.end) == (_when(2026, 12, 3, 6), _when(2027, 1, 3, 6))
+    assert (figure.sent, figure.received, figure.complete) == (4000, 40, False)
+    # 294 of its 744 hours lie at or after the history start: 39.5 %.
+    assert (figure.end - history_from, figure.end - figure.start) == (294 * 3600, 744 * 3600)
+    assert not token_windows.shows_previous(figure, history_from)
+
+
+def test_a_pause_just_longer_than_the_cleanup_hides_a_period_read_in_full_before_it(env):
+    # The ledger records no gaps, only how far back its history reaches: a
+    # previous period read in full before a pause longer than Claude Code's
+    # cleanup period is hidden after it, though no transcript of it was lost.
+    backup, config, project = env
+    (config / "settings.json").write_text(json.dumps({"cleanupPeriodDays": 30}))
+    path = project / "s.jsonl"
+    for msg_id, sent, scan in (
+        ("m1", _when(2026, 11, 25, 12), _when(2026, 12, 1)),
+        ("m2", _when(2026, 12, 10, 12), _when(2026, 12, 25)),
+        ("m3", _when(2026, 12, 28, 12), _when(2027, 1, 3, 12)),
+    ):
+        _append(path, sent, msg_id, inp=1000, out=10)
+        ledger = _ledger(backup, config, clock=_clock(scan))
+    figure, history_from = _previous_period(ledger, _when(2027, 1, 3, 12))
+    assert (figure.start, figure.end) == (_when(2026, 12, 3, 6), _when(2027, 1, 3, 6))
+    assert (figure.sent, figure.received, figure.complete) == (2000, 20, True)
+    assert history_from == _when(2026, 11, 1)
+    assert token_windows.shows_previous(figure, history_from)
+    later = _when(2027, 2, 3, 1)  # 30 days 13 hours after the last scan
+    figure, history_from = _previous_period(_ledger(backup, config, clock=_clock(later)), later)
+    assert (figure.start, figure.end) == (_when(2026, 12, 3, 6), _when(2027, 1, 3, 6))
+    assert (figure.sent, figure.received, figure.complete) == (2000, 20, False)
+    assert history_from == _when(2027, 1, 4, 1)
+    assert not token_windows.shows_previous(figure, history_from)
 
 
 def test_the_hourly_sums_are_kept_for_a_year_of_billing_periods():
@@ -3205,6 +3264,60 @@ def test_span_totals_by_window_and_model(env):
     assert [(c.sent, c.received, c.complete) for c in counts] == [
         (10, 1, True), (60, 6, True), (40, 4, True), (20, 2, True), (0, 0, True),
     ]
+
+
+def test_a_request_sent_at_the_end_belongs_to_the_next_span(env):
+    backup, config, project = env
+    # Whole seconds, so each stamp parses back to exactly the time written.
+    now = float(int(time.time()))
+    end = now - 1000
+    _write(project / "s.jsonl", [
+        _user(end - 1), _reply(end, "m1", inp=10, out=1),
+        _tool_result(end), _reply(end + 1, "m2", inp=200, out=20),
+    ])
+    tag = ROSTER.tags()["1"]
+    counts = _ledger(backup, config, clock=_clock(now)).span_totals([
+        tokens.Span(tag, end - 100, end=end), tokens.Span(tag, end), tokens.Span(tag, end - 100),
+        # An empty span sums nothing.
+        tokens.Span(tag, end, end=end),
+    ], ROSTER)
+    assert [(c.sent, c.received, c.complete) for c in counts] == [
+        (10, 1, True), (200, 20, True), (210, 21, True), (0, 0, True),
+    ]
+
+
+def test_an_end_does_not_make_a_span_complete(env, monkeypatch):
+    # An unread file can hold requests from any time before it was last
+    # written, and nothing before the history start was ever read, so a span
+    # that starts before either is incomplete wherever it ends.
+    backup, config, project = env
+    now = float(int(time.time()))
+    path = project / "s.jsonl"
+    _write(path, [_user(now - 3 * DAY), _reply(now - 3 * DAY + 1, "m1", inp=10)])
+    os.utime(path, (now - 2 * DAY, now - 2 * DAY))
+    monkeypatch.setattr(tokens, "MIN_SCAN_S", 0.0)
+    monkeypatch.setattr(tokens, "SAVE_RESERVE_S", 0.0)
+    monkeypatch.setattr(tokens, "SAVE_RESERVE_PER_REQUEST_S", 0.0)
+    _ticking_monotonic(monkeypatch)
+    ledger = tokens.Ledger(backup, config_dir=config, clock=_clock(now))
+    ledger.refresh(ROSTER, deadline=tokens.time.monotonic(), force=True)
+    assert ledger.coverage().pending_until == now - 2 * DAY
+    tag = ROSTER.tags()["1"]
+    unread = tokens.Span(tag, now - 4 * DAY, end=now - 3 * DAY + 3600)
+    straddle = tokens.Span(tag, now - 4 * DAY, end=now - DAY)
+    counts = ledger.span_totals([unread, straddle], ROSTER)
+    assert [(c.sent, c.complete) for c in counts] == [(0, False), (0, False)]
+    ledger.refresh(ROSTER, force=True)
+    counts = ledger.span_totals([unread, straddle], ROSTER)
+    assert [(c.sent, c.complete) for c in counts] == [(10, True), (10, True)]
+    history_from = ledger.coverage().history_from
+    counts = ledger.span_totals([
+        tokens.Span(tag, history_from - 2 * DAY, end=history_from - DAY),
+        tokens.Span(tag, history_from - DAY, end=history_from),
+        tokens.Span(tag, history_from, end=history_from + DAY),
+        tokens.Span(tag, history_from - DAY, end=history_from + DAY),
+    ], ROSTER)
+    assert [c.complete for c in counts] == [False, False, True, False]
 
 
 @pytest.mark.parametrize("damage", [
@@ -3719,6 +3832,30 @@ def test_folded_hours_keep_each_model_and_its_four_counts(env):
     assert (every.sent, every.received, every.complete) == (342, 4009, True)
 
 
+def test_an_hourly_sum_on_the_end_hour_belongs_to_the_next_span(env):
+    backup, config, project = env
+    now = float(int(time.time()))
+    hour = tokens._floor_hour(now - 20 * DAY)
+    _write(project / "s.jsonl", [
+        _user(hour - 60), _reply(hour - 59, "m1", inp=1, out=1),
+        _user(hour), _reply(hour + 1, "m2", inp=20, out=2),
+        _user(hour + 60), _reply(hour + 61, "m3", inp=300, out=3),
+    ])
+    ledger = _ledger(backup, config, clock=_clock(now))
+    tag = ROSTER.tags()["1"]
+    assert sorted(ledger._hours[tag]) == [tokens._hour_key(hour - 3600), tokens._hour_key(hour)]
+    counts = ledger.span_totals([
+        tokens.Span(tag, hour - 3600, end=hour), tokens.Span(tag, hour), tokens.Span(tag, hour - 3600),
+        # An end inside a folded hour leaves that hour to the span that starts there.
+        tokens.Span(tag, hour - 3600, end=hour + 1800), tokens.Span(tag, hour + 1800),
+        # So does an end in the hour that holds the start, and an empty span sums nothing.
+        tokens.Span(tag, hour + 600, end=hour + 1800), tokens.Span(tag, hour + 1800, end=hour - 1800),
+    ], ROSTER)
+    assert [(c.sent, c.received, c.complete) for c in counts] == [
+        (1, 1, True), (320, 5, True), (321, 6, True), (1, 1, True), (320, 5, True), (0, 0, True), (0, 0, True),
+    ]
+
+
 def test_hours_before_the_model_start_count_in_totals_and_leave_model_sums_incomplete(env):
     # An hour of no known model, as a ledger built elsewhere can hold before
     # its model start.
@@ -3964,6 +4101,76 @@ def test_a_request_sent_on_the_fold_line_is_counted_once(env):
     [count] = ledger.span_totals([tokens.Span(ROSTER.tags()["1"], 0.0)], ROSTER)
     assert count.sent == 42
     assert [r.msg_id for r in ledger._requests] == ["m1"]  # not older than the line: kept one by one
+
+
+def test_closed_spans_equal_a_recount_and_add_up_to_the_open_span(env):
+    # 240 seeded requests over 50 days (about 100 kB) under a 60-day cleanup:
+    # folded hours, some of no known model, and raw rows, on three accounts. At
+    # whole-hour bounds a recount of the requests splits exactly where the
+    # hourly sums do.
+    backup, config, project = env
+    (config / "settings.json").write_text(json.dumps({"cleanupPeriodDays": 60}))
+    now = float(int(time.time()))
+    rng = random.Random(14)
+    tags = ROSTER.tags()
+    first, second = now - 31 * DAY + 1234, now - 3 * DAY + 567
+    _log_switches(backup, (first, "1", "2"), (second, "2", "3"))
+    requests, records = [], []
+    for i, offset in enumerate(sorted(rng.sample(range(0, 50 * DAY, 3), 240))):
+        sent = now - 50 * DAY + offset
+        tag = tags["1" if sent < first else "2" if sent < second else "3"]
+        model = rng.choice(["claude-opus-5-5", "claude-fable-5-1"])
+        inp, read, write, out = (rng.randrange(1, 1000), rng.randrange(5000), rng.randrange(500),
+                                 rng.randrange(1, 300))
+        requests.append((sent, tag, model, inp + read + write, out))
+        records += [_user(sent, f"p{i}"), _reply(sent + 1, f"m{i}", inp=inp, cache_read=read,
+                                                 cache_write=write, out=out, model=model)]
+    assert sum(len(json.dumps(r, separators=(",", ":"))) + 1 for r in records) < 200_000
+    ingest, split = tokens._floor_hour(now - tokens.RETENTION_S), tokens._floor_hour(now - 40 * DAY)
+    bounds = sorted({ingest, split} | {tokens._floor_hour(now - rng.randrange(52 * DAY)) for _ in range(21)})
+    pairs = list(itertools.combinations(bounds, 2))
+    assert len(pairs) <= 300
+    _write(project / "s.jsonl", records)
+    built = _ledger(backup, config, clock=_clock(now))
+    assert built.coverage().ingest_from == ingest and built._requests and built._hours
+    # Slot 1's hours before the split keep only sent and received, as cells
+    # of no known model, before a model start at the split.
+    own = backup / "history" / tokens.CACHE_FILENAME
+    raw = json.loads(own.read_text(encoding="utf-8"))
+    cells = raw["hours"][tags["1"]]
+    for key in [key for key in cells if key < tokens._hour_key(split)]:
+        models = cells[key].values()
+        cells[key] = {"?": [sum(m[0] + m[1] + m[2] for m in models), 0, 0, sum(m[3] for m in models)]}
+    raw.update(modelsFrom=split)
+    own.write_text(json.dumps(raw), encoding="utf-8")
+    ledger = tokens.Ledger(backup, config_dir=config, clock=_clock(now))
+    assert ledger.coverage().models_from == split
+
+    def recount(span):
+        """Sum the generated requests inside ``span``; an hour of no known model matches no filter."""
+        sums = [0, 0]
+        for sent, tag, model, size, out in requests:
+            if tag != span.tag or sent < span.start or (span.end is not None and sent >= span.end):
+                continue
+            no_model = tag == tags["1"] and sent < split
+            if span.fragment is not None and (no_model or span.fragment not in model):
+                continue
+            sums[0] += size
+            sums[1] += out
+        return tuple(sums)
+
+    keys = [(tag, fragment) for tag in tags.values() for fragment in (None, "fable")]
+    spans = [tokens.Span(tag, start, fragment, end) for start, end in [*pairs, *((b, None) for b in bounds)]
+             for tag, fragment in keys]
+    got = {}
+    for span, count in zip(spans, ledger.span_totals(spans, ROSTER)):
+        assert (count.sent, count.received) == recount(span), span
+        assert count.complete == (span.fragment is None or span.start >= split), span
+        got[span] = (count.sent, count.received)
+    for a, b in pairs:
+        for tag, fragment in keys:
+            closed, rest = got[tokens.Span(tag, a, fragment, b)], got[tokens.Span(tag, b, fragment)]
+            assert (closed[0] + rest[0], closed[1] + rest[1]) == got[tokens.Span(tag, a, fragment)]
 
 
 def test_a_fold_that_stops_on_an_error_leaves_the_ledger_as_it_was(env, monkeypatch):

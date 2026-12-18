@@ -15,6 +15,7 @@ Accounts:|
 |
 ≥ still reading this computer's Claude Code logs (complete back to 09:40); later runs add the rest|
 ≥ Claude Code's logs on this computer start Nov 20 09:00|
+A previous period less than 90 % covered is hidden; the logs here start Nov 20.|
 |
 Account-1 and Account-3 report identical usage and matching reset times — they may be the same account (issue #117). If it persists, sign the missing account in again: cswap login N|
 |

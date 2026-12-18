@@ -7,3 +7,5 @@ Accounts:|
   2: account2@example.com · Ultra · ↑0 ↓0 since Nov 14|
      ├ 7d:     23%   ↑      0 ↓      0   resets Dec 14 09:40  in 4d 0h|
      └ Fable:  12%   ↑      0 ↓      0   resets Dec 14 09:40  in 4d 0h|
+|
+A previous period less than 90 % covered is hidden; the logs here start Nov 10.|

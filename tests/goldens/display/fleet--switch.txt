@@ -59,6 +59,7 @@ Accounts:|
      └ probe: rejected   until 10:40         in 1h 0m|
 |
 ≥ Claude Code's logs on this computer start Nov 20 09:00|
+A previous period less than 90 % covered is hidden; the logs here start Nov 20.|
 |
 New account is active on your next message — no restart needed.|
 |

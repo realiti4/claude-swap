@@ -1,9 +1,9 @@
 # Token figures
 
-With `tokens.show` on, `cswap list`, `cswap status` and the list `cswap switch` prints show, beside each usage window, how many tokens this computer sent to and received from the model on that account while the window has been open, and on the account header how many since the billing period began; the TUI, `cswap watch`, the menu bar and `cswap auto` read no transcripts. The figures come from the transcripts Claude Code writes under its config directory (`~/.claude/projects`, or `projects` in `CLAUDE_CONFIG_DIR` when that is set); nothing is asked of the usage API for them.
+With `tokens.show` on, `cswap list`, `cswap status` and the list `cswap switch` prints show, beside each usage window, how many tokens this computer sent to and received from the model on that account while the window has been open, and on the account header how many since the billing period began and in the period before it; the TUI, `cswap watch`, the menu bar and `cswap auto` read no transcripts. The figures come from the transcripts Claude Code writes under its config directory (`~/.claude/projects`, or `projects` in `CLAUDE_CONFIG_DIR` when that is set); nothing is asked of the usage API for them.
 
 ```
-  8: name@example.com · Team · ↑9.8G ↓41.2M since Nov 14
+  8: name@example.com · Team · ↑9.8G ↓41.2M since Nov 14 · previous: ↑38.5G ↓162.0M
      ├ 5h:      0%   ↑   1.2M ↓   3.4k
      ├ 7d:     93%   ↑   2.9G ↓  11.4M   resets 15:00         in 1h 0m
      ├ Fable: 100%   ↑   1.1G ↓   4.2M   resets 15:00         in 1h 0m  (!)
@@ -16,6 +16,7 @@ With `tokens.show` on, `cswap list`, `cswap status` and the list `cswap switch` 
 - A window's figure covers the requests sent since that window opened, which is its reset time minus its length (five hours, or seven days for the weekly and per-model rows). A per-model row counts only that model's requests. A window whose reset has passed shows no figure, like its percentage.
 - A `5h` row at 0% with no reset shows the tokens sent since that reading was taken: any request since then would have opened the window.
 - The header figure covers the current **billing period**, taken to renew on the subscription's monthly anniversary (nothing cswap reads states the renewal date), from the start of its hour, when the account's profile reports when the subscription began (`plan.subscriptionCreatedAt` in `--json`; a time without a zone is read as UTC, and a subscription whose first hour has not begun is not used), else from local midnight of the day of the month set with `cswap config set tokens.billingDay N`, else of the first of the month (in a zone whose offset is not a whole number of hours, from the next whole hour). `since` names the day it started, and `--json` says which rule applied (`anchor`).
+- `previous:` gives the billing period before the current one, by the same rule; for a subscription still in its first period, it is the month before the subscription began, by the same anniversary. It shows only when at least 90% of that period lies at or after the start of the logs this computer has read (`tokenScan.historyFrom` in `--json`), with `≥` while it is a lower bound: it starts before then, or transcripts are still unread. Below 90% it is left out, with a note naming the day the logs here start; while a first read has not yet found that start, it is left out under the note saying how far back the read is complete. On a terminal too narrow for the header line with it, it moves to a line of its own under the header; piped output keeps it on the header line.
 - `≥` marks a lower bound: transcripts that could add to the figure have not all been read yet (see below).
 
 ## Which account a request is charged to

@@ -44,7 +44,7 @@ from claude_swap.usage_store import UsageEntry, with_sentinel
 pytestmark = pytest.mark.skipif(not hasattr(time, "tzset"), reason="the time zone needs time.tzset")
 
 # A whole minute, so log stamps parse back exactly; no DST change falls
-# inside any period the views render.
+# inside a period whose bounds are local times.
 NOW = datetime(2026, 12, 10, 8, 40, tzinfo=timezone.utc).timestamp()
 # Europe/Paris as a POSIX rule, so no tz database is needed: UTC+1 in December.
 ZONE = "CET-1CEST,M3.5.0,M10.5.0/3"
@@ -378,9 +378,10 @@ def billing_day() -> Scenario:
 def usable_first() -> Scenario:
     """The fleet over a 60-day history, with slot 1 at its 5h limit.
 
-    Slot 1, the active account, is usable again in 3h 20m and slot 13 in a
-    day, so under ``--usable-first`` both follow the usable accounts and
-    read ``· usable in``.
+    The history holds every previous period, so each header ends in
+    ``previous:``. Slot 1, the active account, is usable again in 3h 20m
+    and slot 13 in a day, so under ``--usable-first`` both follow the
+    usable accounts and read ``· usable in``.
     """
     full = fleet()
     first, *others = full.accounts
@@ -389,12 +390,14 @@ def usable_first() -> Scenario:
 
 
 def older() -> Scenario:
-    """Billing periods against a 32-day history.
+    """Previous billing periods against a 32-day history.
 
-    Claude Code's cleanup period, 32 days, bounds the history. Slot 7
-    subscribed five days ago, inside the calendar month. Slot 1's first
-    request is older than the history, so it is not counted. Slot 4's
-    header is too long for 80 columns.
+    Claude Code's cleanup period, 32 days, bounds the history. Slot 2's
+    previous period begins after the history does; slot 1's lies 93.6 %
+    inside it, slot 5's 90.0 %, slot 6's 89.9 %, slot 4's 75.4 % and slot
+    3's 19.2 %. Slot 7 subscribed five days ago, inside the calendar month.
+    Slot 1's first request is older than the history, so it is not counted.
+    Slot 4's header is too long for 80 columns.
     """
     accounts = (
         _max({"five_hour": window(34, 3 * H + 20 * M), "seven_day": window(10, 6 * D)},
@@ -522,8 +525,9 @@ CASES = [
     Case("fleet--switch.txt", "fleet", "switch-2"),
     Case("fleet-off--list.txt", "fleet-off", "list"),
     Case("fleet-off--status.txt", "fleet-off", "status"),
-    # The rows need 91 columns plain and 102 with bars; slot 1's header with
-    # "· usable in" fits either way (84 and 88 columns).
+    # Plain, slot 13's header with "· usable in" is 91 columns, as is slot 7's
+    # without it, and slot 1's 102; with bars slot 1's is 107, wider than the
+    # 102 the bars need, where it would fit without "· usable in" (87).
     *(
         Case(golden, "usable-first", view, columns, usable_first=True)
         for golden, view, columns in (
@@ -1053,6 +1057,131 @@ def test_a_wire_golden_holds_however_slowly_the_cold_read_runs(
 
 def test_every_golden_belongs_to_a_case():
     assert {path.name for path in GOLDENS.iterdir()} == {case.golden for case in CASES}
+
+
+def _rows_and_scan(payload: dict) -> tuple[list, dict]:
+    """Each row's ``tokens`` and the ``tokenScan`` of a JSON golden, whole or projected."""
+    if "rows" in payload:
+        return [row["tokens"] for row in payload["rows"]], payload["tokenScan"]
+    rows = payload["accounts"] if "accounts" in payload else [payload["active"] or {}]
+    return [row.get("tokens") for row in rows], payload.get("tokenScan")
+
+
+def test_each_previous_period_ends_where_its_period_begins():
+    """In every JSON golden, a row with a period carries the one before it,
+    which ends where the period starts and is incomplete where it starts
+    before the history."""
+    with_figures = set()
+    for path in sorted(GOLDENS.glob("*.json")):
+        rows, scan = _rows_and_scan(json.loads(path.read_text(encoding="utf-8")))
+        for figures in rows:
+            if not isinstance(figures, dict) or "period" not in figures:
+                continue
+            previous = figures["previousPeriod"]
+            assert previous["start"] < previous["end"] == figures["period"]["start"], path.name
+            if scan["historyFrom"] is None or previous["start"] < scan["historyFrom"]:
+                assert previous["complete"] is False, path.name
+            with_figures.add(path.name)
+    # A skipped or failed count, or the figures turned off, leaves a golden without them.
+    bare = {"notes-skipped--list.json", "notes-skipped--status.json", "notes-failed--list.json",
+            "notes-failed--status.json", "wire-off--list.json", "wire-off--status.json"}
+    assert with_figures == {path.name for path in GOLDENS.glob("*.json")} - bare
+
+
+def _ts(iso_time: str) -> float:
+    return datetime.fromisoformat(iso_time.replace("Z", "+00:00")).timestamp()
+
+
+def test_older_previous_periods_against_the_history_start(temp_home, frozen, monkeypatch, capsys):
+    """Slot 7's first period began Dec 5, so its previous period is the month
+    before it by the same anniversary; slots 5 and 6 sit on either side of
+    the 90 % the views need."""
+    sw = build(temp_home, older(), monkeypatch)
+    monkeypatch.setattr(printer, "stdout_is_terminal", lambda: False)
+    payload = sw.list_accounts(json_output=True)
+    history = _ts(payload["tokenScan"]["historyFrom"])
+    rows = {row["number"]: row["tokens"] for row in payload["accounts"]}
+
+    def covered(slot):
+        """Seconds of the slot's previous period at or after the history start, and its length."""
+        previous = rows[slot]["previousPeriod"]
+        start, end = _ts(previous["start"]), _ts(previous["end"])
+        return end - max(start, history), end - start
+
+    young = rows[7]["previousPeriod"]
+    assert (young["start"], young["end"]) == ("2026-11-05T10:00:00Z", "2026-12-05T10:00:00Z")
+    assert young["end"] == rows[7]["period"]["start"] and young["complete"] is False
+    assert covered(7) == (650 * H, 720 * H)  # 90.28 %
+    assert covered(5) == (648 * H, 720 * H)  # exactly 90 %
+    assert covered(6) == (647 * H, 720 * H)  # 89.86 %
+    assert rows[6]["previousPeriod"]["complete"] is False
+    capsys.readouterr()
+    sw.list_accounts()
+    headers = {line.split(":")[0].strip(): line for line in capsys.readouterr().out.splitlines()
+               if line[:5].strip().rstrip(":").isdigit()}
+    assert headers["7"].endswith(" · previous: ↑≥56.0M ↓≥274.0k")
+    assert headers["5"].endswith(" · previous: ↑≥61.0M ↓≥250.0k")
+    assert "previous:" not in headers["6"]
+
+
+def _view_lines(sw, view: str, columns: int, monkeypatch, capsys) -> list[str]:
+    """The lines ``view`` prints on a terminal ``columns`` wide."""
+    monkeypatch.setattr(printer, "stdout_is_terminal", lambda: True)
+    monkeypatch.setenv("COLUMNS", str(columns))
+    capsys.readouterr()
+    if view == "list":
+        sw.list_accounts()
+    else:
+        sw.status()
+    return capsys.readouterr().out.splitlines()
+
+
+def _header_at(lines: list[str], slot: str) -> int:
+    """The index of ``slot``'s header in a list's lines, plain or with bars."""
+    return next(i for i, line in enumerate(lines) if line[:5].strip().rstrip(":") == slot)
+
+
+def test_previous_stays_on_a_header_line_exactly_as_wide_as_the_terminal(
+    temp_home, frozen, monkeypatch, capsys
+):
+    """A header line as wide as the terminal keeps ``previous:``.
+
+    One column narrower the figure takes a line of its own: with bars, in the
+    plain layout and under ``Status:``, above the account count.
+    """
+    sw = build(temp_home, older(), monkeypatch)
+    # The older scenario draws bars from 79 columns up and the plain layout below.
+    for view, slot, columns, head, figures in (
+        ("list", "7", 81, "  7  ", "↑≥56.0M ↓≥274.0k"),
+        ("list", "2", 82, "  2  ", "↑23.0M ↓170.0k"),
+        ("list", "7", 78, "  7: ", "↑≥56.0M ↓≥274.0k"),
+        ("status", "1", 88, "Status: ", "↑≥2.3G ↓≥17.0M"),
+    ):
+        indent = " " * (5 if view == "list" else 2)
+        lines = _view_lines(sw, view, columns, monkeypatch, capsys)
+        at = _header_at(lines, slot) if view == "list" else 0
+        assert lines[at].startswith(head) and lines[at].endswith(f" · previous: {figures}")
+        assert list_view.visible_width(lines[at]) == columns
+        lines = _view_lines(sw, view, columns - 1, monkeypatch, capsys)
+        assert lines[at].startswith(head) and "previous:" not in lines[at]
+        assert lines[at + 1] == f"{indent}previous: {figures}"
+        if view == "status":
+            assert lines[at + 2] == "  Total managed accounts: 7"
+
+
+def test_a_header_too_wide_on_its_own_wraps_and_previous_takes_the_next_line(
+    temp_home, frozen, monkeypatch, capsys
+):
+    """A header too wide on its own keeps today's line, with ``previous:`` under it.
+
+    Slot 4's header with bars is 97 columns without the figure; the terminal is 80.
+    """
+    # A 40-day history holds slot 4's previous period, so its figure shows.
+    sw = build(temp_home, replace(older(), cleanup_days=40), monkeypatch)
+    lines = _view_lines(sw, "list", 80, monkeypatch, capsys)
+    at = _header_at(lines, "4")
+    assert lines[at].startswith("  4  platform  ") and list_view.visible_width(lines[at]) == 97
+    assert "previous:" not in lines[at] and lines[at + 1] == "     previous: ↑88.0M ↓400.0k"
 
 
 def _goldens_in(tmp_path: Path, monkeypatch, *names: str) -> None:
