@@ -4741,6 +4741,7 @@ class ClaudeAccountSwitcher:
         The account ids the login carries (``oauth.login_account_ids``)
         decide, as they do in ``_active_slot``: the slot they name is the
         owner, and a slot they rule out is not, whatever the config names.
+        Under a pin the pinned account's stamp is not counted as ids.
         The config cannot decide for such a login. Another host can relabel
         it while the login stays (see ``_active_slot``), and going by it
         would leave an expired login that never moved unrefreshed for as long
@@ -4935,7 +4936,8 @@ class ClaudeAccountSwitcher:
         account in use, so it decides, in this order:
 
         1. the account ids the login carries (``oauth.login_account_ids``),
-           when they fit one slot;
+           when they fit one slot; under a pin the pinned account's stamp is
+           not counted as ids;
         2. the stored backup that holds the login's lineage: the labelled
            slot's if it does, else another slot's if exactly one does;
         3. the label.
@@ -10214,7 +10216,8 @@ class ClaudeAccountSwitcher:
         bytes: it failed, or the live store changed after it ran.
 
         The account ids the login itself carries
-        (``oauth.login_account_ids``) are asked first. They are stored with
+        (``oauth.login_account_ids``, less the pinned account's stamp under
+        a pin) are asked first. They are stored with
         the tokens, so they still answer once the access token has expired,
         which is when the lookup cannot (a 401, as reported in #565):
 

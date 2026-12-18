@@ -13461,14 +13461,15 @@ class TestPinStampDoesNotNameTheActiveSlot:
     LIVE = ("live@example.com", "org-3", "uuid-3")
 
     @staticmethod
-    def _creds(at, rt, ids=None):
-        d = {"accessToken": at, "refreshToken": rt, "expiresAt": 4102444800000,
-             "refreshTokenExpiresAt": 4102444800000, "scopes": ["user:inference"]}
+    def _creds(at, rt, ids=None, lineage=0, exp=4102444800000):
+        d = {"accessToken": at, "refreshToken": rt, "expiresAt": exp,
+             "refreshTokenExpiresAt": 4102444800000 + lineage,
+             "scopes": ["user:inference"]}
         if ids:
             d["accountUuid"], d["organizationUuid"] = ids
         return json.dumps({"claudeAiOauth": d})
 
-    def _build(self, temp_home, stamped_ids, live_slot="3"):
+    def _build(self, temp_home, stamped_ids, live_slot="3", lineage=None):
         from claude_swap import settings as _s
         from claude_swap.models import Platform
         from claude_swap.switcher import ClaudeAccountSwitcher
@@ -13484,7 +13485,7 @@ class TestPinStampDoesNotNameTheActiveSlot:
                                         "lastUpdated": "2024-01-01T00:00:00Z",
                                         "sequence": [1, 2, 3], "accounts": accounts})
         for n, (e, o, u) in enumerate(rows, start=1):
-            s._write_account_credentials(str(n), e, self._creds(f"at-{n}-old", f"rt-{n}-old"))
+            s._write_account_credentials(str(n), e, self._creds(f"at-{n}-old", f"rt-{n}-old", lineage=n))
             s._write_account_config(str(n), e, json.dumps({"oauthAccount": {
                 "emailAddress": e, "organizationUuid": o, "accountUuid": u}}))
         _s.atomic_write_json(_s.settings_path(s.backup_dir), {"remoteControl": {
@@ -13492,7 +13493,10 @@ class TestPinStampDoesNotNameTheActiveSlot:
         (temp_home / ".claude.json").write_text(json.dumps({"oauthAccount": {
             "emailAddress": self.PIN[0], "organizationUuid": self.PIN[1],
             "accountUuid": self.PIN[2]}}))
-        live = self._creds(f"at-{live_slot}-new", f"rt-{live_slot}-old" if live_slot == "1" else "rt-3-new", stamped_ids)
+        live = self._creds(f"at-{live_slot}-new",
+                           f"rt-{live_slot}-old" if live_slot == "1" else "rt-3-new",
+                           stamped_ids, lineage=int(live_slot) if lineage is None else lineage,
+                           exp=4102444900000)
         (temp_home / ".claude" / ".credentials.json").write_text(live)
         return s, live
 
@@ -13524,3 +13528,42 @@ class TestPinStampDoesNotNameTheActiveSlot:
         with patch("claude_swap.oauth.fetch_oauth_profile",
                    side_effect=self._profile(self.PIN)):
             assert s.current_account_number() == "1"
+
+    def test_the_outgoing_verdict_never_names_the_pinned_slot_from_its_stamp(self, temp_home):
+        from unittest.mock import patch
+
+        s, live = self._build(temp_home, (self.PIN[2], self.PIN[1]))
+        slot1 = s._read_account_credentials("1", self.PIN[0])
+        data = s._get_sequence_data()
+        with patch("claude_swap.oauth.fetch_oauth_profile", return_value=None):
+            verdict = s._classify_outgoing_credential("3", self.LIVE[0], live, {}, data)
+            assert verdict != ("foreign", "1")
+            if verdict[0] == "foreign":
+                s._rescue_foreign_successor(verdict[1], data, live)
+        assert s._read_account_credentials("1", self.PIN[0]) == slot1
+
+    def test_a_fresh_login_as_the_pinned_account_writes_no_other_slot(self, temp_home):
+        from unittest.mock import patch
+
+        s, live = self._build(temp_home, (self.PIN[2], self.PIN[1]),
+                              live_slot="1", lineage=99)
+        before = {n: s._read_account_credentials(n, e) for n, e in
+                  (("2", self.TWO[0]), ("3", self.LIVE[0]))}
+        with patch("claude_swap.oauth.fetch_oauth_profile",
+                   side_effect=self._profile(self.PIN)):
+            num = s.current_account_number()
+            row = s._get_sequence_data()["accounts"][num]
+            s._resync_rotated_backup(num, row["email"], row["organizationUuid"], live)
+        assert num == "1"
+        assert {n: s._read_account_credentials(n, e) for n, e in
+                (("2", self.TWO[0]), ("3", self.LIVE[0]))} == before
+
+    def test_a_sibling_slot_of_the_pinned_uuid_keeps_its_own_ids(self, temp_home):
+        from claude_swap import pin
+
+        s, _live = self._build(temp_home, None)
+        sibling = self._creds("at", "rt", (self.PIN[2], "org-other"))
+        stamp = self._creds("at", "rt", (self.PIN[2], self.PIN[1]))
+        assert pin.without_pinned_ids(s, sibling) == sibling
+        assert "accountUuid" not in json.loads(
+            pin.without_pinned_ids(s, stamp))["claudeAiOauth"]

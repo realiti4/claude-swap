@@ -1351,6 +1351,9 @@ def without_pinned_ids(switcher, credentials: str) -> str:
         login = data.get("claudeAiOauth")
         if not uuid or not isinstance(login, dict) or login.get("accountUuid") != uuid:
             return credentials
+        org = login.get("organizationUuid")
+        if org and pinned[1] and org != pinned[1]:
+            return credentials
         data["claudeAiOauth"] = {k: v for k, v in login.items() if k not in IDENTITY_ID_KEYS}
         return json.dumps(data)
     except Exception as e:  # noqa: BLE001 (an optional feature cannot block a write)
