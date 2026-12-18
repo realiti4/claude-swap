@@ -29,11 +29,12 @@ It works on the same files and Keychain items Claude Code uses, and takes Claude
 - `usage_store.py`: `UsageStore`, the per-account usage table. `poll_policy.py` holds every polling number. `snapshot_source.py` is the read path for dashboards.
 - `oauth.py`: the token, usage and profile endpoints, the header probe, and the formatting of reset times. `subscription.py` reads the plan label; `pace.py` computes the weekly pace marker.
 - `transfer.py`: export and import. `settings.py`: `settings.json`. `migrations.py`: one-time data migrations. `update_check.py`: the PyPI version check.
+- `tokens.py`: `Ledger`, the token counts read from Claude Code's transcripts and credited to accounts by the switch history, or a `cswap run` session to the account it runs as.
 
 **Storage and platform.** Leaf modules that the core calls.
 
 - `credentials.py`: `CredentialStore`, which decides Keychain or file and reads and writes both. `macos_keychain.py` wraps the `security` tool.
-- `paths.py`: resolves Claude Code's config and credential paths the way Claude Code does, and the backup root.
+- `paths.py`: resolves Claude Code's config and credential paths the way Claude Code does, and the backup root and its `history/`.
 - `claude_locks.py`: Claude Code's lock protocol. `locking.py`: cswap's own `FileLock`.
 - `process_detection.py`: finds running Claude Code instances. `spawn.py`: runs helper processes without `fork()`.
 - `fsutil.py`: atomic writes and link helpers. It imports nothing from the package.
@@ -52,6 +53,7 @@ It is one class of about 8,000 lines. The methods sit in roughly this order:
 | Fetching usage | `_fetch_active_usage`, `_fetch_account_usage`, `_collect_usage_entries` |
 | What dashboards read | `accounts_snapshot` |
 | `cswap list` and `cswap status` | `list_accounts`, `status` |
+| `cswap tokens` | `token_roster` |
 | Switching | `switch`, `switch_to`, `_classify_outgoing_credential`, `_perform_switch` |
 
 ## State on disk
@@ -63,6 +65,8 @@ Everything lives under the backup root (its location per platform is in the [REA
 | `sequence.json` | `switcher.py` | The slots, each slot's identity, alias and policy, and which slot is active |
 | `configs/`, `credentials/` (Keychain on macOS) | `switcher.py` through `CredentialStore` | Each slot's backed-up config and credential |
 | `cache/usage.json` | `usage_store.py` | Last good usage reading and fetch state per account |
+| `history/tokens.json`, `history/tokens.<hash>.json` (`tokens._ledger_names`) | `tokens.py` | Read offsets per transcript, per-request token counts (`tokens.RETENTION_S`), the account changes read from the log, and the login each session runs under, hashed |
+| `cache/tokens_ledger.json` | none | The ledger of `cswap tokens` in releases 1.6.0 and 1.7.0 ([tokens.md](tokens.md#where-the-history-is-kept)) |
 | `settings.json` | `settings.py` | User preferences |
 | `autoswitch_state.json` | `autoswitch.py` | Cooldown and quarantined accounts |
 | `mappings.json` | `mappings.py` | Directory to account |
@@ -81,6 +85,16 @@ A caller only nominates accounts. Whether a request is actually sent is decided 
 The fetch runs with no store lock held. `UsageStore.record` then merges the result: a success replaces the last good reading and stores the next poll time from `poll_policy.py`; a failure only updates the backoff fields, so the last good reading keeps being shown.
 
 Read next: the module docstrings of `usage_store.py`, `poll_policy.py` and `snapshot_source.py`.
+
+### Token figures
+
+`cswap tokens` runs one refresh, which reads every transcript line written since the last one and saves the ledger; the report then reads the ledger's totals and prompts.
+
+Every caller passes the ledger a `tokens.Roster` built by `token_roster`: each slot's identity today, the live slot and the stored logins (`_stored_logins`). The ledger replays the logged account changes from it to credit each request to an identity, and credits a `cswap run` session to the identity of the stored login its transcript names.
+
+Each ledger file has a lock of its own beside it in `history/` (`.tokens.lock`, or `.tokens.<hash>.lock` for `tokens.<hash>.json`), a leaf lock: it is never held together with cswap's lock or Claude Code's, and no network runs under it. A refresh that finds it held returns at once with what the ledger already holds.
+
+Read next: the module docstring of `tokens.py`. The rules as users see them are in [tokens.md](tokens.md).
 
 ### A switch
 
@@ -139,6 +153,7 @@ Read next: the module docstring of `autoswitch.py`. The rules as users see them 
 - **Surfaces hold no account logic.** Dashboards read through `SnapshotSource`; the engine does not print.
 - **Import direction.** `session.py`, `signin.py`, `desktop.py` and `credentials.py` do not import `switcher.py`. `fsutil.py` imports nothing from the package. The TUI's heavy imports stay inside `tui.run`, and `usage_bars.py` imports no Textual, so the CLI can draw bars without it.
 - **Paths come from `paths.py`.** Do not hardcode `~/.claude`; Claude Code's own resolution has cases that differ.
+- **`cache/` holds only what can be fetched or read again.** The move from `~/.claude-swap-backup` may wipe it. What cannot be rebuilt, the token ledger, lives in `history/` (`paths.get_history_dir`), which that move carries across instead of wiping.
 
 ## Tests
 

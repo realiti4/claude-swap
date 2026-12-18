@@ -122,7 +122,7 @@ def _build_switches(home: Path, monkeypatch):
         display._reply(NOW - 30 * H + 1, "long-1",
                        Req(0, display.OPUS_48, inp=700, cache_read=2_500_000, out=30_000)),
     ], -30 * H + 1)
-    tokens.ledger_for(sw.backup_dir).refresh(force=True)
+    tokens.ledger_for(sw.backup_dir).refresh(sw.token_roster(), force=True)
     return sw
 
 
@@ -164,6 +164,8 @@ def _kept(sw, monkeypatch, home):
     """Claude Code's projects/ folder is gone; a new process loads the ledger as saved."""
     shutil.rmtree(home / ".claude" / "projects")
     monkeypatch.setattr(tokens, "_LEDGERS", {})
+    # Bound to time.time as a default argument.
+    tokens.ledger_for(sw.backup_dir).clock = lambda: NOW
 
 
 def _reading(sw, monkeypatch, home):
@@ -183,7 +185,7 @@ def _failed(sw, monkeypatch, home):
 def _empty(sw, monkeypatch, home):
     """No transcripts here, and no read ever kept a ledger."""
     shutil.rmtree(home / ".claude" / "projects")
-    (sw.backup_dir / "cache" / tokens.CACHE_FILENAME).unlink()
+    (sw.backup_dir / "history" / tokens.CACHE_FILENAME).unlink()
     monkeypatch.setattr(tokens, "_LEDGERS", {})
 
 

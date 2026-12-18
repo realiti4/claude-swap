@@ -19,6 +19,7 @@ from claude_swap.fsutil import (
     link_points_at,
     make_dir_link,
     make_file_link,
+    make_private_dir,
     publish_target,
     read_text_with_retry,
     remove_link,
@@ -572,6 +573,37 @@ class TestAtomicWriteTempName:
 
         assert target.read_text(encoding="utf-8") == "new"
         assert [p.name for p in tmp_path.iterdir()] == [target.name]
+
+
+class TestMakePrivateDir:
+    def test_creates_the_directory_and_its_parents(self, tmp_path):
+        directory = tmp_path / "root" / "history"
+        make_private_dir(directory)
+        make_private_dir(directory)  # already there: nothing to do
+        assert directory.is_dir()
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX file modes")
+    def test_the_directory_is_private_whatever_the_umask(self, tmp_path):
+        directory = tmp_path / "history"
+        old_umask = os.umask(0o022)
+        try:
+            make_private_dir(directory)
+        finally:
+            os.umask(old_umask)
+        assert directory.stat().st_mode & 0o777 == 0o700
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX file modes")
+    def test_an_existing_directory_is_made_private(self, tmp_path):
+        directory = tmp_path / "history"
+        directory.mkdir(mode=0o755)
+        directory.chmod(0o755)
+        make_private_dir(directory)
+        assert directory.stat().st_mode & 0o777 == 0o700
+
+    def test_a_file_in_its_place_raises(self, tmp_path):
+        (tmp_path / "history").write_text("not a directory")
+        with pytest.raises(FileExistsError):
+            make_private_dir(tmp_path / "history")
 
 
 # ---------------------------------------------------------------------------

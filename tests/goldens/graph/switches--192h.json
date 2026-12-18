@@ -3,6 +3,15 @@
   "hours": 192.0,
   "accountsEstimated": true,
   "totals": {
+    "2": {
+      "sent": 4554050,
+      "received": 44500,
+      "calls": 4,
+      "prompts": 4,
+      "cacheRead": 4550000,
+      "uncertainCalls": 1,
+      "uncertainSent": 152250
+    },
     "1": {
       "sent": 4101700,
       "received": 49000,
@@ -12,7 +21,7 @@
       "uncertainCalls": 1,
       "uncertainSent": 700200
     },
-    "3": {
+    "?": {
       "sent": 3501200,
       "received": 37000,
       "calls": 2,
@@ -20,15 +29,6 @@
       "cacheRead": 3500000,
       "uncertainCalls": 0,
       "uncertainSent": 0
-    },
-    "2": {
-      "sent": 4554050,
-      "received": 44500,
-      "calls": 4,
-      "prompts": 4,
-      "cacheRead": 4550000,
-      "uncertainCalls": 1,
-      "uncertainSent": 152250
     }
   },
   "prompts": [
@@ -54,9 +54,9 @@
     },
     {
       "ts": "2026-12-07T08:50:00Z",
-      "account": "3",
+      "account": "?",
       "accounts": {
-        "3": {
+        "?": {
           "calls": 2,
           "sent": 3501200,
           "received": 37000

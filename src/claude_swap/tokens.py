@@ -1,24 +1,28 @@
-"""Per-prompt token counts read from Claude Code's local session logs.
+"""Token counts read from Claude Code's local session logs.
 
 Claude Code writes every conversation to a JSON Lines transcript under
 ``<config home>/projects/<project>/<session id>.jsonl``. Subagent
 conversations go to ``<session id>/subagents/*.jsonl`` next to it. Each
 assistant record carries the API ``usage`` block for the request that
-produced it. This module reads those files incrementally and keeps a small
-ledger of what each request cost. The layout and field names described here
-are as read from Claude Code 2.1.331 and 2.1.332 transcripts.
+produced it. This module reads those files incrementally and keeps a
+ledger of what each request cost and who paid for it, for
+:data:`RETENTION_S` after it was sent. The layout and field names described
+here are as read from Claude Code 2.1.287 transcripts, and the
+``session-owner`` records as 2.1.331 and 2.1.332 write them.
 
 Privacy
 -------
-Only numbers, model ids, timestamps, opaque session and message ids, each
-session's account and organisation ids (never an email) and the project
-*folder name* are kept. Prompt text, reply text and tool output are
+Only numbers, model ids, timestamps, opaque session and message ids and the
+project *folder name* are kept. Prompt text, reply text and tool output are
 never stored, returned or logged. A line is parsed only to read those fields.
 
 Transcript paths are not stored either. They contain the home directory, and
 Claude Code's project folder names spell out the full working directory
-(``-Users-<name>-code-app``). The on-disk cache remembers each file under a
-hash of its path instead (see :func:`_file_key`).
+(``-Users-<name>-code-app``). The ledger file remembers each transcript under
+a hash of its path instead (see :func:`_file_key`). Accounts are stored as
+hashes of their identity (:func:`identity_tag`), never as an email, and the
+login a session runs under as hashes of its account and organization ids
+(:func:`_login_hash`), never as the ids.
 
 What the counts mean
 --------------------
@@ -33,123 +37,126 @@ For each API request::
 Requests are grouped under the user prompt that started them, so one prompt
 that ran twenty tool calls shows as one row with twenty calls.
 
+One notion of time
+------------------
+A request's *send time* decides everything: which account paid, how long it is
+kept, and whether ``--hours`` includes it. The transcript only stamps a reply
+with the time it was *written*, which can be many seconds after the request
+left, so the send time is taken from the record that triggered the request:
+the user's prompt or the tool result just before the reply
+(:data:`_MAX_REQUEST_S` says when that guess is not trusted). A ``system``
+record of subtype ``api_error`` announces a retry ``retryInMs`` later; the
+retried request is the one that counts, so its send time moves to then.
+
 Which account paid
 ------------------
-Each *request* (not each prompt) is credited to whichever cswap account was
-active when the request was **sent**. Switches are read from the
-``Switched from account A to B`` lines cswap writes to ``claude-swap.log``.
+Each request is credited to the account that was active when it was sent.
+Account changes are read from the lines cswap writes to ``claude-swap.log``:
+a switch (``Switched from account A to B``), a forced or first activation
+(``Activated account N (...)``), a plain ``Added account N: ...`` or
+``Updated credentials for account N: ...`` (``cswap add`` stored the login
+Claude Code is using and made N the active account), and the slot changes
+that renumber accounts (``Swapped slots``, ``Moved slot``, ``Removed account``,
+``Added account``). An add ``from`` a token or API key (``cswap add-token``)
+or ``by sign-in`` only renumbers, and ``Updated credentials ... by sign-in``
+changes no account (when it rewrites the live login, cswap also logs an
+activation). Claude Code signs in before ``cswap add`` records the login, so
+requests sent in between stay with the account that was active before. Every
+line is kept in the ledger once seen, so log rotation cannot lose it.
 
-The transcript only stamps a reply with the time it was *written*, which can
-be many seconds after the request left. A request in flight keeps the login
-it was sent with, so a request that starts on account A and finishes after a
-switch to B was paid by A. To get that right, a request's send time is taken
-from the record that triggered it: the user's prompt or the tool result just
-before the reply (see :data:`_MAX_REQUEST_S` for when that guess is not
-trusted).
+Slots are numbers that ``swap``, ``move`` and ``remove`` reassign, so the
+ledger credits *identities* (email and organization, hashed), not slots. The
+caller passes today's slot-to-identity roster; the slot changes are replayed
+backwards from it, so a switch logged a month ago resolves to the account that
+held that slot at the time. A removed slot is resolved through the ``Added
+account`` line that later put an account back; when none follows, its tokens
+stay under a tag of the removed email.
 
 Because crediting is per request, one prompt can be split between two
-accounts when a switch lands while it is being answered. Its requests before
-the switch go to the old account, the rest to the new one, and the prompt
-lists both (:attr:`Prompt.accounts`).
-
-Two sessions running side by side on the default login share that login, so
-they are credited the same way: by time, each request on its own.
+accounts when a switch lands while it is being answered. Its accounts
+(:attr:`Prompt.accounts`) come in the order they first served it by send
+time, as do a prompt's models (:attr:`Prompt.models`), whatever order the
+transcripts were read in.
 
 Sessions on their own login (``cswap run``)
 -------------------------------------------
 ``cswap run N`` starts Claude Code in a profile of its own, signed in to
 account N whatever the default login is, and with ``run.shareHistory`` (on
 by default) it writes its transcripts into the same ``projects/`` folder.
-Crediting such a session by the switch log would put its requests on
-whichever account the *default* login was on at the time.
+Crediting such a session by the log would put its requests on whichever
+account the *default* login had at the time.
 
-Each transcript carries ``session-owner`` records naming the
-``accountUuid`` and ``organizationUuid`` it runs under. The owner is set when
-the session starts and is not updated after a switch (in 289 local
-transcripts it never changed within one), so it cannot be used per request.
-It does tell the two kinds of session apart. A session whose owner is a
-stored cswap account other than the one active (by the switch log, or the
-current account when nothing is logged) both when its transcript begins and
-when its first request is sent did not start on the default login: it is
-credited to its owner, every request of it. Both times are checked because
-each alone misleads: a resumed or forked transcript begins with records
-copied from an older session, and a default-login session can be opened
-just before a switch and send its first request after it. Those requests involve no
-switch, so they are never *uncertain*.
+Transcripts of Claude Code 2.1.331 and 2.1.332 carry ``session-owner``
+records naming the ``accountUuid`` and ``organizationUuid`` the session runs
+under; a session without one is credited by time. The owner is set when the
+session starts and is not updated after a switch (in 289 local transcripts
+it never changed within one), so it cannot be used per request. It does tell
+the two kinds of session apart. A session's owner is the record in effect at
+its start (below): the latest one its main transcript holds before that
+request, else the first one after it. So a record copied ahead of a resumed
+session's own would not name it, and a later record would move no request of
+the session. A subagent transcript's record names the session only while its
+main transcript holds none. The caller passes the stored logins with the
+roster (:attr:`Roster.logins`), and an owner names the identity of the
+stored login it matches. A session whose owner's identity was active neither
+when its transcript begins nor when it starts is credited to that identity,
+every request of it, and none of them is *uncertain*. Both times are checked
+because each alone misleads: a resumed or forked transcript begins with
+records copied from an older session, and a default-login session can be
+opened just before a switch and send its first request after it. Identities
+are compared, not slot numbers, so a renumbering changes nothing. Strictly
+this finds a session whose owner differs from the account cswap had active,
+which in practice is a ``cswap run`` one; for a default-login session after
+a ``/login`` cswap did not see, the owner is still the better guess. An
+owner no stored login matches is credited by time. Where the roster cannot
+name the owner's identity (its account was removed since, or the roster
+holds the live slot alone), the session keeps what the last refresh decided
+for that owner: credited to it, so its requests show as ``?`` once that
+account is removed, or by time. A session whose owner changed since, because
+a record was read or its start moved, is decided again by the next roster
+that names the new owner, and goes by time until then.
 
-Strictly this finds "the owner differs from the account cswap had active",
-which is a ``cswap run`` session in practice. It is also a default-login
-session that started after a ``/login`` cswap did not see, or after a switch
-that has rotated out of the log; for those, the owner is still the better
-guess for the requests near the start.
-
-Everything else is credited by time as before:
-
-* a session whose owner cswap does not know (an account never added, a
-  stored account without an account id, or a login from before Claude Code
-  wrote account ids);
-* a session whose start the switch log describes in older slot numbers: a
-  ``move``, ``swap`` or ``remove`` was logged after the switch that says
-  which account was active then. The switch log speaks in the slot numbers
-  of its day and the stored accounts in today's, so the two cannot be
-  compared across a renumbering (see "Known limitation: slot numbers
-  change").
-
-Edge case: a ``cswap run`` session for the account that was then the default
-login cannot be told apart, but ``cswap run`` launches plain ``claude`` on the
-default login in that case anyway.
+A session starts at its first request that no other session's transcript
+also holds: a resumed or forked session copies earlier records with their
+message ids and send times, so its copies never start it, whichever file is
+read first. A session whose every request another also holds starts at its
+first request. A request several sessions hold counts as sent in each of
+them that had started by its send time, or in each of them when none had
+(a fork whose original went on sending), and goes to their owner's
+identity when all of those sessions are credited to the same one, else by
+time. A session that holds nothing but copies reads the same whether it is
+a resume that sent nothing or an original that stopped and was resumed;
+taken as the latter, it decides its copies alone when the sessions holding
+them besides it started later.
 
 Known limitation: when a running Claude Code adopts a switch
 -------------------------------------------------------------
 Crediting by send time assumes a running Claude Code uses the new login from
-its first request after cswap writes it. Nothing in the transcripts records
-which login a request used, so this cannot be checked from the logs. What is
-known:
-
-* cswap's README says that on Linux and Windows Claude Code re-reads the
-  credentials file when it changes ("takes effect on your next message"),
-  and that on macOS it caches the Keychain login for about 30 seconds.
-* Claude Code 2.1.332 does compare ``.credentials.json``'s modification time
-  with the last one it saw, and drops its cached login when it changed.
-  This supports the README for file-based logins. How often that check
-  runs was not traced.
-* It does not always hold. Measured on one machine during a fast
-  auto-switch rotation (reported on issue #612), a running VS Code extension
-  kept the login it started with for hours: requests were credited to an
-  account whose own usage reading showed no open window. Where the server's
-  usage percentage and these figures disagree, the server is right about who
-  paid.
-* The ``session-owner`` records in transcripts carry an account id, but it is
-  not per request: Claude Code sets it once and keeps it (in 26 local
-  transcripts that ran across a switch it never changed). It is therefore
-  not used per request, only to recognise a session that ran on its own
-  login (see "Sessions on their own login" above).
-
-If Claude Code kept the old login for a while (the macOS Keychain cache, or
-a version that only re-reads on restart), requests in that gap are credited
-to the new account although the old one paid. The report does not hide
-this: every request sent within :data:`UNCERTAIN_AFTER_SWITCH_S` after a
-switch is counted as *uncertain* in :meth:`Ledger.totals`, so the size of
-the assumption is visible. A gap longer than that window, such as a session
-that ignored the switch until restarted, would go unnoticed.
-
-To test it by hand: start a long task, ``cswap switch`` part-way through, and
-watch both accounts' usage (``cswap list``). The account whose usage rises
-in the next minute is the one paying.
-
-Known limitation: slot numbers change
--------------------------------------
-Switches are logged with slot numbers, and a request is credited to the slot
-number active when it was sent. ``cswap move``, ``cswap swap`` and
-``cswap remove`` renumber slots later, so a request sent before one of them
-is shown under whichever account holds that number today. Moving or swapping
-the active account logs no switch, so its requests stay under its old number
-until the next switch. Crediting by account identity instead, replaying the
-logged renumberings, is planned as a follow-up (see issue #612).
+its first request after cswap writes it. The transcripts do not record which
+login a request used, so this cannot be checked from the logs. Claude Code
+2.1.332 does compare ``.credentials.json``'s modification time with the last
+one it saw, and drops its cached login when it changed; how often that check
+runs was not traced. cswap's README says that on Linux and Windows Claude Code
+re-reads the credentials file when it changes, and that on macOS it caches the
+Keychain login for about 30 seconds. Requests sent within
+:data:`UNCERTAIN_AFTER_SWITCH_S` after a switch are reported as *uncertain*.
+Measured on one machine during an auto-switch rotation that changed accounts
+every few minutes (reported on issue #612), an account whose fresh usage
+reading showed no open 5-hour window was credited 89 requests from the last
+five hours, so a running session (most of them from the VS Code extension) can
+keep an old login far longer than that band. Where the server's usage readings
+(``cswap list``) and these counts disagree, the server is right about who
+paid. To test it by hand: start a long task, ``cswap switch`` part-way
+through, and watch both accounts' usage (``cswap list``). The account whose
+usage rises in the next minute is the one paying.
 
 Not visible here: usage that never passed through this computer (claude.ai,
-another machine on the same account), and Claude Code processes that run with
-their own ``CLAUDE_CONFIG_DIR``.
+another machine on the same account), Claude Code processes whose
+``projects/`` is not the one read here (a ``cswap run`` session with
+``run.shareHistory`` off among them), requests Claude Code writes no usage
+block for (compaction, title generation and away summaries may be among
+them), transcripts Claude Code deleted before the first scan, and a login
+changed outside cswap until ``cswap add`` records it.
 
 Duplicate records
 -----------------
@@ -158,18 +165,58 @@ One API response can appear more than once:
 * inside one file, Claude Code writes one record per content block (text,
   tool call, ...), and each repeats the response's message id and usage;
 * across files, a resumed or forked session, or a resumed subagent, starts a
-  new transcript that copies earlier records, message ids included.
+  new transcript that copies earlier records, message ids included;
+* when Claude Code 2.1.287 or 2.1.346 continues a compacted session in a new
+  transcript, the summary there is followed by a copy of a reply from before
+  the compaction, with that reply's time and message id and all four usage
+  counts 0.
 
 Every response is therefore counted once per *ledger*, by message id, however
 many files it appears in. On a sample of 330 real transcripts, counting once
-per file instead overstated "sent" by about 2%.
+per file instead overstated "sent" by about 2%. A repeat keeps the earliest
+send time, the largest output and the input sizes (input, cache read and
+cache write as one) of the copy that sent the most, the one read first on a
+tie. No two other copies of a reply in transcripts of 2.1.287 and 2.1.346
+differ in their input sizes, so the result does not depend on the order files
+are read.
 
-Cost
-----
-Each file's read offset is remembered, so a refresh reads only lines
-appended since the last one. The ledger is cached on disk between runs and
-keeps :data:`RETENTION_S` of history. Refreshes are throttled to one per
-:data:`REFRESH_MIN_S`.
+A reply whose four usage counts are all 0 made no request; in those
+transcripts the copies above are the only such replies. It is skipped where
+it is read: it is not counted, does not merge with its reply, and is no
+request of the session it sits in, so it neither starts that session nor
+places its owner records ("Sessions on their own login"). Nor is its time
+taken for when its transcript begins or when the next request was triggered
+("One notion of time"): it is that of a reply that may be older than the
+transcript. A record Claude Code made up locally (:data:`_SYNTHETIC_MODEL`)
+is no reply: it is no request whatever its counts, and its time is taken as
+any other record's.
+
+Older history
+-------------
+Requests are kept for :data:`RETENTION_S` after they were sent, and a
+transcript last written longer ago is not read: ``historyFrom``, the
+earliest time the ledger accounts for, is that line. Older requests are
+dropped at the end of every scan. A session keeps the start its dropped
+requests gave it, and every account event is kept.
+
+The account changes the ledger holds exist nowhere else once the log has
+rotated, so the ledger is kept in the backup root's ``history/``
+(:data:`CACHE_FILENAME`), never in ``cache/``, which a migration of the
+backup root may wipe. Each ``projects/`` folder read has a ledger of its own
+(:func:`_ledger_names`), so the transcripts of another
+``CLAUDE_CONFIG_DIR`` keep a history apart. Without a ledger file, the
+first refreshes build it from the transcripts. The ledger ``cswap tokens``
+of releases 1.6.0 and 1.7.0 keeps in ``cache/tokens_ledger.json`` is neither
+read nor written. A ledger file this build cannot read is renamed aside
+(``.unusable-<mtime>``) rather than written over, and one a later build wrote
+is left alone.
+
+Reading
+-------
+Each file's read offset is remembered, so a refresh reads only the lines
+written since the last one. Refreshes are throttled to one per
+:data:`REFRESH_MIN_S` across processes, and a refresh that finds another
+process scanning returns at once.
 """
 
 from __future__ import annotations
@@ -178,39 +225,45 @@ import bisect
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import threading
 import time
 from collections import defaultdict
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import NamedTuple
 
-from claude_swap.paths import get_claude_config_home
+from claude_swap.fsutil import atomic_write_bytes, make_private_dir
+from claude_swap.locking import FileLock
+from claude_swap.paths import (
+    get_claude_config_home,
+    get_default_claude_config_home,
+    get_history_dir,
+)
 
 _logger = logging.getLogger("claude-swap")
 
-# The on-disk ledger, inside cswap's own cache directory.
-CACHE_FILENAME = "tokens_ledger.json"
-# Bump when the cached layout changes. A cache with another version is
-# ignored and rebuilt from the transcripts.
-#   1 - first release
-#   2 - requests gained ``sent_ts`` and ``msg_id`` (per-request crediting and
-#       dedupe across files); per-file "ids" replaced by per-file "prev";
-#       files keyed by a hash of their path instead of the path
-#   3 - "sessions": each session's owner login and start, for telling
-#       ``cswap run`` sessions apart (rescan to fill it in)
-#   4 - sessions gained the time their transcript begins
-CACHE_VERSION = 4
+# The ledger of the default profile's transcripts and its lock, in the backup
+# root's history/ (paths.get_history_dir). Another projects/ folder has a
+# ledger of its own (_ledger_names).
+CACHE_FILENAME = "tokens.json"
+LOCK_FILENAME = ".tokens.lock"
+# The layout _save_cache writes; bump it when that changes. A file of another
+# version is not read (_load_cache).
+CACHE_VERSION = 1
 
-# How much history to keep: eight days covers a full weekly window plus a day
-# of slack for a window that reset late.
+# How long requests are kept, and how recently a transcript must have been
+# written to be read: a full weekly window plus a day of slack for a window
+# that reset late.
 RETENTION_S = 8 * 86400
 
-# Minimum seconds between two transcript scans. The watch screen redraws
-# often. Without this it would walk the projects tree on every frame.
+# Minimum seconds between two transcript scans, across processes (the last
+# scan's start is in the ledger file). The watch screen redraws often, and a
+# shell may run several cswap commands in a row.
 REFRESH_MIN_S = 15.0
 
 # The longest gap between a request's trigger and its reply that is trusted
@@ -222,12 +275,12 @@ _MAX_REQUEST_S = 15 * 60
 
 # Requests sent within this many seconds after a switch are reported as
 # *uncertain*: their account rests on Claude Code having adopted the new
-# login at once (see "Known limitation" above). It covers the ~30 s macOS
-# Keychain cache with room to spare, and a request or two on Linux/Windows.
+# login at once (see "Known limitation" above).
 UNCERTAIN_AFTER_SWITCH_S = 60.0
 
 # The model id Claude Code writes on records it made up locally (for example
-# an interruption notice). These made no API request, so they are skipped.
+# an interruption notice). These made no API request, so none is counted for
+# them; their time counts as any other record's.
 _SYNTHETIC_MODEL = "<synthetic>"
 
 # The ``usage`` fields read from a reply, in the order _Request stores them:
@@ -240,40 +293,44 @@ _USAGE_FIELDS = (
 )
 
 # How many rotated copies of claude-swap.log logging_config keeps
-# (RotatingFileHandler backupCount). Older switches than these are gone.
+# (RotatingFileHandler backupCount).
 _LOG_BACKUPS = 3
 
-# A switch line in claude-swap.log, e.g.
-#   2026-11-24 09:15:02,123 - INFO - Switched from account 1 to 2
-# Groups: timestamp to the second, milliseconds, from-slot, to-slot.
-# switcher.py writes it once the new login is on disk, so it can trail the
-# real switch by a few milliseconds. Nothing here is that precise.
-_SWITCH_LINE = re.compile(
-    r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d),(\d+) - \w+ - "
-    r"Switched from account (\d+) to (\d+)"
+# A log line's prefix as logging_config stamps it: local time, no zone.
+_STAMP = r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d,\d+) - \w+ - "
+# The account events switcher.py logs, as (kind, regex). Group 1 is always
+# the stamp; the others are named per kind in ``_parse_event``.
+_EVENT_LINES = (
+    ("switch", re.compile(_STAMP + r"Switched from account (\S+) to (\d+)\s*$")),
+    ("activate", re.compile(_STAMP + r"Activated account (\d+) \(")),
+    ("update", re.compile(_STAMP + r"Updated credentials for account (\d+): ")),
+    ("swap", re.compile(_STAMP + r"Swapped slots: (\d+) \(.*\) <-> (\d+) \(")),
+    ("move", re.compile(_STAMP + r"Moved slot: (\d+) \(.*\) -> (\d+)\s*$")),
+    ("remove", re.compile(_STAMP + r"Removed account (\d+): (\S+)\s*$")),
+    ("addlive", re.compile(_STAMP + r"Added account (\d+): (\S+)(?: \(org: ([^)]*)\))?")),
+    (
+        "add",
+        re.compile(
+            _STAMP + r"Added account (\d+)(?: from [^:]*| by sign-in): (\S+)"
+            r"(?: \(org: ([^)]*)\))?"
+        ),
+    ),
 )
-
-
-# A line that renumbers slots, logged by ``cswap move``, ``swap`` and
-# ``remove``. Only its time is used: it decides whether the slot the switch
-# log names for a session's start can be compared with today's slot numbers
-# (see Ledger._in_todays_slot_numbers).
-_RENUMBER_LINE = re.compile(
-    r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d),(\d+) - \w+ - "
-    r"(?:Moved slot: |Swapped slots: |Removed account )"
-)
+# Byte prefilter for the lines above: every one carries one of these words.
+_EVENT_WORDS = (b"Switched from", b"Activated account", b"Updated credentials",
+                b"Swapped slots", b"Moved slot", b"Removed account", b"Added account")
 
 
 class _Request(NamedTuple):
     """One API request as kept in the ledger.
 
     Stored on disk as a plain JSON list in this field order, so the order is
-    part of the cache format: change it only together with
+    part of the ledger file's layout: change it only together with
     :data:`CACHE_VERSION`.
     """
 
     ts: float                # when the reply was written (Unix time)
-    sent_ts: float           # best guess of when the request was sent (decides the account)
+    sent_ts: float           # when the request was sent (decides everything else)
     session: str             # Claude Code session id
     prompt_key: str | None   # the Prompt this request belongs to, if known
     model: str | None        # model id, e.g. "claude-opus-5-5"
@@ -289,6 +346,59 @@ class _Request(NamedTuple):
         return self.input_tokens + self.cache_read + self.cache_write
 
 
+class _Event(NamedTuple):
+    """One account change read from claude-swap.log.
+
+    ``stamp`` is the line's own text ("2026-11-24 09:15:02,123"), the key a
+    line is recognised by on every scan; ``ts`` is the epoch it was given the
+    first time it was read, so a later read under another time zone cannot
+    turn one line into two events. Per ``kind``:
+
+    * ``switch``: from slot ``a`` to slot ``b`` (``a`` None for an activation);
+    * ``update``: slot ``b``'s stored login was taken from the one Claude Code
+      is using, which makes ``b`` the active slot;
+    * ``swap``: slots ``a`` and ``b`` traded accounts; ``move``: the account in
+      slot ``a`` moved to slot ``b``;
+    * ``remove``: slot ``a``, with ``tag`` the removed email's tag;
+    * ``addlive``: a plain add into slot ``a``, which also makes it the active
+      slot; ``add``: one from a token or API key, or by sign-in, which does
+      not. For both, ``b`` is the added identity's tag when the line carried
+      its organization, and ``tag`` the email's tag.
+    """
+
+    stamp: str
+    kind: str
+    a: str | None
+    b: str | None
+    tag: str | None
+    ts: float
+
+
+@dataclass(frozen=True)
+class Roster:
+    """Today's slots, for crediting: ``slots`` maps a slot number to its
+    identity key (``subscription.identity_key``), ``active`` is the live
+    slot, and ``logins`` maps each stored login's ``(accountUuid,
+    organizationUuid)``, ``""`` for no organization, to its slot (module
+    docstring, "Sessions on their own login"). Built by
+    ``ClaudeAccountSwitcher.token_roster``."""
+
+    slots: dict[str, str]
+    active: str | None = None
+    logins: dict[tuple[str, str], str] = field(default_factory=dict)
+
+    def tags(self) -> dict[str, str]:
+        """Slot -> identity tag."""
+        return {slot: tag_for_key(key) for slot, key in self.slots.items()}
+
+    def slot_of(self) -> dict[str, str]:
+        """Identity tag -> slot (the lowest slot when two hold one identity)."""
+        out: dict[str, str] = {}
+        for slot, tag in sorted(self.tags().items(), key=lambda item: int(item[0])):
+            out.setdefault(tag, slot)
+        return out
+
+
 @dataclass
 class Prompt:
     """One user prompt and the totals of every request it led to."""
@@ -297,18 +407,20 @@ class Prompt:
     session: str
     ts: float                # when the user sent it
     project: str             # project folder name only (basename of the cwd)
-    # The account that served the prompt's first request. Usually the only
-    # one; see ``accounts`` for a prompt that a switch split.
+    # The account that served the prompt's first request, by send time.
+    # Usually the only one; see ``accounts`` for a prompt that a switch split.
     account: str | None = None
     calls: int = 0           # API requests made while answering it
     sent: int = 0            # sum of each request's ``sent``
     received: int = 0        # sum of output tokens
     cache_read: int = 0      # sum of cache-read tokens (part of ``sent``)
     peak_context: int = 0    # largest single request's ``sent``
-    models: dict[str, int] = field(default_factory=dict)  # model id -> calls
+    # Model id -> calls, in the order the models first served it by send time.
+    models: dict[str, int] = field(default_factory=dict)
     # Account -> {"calls", "sent", "received"} for every account that served
-    # at least one of this prompt's requests, in the order they first did.
-    # More than one entry means a switch landed while it was being answered.
+    # at least one of this prompt's requests, in the order they first did by
+    # send time. More than one entry means a switch landed while it was being
+    # answered.
     accounts: dict[str, dict[str, int]] = field(default_factory=dict)
 
     @property
@@ -317,12 +429,66 @@ class Prompt:
         return len(self.accounts) > 1
 
 
+def tag_for_key(identity_key: str) -> str:
+    """The ledger's name for an account: a hash of its identity key."""
+    return hashlib.sha256(("cswap-identity\n" + identity_key).encode("utf-8")).hexdigest()[:16]
+
+
+def identity_tag(email: str, org_uuid: str | None) -> str:
+    """The tag of an (email, organization) pair, as ``subscription.identity_key``
+    spells the key (asserted equal in the tests, since this module imports no
+    network code)."""
+    return tag_for_key(f"{email}\n{org_uuid or ''}")
+
+
+def _email_tag(email: str) -> str:
+    """The tag of a removed account known only by its email."""
+    return hashlib.sha256(("cswap-email\n" + email.strip().lower()).encode("utf-8")).hexdigest()[:16]
+
+
+def _login_hash(account: str, org: str = "") -> str:
+    """The ledger's name for a login's account id, or for its account and
+    organization ids together: a hash, never the ids."""
+    text = f"cswap-login\n{account}\n{org}"
+    return hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()[:16]
+
+
+class _Logins:
+    """The stored logins of a :class:`Roster` by hash, for finding the slot
+    a session's owner names (module docstring, "Sessions on their own
+    login")."""
+
+    def __init__(self, logins: dict[tuple[str, str], str]):
+        self._exact: dict[str, str] = {}  # account and organization -> slot
+        self._plain: dict[str, str] = {}  # account stored without an organization -> slot
+        self._sole: dict[str, str | None] = {}  # account -> slot, None when it names two
+        for (account, org), slot in logins.items():
+            if not isinstance(account, str) or not account or not isinstance(org, str):
+                continue
+            hashed = _login_hash(account)
+            if org:
+                self._exact[_login_hash(account, org)] = slot
+            else:
+                self._plain[hashed] = slot
+            self._sole[hashed] = slot if hashed not in self._sole else None
+
+    def slot(self, account: str | None, login: str | None) -> str | None:
+        """The slot of the stored login an owner names: by account and
+        organization when the owner has one, where a login stored without an
+        organization matches any, else by account when that names one slot."""
+        if account is None:
+            return None
+        if login is not None:
+            return self._exact.get(login) or self._plain.get(account)
+        return self._sole.get(account)
+
+
 def _parse_iso_timestamp(value) -> float | None:
     """Turn a transcript timestamp ("2026-11-24T14:15:02.123Z") into Unix time.
 
-    None when the platform cannot convert it, or when it is before 1970 or
-    past the last second a datetime spells (:func:`_is_time`), so the record
-    is skipped as one without a timestamp is.
+    None when it is no time the stored ledger can hold (:func:`_is_time`),
+    one before 1970 among them, so the record is skipped as one without a
+    timestamp is.
     """
     if not isinstance(value, str):
         return None
@@ -405,83 +571,365 @@ def _token_count(value: object) -> int | None:
     return None
 
 
+def _zero_usage_reply(record: dict) -> bool:
+    """Whether a record is a reply whose four usage counts are all 0, which
+    made no request (module docstring, "Duplicate records"). A record
+    Claude Code made up locally (:data:`_SYNTHETIC_MODEL`) is no reply."""
+    message = _dict_or_empty(record.get("message"))
+    usage = message.get("usage")
+    return (
+        isinstance(usage, dict)
+        and message.get("model") != _SYNTHETIC_MODEL
+        and all(_token_count(usage.get(name)) == 0 for name in _USAGE_FIELDS)
+    )
+
+
+# What a stored ledger's entries may hold (Ledger._load_cache). The checks are
+# exact type tests, so a bool is not a count, and they run once per row.
+_EVENT_KINDS = frozenset({"switch", "update", "swap", "move", "remove", "addlive", "add"})
 _NUMBER_TYPES = (int, float)
+_TEXT_OR_NONE = (str, type(None))
 # The last second a datetime spells, 9999-12-31 23:59:59 UTC.
 _MAX_TIME = 253402300799.0
 
 
+def _is_count_type(value: object) -> bool:
+    return type(value) is int and 0 <= value <= _MAX_COUNT
+
+
 def _is_time(value: object) -> bool:
-    """Whether a value is a Unix time from 1970 up to :data:`_MAX_TIME`."""
+    """Whether a stored value is a Unix time a datetime can spell (no NaN)."""
     return type(value) in _NUMBER_TYPES and 0 <= value <= _MAX_TIME
 
 
-def _transcript_order(path: Path) -> tuple[int, float, str]:
-    """Sort key: main transcripts before subagent transcripts, oldest first.
+def _valid_request(row: object) -> bool:
+    """Whether a stored request row has the fields of :class:`_Request`.
 
-    A subagent's requests are charged to the parent session's latest prompt
-    (see :meth:`Ledger._record_request`). That prompt is read from the main
-    transcript, so on a fresh scan the main file must be read first.
-    Directory listing order alone gives no such promise.
+    The checks of :func:`_is_time` and :func:`_is_count_type`, written out:
+    a ledger holds hundreds of thousands of rows, and the calls cost more
+    than the checks."""
+    if type(row) is not list or len(row) != 10:
+        return False
+    ts, sent_ts, session, prompt_key, model, msg_id, inp, read, write, out = row
+    return (
+        type(ts) in _NUMBER_TYPES
+        and type(sent_ts) in _NUMBER_TYPES
+        and 0 <= ts <= _MAX_TIME
+        and 0 <= sent_ts <= _MAX_TIME
+        and type(session) is str
+        and type(prompt_key) in _TEXT_OR_NONE
+        and type(model) in _TEXT_OR_NONE
+        and type(msg_id) in _TEXT_OR_NONE
+        and type(inp) is int
+        and type(read) is int
+        and type(write) is int
+        and type(out) is int
+        and 0 <= inp <= _MAX_COUNT
+        and 0 <= read <= _MAX_COUNT
+        and 0 <= write <= _MAX_COUNT
+        and 0 <= out <= _MAX_COUNT
+    )
 
-    Oldest first (by last change) so that a resumed or forked session's file,
-    which copies an older session's records, is normally read after that
-    session's own: the copies are then recognised by message id and neither
-    counted again nor taken as the new session's start. An original still
-    being written after its fork is read after it, which only matters on a
-    cold scan.
+
+def _valid_event(row: object) -> bool:
+    """Whether a stored account event has the fields of :class:`_Event`."""
+    return (
+        type(row) is list
+        and len(row) == 6
+        and type(row[0]) is str
+        and type(row[1]) is str
+        and row[1] in _EVENT_KINDS
+        and all(type(value) in _TEXT_OR_NONE for value in row[2:5])
+        and _is_time(row[5])
+    )
+
+
+def _valid_owner(owner: object) -> bool:
+    """Whether a stored owner is None or ``[account hash, login hash]``."""
+    return owner is None or (
+        type(owner) is list
+        and len(owner) == 2
+        and type(owner[0]) is str
+        and type(owner[1]) in _TEXT_OR_NONE
+    )
+
+
+def _valid_file(info: object) -> bool:
+    """Whether a stored file entry can be read on from (``ino`` is only compared)."""
+    return (
+        type(info) is dict
+        and _is_count_type(info.get("off"))
+        and type(info.get("n", 0)) is int
+        and type(info.get("last")) in _TEXT_OR_NONE
+        and (info.get("prev") is None or _is_time(info["prev"]))
+        and type(info.get("s")) is str
+        and (info.get("first") is None or _is_time(info["first"]))
+        and _valid_owner(info.get("owner"))
+    )
+
+
+# A stored session's fields (Ledger._sessions).
+_OWNER_ACCOUNT, _OWNER_LOGIN, _PIN, _BEGINS, _FIRST, _OWN, _OWNERS = range(7)
+
+
+def _valid_session(meta: object) -> bool:
+    """Whether a stored session is ``[account hash, login hash, pin, begins,
+    first request, first own request dropped, owner records]``."""
+    return (
+        type(meta) is list
+        and len(meta) == 7
+        and all(type(value) in _TEXT_OR_NONE for value in meta[:3])
+        and _is_time(meta[_BEGINS])
+        and _is_time(meta[_FIRST])
+        and (meta[_OWN] is None or _is_time(meta[_OWN]))
+        and type(meta[_OWNERS]) is list
+        and all(_valid_owner_record(record) for record in meta[_OWNERS])
+    )
+
+
+def _valid_owner_record(record: object) -> bool:
+    """Whether a stored owner record is ``[send time or None, account hash,
+    login hash]``."""
+    return (
+        type(record) is list
+        and len(record) == 3
+        and (record[0] is None or _is_time(record[0]))
+        and type(record[1]) is str
+        and type(record[2]) in _TEXT_OR_NONE
+    )
+
+
+def _owner_at(records: list[list], start: float) -> tuple[str | None, str | None]:
+    """The owner record in effect at a session's ``start`` (module docstring,
+    "Sessions on their own login"), as ``(account hash, login hash)``.
+
+    ``records`` are ``[placed, account hash, login hash]`` in the order read,
+    ``placed`` being the send time of the first request read after the
+    record in its transcript (None while none is). Of the records placed at
+    or before ``start`` the latest counts, else the first one after it.
     """
-    try:
-        mtime = path.stat().st_mtime
-    except OSError:
-        mtime = 0.0  # gone; the scan skips it
-    return (1 if path.parent.name == "subagents" else 0, mtime, str(path))
+    in_effect: tuple[float, int] | None = None
+    after: tuple[float, int] | None = None
+    for i, (placed, _account, _login) in enumerate(records):
+        if placed is not None and placed <= start:
+            if in_effect is None or placed >= in_effect[0]:
+                in_effect = (placed, i)
+        else:
+            key = math.inf if placed is None else placed
+            if after is None or key < after[0]:
+                after = (key, i)
+    chosen = in_effect or after
+    if chosen is None:
+        return None, None
+    _placed, account, login = records[chosen[1]]
+    return account, login
 
 
-def _session_of(path: Path) -> str:
-    """Session id of a transcript.
+def _valid_holders(holders: object) -> bool:
+    """Whether a stored copy entry lists the other sessions holding a request."""
+    return type(holders) is list and bool(holders) and all(type(s) is str for s in holders)
 
-    Main transcript: ``<session>.jsonl``. Subagent: ``<session>/subagents/x.jsonl``.
-    """
-    return path.parent.parent.name if path.parent.name == "subagents" else path.stem
+
+def _valid_prompt(meta: object) -> bool:
+    """Whether a stored prompt is ``[time, session, project]``."""
+    return (
+        type(meta) is list
+        and len(meta) == 3
+        and _is_time(meta[0])
+        and type(meta[1]) is str
+        and type(meta[2]) is str
+    )
 
 
 def _file_key(path: Path) -> str:
-    """The cache's name for a transcript: a hash of its path, never the path.
+    """The ledger's name for a transcript: a hash of its path, never the path.
 
     The path holds the user name twice (the home directory, and the project
-    folder Claude Code names after the full working directory), and the cache
-    should not. Only "have I read this file before, and how far" is needed,
-    so a stable digest does the job. 16 hex digits (64 bits) cannot collide
-    across the few thousand transcripts a machine keeps.
+    folder Claude Code names after the full working directory), and the
+    ledger file should not. Only "have I read this file before, and how
+    far" is needed, so a stable digest does the job. 16 hex digits (64 bits)
+    cannot collide across the few thousand transcripts a machine keeps.
     """
     return hashlib.sha256(str(path).encode("utf-8", "surrogateescape")).hexdigest()[:16]
+
+
+def _ledger_names(projects_dir: Path) -> tuple[str, str]:
+    """The ledger and lock file names for the transcripts under
+    ``projects_dir``, a real path: :data:`CACHE_FILENAME` and
+    :data:`LOCK_FILENAME` for the default profile's folder, else the same
+    with a hash of the folder (as :func:`_file_key` names a transcript), so a
+    refresh under another ``CLAUDE_CONFIG_DIR`` neither forgets this folder's
+    files nor prunes past a request it has not read yet."""
+    if projects_dir == Path(os.path.realpath(get_default_claude_config_home() / "projects")):
+        return CACHE_FILENAME, LOCK_FILENAME
+    stem = CACHE_FILENAME.removesuffix(".json") + "." + _file_key(projects_dir)
+    return f"{stem}.json", f".{stem}.lock"
+
+
+def _parse_event(line: str) -> _Event | None:
+    """The account event on one log line, with ``ts`` from its stamp, or None."""
+    for kind, pattern in _EVENT_LINES:
+        match = pattern.match(line)
+        if not match:
+            continue
+        stamp = match.group(1)
+        try:
+            when = datetime.strptime(stamp[:19], "%Y-%m-%d %H:%M:%S")
+            ts = when.timestamp() + int(stamp[20:]) / 1000
+        except ValueError:
+            return None
+        if kind == "switch":
+            frm = match.group(2)
+            return _Event(stamp, "switch", None if frm == "None" else frm, match.group(3), None, ts)
+        if kind == "activate":
+            return _Event(stamp, "switch", None, match.group(2), None, ts)
+        if kind == "update":
+            return _Event(stamp, "update", None, match.group(2), None, ts)
+        if kind in ("swap", "move"):
+            return _Event(stamp, kind, match.group(2), match.group(3), None, ts)
+        if kind == "remove":
+            return _Event(stamp, "remove", match.group(2), None, _email_tag(match.group(3)), ts)
+        email, org = match.group(3), match.group(4)
+        tag = None
+        if org is not None:
+            tag = identity_tag(email, "" if org == "personal" else org)
+        return _Event(stamp, kind, match.group(2), tag, _email_tag(email), ts)
+    return None
+
+
+class _Timeline:
+    """Which identity was active when, from the replayed events (module
+    docstring, "Which account paid")."""
+
+    def __init__(self, switches: list[tuple[float, str]], before: str, band: list[float]):
+        self._ts = [ts for ts, _tag in switches]
+        self._tags = [tag for _ts, tag in switches]
+        self._before = before
+        self._band = band  # times of the switches that moved Claude Code's login
+
+    def at(self, ts: float) -> str:
+        """The identity tag active at ``ts``; a switch at exactly ``ts`` counts."""
+        i = bisect.bisect_right(self._ts, ts)
+        return self._tags[i - 1] if i else self._before
+
+    def just_after_switch(self, ts: float) -> bool:
+        """Was ``ts`` within :data:`UNCERTAIN_AFTER_SWITCH_S` after a switch?
+
+        A plain add or update records the login Claude Code already uses, so
+        it opens no such band.
+        """
+        i = bisect.bisect_right(self._band, ts)
+        return i > 0 and ts - self._band[i - 1] < UNCERTAIN_AFTER_SWITCH_S
+
+
+def _build_timeline(events: Sequence[_Event], roster: Roster) -> _Timeline:
+    """Replay the slot changes backwards from today's roster (module docstring)."""
+    today = roster.tags()
+    owners = dict(today)
+    later_adds: dict[str, str] = {}  # email tag -> identity tag of the nearest later add
+    switches: list[tuple[float, str]] = []
+    band: list[float] = []
+    before: str | None = None
+    saw_switch = False
+    for ev in sorted(events, key=lambda e: e.ts, reverse=True):
+        if ev.kind == "switch":
+            saw_switch = True
+            switches.append((ev.ts, owners.get(ev.b, "?") if ev.b else "?"))
+            band.append(ev.ts)
+            before = owners.get(ev.a) if ev.a else None
+        elif ev.kind == "update":
+            # Claude Code was already signed in to slot b's account, so b is
+            # also the best guess for the time before the line.
+            saw_switch = True
+            before = owners.get(ev.b) if ev.b else None
+            switches.append((ev.ts, before or "?"))
+        elif ev.kind == "swap":
+            oa, ob = owners.pop(ev.a, None), owners.pop(ev.b, None)
+            if ob is not None:
+                owners[ev.a] = ob
+            if oa is not None:
+                owners[ev.b] = oa
+        elif ev.kind == "move":
+            moved = owners.pop(ev.b, None)
+            if moved is not None:
+                owners[ev.a] = moved
+        elif ev.kind == "remove":
+            owners[ev.a] = later_adds.get(ev.tag or "", "removed:" + (ev.tag or ""))
+        elif ev.kind in ("add", "addlive"):
+            if ev.kind == "addlive":
+                # As for an update: the account cswap stored is the live one.
+                saw_switch = True
+                before = ev.b or owners.get(ev.a)
+                switches.append((ev.ts, before or "?"))
+            if ev.b and ev.tag:
+                later_adds[ev.tag] = ev.b
+            owners.pop(ev.a, None)
+    switches.reverse()
+    band.reverse()
+    if not saw_switch:
+        # No account change is logged, so the account live today was live
+        # throughout; renumbering lines move slot numbers, not the login.
+        before = today.get(roster.active) if roster.active else None
+    return _Timeline(switches, before or "?", band)
 
 
 class Ledger:
     """Incremental, thread-safe reader of Claude Code transcripts.
 
     Use :func:`ledger_for` rather than constructing one directly, so that
-    everything in one process shares one instance and one scan.
+    everything in one process shares one instance. ``config_dir`` is the
+    Claude Code config home whose ``projects/`` is read: by default
+    ``CLAUDE_CONFIG_DIR`` when that is set, else ``~/.claude``, as Claude
+    Code itself chooses (``paths.get_claude_config_home``). ``projects/`` is
+    resolved to its real path, so a profile that links it, as ``cswap run``
+    does, names each transcript as the default profile does and shares its
+    ledger file; another folder has a file of its own. ``log_path`` is
+    ``claude-swap.log``; ``clock`` is the wall clock, replaceable in tests.
     """
 
-    def __init__(self, backup_root: Path, config_dir: Path | None = None):
-        self.cache_path = backup_root / "cache" / CACHE_FILENAME
-        self.log_path = backup_root / "claude-swap.log"
-        self.projects_dir = (config_dir or get_claude_config_home()) / "projects"
+    def __init__(
+        self,
+        backup_root: Path,
+        config_dir: Path | None = None,
+        log_path: Path | None = None,
+        clock=time.time,
+    ):
+        self.log_path = log_path or (backup_root / "claude-swap.log")
+        self.config_home = Path(config_dir) if config_dir is not None else get_claude_config_home()
+        self.projects_dir = Path(os.path.realpath(self.config_home / "projects"))
+        cache_name, lock_name = _ledger_names(self.projects_dir)
+        self.cache_path = get_history_dir(backup_root) / cache_name
+        self.lock_path = get_history_dir(backup_root) / lock_name
+        self.clock = clock
 
         # Held while scanning. Readers do not take it: they work on whatever
         # list is current, and a scan only ever appends or swaps in new lists.
         self._scan_lock = threading.Lock()
-        self._last_refresh = 0.0
+
+        # Scan state (persisted). ``_history_from``: the earliest time the
+        # ledger can account for (None until the first scan).
+        # ``_scanned_at``: when the last scan started.
+        self._scanned_at: float | None = None
+        self._history_from: float | None = None
+        self._cache_mtime_ns: int | None = None
+        # A ledger file this build must neither read nor write over
+        # (_load_cache): every refresh fails and nothing is saved.
+        self._foreign = False
+        # The roster of the last refresh: what queries credit by unless given one.
+        self._roster: Roster | None = None
 
         # Per transcript, keyed by _file_key(path): how far it has been read
         # and what was last seen in it. Keys:
-        #   "ino"  - inode, to notice a file replaced under the same name
-        #   "off"  - byte offset of the next unread line
-        #   "n"    - prompts counted so far in this session (numbers keys)
-        #   "last" - key of the latest prompt (requests that follow belong to it)
-        #   "prev" - time of the latest user or assistant record: what the
-        #            next new request was triggered by (its send time)
+        #   "ino"   - inode, to notice a file replaced under the same name
+        #   "off"   - byte offset of the next unread line
+        #   "n"     - prompts counted so far in this session (numbers keys)
+        #   "last"  - key of the latest prompt (requests that follow belong to it)
+        #   "prev"  - time of the latest trigger: what the next new request
+        #             was sent in answer to (its send time)
+        #   "s"     - the session it belongs to, which keeps that session's
+        #             entry while the file is tracked
+        #   "first" - its first timestamp: when the transcript begins
+        #   "owner" - its latest ``session-owner`` record, hashed
         self._files: dict[str, dict] = {}
         self._requests: list[_Request] = []
         # Message id -> index in self._requests, so a response seen again (a
@@ -495,80 +943,190 @@ class Ledger:
         # finding a subagent's parent prompt without a scan of every prompt.
         # Derived from self._prompts, never saved.
         self._session_prompts: dict[str, list[tuple[float, str]]] = {}
-        # Session id -> [accountUuid, organizationUuid, first request sent,
-        # transcript begins]. Made at the session's first newly counted
-        # request: its send time, the first timestamp of the file it was read
-        # from, and the latest ``session-owner`` record that file had shown by
-        # then (None until one is read). Decides whether a session
-        # ran on its own login (``cswap run``). Kept while any of the
-        # session's transcripts is, so a quiet spell cannot reset the start.
+        # Account events from claude-swap.log, oldest first (module docstring).
+        self._events: list[_Event] = []
+        self._event_keys: set[tuple[str, str, str | None, str | None]] = set()
+        # Session id -> [account hash, login hash, pin, begins, first, own,
+        # owners] (module docstring, "Sessions on their own login"): its
+        # owner as last resolved (None until a record names one), the
+        # identity the last refresh whose roster named that owner credited
+        # it to (None for by time), the earliest time any of its transcripts
+        # begins, its earliest request, its earliest request no other session
+        # held among those dropped, and the owner records of its main
+        # transcript in the order read (_owner_at). Kept while any of its
+        # transcripts or requests is.
         self._sessions: dict[str, list] = {}
-        # (ts, from slot, to slot) for every switch in claude-swap.log, oldest first.
-        self._switches: list[tuple[float, str, str]] = []
-        # Times of every logged slot renumbering (move, swap, remove), sorted.
-        self._renumbers: list[float] = []
+        # Message id -> the other sessions whose transcripts hold that request
+        # too, for the requests kept; a resume or a fork copied it.
+        self._copies: dict[str, list[str]] = {}
 
         self._load_cache()
 
-    # -- on-disk cache ----------------------------------------------------
+    # -- the ledger file --------------------------------------------------
 
     def _load_cache(self) -> None:
-        """Load the previous run's ledger. Anything unreadable starts empty."""
+        """Load the previous run's ledger, leaving out what is damaged.
+
+        A file this build cannot read is set aside (:meth:`_set_aside`), and
+        the ledger starts as without one, from the transcripts. One of a
+        later build is neither read nor written. Within a readable file, an
+        entry of the wrong shape is dropped. A file entry or prompt costs
+        nothing to lose: the next scan reads the transcript again from byte 0,
+        counted once by message id, and so rebuilds a lost session or copy
+        entry (:meth:`_restore_sessions`). An account event is read again
+        from the log while its line is there; once the line has rotated out,
+        losing it re-credits the requests around it. A request row exists
+        nowhere else, so when one is dropped ``historyFrom`` moves to the
+        file's last save: the ledger no longer accounts for the time before
+        it. The scan-state numbers are all or nothing: if one is damaged,
+        they are forgotten, and while the ledger holds rows, ``historyFrom``
+        moves to the file's last save too.
+        """
         try:
-            raw = json.loads(self.cache_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+            stat = self.cache_path.stat()
+            raw = json.loads(self.cache_path.read_bytes())
+        except FileNotFoundError:
             return
-        if not isinstance(raw, dict) or raw.get("version") != CACHE_VERSION:
+        except (OSError, ValueError, RecursionError):
+            raw = None
+        version = raw.get("version") if isinstance(raw, dict) else None
+        if version != CACHE_VERSION:
+            if _is_number(version) and version > CACHE_VERSION:
+                self._foreign = True
+                _logger.warning("token ledger written by a later build: not read, not replaced")
+            else:
+                self._set_aside()
             return
-        # The cache is only ever written by us, but a damaged one must not
-        # break every later run (refresh() swallows errors, so a bad entry
-        # would never be rewritten): anything of the wrong shape is dropped,
-        # and a file or session dropped here is simply read again.
-        self._files = {
-            key: info for key, info in _dict_or_empty(raw.get("files")).items()
-            if isinstance(info, dict) and isinstance(info.get("off"), int)
-        }
-        self._prompts = {
-            key: meta for key, meta in _dict_or_empty(raw.get("prompts")).items()
-            if isinstance(meta, list) and len(meta) == 3 and _is_number(meta[0])
-        }
-        self._sessions = {
-            key: meta for key, meta in _dict_or_empty(raw.get("sessions")).items()
-            if isinstance(meta, list) and len(meta) == 4
-            and all(v is None or isinstance(v, str) for v in meta[:2])
-            and _is_number(meta[2]) and _is_number(meta[3])
-        }
-        requests = []
-        for row in raw.get("requests") or []:
-            try:
-                requests.append(_Request(*row))
-            except TypeError:
-                continue  # wrong length: a damaged row, skip it
-            if not (_is_number(requests[-1].ts) and _is_number(requests[-1].sent_ts)):
-                requests.pop()
-        self._requests = requests
+        self._cache_mtime_ns = stat.st_mtime_ns
+        lost = self._restore(raw)
+        self._restore_sessions(raw)
+        whole = self._restore_scan_state(raw)
+        self._mark_losses(lost, whole, stat.st_mtime)
         self._reindex()
 
-    def _save_cache(self) -> None:
-        """Write the ledger atomically, readable by this user only."""
+    def _set_aside(self) -> None:
+        """Rename the ledger file this build cannot read, so no save replaces
+        it; when it cannot be moved, nothing is saved from then on."""
+        name = self.cache_path.name
+        try:
+            stamp = self.cache_path.stat().st_mtime_ns
+            os.rename(self.cache_path, self.cache_path.with_name(f"{name}.unusable-{stamp}"))
+        except FileNotFoundError:
+            return  # another process moved it first
+        except OSError as e:
+            self._foreign = True
+            _logger.warning("token ledger unreadable and not moved aside: %s", type(e).__name__)
+            return
+        _logger.warning("token ledger unreadable, moved aside as %s.unusable-%s", name, stamp)
+
+    def _mark_losses(self, lost: bool, whole: bool, saved_at: float) -> None:
+        """Move ``historyFrom`` to the file's last save when a loaded row was
+        dropped, or a damaged scan state leaves rows whose spans it no longer
+        knows (:meth:`_load_cache`)."""
+        if lost or (not whole and self._requests):
+            self._raise_history_from(saved_at)
+
+    def _restore(self, raw: dict) -> bool:
+        """The requests, files, prompts and account events of a loaded
+        ledger, checked as :meth:`_load_cache` says; True when a request row
+        was dropped."""
+        rows = raw.get("requests") or []
+        if not isinstance(rows, list):
+            rows = [rows]
+        self._requests = [_Request(*row) for row in rows if _valid_request(row)]
+        self._files = {
+            key: info for key, info in _dict_or_empty(raw.get("files")).items() if _valid_file(info)
+        }
+        self._prompts = {
+            key: meta for key, meta in _dict_or_empty(raw.get("prompts")).items() if _valid_prompt(meta)
+        }
+        events = raw.get("events") or []
+        events = [_Event(*row) for row in events if _valid_event(row)] if isinstance(events, list) else []
+        self._events = sorted(events, key=lambda e: e.ts)
+        self._event_keys = {(e.stamp, e.kind, e.a, e.b) for e in self._events}
+        return len(self._requests) < len(rows)
+
+    def _restore_sessions(self, raw: dict) -> None:
+        """The sessions and copies of a loaded ledger, read after its files.
+
+        A damaged session entry is dropped and its transcripts are read
+        again, which finds its owner anew; damaged ``sessions`` or ``copies``
+        as a whole, or a damaged copy entry, make every transcript read
+        again. A request read again counts once, by message id; a start older
+        than the requests kept is lost with its entry.
+        """
+        stored, copies_raw = raw.get("sessions"), raw.get("copies")
+        sessions: dict[str, list] = {}
+        damaged: set[str] = set()
+        for session, meta in _dict_or_empty(stored).items():
+            if _valid_session(meta):
+                sessions[session] = meta
+            else:
+                damaged.add(session)
+        copies = {
+            msg_id: holders for msg_id, holders in _dict_or_empty(copies_raw).items()
+            if _valid_holders(holders)
+        }
+        if not isinstance(stored, dict) or not isinstance(copies_raw, dict) or len(copies) < len(copies_raw):
+            self._files = {}
+        elif damaged:
+            self._files = {key: info for key, info in self._files.items() if info["s"] not in damaged}
+        self._sessions, self._copies = sessions, copies
+
+    def _restore_scan_state(self, raw: dict) -> bool:
+        """The scan state of a loaded ledger, all or nothing; False when it
+        was damaged and forgotten."""
+        times = [raw.get(key) for key in ("scannedAt", "historyFrom")]
+        whole = all(t is None or _is_time(t) for t in times)
+        if whole:
+            self._scanned_at, self._history_from = times
+        else:
+            self._scanned_at = self._history_from = None
+        return whole
+
+    def _raise_history_from(self, ts: float) -> None:
+        """Move ``historyFrom`` up to ``ts`` (or set it)."""
+        self._history_from = ts if self._history_from is None else max(self._history_from, ts)
+
+    def _save_cache(self) -> bool:
+        """Write the ledger atomically, readable by this user only.
+
+        Returns False when the write failed, or the file is not this build's
+        to write over.
+        """
+        if self._foreign:
+            return False
         data = {
             "version": CACHE_VERSION,
+            "scannedAt": self._scanned_at,
+            "historyFrom": self._history_from,
             "files": self._files,
             "requests": self._requests,  # NamedTuples serialise as lists
             "prompts": self._prompts,
+            "events": self._events,
             "sessions": self._sessions,
+            "copies": self._copies,
         }
-        self.cache_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        tmp = self.cache_path.with_name(f".{CACHE_FILENAME}.{os.getpid()}.tmp")
-        old_umask = os.umask(0o077)
         try:
-            tmp.write_text(json.dumps(data, separators=(",", ":")), encoding="utf-8")
-            os.replace(tmp, self.cache_path)
+            make_private_dir(self.cache_path.parent)
+            atomic_write_bytes(
+                self.cache_path, json.dumps(data, separators=(",", ":")).encode("utf-8")
+            )
+            self._cache_mtime_ns = self.cache_path.stat().st_mtime_ns
         except OSError as e:
-            # The ledger is a cache. Losing it means a rescan next time.
+            # The last save stays as it was, and the next refresh reads on from it.
             _logger.debug("token ledger save failed: %s", e)
-        finally:
-            os.umask(old_umask)
+            return False
+        return True
+
+    def _reload_if_changed(self) -> None:
+        """Take another process's save before scanning on top of it."""
+        try:
+            mtime_ns = self.cache_path.stat().st_mtime_ns
+        except OSError:
+            return
+        if mtime_ns != self._cache_mtime_ns:
+            self._load_cache()
 
     def _reindex(self) -> None:
         """Rebuild the lookups derived from ``_requests`` and ``_prompts``."""
@@ -584,101 +1142,177 @@ class Ledger:
 
     # -- scanning ---------------------------------------------------------
 
-    def refresh(self, *, force: bool = False) -> None:
-        """Read any transcript lines written since the last refresh.
+    def refresh(
+        self,
+        roster: Roster,
+        *,
+        force: bool = False,
+    ) -> bool:
+        """Read transcript lines written since the last refresh.
 
-        Throttled to one scan per :data:`REFRESH_MIN_S` unless ``force``.
-        If another thread is already scanning, returns at once rather than
-        waiting. Never raises: the counts are informational, so a failure is
-        logged and the previous data is kept rather than breaking the caller.
+        Throttled to one scan per :data:`REFRESH_MIN_S` across processes
+        unless ``force``. If another thread or process is already scanning,
+        returns at once. Without Claude Code's ``projects/`` folder it reads
+        only the account changes logged, so what the ledger holds is credited
+        as with the folder, and writes nothing. Never raises: the counts are
+        informational, so an error is logged and False returned; what the
+        scan read before it is not saved.
         """
-        now = time.time()
-        if not force and now - self._last_refresh < REFRESH_MIN_S:
-            return
+        self._roster = roster
+        if self._foreign:
+            return False
         if not self._scan_lock.acquire(blocking=False):
-            return
+            return True
         try:
-            self._last_refresh = now
-            self._scan_all(now)
+            if not self.projects_dir.is_dir():
+                # Claude Code never ran here, or its folder is gone: no lock, no ledger file.
+                self._ingest_events()
+                return True
+            self._reload_if_changed()
+            now = self.clock()
+            if (
+                not force
+                and self._scanned_at is not None
+                and 0 <= now - self._scanned_at < REFRESH_MIN_S
+            ):
+                self._ingest_events()
+                return True
+            # Before the lock, which would create the folder with the umask's mode.
+            make_private_dir(self.lock_path.parent)
+            lock = FileLock(self.lock_path, timeout=0)
+            if not lock.acquire(timeout=0):
+                return True
+            try:
+                # Another process may have saved between the reload above
+                # and the lock; scanning on the older state would drop that.
+                self._reload_if_changed()
+                if self._foreign:
+                    return False
+                self._scan_all(now, roster)
+            finally:
+                lock.release()
         except Exception as e:  # noqa: BLE001 - see docstring
-            _logger.warning("token ledger refresh failed: %s", e)
+            _logger.warning("token ledger refresh failed: %s", type(e).__name__)
+            _logger.debug("token ledger refresh failed", exc_info=True)
+            return False
         finally:
             self._scan_lock.release()
+        return True
 
-    def _scan_all(self, now: float) -> None:
-        """Walk every transcript, read new lines, prune old data, save."""
-        cutoff = now - RETENTION_S
-        self._load_switches()
-        if not self.projects_dir.is_dir():
-            return  # Claude Code never ran here, or a custom config home
+    def _scan_all(
+        self,
+        now: float,
+        roster: Roster,
+    ) -> None:
+        """One scan: events, walk, read in order, prune, save."""
+        self._scanned_at = now
+        self._ingest_events()
+        since = now - RETENTION_S
+        walked = self._walk(since)
 
-        changed = False
-        paths_seen: set[str] = set()
-
-        for path in sorted(self.projects_dir.rglob("*.jsonl"), key=_transcript_order):
-            try:
-                stat = path.stat()
-            except OSError:
-                continue  # deleted between listing and stat
-            if stat.st_mtime < cutoff:
-                continue  # untouched for longer than we keep history
-
-            key = _file_key(path)
-            paths_seen.add(key)
+        for path, key, ino, size, mtime, session, is_subagent in self._scan_order(walked):
             info = self._files.get(key)
-            file_was_replaced = info is not None and (
-                info.get("ino") != stat.st_ino or stat.st_size < info.get("off", 0)
+            replaced = info is not None and (
+                info.get("ino") != ino or size < info.get("off", 0)
             )
-            if info is None or file_was_replaced:
+            if info is None or replaced:
                 # New file, or a different file now under this name (another
                 # inode, or shorter than where we stopped): read it from the
                 # start. Requests already counted from the old file stay
                 # counted, and the message-id check stops them counting twice.
-                info = {"ino": stat.st_ino, "off": 0, "n": 0, "last": None, "prev": None}
+                info = {"ino": ino, "off": 0, "n": 0, "last": None, "prev": None,
+                        "s": session, "first": None, "owner": None}
                 self._files[key] = info
-            # Which session the file belongs to, so the session's entry is
-            # kept while the file is (see _prune).
-            info["s"] = _session_of(path)
-            if stat.st_size == info["off"]:
-                continue  # nothing new
+                meta = None if is_subagent else self._sessions.get(session)
+                if meta is not None and meta[_OWNERS] and meta[_OWNERS][-1][0] is None:
+                    # Its records not placed yet are read again with it.
+                    meta[_OWNERS] = [record for record in meta[_OWNERS] if record[0] is not None]
+            if size <= info["off"]:
+                continue
             try:
-                self._scan_file(path, info)
-            except OSError:
-                continue  # cannot be opened: the rest is still read, this one next time
-            changed = True
+                self._scan_file(path, info, session, is_subagent)
+            except OSError as e:
+                # Left for a later refresh; the others are still read.
+                _logger.debug("token ledger skipped %s: %s", key, e)
 
-        # Forget files that were deleted or have aged out.
-        for gone in set(self._files) - paths_seen:
+        # Forget files that were deleted or have aged out. Their requests
+        # stay counted.
+        for gone in set(self._files) - {key for _p, key, *_rest in walked}:
             del self._files[gone]
-            changed = True
+        self._pins(roster, self._timeline(roster), self._sessions, record=True)
+        self._prune(since)
+        self._save_cache()
 
-        if changed:
-            self._prune(cutoff)
-            self._save_cache()
+    def _walk(self, since: float = 0.0):
+        """Every transcript worth reading: ``(path, key, ino, size, mtime,
+        session, is_subagent)`` for ``*.jsonl`` files modified since
+        ``since``. Each transcript costs one system call besides the
+        listing: on Windows an ``os.scandir`` entry carries size and mtime
+        and ``inode()`` makes the call, elsewhere ``stat()`` does. A link
+        counts as what it leads to."""
+        walked = []
+        root = self.projects_dir
+        try:
+            stack = [(root, 0, "")]
+            while stack:
+                directory, depth, session = stack.pop()
+                try:
+                    with os.scandir(directory) as it:
+                        entries = list(it)
+                except OSError:
+                    continue
+                for entry in entries:
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            # depth 1 = project dirs; depth 2 = session dirs
+                            stack.append((Path(entry.path), depth + 1, entry.name if depth == 1 else session))
+                            continue
+                        if depth < 1 or not entry.name.endswith(".jsonl"):
+                            continue
+                        if entry.is_symlink():
+                            st = os.stat(entry.path)
+                            ino = st.st_ino
+                        else:
+                            st = entry.stat(follow_symlinks=False)
+                            ino = entry.inode()
+                    except OSError:
+                        continue
+                    path = Path(entry.path)
+                    is_subagent = path.parent.name == "subagents"
+                    if st.st_mtime < since:
+                        continue
+                    key = _file_key(path)
+                    file_session = path.parent.parent.name if is_subagent else path.stem
+                    walked.append((path, key, ino, st.st_size, st.st_mtime, file_session, is_subagent))
+        except OSError:
+            pass
+        return walked
 
-    def _prune(self, cutoff: float) -> None:
-        """Drop requests older than ``cutoff``, and prompts nothing refers to."""
-        self._requests = [r for r in self._requests if r.ts >= cutoff]
-        referenced = {r.prompt_key for r in self._requests}
-        self._prompts = {
-            key: meta
-            for key, meta in self._prompts.items()
-            if meta[0] >= cutoff or key in referenced
-        }
-        live_sessions = {r.session for r in self._requests} | {
-            info.get("s") for info in self._files.values()
-        }
-        self._sessions = {
-            session: meta for session, meta in self._sessions.items()
-            if session in live_sessions
-        }
-        self._reindex()
+    def _scan_order(self, walked):
+        """Files with unread bytes, newest session first; within a session
+        the main transcript before its subagents, because a subagent's
+        requests are charged to the parent's latest prompt at that time."""
+        pending = []
+        for item in walked:
+            path, key, ino, size, mtime, session, is_subagent = item
+            info = self._files.get(key)
+            if info is not None and info.get("ino") == ino and size <= info.get("off", 0):
+                continue
+            pending.append(item)
+        newest: dict[str, float] = {}
+        for item in pending:
+            newest[item[5]] = max(newest.get(item[5], 0.0), item[4])
+        pending.sort(key=lambda item: (-newest[item[5]], item[6], -item[4]))
+        return pending
 
-    def _scan_file(self, path: Path, info: dict) -> None:
+    def _scan_file(
+        self,
+        path: Path,
+        info: dict,
+        session: str,
+        is_subagent: bool,
+    ) -> None:
         """Read new complete lines of one transcript and record what they cost."""
-        is_subagent = path.parent.name == "subagents"
-        session = _session_of(path)
-
         with open(path, "rb") as fh:
             fh.seek(info["off"])
             data = fh.read()
@@ -694,13 +1328,14 @@ class Ledger:
             # A cheap byte test before parsing. Most lines are neither a
             # user record (a prompt or a tool result) nor a reply with usage,
             # and transcripts can be large. The parsed "type" below is what
-            # really decides.
-            # Until the file's first timestamp is known (when the transcript
-            # begins, whatever its record type), every line is parsed.
+            # really decides. Until the file's first timestamp is known (when
+            # the transcript begins, whatever its record type but a reply
+            # whose four usage counts are all 0), every line is parsed.
             if (
                 info.get("first") is not None
                 and b'"output_tokens"' not in raw_line
                 and b'"type":"user"' not in raw_line
+                and b'"api_error"' not in raw_line
                 and b'"session-owner"' not in raw_line
             ):
                 continue
@@ -713,14 +1348,30 @@ class Ledger:
             record_type = record.get("type")
             if record_type == "session-owner":
                 # Carries no timestamp, and triggers no request.
-                self._record_owner(record, session, info)
+                self._record_owner(record, session, info, is_subagent)
+                continue
+            if record_type == "assistant" and _zero_usage_reply(record):
+                # No request, and its time may be an older reply's: it neither
+                # begins the transcript nor triggers the next request.
                 continue
             ts = _parse_iso_timestamp(record.get("timestamp"))
-            if ts is not None and info.get("first") is None:
-                info["first"] = ts  # when this transcript begins
-            if record_type not in ("user", "assistant") or ts is None:
+            if ts is None:
                 continue
-
+            if info.get("first") is None:
+                info["first"] = ts
+            if record_type == "system":
+                # A retry notice: the request goes out again ``retryInMs``
+                # later, and that attempt is the one the reply answers.
+                retry_ms = record.get("retryInMs")
+                if (
+                    record.get("subtype") == "api_error"
+                    and _is_number(retry_ms)
+                    and 0 <= retry_ms <= _MAX_REQUEST_S * 1000
+                ):
+                    info["prev"] = ts + retry_ms / 1000
+                continue
+            if record_type not in ("user", "assistant"):
+                continue
             if record_type == "user":
                 self._record_prompt(record, ts, session, info, is_subagent)
             else:
@@ -729,23 +1380,64 @@ class Ledger:
             # earlier than now: a prompt, a tool result, or the reply before.
             info["prev"] = ts
 
-    def _record_owner(self, record: dict, session: str, info: dict) -> None:
-        """Note which login this transcript says it runs under.
+    def _record_owner(self, record: dict, session: str, info: dict, is_subagent: bool) -> None:
+        """Note which login this transcript says it runs under, as hashes.
 
-        The file remembers its latest owner record, for the session's first
-        request to take (see _record_request). A session whose entry was made
-        before any owner record was read takes this one.
-        Only the account and organisation ids are kept, never an email.
+        The file remembers its latest owner record, for a session whose
+        first request is read there to take (:meth:`_note_session`). A record
+        of a session's main transcript joins the session's records unless it
+        repeats the one before it, and is placed at the next request read
+        there (:meth:`_place_owners`); a subagent's record names the session
+        only while no other has.
         """
         account = record.get("accountUuid")
         if not isinstance(account, str) or not account:
             return
         org = record.get("organizationUuid")
-        owner = [account, org if isinstance(org, str) else ""]
+        owner = [_login_hash(account), _login_hash(account, org) if isinstance(org, str) and org else None]
         info["owner"] = owner
         meta = self._sessions.get(session)
-        if meta is not None and meta[0] is None:
-            meta[0], meta[1] = owner
+        if meta is None:
+            return
+        if is_subagent:
+            if not meta[_OWNERS] and meta[_OWNER_ACCOUNT] is None:
+                meta[_OWNER_ACCOUNT], meta[_OWNER_LOGIN] = owner
+        elif not meta[_OWNERS] or meta[_OWNERS][-1][1:] != owner:
+            meta[_OWNERS].append([None, *owner])
+
+    def _place_owners(self, session: str, sent_ts: float) -> None:
+        """Place the owner records a session's main transcript held since its
+        last request read there at this request's send time, the first one
+        they are in effect at. A record placed again, as when a transcript is
+        read again, is kept once."""
+        meta = self._sessions.get(session)
+        if meta is None or not meta[_OWNERS] or meta[_OWNERS][-1][0] is not None:
+            return
+        placed: list[list] = []
+        for record in meta[_OWNERS]:
+            if record[0] is None:
+                record = [sent_ts, *record[1:]]
+            if record not in placed:
+                placed.append(record)
+        meta[_OWNERS] = placed
+
+    def _note_session(self, session: str, info: dict, sent_ts: float, is_subagent: bool) -> None:
+        """Make or update the entry of the session a request was read in: the
+        owner its file had named by then, the earliest time any of its
+        transcripts begins, and its earliest request, a copy or not (module
+        docstring, "Sessions on their own login")."""
+        begins = info.get("first")
+        if begins is None:
+            begins = sent_ts
+        meta = self._sessions.get(session)
+        if meta is None:
+            owner = info.get("owner")
+            records = [[sent_ts, *owner]] if owner is not None and not is_subagent else []
+            owner = owner or [None, None]
+            self._sessions[session] = [owner[0], owner[1], None, begins, sent_ts, None, records]
+            return
+        meta[_BEGINS] = min(meta[_BEGINS], begins)
+        meta[_FIRST] = min(meta[_FIRST], sent_ts)
 
     def _record_prompt(
         self, record: dict, ts: float, session: str, info: dict, is_subagent: bool
@@ -793,18 +1485,6 @@ class Ledger:
             return
         input_tokens, cache_read, cache_write, output_tokens = counts
 
-        if message_id and message_id in self._by_msg_id:
-            # Seen before: a later content block of the same response, or a
-            # copy in a resumed or forked session's file. Count it once. The
-            # blocks normally repeat the same usage, but if a later one
-            # reports more output, keep that (the response was still growing
-            # when the earlier block was written).
-            index = self._by_msg_id[message_id]
-            counted = self._requests[index]
-            if output_tokens > counted.output_tokens:
-                self._requests[index] = counted._replace(output_tokens=output_tokens)
-            return
-
         # When was this request sent? See the module docstring and
         # _MAX_REQUEST_S. The send time decides which account paid.
         trigger_ts = info.get("prev")
@@ -812,6 +1492,9 @@ class Ledger:
             sent_ts = trigger_ts
         else:
             sent_ts = ts
+        if not is_subagent:
+            self._place_owners(session, sent_ts)
+        self._note_session(session, info, sent_ts, is_subagent)
 
         if is_subagent:
             # A subagent's file has no prompts of its own. Charge its
@@ -820,16 +1503,32 @@ class Ledger:
         else:
             prompt_key = info.get("last")
 
-        if session not in self._sessions:
-            # The session's first request counted here: its start, and the
-            # login its file had named by then. Copies of an older session's
-            # records were caught by the message-id check above, so they do
-            # not move the start back.
-            owner = info.get("owner") or [None, None]
-            begins = info.get("first")
-            self._sessions[session] = [
-                owner[0], owner[1], sent_ts, begins if begins is not None else sent_ts
-            ]
+        if message_id and message_id in self._by_msg_id:
+            # Seen before: a later content block of the same response, or a
+            # copy in another session's file. Count it once, by the earliest
+            # send time, the largest output and the input sizes of the copy
+            # that sent the most (module docstring, "Duplicate records").
+            index = self._by_msg_id[message_id]
+            counted = self._requests[index]
+            earlier = (sent_ts, session, prompt_key or "") < (counted.sent_ts, counted.session, counted.prompt_key or "")
+            if session != counted.session:
+                # The other sessions that hold it, besides the one it is kept under.
+                holders = {counted.session, session, *self._copies.get(message_id, ())}
+                holders.discard(session if earlier else counted.session)
+                self._copies[message_id] = sorted(holders)
+            sent_more = input_tokens + cache_read + cache_write > counted.sent
+            self._requests[index] = counted._replace(
+                ts=min(ts, counted.ts),
+                sent_ts=min(sent_ts, counted.sent_ts),
+                session=session if earlier else counted.session,
+                prompt_key=prompt_key if earlier else counted.prompt_key,
+                model=model if earlier else counted.model,
+                input_tokens=input_tokens if sent_more else counted.input_tokens,
+                cache_read=cache_read if sent_more else counted.cache_read,
+                cache_write=cache_write if sent_more else counted.cache_write,
+                output_tokens=max(output_tokens, counted.output_tokens),
+            )
+            return
 
         if message_id:
             self._by_msg_id[message_id] = len(self._requests)
@@ -855,155 +1554,207 @@ class Ledger:
         i = bisect.bisect_right(entries, (ts, chr(0x10FFFF)))
         return entries[i - 1][1] if i else None
 
-    def _load_switches(self) -> None:
-        """Re-read every account switch from claude-swap.log and its backups.
+    def _ingest_events(self) -> None:
+        """Add every account event in claude-swap.log and its rotated copies
+        that the ledger has not seen (module docstring, "Which account paid").
 
-        ``switcher.py`` logs these lines, and ``logging_config`` stamps them
-        with logging's default ``%(asctime)s``: local time, no zone. They are
-        parsed as local time to match.
-
-        The log rotates at 1 MB into ``claude-swap.log.1`` .. ``.3`` (``.3``
-        oldest). Those are read oldest first, so switches older than the
-        current file still credit requests from that time correctly.
+        ``logging_config`` stamps lines with logging's default ``%(asctime)s``:
+        local time, no zone, parsed as local time to match. The log rotates at
+        1 MB into ``claude-swap.log.1`` .. ``.3``; all are read, oldest first,
+        and cost under 10 ms for a 500 KB file.
         """
         log_files = [
             self.log_path.with_name(f"{self.log_path.name}.{n}")
             for n in range(_LOG_BACKUPS, 0, -1)
         ] + [self.log_path]
-
-        switches: list[tuple[float, str, str]] = []
-        renumbers: list[float] = []
+        added = False
         for log_file in log_files:
             try:
-                with open(log_file, encoding="utf-8", errors="replace") as fh:
-                    for line in fh:
-                        renumber = _RENUMBER_LINE.match(line)
-                        if renumber:
-                            when = datetime.strptime(renumber.group(1), "%Y-%m-%d %H:%M:%S")
-                            renumbers.append(when.timestamp() + int(renumber.group(2)) / 1000)
+                with open(log_file, "rb") as fh:
+                    for raw in fh:
+                        if not any(word in raw for word in _EVENT_WORDS):
                             continue
-                        match = _SWITCH_LINE.match(line)
-                        if not match:
+                        event = _parse_event(raw.decode("utf-8", "replace").rstrip("\r\n"))
+                        if event is None:
                             continue
-                        when = datetime.strptime(match.group(1), "%Y-%m-%d %H:%M:%S")
-                        switch_ts = when.timestamp() + int(match.group(2)) / 1000
-                        switches.append((switch_ts, match.group(3), match.group(4)))
+                        key = (event.stamp, event.kind, event.a, event.b)
+                        if key in self._event_keys:
+                            continue
+                        self._event_keys.add(key)
+                        self._events.append(event)
+                        added = True
             except OSError:
                 continue  # no such backup (or no log yet): nothing to add
-        # Normally already in order. Sorting guards against a clock change.
-        switches.sort()
-        renumbers.sort()
-        self._switches = switches
-        self._renumbers = renumbers
+        if added:
+            self._events.sort(key=lambda e: e.ts)
+
+    def _prune(self, cutoff: float) -> None:
+        """Drop the requests sent before ``cutoff``, and the prompts, copies
+        and sessions nothing refers to any more (module docstring, "Older
+        history"). A session keeps its earliest own request among those
+        dropped as its start; every account event is kept. Runs at the end
+        of every scan."""
+        sessions = {session: list(meta) for session, meta in self._sessions.items()}
+        # A session's start outlives its requests (module docstring,
+        # "Sessions on their own login").
+        for r in self._requests:
+            if r.sent_ts >= cutoff or (r.msg_id is not None and r.msg_id in self._copies):
+                continue
+            meta = sessions.get(r.session)
+            if meta is not None and (meta[_OWN] is None or r.sent_ts < meta[_OWN]):
+                meta[_OWN] = r.sent_ts
+        requests = [r for r in self._requests if r.sent_ts >= cutoff]
+        referenced = {r.prompt_key for r in requests}
+        prompts = {
+            key: meta
+            for key, meta in self._prompts.items()
+            if meta[0] >= cutoff or key in referenced
+        }
+        # Copies of dropped requests, and sessions nothing refers to any more.
+        kept_ids = {r.msg_id for r in requests if r.msg_id is not None}
+        copies = {msg_id: holders for msg_id, holders in self._copies.items() if msg_id in kept_ids}
+        live = {r.session for r in requests} | {info.get("s") for info in self._files.values()}
+        live.update(session for holders in copies.values() for session in holders)
+        sessions = {session: meta for session, meta in sessions.items() if session in live}
+        # Swapped in together: an error above leaves the ledger as it was, and
+        # a reader never sees it half pruned.
+        self._requests, self._prompts = requests, prompts
+        self._sessions, self._copies = sessions, copies
+        self._raise_history_from(cutoff)
+        self._reindex()
 
     # -- queries ----------------------------------------------------------
 
-    def account_at(self, ts: float, current: str | None = None) -> str | None:
-        """Which cswap slot was active at ``ts``?
+    def _timeline(self, roster: Roster) -> _Timeline:
+        return _build_timeline(self._events, roster)
 
-        Before the first logged switch, the answer is that switch's *from*
-        account. With no switches logged at all, it is ``current``.
-        """
-        if not self._switches:
-            return current
-        # Index of the first switch later than ts; the one before it is the
-        # latest switch at or before ts.
-        i = bisect.bisect_right(self._switches, (ts, chr(0x10FFFF), chr(0x10FFFF)))
-        return self._switches[i - 1][2] if i else self._switches[0][1]
-
-    def _in_todays_slot_numbers(self, ts: float) -> bool:
-        """Is :meth:`account_at`'s answer for ``ts`` in today's slot numbers?
-
-        A switch line speaks in the slot numbers of its day. The answer for
-        ``ts`` is taken from one switch, the latest at or before ``ts`` or
-        else the first, so it is in today's numbers only if no ``move``,
-        ``swap`` or ``remove`` was logged since that switch. With no switch
-        logged the answer is the current account, which always is.
-        """
-        if not self._switches or not self._renumbers:
-            return True
-        i = bisect.bisect_right(self._switches, (ts, chr(0x10FFFF), chr(0x10FFFF)))
-        answered_by = self._switches[max(i - 1, 0)][0]
-        return self._renumbers[-1] < answered_by
-
-    def _own_login_sessions(
-        self, current: str | None, logins: dict[tuple[str, str], str] | None
-    ) -> dict[str, str]:
-        """Session id -> slot, for every session that ran on its own login.
-
-        ``logins`` maps a stored account's ``(accountUuid, organizationUuid)``
-        to its slot. A session whose owner is one of those accounts, but not
-        the one active when the session started, ran in a ``cswap run``
-        profile (see "Sessions on their own login" above).
-        """
-        if not logins:
-            return {}
-        by_account: dict[str, str | None] = {}
-        for (account, _org), slot in logins.items():
-            # The same account in two organisations is two slots, so the
-            # account id alone names a slot only when it names one.
-            by_account[account] = slot if account not in by_account else None
-        pinned: dict[str, str] = {}
-        for session, (account, org, first_sent, begins) in self._sessions.items():
-            if not account:
-                continue
-            if not self._in_todays_slot_numbers(min(first_sent, begins)):
-                # The log names the account active at the session's start by
-                # an older number, which cannot be compared with the owner's
-                # slot of today: credited by time.
-                continue
-            if org:
-                # An organisation on both sides must match: another org is
-                # another plan. A stored login without one matches any.
-                owner_slot = logins.get((account, org)) or logins.get((account, ""))
-            else:
-                owner_slot = by_account.get(account)
-            if owner_slot is None:
-                continue  # not a stored account: credited by time
-            if (
-                self.account_at(begins, current) != owner_slot
-                and self.account_at(first_sent, current) != owner_slot
-            ):
-                pinned[session] = owner_slot
-        return pinned
-
-    def _account_for(
-        self, request: _Request, current: str | None, pinned: dict[str, str]
-    ) -> str:
-        """The account that paid for ``request``, ``"?"`` when unknown."""
-        if request.session in pinned:
-            return pinned[request.session]
-        return self.account_at(request.sent_ts, current) or "?"
-
-    def _just_after_switch(self, ts: float) -> bool:
-        """Was ``ts`` within :data:`UNCERTAIN_AFTER_SWITCH_S` after a switch?
-
-        A request sent then may still have used the old login, if Claude Code
-        had not picked up the new one yet. See "Known limitation" above.
-        """
-        # Index of the first switch later than ts; the one before it is the
-        # latest switch at or before ts.
-        i = bisect.bisect_right(self._switches, (ts, chr(0x10FFFF), chr(0x10FFFF)))
-        return i > 0 and ts - self._switches[i - 1][0] < UNCERTAIN_AFTER_SWITCH_S
-
-    def prompts(
+    def _pins(
         self,
-        since: float = 0.0,
-        current: str | None = None,
-        logins: dict[tuple[str, str], str] | None = None,
-    ) -> list[Prompt]:
-        """Every prompt with a request at or after ``since``, oldest first.
+        roster: Roster,
+        timeline: _Timeline,
+        sessions: dict[str, list],
+        record: bool = False,
+    ) -> tuple[dict[str, str], dict[str, float]]:
+        """Session id -> the identity a session on its own login is credited
+        to, and the sessions' starts when any was needed (module docstring,
+        "Sessions on their own login").
 
-        ``current`` is the active slot. It is used to credit requests when
-        claude-swap.log has no switches (see :meth:`account_at`). ``logins``
-        maps each stored account's ``(accountUuid, organizationUuid)`` to its
-        slot, so that ``cswap run`` sessions are credited to their own
-        account (see :meth:`_own_login_sessions`).
+        A session's owner is the record in effect at its start
+        (:func:`_owner_at`). A session whose owner names a stored login of an
+        identity in ``roster`` is credited to it when that identity was
+        active neither when the session's transcripts begin nor when it
+        starts. Any other session keeps the decision recorded at the last
+        refresh whose roster named its owner, unless its owner changed since.
+        ``record`` records the owners and the decisions made here in the
+        sessions' entries.
         """
-        pinned = self._own_login_sessions(current, logins)
-        by_key: dict[str, Prompt] = {}
+        logins = _Logins(roster.logins)
+        tags = roster.tags()
+        starts: dict[str, float] | None = None
+        owners: dict[str, str] = {}
+        pinned: dict[str, str] = {}
+        for session, meta in tuple(sessions.items()):
+            records = meta[_OWNERS]
+            if len(records) > 1:
+                # Which record is in effect depends on where the session starts.
+                if starts is None:
+                    starts = self._session_starts(sessions)
+                owner = _owner_at(records, starts[session])
+            elif records:
+                owner = (records[0][1], records[0][2])
+            else:
+                owner = (meta[_OWNER_ACCOUNT], meta[_OWNER_LOGIN])
+            decided = meta[_PIN]
+            if owner != (meta[_OWNER_ACCOUNT], meta[_OWNER_LOGIN]):
+                decided = None  # made for another owner
+                if record:
+                    meta[_OWNER_ACCOUNT], meta[_OWNER_LOGIN], meta[_PIN] = owner[0], owner[1], None
+            slot = logins.slot(*owner)
+            tag = tags.get(slot) if slot is not None else None
+            if tag is not None:
+                owners[session] = tag
+            elif decided is not None:
+                pinned[session] = decided
+        if starts is None:
+            starts = self._session_starts(sessions) if owners or pinned else {}
+        for session, tag in owners.items():
+            meta = sessions[session]
+            own_login = timeline.at(meta[_BEGINS]) != tag and timeline.at(starts[session]) != tag
+            pin = tag if own_login else None
+            if record:
+                meta[_PIN] = pin
+            if pin is not None:
+                pinned[session] = pin
+        return pinned, starts
+
+    def _session_starts(self, sessions: dict[str, list] | None = None) -> dict[str, float]:
+        """Session id -> its start: its earliest request no other session
+        holds, or its earliest request when every one is held elsewhere too
+        (module docstring, "Sessions on their own login"). ``sessions`` is the
+        ledger's own unless a reader passes its copy."""
+        sessions = self._sessions if sessions is None else sessions
+        own: dict[str, float] = {}
         for request in self._requests:
-            if request.ts < since:
+            if request.msg_id is not None and request.msg_id in self._copies:
+                continue
+            if request.session not in own or request.sent_ts < own[request.session]:
+                own[request.session] = request.sent_ts
+        starts: dict[str, float] = {}
+        for session, meta in tuple(sessions.items()):
+            candidates = [t for t in (own.get(session), meta[_OWN]) if t is not None]
+            starts[session] = min(candidates) if candidates else meta[_FIRST]
+        return starts
+
+    def _crediting(self, roster: Roster) -> tuple[_Timeline, Callable[[_Request], tuple[str, bool]]]:
+        """The timeline, and a function that names the identity a request is
+        credited to and whether a session's owner decided it (module
+        docstring, "Which account paid" and "Sessions on their own login")."""
+        timeline = self._timeline(roster)
+
+        def by_time(request: _Request) -> tuple[str, bool]:
+            return timeline.at(request.sent_ts), False
+
+        # One copy for every lookup, as a refresh in another thread may add
+        # sessions or swap in a pruned set meanwhile.
+        pinned, starts = self._pins(roster, timeline, dict(self._sessions))
+        if not pinned:
+            return timeline, by_time
+        copies = self._copies
+
+        def credit(request: _Request) -> tuple[str, bool]:
+            holders = copies.get(request.msg_id) if request.msg_id is not None else None
+            if holders is None:
+                tag = pinned.get(request.session)
+                return (tag, True) if tag is not None else by_time(request)
+            # A copy: the sessions that had started by its send time could
+            # have sent it, or all that hold it when none had.
+            every = (request.session, *holders)
+            started = [s for s in every if s in starts and starts[s] <= request.sent_ts]
+            tags = {pinned.get(session) for session in started or every}
+            if len(tags) == 1 and None not in tags:
+                return tags.pop(), True
+            return by_time(request)
+
+        return timeline, credit
+
+    def prompts(self, since: float = 0.0, roster: Roster | None = None) -> list[Prompt]:
+        """Every prompt with a request sent at or after ``since``, oldest
+        first, with accounts named by today's slot (``"?"`` when the identity
+        holds no slot today). A split prompt's accounts, and any prompt's
+        models, come in the order they first served it by send time, whatever
+        order the transcripts were read in. ``roster`` defaults to the last
+        refresh's; its ``logins`` credit a ``cswap run`` session to its own
+        account (module docstring, "Sessions on their own login")."""
+        roster = roster or self._roster or Roster({})
+        credit = self._crediting(roster)[1]
+        slot_of = roster.slot_of()
+        by_key: dict[str, Prompt] = {}
+        # Prompt key -> account (first_sent) or model (model_sent) -> the send
+        # time of its first request there.
+        first_sent: dict[str, dict[str, float]] = {}
+        model_sent: dict[str, dict[str, float]] = {}
+        for request in self._requests:
+            if request.sent_ts < since:
                 continue
             # A request before the session's first recognised prompt (e.g. a
             # transcript first read mid-session) collects under "<session>:0".
@@ -1017,9 +1768,10 @@ class Ledger:
                     key=key, session=session, ts=prompt_ts, project=project
                 )
 
-            account = self._account_for(request, current, pinned)
-            if prompt.account is None:
-                prompt.account = account  # whoever served the first request
+            account = slot_of.get(credit(request)[0], "?")
+            sent_on = first_sent.setdefault(key, {})
+            if request.sent_ts < sent_on.get(account, math.inf):
+                sent_on[account] = request.sent_ts
             share = prompt.accounts.setdefault(
                 account, {"calls": 0, "sent": 0, "received": 0}
             )
@@ -1034,52 +1786,58 @@ class Ledger:
             prompt.peak_context = max(prompt.peak_context, request.sent)
             model = request.model or "?"
             prompt.models[model] = prompt.models.get(model, 0) + 1
+            model_on = model_sent.setdefault(key, {})
+            if request.sent_ts < model_on.get(model, math.inf):
+                model_on[model] = request.sent_ts
+        for prompt in by_key.values():
+            # The ledger holds requests in the order they were read, so a copy
+            # read first can come before requests sent ahead of it. A tie in
+            # send time goes by name.
+            sent_on = first_sent[prompt.key]
+            order = sorted(prompt.accounts, key=lambda account: (sent_on[account], account))
+            prompt.accounts = {account: prompt.accounts[account] for account in order}
+            prompt.account = order[0]
+            model_on = model_sent[prompt.key]
+            models = sorted(prompt.models, key=lambda model: (model_on[model], model))
+            prompt.models = {model: prompt.models[model] for model in models}
         return sorted(by_key.values(), key=lambda p: p.ts)
 
-    def totals(
-        self,
-        since: float,
-        current: str | None = None,
-        logins: dict[tuple[str, str], str] | None = None,
-    ) -> dict[str, dict]:
-        """Per-slot totals since ``since``.
+    def totals(self, since: float, roster: Roster | None = None) -> dict[str, dict]:
+        """Per-slot totals of requests sent at or after ``since``.
 
         ``{slot: {sent, received, calls, prompts, cache_read, uncertain_calls,
-        uncertain_sent}}``.
-
-        Summed request by request, so a prompt that a switch split puts each
-        request's tokens on the account that paid for it. ``prompts`` counts
-        the prompts an account served at least one request of; a split prompt
-        therefore counts once under each of its accounts. Requests with no
-        known account are listed under ``"?"``.
-
-        ``uncertain_calls`` / ``uncertain_sent`` are the part of ``calls`` /
-        ``sent`` that was sent within :data:`UNCERTAIN_AFTER_SWITCH_S` after a
-        switch. They are credited to the new account, which is right only if
-        Claude Code adopted the new login at once (see the module docstring).
-        Requests of a session on its own login (``cswap run``) never are.
-        ``current`` and ``logins`` are as for :meth:`prompts`.
+        uncertain_sent}}``. Summed request by request, so a prompt that a
+        switch split puts each request's tokens on the account that paid for
+        it. ``prompts`` counts the prompts an account served at least one
+        request of; a split prompt therefore counts once under each of its
+        accounts. Requests whose identity holds no slot today are listed
+        under ``"?"``. ``uncertain_*`` are the part sent within
+        :data:`UNCERTAIN_AFTER_SWITCH_S` after a switch; requests of a session
+        credited to its own login (``cswap run``) never are. ``roster`` is as
+        for :meth:`prompts`.
         """
-        pinned = self._own_login_sessions(current, logins)
-
         def empty() -> dict:
             return {
                 "sent": 0, "received": 0, "calls": 0, "prompts": 0, "cache_read": 0,
                 "uncertain_calls": 0, "uncertain_sent": 0,
             }
 
+        roster = roster or self._roster or Roster({})
+        timeline, credit = self._crediting(roster)
+        slot_of = roster.slot_of()
         by_account: dict[str, dict] = defaultdict(empty)
         prompts_seen: dict[str, set[str]] = defaultdict(set)
         for request in self._requests:
-            if request.ts < since:
+            if request.sent_ts < since:
                 continue
-            account = self._account_for(request, current, pinned)
+            tag, pinned = credit(request)
+            account = slot_of.get(tag, "?")
             row = by_account[account]
             row["sent"] += request.sent
             row["received"] += request.output_tokens
             row["calls"] += 1
             row["cache_read"] += request.cache_read
-            if request.session not in pinned and self._just_after_switch(request.sent_ts):
+            if not pinned and timeline.just_after_switch(request.sent_ts):
                 row["uncertain_calls"] += 1
                 row["uncertain_sent"] += request.sent
             prompts_seen[account].add(request.prompt_key or f"{request.session}:0")
@@ -1088,17 +1846,20 @@ class Ledger:
         return dict(by_account)
 
 
-# One Ledger per backup root, shared by everything in this process.
-_LEDGERS: dict[str, Ledger] = {}
+# One Ledger per (backup root, config home), shared by everything in this process.
+_LEDGERS: dict[tuple[str, str], Ledger] = {}
 _LEDGERS_LOCK = threading.Lock()
 
 
-def ledger_for(backup_root: Path) -> Ledger:
-    """Return the shared :class:`Ledger` for ``backup_root``, creating it once."""
+def ledger_for(backup_root: Path, config_dir: Path | None = None) -> Ledger:
+    """Return the shared :class:`Ledger` for ``backup_root`` and the config
+    home (``config_dir``, by default as :class:`Ledger` takes it), creating
+    it once."""
+    home = Path(config_dir) if config_dir is not None else get_claude_config_home()
     with _LEDGERS_LOCK:
-        key = str(backup_root)
+        key = (str(backup_root), str(home))
         if key not in _LEDGERS:
-            _LEDGERS[key] = Ledger(backup_root)
+            _LEDGERS[key] = Ledger(backup_root, home)
         return _LEDGERS[key]
 
 

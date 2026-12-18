@@ -111,6 +111,8 @@ from claude_swap.settings import (
 )
 if TYPE_CHECKING:
     from claude_swap.list_view import BarLayout
+    # Imported at run time only by token_roster (cswap tokens).
+    from claude_swap import tokens as token_ledger
 
 from claude_swap.usage_store import (
     STALE_OK_S,
@@ -359,6 +361,24 @@ def _usable_in(avail: oauth.Availability | None, now: float) -> str | None:
     if avail is None or avail.resets_ts is None:
         return None
     return oauth.format_countdown(avail.resets_ts - now)
+
+
+def _stored_logins(data: dict) -> dict[tuple[str, str], str]:
+    """``(accountUuid, organizationUuid)`` -> slot for every stored account.
+
+    Lets the token ledger credit a `cswap run` session to the account it ran
+    as (``tokens.Roster.logins``). Accounts stored without an account id are
+    left out; their sessions are credited by the switch log.
+    """
+    logins: dict[tuple[str, str], str] = {}
+    for slot, record in (data.get("accounts") or {}).items():
+        if not isinstance(record, dict):
+            continue
+        account_uuid = record.get("uuid") or ""
+        org_uuid = record.get("organizationUuid") or ""
+        if account_uuid and isinstance(account_uuid, str) and isinstance(org_uuid, str):
+            logins[(account_uuid, org_uuid)] = str(slot)
+    return logins
 
 
 def _usage_entry_lines(
@@ -7644,6 +7664,24 @@ class ClaudeAccountSwitcher:
             usage = value if isinstance(value, dict) else None
             out[str(info[0])] = oauth.account_availability(usage, now, models)
         return out
+
+    # -- token counts (tokens.py) ---------------------------------------------
+
+    def token_roster(self) -> token_ledger.Roster:
+        """Today's slots for crediting tokens: slot -> identity key and the
+        stored logins (``_stored_logins``) from the sequence data, and the
+        live login's slot. Touches no credential.
+        """
+        from claude_swap import tokens as token_ledger
+
+        data = self._get_sequence_data_migrated() or {}
+        slots = {
+            str(num): subscription.identity_key(acct.get("email", ""), acct.get("organizationUuid") or "")
+            for num, acct in (data.get("accounts") or {}).items()
+            if isinstance(acct, dict) and acct.get("email")
+        }
+        active = self.current_account_number()
+        return token_ledger.Roster(slots, str(active) if active is not None else None, _stored_logins(data))
 
     def _build_list_payload(
         self,

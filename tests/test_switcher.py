@@ -16715,3 +16715,21 @@ class TestSessionProfileQuarantineRecovery:
         assert s._usage_store.entries(self._ident())["2"].token_dead()
         net.usage.assert_not_called()
         net.refresh.assert_not_called()
+
+
+class TestTokenFigures:
+    """The switcher's token methods: the roster's logins (tokens.py)."""
+
+    def test_stored_logins(self):
+        from claude_swap.switcher import _stored_logins
+
+        data = {"accounts": {
+            "1": {"uuid": "acct-1", "organizationUuid": "org-1"},
+            "2": {"uuid": "acct-2"},
+            "3": {"uuid": ""},
+            "4": "not a record",
+            5: {"uuid": "acct-5", "organizationUuid": None},
+        }}
+        assert _stored_logins(data) == {
+            ("acct-1", "org-1"): "1", ("acct-2", ""): "2", ("acct-5", ""): "5",
+        }

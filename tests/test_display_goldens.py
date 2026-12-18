@@ -444,6 +444,8 @@ def build(
             log.write(f"{stamp:%Y-%m-%d %H:%M:%S},000 - INFO - Switched from account {before} to {slot}\n")
 
     ledger = tokens.ledger_for(sw.backup_dir)
+    # Bound to time.time as a default argument too.
+    ledger.clock = lambda: NOW
     if prescan:
-        ledger.refresh(force=True)
+        ledger.refresh(sw.token_roster(), force=True)
     return sw

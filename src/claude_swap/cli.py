@@ -558,12 +558,11 @@ def _tokens_command(argv: list[str]) -> None:
 
     switcher = ClaudeAccountSwitcher()
     ledger = tokens.ledger_for(switcher.backup_dir)
-    ledger.refresh(force=True)  # a one-off command: always read the latest
-    current = switcher.current_account_number()
-    logins = _stored_logins(switcher)
+    roster = switcher.token_roster()
+    ledger.refresh(roster, force=True)  # a one-off command: always read the latest
 
-    prompts = ledger.prompts(since, current, logins)
-    totals = ledger.totals(since, current, logins)
+    prompts = ledger.prompts(since, roster)
+    totals = ledger.totals(since, roster)
     # `prompts[-0:]` would be the whole list, so 0 must be handled explicitly.
     listed = prompts[-args.limit:] if args.limit > 0 else []
 
@@ -571,24 +570,6 @@ def _tokens_command(argv: list[str]) -> None:
         print(json.dumps(_tokens_json(hours, totals, listed), indent=2))
     else:
         _print_tokens_report(hours, totals, listed)
-
-
-def _stored_logins(switcher: ClaudeAccountSwitcher) -> dict[tuple[str, str], str]:
-    """``(accountUuid, organizationUuid)`` -> slot for every stored account.
-
-    Lets the token ledger credit a `cswap run` session to the account it ran
-    as (tokens.Ledger._own_login_sessions). Accounts stored without an
-    account id are left out; their sessions are credited by the switch log.
-    """
-    data = switcher._get_sequence_data() or {}
-    logins: dict[tuple[str, str], str] = {}
-    for slot, record in (data.get("accounts") or {}).items():
-        if not isinstance(record, dict):
-            continue
-        account_uuid = record.get("uuid") or ""
-        if account_uuid:
-            logins[(account_uuid, record.get("organizationUuid") or "")] = str(slot)
-    return logins
 
 
 def _tokens_json(hours: float, totals: dict, prompts: list) -> dict:

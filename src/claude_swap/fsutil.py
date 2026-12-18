@@ -249,6 +249,20 @@ def atomic_write_text(
     )
 
 
+def make_private_dir(path: os.PathLike | str) -> None:
+    """Create the directory ``path`` and any missing parents, and make
+    ``path`` readable by this user only (0700).
+
+    ``mkdir``'s mode is masked by the umask and leaves a directory that
+    already exists alone, so the mode is set afterwards as well. Not on
+    Windows, where ``chmod`` only sets the read-only flag.
+    """
+    directory = Path(path)
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if sys.platform != "win32":
+        os.chmod(directory, 0o700)
+
+
 # ---------------------------------------------------------------------------
 # Links
 # ---------------------------------------------------------------------------
