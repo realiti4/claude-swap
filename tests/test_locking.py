@@ -196,6 +196,31 @@ class TestFileLock:
 
         assert not locking.held_by_current_thread(lock_path)
 
+    @pytest.mark.skipif(locking.sys.platform == "win32", reason="POSIX unlock path")
+    def test_failed_unlock_still_releases_the_file_lock(self, tmp_path: Path, monkeypatch):
+        """A release whose unlock raises still closes the lock file, which
+        drops the flock with it. Without that the lock stays held for as long
+        as anything, such as the traceback a long-running caller logs, keeps
+        the file object alive, and every other cswap process waits it out."""
+        lock_path = tmp_path / ".lock"
+        lock = FileLock(lock_path)
+        assert lock.acquire(timeout=1.0)
+        lock_file = lock._lock_file
+        flock = locking.fcntl.flock
+
+        def failing_flock(fd, op):
+            raise OSError("unlock failed")
+
+        monkeypatch.setattr(locking.fcntl, "flock", failing_flock)
+        with pytest.raises(OSError, match="unlock failed"):
+            lock.release()
+        monkeypatch.setattr(locking.fcntl, "flock", flock)
+
+        assert lock_file.closed
+        other = FileLock(lock_path)
+        assert other.acquire(timeout=0)
+        other.release()
+
     def test_a_lock_that_cannot_be_taken_is_not_recorded_as_held(
         self, tmp_path: Path, monkeypatch
     ):
