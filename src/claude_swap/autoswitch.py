@@ -1396,6 +1396,16 @@ class AutoSwitchEngine:
                 return TickOutcome.NO_ACTION
             trigger = "failover"
 
+        # For the switch log line: the failure that set the trigger, read
+        # before a refetch below replaces `entries` and `usage`.
+        active_failure: str | None = None
+        if trigger in ("active-stale", "failover"):
+            active_value = usage.get(current)
+            active_failure = (
+                active_entry.last_error if active_entry is not None else None
+            ) or (active_value if isinstance(active_value, str) else "no reading")
+        unhealthy_ticks = self._unhealthy_ticks
+
         if (
             trigger in ("proactive", "consume-first", "priority", "active-stale")
             and self._in_cooldown(state)
@@ -1763,7 +1773,8 @@ class AutoSwitchEngine:
         def explain(num: str) -> Callable[[str | None], str]:
             return lambda left: self._switch_reason(
                 trigger, current, num, left=left, usage=usage,
-                headroom=headroom, entries=entries, settings=settings,
+                headroom=headroom, failure=active_failure,
+                unhealthy_ticks=unhealthy_ticks, settings=settings,
                 thresholds=thresholds, policies=policies, now=decided_now,
             )
 
@@ -2908,7 +2919,8 @@ class AutoSwitchEngine:
         left: str | None,
         usage: Mapping[str, dict | str | None],
         headroom: Mapping[str, float | None],
-        entries: Mapping[str, UsageEntry],
+        failure: str | None,
+        unhealthy_ticks: int,
         settings: AutoSwitchSettings,
         thresholds: Mapping[str, float],
         policies: Mapping[str, AccountPolicy],
@@ -2921,17 +2933,19 @@ class AutoSwitchEngine:
         ``left`` is the account the switch actually left. A manual switch
         during the tick can make it another than ``current``, and the line
         then names both. An unnumbered ``left`` (the config named an
-        account cswap does not manage) adds no note."""
+        account cswap does not manage) adds no note.
+
+        ``failure`` is the failure that set an ``active-stale`` or
+        ``failover`` trigger, read before a refetch replaced ``usage``.
+        ``unhealthy_ticks`` counts the checks in a row on which the active
+        account was unhealthy, of either kind, so it is printed apart from
+        the failure of this check."""
         if trigger in ("active-stale", "failover"):
-            entry = entries.get(current)
-            value = usage.get(current)
-            cause = (entry.last_error if entry is not None else None) or (
-                value if isinstance(value, str) else "no reading"
-            )
             verb = "refused" if trigger == "active-stale" else "unreadable"
             from_side = (
-                f"account {current} usage {verb} ({cause}) for "
-                f"{self._unhealthy_ticks}/{settings.unhealthy_ticks} ticks"
+                f"account {current} usage {verb} ({failure}) on this check, "
+                f"unhealthy checks in a row "
+                f"{unhealthy_ticks}/{settings.unhealthy_ticks}"
             )
         else:
             from_side = f"account {current} " + self._standing(

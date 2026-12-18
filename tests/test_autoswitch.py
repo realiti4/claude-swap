@@ -8331,8 +8331,8 @@ class TestSwitchLogNamesItsReason:
                 harness.tick_with_usage(usage)
         assert self._lines(caplog) == [
             "Auto switch 1 -> 2: failover (strategy best): account 1 usage "
-            "unreadable (no reading) for 3/3 ticks; account 2 5h 10% used "
-            "(< line 90%), line headroom 90%"
+            "unreadable (no reading) on this check, unhealthy checks in a row "
+            "3/3; account 2 5h 10% used (< line 90%), line headroom 90%"
         ]
 
     def test_consume_first(self, temp_home, caplog):
@@ -8383,8 +8383,75 @@ class TestSwitchLogNamesItsReason:
             })
         assert self._lines(caplog) == [
             "Auto switch 1 -> 2: active-stale (strategy best): account 1 "
-            "usage refused (http-429) for 1/1 ticks; account 2 has a fresh "
-            "reading, 5h 37% used (< line 90%), line headroom 63%"
+            "usage refused (http-429) on this check, unhealthy checks in a row "
+            "1/1; account 2 has a fresh reading, 5h 37% used (< line 90%), "
+            "line headroom 63%"
+        ]
+
+    def test_a_priority_failover_names_the_failure_from_before_the_refetch(
+        self, temp_home, caplog
+    ):
+        """priority-consume-first refetches every account before it switches.
+        When that refetch reads the active account, the line still names the
+        failure that set the trigger, not the reading that replaced it."""
+        h = self._three(
+            temp_home, strategy="priority-consume-first", unhealthy_ticks=1
+        )
+        h.switcher.set_account_priority("3", 100)
+        now = h.clock.now
+        failing = {
+            "1": UsageEntry(consecutive_failures=1, last_error="http-500"),
+            "2": _entry_for(_usage7(10, 10, _iso_at(now + 3600)), now),
+            "3": _entry_for(_usage7(40, 40, _iso_at(now + 7200)), now),
+        }
+        refetched = {
+            **failing, "1": _entry_for(_usage7(20, 20, _iso_at(now + 3600)), now),
+        }
+        with (
+            caplog.at_level(logging.INFO, logger="claude-swap"),
+            patch.object(
+                h.switcher, "usage_entries_by_account",
+                # The tick's own collection ends with its PollEvent; the
+                # next read is the refetch.
+                side_effect=lambda **kwargs: (
+                    refetched
+                    if any(isinstance(e, PollEvent) for e in h.events)
+                    else failing
+                ),
+            ),
+        ):
+            assert h.engine.tick() is TickOutcome.SWITCHED
+        [line] = self._lines(caplog)
+        assert line.startswith(
+            "Auto switch 1 -> 3: failover (strategy priority-consume-first): "
+            "account 1 usage unreadable (http-500) on this check, unhealthy "
+            "checks in a row 1/1, weekly reset "
+        )
+
+    def test_a_mixed_run_of_failures_is_not_counted_as_this_checks_kind(
+        self, temp_home, caplog
+    ):
+        """Two checks with no reading, then one refused with a 429: the
+        count is of unhealthy checks of either kind, so the line gives this
+        check's failure apart from it, never "429 for 3/3"."""
+        h = self._three(temp_home)
+        now = h.clock.now
+        unread = {
+            "1": _entry_for(None, now),
+            "2": TestActiveStaleLanding._read(_usage(37), now),
+            "3": TestActiveStaleLanding._read(_usage(60), now),
+        }
+        with caplog.at_level(logging.INFO, logger="claude-swap"):
+            h.tick_with_entries(unread)
+            h.tick_with_entries(unread)
+            h.tick_with_entries({
+                **unread, "1": TestActiveStaleLanding._blind(_usage(70), now),
+            })
+        assert self._lines(caplog) == [
+            "Auto switch 1 -> 2: active-stale (strategy best): account 1 "
+            "usage refused (http-429) on this check, unhealthy checks in a row "
+            "3/3; account 2 has a fresh reading, 5h 37% used (< line 90%), "
+            "line headroom 63%"
         ]
 
     def test_dry_run_writes_no_switch_line(self, harness, caplog):
@@ -8540,8 +8607,9 @@ class TestSwitchLogNamesItsReason:
             assert h.tick_with_entries(entries()) is TickOutcome.SWITCHED
         assert self._lines(caplog) == [
             "Auto switch 1 -> 2: active-stale (strategy best): account 1 "
-            "usage refused (http-429) for 2/1 ticks; account 2 has a fresh "
-            "reading, 5h 37% used (< line 90%), line headroom 63%"
+            "usage refused (http-429) on this check, unhealthy checks in a row "
+            "2/1; account 2 has a fresh reading, 5h 37% used (< line 90%), "
+            "line headroom 63%"
         ]
 
     def test_an_api_key_last_resort(self, temp_home, caplog):
