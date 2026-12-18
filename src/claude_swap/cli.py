@@ -880,6 +880,77 @@ Examples:
         sys.exit(130)
 
 
+def _desktop_swap_command(argv: list[str]) -> None:
+    """Handle `cswap desktop-swap capture|signout|now|status`.
+
+    Moves the normal Claude Desktop app's sign-in with the active account.
+    How is in ``desktop_swap.py``.
+    """
+    parser = argparse.ArgumentParser(
+        prog=f"{_prog_name()} desktop-swap",
+        description=(
+            "[EXPERIMENTAL, macOS] Keep the normal Claude Desktop app signed "
+            "in as the active account. Save each account's Desktop sign-in "
+            "once with `capture`; `autoswitch.desktop` then swaps it on "
+            "every switch."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""
+Set up, once per account:
+  cswap desktop-swap capture    # Desktop shows account A: save its sign-in
+  cswap desktop-swap signout    # save, clear it locally, open the login screen
+                                # (sign in as account B, then run capture again)
+Then:
+  cswap config set autoswitch.desktop true
+  cswap desktop-swap now        # swap now (add --force to ignore busy)
+  cswap desktop-swap status
+        """,
+    )
+    parser.add_argument("action", choices=["capture", "signout", "now", "status"])
+    parser.add_argument("--force", action="store_true", help="Swap even if a Code conversation looks active")
+    parser.add_argument("--debug", action="store_true", help="Enable debug logging")
+    args = parser.parse_args(argv)
+    try:
+        from claude_swap import desktop, desktop_swap
+
+        if not desktop.supported() or sys.platform != "darwin":
+            raise desktop.DesktopError("cswap desktop-swap works on macOS only for now.")
+        switcher = ClaudeAccountSwitcher(debug=args.debug)
+        _guard_root(switcher)
+        if args.action == "status":
+            data_dir = desktop_swap.default_data_dir()
+            shown = desktop_swap.signed_in_uuid(data_dir)
+            accounts = (switcher._get_sequence_data() or {}).get("accounts", {})
+            for num, acct in sorted(accounts.items()):
+                slot = desktop_swap._slot_for(switcher, acct)
+                marks = []
+                if (acct.get("uuid") or "").strip() == shown:
+                    marks.append("shown in Desktop")
+                marks.append("slot saved" if desktop_swap.has_slot(slot) else "no slot")
+                print(f"  {num}: {acct.get('email', '')} - {', '.join(marks)}")
+            return
+        if args.action == "capture":
+            result = desktop_swap.capture(switcher)
+        elif args.action == "signout":
+            result = desktop_swap.prepare_sign_in(switcher)
+        else:
+            from claude_swap.settings import load_settings
+
+            result = desktop_swap.reconcile(
+                switcher,
+                force=args.force,
+                idle_seconds=load_settings(switcher.backup_dir).desktop_idle_seconds,
+            )
+        print(f"{result.outcome}: {result.detail}" if result.detail else result.outcome)
+        if result.outcome in (
+            desktop_swap.SwapOutcome.FAILED, desktop_swap.SwapOutcome.CANNOT_TELL
+        ):
+            sys.exit(1)
+    except ClaudeSwitchError as e:
+        error(str(e))
+        sys.exit(1)
+
+
 def _desktop_other_account_note(
     switcher: ClaudeAccountSwitcher, email: str, last_account: str
 ) -> str:
@@ -2043,6 +2114,9 @@ def main() -> None:
         return
     if argv and argv[0] == "desktop":
         _desktop_command(argv[1:])
+        return
+    if argv and argv[0] == "desktop-swap":
+        _desktop_swap_command(argv[1:])
         return
     if argv and argv[0] == "alias":
         _alias_command(argv[1:])
