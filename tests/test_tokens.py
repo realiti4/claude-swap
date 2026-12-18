@@ -277,21 +277,27 @@ def test_a_transcript_that_cannot_be_opened_does_not_stop_the_others(env, monkey
 
 def test_an_unreadable_transcript_counts_as_unread_until_it_can_be_read(env, monkeypatch):
     # It may hold requests from any time before its last change, so the
-    # figures from then on stay lower bounds.
+    # figures from then on stay lower bounds, and nothing is folded past them.
     backup, config, project = env
     now = time.time()
     old = now - 9 * DAY
     _write(project / "a.jsonl", [_user(old), _reply(old + 1, "m0", inp=1000)])
     os.utime(project / "a.jsonl", (now - 60, now - 60))
     _write(project / "b.jsonl", [_user(now - 10), _reply(now - 9, "m1", inp=7)])
+    span = tokens.Span(ROSTER.tags()["1"], now - 10 * DAY)
     with monkeypatch.context() as denied:
         _deny(denied, "a.jsonl")
         ledger = _ledger(backup, config, clock=_clock(now))
         coverage = ledger.coverage()
         assert not coverage.complete and coverage.pending_until == pytest.approx(now - 60, abs=1)
         assert coverage.pending_bytes == (project / "a.jsonl").stat().st_size
+        [count] = ledger.span_totals([span], ROSTER)
+        assert (count.sent, count.complete) == (7, False)
+        assert not ledger._hours
     ledger.refresh(ROSTER, force=True)
-    assert ledger.coverage().complete
+    [count] = ledger.span_totals([span], ROSTER)
+    assert (count.sent, count.complete) == (1007, True)
+    assert ledger._hours and ledger.coverage().complete
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="needs a symlink")
@@ -540,6 +546,32 @@ def test_a_ledger_without_its_projects_folder_reads_the_log_only_under_its_scan_
     assert [event.kind for event in ledger._events] == ["switch"]
 
 
+def test_transcripts_and_the_cleanup_period_follow_claude_config_dir(temp_home, monkeypatch):
+    # Claude Code keeps its whole config home, transcripts included, where
+    # CLAUDE_CONFIG_DIR points; the default profile is then not read.
+    profile = temp_home / "profile"
+    project = profile / "projects" / "-home-x-myproject"
+    project.mkdir(parents=True)
+    (profile / "settings.json").write_text(json.dumps({"cleanupPeriodDays": 10}), encoding="utf-8")
+    now = time.time()
+    _write(project / "s.jsonl", [_user(now - 10), _reply(now - 9, "m1", inp=42)])
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(profile))
+    monkeypatch.setattr(tokens, "_LEDGERS", {})
+    assert tokens.transcripts_present()
+    default = temp_home / ".claude" / "projects" / "-home-x-other"
+    default.mkdir(parents=True)
+    _write(default / "d.jsonl", [_user(now - 10), _reply(now - 9, "d1", inp=5)])
+    ledger = tokens.ledger_for(temp_home / "cswap")
+    ledger.refresh(ROSTER, force=True)
+    assert [p.sent for p in ledger.prompts()] == [42]
+    assert ledger.coverage().history_from == tokens._history_floor(ledger.coverage().scanned_at, 10 * DAY)
+    # A ledger built without a home takes the variable too, and the shared
+    # ledger is the set home's.
+    assert tokens.Ledger(temp_home / "cswap").projects_dir == (profile / "projects").resolve()
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR")
+    assert tokens.ledger_for(temp_home / "cswap") is not ledger
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="needs a symlink")
 def test_a_profile_that_links_projects_knows_each_transcript_under_one_key(temp_home, monkeypatch):
     # A `cswap run` profile links projects/ to the default one; whichever
@@ -560,6 +592,58 @@ def test_a_profile_that_links_projects_knows_each_transcript_under_one_key(temp_
     assert by_profile.cache_path == by_default.cache_path == backup / "history" / tokens.CACHE_FILENAME
     by_profile.refresh(ROSTER, force=True)
     assert by_profile._files == by_default._files
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="needs a symlink")
+def test_a_profile_that_links_projects_keeps_its_own_cleanup_period(temp_home, monkeypatch):
+    # Claude Code run under the profile deletes by the profile's settings.
+    shared = temp_home / ".claude" / "projects" / "-home-x-myproject"
+    shared.mkdir(parents=True)
+    now = time.time()
+    _write(shared / "s.jsonl", [_user(now - 10), _reply(now - 9, "m1", inp=42)])
+    profile = temp_home / "profile"
+    profile.mkdir()
+    os.symlink(temp_home / ".claude" / "projects", profile / "projects")
+    (profile / "settings.json").write_text(json.dumps({"cleanupPeriodDays": 10}), encoding="utf-8")
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(profile))
+    monkeypatch.setattr(tokens, "_LEDGERS", {})
+    ledger = tokens.ledger_for(temp_home / "cswap")
+    ledger.refresh(ROSTER, force=True)
+    coverage = ledger.coverage()
+    assert coverage.history_from == tokens._history_floor(coverage.scanned_at, 10 * DAY)
+
+
+def test_a_scan_under_another_config_home_keeps_to_its_own_ledger(temp_home, monkeypatch):
+    # The default profile cannot read a transcript of nine days ago yet. A
+    # refresh under another CLAUDE_CONFIG_DIR reads a projects/ of its own;
+    # it neither forgets the default's files nor folds past that request.
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    backup = temp_home / "cswap"
+    now = time.time()
+    old = now - 9 * DAY
+    default = temp_home / ".claude" / "projects" / "-home-x-myproject"
+    default.mkdir(parents=True)
+    _write(default / "a.jsonl", [_user(old), _reply(old + 1, "m0", inp=1000)])
+    os.utime(default / "a.jsonl", (now - 60, now - 60))
+    _write(default / "b.jsonl", [_user(now - 10), _reply(now - 9, "m1", inp=7)])
+    profile = temp_home / "profile"
+    other = profile / "projects" / "-home-x-other"
+    other.mkdir(parents=True)
+    _write(other / "o.jsonl", [_user(now - 20), _reply(now - 19, "o1", inp=5)])
+    span = tokens.Span(ROSTER.tags()["1"], now - 10 * DAY)
+    with monkeypatch.context() as denied:
+        _deny(denied, "a.jsonl")
+        tokens.Ledger(backup, clock=_clock(now)).refresh(ROSTER, force=True)
+        denied.setenv("CLAUDE_CONFIG_DIR", str(profile))
+        elsewhere = tokens.Ledger(backup, clock=_clock(now))
+        elsewhere.refresh(ROSTER, force=True)
+    [count] = elsewhere.span_totals([span], ROSTER)
+    assert (count.sent, count.complete) == (5, True)
+    ledger = tokens.Ledger(backup, clock=_clock(now))
+    assert ledger.cache_path.name == tokens.CACHE_FILENAME != elsewhere.cache_path.name
+    ledger.refresh(ROSTER, force=True)
+    [count] = ledger.span_totals([span], ROSTER)
+    assert (count.sent, count.complete) == (1007, True)
 
 
 # -- Edge cases raised in review of #612 (zyuzka) ----------------------------
@@ -1392,9 +1476,61 @@ def test_a_session_entry_outlives_its_aged_out_requests_while_its_file_is_tracke
     roster = _with_logins()
     ledger = _ledger(backup, config, roster)
     started = ledger._session_starts()["s"]
-    ledger._prune(now)  # every request is now older than the cutoff
+    ledger._fold(now + tokens.RETENTION_S + 2 * 3600, roster)  # folds every request
     assert not ledger._requests
     assert ledger._session_starts()["s"] == started
+
+
+def test_a_run_session_keeps_its_start_once_its_first_request_is_folded(env):
+    # `cswap run 2` began nine days ago while 1 was the default login; the
+    # log then switched 1 -> 2 and 2 -> 3. With its first request folded, it
+    # still began on 1, so its later requests stay account 2's.
+    backup, config, project = env
+    now = time.time()
+    _log_switches(backup, (now - 5 * DAY, "1", "2"), (now - 2 * DAY, "2", "3"))
+    _write(project / "run.jsonl", [
+        _owner("acct-2"), _user(now - 9 * DAY), _reply(now - 9 * DAY + 1, "m1"),
+        _user(now - 4 * DAY), _reply(now - 4 * DAY + 1, "m2"),
+        _user(now - 3600), _reply(now - 3599, "m3"),
+    ])
+    roster = _with_logins({**LOGINS, ("acct-3", "org-1"): "3"}, active="3")
+    ledger = _ledger(backup, config, roster, clock=_clock(now))
+    assert {r.msg_id for r in ledger._requests} == {"m2", "m3"}
+    totals = ledger.totals(0, roster)
+    assert {slot: row["calls"] for slot, row in totals.items()} == {"2": 2}
+
+
+def test_a_resume_keeps_its_own_first_request_as_its_start_once_folded(env):
+    # A default-login resume on account 2 of a session begun on 1 copies m1,
+    # sends m2 while 2 is the default login, and m3 after a switch to 3.
+    # With m1 and m2 folded, it still started at m2, on its owner's account,
+    # so m3 follows the switch. The copy is kept under the resume.
+    backup, config, project = env
+    now = time.time()
+    _log_switches(backup, (now - 11 * DAY, "1", "2"), (now - 5 * DAY, "2", "3"))
+    copied = [_user(now - 12 * DAY), _reply(now - 12 * DAY + 1, "m1")]
+    _write(project / "b-orig.jsonl", [_owner("acct-1"), *copied])
+    _write(project / "a-resume.jsonl", [
+        _owner("acct-2"), *copied, _user(now - 10 * DAY), _reply(now - 10 * DAY + 1, "m2"),
+        _user(now - 3600), _reply(now - 3599, "m3"),
+    ])
+    roster = _with_logins({**LOGINS, ("acct-3", "org-1"): "3"}, active="3")
+    ledger = _ledger(backup, config, roster, clock=_clock(now))
+    assert {r.msg_id for r in ledger._requests} == {"m3"}
+    totals = ledger.totals(0, roster)
+    assert {slot: row["calls"] for slot, row in totals.items()} == {"3": 1}
+
+
+def test_the_fold_drops_the_copies_of_the_requests_it_folds(env):
+    backup, config, project = env
+    now = time.time()
+    old = now - 9 * DAY
+    copied = [_user(old), _reply(old + 1, "m1")]
+    _write(project / "a.jsonl", copied)
+    _write(project / "b.jsonl", [*copied, _user(now - 10), _reply(now - 9, "m2")])
+    ledger = _ledger(backup, config, clock=_clock(now))
+    assert ledger._hours and {r.msg_id for r in ledger._requests} == {"m2"}
+    assert ledger._copies == {}
 
 
 def test_a_session_keeps_its_entry_while_its_requests_outlive_its_deleted_transcript(env):
@@ -1404,7 +1540,7 @@ def test_a_session_keeps_its_entry_while_its_requests_outlive_its_deleted_transc
     roster = _with_logins()
     ledger = _ledger(backup, config, roster)
     (project / "run.jsonl").unlink()
-    ledger.refresh(roster, force=True)  # forgets the file, then prunes
+    ledger.refresh(roster, force=True)  # forgets the file, then folds and prunes
     assert set(ledger.totals(0, roster)) == {"2"}
 
 
@@ -1987,7 +2123,7 @@ def test_a_session_decided_again_for_a_stored_login_keeps_that_decision_where_no
     live_alone = tokens.Roster({"1": ROSTER.slots["1"]}, "1", logins)
     for reader in (ledger, tokens.Ledger(backup, config_dir=config)):
         assert {slot: row["calls"] for slot, row in reader.totals(0, unnamed).items()} == {"2": 1, "3": 1}
-        assert set(reader.totals(0, live_alone)) == {"?"}
+        assert reader.span_totals([tokens.Span(ROSTER.tags()["1"], 0.0)], live_alone)[0].sent == 0
 
 
 def test_an_owner_change_read_by_a_cancelled_refresh_drops_the_decision_made_for_the_old_owner(env):
@@ -2037,6 +2173,30 @@ def test_a_transcript_read_again_from_its_start_places_each_owner_record_where_i
     again = _ledger(backup, config, roster)
     assert again._sessions["s"][tokens._OWNERS] == records
     assert set(again.totals(0, roster)) == {"1"}
+
+
+def test_a_resume_read_again_once_its_copy_is_folded_stays_under_its_own_record(env):
+    # The `cswap run 2` session a-old sent r1 nine days ago. Its default-login
+    # resume b-new holds the copy under the copied record, then its own
+    # record, account 1, and r2. Read again from the start once r1 is folded,
+    # each record of b-new is placed where it was, and r2 goes by time.
+    backup, config, project = env
+    now = time.time()
+    copied = [_user(now - 9 * DAY), _reply(now - 9 * DAY + 1, "r1")]
+    _write(project / "a-old.jsonl", [_owner("acct-2"), *copied])
+    _write(project / "b-new.jsonl", [_owner("acct-2"), *copied, _owner("acct-1"),
+                                     _user(now - 10), _reply(now - 9, "r2")])
+    roster = _with_logins()
+    ledger = _ledger(backup, config, roster, clock=_clock(now))
+    assert [r.msg_id for r in ledger._requests] == ["r2"]
+    assert {slot: row["calls"] for slot, row in ledger.totals(0, roster).items()} == {"1": 1}
+    cache = backup / "history" / tokens.CACHE_FILENAME
+    raw = json.loads(cache.read_text())
+    raw["files"] = {}
+    cache.write_text(json.dumps(raw))
+    again = _ledger(backup, config, roster, clock=_clock(now))
+    assert again._sessions["b-new"][tokens._OWNERS] == ledger._sessions["b-new"][tokens._OWNERS]
+    assert {slot: row["calls"] for slot, row in again.totals(0, roster).items()} == {"1": 1}
 
 
 def test_an_owner_record_in_a_subagent_transcript_does_not_override_the_session_s(env):
@@ -2213,9 +2373,25 @@ def test_with_no_switch_logged_a_renumbering_does_not_stop_pinning(env):
     assert set(_ledger(backup, config, roster).totals(0, roster)) == {"2"}
 
 
+def test_a_run_session_counts_in_its_owner_s_figures_and_folds_into_its_hours(env):
+    backup, config, project = env
+    now = time.time()
+    old = now - 9 * DAY
+    _write(project / "run.jsonl", [_owner("acct-2"), _user(old), _reply(old + 1, "m1", inp=100),
+                                   _user(now - 10), _reply(now - 9, "m2", inp=7)])
+    roster = _with_logins()
+    ledger = _ledger(backup, config, roster, clock=_clock(now))
+    assert ledger._hours and all(r.sent_ts >= ledger.coverage().ingest_from for r in ledger._requests)
+    one, two = (roster.tags()[slot] for slot in ("1", "2"))
+    assert set(ledger._hours) == {two}
+    counts = ledger.span_totals([tokens.Span(one, now - 10 * DAY), tokens.Span(two, now - 10 * DAY)], roster)
+    assert [c.sent for c in counts] == [0, 107]
+
+
 def test_a_default_login_session_keeps_its_split_when_its_account_is_removed(env):
     # Owned by account 1, the default login when it began: credited by time
-    # around the switch to 2, and still so once account 1 is removed.
+    # around the switch to 2, and still so once account 1 is removed, in
+    # the totals and in the hours the fold then writes.
     backup, config, project = env
     now = time.time()
     base = now - 9 * DAY
@@ -2229,11 +2405,17 @@ def test_a_default_login_session_keeps_its_split_when_its_account_is_removed(env
     removed = _with_logins({("acct-2", "org-1"): "2"}, active="2", slots={"2": "two@x\n"})
     ledger.refresh(removed, force=True)
     assert {slot: row["calls"] for slot, row in ledger.totals(0).items()} == {"?": 1, "2": 1}
+    ledger.clock = _clock(now)
+    ledger.refresh(removed, force=True)  # folds both requests
+    assert not ledger._requests
+    two = removed.tags()["2"]
+    [count] = ledger.span_totals([tokens.Span(two, now - 10 * DAY)], removed)
+    assert count.sent == 7
 
 
 def test_a_run_session_of_an_account_removed_since_shows_as_unknown(env):
-    # Its requests stay with the account's identity rather than going to the
-    # default login.
+    # Its requests stay with the account's identity, like the hours folded
+    # before the removal, rather than going to the default login.
     backup, config, project = env
     now = time.time()
     _write(project / "run.jsonl", [_owner("acct-2"), _user(now - 10), _reply(now - 9, "m1")])
@@ -2330,6 +2512,262 @@ def test_a_second_scan_within_the_throttle_reads_nothing_new(env):
     assert again.prompts()[0].calls == 2
 
 
+@pytest.mark.parametrize("forced", [True, False], ids=["forced", "after-the-throttle"])
+def test_a_scan_that_reads_and_changes_nothing_stamps_its_start_and_leaves_the_ledger(env, monkeypatch, forced):
+    # Rewriting a heavy ledger takes most of a second. The stamp beside it
+    # keeps when the scan started, for the throttle and the pause rule. Both
+    # scans fall in one hour, since a scan in the next moves the fold line.
+    backup, config, project = env
+    now = _when(2026, 12, 10, 12, 10)
+    _append(project / "s.jsonl", now - 100, "m1")
+    _ledger(backup, config, clock=_clock(now))
+    cache = backup / "history" / tokens.CACHE_FILENAME
+    saved, mtime_ns = cache.read_bytes(), cache.stat().st_mtime_ns
+    again = tokens.Ledger(backup, config_dir=config, clock=_clock(now + 60))  # another process
+    assert again.refresh(ROSTER, force=forced)
+    assert (cache.read_bytes(), cache.stat().st_mtime_ns) == (saved, mtime_ns)
+    later = tokens.Ledger(backup, config_dir=config, clock=_clock(now + 70))
+    assert later.coverage().scanned_at == now + 60
+    # A refresh within the throttle of the stamped scan reads nothing.
+    walks = []
+    monkeypatch.setattr(later, "_walk", lambda *args: walks.append(args) or ([], False))
+    assert later.refresh(ROSTER)
+    assert walks == []
+
+
+def test_a_stamp_written_after_the_load_counts_before_the_next_refresh(env, monkeypatch):
+    backup, config, project = env
+    now = _when(2026, 12, 10, 12, 10)
+    _append(project / "s.jsonl", now - 100, "m1")
+    _ledger(backup, config, clock=_clock(now))
+    first = tokens.Ledger(backup, config_dir=config, clock=_clock(now + 70))
+    tokens.Ledger(backup, config_dir=config, clock=_clock(now + 60)).refresh(ROSTER, force=True)
+    walks = []
+    monkeypatch.setattr(first, "_walk", lambda *args: walks.append(args) or ([], False))
+    assert first.refresh(ROSTER)
+    assert walks == [] and first.coverage().scanned_at == now + 60
+
+
+@pytest.mark.parametrize("change", ["line-without-request", "log-line", "file-deleted"])
+def test_a_scan_that_reads_or_changes_anything_saves_the_ledger(env, change):
+    backup, config, project = env
+    now = _when(2026, 12, 10, 12, 10)
+    _append(project / "s.jsonl", now - 100, "m1")
+    _append(project / "t.jsonl", now - 90, "m2")
+    _ledger(backup, config, clock=_clock(now))
+    if change == "line-without-request":
+        _write(project / "s.jsonl", [_tool_result(now - 50)], mode="a")
+        os.utime(project / "s.jsonl", (now - 49, now - 49))
+    elif change == "log-line":
+        _log_switches(backup, (now - 40, "1", "2"))
+    else:
+        (project / "t.jsonl").unlink()
+    assert tokens.Ledger(backup, config_dir=config, clock=_clock(now + 60)).refresh(ROSTER, force=True)
+    raw = json.loads((backup / "history" / tokens.CACHE_FILENAME).read_text(encoding="utf-8"))
+    assert raw["scannedAt"] == now + 60
+    size = (project / "s.jsonl").stat().st_size
+    assert {
+        "line-without-request": any(info["off"] == size for info in raw["files"].values()),
+        "log-line": len(raw["events"]) == 1,
+        "file-deleted": len(raw["files"]) == 1,
+    }[change]
+
+
+@pytest.mark.parametrize("before", ["throttled-refresh", "cancelled-scan"])
+def test_a_scan_that_reads_nothing_saves_what_the_ledger_took_in_since_its_last_save(env, before):
+    # The same ledger took in a log line within the throttle, or read a
+    # request in a scan cancelled before its save. The next scan reads
+    # nothing new, and the file still lacks it.
+    backup, config, project = env
+    now = _when(2026, 12, 10, 12, 10)
+    _append(project / "s.jsonl", now - 100, "m1")
+    ledger = _ledger(backup, config, clock=_clock(now))
+    ledger.clock = _clock(now + 10)
+    if before == "throttled-refresh":
+        _log_switches(backup, (now + 5, "1", "2"))
+        assert ledger.refresh(ROSTER)
+    else:
+        _append(project / "s.jsonl", now + 5, "m2")
+        cancel = threading.Event()
+        scan_file = tokens.Ledger._scan_file
+
+        def read_then_cancel(self, *args, **kwargs):
+            finished = scan_file(self, *args, **kwargs)
+            cancel.set()
+            return finished
+
+        with pytest.MonkeyPatch.context() as patched:
+            patched.setattr(tokens.Ledger, "_scan_file", read_then_cancel)
+            assert ledger.refresh(ROSTER, cancel=cancel, force=True)
+    ledger.clock = _clock(now + 30)
+    assert ledger.refresh(ROSTER, force=True)
+    raw = json.loads((backup / "history" / tokens.CACHE_FILENAME).read_text(encoding="utf-8"))
+    assert raw["scannedAt"] == now + 30
+    assert (len(raw["events"]), len(raw["requests"])) == {"throttled-refresh": (1, 1), "cancelled-scan": (0, 2)}[before]
+
+
+def test_a_scan_that_decides_a_session_for_its_own_login_saves_the_decision(env):
+    # The run session's login is stored after the first read. The next scan
+    # reads nothing new but credits the session to it, and a command whose
+    # roster names no login keeps that decision, read from the file.
+    backup, config, project = env
+    now = _when(2026, 12, 10, 12, 10)
+    _write(project / "run.jsonl", [_owner("acct-2"), _user(now - 100), _reply(now - 99, "m1")])
+    _ledger(backup, config, clock=_clock(now))
+    _ledger(backup, config, _with_logins(), clock=_clock(now + 60))
+    totals = tokens.Ledger(backup, config_dir=config).totals(0, tokens.Roster(ROSTER.slots, "1"))
+    assert {slot: row["calls"] for slot, row in totals.items()} == {"2": 1}
+
+
+def test_a_scan_that_moves_the_history_start_saves_it(env):
+    # Thirty hours after the last scan, with a cleanup period of a day, a scan
+    # reads nothing new but moves the history start, which the next command
+    # reads from the file.
+    backup, config, project = env
+    (config / "settings.json").write_text(json.dumps({"cleanupPeriodDays": 1}))
+    _append(project / "s.jsonl", _when(2026, 12, 10, 12), "m1")
+    before = _ledger(backup, config, clock=_clock(_when(2026, 12, 11))).coverage().history_from
+    moved = _ledger(backup, config, clock=_clock(_when(2026, 12, 12, 6))).coverage().history_from
+    assert moved > before
+    assert tokens.Ledger(backup, config_dir=config).coverage().history_from == moved
+
+
+def test_a_scan_whose_walk_is_cut_short_saves_that_files_may_be_unread(env, monkeypatch):
+    # The deadline stops the walk before it lists every file and nothing is
+    # read: the next command reads from the file that a figure may be low.
+    backup, config, project = env
+    now = _when(2026, 12, 10, 12, 10)
+    _write(project / "s.jsonl", [_user(now - 100), _reply(now - 99, "m1")])
+    _ledger(backup, config, clock=_clock(now))
+    cut = tokens.Ledger(backup, config_dir=config, clock=_clock(now + 60))
+    walk = cut._walk
+    monkeypatch.setattr(cut, "_walk", lambda stop_at: (walk(stop_at)[0], True))
+    assert cut.refresh(ROSTER, force=True)
+    assert tokens.Ledger(backup, config_dir=config).coverage().pending_until == now + 60
+
+
+def test_a_stamped_scan_is_the_last_one_for_the_cleanup_pause(env):
+    # Twenty hours after a save a scan finds nothing new; twenty hours later,
+    # 40 hours after the save, no pause longer than a day has passed.
+    backup, config, project = env
+    (config / "settings.json").write_text(json.dumps({"cleanupPeriodDays": 1}))
+    _append(project / "s.jsonl", _when(2026, 12, 10, 12), "m1")
+    history_from = _ledger(backup, config, clock=_clock(_when(2026, 12, 11))).coverage().history_from
+    _ledger(backup, config, clock=_clock(_when(2026, 12, 11, 20)))
+    assert _ledger(backup, config, clock=_clock(_when(2026, 12, 12, 16))).coverage().history_from == history_from
+
+
+@pytest.mark.parametrize("stamp", [
+    lambda mtime_ns, at: json.dumps({"ledger": mtime_ns + 1, "scannedAt": at}),
+    lambda mtime_ns, at: json.dumps({"ledger": str(mtime_ns), "scannedAt": at}),
+    lambda mtime_ns, at: json.dumps({"ledger": mtime_ns, "scannedAt": "x"}),
+    lambda mtime_ns, at: json.dumps([mtime_ns, at]),
+    lambda mtime_ns, at: "{",
+], ids=["another-file", "mtime-text", "time-text", "list", "not-json"])
+def test_a_stamp_of_another_ledger_file_or_a_damaged_one_is_ignored(env, stamp):
+    backup, config, project = env
+    now = time.time()
+    _write(project / "s.jsonl", [_user(now - 100), _reply(now - 99, "m1")])
+    _ledger(backup, config, clock=_clock(now))
+    cache = backup / "history" / tokens.CACHE_FILENAME
+    cache.with_name(cache.name + ".scanned").write_text(stamp(cache.stat().st_mtime_ns, now + 600))
+    assert tokens.Ledger(backup, config_dir=config).coverage().scanned_at == now
+
+
+def test_a_scan_that_changes_nothing_saves_a_ledger_file_removed_since_the_load(env):
+    backup, config, project = env
+    now = _when(2026, 12, 10, 12, 10)
+    _append(project / "s.jsonl", now - 100, "m1")
+    ledger = _ledger(backup, config, clock=_clock(now))
+    cache = backup / "history" / tokens.CACHE_FILENAME
+    cache.unlink()
+    ledger.clock = _clock(now + 60)
+    assert ledger.refresh(ROSTER, force=True)
+    assert json.loads(cache.read_text(encoding="utf-8"))["scannedAt"] == now + 60
+
+
+def test_a_scan_whose_stamp_cannot_be_written_saves_the_ledger(env, monkeypatch):
+    # Else nothing would keep when the scan started.
+    backup, config, project = env
+    now = _when(2026, 12, 10, 12, 10)
+    _append(project / "s.jsonl", now - 100, "m1")
+    _ledger(backup, config, clock=_clock(now))
+    ledger = tokens.Ledger(backup, config_dir=config, clock=_clock(now + 60))
+    write = tokens.atomic_write_bytes
+
+    def no_stamp(path, data, **kwargs):
+        if path == ledger.stamp_path:
+            raise PermissionError("read-only")
+        write(path, data, **kwargs)
+
+    monkeypatch.setattr(tokens, "atomic_write_bytes", no_stamp)
+    assert ledger.refresh(ROSTER, force=True)
+    assert json.loads(ledger.cache_path.read_text(encoding="utf-8"))["scannedAt"] == now + 60
+    assert not ledger.stamp_path.exists()
+
+
+def test_a_stamp_older_than_the_ledger_file_s_scan_leaves_the_last_scan_at_the_file_s(env):
+    # A scan whose clock was read before another process saved stamps a
+    # start older than that save's, for the file as saved.
+    backup, config, project = env
+    now = _when(2026, 12, 10, 12, 10)
+    _append(project / "s.jsonl", now - 100, "m1")
+    _ledger(backup, config, clock=_clock(now))
+    cache = backup / "history" / tokens.CACHE_FILENAME
+    stamp = {"ledger": cache.stat().st_mtime_ns, "scannedAt": now - 600}
+    cache.with_name(cache.name + ".scanned").write_text(json.dumps(stamp))
+    assert tokens.Ledger(backup, config_dir=config).coverage().scanned_at == now
+
+
+def test_each_ledger_file_keeps_a_stamp_of_its_own(env, temp_home):
+    # Another config home's projects/ folder has a ledger file of its own
+    # in the same history/, and each scan that changes nothing stamps it.
+    backup, config, project = env
+    profile = temp_home / "profile"
+    other = profile / "projects" / "-home-x-other"
+    other.mkdir(parents=True)
+    now = _when(2026, 12, 10, 12, 10)
+    _append(project / "s.jsonl", now - 100, "m1")
+    _append(other / "o.jsonl", now - 90, "o1")
+    homes = (config, profile)
+    caches = [_ledger(backup, home, clock=_clock(now)).cache_path for home in homes]
+    # A stamp names its ledger file by mtime; two saves in one clock tick can share one.
+    mtimes = [caches[0].stat().st_mtime_ns, caches[0].stat().st_mtime_ns + 10**9]
+    os.utime(caches[1], ns=(mtimes[1], mtimes[1]))
+    for home in homes:
+        assert tokens.Ledger(backup, config_dir=home, clock=_clock(now + 60)).refresh(ROSTER, force=True)
+    assert [cache.stat().st_mtime_ns for cache in caches] == mtimes
+    assert [tokens.Ledger(backup, config_dir=home).coverage().scanned_at for home in homes] == [now + 60] * 2
+
+
+def test_a_scan_that_moves_only_the_fold_line_saves_it(env):
+    # An hour on, the fold line moves an hour though no request is old
+    # enough to fold, and the next command reads it from the file.
+    backup, config, project = env
+    now = _when(2026, 12, 10, 12, 10)
+    _append(project / "s.jsonl", now - 100, "m1")
+    first = _ledger(backup, config, clock=_clock(now)).coverage().ingest_from
+    _ledger(backup, config, clock=_clock(now + 3600))
+    assert tokens.Ledger(backup, config_dir=config).coverage().ingest_from == first + 3600
+
+
+def test_a_scan_that_moves_only_the_history_start_saves_it(env):
+    # A ledger file can hold a model start after its history start
+    # (Coverage.models_from). A pause longer than the cleanup period then
+    # moves the history start up to the cleanup line, short of the model start.
+    backup, config, project = env
+    (config / "settings.json").write_text(json.dumps({"cleanupPeriodDays": 1}))
+    _append(project / "s.jsonl", _when(2026, 12, 10, 12), "m1")
+    _ledger(backup, config, clock=_clock(_when(2026, 12, 11)))
+    cache = backup / "history" / tokens.CACHE_FILENAME
+    raw = json.loads(cache.read_text(encoding="utf-8"))
+    raw["modelsFrom"] = _when(2026, 12, 11, 12)
+    cache.write_text(json.dumps(raw), encoding="utf-8")
+    _ledger(backup, config, clock=_clock(_when(2026, 12, 12, 6)))
+    coverage = tokens.Ledger(backup, config_dir=config).coverage()
+    assert (coverage.history_from, coverage.models_from) == (_when(2026, 12, 11, 6), _when(2026, 12, 11, 12))
+
+
 @pytest.mark.parametrize("platform", ["linux", "darwin", "win32"])
 def test_on_windows_any_unread_file_leaves_every_span_incomplete(monkeypatch, platform):
     # Elsewhere a span that starts after the newest unread file's mtime is
@@ -2389,6 +2827,8 @@ def test_a_never_scanned_ledger_covers_nothing(env):
     backup, config, project = env
     ledger = tokens.Ledger(backup, config_dir=config)
     assert not ledger.coverage().covers(0)
+    [count] = ledger.span_totals([tokens.Span("x", 0)], ROSTER)
+    assert not count.complete
 
 
 def test_a_save_between_the_reload_and_the_file_lock_is_kept(env, monkeypatch):
@@ -2434,12 +2874,13 @@ def test_a_walk_cut_by_the_deadline_leaves_figures_from_before_the_scan_incomple
     monkeypatch.setattr(tokens, "SAVE_RESERVE_S", 0.0)
     monkeypatch.setattr(tokens, "SAVE_RESERVE_PER_REQUEST_S", 0.0)
     _ticking_monotonic(monkeypatch)
+    span = tokens.Span(ROSTER.tags()["1"], now - 200)
     ledger.refresh(ROSTER, deadline=tokens.time.monotonic(), force=True)
     assert not ledger.coverage().complete
-    assert (ledger.totals(now - 200)["1"]["sent"], ledger.coverage().covers(now - 200)) == (600, False)
+    assert [(c.sent, c.complete) for c in ledger.span_totals([span], ROSTER)] == [(600, False)]
     ledger.refresh(ROSTER)  # inside REFRESH_MIN_S, not forced
     assert ledger.coverage().complete
-    assert (ledger.totals(now - 200)["1"]["sent"], ledger.coverage().covers(now - 200)) == (50_600, True)
+    assert [(c.sent, c.complete) for c in ledger.span_totals([span], ROSTER)] == [(50_600, True)]
 
 
 # -- Older history -----------------------------------------------------------
@@ -2448,6 +2889,210 @@ def test_a_walk_cut_by_the_deadline_leaves_figures_from_before_the_scan_incomple
 def _clock(ts):
     return lambda: ts
 
+
+def test_old_requests_are_folded_into_hourly_sums_and_the_period_sum_is_unchanged(env):
+    backup, config, project = env
+    now = time.time()
+    old, recent = now - 20 * DAY, now - 2 * DAY
+    _write(project / "s.jsonl", [_user(old), _reply(old + 1, "m1", inp=100, out=3),
+                                 _user(recent), _reply(recent + 1, "m2", inp=7, out=1)])
+    tag = ROSTER.tags()["1"]
+    span = tokens.Span(tag, now - 30 * DAY)
+    ledger = _ledger(backup, config, clock=_clock(now))
+    [before] = ledger.span_totals([span], ROSTER)
+    assert (before.sent, before.received, before.complete) == (107, 4, True)
+    assert len(ledger._requests) == 1 and ledger._hours[tag]
+    assert ledger.totals(0)["1"]["calls"] == 1  # the per-prompt views keep 8 days
+    [after] = tokens.Ledger(backup, config_dir=config).span_totals([span], ROSTER)
+    assert (after.sent, after.received) == (107, 4)
+
+
+def test_the_fold_waits_for_a_complete_scan(env, monkeypatch):
+    backup, config, project = env
+    now = time.time()
+    old = now - 20 * DAY
+    _write(project / "s.jsonl", [_user(old + i, f"p{i}") if i % 2 == 0 else _reply(old + i, f"m{i}")
+                                 for i in range(40)])
+    monkeypatch.setattr(tokens, "READ_CHUNK", 400)
+    monkeypatch.setattr(tokens, "MIN_SCAN_S", 0.0)
+    monkeypatch.setattr(tokens, "SAVE_RESERVE_S", 0.0)
+    monkeypatch.setattr(tokens, "SAVE_RESERVE_PER_REQUEST_S", 0.0)
+    _ticking_monotonic(monkeypatch)
+    ledger = tokens.Ledger(backup, config_dir=config, clock=_clock(now))
+    ledger.refresh(ROSTER, deadline=tokens.time.monotonic() + 5, force=True)
+    assert not ledger.coverage().complete
+    assert ledger._hours == {} and ledger._requests
+    ledger.refresh(ROSTER, force=True)
+    assert ledger.coverage().complete and not ledger._requests
+
+
+def test_a_copy_older_than_the_fold_line_is_not_counted_again(env):
+    backup, config, project = env
+    now = time.time()
+    old = now - 20 * DAY
+    _write(project / "first.jsonl", [_user(old), _reply(old + 1, "m1", inp=100)])
+    _ledger(backup, config, clock=_clock(now))
+    _write(project / "resumed.jsonl", [_user(old), _reply(old + 1, "m1", inp=100)])
+    ledger = _ledger(backup, config, clock=_clock(now))
+    [count] = ledger.span_totals([tokens.Span(ROSTER.tags()["1"], now - 30 * DAY)], ROSTER)
+    assert count.sent == 100
+
+
+def test_hours_older_than_the_history_floor_are_dropped(env):
+    backup, config, project = env
+    now = time.time()
+    ancient = now - (tokens.HISTORY_DAYS + 2) * DAY
+    _write(project / "s.jsonl", [_user(ancient), _reply(ancient + 1, "m1", inp=100),
+                                 _user(now - 10), _reply(now - 9, "m2", inp=1)])
+    ledger = _ledger(backup, config, clock=_clock(now))
+    assert ledger._hours == {}
+    [count] = ledger.span_totals([tokens.Span(ROSTER.tags()["1"], 0)], ROSTER)
+    assert (count.sent, count.complete) == (1, False)  # before the history floor
+
+
+def test_resumed_pieces_equal_one_pass_with_the_fold(env, monkeypatch):
+    backup, config, project = env
+    now = time.time()
+    records = []
+    for i in range(30):
+        at = now - 20 * DAY + i * 3600 * 20
+        records += [_user(at, f"p{i}"), _reply(at + 1, f"m{i}", inp=i + 1, out=1)]
+    _write(project / "s.jsonl", records)
+    one_shot = _ledger(backup / "one", config, clock=_clock(now))
+    monkeypatch.setattr(tokens, "READ_CHUNK", 400)
+    monkeypatch.setattr(tokens, "MIN_SCAN_S", 0.0)
+    monkeypatch.setattr(tokens, "SAVE_RESERVE_S", 0.0)
+    monkeypatch.setattr(tokens, "SAVE_RESERVE_PER_REQUEST_S", 0.0)
+    _ticking_monotonic(monkeypatch)
+    pieces = tokens.Ledger(backup / "pieces", config_dir=config, clock=_clock(now))
+    for _ in range(100):
+        pieces.refresh(ROSTER, deadline=tokens.time.monotonic() + 6, force=True)
+        if pieces.coverage().complete:
+            break
+    assert pieces.coverage().complete
+    span = tokens.Span(ROSTER.tags()["1"], now - 30 * DAY)
+    assert pieces.span_totals([span], ROSTER) == one_shot.span_totals([span], ROSTER)
+    assert pieces._hours == one_shot._hours
+    assert pieces.totals(0) == one_shot.totals(0)
+
+
+def test_history_starts_where_claude_code_stops_deleting_sessions(env):
+    # Claude Code deletes sessions older than cleanupPeriodDays, so a first
+    # scan can account for nothing older than that.
+    backup, config, project = env
+    now = time.time()
+    (config / "settings.json").write_text(json.dumps({"cleanupPeriodDays": 10}))
+    _write(project / "s.jsonl", [_user(now - 10), _reply(now - 9, "m1")])
+    ledger = _ledger(backup, config, clock=_clock(now))
+    assert ledger.coverage().history_from == tokens._floor_hour(now - 10 * DAY)
+    assert not ledger.coverage().covers(now - 11 * DAY)
+    assert ledger.coverage().covers(now - 9 * DAY)
+
+
+
+def test_a_cleanup_period_past_any_number_reads_as_unset(env):
+    backup, config, project = env
+    now = time.time()
+    (config / "settings.json").write_text('{"cleanupPeriodDays": 1e400}')
+    _write(project / "s.jsonl", [_user(now - 10), _reply(now - 9, "m1")])
+    ledger = _ledger(backup, config, clock=_clock(now))
+    assert ledger.coverage().history_from == tokens._floor_hour(now - 30 * DAY)
+
+
+def test_history_reaches_the_floor_when_claude_code_keeps_sessions_longer(env):
+    backup, config, project = env
+    now = time.time()
+    days = tokens.HISTORY_DAYS + 10
+    (config / "settings.json").write_text(json.dumps({"cleanupPeriodDays": days}))
+    _write(project / "s.jsonl", [_user(now - 10), _reply(now - 9, "m1")])
+    ledger = _ledger(backup, config, clock=_clock(now))
+    assert ledger.coverage().history_from == tokens._floor_hour(now - tokens.HISTORY_S)
+
+
+def test_a_cold_build_reads_back_only_as_far_as_claude_code_keeps_sessions(env):
+    # The hourly sums reach back further than Claude Code keeps sessions, so
+    # a first scan neither opens older files nor counts older requests.
+    backup, config, project = env
+    now = time.time()
+    stale = now - 35 * DAY
+    _write(project / "stale.jsonl", [_user(stale), _reply(stale + 1, "m1", inp=100)])
+    os.utime(project / "stale.jsonl", (stale + 1, stale + 1))
+    long_ago = now - 31 * DAY
+    _write(project / "long.jsonl", [_user(long_ago), _reply(long_ago + 1, "m2", inp=10),
+                                    _user(now - 10), _reply(now - 9, "m3", inp=1)])
+    ledger = _ledger(backup, config, clock=_clock(now))
+    assert ledger._hours == {}
+    [count] = ledger.span_totals([tokens.Span(ROSTER.tags()["1"], 0)], ROSTER)
+    assert count.sent == 1
+
+
+def test_a_scan_weeks_later_keeps_the_hourly_sums_and_the_history_start(env):
+    # Claude Code deletes the transcripts behind an hourly sum, so a later
+    # complete scan keeps the sum and the history start as they were.
+    backup, config, project = env
+    # The pause stays inside Claude Code's cleanup period.
+    (config / "settings.json").write_text(json.dumps({"cleanupPeriodDays": 60}))
+    now = time.time()
+    old = now - 25 * DAY
+    _write(project / "s.jsonl", [_user(old), _reply(old + 1, "m1", inp=100, out=3)])
+    history_from = _ledger(backup, config, clock=_clock(now)).coverage().history_from
+    later = _ledger(backup, config, clock=_clock(now + 40 * DAY))
+    assert later.coverage().complete
+    assert later.coverage().history_from == history_from
+    [count] = later.span_totals([tokens.Span(ROSTER.tags()["1"], history_from)], ROSTER)
+    assert (count.sent, count.received, count.complete) == (100, 3, True)
+
+
+@pytest.mark.parametrize("pause_days, moved", [(31, True), (29, False)])
+def test_a_pause_longer_than_claude_codes_cleanup_moves_the_history_start(env, pause_days, moved):
+    # Claude Code may delete a transcript written during a longer pause
+    # before any scan reads it, so the figures from before its line are
+    # lower bounds.
+    backup, config, project = env
+    now = time.time()
+    _write(project / "s.jsonl", [_user(now - 10), _reply(now - 9, "m1")])
+    first = _ledger(backup, config, clock=_clock(now)).coverage().history_from
+    later = now + pause_days * DAY
+    coverage = _ledger(backup, config, clock=_clock(later)).coverage()
+    if moved:
+        assert coverage.history_from == tokens._floor_hour(later - 30 * DAY)
+        assert not coverage.covers(now)
+    else:
+        assert coverage.history_from == first
+        assert coverage.covers(now)
+
+
+def _when(*args) -> float:
+    return datetime(*args, tzinfo=timezone.utc).timestamp()
+
+
+def _append(path, sent, msg_id, **usage):
+    """One prompt and its reply at ``sent``, the file's mtime just after them."""
+    _write(path, [_user(sent), _reply(sent + 1, msg_id, **usage)], mode="a")
+    os.utime(path, (sent + 2, sent + 2))
+
+
+def test_span_totals_by_window_and_model(env):
+    backup, config, project = env
+    base = time.time() - 1000
+    _log_switches(backup, (base + 150, "1", "2"))
+    _write(project / "s.jsonl", [
+        _user(base + 100), _reply(base + 101, "m1", inp=10, out=1, model="claude-opus-5-5"),
+        _tool_result(base + 200), _reply(base + 201, "m2", inp=20, out=2, model="claude-fable-5-1"),
+        _tool_result(base + 300), _reply(base + 301, "m3", inp=40, out=4, model="claude-opus-5-5"),
+    ])
+    ledger = _ledger(backup, config)
+    tags = ROSTER.tags()
+    counts = ledger.span_totals([
+        tokens.Span(tags["1"], base),
+        tokens.Span(tags["2"], base),
+        tokens.Span(tags["2"], base + 250),
+        tokens.Span(tags["2"], base, "fable"),
+        tokens.Span(tags["3"], base),
+    ], ROSTER)
+    assert [(c.sent, c.received, c.complete) for c in counts] == [
+        (10, 1, True), (60, 6, True), (40, 4, True), (20, 2, True), (0, 0, True),
+    ]
 
 
 @pytest.mark.parametrize("damage", [
@@ -2462,12 +3107,16 @@ def _clock(ts):
     {"events": [["2026-12-01 10:00:00,000", "switch", None, "1", None, float("nan")]]},
     {"prompts": {"p": [float("inf"), "s", "proj"]}},
     {"files": {"k": {"off": 0, "prev": float("nan")}}},
+    {"hours": {"t": {"2026-13-01T00": [1, 1]}}},
+    {"hours": {"t": {"2026-12-01T00": [10**400, 1]}}},
+    {"hours": {"t": None}},
     {"scannedAt": "x"},
+    {"ingestFrom": "x"},
     {"historyFrom": "x"},
     {"pendingBytes": "x"},
 ], ids=["files", "prompt-none", "prompt-time", "request", "event-time", "event-kind",
-        "request-time-range", "event-time-nan", "prompt-time-inf", "file-prev-nan", "scanned-at",
-        "history-from", "pending-bytes"])
+        "request-time-range", "event-time-nan", "prompt-time-inf", "file-prev-nan", "hours-key",
+        "hours-count-huge", "hours", "scanned-at", "ingest-from", "history-from", "pending-bytes"])
 def test_a_damaged_cache_entry_is_dropped_and_the_ledger_reads_on(env, damage, caplog):
     backup, config, project = env
     now = time.time()
@@ -2475,11 +3124,13 @@ def test_a_damaged_cache_entry_is_dropped_and_the_ledger_reads_on(env, damage, c
     cache = backup / "history" / tokens.CACHE_FILENAME
     cache.parent.mkdir()
     base = {"version": tokens.CACHE_VERSION, "files": {}, "requests": [], "prompts": {},
-            "events": [], "sessions": {}, "copies": {}}
+            "events": [], "hours": {}, "sessions": {}, "copies": {}}
     cache.write_text(json.dumps({**base, **damage}), encoding="utf-8")
     ledger = tokens.Ledger(backup, config_dir=config)
     ledger.refresh(ROSTER)  # not forced, so the throttle applies
     assert [p.sent for p in ledger.prompts()] == [42]
+    [count] = ledger.span_totals([tokens.Span(ROSTER.tags()["1"], now - 3600)], ROSTER)
+    assert count.sent == 42
     assert "refresh failed" not in caplog.text
 
 
@@ -2513,6 +3164,16 @@ def test_a_stored_request_row_is_a_list_of_ten_fields():
     assert not any(tokens._valid_request(row) for row in (tuple(_ROW), _ROW[:9], [*_ROW, 1], None, "row"))
 
 
+@pytest.mark.parametrize("value, length, valid", [
+    ([0, 1, 2**53, 5], 4, True), ([1, 2], 2, True), ([1, 2, 3], 4, False), ([1, 2, 3, 4, 5], 4, False),
+    ((1, 2, 3, 4), 4, False), ([1, 2, 3, -1], 4, False), ([2**53 + 1, 1, 1, 1], 4, False),
+    ([1, 1.0, 1, 1], 4, False), ([1, 1, True, 1], 4, False), ([1, 1, 1, None], 4, False), (["1", 1], 2, False),
+    (None, 4, False),
+], ids=["four", "two", "short", "long", "tuple", "negative", "past-max", "float", "bool", "none", "text", "no-list"])
+def test_stored_counts_are_a_list_of_whole_numbers_in_range(value, length, valid):
+    assert tokens._valid_counts(value, length) is valid
+
+
 def test_a_damaged_read_state_is_dropped_and_the_file_read_again_without_counting_twice(env, caplog):
     backup, config, project = env
     now = time.time()
@@ -2530,6 +3191,30 @@ def test_a_damaged_read_state_is_dropped_and_the_file_read_again_without_countin
     assert "refresh failed" not in caplog.text
 
 
+@pytest.mark.parametrize("lost", ["request", "cell"])
+def test_a_dropped_request_or_hourly_sum_leaves_the_figures_before_it_incomplete(env, lost):
+    # Such a row exists nowhere else, so a figure that would have counted it
+    # is a lower bound from then on.
+    backup, config, project = env
+    now = time.time()
+    old = now - 20 * DAY
+    _write(project / "s.jsonl", [_user(old), _reply(old + 1, "m1", inp=100),
+                                 _user(now - 10), _reply(now - 9, "m2", inp=1)])
+    ledger = _ledger(backup, config, clock=_clock(now))
+    assert ledger.coverage().covers(now - 25 * DAY)
+    cache = backup / "history" / tokens.CACHE_FILENAME
+    raw = json.loads(cache.read_text(encoding="utf-8"))
+    if lost == "request":
+        raw["requests"][0][7] = "x"
+    else:
+        [cells] = raw["hours"].values()
+        cells[next(iter(cells))] = None
+    cache.write_text(json.dumps(raw), encoding="utf-8")
+    reloaded = tokens.Ledger(backup, config_dir=config, clock=_clock(now))
+    assert reloaded.coverage().history_from == cache.stat().st_mtime
+    assert not reloaded.coverage().covers(now - 25 * DAY)
+
+
 def test_a_saved_ledger_loads_back_whole(env):
     # Every structure the ledger saves must pass its own checks on load, or
     # the next save would drop it for good.
@@ -2542,12 +3227,23 @@ def test_a_saved_ledger_loads_back_whole(env):
                                  _user(now - 10), _reply(now - 9, "m2", inp=1)])
     _write(project / "copy.jsonl", [_user(now - 10), _reply(now - 9, "m2", inp=1)])
     saved = _ledger(backup, config, _with_logins(), clock=_clock(now))
-    assert saved._requests and saved._events
+    assert saved._hours and saved._requests and saved._events
     assert saved._sessions and saved._copies
     loaded = tokens.Ledger(backup, config_dir=config, clock=_clock(now))
-    for name in ("_requests", "_files", "_prompts", "_events", "_sessions", "_copies"):
+    for name in ("_requests", "_hours", "_files", "_prompts", "_events", "_sessions", "_copies"):
         assert getattr(loaded, name) == getattr(saved, name), name
     assert loaded.coverage() == saved.coverage()
+    # The same after a fold, with a model start later than the history start.
+    models_from = tokens._floor_hour(old - DAY)
+    _with_hours(backup, {}, models_from=models_from)
+    later = now + 9 * DAY
+    folded = _ledger(backup, config, clock=_clock(later))
+    assert folded._hours
+    assert folded.coverage().models_from == models_from > folded.coverage().history_from
+    loaded = tokens.Ledger(backup, config_dir=config, clock=_clock(later))
+    for name in ("_requests", "_hours", "_files", "_prompts", "_events", "_sessions", "_copies"):
+        assert getattr(loaded, name) == getattr(folded, name), name
+    assert loaded.coverage() == folded.coverage()
 
 
 def test_a_cache_from_an_older_version_is_rebuilt(env):
@@ -2617,12 +3313,60 @@ def test_the_json_report_uses_camel_case_keys_and_an_iso_time():
     }]
 
 
-# -- The ledger in history/ --------------------------------------------------
+# -- The ledger in history/, with hourly sums per model --------------------------
+
+
+def _with_hours(backup, hours, history_from=None, models_from=None):
+    """Add ``hours``, hourly sums per model, to the saved ledger's, with the
+    history and model starts given, and return its contents."""
+    own = backup / "history" / tokens.CACHE_FILENAME
+    raw = json.loads(own.read_text(encoding="utf-8"))
+    for tag, cells in hours.items():
+        raw["hours"].setdefault(tag, {}).update(cells)
+    if history_from is not None:
+        raw["historyFrom"] = history_from
+    if models_from is not None:
+        raw["modelsFrom"] = models_from
+    own.write_text(json.dumps(raw), encoding="utf-8")
+    return raw
+
+
+def _saved_counts(raw, spans, roster):
+    """What a saved ledger holds over each span, summed without the
+    ledger's code: rows credited by its stored account changes, the hourly
+    sums of the models a filter selects for a span that starts before
+    ingestFrom, and a filtered span that starts before modelsFrom
+    incomplete."""
+    events = sorted((tokens._Event(*row) for row in raw["events"]), key=lambda e: e.ts)
+    timeline = tokens._build_timeline(events, roster)
+    rows = [tokens._Request(*row) for row in raw["requests"]]
+    coverage = tokens.Coverage(raw["scannedAt"], raw["pendingUntil"], raw["pendingBytes"],
+                               raw["historyFrom"], raw["ingestFrom"])
+    counts = []
+    for span in spans:
+        count = tokens.Count()
+        for row in rows:
+            if (row.sent_ts >= span.start and timeline.at(row.sent_ts) == span.tag
+                    and (span.fragment is None or span.fragment in (row.model or ""))):
+                count.sent += row.sent
+                count.received += row.output_tokens
+        if span.start < raw["ingestFrom"]:
+            start_key = tokens._hour_key(span.start)
+            for key, models in raw["hours"].get(span.tag, {}).items():
+                for model, (inp, read, write, out) in models.items():
+                    if key >= start_key and (span.fragment is None or span.fragment in model):
+                        count.sent += inp + read + write
+                        count.received += out
+            if span.fragment is not None and span.start < raw["modelsFrom"]:
+                count.complete = False
+        count.complete = count.complete and coverage.covers(span.start)
+        counts.append(count)
+    return counts
 
 
 def test_the_ledger_and_its_lock_are_in_history_not_in_the_cache(env):
-    # The ledger keeps account changes the rotated log no longer holds, so it
-    # stays out of cache/, which a migration may wipe.
+    # Claude Code deletes the transcripts behind the hourly sums, so the
+    # ledger stays out of cache/, which a migration may wipe.
     backup, config, project = env
     now = time.time()
     _write(project / "s.jsonl", [_user(now - 10), _reply(now - 9, "m1")])
@@ -2734,12 +3478,63 @@ def test_the_released_ledger_is_never_opened_and_stays_byte_identical(env):
     with _opened_paths() as opened:
         ledger = _ledger(backup, config, clock=_clock(now))
         reloaded = tokens.Ledger(backup, config_dir=config, clock=_clock(now))
-    # Read to the end, pruned, saved and loaded back.
-    assert ledger.coverage().complete
+    # Read to the end, folded, saved and loaded back.
+    assert ledger.coverage().complete and ledger._hours
     assert os.path.realpath(reloaded.cache_path) in opened
     assert os.path.realpath(released) not in opened
-    assert reloaded.totals(0, ROSTER)["1"]["sent"] == 7
+    [count] = reloaded.span_totals([tokens.Span(ROSTER.tags()["1"], 0.0)], ROSTER)
+    assert count.sent == 107
     assert (released.read_bytes(), released.stat().st_mtime_ns) == before
+
+
+def _hours_ledger(now):
+    """A ledger with account events and hourly sums: a request of 5,000
+    tokens and an hourly sum of 7,000 that no transcript here holds."""
+    hour = tokens._hour_key(now - 20 * DAY)
+    return {"version": 3, "scannedAt": now - 60, "ingestFrom": tokens._floor_hour(now - 8 * DAY),
+            "historyFrom": tokens._floor_hour(now - 40 * DAY), "pendingUntil": None, "pendingBytes": 0,
+            "files": {}, "prompts": {}, "events": [], "hours": {ROSTER.tags()["1"]: {hour: [7000, 7]}},
+            "requests": [[now - 9, now - 10, "gone", None, "claude-opus-5-5", "m-gone", 5000, 0, 0, 1]]}
+
+
+@pytest.mark.parametrize("held", [_released_ledger, _hours_ledger], ids=["released", "events-and-hours"])
+def test_a_first_run_builds_the_ledger_from_the_transcripts_alone(env, monkeypatch, held):
+    # Without history/tokens.json, the runs read the transcripts within their
+    # budget, each going on where the last one stopped, back to Claude Code's
+    # cleanup line. cache/tokens_ledger.json is not read, whatever it holds.
+    backup, config, project = env
+    now = time.time()
+    released = backup / "cache" / "tokens_ledger.json"
+    released.parent.mkdir()
+    released.write_text(json.dumps(held(now)), encoding="utf-8")
+    before = released.read_bytes()
+    stale = now - 35 * DAY
+    _write(project / "stale.jsonl", [_user(stale), _reply(stale + 1, "m-stale", inp=100)])
+    os.utime(project / "stale.jsonl", (stale + 1, stale + 1))
+    records = []
+    for i in range(20):
+        at = now - 20 * DAY + i * DAY
+        records += [_user(at, f"p{i}"), _reply(at + 1, f"m{i}", inp=i + 1)]
+    _write(project / "s.jsonl", records)
+    monkeypatch.setattr(tokens, "READ_CHUNK", 400)
+    monkeypatch.setattr(tokens, "MIN_SCAN_S", 0.0)
+    monkeypatch.setattr(tokens, "SAVE_RESERVE_S", 0.0)
+    monkeypatch.setattr(tokens, "SAVE_RESERVE_PER_REQUEST_S", 0.0)
+    _ticking_monotonic(monkeypatch)
+    first = tokens.Ledger(backup, config_dir=config, clock=_clock(now))
+    assert (first._requests, first._hours, first.coverage().scanned_at) == ([], {}, None)
+    first.refresh(ROSTER, deadline=tokens.time.monotonic() + 5, force=True)
+    assert not first.coverage().complete
+    for _ in range(100):
+        ledger = tokens.Ledger(backup, config_dir=config, clock=_clock(now))  # the next command
+        ledger.refresh(ROSTER, deadline=tokens.time.monotonic() + 5, force=True)
+        if ledger.coverage().complete:
+            break
+    coverage = ledger.coverage()
+    assert coverage.complete and coverage.history_from == tokens._floor_hour(now - 30 * DAY)
+    [count] = ledger.span_totals([tokens.Span(ROSTER.tags()["1"], 0.0)], ROSTER)
+    assert count.sent == sum(range(1, 21))
+    assert released.read_bytes() == before
 
 
 def test_an_unreadable_ledger_file_is_set_aside_and_the_ledger_built_again(env, caplog):
@@ -2792,6 +3587,219 @@ def test_an_unreadable_own_file_that_cannot_be_moved_is_left_alone(env):
         history.chmod(0o700)
 
 
+def test_folded_hours_keep_each_model_and_its_four_counts(env):
+    backup, config, project = env
+    now = time.time()
+    at = tokens._floor_hour(now - 10 * DAY) + 60
+    _write(project / "s.jsonl", [
+        _user(at), _reply(at + 1, "m1", inp=1, cache_read=20, cache_write=300, out=4000),
+        _tool_result(at + 2), _reply(at + 3, "m2", inp=5, cache_read=6, cache_write=7, out=8,
+                                     model="claude-fable-5-1"),
+        _tool_result(at + 4), _reply(at + 5, "m3", inp=1, cache_read=1, cache_write=1, out=1,
+                                     model="claude-fable-5-1"),
+    ])
+    ledger = _ledger(backup, config, clock=_clock(now))
+    tag = ROSTER.tags()["1"]
+    assert ledger._hours == {tag: {tokens._hour_key(at): {
+        "claude-opus-5-5": [1, 20, 300, 4000], "claude-fable-5-1": [6, 7, 8, 9]}}}
+    fable, every = ledger.span_totals([tokens.Span(tag, at - 3600, "fable"), tokens.Span(tag, at - 3600)], ROSTER)
+    assert (fable.sent, fable.received, fable.complete) == (21, 9, True)
+    assert (every.sent, every.received, every.complete) == (342, 4009, True)
+
+
+def test_hours_before_the_model_start_count_in_totals_and_leave_model_sums_incomplete(env):
+    # An hour of no known model, as a ledger built elsewhere can hold before
+    # its model start.
+    backup, config, project = env
+    now = time.time()
+    at = now - 3 * DAY
+    _write(project / "s.jsonl", [_user(at), _reply(at + 1, "m1", inp=10, model="claude-fable-5-1")])
+    ingest = _ledger(backup, config, clock=_clock(now)).coverage().ingest_from
+    tag = ROSTER.tags()["1"]
+    _with_hours(backup, {tag: {tokens._hour_key(ingest - 2 * 3600): {"?": [1000, 0, 0, 1]}}},
+                history_from=ingest - DAY, models_from=ingest)
+    ledger = tokens.Ledger(backup, config_dir=config, clock=_clock(now))
+    every, fable, later = ledger.span_totals([
+        tokens.Span(tag, ingest - DAY), tokens.Span(tag, ingest - DAY, "fable"), tokens.Span(tag, ingest, "fable"),
+    ], ROSTER)
+    assert (every.sent, every.complete) == (1010, True)
+    assert (fable.sent, fable.complete) == (10, False)
+    assert (later.sent, later.complete) == (10, True)
+
+
+def test_a_first_build_keeps_every_hour_by_model(env):
+    backup, config, project = env
+    now = time.time()
+    at = now - 20 * DAY
+    _write(project / "s.jsonl", [_user(at), _reply(at + 1, "m1", inp=10, model="claude-fable-5-1")])
+    ledger = _ledger(backup, config, clock=_clock(now))
+    coverage = ledger.coverage()
+    assert coverage.models_from == coverage.history_from
+    [count] = ledger.span_totals([tokens.Span(ROSTER.tags()["1"], coverage.history_from, "fable")], ROSTER)
+    assert (count.sent, count.complete) == (10, True)
+
+
+def test_the_ledger_file_keeps_no_unsplit_hours_and_a_load_reads_none(env):
+    # Hourly sums are kept per model only; an "unsplit" key in the file,
+    # sums of sent and received with no model, counts nowhere.
+    backup, config, project = env
+    now = time.time()
+    at = now - 20 * DAY
+    _write(project / "s.jsonl", [_user(at), _reply(at + 1, "m1", inp=10)])
+    ledger = _ledger(backup, config, clock=_clock(now))
+    own = backup / "history" / tokens.CACHE_FILENAME
+    raw = json.loads(own.read_text(encoding="utf-8"))
+    assert "unsplit" not in raw and raw["hours"]
+    tag = ROSTER.tags()["1"]
+    raw["unsplit"] = {tag: {tokens._hour_key(now - 25 * DAY): [5000, 5]}}
+    own.write_text(json.dumps(raw), encoding="utf-8")
+    loaded = tokens.Ledger(backup, config_dir=config, clock=_clock(now))
+    assert loaded.span_totals([tokens.Span(tag, 0.0)], ROSTER) == [tokens.Count(10, 5, False)]
+    assert loaded.coverage() == ledger.coverage()
+
+
+def test_a_first_fold_of_weeks_of_rows_keeps_every_figure(env, monkeypatch):
+    # A ledger that kept raw rows for 45 days, with hours of no known model
+    # before them, folds every row older than eight days at once. No span's
+    # total may change. 600 requests.
+    backup, config, project = env
+    now = time.time()
+    monkeypatch.setattr(tokens, "RETENTION_S", 45 * DAY)
+    records, switches = [], []
+    for i in range(600):
+        at = now - 30 * DAY + i * 72 * 60
+        model = "claude-fable-5-1" if i % 3 == 0 else "claude-opus-5-5"
+        records += [_user(at, f"p{i}"), _reply(at + 1, f"m{i}", inp=10 + i, cache_read=i, out=1 + i % 7,
+                                                model=model)]
+        if i % 40 == 0:
+            switches.append((at - 30, str(1 + (i // 40) % 3), str(1 + (i // 40 + 1) % 3)))
+    assert len(records) == 1200
+    _write(project / "s.jsonl", records)
+    _log_switches(backup, *switches)
+    built = _ledger(backup, config, clock=_clock(now))
+    ingest = built.coverage().ingest_from
+    tags = ROSTER.tags()
+    no_model = {"?": [20000, 0, 0, 20]}
+    hours = {tags["1"]: {tokens._hour_key(ingest - 30 * 3600): no_model},
+             tags["2"]: {tokens._hour_key(ingest - 2 * DAY): no_model, tokens._hour_key(ingest - 3600): no_model}}
+    raw = _with_hours(backup, hours, history_from=ingest - 3 * DAY, models_from=ingest)
+    monkeypatch.setattr(tokens, "RETENTION_S", 8 * DAY)
+    starts = [0.0, raw["historyFrom"], tokens._floor_hour(now - 31 * DAY), tokens._floor_hour(now - 20 * DAY),
+              now - 7 * DAY, now - 5 * 3600,
+              ingest - 30 * 3600, ingest - 2 * DAY + 1800]  # at an hour of no model, and inside one
+    spans = [tokens.Span(tag, start, fragment) for tag in tags.values() for start in starts
+             for fragment in (None, "fable")]
+    expected = _saved_counts(raw, spans, ROSTER)
+
+    loaded = tokens.Ledger(backup, config_dir=config, clock=_clock(now))
+    assert loaded.span_totals(spans, ROSTER) == expected
+    loaded.refresh(ROSTER, force=True)  # folds at eight days
+    coverage = loaded.coverage()
+    assert coverage.ingest_from == tokens._floor_hour(now - 8 * DAY)
+    assert (coverage.history_from, coverage.models_from) == (raw["historyFrom"], ingest)
+    assert loaded.span_totals(spans, ROSTER) == expected
+    reloaded = tokens.Ledger(backup, config_dir=config, clock=_clock(now))
+    assert reloaded.span_totals(spans, ROSTER) == expected
+    total = sum(c.sent for c in reloaded.span_totals([tokens.Span(t, 0.0) for t in tags.values()], ROSTER))
+    assert total == sum(tokens._Request(*row).sent for row in raw["requests"]) + 60000
+    unknown = [key for cells in reloaded._hours.values() for key, models in cells.items() if "?" in models]
+    by_model = [key for cells in reloaded._hours.values() for key, models in cells.items() if "?" not in models]
+    assert max(unknown) < tokens._hour_key(ingest) <= min(by_model)
+
+
+def test_damaged_hours_are_dropped_on_load_and_leave_the_figures_before_them_incomplete(env):
+    backup, config, project = env
+    now = time.time()
+    _write(project / "s.jsonl", [_user(now - 10), _reply(now - 9, "m1")])
+    _ledger(backup, config, clock=_clock(now))
+    own = backup / "history" / tokens.CACHE_FILENAME
+    raw = json.loads(own.read_text(encoding="utf-8"))
+    raw["hours"] = {"t": {"2026-11-20T10": {"claude-opus-5-5": [1, 2, 3, 4], "bad": [1, 2]}, "x": 5}}
+    own.write_text(json.dumps(raw), encoding="utf-8")
+    ledger = tokens.Ledger(backup, config_dir=config, clock=_clock(now))
+    assert ledger._hours == {"t": {"2026-11-20T10": {"claude-opus-5-5": [1, 2, 3, 4]}}}
+    assert ledger.coverage().history_from == own.stat().st_mtime
+    assert ledger.coverage().models_from >= ledger.coverage().history_from
+
+
+@pytest.mark.parametrize("damage", [
+    {"hours": {"T": {"2026-11-20T10": {"claude-opus-5-5": [1, 2, 3, 4], "bad": [1, 2]}}}},
+    {"hours": {"T": {"2026-13-01T00": {"claude-opus-5-5": [1, 2, 3, 4]}}}},
+    {"hours": [1]},
+    {"hours": {"T": {"2026-11-20T10": [1, 2, 3, 4]}}},
+    {"hours": {"T": 5}},
+], ids=["model", "hour-key", "hours-list", "model-cells", "tag"])
+def test_each_lost_sum_on_its_own_moves_the_history_start(env, damage):
+    # A sum exists nowhere else: losing any one of them marks the figures
+    # before the file's last save as lower bounds.
+    backup, config, project = env
+    now = time.time()
+    _write(project / "s.jsonl", [_user(now - 10), _reply(now - 9, "m1")])
+    _ledger(backup, config, clock=_clock(now))
+    tag = ROSTER.tags()["1"]
+    damage = json.loads(json.dumps(damage).replace('"T"', json.dumps(tag)))
+    saved_at = now - 2 * DAY
+    path = backup / "history" / tokens.CACHE_FILENAME
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    raw.update(damage)
+    path.write_text(json.dumps(raw), encoding="utf-8")
+    os.utime(path, (saved_at, saved_at))
+    assert tokens.Ledger(backup, config_dir=config, clock=_clock(now)).coverage().history_from == saved_at
+
+
+def test_the_model_start_moves_with_the_history_start(env):
+    # No hour before the history start can count by model.
+    backup, config, project = env
+    now = time.time()
+    _write(project / "s.jsonl", [_user(now - 10), _reply(now - 9, "m1")])
+    _ledger(backup, config, clock=_clock(now))
+    later = now + 31 * DAY  # a pause longer than Claude Code's cleanup period
+    coverage = _ledger(backup, config, clock=_clock(later)).coverage()
+    assert coverage.models_from == coverage.history_from == tokens._floor_hour(later - 30 * DAY)
+    # A model start the file names is kept, no earlier than the history start.
+    own = backup / "history" / tokens.CACHE_FILENAME
+    start = coverage.history_from
+    for named, kept in ((start - DAY, start), (start + DAY, start + DAY), (None, start)):
+        raw = json.loads(own.read_text(encoding="utf-8"))
+        raw["modelsFrom"] = named
+        own.write_text(json.dumps(raw), encoding="utf-8")
+        assert tokens.Ledger(backup, config_dir=config, clock=_clock(later)).coverage().models_from == kept
+
+
+def test_a_forgotten_scan_state_takes_the_model_start_to_the_last_save_with_the_history_start(env):
+    backup, config, project = env
+    now = time.time()
+    _write(project / "s.jsonl", [_user(now - 10), _reply(now - 9, "m1")])
+    _ledger(backup, config, clock=_clock(now))
+    own = backup / "history" / tokens.CACHE_FILENAME
+    raw = json.loads(own.read_text(encoding="utf-8"))
+    raw.update(modelsFrom=now - 3600, scannedAt="damaged")
+    own.write_text(json.dumps(raw), encoding="utf-8")
+    os.utime(own, (now - 10 * DAY, now - 10 * DAY))
+    coverage = _ledger(backup, config, clock=_clock(now)).coverage()
+    assert coverage.history_from == coverage.models_from == now - 10 * DAY
+
+
+
+def test_a_forgotten_scan_state_reads_nothing_twice_and_marks_the_sums_it_cannot_place(env):
+    # A request folded into the hourly sums, its transcript no longer listed:
+    # with the scan state forgotten, a fresh read must neither count it again
+    # nor call the figures before the last save complete.
+    backup, config, project = env
+    now = time.time()
+    old = now - 10 * DAY
+    path = project / "s.jsonl"
+    _write(path, [_user(old), _reply(old + 1, "m1", inp=1000)])
+    os.utime(path, (old + 1, old + 1))
+    _ledger(backup, config, clock=_clock(now))
+    own = backup / "history" / tokens.CACHE_FILENAME
+    raw = json.loads(own.read_text(encoding="utf-8"))
+    raw.update(files={}, requests=[], scannedAt="damaged")
+    own.write_text(json.dumps(raw), encoding="utf-8")
+    ledger = _ledger(backup, config, clock=_clock(now))
+    [count] = ledger.span_totals([tokens.Span(ROSTER.tags()["1"], now - 20 * DAY)], ROSTER)
+    assert (count.sent, count.complete) == (1000, False)
+
 
 def test_a_dropped_row_before_the_first_walk_still_moves_the_history_start(env):
     backup, config, project = env
@@ -2832,83 +3840,70 @@ def test_requests_are_kept_one_by_one_for_eight_days(env):
     assert [r.msg_id for r in ledger._requests] == ["m2"]
 
 
-def test_a_scan_reads_eight_days_back_and_starts_the_history_there(env):
-    # A transcript last written more than eight days ago is not read, and the
-    # ledger, in memory and in its file, accounts for the eight days since.
+H = 3600
+
+
+def test_a_request_sent_on_the_fold_line_is_counted_once(env):
     backup, config, project = env
     now = time.time()
-    _write(project / "s.jsonl", [_user(now - 10), _reply(now - 9, "m1")])
-    _write(project / "old.jsonl", [_user(now - 9 * DAY), _reply(now - 9 * DAY + 1, "m0")])
-    os.utime(project / "old.jsonl", (now - 9 * DAY, now - 9 * DAY))
+    line = tokens._floor_hour(now - 8 * DAY)
+    _write(project / "s.jsonl", [_user(line), _reply(line + 1, "m1", inp=42)])
     ledger = _ledger(backup, config, clock=_clock(now))
-    saved = json.loads(ledger.cache_path.read_text(encoding="utf-8"))
-    assert ledger._history_from == saved["historyFrom"] == now - 8 * DAY
-    assert len(ledger._files) == 1
+    [count] = ledger.span_totals([tokens.Span(ROSTER.tags()["1"], 0.0)], ROSTER)
+    assert count.sent == 42
+    assert [r.msg_id for r in ledger._requests] == ["m1"]  # not older than the line: kept one by one
 
 
-def test_a_complete_scan_a_day_later_moves_the_history_start(env):
+def test_a_fold_that_stops_on_an_error_leaves_the_ledger_as_it_was(env, monkeypatch):
+    # Two requests in two hours; the second hour's key fails mid-fold. A fold
+    # done in place would hold the first request twice: summed and raw.
     backup, config, project = env
     now = time.time()
-    _write(project / "s.jsonl", [_user(now - 10), _reply(now - 9, "m1")])
-    _ledger(backup, config, clock=_clock(now - DAY))
-    ledger = _ledger(backup, config, clock=_clock(now))
-    assert ledger.coverage().history_from == now - 8 * DAY
-
-
-def test_a_scan_that_leaves_a_transcript_unread_drops_nothing_and_still_saves(env, monkeypatch):
-    # The unread transcript may hold a copy of an older request, so nothing
-    # is dropped until it is read; what the scan read is saved all the same.
-    backup, config, project = env
-    now = time.time()
-    _write(project / "a.jsonl", [_user(now - 20), _reply(now - 19, "m0")])
-    _write(project / "b.jsonl", [_user(now - 9 * DAY), _reply(now - 9 * DAY + 1, "old"),
-                                 _user(now - 10), _reply(now - 9, "new")])
-    _deny(monkeypatch, "a.jsonl")
-    ledger = _ledger(backup, config, clock=_clock(now))
-    saved = json.loads(ledger.cache_path.read_text(encoding="utf-8"))
-    assert [r.msg_id for r in ledger._requests] == [row[5] for row in saved["requests"]] == ["old", "new"]
-
-
-@pytest.mark.parametrize("stored", [None, 30 * DAY], ids=["first-walk", "earlier-start"])
-def test_a_scan_that_leaves_a_transcript_unread_starts_the_history_eight_days_back(env, monkeypatch, stored):
-    # Read whole or not, the file this build saves accounts for the eight
-    # days it reads, also where the file it loaded named an earlier start.
-    backup, config, project = env
-    now = time.time()
-    _write(project / "b.jsonl", [_user(now - 10), _reply(now - 9, "m1")])
-    if stored is not None:
-        _ledger(backup, config, clock=_clock(now))
-        own = backup / "history" / tokens.CACHE_FILENAME
-        raw = json.loads(own.read_text(encoding="utf-8"))
-        raw["historyFrom"] = now - stored
-        own.write_text(json.dumps(raw), encoding="utf-8")
-    _write(project / "a.jsonl", [_user(now - 20), _reply(now - 19, "m0")])
-    _deny(monkeypatch, "a.jsonl")
-    ledger = _ledger(backup, config, clock=_clock(now))
-    saved = json.loads(ledger.cache_path.read_text(encoding="utf-8"))
-    assert not ledger.coverage().complete
-    assert ledger.coverage().history_from == saved["historyFrom"] == now - 8 * DAY
-
-
-def test_a_cut_walk_sets_no_history_start_and_keeps_the_one_a_full_walk_set(env, monkeypatch):
-    backup, config, project = env
-    now = time.time()
-    _write(project / "s.jsonl", [_user(now - 10), _reply(now - 9, "m1")])
+    old = tokens._floor_hour(now - 10 * DAY) + 60
+    _write(project / "s.jsonl", [_user(old), _reply(old + 1, "m1", inp=500),
+                                 _tool_result(old + 2 * H), _reply(old + 2 * H + 1, "m2", inp=5)])
     ledger = tokens.Ledger(backup, config_dir=config, clock=_clock(now))
-    walk = ledger._walk
+    monkeypatch.setattr(tokens, "RETENTION_S", 30 * DAY)
+    ledger.refresh(ROSTER, force=True)  # read, nothing folded yet
+    before = (list(ledger._requests), ledger._ingest_from, json.dumps(ledger._hours),
+              json.dumps(ledger._sessions), json.dumps(ledger._copies))
+    monkeypatch.setattr(tokens, "RETENTION_S", 8 * DAY)
+    keys = []
+    hour_key = tokens._hour_key
 
-    def cut_walk(stop_at, since=0.0):
-        return walk(stop_at, since)[0], True
+    def fails_on_the_second(ts):
+        keys.append(ts)
+        if len(keys) == 2:
+            raise RuntimeError("bug")
+        return hour_key(ts)
 
-    monkeypatch.setattr(ledger, "_walk", cut_walk)
-    assert ledger.refresh(ROSTER, force=True)
-    assert ledger.coverage().history_from is None
-    monkeypatch.undo()
-    assert ledger.refresh(ROSTER, force=True)
-    assert ledger.coverage().history_from == now - 8 * DAY
-    monkeypatch.setattr(ledger, "_walk", cut_walk)
-    assert ledger.refresh(ROSTER, force=True)
-    assert ledger.coverage().history_from == now - 8 * DAY
+    monkeypatch.setattr(tokens, "_hour_key", fails_on_the_second)
+    with pytest.raises(RuntimeError):
+        ledger._fold(now, ROSTER)
+    monkeypatch.setattr(tokens, "_hour_key", hour_key)
+    after = (list(ledger._requests), ledger._ingest_from, json.dumps(ledger._hours),
+             json.dumps(ledger._sessions), json.dumps(ledger._copies))
+    assert after == before
+    [count] = ledger.span_totals([tokens.Span(ROSTER.tags()["1"], 0.0)], ROSTER)
+    assert count.sent == 505
+
+
+def test_a_run_whose_clock_was_far_ahead_neither_prunes_the_history_nor_drops_new_requests(env):
+    backup, config, project = env
+    now = time.time()
+    old = now - 20 * DAY
+    _write(project / "s.jsonl", [_user(old), _reply(old + 1, "m1", inp=100)])
+    _ledger(backup, config, clock=_clock(now))
+    tag = ROSTER.tags()["1"]
+    # More than a year ahead: the folded hours stay.
+    ahead = _ledger(backup, config, clock=_clock(now + 401 * DAY))
+    assert ahead._hours.get(tag)
+    # Nine days ahead, then right again: a request sent now still counts.
+    _ledger(backup, config, clock=_clock(now + 9 * DAY))
+    _write(project / "s.jsonl", [_user(now + 600), _reply(now + 601, "m2", inp=7)], mode="a")
+    right = _ledger(backup, config, clock=_clock(now + 1200))
+    [count] = right.span_totals([tokens.Span(tag, now)], ROSTER)
+    assert count.sent == 7
 
 
 def test_a_scan_time_ahead_of_the_clock_does_not_hold_back_the_next_read(env):
@@ -2920,3 +3915,21 @@ def test_a_scan_time_ahead_of_the_clock_does_not_hold_back_the_next_read(env):
     ledger = tokens.Ledger(backup, config_dir=config, clock=_clock(now))
     ledger.refresh(ROSTER)  # not forced, so the throttle applies
     assert [r.msg_id for r in ledger._requests] == ["m1", "m2"]
+
+
+class _GmtimeTo3000(datetime):
+    """A datetime whose fromtimestamp fails past 3000-12-31 23:59:59 UTC, as
+    Windows' gmtime does (Microsoft's _gmtime64 documentation)."""
+
+    @classmethod
+    def fromtimestamp(cls, t, tz=None):
+        if t > 32535215999.0:
+            raise OSError(22, "Invalid argument")
+        return super().fromtimestamp(t, tz)
+
+
+def test_every_time_a_ledger_accepts_is_one_every_platform_can_spell(monkeypatch):
+    monkeypatch.setattr(tokens, "datetime", _GmtimeTo3000)
+    assert tokens._is_time(tokens._MAX_TIME)
+    assert tokens._hour_key(tokens._MAX_TIME).startswith("2999-12-31T23")
+    assert not tokens._is_time(32535216000.0)

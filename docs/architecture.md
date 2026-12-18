@@ -65,7 +65,8 @@ Everything lives under the backup root (its location per platform is in the [REA
 | `sequence.json` | `switcher.py` | The slots, each slot's identity, alias and policy, and which slot is active |
 | `configs/`, `credentials/` (Keychain on macOS) | `switcher.py` through `CredentialStore` | Each slot's backed-up config and credential |
 | `cache/usage.json` | `usage_store.py` | Last good usage reading and fetch state per account |
-| `history/tokens.json`, `history/tokens.<hash>.json` (`tokens._ledger_names`) | `tokens.py` | Read offsets per transcript, per-request token counts (`tokens.RETENTION_S`), the account changes read from the log, and the login each session runs under, hashed |
+| `history/tokens.json`, `history/tokens.<hash>.json` (`tokens._ledger_names`) | `tokens.py` | Read offsets per transcript, per-request token counts (`tokens.RETENTION_S`), hourly sums per account and model (`tokens.HISTORY_DAYS`), the account changes read from the log, and the login each session runs under, hashed |
+| `history/tokens.json.scanned`, one beside each ledger | `tokens.py` | When the last read that found nothing new started, for the ledger file as it was saved |
 | `cache/tokens_ledger.json` | none | The ledger of `cswap tokens` in releases 1.6.0 and 1.7.0 ([tokens.md](tokens.md#where-the-history-is-kept)) |
 | `settings.json` | `settings.py` | User preferences |
 | `autoswitch_state.json` | `autoswitch.py` | Cooldown and quarantined accounts |

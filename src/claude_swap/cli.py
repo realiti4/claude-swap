@@ -519,9 +519,7 @@ def _unmap_command(argv: list[str]) -> None:
         sys.exit(130)
 
 
-# Longest look-back `cswap tokens --hours` accepts: the ledger keeps eight
-# days of history (tokens.RETENTION_S), so asking for more would only
-# return the same eight days.
+# Longest `cswap tokens --hours` look-back: the weekly window plus a day of slack.
 _TOKENS_MAX_HOURS = 192.0
 
 
@@ -549,7 +547,7 @@ def _tokens_command(argv: list[str]) -> None:
     parser.add_argument("--json", action="store_true", help="machine-readable output")
     args = parser.parse_args(argv)
 
-    # Clamp rather than reject: a too-large window just means "everything".
+    # Clamp rather than reject: the report states the hours it covers.
     hours = min(max(args.hours, 0.1), _TOKENS_MAX_HOURS)
     since = time.time() - hours * 3600
 

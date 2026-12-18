@@ -14,15 +14,13 @@ The estimate has one known limitation. A running Claude Code, the VS Code extens
 
 ## The first run reads in slices
 
-A first read can take longer than a command may run, so each `cswap tokens` reads for up to three seconds, newest sessions first, and remembers where it stopped. Until the read is complete, the report says how far back it is complete; later runs finish the job. A transcript that cannot be opened counts as not yet read until it can be. Once complete, a run reads only what Claude Code appended since the last one.
+A first read of a month of transcripts takes longer than a command may run, so each `cswap tokens` reads for up to three seconds, newest sessions first, and remembers where it stopped. Until the read is complete, the report says how far back it is complete; later runs finish the job. A transcript that cannot be opened counts as not yet read until it can be. Once complete, a run reads only what Claude Code appended since the last one.
 
-## How far back a run reads
-
-A run reads only the transcripts Claude Code wrote in the last eight days, and the ledger keeps each request for eight days after it was sent, as far back as `--hours` reaches.
+Everything older than Claude Code's own session cleanup (`cleanupPeriodDays`, which Claude Code 2.1.287 takes as 30 days when it is unset) was never there to read. The same holds after cswap read nothing for longer than that period: Claude Code may have deleted transcripts it never read.
 
 ## Where the history is kept
 
-`cswap tokens` keeps what it reads in a ledger, `history/tokens.json` under the [backup directory](../README.md#data-locations); the transcripts of another `CLAUDE_CONFIG_DIR` get a ledger of their own beside it. A first run builds the ledger from the transcripts alone: the ledger `cswap tokens` of releases 1.6.0 and 1.7.0 keeps in `cache/tokens_ledger.json` is neither read nor written. What each file holds is listed in [architecture.md](architecture.md#state-on-disk).
+`cswap tokens` keeps what it reads in a ledger, `history/tokens.json` under the [backup directory](../README.md#data-locations); the transcripts of another `CLAUDE_CONFIG_DIR` get a ledger of their own beside it. It keeps hourly sums per account and model for 400 days, longer than Claude Code keeps the transcripts they come from. A first run builds the ledger from the transcripts alone: the ledger `cswap tokens` of releases 1.6.0 and 1.7.0 keeps in `cache/tokens_ledger.json` is neither read nor written. What each file holds is listed in [architecture.md](architecture.md#state-on-disk).
 
 ## Not visible here
 
