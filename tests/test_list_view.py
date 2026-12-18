@@ -34,6 +34,16 @@ _ESC = re.compile(r"\x1b\[[0-9;]*m")
 DAY = 86400
 
 
+def test_spend_with_no_limit_has_no_row():
+    from claude_swap.usage_rows import build_usage_rows
+
+    usage = {
+        "five_hour": {"pct": 10.0},
+        "spend": {"used": 12.5, "limit": None, "pct": None, "currency": "USD"},
+    }
+    assert [row.kind for row in build_usage_rows(usage)] == ["window"]
+
+
 def _iso_in(seconds: float) -> str:
     return (
         (datetime.now(UTC) + timedelta(seconds=seconds))

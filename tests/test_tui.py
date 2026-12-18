@@ -550,6 +550,15 @@ class TestUsageRows:
         assert rows[0][0] == "$$"
         assert "$12.50 / $50.00" in rows[0][2]
 
+    def test_spend_with_no_limit_has_no_row(self):
+        from claude_swap.tui.widgets import usage_rows
+
+        entry = make_entry(
+            spend={"used": 12.5, "limit": None, "pct": None, "currency": "USD"}
+        )
+        labels = [label for label, *_ in usage_rows(entry.last_good, time.time())]
+        assert labels == ["5h", "7d"]
+
     def test_suffix_full_extends_countdown_with_clock(self):
         from claude_swap.tui.widgets import usage_rows
 
