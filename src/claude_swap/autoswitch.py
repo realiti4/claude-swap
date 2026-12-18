@@ -1778,7 +1778,11 @@ class AutoSwitchEngine:
                 trigger, current, num, left=left, usage=usage,
                 headroom=headroom, failure=active_failure,
                 unhealthy_ticks=unhealthy_ticks,
-                active_held_out=held_out.get(current), settings=settings,
+                active_held_out=(
+                    None if current in switchable
+                    else held_out.get(current, "not in the rotation order")
+                ),
+                settings=settings,
                 thresholds=thresholds, policies=policies, now=decided_now,
             )
 
@@ -2952,8 +2956,10 @@ class AutoSwitchEngine:
         ``unhealthy_ticks`` counts the checks in a row on which the active
         account was unhealthy, of either kind, so it is printed apart from
         the failure of this check. ``active_held_out`` is why the active
-        account was out of rotation when the tick ranked, from the same read
-        (``rotation_standing``), or None when it was in;
+        account was not among the switchable accounts the tick ranked, from
+        the same read (``rotation_standing``): ``disabled``, ``no usable
+        stored login``, or ``not in the rotation order`` when the roster's
+        ``sequence`` did not list it. None when it was among them;
         priority-consume-first does not compare an active account out of
         rotation with the candidates, whatever its tier, so the line says
         so."""

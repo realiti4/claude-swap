@@ -8428,6 +8428,33 @@ class TestSwitchLogNamesItsReason:
             "ranked; " in line
         )
 
+    def test_an_active_account_missing_from_the_rotation_order_is_named(
+        self, temp_home, caplog
+    ):
+        """sequence.json keeps account 1's record but its rotation order no
+        longer lists it, as after a remove, swap or move that landed during
+        the check. The tick did not rank it, and the line says so instead of
+        reading like a tier-0 to tier-1 move."""
+        h = self._three(temp_home, strategy="priority-consume-first")
+        h.switcher.set_account_priority("1", 100)
+        h.switcher.set_account_priority("2", 1)
+        data = h.switcher._get_sequence_data()
+        data["sequence"].remove(1)
+        h.switcher._write_json(h.switcher.sequence_file, data)
+        now = h.clock.now
+        with caplog.at_level(logging.INFO, logger="claude-swap"):
+            h.tick_with_usage({
+                "1": _usage7(20, 20, _iso_at(now + 3600)),
+                "2": _usage7(10, 10, _iso_at(now + 7200)),
+                "3": _usage7(10, 10, _iso_at(now + 9000)),
+            })
+        [line] = self._lines(caplog)
+        assert line.startswith("Auto switch 1 -> 2: priority ")
+        assert (
+            ", out of rotation (not in the rotation order) so not ranked; "
+            in line
+        )
+
     def test_the_out_of_rotation_reason_is_the_one_the_tick_ranked_on(
         self, temp_home, caplog
     ):
