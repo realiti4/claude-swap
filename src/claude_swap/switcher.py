@@ -2286,7 +2286,9 @@ class ClaudeAccountSwitcher:
                 self._logger.debug("Could not save subscription plans: %r", e)
         return self._stored_subscription_plans(accounts_info)
 
-    def accounts_snapshot(self, fetch: set[str] | None = None) -> AccountsSnapshot:
+    def accounts_snapshot(
+        self, fetch: set[str] | None = None, *, explicit: bool = False
+    ) -> AccountsSnapshot:
         """One-pass structured snapshot of every managed account, for the TUI.
 
         Metadata, active-slot detection, and usage entries all come from a
@@ -2295,10 +2297,13 @@ class ClaudeAccountSwitcher:
         collectors and disagree about the active slot or freshness. ``fetch``
         has ``_collect_usage_entries`` semantics: ``None`` makes every stale
         account eligible; a set restricts which accounts *may* be fetched
-        this pass.
+        this pass. ``explicit`` marks the user's own refresh request (see
+        ``_collect_usage_entries``).
         """
         accounts_info = self._build_accounts_info()
-        entries = self._collect_usage_entries(accounts_info, fetch=fetch)
+        entries = self._collect_usage_entries(
+            accounts_info, fetch=fetch, explicit=explicit
+        )
         plans = self._plans_for_pass(accounts_info, fetch)
         seq_data = self._get_sequence_data() or {}
         active_number: str | None = None
@@ -6895,6 +6900,7 @@ class ClaudeAccountSwitcher:
         fetch: set[str] | None = None,
         *,
         scheduled: bool = False,
+        explicit: bool = False,
     ) -> dict[str, UsageEntry]:
         """Store-backed usage collection: one :class:`UsageEntry` per account.
 
@@ -6910,7 +6916,9 @@ class ClaudeAccountSwitcher:
         is persisted (``_persist_poll_plans``), making every surface inherit
         the same plan. A failed fetch only updates the entry's error/backoff
         fields, so the last-good measurement keeps being served
-        (stale-on-error).
+        (stale-on-error). ``explicit`` (the user pressed refresh) lets every
+        stale account be fetched whatever its poll plan; the store keeps
+        every other gate (``UsageStore.reserve``).
         """
         store = self._usage_store
         identities = {
@@ -6982,6 +6990,7 @@ class ClaudeAccountSwitcher:
                 respect_plans=True,
                 repair_overslept=True,
                 struck_ok=struck_ok,
+                explicit=explicit,
             )
         else:
             claims = store.reserve(
@@ -6990,6 +6999,7 @@ class ClaudeAccountSwitcher:
                 respect_plans=False,
                 repair_overslept=scheduled,
                 struck_ok=struck_ok,
+                explicit=explicit,
             )
         # An expired ACTIVE credential that cannot reach the fetch path (and
         # its locked refresh) this tick — failure backoff, a concurrent

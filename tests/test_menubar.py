@@ -620,6 +620,30 @@ def test_take_worker_snapshot_bypasses_store_only_on_explicit_refresh():
     assert calls[-1] == (False, False)
 
 
+def test_refresh_now_during_a_refresh_runs_once_it_finishes():
+    gate = menubar.RefreshGate()
+    assert gate.start(full=False) is True
+    # Routine ticks while it runs are covered by the running pass.
+    assert gate.start(full=False) is False
+    # Clicks while it runs start nothing beside it, however many land...
+    assert gate.start(full=True) is False
+    assert gate.start(full=True) is False
+    assert gate.running is True
+    # ...and the running worker runs exactly one explicit pass next.
+    assert gate.finish() is True
+    assert gate.running is True
+    assert gate.finish() is False
+    assert gate.running is False
+
+
+def test_routine_requests_during_a_refresh_are_not_kept():
+    gate = menubar.RefreshGate()
+    assert gate.start(full=True) is True
+    assert gate.start(full=False) is False
+    assert gate.finish() is False
+    assert gate.start(full=False) is True
+
+
 # --- a window whose recorded reset has passed (issue #376) ---------------------
 
 def test_usage_summary_shows_no_figure_for_a_window_past_its_reset():

@@ -15370,6 +15370,33 @@ class TestActiveReloginRecovery:
         assert self._row(s).last_good is None
         assert s._read_account_credentials("1", self.EMAIL) == third
 
+    def test_refresh_now_saves_a_new_login_the_plan_would_still_hold_back(
+        self, temp_home: Path, monkeypatch
+    ):
+        """A strike taken off-plan (an engine escalation) leaves the row's
+        poll plan in the future. Routine passes wait for it; the user's
+        Refresh now saves the new login and fetches at once."""
+        from claude_swap.json_output import USAGE_RELOGIN_REQUIRED
+        from claude_swap.snapshot_source import SnapshotSource
+        old = self._cred("old", -3600)
+        s, net = self._quarantined(temp_home, monkeypatch, old)
+        now = s._usage_store.clock()
+        s._usage_store.set_poll_plan({"1": (now + 600.0, 600.0)}, self.IDENT)
+        monkeypatch.setattr(s, "_collect_subscription_plans", lambda _info: {})
+        new = self._cred("new")
+        s._write_credentials(new)  # Claude Code's /login
+
+        assert self._collect(s).sentinel == USAGE_RELOGIN_REQUIRED
+        assert net.mock_calls == []
+
+        snap = SnapshotSource(s).take(full=True)
+
+        (entry,) = [acc.usage for acc in snap.accounts]
+        assert entry.sentinel is None and entry.last_good == self.USAGE
+        assert s._read_account_credentials("1", self.EMAIL) == new
+        assert not self._row(s).token_dead()
+        assert [c[0] for c in net.mock_calls] == ["profile", "usage"]
+
     @pytest.mark.parametrize("case", [
         "same-generation", "expired", "no-expiry", "infinite-expiry",
         "no-refresh-token", "degraded-read", "strike-without-fingerprint",
@@ -15406,6 +15433,64 @@ class TestActiveReloginRecovery:
         # No attempt was claimed either: the row still carries the strike's
         # own failure, not a failed save.
         assert self._row(s).last_error == "invalid_grant"
+
+
+class TestExplicitRefresh:
+    """The user's Refresh now fetches every stale account without waiting
+    for its poll plan; routine passes and ``cswap list`` keep waiting."""
+
+    EMAIL, UUID, ORG = "owner@example.com", "owner-uuid", "owner-org"
+    IDENT = {"1": (EMAIL, ORG)}
+    USAGE = {"five_hour": {"pct": 25.0}, "seven_day": {"pct": 10.0}}
+
+    def _measured_and_planned(self, temp_home, monkeypatch):
+        """Slot 1 is active with a good login, measured just past the serve
+        TTL ago, its next poll ten minutes out."""
+        (temp_home / ".claude.json").write_text(json.dumps({"oauthAccount": {
+            "emailAddress": self.EMAIL, "accountUuid": self.UUID,
+            "organizationUuid": self.ORG,
+        }}))
+        s = ClaudeAccountSwitcher()
+        s._setup_directories()
+        s._write_json(s.sequence_file, {
+            "activeAccountNumber": 1, "sequence": [1],
+            "accounts": {"1": {
+                "email": self.EMAIL, "uuid": self.UUID,
+                "organizationUuid": self.ORG,
+            }},
+        })
+        login = TestActiveReloginRecovery._cred("live", 7200)
+        s._write_account_credentials("1", self.EMAIL, login)
+        s._write_credentials(login)
+        from claude_swap.usage_store import SERVE_TTL_S
+        store = s._usage_store
+        start = store.clock()
+        store.clock = lambda: start
+        store.record({"1": FetchRecord(usage=self.USAGE)}, self.IDENT)
+        store.set_poll_plan({"1": (start + 600.0, 600.0)}, self.IDENT)
+        later = start + SERVE_TTL_S + 1
+        store.clock = lambda: later
+        usage = MagicMock(return_value=oauth.UsageOutcome(usage=self.USAGE))
+        monkeypatch.setattr(oauth, "try_fetch_usage_for_account", usage)
+        return s, usage
+
+    def test_only_the_explicit_pass_fetches_before_the_plan(
+        self, temp_home: Path, monkeypatch
+    ):
+        s, usage = self._measured_and_planned(temp_home, monkeypatch)
+        info = s._build_accounts_info()
+
+        s._collect_usage_entries(info)
+        s._collect_usage_entries(info, fetch={"1"}, scheduled=True)
+        usage.assert_not_called()
+
+        entry = s._collect_usage_entries(info, explicit=True)["1"]
+        assert usage.call_count == 1
+        assert entry.fetched_at == s._usage_store.clock()
+
+        # The serve TTL is the floor: pressing again fetches nothing.
+        s._collect_usage_entries(info, explicit=True)
+        assert usage.call_count == 1
 
 
 class TestUltraReviewCoverageGaps:
