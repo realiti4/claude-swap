@@ -70,6 +70,15 @@ CREDS = json.dumps(
         }
     }
 )
+EXPIRED_DEFAULT_CREDS = json.dumps(
+    {
+        "claudeAiOauth": {
+            "accessToken": "old-access",
+            "refreshToken": "old-refresh",
+            "expiresAt": 1,
+        }
+    }
+)
 ROTATED_CREDS = json.dumps(
     {
         "claudeAiOauth": {
@@ -2002,6 +2011,39 @@ class TestRun:
 
         assert "CLAUDE_CONFIG_DIR" not in exc.value.env
         assert "already the active default login" in capsys.readouterr().out
+
+    def test_superseded_default_login_launches_the_session_profile(
+        self,
+        manager,
+        temp_home,
+        capture_exec,
+        monkeypatch,
+        auth_status_tracks_seed,
+        refresh_rotates,
+        capsys,
+    ):
+        # Account 2 was signed in again while a running claude held the
+        # default profile: the new login reached only the slot, and the
+        # default login still holds the old, expired grant.
+        (temp_home / ".claude" / ".credentials.json").write_text(EXPIRED_DEFAULT_CREDS)
+        manager.switcher._write_account_credentials(
+            ACCOUNT_NUM, ACCOUNT_EMAIL, ROTATED_CREDS
+        )
+        monkeypatch.setattr(
+            manager.switcher,
+            "_get_current_account",
+            lambda: (ACCOUNT_EMAIL, ORG_UUID),
+        )
+        with pytest.raises(_ExecCalled) as exc:
+            manager.run("2", [])
+
+        session_dir = session_dir_for(
+            manager.switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
+        )
+        assert exc.value.env["CLAUDE_CONFIG_DIR"] == str(session_dir)
+        out = capsys.readouterr().out
+        assert "a newer one is stored" in out
+        assert "already the active default login" not in out
 
     def test_auth_override_vars_scrubbed_from_session_env(
         self,
@@ -6245,6 +6287,86 @@ class TestSurvivorSelection:
         target = self._write(tmp_path / "t.jsonl", ['{"timestamp": "2026-07-01T00:00:00.000Z"}'])
         cand = self._write(tmp_path / "c.jsonl", ['{"timestamp": "2026-07-01T00:00:00.000Z"}'])
         assert session_mod._profile_copy_wins(target, cand) is False
+
+
+# ---------------------------------------------------------------------------
+# _default_login_superseded
+# ---------------------------------------------------------------------------
+
+
+def _oauth_creds(refresh: str, expires_at) -> str:
+    return json.dumps(
+        {
+            "claudeAiOauth": {
+                "accessToken": f"{refresh}-access",
+                "refreshToken": refresh,
+                "expiresAt": expires_at,
+            }
+        }
+    )
+
+
+class TestDefaultLoginSuperseded:
+    """Whether the slot holds a newer login than the expired default one."""
+
+    @pytest.mark.parametrize(
+        ("default", "stored", "superseded"),
+        [
+            # Signed in again while the default profile was held.
+            (_oauth_creds("old", 1), _oauth_creds("new", 9999999999999), True),
+            # The default login still works: claude refreshes it itself.
+            (
+                _oauth_creds("old", 9999999999999),
+                _oauth_creds("new", 99999999999999),
+                False,
+            ),
+            # The same grant in both places (an access-token rotation).
+            (_oauth_creds("same", 1), _oauth_creds("same", 9999999999999), False),
+            # The stored login is no newer.
+            (_oauth_creds("old", 5), _oauth_creds("new", 2), False),
+            # The stored login cannot be refreshed.
+            (
+                _oauth_creds("old", 1),
+                json.dumps({"claudeAiOauth": {"accessToken": "a", "expiresAt": 9999999999999}}),
+                False,
+            ),
+            # Nothing usable in the default profile is the signed-out check's.
+            ("", _oauth_creds("new", 9999999999999), False),
+        ],
+    )
+    def test_compares_the_default_login_with_the_stored_one(
+        self, manager, temp_home, default, stored, superseded
+    ):
+        (temp_home / ".claude" / ".credentials.json").write_text(default)
+        manager.switcher._write_account_credentials(ACCOUNT_NUM, ACCOUNT_EMAIL, stored)
+
+        assert manager._default_login_superseded(ACCOUNT_NUM, ACCOUNT_EMAIL) is superseded
+
+    def test_reads_the_default_profile_not_the_preset_one(
+        self, manager, temp_home, tmp_path, monkeypatch
+    ):
+        (temp_home / ".claude" / ".credentials.json").write_text(_oauth_creds("old", 1))
+        manager.switcher._write_account_credentials(
+            ACCOUNT_NUM, ACCOUNT_EMAIL, _oauth_creds("new", 9999999999999)
+        )
+        preset = tmp_path / "preset-profile"
+        preset.mkdir()
+        (preset / ".credentials.json").write_text(_oauth_creds("new", 9999999999999))
+        monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(preset))
+
+        assert manager._default_login_superseded(ACCOUNT_NUM, ACCOUNT_EMAIL) is True
+        assert os.environ["CLAUDE_CONFIG_DIR"] == str(preset)
+
+    def test_a_redirected_credential_store_keeps_the_fast_path(
+        self, manager, temp_home, monkeypatch, tmp_path
+    ):
+        (temp_home / ".claude" / ".credentials.json").write_text(_oauth_creds("old", 1))
+        manager.switcher._write_account_credentials(
+            ACCOUNT_NUM, ACCOUNT_EMAIL, _oauth_creds("new", 9999999999999)
+        )
+        monkeypatch.setenv("CLAUDE_SECURESTORAGE_CONFIG_DIR", str(tmp_path))
+
+        assert manager._default_login_superseded(ACCOUNT_NUM, ACCOUNT_EMAIL) is False
 
 
 # ---------------------------------------------------------------------------
