@@ -306,6 +306,8 @@ Shows every account's 5h / 7d / spend usage and switches with a click (specific 
 
 Auto-switching is off until you turn it on, with *Settings → Auto-switch accounts* or `cswap menubar --auto-switch`. It runs the same engine as [`cswap auto`](#automatic-switching) with the same `autoswitch.*` settings, so the menu bar and CLI stay in sync, and the menu's first row shows whether it is running, off, or stopped (click to restart) and when usage was last refreshed.
 
+*Settings → Dropdown shows → Usage cards* draws each account in the dropdown as a card instead of one line of text: session, weekly, and per-model limits as coloured bars with when each resets, *Active* on the account in use, and a red *Full* (or *Fable full*) on any account that's used up. Click a card to switch to it. If Codex CLI is installed, a Codex card (and a Codex slot in the all-accounts title) shows its plan usage and credits, read from Codex's own session logs.
+
 ```bash
 cswap menubar --service-status      # running? pid? starts at login? auto-switch on?
 cswap menubar --auto-switch         # turn auto-switch on (--no-auto-switch: off)
