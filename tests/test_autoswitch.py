@@ -8613,7 +8613,33 @@ class TestSwitchLogNamesItsReason:
         [line] = self._lines(caplog)
         assert line.startswith(
             "Auto switch 1 -> 2: failover (strategy best): account 1 usage "
-            "unreadable (no window in the reading) on this check, "
+            "unreadable (no usable window in the reading) on this check, "
+        )
+
+    def test_a_failover_on_a_header_reading_short_of_model_all_names_no_usable_window(
+        self, temp_home, caplog
+    ):
+        """A header reading carries 5h and 7d figures, but under --model all
+        it can never be complete, so the decision used none of them. The
+        line says no usable window, not that the reading had none."""
+        h = self._three(temp_home, unhealthy_ticks=1, model="all")
+        now = h.clock.now
+        with caplog.at_level(logging.INFO, logger="claude-swap"):
+            h.tick_with_entries({
+                "1": UsageEntry(
+                    last_good=_header_usage(
+                        five_hour={"pct": 20.0}, seven_day={"pct": 20.0}
+                    ),
+                    fetched_at=now,
+                    age_s=0.0,
+                ),
+                "2": _entry_for(_usage(10), now),
+                "3": _entry_for(_usage(50), now),
+            })
+        [line] = self._lines(caplog)
+        assert line.startswith(
+            "Auto switch 1 -> 2: failover (strategy best): account 1 usage "
+            "unreadable (no usable window in the reading) on this check, "
         )
 
     def test_dry_run_writes_no_switch_line(self, harness, caplog):

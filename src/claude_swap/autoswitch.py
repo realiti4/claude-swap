@@ -1401,13 +1401,15 @@ class AutoSwitchEngine:
                 return TickOutcome.NO_ACTION
             trigger = "failover"
             # What the headroom-less decision value was: a sentinel, a
-            # reading with no window figure, or no trusted reading, whose
-            # cause is the stored fetch error.
+            # reading with no window the decision could use (none with a
+            # figure, or a header reading short of the windows the decision
+            # needs), or no trusted reading, whose cause is the stored fetch
+            # error.
             active_value = usage.get(current)
             if isinstance(active_value, str):
                 active_failure = active_value
             elif active_value is not None:
-                active_failure = "no window in the reading"
+                active_failure = "no usable window in the reading"
             else:
                 active_failure = (
                     active_entry.last_error if active_entry is not None else None
