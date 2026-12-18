@@ -54,5 +54,11 @@
         "claude-opus-5-5": 1
       }
     }
-  ]
+  ],
+  "tokenScan": {
+    "scannedAt": "2026-12-10T08:40:00Z",
+    "complete": true,
+    "pendingUntil": null,
+    "historyFrom": "2026-12-02T08:40:00Z"
+  }
 }

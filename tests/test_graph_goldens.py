@@ -5,9 +5,8 @@ temporary home, over made-up transcripts and switch log lines, checks that
 it writes nothing to stderr and compares what it prints with its file under
 ``tests/goldens/graph``: the report and its ``--json`` in each argument form
 the command takes, past the default ``--limit`` and at the edges of the
-window, while the read is complete, finds a new transcript, fails or
-finds no transcripts, in colour and on a terminal, and ``--help`` 100
-columns wide.
+window, while the read is complete, still reading, failed or without
+transcripts, in colour and on a terminal, and ``--help`` 100 columns wide.
 The clocks and the time zone are those of ``tests/test_display_goldens.py``,
 whose builder writes the scenarios; the goldens and their update variable
 are this module's own.
@@ -169,9 +168,13 @@ def _kept(sw, monkeypatch, home):
 
 
 def _reading(sw, monkeypatch, home):
-    """A transcript written since the last read, which the command reads."""
+    """A transcript the command's read has no time left for."""
     display._write_requests(display._project(home) / "late.jsonl", "late",
                             (Req(-2 * D, inp=9_000, out=900),))
+    monkeypatch.setattr(tokens, "MIN_SCAN_S", 0.0)
+    # The walk lists fewer than 500 entries, so it is not cut; the read stops
+    # before the file's first piece.
+    monkeypatch.setattr(tokens, "deadline_for", lambda started: time.monotonic() - 10)
 
 
 def _failed(sw, monkeypatch, home):

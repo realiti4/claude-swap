@@ -1,5 +1,6 @@
 Tokens from this computer's Claude Code logs, last 24h (sent = input + cache read + cache write; received = output)|
 Per-account figures are an estimate: each request is credited from cswap's switch log, and the server's usage reading wins where they disagree.|
+Still reading this computer's Claude Code logs (complete back to Dec 8 09:40); later runs add the rest.|
   account       sent  received  prompts  calls cache hit|
   #1            2.8G     10.1M        5      5      100%|
   #2            1.4M      3.4k        1      1      100%|

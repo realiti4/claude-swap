@@ -274,7 +274,7 @@ def frozen(monkeypatch):
     """Stop every clock the views read at NOW and set the time zone to ZONE.
 
     The render console, the colour and the running instances are pinned too.
-    ``time.monotonic`` stays real: only lock waits use it.
+    ``time.monotonic`` stays real: only lock waits and read budgets use it.
     """
     zone = pytest.MonkeyPatch()
     try:
@@ -337,7 +337,7 @@ def _write_requests(path: Path, tag: str, requests: tuple[Req, ...]) -> None:
     """Write each request as a prompt at its time and a reply a second later.
 
     The file's mtime is the last request's time + 2 s, so no record is newer
-    than its file.
+    than its file and every pending time is a frozen one.
     """
     lines = []
     for j, req in enumerate(requests):
@@ -380,12 +380,13 @@ def _hold_credentials(sw, sc: Scenario, monkeypatch) -> None:
 
 
 def build(
-    home: Path, sc: Scenario, monkeypatch, *, prescan: bool = True
+    home: Path, sc: Scenario, monkeypatch, *, prescan: bool = True, long_lived: bool = False
 ) -> switcher.ClaudeAccountSwitcher:
     """Write the scenario into the temporary home and build the switcher over it.
 
     With ``prescan`` the ledger reads every transcript first, so the
-    command's own read finds nothing new.
+    command's own read finds nothing new. With ``long_lived`` the switcher
+    is built as the menu bar's is, with no read budget origin.
     """
     active = next(a for a in sc.accounts if a.slot == sc.active)
     (home / ".claude.json").write_text(json.dumps(_config(active)), encoding="utf-8")
@@ -394,8 +395,11 @@ def build(
             json.dumps({"cleanupPeriodDays": sc.cleanup_days}), encoding="utf-8"
         )
 
-    # As cswap tokens builds one.
-    sw = switcher.ClaudeAccountSwitcher()
+    # As cli.main builds one for a one-shot command, or for the menu bar.
+    if long_lived:
+        sw = switcher.ClaudeAccountSwitcher()
+    else:
+        sw = switcher.ClaudeAccountSwitcher(token_budget_from=time.monotonic())
     sw._setup_directories()
     sw._write_json(sw.sequence_file, {
         "activeAccountNumber": int(sc.active),

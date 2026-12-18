@@ -7,11 +7,13 @@ Nothing here reads a real ~/.claude.
 
 import contextlib
 import functools
+import itertools
 import json
 import os
 import shutil
 import stat
 import sys
+import threading
 import time
 from datetime import datetime, timezone
 
@@ -199,6 +201,7 @@ def test_a_record_of_an_unexpected_shape_is_skipped_and_later_refreshes_go_on(en
     _write(project / "s.jsonl", [make(now - 20), _user(now - 10), _reply(now - 9, "m1", inp=7)])
     ledger = _ledger(backup, config)
     assert [(p.calls, p.sent) for p in ledger.prompts()] == [(1, 7)]
+    assert ledger.coverage().complete
     _write(project / "s.jsonl", [_user(now - 5), _reply(now - 4, "m2", inp=3)], mode="a")
     ledger.refresh(ROSTER, force=True)
     again = tokens.Ledger(backup, config_dir=config)
@@ -272,6 +275,43 @@ def test_a_transcript_that_cannot_be_opened_does_not_stop_the_others(env, monkey
     assert [p.calls for p in _ledger(backup, config).prompts()] == [1]
 
 
+def test_an_unreadable_transcript_counts_as_unread_until_it_can_be_read(env, monkeypatch):
+    # It may hold requests from any time before its last change, so the
+    # figures from then on stay lower bounds.
+    backup, config, project = env
+    now = time.time()
+    old = now - 9 * DAY
+    _write(project / "a.jsonl", [_user(old), _reply(old + 1, "m0", inp=1000)])
+    os.utime(project / "a.jsonl", (now - 60, now - 60))
+    _write(project / "b.jsonl", [_user(now - 10), _reply(now - 9, "m1", inp=7)])
+    with monkeypatch.context() as denied:
+        _deny(denied, "a.jsonl")
+        ledger = _ledger(backup, config, clock=_clock(now))
+        coverage = ledger.coverage()
+        assert not coverage.complete and coverage.pending_until == pytest.approx(now - 60, abs=1)
+        assert coverage.pending_bytes == (project / "a.jsonl").stat().st_size
+    ledger.refresh(ROSTER, force=True)
+    assert ledger.coverage().complete
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="needs a symlink")
+def test_a_link_named_like_a_transcript_is_read_only_when_it_leads_to_one(env):
+    # A dangling link and a link to a folder can never be read, so they do
+    # not hold the figures back; a link to a transcript is read.
+    backup, config, project = env
+    now = time.time()
+    os.symlink(project / "missing.jsonl", project / "dangling.jsonl")
+    (config / "elsewhere").mkdir()
+    os.symlink(config / "elsewhere", project / "folder.jsonl")
+    _write(config / "elsewhere" / "kept.jsonl", [_user(now - 20), _reply(now - 19, "m0", inp=5)])
+    os.symlink(config / "elsewhere" / "kept.jsonl", project / "linked.jsonl")
+    _write(project / "s.jsonl", [_user(now - 10), _reply(now - 9, "m1", inp=7)])
+    ledger = _ledger(backup, config)
+    coverage = ledger.coverage()
+    assert coverage.complete and coverage.pending_bytes == 0
+    assert [p.sent for p in ledger.prompts()] == [5, 7]
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="needs a symlink")
 def test_lines_appended_to_a_linked_transcript_are_read_by_the_next_refresh(env):
     # A link counts as the transcript it leads to. The link's own size, the
@@ -328,10 +368,28 @@ def test_incremental_read_and_partial_line(env):
         fh.write(line[:20])
     ledger.refresh(ROSTER, force=True)
     assert ledger.prompts()[0].calls == 1
+    assert ledger.coverage().complete  # a tail being written is not "unread"
     with open(path, "a", encoding="utf-8") as fh:
         fh.write(line[20:] + "\n")
     ledger.refresh(ROSTER, force=True)
     assert ledger.prompts()[0].calls == 2
+
+
+def test_an_old_unterminated_tail_is_skipped(env):
+    # A crash can leave a file ending without a newline. Once it is older
+    # than a request could take, it is stepped over instead of re-read.
+    backup, config, project = env
+    now = time.time()
+    path = project / "s.jsonl"
+    _write(path, [_user(now - 10), _reply(now - 9, "m1")])
+    with open(path, "ab") as fh:
+        fh.write(b"\x00" * 50)
+    old = now - tokens._MAX_REQUEST_S - 60
+    os.utime(path, (old, old))
+    ledger = _ledger(backup, config)
+    [info] = ledger._files.values()
+    assert info["off"] == path.stat().st_size
+    assert ledger.prompts()[0].calls == 1
 
 
 def test_cache_survives_a_restart(env):
@@ -711,7 +769,8 @@ def test_subagent_requests_after_a_switch_go_to_the_new_account(env):
 
 def test_newest_sessions_are_read_first_and_main_transcripts_before_their_subagents(env):
     # A subagent request finds its prompt in the parent's file, so the parent
-    # is read first; the newest session comes first.
+    # is read first; the newest session comes first, so a bounded read
+    # completes the recent windows before the old ones.
     backup, config, project = env
     now = time.time()
     _write(project / "old.jsonl", [_user(now - 500), _reply(now - 499, "o1")])
@@ -723,7 +782,7 @@ def test_newest_sessions_are_read_first_and_main_transcripts_before_their_subage
     os.utime(project / "new.jsonl", (now - 99, now - 99))
     os.utime(sub / "agent-a.jsonl", (now - 97, now - 97))
     ledger = tokens.Ledger(backup, config_dir=config)
-    walked = ledger._walk()
+    walked, _cut = ledger._walk(None)
     ordered = [item[0].name for item in ledger._scan_order(walked)]
     assert ordered == ["new.jsonl", "agent-a.jsonl", "old.jsonl"]
 
@@ -1931,6 +1990,34 @@ def test_a_session_decided_again_for_a_stored_login_keeps_that_decision_where_no
         assert set(reader.totals(0, live_alone)) == {"?"}
 
 
+def test_an_owner_change_read_by_a_cancelled_refresh_drops_the_decision_made_for_the_old_owner(env):
+    # The refresh that reads a-run is cancelled once it has read it, so it
+    # records no decision. b-new's owner has changed all the same, to a
+    # login no slot stores: a query does not take the decision recorded for
+    # account 2, and r2 goes by time.
+    backup, config, project = env
+    base = time.time() - 5000
+    copied = [_user(base + 100), _reply(base + 101, "r1")]
+    roster = _with_logins()
+    _write(project / "b-new.jsonl", [_owner("acct-2"), *copied, _owner("acct-9"),
+                                     _user(base + 2000), _reply(base + 2001, "r2")])
+    ledger = _ledger(backup, config, roster)
+    _write(project / "a-run.jsonl", [_owner("acct-2"), *copied])
+    cancel = threading.Event()
+    scan_file = tokens.Ledger._scan_file
+
+    def read_then_cancel(self, *args, **kwargs):
+        finished = scan_file(self, *args, **kwargs)
+        cancel.set()
+        return finished
+
+    with pytest.MonkeyPatch.context() as patched:
+        patched.setattr(tokens.Ledger, "_scan_file", read_then_cancel)
+        ledger.refresh(roster, cancel=cancel, force=True)
+    assert ledger._sessions["b-new"][tokens._PIN] == ROSTER.tags()["2"]
+    assert {slot: row["calls"] for slot, row in ledger.totals(0, roster).items()} == {"2": 1, "1": 1}
+
+
 def test_a_transcript_read_again_from_its_start_places_each_owner_record_where_it_was(env):
     # A record that repeats the one before it adds nothing, and the last one
     # waits for a request to follow it. Read again from the start, as after
@@ -2158,7 +2245,59 @@ def test_a_run_session_of_an_account_removed_since_shows_as_unknown(env):
     assert set(ledger.totals(0, removed)) == {"?"}
 
 
-# -- Reading -----------------------------------------------------------------
+# -- Reading within a time budget --------------------------------------------
+
+
+def _ticking_monotonic(monkeypatch, step=1.0):
+    """``time.monotonic`` that advances ``step`` on every call."""
+    counter = itertools.count()
+    monkeypatch.setattr(tokens.time, "monotonic", lambda: next(counter) * step)
+
+
+def test_a_deadline_stops_the_read_and_the_next_refresh_resumes_it(env, monkeypatch):
+    backup, config, project = env
+    now = time.time()
+    _write(project / "s.jsonl", [_user(now - 100 + i, f"p{i}") if i % 2 == 0 else _reply(now - 100 + i, f"m{i}")
+                                 for i in range(40)])
+    monkeypatch.setattr(tokens, "READ_CHUNK", 400)
+    monkeypatch.setattr(tokens, "MIN_SCAN_S", 0.0)
+    monkeypatch.setattr(tokens, "SAVE_RESERVE_S", 0.0)
+    monkeypatch.setattr(tokens, "SAVE_RESERVE_PER_REQUEST_S", 0.0)
+    _ticking_monotonic(monkeypatch)
+    ledger = tokens.Ledger(backup, config_dir=config)
+    ledger.refresh(ROSTER, deadline=tokens.time.monotonic() + 5, force=True)
+    cut = ledger.coverage()
+    assert not cut.complete and cut.pending_bytes > 0
+    read_so_far = sum(p.calls for p in ledger.prompts())
+    assert 0 < read_so_far < 20
+    assert not cut.covers(now - 100)
+    [info] = ledger._files.values()
+    assert info["off"] > 0
+    ledger.refresh(ROSTER, force=True)
+    assert ledger.coverage().complete
+    assert sum(p.calls for p in ledger.prompts()) == 20
+    one_shot = tokens.Ledger(backup / "other", config_dir=config)
+    one_shot.refresh(ROSTER, force=True)
+    assert ledger.totals(0) == one_shot.totals(0)
+
+
+def test_a_line_longer_than_a_piece_is_read_whole(env, monkeypatch):
+    backup, config, project = env
+    now = time.time()
+    monkeypatch.setattr(tokens, "READ_CHUNK", 64)
+    _write(project / "s.jsonl", [_user(now - 10, "x" * 500), _reply(now - 9, "m1", inp=42)])
+    assert _ledger(backup, config).prompts()[0].sent == 42
+
+
+def test_a_cancelled_refresh_saves_nothing(env):
+    backup, config, project = env
+    now = time.time()
+    _write(project / "s.jsonl", [_user(now - 10), _reply(now - 9, "m1")])
+    cancel = threading.Event()
+    cancel.set()
+    ledger = tokens.Ledger(backup, config_dir=config)
+    ledger.refresh(ROSTER, cancel=cancel, force=True)
+    assert not (backup / "history" / tokens.CACHE_FILENAME).exists()
 
 
 def test_a_refresh_that_stops_on_an_error_says_so_and_names_only_its_type(env, monkeypatch, caplog):
@@ -2173,6 +2312,9 @@ def test_a_refresh_that_stops_on_an_error_says_so_and_names_only_its_type(env, m
     ledger = tokens.Ledger(backup, config_dir=config)
     assert ledger.refresh(ROSTER, force=True) is False
     assert "token ledger refresh failed: RuntimeError" in caplog.text and "/home/" not in caplog.text
+    # Nothing it read counts as complete, and the next refresh is not throttled.
+    assert not ledger.coverage().complete
+    assert ledger.refresh(ROSTER) is False
 
 
 def test_a_second_scan_within_the_throttle_reads_nothing_new(env):
@@ -2186,6 +2328,34 @@ def test_a_second_scan_within_the_throttle_reads_nothing_new(env):
     assert again.prompts()[0].calls == 1
     again.refresh(ROSTER, force=True)
     assert again.prompts()[0].calls == 2
+
+
+@pytest.mark.parametrize("platform", ["linux", "darwin", "win32"])
+def test_on_windows_any_unread_file_leaves_every_span_incomplete(monkeypatch, platform):
+    # Elsewhere a span that starts after the newest unread file's mtime is
+    # covered (Coverage.covers).
+    monkeypatch.setattr(sys, "platform", platform)
+    coverage = tokens.Coverage(scanned_at=2000.0, pending_until=1500.0, pending_bytes=10,
+                               history_from=1000.0, ingest_from=0.0)
+    assert coverage.covers(1600.0) is (platform != "win32")
+    assert coverage.covers(1400.0) is False
+
+
+def test_the_throttle_does_not_apply_while_files_are_unread(env, monkeypatch):
+    backup, config, project = env
+    now = time.time()
+    _write(project / "s.jsonl", [_user(now - 100 + i, f"p{i}") if i % 2 == 0 else _reply(now - 100 + i, f"m{i}")
+                                 for i in range(40)])
+    monkeypatch.setattr(tokens, "READ_CHUNK", 400)
+    monkeypatch.setattr(tokens, "MIN_SCAN_S", 0.0)
+    monkeypatch.setattr(tokens, "SAVE_RESERVE_S", 0.0)
+    monkeypatch.setattr(tokens, "SAVE_RESERVE_PER_REQUEST_S", 0.0)
+    _ticking_monotonic(monkeypatch)
+    ledger = tokens.Ledger(backup, config_dir=config)
+    ledger.refresh(ROSTER, deadline=tokens.time.monotonic() + 5, force=True)
+    assert not ledger.coverage().complete
+    ledger.refresh(ROSTER)  # inside REFRESH_MIN_S, but files are pending
+    assert ledger.coverage().complete
 
 
 def test_a_scan_held_by_another_process_is_skipped(env):
@@ -2215,6 +2385,12 @@ def test_another_process_saves_are_taken_before_scanning(env):
     assert sum(p.calls for p in first.prompts()) == 2
 
 
+def test_a_never_scanned_ledger_covers_nothing(env):
+    backup, config, project = env
+    ledger = tokens.Ledger(backup, config_dir=config)
+    assert not ledger.coverage().covers(0)
+
+
 def test_a_save_between_the_reload_and_the_file_lock_is_kept(env, monkeypatch):
     # Another process saves after this one reloaded but before it takes the
     # lock, and Claude Code then deletes the transcript only that save read.
@@ -2241,6 +2417,31 @@ def test_a_save_between_the_reload_and_the_file_lock_is_kept(env, monkeypatch):
     assert sum(p.sent for p in on_disk.prompts(roster=ROSTER)) == 11
 
 
+def test_a_walk_cut_by_the_deadline_leaves_figures_from_before_the_scan_incomplete(env, monkeypatch):
+    # The walk checks its deadline every 500 entries. New requests only in
+    # files it never listed must not read as complete, and the throttle must
+    # not hold back the read that finds them. 600 one-line files: about 0.2 MB.
+    backup, config, project = env
+    now = time.time()
+    for i in range(600):
+        _write(project / f"s{i:03d}.jsonl", [_reply(now - 100 + i * 0.01, f"m{i}", inp=1, out=0)])
+    ledger = _ledger(backup, config)
+    with os.scandir(project) as it:
+        listed_last = [entry.name for entry in it][-50:]
+    for name in listed_last:
+        _write(project / name, [_reply(now - 1, f"new-{name}", inp=1000, out=0)], mode="a")
+    monkeypatch.setattr(tokens, "MIN_SCAN_S", 0.0)
+    monkeypatch.setattr(tokens, "SAVE_RESERVE_S", 0.0)
+    monkeypatch.setattr(tokens, "SAVE_RESERVE_PER_REQUEST_S", 0.0)
+    _ticking_monotonic(monkeypatch)
+    ledger.refresh(ROSTER, deadline=tokens.time.monotonic(), force=True)
+    assert not ledger.coverage().complete
+    assert (ledger.totals(now - 200)["1"]["sent"], ledger.coverage().covers(now - 200)) == (600, False)
+    ledger.refresh(ROSTER)  # inside REFRESH_MIN_S, not forced
+    assert ledger.coverage().complete
+    assert (ledger.totals(now - 200)["1"]["sent"], ledger.coverage().covers(now - 200)) == (50_600, True)
+
+
 # -- Older history -----------------------------------------------------------
 
 
@@ -2263,9 +2464,10 @@ def _clock(ts):
     {"files": {"k": {"off": 0, "prev": float("nan")}}},
     {"scannedAt": "x"},
     {"historyFrom": "x"},
+    {"pendingBytes": "x"},
 ], ids=["files", "prompt-none", "prompt-time", "request", "event-time", "event-kind",
         "request-time-range", "event-time-nan", "prompt-time-inf", "file-prev-nan", "scanned-at",
-        "history-from"])
+        "history-from", "pending-bytes"])
 def test_a_damaged_cache_entry_is_dropped_and_the_ledger_reads_on(env, damage, caplog):
     backup, config, project = env
     now = time.time()
@@ -2345,7 +2547,7 @@ def test_a_saved_ledger_loads_back_whole(env):
     loaded = tokens.Ledger(backup, config_dir=config, clock=_clock(now))
     for name in ("_requests", "_files", "_prompts", "_events", "_sessions", "_copies"):
         assert getattr(loaded, name) == getattr(saved, name), name
-    assert (loaded._scanned_at, loaded._history_from) == (saved._scanned_at, saved._history_from)
+    assert loaded.coverage() == saved.coverage()
 
 
 def test_a_cache_from_an_older_version_is_rebuilt(env):
@@ -2356,6 +2558,14 @@ def test_a_cache_from_an_older_version_is_rebuilt(env):
     cache.parent.mkdir()
     cache.write_text(json.dumps({"version": 0, "files": {}, "requests": [[1, 2]], "prompts": {}}))
     assert _ledger(backup, config).prompts()[0].sent == 42
+
+
+def test_the_save_reserve_grows_with_the_rows_to_write(env):
+    backup, config, project = env
+    ledger = tokens.Ledger(backup, config_dir=config)
+    empty = ledger._save_reserve_s()
+    ledger._requests = [tokens._Request(0, 0, "s", None, "m", str(i), 1, 0, 0, 1) for i in range(100_000)]
+    assert ledger._save_reserve_s() == pytest.approx(empty + 100_000 * tokens.SAVE_RESERVE_PER_REQUEST_S)
 
 
 @pytest.mark.parametrize("n, text", [
@@ -2451,6 +2661,24 @@ def test_the_history_folder_and_the_ledger_are_readable_by_this_user_only(env):
     assert stat.S_IMODE(ledger.cache_path.parent.stat().st_mode) == 0o700
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX file modes")
+def test_a_first_refresh_cancelled_before_its_save_leaves_the_history_folder_private(env):
+    # No save narrows the folder then, and the lock is all it holds.
+    backup, config, project = env
+    now = time.time()
+    _write(project / "s.jsonl", [_user(now - 10), _reply(now - 9, "m1")])
+    cancel = threading.Event()
+    cancel.set()
+    umask = os.umask(0o022)
+    try:
+        tokens.Ledger(backup, config_dir=config).refresh(ROSTER, cancel=cancel, force=True)
+    finally:
+        os.umask(umask)
+    history = backup / "history"
+    assert [path.name for path in history.iterdir()] == [tokens.LOCK_FILENAME]
+    assert stat.S_IMODE(history.stat().st_mode) == 0o700
+
+
 def _released_ledger(now):
     """The ledger ``cswap tokens`` of releases 1.6.0 and 1.7.0 keeps in
     ``cache/tokens_ledger.json``, with made-up ids and a request of 500
@@ -2504,9 +2732,10 @@ def test_the_released_ledger_is_never_opened_and_stays_byte_identical(env):
     _write(project / "s.jsonl", [_user(old), _reply(old + 1, "m1", inp=100),
                                  _user(now - 10), _reply(now - 9, "m2", inp=7)])
     with _opened_paths() as opened:
-        _ledger(backup, config, clock=_clock(now))
+        ledger = _ledger(backup, config, clock=_clock(now))
         reloaded = tokens.Ledger(backup, config_dir=config, clock=_clock(now))
     # Read to the end, pruned, saved and loaded back.
+    assert ledger.coverage().complete
     assert os.path.realpath(reloaded.cache_path) in opened
     assert os.path.realpath(released) not in opened
     assert reloaded.totals(0, ROSTER)["1"]["sent"] == 7
@@ -2575,7 +2804,7 @@ def test_a_dropped_row_before_the_first_walk_still_moves_the_history_start(env):
     own.write_text(json.dumps(raw), encoding="utf-8")
     os.utime(own, (now - 3600, now - 3600))
     ledger = _ledger(backup, config, clock=_clock(now))
-    assert ledger._history_from == now - 3600
+    assert ledger.coverage().history_from == now - 3600
 
 
 def test_a_scan_state_time_past_any_date_is_forgotten_like_a_damaged_one(env):
@@ -2588,9 +2817,9 @@ def test_a_scan_state_time_past_any_date_is_forgotten_like_a_damaged_one(env):
     raw.update(scannedAt=1e20)
     own.write_text(json.dumps(raw), encoding="utf-8")
     loaded = tokens.Ledger(backup, config_dir=config, clock=_clock(now))
-    assert loaded._scanned_at is None
+    assert loaded.coverage().scanned_at is None
     loaded.refresh(ROSTER)
-    assert loaded._scanned_at == now
+    assert loaded.coverage().scanned_at == now
 
 
 def test_requests_are_kept_one_by_one_for_eight_days(env):
@@ -2615,6 +2844,71 @@ def test_a_scan_reads_eight_days_back_and_starts_the_history_there(env):
     saved = json.loads(ledger.cache_path.read_text(encoding="utf-8"))
     assert ledger._history_from == saved["historyFrom"] == now - 8 * DAY
     assert len(ledger._files) == 1
+
+
+def test_a_complete_scan_a_day_later_moves_the_history_start(env):
+    backup, config, project = env
+    now = time.time()
+    _write(project / "s.jsonl", [_user(now - 10), _reply(now - 9, "m1")])
+    _ledger(backup, config, clock=_clock(now - DAY))
+    ledger = _ledger(backup, config, clock=_clock(now))
+    assert ledger.coverage().history_from == now - 8 * DAY
+
+
+def test_a_scan_that_leaves_a_transcript_unread_drops_nothing_and_still_saves(env, monkeypatch):
+    # The unread transcript may hold a copy of an older request, so nothing
+    # is dropped until it is read; what the scan read is saved all the same.
+    backup, config, project = env
+    now = time.time()
+    _write(project / "a.jsonl", [_user(now - 20), _reply(now - 19, "m0")])
+    _write(project / "b.jsonl", [_user(now - 9 * DAY), _reply(now - 9 * DAY + 1, "old"),
+                                 _user(now - 10), _reply(now - 9, "new")])
+    _deny(monkeypatch, "a.jsonl")
+    ledger = _ledger(backup, config, clock=_clock(now))
+    saved = json.loads(ledger.cache_path.read_text(encoding="utf-8"))
+    assert [r.msg_id for r in ledger._requests] == [row[5] for row in saved["requests"]] == ["old", "new"]
+
+
+@pytest.mark.parametrize("stored", [None, 30 * DAY], ids=["first-walk", "earlier-start"])
+def test_a_scan_that_leaves_a_transcript_unread_starts_the_history_eight_days_back(env, monkeypatch, stored):
+    # Read whole or not, the file this build saves accounts for the eight
+    # days it reads, also where the file it loaded named an earlier start.
+    backup, config, project = env
+    now = time.time()
+    _write(project / "b.jsonl", [_user(now - 10), _reply(now - 9, "m1")])
+    if stored is not None:
+        _ledger(backup, config, clock=_clock(now))
+        own = backup / "history" / tokens.CACHE_FILENAME
+        raw = json.loads(own.read_text(encoding="utf-8"))
+        raw["historyFrom"] = now - stored
+        own.write_text(json.dumps(raw), encoding="utf-8")
+    _write(project / "a.jsonl", [_user(now - 20), _reply(now - 19, "m0")])
+    _deny(monkeypatch, "a.jsonl")
+    ledger = _ledger(backup, config, clock=_clock(now))
+    saved = json.loads(ledger.cache_path.read_text(encoding="utf-8"))
+    assert not ledger.coverage().complete
+    assert ledger.coverage().history_from == saved["historyFrom"] == now - 8 * DAY
+
+
+def test_a_cut_walk_sets_no_history_start_and_keeps_the_one_a_full_walk_set(env, monkeypatch):
+    backup, config, project = env
+    now = time.time()
+    _write(project / "s.jsonl", [_user(now - 10), _reply(now - 9, "m1")])
+    ledger = tokens.Ledger(backup, config_dir=config, clock=_clock(now))
+    walk = ledger._walk
+
+    def cut_walk(stop_at, since=0.0):
+        return walk(stop_at, since)[0], True
+
+    monkeypatch.setattr(ledger, "_walk", cut_walk)
+    assert ledger.refresh(ROSTER, force=True)
+    assert ledger.coverage().history_from is None
+    monkeypatch.undo()
+    assert ledger.refresh(ROSTER, force=True)
+    assert ledger.coverage().history_from == now - 8 * DAY
+    monkeypatch.setattr(ledger, "_walk", cut_walk)
+    assert ledger.refresh(ROSTER, force=True)
+    assert ledger.coverage().history_from == now - 8 * DAY
 
 
 def test_a_scan_time_ahead_of_the_clock_does_not_hold_back_the_next_read(env):

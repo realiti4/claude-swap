@@ -383,6 +383,34 @@ def subscription_plan_fields(record: dict) -> dict:
     return fields
 
 
+def token_scan_to_json(coverage, *, failed: bool = False) -> dict:
+    """Return the additive payload field ``tokenScan`` (``tokens.Coverage``).
+
+    It says how far the transcripts have been read. ``complete`` False means
+    figures whose span starts before ``pendingUntil`` are lower bounds;
+    ``historyFrom`` is the earliest time the ledger accounts for.
+    ``coverage`` is None when an error stopped the read: ``failed`` is then
+    true and the other fields are null or false. The key is present only
+    when true.
+    """
+    if coverage is None:
+        out: dict = {"scannedAt": None, "complete": False, "pendingUntil": None, "historyFrom": None}
+    else:
+        out = {
+            "scannedAt": _timestamp(coverage.scanned_at) if coverage.scanned_at is not None else None,
+            "complete": coverage.complete,
+            "pendingUntil": (
+                _timestamp(coverage.pending_until) if coverage.pending_until is not None else None
+            ),
+            "historyFrom": (
+                _timestamp(coverage.history_from) if coverage.history_from is not None else None
+            ),
+        }
+    if failed:
+        out["failed"] = True
+    return out
+
+
 def account_row(
     number: int,
     email: str,

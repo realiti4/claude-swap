@@ -3,5 +3,11 @@
   "hours": 0.1,
   "accountsEstimated": true,
   "totals": {},
-  "prompts": []
+  "prompts": [],
+  "tokenScan": {
+    "scannedAt": "2026-12-10T08:40:00Z",
+    "complete": true,
+    "pendingUntil": null,
+    "historyFrom": "2026-12-02T08:40:00Z"
+  }
 }

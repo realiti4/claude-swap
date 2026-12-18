@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 import pytest
 
+from claude_swap import json_output
 from claude_swap import oauth
 from claude_swap.exceptions import ConfigError, SwitchError
 from claude_swap.json_output import (
@@ -975,3 +976,17 @@ class TestUsageFromJson:
 
         with pytest.raises(ValueError):
             usage_from_json(usage)
+
+
+class TestTokenFields:
+    def test_token_scan_to_json(self):
+        from claude_swap.tokens import Coverage
+
+        done = json_output.token_scan_to_json(Coverage(1_764_000_000.0, None, 0, 1_761_000_000.0, 0.0))
+        assert done == {
+            "scannedAt": "2025-11-24T16:00:00Z", "complete": True,
+            "pendingUntil": None, "historyFrom": "2025-10-20T22:40:00Z",
+        }
+        never = json_output.token_scan_to_json(Coverage(None, None, 0, None, 0.0))
+        assert never == {"scannedAt": None, "complete": False, "pendingUntil": None, "historyFrom": None}
+        assert json_output.token_scan_to_json(None, failed=True) == {**never, "failed": True}

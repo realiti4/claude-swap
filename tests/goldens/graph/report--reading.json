@@ -270,5 +270,11 @@
         "claude-fable-5-1": 1
       }
     }
-  ]
+  ],
+  "tokenScan": {
+    "scannedAt": "2026-12-10T08:40:00Z",
+    "complete": false,
+    "pendingUntil": "2026-12-08T08:40:02Z",
+    "historyFrom": "2026-12-02T08:40:00Z"
+  }
 }

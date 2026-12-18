@@ -12,6 +12,10 @@ A `cswap run` session is credited to the account it runs as when its transcript 
 
 The estimate has one known limitation. A running Claude Code, the VS Code extension in particular, can keep using the login it started with for longer than that minute: measured on one machine during a fast auto-switch rotation (issue #612), requests from several hours were credited to an account whose own usage reading showed no open window.
 
+## The first run reads in slices
+
+A first read can take longer than a command may run, so each `cswap tokens` reads for up to three seconds, newest sessions first, and remembers where it stopped. Until the read is complete, the report says how far back it is complete; later runs finish the job. A transcript that cannot be opened counts as not yet read until it can be. Once complete, a run reads only what Claude Code appended since the last one.
+
 ## How far back a run reads
 
 A run reads only the transcripts Claude Code wrote in the last eight days, and the ledger keeps each request for eight days after it was sent, as far back as `--hours` reaches.

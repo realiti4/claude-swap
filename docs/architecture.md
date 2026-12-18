@@ -53,7 +53,7 @@ It is one class of about 8,000 lines. The methods sit in roughly this order:
 | Fetching usage | `_fetch_active_usage`, `_fetch_account_usage`, `_collect_usage_entries` |
 | What dashboards read | `accounts_snapshot` |
 | `cswap list` and `cswap status` | `list_accounts`, `status` |
-| `cswap tokens` | `token_roster` |
+| `cswap tokens` | `token_roster`, `token_report` |
 | Switching | `switch`, `switch_to`, `_classify_outgoing_credential`, `_perform_switch` |
 
 ## State on disk
@@ -88,7 +88,7 @@ Read next: the module docstrings of `usage_store.py`, `poll_policy.py` and `snap
 
 ### Token figures
 
-`cswap tokens` runs one refresh, which reads every transcript line written since the last one and saves the ledger; the report then reads the ledger's totals and prompts.
+`cswap tokens` runs one bounded refresh through `token_report`: it stops reading at a deadline counted from the start the CLI passes as `token_budget_from` (`tokens.deadline_for`) and saves where it got to, so the next command continues; the report then reads the ledger's totals and prompts.
 
 Every caller passes the ledger a `tokens.Roster` built by `token_roster`: each slot's identity today, the live slot and the stored logins (`_stored_logins`). The ledger replays the logged account changes from it to credit each request to an identity, and credits a `cswap run` session to the identity of the stored login its transcript names.
 

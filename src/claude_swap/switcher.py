@@ -111,7 +111,7 @@ from claude_swap.settings import (
 )
 if TYPE_CHECKING:
     from claude_swap.list_view import BarLayout
-    # Imported at run time only by token_roster (cswap tokens).
+    # Imported at run time only by token_roster and token_report (cswap tokens).
     from claude_swap import tokens as token_ledger
 
 from claude_swap.usage_store import (
@@ -600,10 +600,19 @@ def _same_directory(left: Path, right: Path) -> bool:
 class ClaudeAccountSwitcher:
     """Multi-account switcher for Claude Code."""
 
-    def __init__(self, debug: bool = False, interactive: bool = False):
+    def __init__(
+        self,
+        debug: bool = False,
+        interactive: bool = False,
+        token_budget_from: float | None = None,
+    ):
         self.home = Path.home()
         self.platform = Platform.detect()
         self.backup_dir = get_backup_root()
+        # When the one-shot command that owns this switcher started
+        # (time.monotonic): the token refresh's budget counts from it. None
+        # counts it from when token_report is called.
+        self._token_budget_from = token_budget_from
         # A person is running this command at a terminal and can answer a system
         # prompt. Only the macOS Keychain migration reads it, to wait for the
         # permission window instead of timing out under it.
@@ -7682,6 +7691,31 @@ class ClaudeAccountSwitcher:
         }
         active = self.current_account_number()
         return token_ledger.Roster(slots, str(active) if active is not None else None, _stored_logins(data))
+
+    def token_report(self, since: float) -> tuple[dict, list, token_ledger.Coverage | None, bool]:
+        """Per-slot totals, prompts, coverage and whether the read failed,
+        for ``cswap tokens``: one bounded refresh (the budget counted from
+        this command's start, or from this call for a switcher given no
+        origin), then the ledger's own views. Credits by the sequence data's
+        roster. Where Claude Code has no transcripts, none is read, and the
+        ledger reports what earlier reads kept in it, credited by the account
+        changes logged; with no ledger either, the coverage is None. A
+        refresh that fails (a ledger file of a later build, or an error)
+        gives no figures."""
+        from claude_swap import tokens as token_ledger
+
+        origin = self._token_budget_from
+        if origin is None:
+            origin = time.monotonic()
+        roster = self.token_roster()
+        ledger = token_ledger.ledger_for(self.backup_dir)
+        # Without transcripts the refresh reads only the account changes logged.
+        if not ledger.refresh(roster, deadline=token_ledger.deadline_for(origin), force=True):
+            return {}, [], None, True
+        coverage = ledger.coverage()
+        if coverage.scanned_at is None and not token_ledger.transcripts_present():
+            return {}, [], None, False
+        return ledger.totals(since, roster), ledger.prompts(since, roster), coverage, False
 
     def _build_list_payload(
         self,

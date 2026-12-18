@@ -8,11 +8,12 @@ import json
 import math
 import os
 import sys
+import time
 from datetime import datetime, timezone
 
-from claude_swap import __version__, paths, printer
+from claude_swap import __version__, oauth, paths, printer
 from claude_swap.exceptions import ClaudeSwitchError, ConfigError, SessionError
-from claude_swap.json_output import error_envelope
+from claude_swap.json_output import error_envelope, token_scan_to_json
 from claude_swap.models import (
     ACCOUNT_PRIORITY_MAX,
     ACCOUNT_THRESHOLD_MAX,
@@ -533,10 +534,6 @@ def _tokens_command(argv: list[str]) -> None:
     names, times and project folder names are shown, never prompt or reply
     text.
     """
-    import time
-
-    from claude_swap import tokens
-
     parser = argparse.ArgumentParser(
         prog=f"{_prog_name()} tokens",
         description="Tokens sent and received per prompt, from this computer's Claude Code logs.",
@@ -556,25 +553,24 @@ def _tokens_command(argv: list[str]) -> None:
     hours = min(max(args.hours, 0.1), _TOKENS_MAX_HOURS)
     since = time.time() - hours * 3600
 
-    switcher = ClaudeAccountSwitcher()
-    ledger = tokens.ledger_for(switcher.backup_dir)
-    roster = switcher.token_roster()
-    ledger.refresh(roster, force=True)  # a one-off command: always read the latest
-
-    prompts = ledger.prompts(since, roster)
-    totals = ledger.totals(since, roster)
+    switcher = ClaudeAccountSwitcher(token_budget_from=time.monotonic())
+    # A one-off command reads the latest lines, within tokens.SCAN_BUDGET_S
+    # from the command's start.
+    totals, prompts, coverage, failed = switcher.token_report(since)
     # `prompts[-0:]` would be the whole list, so 0 must be handled explicitly.
     listed = prompts[-args.limit:] if args.limit > 0 else []
 
     if args.json:
-        print(json.dumps(_tokens_json(hours, totals, listed), indent=2))
+        print(json.dumps(_tokens_json(hours, totals, listed, coverage, failed), indent=2))
     else:
-        _print_tokens_report(hours, totals, listed)
+        _print_tokens_report(hours, totals, listed, coverage, failed)
 
 
-def _tokens_json(hours: float, totals: dict, prompts: list) -> dict:
+def _tokens_json(
+    hours: float, totals: dict, prompts: list, coverage=None, failed: bool = False
+) -> dict:
     """The `cswap tokens --json` document. Field names are a contract: add, never rename."""
-    return {
+    out = {
         "schemaVersion": 1,
         "hours": hours,
         # The token counts are read from the transcripts. Which account each
@@ -620,9 +616,16 @@ def _tokens_json(hours: float, totals: dict, prompts: list) -> dict:
             for p in prompts
         ],
     }
+    # Absent when Claude Code has no transcripts here and none were ever
+    # read; null fields and "failed" when the read failed.
+    if coverage is not None or failed:
+        out["tokenScan"] = token_scan_to_json(coverage, failed=failed)
+    return out
 
 
-def _print_tokens_report(hours: float, totals: dict, prompts: list) -> None:
+def _print_tokens_report(
+    hours: float, totals: dict, prompts: list, coverage=None, failed: bool = False
+) -> None:
     """Print `cswap tokens` as two tables: totals per account, then recent prompts."""
     import time
 
@@ -633,10 +636,22 @@ def _print_tokens_report(hours: float, totals: dict, prompts: list) -> None:
         "(sent = input + cache read + cache write; received = output)"
     )
 
+    # What qualifies every figure below goes first.
     print(dimmed(
         "Per-account figures are an estimate: each request is credited from cswap's "
         "switch log, and the server's usage reading wins where they disagree."
     ))
+    if failed:
+        print(dimmed("Token counts failed: an error stopped them this run (see claude-swap.log)."))
+    elif coverage is not None and not coverage.complete:
+        back_to = (
+            oauth.login_expiry_clock(coverage.pending_until)
+            if coverage.pending_until is not None else "the start"
+        )
+        print(dimmed(
+            f"Still reading this computer's Claude Code logs (complete back to {back_to}); "
+            "later runs add the rest."
+        ))
 
     # Totals per account. "cache hit" is the share of sent tokens served from
     # the prompt cache: high is cheap, and a drop after a switch is the cost

@@ -6,6 +6,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 import textwrap
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -3353,3 +3354,139 @@ class TestPersonAtTerminal:
         args = cli.argparse.Namespace(json=False, menubar=False)
         with patch.object(sys.stdin, "isatty", side_effect=ValueError("closed")):
             assert cli._person_at_terminal(args) is False
+
+
+class TestTokensCommand:
+    """`cswap tokens` prints what the switcher's bounded report returns."""
+
+    def _report(self):
+        from claude_swap.tokens import Coverage, Prompt
+
+        prompt = Prompt(key="s:1", session="s", ts=1_764_000_000.0, project="proj",
+                        account="1", calls=2, sent=300, received=40, cache_read=100,
+                        peak_context=200, models={"claude-opus-5-5": 2},
+                        accounts={"1": {"calls": 2, "sent": 300, "received": 40}})
+        totals = {"1": {"sent": 300, "received": 40, "calls": 2, "prompts": 1, "cache_read": 100,
+                        "uncertain_calls": 0, "uncertain_sent": 0}}
+        coverage = Coverage(1_764_000_100.0, 1_763_990_000.0, 5_000_000, 1_761_000_000.0, 0.0)
+        return totals, [prompt], coverage, False
+
+    def test_json_carries_the_report_and_the_scan_state(self, capsys):
+        with patch("claude_swap.cli.ClaudeAccountSwitcher") as switcher_cls, \
+             patch.object(sys, "argv", ["claude-swap", "tokens", "--json", "--hours", "12"]):
+            switcher_cls.return_value.token_report.return_value = self._report()
+            cli.main()
+        doc = json.loads(capsys.readouterr().out)
+        assert doc["hours"] == 12.0
+        assert doc["totals"]["1"]["sent"] == 300
+        assert doc["prompts"][0]["project"] == "proj"
+        assert doc["tokenScan"]["complete"] is False
+        since = switcher_cls.return_value.token_report.call_args.args[0]
+        assert abs((time.time() - 12 * 3600) - since) < 60
+
+    def test_human_report_says_when_the_read_is_not_complete(self, capsys):
+        with patch("claude_swap.cli.ClaudeAccountSwitcher") as switcher_cls, \
+             patch.object(sys, "argv", ["claude-swap", "tokens"]):
+            switcher_cls.return_value.token_report.return_value = self._report()
+            cli.main()
+        out = capsys.readouterr().out
+        assert "#1" in out and "300" in out
+        assert "Still reading this computer's Claude Code logs" in out
+
+    def test_json_has_camel_case_keys_iso_times_and_says_the_split_is_an_estimate(self, capsys):
+        with patch("claude_swap.cli.ClaudeAccountSwitcher") as switcher_cls, \
+             patch.object(sys, "argv", ["claude-swap", "tokens", "--json"]):
+            switcher_cls.return_value.token_report.return_value = self._report()
+            cli.main()
+        doc = json.loads(capsys.readouterr().out)
+        assert list(doc) == ["schemaVersion", "hours", "accountsEstimated", "totals", "prompts", "tokenScan"]
+        assert doc["accountsEstimated"] is True
+        assert doc["totals"] == {"1": {"sent": 300, "received": 40, "calls": 2, "prompts": 1, "cacheRead": 100,
+                                       "uncertainCalls": 0, "uncertainSent": 0}}
+        assert doc["prompts"][0]["ts"] == "2025-11-24T16:00:00Z"
+        assert doc["tokenScan"]["pendingUntil"] == "2025-11-24T13:13:20Z"
+
+    @pytest.mark.parametrize("pending_until", [None, 1_763_990_000.0], ids=["complete", "cut"])
+    def test_json_scan_state_of_a_complete_or_cut_read_has_its_four_fields_only(self, capsys, pending_until):
+        from claude_swap.tokens import Coverage
+
+        totals, prompts, _coverage, _failed = self._report()
+        coverage = Coverage(1_764_000_100.0, pending_until, 0 if pending_until is None else 5_000_000,
+                            1_761_000_000.0, 0.0)
+        with patch("claude_swap.cli.ClaudeAccountSwitcher") as switcher_cls, \
+             patch.object(sys, "argv", ["claude-swap", "tokens", "--json"]):
+            switcher_cls.return_value.token_report.return_value = (totals, prompts, coverage, False)
+            cli.main()
+        scan = json.loads(capsys.readouterr().out)["tokenScan"]
+        assert list(scan) == ["scannedAt", "complete", "pendingUntil", "historyFrom"]
+        assert scan["complete"] is (pending_until is None)
+
+    def test_json_without_a_scan_state_leaves_it_out(self):
+        assert "tokenScan" not in cli._tokens_json(24.0, {}, [])
+
+    @pytest.mark.parametrize("failed", [False, True], ids=["no-transcripts", "failed"])
+    def test_json_without_a_read_has_no_scan_state_or_says_it_failed(self, capsys, failed):
+        # No transcripts here: nothing was read. A failed read: null fields
+        # and "failed". No figures either way.
+        with patch("claude_swap.cli.ClaudeAccountSwitcher") as switcher_cls, \
+             patch.object(sys, "argv", ["claude-swap", "tokens", "--json"]):
+            switcher_cls.return_value.token_report.return_value = ({}, [], None, failed)
+            cli.main()
+        doc = json.loads(capsys.readouterr().out)
+        assert (doc["accountsEstimated"], doc["totals"], doc["prompts"]) == (True, {}, [])
+        if failed:
+            assert doc["tokenScan"] == {"scannedAt": None, "complete": False, "pendingUntil": None,
+                                        "historyFrom": None, "failed": True}
+        else:
+            assert "tokenScan" not in doc
+
+    def test_human_report_states_the_estimate_and_the_read_before_the_tables(self, capsys):
+        with patch("claude_swap.cli.ClaudeAccountSwitcher") as switcher_cls, \
+             patch.object(sys, "argv", ["claude-swap", "tokens"]):
+            switcher_cls.return_value.token_report.return_value = self._report()
+            cli.main()
+        lines = capsys.readouterr().out.splitlines()
+        # docs/tokens.md quotes this sentence.
+        assert lines[1] == (
+            "Per-account figures are an estimate: each request is credited from cswap's "
+            "switch log, and the server's usage reading wins where they disagree."
+        )
+        assert lines[2].startswith("Still reading this computer's Claude Code logs")
+        assert lines[3].lstrip().startswith("account")
+
+    def test_human_report_lists_the_share_sent_just_after_a_switch(self, capsys):
+        totals, prompts, coverage, failed = self._report()
+        totals["1"].update(uncertain_calls=1, uncertain_sent=120)
+        with patch("claude_swap.cli.ClaudeAccountSwitcher") as switcher_cls, \
+             patch.object(sys, "argv", ["claude-swap", "tokens"]):
+            switcher_cls.return_value.token_report.return_value = (totals, prompts, coverage, failed)
+            cli.main()
+        assert "1 calls (120 sent) left within 60s after a switch" in capsys.readouterr().out
+
+    @pytest.mark.parametrize("failed", [False, True], ids=["no-transcripts", "failed"])
+    def test_human_report_without_a_read_says_only_whether_it_failed(self, capsys, failed):
+        with patch("claude_swap.cli.ClaudeAccountSwitcher") as switcher_cls, \
+             patch.object(sys, "argv", ["claude-swap", "tokens"]):
+            switcher_cls.return_value.token_report.return_value = ({}, [], None, failed)
+            cli.main()
+        out = capsys.readouterr().out
+        lines = out.splitlines()
+        assert "Still reading" not in out
+        if failed:
+            assert lines[2] == "Token counts failed: an error stopped them this run (see claude-swap.log)."
+            lines.pop(2)
+        assert lines[2].lstrip().startswith("account")
+
+
+class TestTokenBudgetOrigin:
+    """`cswap tokens` builds its switcher with a token read budget origin of its own."""
+
+    def test_cswap_tokens_counts_its_own_budget(self):
+        with patch("claude_swap.cli.ClaudeAccountSwitcher") as switcher_cls, \
+             patch.object(sys, "argv", ["claude-swap", "tokens", "--json"]):
+            switcher_cls.return_value.token_report.return_value = TestTokensCommand()._report()
+            before = time.monotonic()
+            cli.main()
+            after = time.monotonic()
+        origin = switcher_cls.call_args.kwargs["token_budget_from"]
+        assert isinstance(origin, float) and before <= origin <= after

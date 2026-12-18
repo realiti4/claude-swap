@@ -5,11 +5,11 @@ Claude Code writes every conversation to a JSON Lines transcript under
 conversations go to files below ``<session id>/`` next to it:
 ``subagents/<name>.jsonl`` and ``subagents/workflows/<run>/<name>.jsonl``.
 Each assistant record carries the API ``usage`` block for the request that
-produced it. This module reads those files incrementally and keeps a ledger of
-what each request cost and who paid for it, for :data:`RETENTION_S` after it
-was sent. The layout and field names described here are as read from Claude
-Code 2.1.287 transcripts, and the ``session-owner`` records as 2.1.331 and
-2.1.332 write them.
+produced it. This module reads those files incrementally, within a time
+budget, and keeps a ledger of what each request cost and who paid for it, for
+:data:`RETENTION_S` after it was sent. The layout and field names described
+here are as read from Claude Code 2.1.287 transcripts, and the
+``session-owner`` records as 2.1.331 and 2.1.332 write them.
 
 Privacy
 -------
@@ -197,8 +197,9 @@ Older history
 Requests are kept for :data:`RETENTION_S` after they were sent, and a
 transcript last written longer ago is not read: ``historyFrom``, the
 earliest time the ledger accounts for, is that line. Older requests are
-dropped at the end of every scan. A session keeps the start its dropped
-requests gave it, and every account event is kept.
+dropped only after a scan that read every transcript to its end, so a copy
+of a response read later is still recognised. A session keeps the start
+its dropped requests gave it, and every account event is kept.
 
 The account changes the ledger holds exist nowhere else once the log has
 rotated, so the ledger is kept in the backup root's ``history/``
@@ -210,12 +211,20 @@ first refreshes build it from the transcripts. The ledger ``cswap tokens``
 of releases 1.6.0 and 1.7.0 keeps in ``cache/tokens_ledger.json`` is neither
 read nor written. A ledger file this build cannot read is renamed aside
 (``.unusable-<mtime>``) rather than written over, and one a later build wrote
-is left alone.
+is left alone, its figures shown as failed.
 
-Reading
--------
-Each file's read offset is remembered, so a refresh reads only the lines
-written since the last one. Refreshes are throttled to one per
+Reading within a time budget
+----------------------------
+A first read of the transcripts can take far longer than a command may run
+(18 s for 3.3 GB measured, CPU-bound), so a refresh reads newest files
+first in :data:`READ_CHUNK` pieces and stops at its deadline. Each file's
+read offset is remembered, so the next refresh continues where this one
+stopped; a figure whose span starts before the newest unread file's
+modification time is reported as incomplete (a lower bound) until then, and
+when the deadline cut the listing of the files itself, so is every figure
+whose span began before the scan. A transcript that cannot be opened counts
+as unread until it can be, so nothing is dropped until it is read. Once a
+scan has listed and read every file, refreshes are throttled to one per
 :data:`REFRESH_MIN_S` across processes, and a refresh that finds another
 process scanning returns at once.
 """
@@ -229,6 +238,7 @@ import logging
 import math
 import os
 import re
+import sys
 import threading
 import time
 from collections import defaultdict
@@ -236,6 +246,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
+from stat import S_ISREG
 from typing import NamedTuple
 
 from claude_swap.fsutil import atomic_write_bytes, make_private_dir
@@ -266,6 +277,21 @@ RETENTION_S = 8 * 86400
 # scan's start is in the ledger file). The watch screen redraws often, and a
 # shell may run several cswap commands in a row.
 REFRESH_MIN_S = 15.0
+
+# Transcripts are read in pieces of this size, with the deadline checked in
+# between. Measured over a 7 GB corpus, a piece of this size takes about
+# 0.05 s at worst, which bounds how far a refresh can overrun its deadline.
+READ_CHUNK = 2 * 1024 * 1024
+
+# How long a command lets the refresh read, counted from the command's start
+# (``deadline_for``), and the least it reads once started.
+SCAN_BUDGET_S = 3.0
+MIN_SCAN_S = 0.3
+# Reserved at the end of the budget for pruning and saving the ledger: a
+# floor plus a share per request kept, since the save is a JSON dump whose
+# time grows with the rows (measured 0.19 s for 88k rows, 0.7 s for 200k).
+SAVE_RESERVE_S = 0.4
+SAVE_RESERVE_PER_REQUEST_S = 3e-6
 
 # The longest gap between a request's trigger and its reply that is trusted
 # as "this is when the request was sent". A real request, long output
@@ -398,6 +424,53 @@ class Roster:
         for slot, tag in sorted(self.tags().items(), key=lambda item: int(item[0])):
             out.setdefault(tag, slot)
         return out
+
+
+@dataclass(frozen=True)
+class Coverage:
+    """How far the ledger has read. ``pending_until`` is the newest
+    modification time among files with unread bytes, and at least the last
+    scan's start when its walk was cut before listing every file (None when
+    every file was listed and read to its end); ``history_from`` is the
+    earliest time the ledger can account for (None until the first full
+    walk; then raised to the eight-day line before every save, whether the
+    scan dropped older requests or not, and when a damaged ledger file lost a
+    row); ``scanned_at`` is when the last scan started (None when there has
+    been none); ``ingest_from`` is 0.0 and ``models_from`` is
+    ``history_from``: every request read is kept whole, model included, until
+    it is dropped (module docstring, "Older history")."""
+
+    scanned_at: float | None
+    pending_until: float | None
+    pending_bytes: int
+    history_from: float | None
+    ingest_from: float
+    models_from: float | None = None
+
+    @property
+    def complete(self) -> bool:
+        return self.scanned_at is not None and self.pending_until is None
+
+    def covers(self, start: float) -> bool:
+        """Whether every request sent at or after ``start`` has been read.
+
+        A record is never newer than its file's modification time, so a span
+        that starts after every unread file's mtime cannot be missing one. A
+        walk cut by the deadline leaves files unlisted, so ``pending_until`` is
+        then at least the scan's start and no span that began before the scan
+        counts as covered. On Windows, as a precaution, any unread file makes
+        every span incomplete: nothing here checked that the modification
+        time of a file still open for writing keeps up with its writes there.
+        """
+        if self.scanned_at is None or self.history_from is None:
+            return False
+        if start < self.history_from:
+            return False
+        if self.pending_until is None:
+            return True
+        if sys.platform == "win32":
+            return False
+        return start > self.pending_until
 
 
 @dataclass
@@ -875,7 +948,7 @@ def _build_timeline(events: Sequence[_Event], roster: Roster) -> _Timeline:
 
 
 class Ledger:
-    """Incremental, thread-safe reader of Claude Code transcripts.
+    """Incremental, deadline-bounded reader of Claude Code transcripts.
 
     Use :func:`ledger_for` rather than constructing one directly, so that
     everything in one process shares one instance. ``config_dir`` is the
@@ -908,10 +981,13 @@ class Ledger:
         self._scan_lock = threading.Lock()
 
         # Scan state (persisted). ``_history_from``: the earliest time the
-        # ledger can account for (None until the first scan).
-        # ``_scanned_at``: when the last scan started.
+        # ledger can account for (None until the first full walk).
+        # ``_pending_until``/``_pending_bytes``: unread transcripts after the
+        # last scan. ``_scanned_at``: when the last scan started.
         self._scanned_at: float | None = None
         self._history_from: float | None = None
+        self._pending_until: float | None = None
+        self._pending_bytes: int = 0
         self._cache_mtime_ns: int | None = None
         # A ledger file this build must neither read nor write over
         # (_load_cache): every refresh fails and nothing is saved.
@@ -978,10 +1054,11 @@ class Ledger:
         from the log while its line is there; once the line has rotated out,
         losing it re-credits the requests around it. A request row exists
         nowhere else, so when one is dropped ``historyFrom`` moves to the
-        file's last save: the ledger no longer accounts for the time before
-        it. The scan-state numbers are all or nothing: if one is damaged,
-        they are forgotten, and while the ledger holds rows, ``historyFrom``
-        moves to the file's last save too.
+        file's last save, and every figure whose span began before it is a
+        lower bound instead of a silently low number. The scan-state numbers
+        are all or nothing: if one is damaged, the ledger forgets how far it
+        read, and while it holds rows, nothing before the last save counts as
+        complete either.
         """
         try:
             stat = self.cache_path.stat()
@@ -1077,12 +1154,19 @@ class Ledger:
     def _restore_scan_state(self, raw: dict) -> bool:
         """The scan state of a loaded ledger, all or nothing; False when it
         was damaged and forgotten."""
-        times = [raw.get(key) for key in ("scannedAt", "historyFrom")]
-        whole = all(t is None or _is_time(t) for t in times)
+        times = [raw.get(key) for key in ("scannedAt", "pendingUntil", "historyFrom")]
+        pending = raw.get("pendingBytes") or 0
+        whole = (
+            all(t is None or _is_time(t) for t in times)
+            and type(pending) is int
+            and pending >= 0
+        )
         if whole:
-            self._scanned_at, self._history_from = times
+            self._scanned_at, self._pending_until, self._history_from = times
+            self._pending_bytes = pending
         else:
-            self._scanned_at = self._history_from = None
+            self._scanned_at = self._pending_until = self._history_from = None
+            self._pending_bytes = 0
         return whole
 
     def _raise_history_from(self, ts: float) -> None:
@@ -1101,6 +1185,8 @@ class Ledger:
             "version": CACHE_VERSION,
             "scannedAt": self._scanned_at,
             "historyFrom": self._history_from,
+            "pendingUntil": self._pending_until,
+            "pendingBytes": self._pending_bytes,
             "files": self._files,
             "requests": self._requests,  # NamedTuples serialise as lists
             "prompts": self._prompts,
@@ -1147,17 +1233,25 @@ class Ledger:
         self,
         roster: Roster,
         *,
+        deadline: float | None = None,
+        cancel: threading.Event | None = None,
         force: bool = False,
     ) -> bool:
-        """Read transcript lines written since the last refresh.
+        """Read transcript lines written since the last refresh, within budget.
 
+        ``deadline`` is a ``time.monotonic`` instant; reading stops a save
+        reserve before it (:data:`SAVE_RESERVE_S` plus a share per row, but
+        runs at least :data:`MIN_SCAN_S`), and the ledger is saved.
+        ``cancel`` stops the read at the next piece and skips the save.
         Throttled to one scan per :data:`REFRESH_MIN_S` across processes
-        unless ``force``. If another thread or process is already scanning,
-        returns at once. Without Claude Code's ``projects/`` folder it reads
-        only the account changes logged, so what the ledger holds is credited
-        as with the folder, and writes nothing. Never raises: the counts are
+        unless ``force`` or the last scan left files unread or unlisted. If
+        another thread or process is already scanning, returns at once.
+        Without Claude Code's ``projects/`` folder it reads only the account
+        changes logged, so what the ledger holds is credited as with the
+        folder, and writes nothing. Never raises: the counts are
         informational, so an error is logged and False returned; what the
-        scan read before it is not saved.
+        scan read before it is not saved, and the figures are not to be
+        shown.
         """
         self._roster = roster
         if self._foreign:
@@ -1174,6 +1268,8 @@ class Ledger:
             if (
                 not force
                 and self._scanned_at is not None
+                and self._pending_bytes == 0
+                and self._pending_until is None
                 and 0 <= now - self._scanned_at < REFRESH_MIN_S
             ):
                 self._ingest_events()
@@ -1189,12 +1285,17 @@ class Ledger:
                 self._reload_if_changed()
                 if self._foreign:
                     return False
-                self._scan_all(now, roster)
+                self._scan_all(now, roster, deadline, cancel)
             finally:
                 lock.release()
         except Exception as e:  # noqa: BLE001 - see docstring
             _logger.warning("token ledger refresh failed: %s", type(e).__name__)
             _logger.debug("token ledger refresh failed", exc_info=True)
+            # What the scan read stays in memory, unsaved, as after a cut walk:
+            # nothing before its start counts as complete, and the next
+            # refresh is not throttled.
+            if self._scanned_at is not None:
+                self._pending_until = max(self._pending_until or 0.0, self._scanned_at)
             return False
         finally:
             self._scan_lock.release()
@@ -1204,13 +1305,28 @@ class Ledger:
         self,
         now: float,
         roster: Roster,
+        deadline: float | None,
+        cancel: threading.Event | None,
     ) -> None:
-        """One scan: events, walk, read in order, prune, save."""
+        """One scan: events, walk, read in order until the deadline, prune,
+        save."""
         self._scanned_at = now
         self._ingest_events()
         since = now - RETENTION_S
-        walked = self._walk(since)
+        stop_at = None
+        if deadline is not None:
+            stop_at = max(deadline - self._save_reserve_s(), time.monotonic() + MIN_SCAN_S)
 
+        walked, cut = self._walk(stop_at, since)
+        if self._history_from is None and not cut:
+            # A transcript last written before the line holds nothing sent
+            # after it. Set once; the prune and the raise before each save
+            # move it.
+            self._raise_history_from(since)
+
+        pending_until: float | None = None
+        pending_bytes = 0
+        stopped = cut
         for path, key, ino, size, mtime, session, is_subagent in self._scan_order(walked):
             info = self._files.get(key)
             replaced = info is not None and (
@@ -1230,28 +1346,61 @@ class Ledger:
                     meta[_OWNERS] = [record for record in meta[_OWNERS] if record[0] is not None]
             if size <= info["off"]:
                 continue
+            if stopped:
+                pending_bytes += size - info["off"]
+                pending_until = max(pending_until or 0.0, mtime)
+                continue
             try:
-                self._scan_file(path, info, session, is_subagent)
+                finished = self._scan_file(path, info, session, is_subagent, stop_at, cancel, mtime)
             except OSError as e:
-                # Left for a later refresh; the others are still read.
+                # Unread, as if the deadline had stopped there, until it can be
+                # read: the figures its requests could touch stay lower bounds,
+                # and nothing is pruned past them.
                 _logger.debug("token ledger skipped %s: %s", key, e)
+                pending_bytes += max(0, size - info["off"])
+                pending_until = max(pending_until or 0.0, mtime)
+                continue
+            if not finished:
+                stopped = True
+                pending_bytes += max(0, size - info["off"])
+                pending_until = max(pending_until or 0.0, mtime)
+        if cancel is not None and cancel.is_set():
+            return  # the caller gave up on this slice: leave the file as it was
 
-        # Forget files that were deleted or have aged out. Their requests
-        # stay counted.
-        for gone in set(self._files) - {key for _p, key, *_rest in walked}:
-            del self._files[gone]
+        if cut:
+            # Files the walk never listed may hold anything, so no span that
+            # began before this scan is complete.
+            pending_until = max(pending_until or 0.0, now)
+        else:
+            # Forget files that were deleted or have aged out. Their requests
+            # stay counted.
+            for gone in set(self._files) - {key for _p, key, *_rest in walked}:
+                del self._files[gone]
+        self._pending_until = pending_until
+        self._pending_bytes = pending_bytes
         self._pins(roster, self._timeline(roster), self._sessions, record=True)
-        self._prune(since)
+        if pending_until is None and not cut:
+            self._prune(since)
+        elif self._history_from is not None:
+            self._raise_history_from(since)
         self._save_cache()
 
-    def _walk(self, since: float = 0.0):
+    def _save_reserve_s(self) -> float:
+        """Seconds to keep for the prune and the save, by the rows to write."""
+        return SAVE_RESERVE_S + SAVE_RESERVE_PER_REQUEST_S * len(self._requests)
+
+    def _walk(self, stop_at: float | None, since: float = 0.0):
         """Every transcript worth reading: ``(path, key, ino, size, mtime,
         session, is_subagent)`` for ``*.jsonl`` files modified since
-        ``since``. Each transcript costs one system call besides the
-        listing: on Windows an ``os.scandir`` entry carries size and mtime
-        and ``inode()`` makes the call, elsewhere ``stat()`` does. A link
-        counts as what it leads to."""
+        ``since``, and whether the deadline cut the walk short.
+        Each transcript costs one system call besides the listing: on
+        Windows an ``os.scandir`` entry carries size and mtime and
+        ``inode()`` makes the call, elsewhere ``stat()`` does. A link
+        counts as what it leads to, so one that leads to no regular file,
+        which could never be read, is left out like a folder."""
         walked = []
+        cut = False
+        count = 0
         root = self.projects_dir
         try:
             stack = [(root, 0, "")]
@@ -1263,6 +1412,9 @@ class Ledger:
                 except OSError:
                     continue
                 for entry in entries:
+                    count += 1
+                    if stop_at is not None and count % 500 == 0 and time.monotonic() >= stop_at:
+                        return walked, True
                     try:
                         if entry.is_dir(follow_symlinks=False):
                             # depth 1 = project dirs; depth 2 = session dirs
@@ -1278,6 +1430,8 @@ class Ledger:
                             ino = entry.inode()
                     except OSError:
                         continue
+                    if not S_ISREG(st.st_mode):
+                        continue
                     path = Path(entry.path)
                     is_subagent = depth >= 2
                     if st.st_mtime < since:
@@ -1287,7 +1441,7 @@ class Ledger:
                     walked.append((path, key, ino, st.st_size, st.st_mtime, file_session, is_subagent))
         except OSError:
             pass
-        return walked
+        return walked, cut
 
     def _scan_order(self, walked):
         """Files with unread bytes, newest session first; within a session
@@ -1312,20 +1466,42 @@ class Ledger:
         info: dict,
         session: str,
         is_subagent: bool,
-    ) -> None:
-        """Read new complete lines of one transcript and record what they cost."""
+        stop_at: float | None,
+        cancel: threading.Event | None,
+        mtime: float,
+    ) -> bool:
+        """Read one transcript from its offset in pieces. Returns True when
+        the end of the file was reached, False when the deadline or
+        ``cancel`` stopped the read at a line boundary."""
         with open(path, "rb") as fh:
             fh.seek(info["off"])
-            data = fh.read()
+            while True:
+                if cancel is not None and cancel.is_set():
+                    return False
+                if stop_at is not None and time.monotonic() >= stop_at:
+                    return False
+                data = fh.read(READ_CHUNK)
+                if not data:
+                    return True
+                while b"\n" not in data:
+                    more = fh.read(READ_CHUNK)  # a line longer than a piece
+                    if not more:
+                        break
+                    data += more
+                last_newline = data.rfind(b"\n")
+                if last_newline < 0:
+                    # An unterminated tail at the end of the file. Claude Code
+                    # may be partway through writing it; one left behind by a
+                    # crash would otherwise be re-read on every scan.
+                    if self.clock() - mtime > _MAX_REQUEST_S:
+                        info["off"] += len(data)
+                    return True
+                self._scan_lines(data[: last_newline + 1], info, session, is_subagent)
+                info["off"] += last_newline + 1
+                fh.seek(info["off"])
 
-        # Only whole lines. Claude Code may be partway through writing the
-        # last one, and that one is read on the next refresh.
-        last_newline = data.rfind(b"\n")
-        if last_newline < 0:
-            return
-        info["off"] += last_newline + 1
-
-        for raw_line in data[: last_newline + 1].splitlines():
+    def _scan_lines(self, data: bytes, info: dict, session: str, is_subagent: bool) -> None:
+        for raw_line in data.splitlines():
             # A cheap byte test before parsing. Most lines are neither a
             # user record (a prompt or a tool result) nor a reply with usage,
             # and transcripts can be large. The parsed "type" below is what
@@ -1593,8 +1769,8 @@ class Ledger:
         """Drop the requests sent before ``cutoff``, and the prompts, copies
         and sessions nothing refers to any more (module docstring, "Older
         history"). A session keeps its earliest own request among those
-        dropped as its start; every account event is kept. Runs at the end
-        of every scan."""
+        dropped as its start; every account event is kept. Runs only after a
+        complete scan."""
         sessions = {session: list(meta) for session, meta in self._sessions.items()}
         # A session's start outlives its requests (module docstring,
         # "Sessions on their own login").
@@ -1738,6 +1914,13 @@ class Ledger:
 
         return timeline, credit
 
+    def coverage(self) -> Coverage:
+        """How far the ledger has read (see :class:`Coverage`)."""
+        return Coverage(
+            self._scanned_at, self._pending_until, self._pending_bytes,
+            self._history_from, 0.0, self._history_from,
+        )
+
     def prompts(self, since: float = 0.0, roster: Roster | None = None) -> list[Prompt]:
         """Every prompt with a request sent at or after ``since``, oldest
         first, with accounts named by today's slot (``"?"`` when the identity
@@ -1862,6 +2045,20 @@ def ledger_for(backup_root: Path, config_dir: Path | None = None) -> Ledger:
         if key not in _LEDGERS:
             _LEDGERS[key] = Ledger(backup_root, home)
         return _LEDGERS[key]
+
+
+def transcripts_present(config_dir: Path | None = None) -> bool:
+    """Whether Claude Code has a ``projects/`` folder to read here, in the
+    config home a :class:`Ledger` reads by default."""
+    home = Path(config_dir) if config_dir is not None else get_claude_config_home()
+    return (home / "projects").is_dir()
+
+
+def deadline_for(started: float) -> float:
+    """The ``time.monotonic`` instant a refresh begun for a command that
+    started at ``started`` must stop reading by: :data:`SCAN_BUDGET_S` after
+    the start, or :data:`MIN_SCAN_S` from now when that has passed."""
+    return max(started + SCAN_BUDGET_S, time.monotonic() + MIN_SCAN_S)
 
 
 def human(n: int | float) -> str:

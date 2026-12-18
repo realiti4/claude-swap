@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+import shutil
 import socket
 import sys
 import time
@@ -17,6 +18,7 @@ import pytest
 
 from claude_swap import macos_keychain
 from claude_swap import oauth
+from claude_swap import tokens
 from claude_swap.json_output import USAGE_FOREIGN_CREDENTIAL, USAGE_TOKEN_EXPIRED
 from claude_swap.exceptions import (
     AccountNotFoundError,
@@ -16718,7 +16720,61 @@ class TestSessionProfileQuarantineRecovery:
 
 
 class TestTokenFigures:
-    """The switcher's token methods: the roster's logins (tokens.py)."""
+    """The switcher's token methods: the roster's logins and the report of
+    ``cswap tokens`` (tokens.py)."""
+
+    def _iso(self, ts: float) -> str:
+        return datetime.fromtimestamp(ts, tz=timezone.utc).isoformat().replace("+00:00", "Z")
+
+    def _transcript(self, temp_home: Path, now: float, owner: str | None = None) -> None:
+        """Three records of one session, after a ``session-owner`` record
+        naming account id ``owner`` when one is given."""
+        project = temp_home / ".claude" / "projects" / "-home-x-proj"
+        project.mkdir(parents=True)
+        records = [
+            {"type": "user", "timestamp": self._iso(now - 100), "cwd": "/home/x/proj",
+             "message": {"role": "user", "content": "hello"}},
+            {"type": "assistant", "timestamp": self._iso(now - 99), "message": {
+                "id": "m1", "model": "claude-opus-5-5", "content": [],
+                "usage": {"input_tokens": 100, "cache_read_input_tokens": 900,
+                          "cache_creation_input_tokens": 0, "output_tokens": 10}}},
+            {"type": "assistant", "timestamp": self._iso(now - 98), "message": {
+                "id": "m2", "model": "claude-fable-5-1", "content": [],
+                "usage": {"input_tokens": 50, "cache_read_input_tokens": 1000,
+                          "cache_creation_input_tokens": 50, "output_tokens": 20}}},
+        ]
+        if owner is not None:
+            records.insert(0, {"type": "session-owner", "accountUuid": owner, "organizationUuid": ""})
+        with open(project / "s.jsonl", "w", encoding="utf-8") as fh:
+            for record in records:
+                fh.write(json.dumps(record) + "\n")
+
+    def _switcher(
+        self,
+        sample_sequence_data: dict,
+        now: float,
+        switched: bool = True,
+        budget: bool = True,
+    ) -> ClaudeAccountSwitcher:
+        """Two slots; the live login is slot 1. With ``switched`` the log says
+        slot 2 was active before the transcript's requests, so they are
+        credited to slot 2. With ``budget`` the switcher is built as cswap
+        tokens builds one, its read budget counted from now; without, as the
+        menu bar's is, with no origin."""
+        sample_sequence_data["accounts"]["1"]["email"] = "test@example.com"
+        if budget:
+            switcher = ClaudeAccountSwitcher(token_budget_from=time.monotonic())
+        else:
+            switcher = ClaudeAccountSwitcher()
+        switcher._setup_directories()
+        switcher._write_json(switcher.sequence_file, sample_sequence_data)
+        if switched:
+            stamp = datetime.fromtimestamp(now - 200)
+            (switcher.backup_dir / "claude-swap.log").write_text(
+                f"{stamp:%Y-%m-%d %H:%M:%S},000 - INFO - Switched from account 1 to 2\n",
+                encoding="utf-8",
+            )
+        return switcher
 
     def test_stored_logins(self):
         from claude_swap.switcher import _stored_logins
@@ -16733,3 +16789,69 @@ class TestTokenFigures:
         assert _stored_logins(data) == {
             ("acct-1", "org-1"): "1", ("acct-2", ""): "2", ("acct-5", ""): "5",
         }
+
+    def test_cswap_tokens_without_transcripts_reads_nothing_and_has_no_read_state(
+        self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict
+    ):
+        # Claude Code has no projects/ folder here, and no read ever kept a ledger.
+        now = time.time()
+        switcher = self._switcher(sample_sequence_data, now)
+        assert switcher.token_report(now - 3600) == ({}, [], None, False)
+        assert not (switcher.backup_dir / "history").exists()
+
+    def test_cswap_tokens_without_transcripts_reports_what_the_ledger_holds(
+        self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict,
+        monkeypatch: pytest.MonkeyPatch, capsys,
+    ):
+        # Claude Code's projects/ folder went away, deleted or on a volume not
+        # mounted: nothing is read, and the report shows what earlier reads
+        # kept, as cswap tokens of releases 1.6.0 and 1.7.0 shows its stored
+        # rows.
+        from claude_swap import cli
+
+        now = time.time()
+        self._transcript(temp_home, now)
+        switcher = self._switcher(sample_sequence_data, now)
+        monkeypatch.setattr(tokens, "_LEDGERS", {})
+        # The text report reads again and saves its own scan time, which the
+        # last --json reports: both reads stamp this one time.
+        monkeypatch.setattr(tokens.ledger_for(switcher.backup_dir), "clock", lambda: now)
+        cli._tokens_command(["--json"])
+        read = json.loads(capsys.readouterr().out)
+        assert read["totals"]["2"]["sent"] == 2100 and read["tokenScan"]["complete"] is True
+        cli._tokens_command([])
+        report = capsys.readouterr().out
+        assert "#2" in report and "2.1k" in report
+        shutil.rmtree(temp_home / ".claude" / "projects")
+        monkeypatch.setattr(tokens, "_LEDGERS", {})  # the next command
+        cli._tokens_command(["--json"])
+        assert json.loads(capsys.readouterr().out) == read
+        cli._tokens_command([])
+        assert capsys.readouterr().out == report
+
+    @pytest.mark.parametrize("transcripts", [True, False], ids=["with-transcripts", "without-transcripts"])
+    def test_cswap_tokens_shows_a_ledger_of_a_later_build_as_failed(
+        self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict, transcripts: bool
+    ):
+        # The file is neither read nor replaced, so no later run adds anything,
+        # and no figure is shown.
+        now = time.time()
+        if transcripts:
+            self._transcript(temp_home, now)
+        switcher = self._switcher(sample_sequence_data, now)
+        later = {"version": tokens.CACHE_VERSION + 1}
+        ledger_file = switcher.backup_dir / "history" / tokens.CACHE_FILENAME
+        ledger_file.parent.mkdir()
+        ledger_file.write_text(json.dumps(later), encoding="utf-8")
+        assert switcher.token_report(now - 3600) == ({}, [], None, True)
+        assert json.loads(ledger_file.read_text(encoding="utf-8")) == later
+
+    def test_cswap_tokens_shows_no_figures_from_a_read_an_error_stopped(
+        self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict
+    ):
+        # What the read got to stays unsaved (tokens.Ledger.refresh).
+        now = time.time()
+        self._transcript(temp_home, now)
+        switcher = self._switcher(sample_sequence_data, now)
+        with patch.object(tokens.Ledger, "_scan_all", side_effect=OSError("disk full")):
+            assert switcher.token_report(now - 3600) == ({}, [], None, True)
