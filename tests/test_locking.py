@@ -179,6 +179,38 @@ class TestFileLock:
                 lock.acquire(timeout=0)
         assert lock._lock_file is None
 
+    @pytest.mark.skipif(locking.sys.platform == "win32", reason="POSIX unlock path")
+    def test_failed_unlock_still_drops_the_held_record(self, tmp_path: Path, monkeypatch):
+        """A release whose unlock raises must not leave the thread marked as holding the lock."""
+        lock_path = tmp_path / ".lock"
+        lock = FileLock(lock_path)
+        lock.acquire(timeout=1.0)
+        assert locking.held_by_current_thread(lock_path)
+
+        def failing_flock(fd, op):
+            raise OSError("unlock failed")
+
+        monkeypatch.setattr(locking.fcntl, "flock", failing_flock)
+        with pytest.raises(OSError, match="unlock failed"):
+            lock.release()
+
+        assert not locking.held_by_current_thread(lock_path)
+
+    def test_a_lock_that_cannot_be_taken_is_not_recorded_as_held(
+        self, tmp_path: Path, monkeypatch
+    ):
+        """Code that skips the lock when this thread holds it must not skip
+        one that was never taken."""
+        lock_path = tmp_path / ".lock"
+
+        def no_locks(fd):
+            raise OSError(errno.ENOLCK, os.strerror(errno.ENOLCK))
+
+        monkeypatch.setattr(locking, "_lock_nowait", no_locks)
+        with pytest.raises(LockError):
+            FileLock(lock_path).acquire(timeout=0)
+        assert not locking.held_by_current_thread(lock_path)
+
 
 def _hold_lock_process(lock_path: str, duration: float, ready_event, done_event):
     """Helper function to hold a lock in a subprocess."""

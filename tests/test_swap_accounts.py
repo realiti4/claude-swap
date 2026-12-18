@@ -518,6 +518,7 @@ class TestSwapAccounts:
         switcher = ClaudeAccountSwitcher()
         self._write(switcher, sample_sequence_data)
         entered: list[object] = []
+        held: set[object] = set()
         tried: list[object] = []
 
         class SpyLock:
@@ -526,9 +527,11 @@ class TestSwapAccounts:
 
             def __enter__(self):
                 entered.append(self.path)
+                held.add(self.path)
                 return self
 
             def __exit__(self, *exc):
+                held.discard(self.path)
                 return False
 
             def acquire(self, timeout=None):
@@ -539,6 +542,9 @@ class TestSwapAccounts:
                 pass
 
         monkeypatch.setattr("claude_swap.switcher.FileLock", SpyLock)
+        monkeypatch.setattr(
+            "claude_swap.switcher.held_by_current_thread", lambda p: p in held
+        )
         switcher.swap_accounts("1", "2")
 
         assert entered == [switcher.lock_file]

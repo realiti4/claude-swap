@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import errno
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import IO
@@ -36,6 +37,17 @@ def _lock_nowait(fd: int) -> None:
         msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
     else:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+# FileLock is not reentrant: a second acquire of the same path, even from the
+# thread that holds it, waits for itself and fails at the timeout. Code that can
+# run both inside and outside a lock asks this set whether to take it.
+_held: set[tuple[str, int]] = set()
+
+
+def held_by_current_thread(lock_path: Path) -> bool:
+    """Whether a FileLock on ``lock_path`` is held by the calling thread."""
+    return (str(lock_path), threading.get_ident()) in _held
 
 
 class FileLock:
@@ -76,6 +88,8 @@ class FileLock:
             try:
                 _lock_nowait(self._lock_file.fileno())
                 self._locked = True
+                self._held_key = (str(self.lock_path), threading.get_ident())
+                _held.add(self._held_key)
                 return True
             except OSError as e:
                 if e.errno not in _HELD_ERRNOS:
@@ -96,18 +110,22 @@ class FileLock:
     def release(self) -> None:
         """Release the lock."""
         if self._lock_file and self._locked:
-            if sys.platform == "win32":
-                # Windows: unlock using msvcrt
-                try:
-                    msvcrt.locking(self._lock_file.fileno(), msvcrt.LK_UNLCK, 1)
-                except OSError:
-                    pass  # File may already be unlocked
-            else:
-                # POSIX: unlock using fcntl
-                fcntl.flock(self._lock_file.fileno(), fcntl.LOCK_UN)
-            self._lock_file.close()
+            lock_file = self._lock_file
             self._lock_file = None
             self._locked = False
+            _held.discard(self._held_key)
+            try:
+                if sys.platform == "win32":
+                    # Windows: unlock using msvcrt
+                    try:
+                        msvcrt.locking(lock_file.fileno(), msvcrt.LK_UNLCK, 1)
+                    except OSError:
+                        pass  # File may already be unlocked
+                else:
+                    # POSIX: unlock using fcntl
+                    fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+            finally:
+                lock_file.close()
 
     def __enter__(self) -> FileLock:
         if not self.acquire():
