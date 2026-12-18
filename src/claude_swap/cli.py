@@ -410,6 +410,19 @@ def _person_at_terminal(args: argparse.Namespace) -> bool:
         return False
 
 
+def _token_budget_origin(args: argparse.Namespace) -> float | None:
+    """When this command's token read budget starts, or None for no read.
+
+    The switcher's ``token_budget_from``: ``list``, ``status`` and a switch,
+    whose list after the switch shares the budget, count it from now. Every
+    other command, the TUI, ``watch`` and the menu bar among them, gets None
+    and reads no transcripts.
+    """
+    if args.list or args.status or args.switch or args.switch_to:
+        return time.monotonic()
+    return None
+
+
 def _map_command(argv: list[str]) -> None:
     """Handle `cswap map [NUM|EMAIL] [PATH]`.
 
@@ -552,8 +565,8 @@ def _tokens_command(argv: list[str]) -> None:
     since = time.time() - hours * 3600
 
     switcher = ClaudeAccountSwitcher(token_budget_from=time.monotonic())
-    # A one-off command reads the latest lines, within tokens.SCAN_BUDGET_S
-    # from the command's start.
+    # A one-off command reads the latest lines, within the same budget as
+    # `cswap list` (tokens.SCAN_BUDGET_S from the command's start).
     totals, prompts, coverage, failed = switcher.token_report(since)
     # `prompts[-0:]` would be the whole list, so 0 must be handled explicitly.
     listed = prompts[-args.limit:] if args.limit > 0 else []
@@ -615,7 +628,8 @@ def _tokens_json(
         ],
     }
     # Absent when Claude Code has no transcripts here and none were ever
-    # read; null fields and "failed" when the read failed.
+    # read; null fields and "failed" when the read failed, as in list and
+    # status.
     if coverage is not None or failed:
         out["tokenScan"] = token_scan_to_json(coverage, failed=failed)
     return out
@@ -2553,7 +2567,9 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
     payload: dict | None = None
     try:
         switcher = ClaudeAccountSwitcher(
-            debug=args.debug, interactive=_person_at_terminal(args)
+            debug=args.debug,
+            interactive=_person_at_terminal(args),
+            token_budget_from=_token_budget_origin(args),
         )
 
         # Check for root (unless in container) - POSIX only

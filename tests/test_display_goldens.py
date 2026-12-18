@@ -1,17 +1,35 @@
-"""Made-up accounts and their history, written into the temporary home.
+"""Byte-for-byte goldens of the token figures in ``cswap list`` and ``cswap status``.
 
-``build`` writes a scenario's accounts, switch log and transcripts there
-and returns the switcher over it; ``frozen`` stops the clocks at ``NOW``
-in ``ZONE``. ``tests/test_graph_goldens.py`` runs ``cswap tokens`` over
-these scenarios, ``fleet`` among them.
+Each case renders one view end to end in the temporary home from made-up
+accounts and compares it with its file under ``tests/goldens/display``:
+``cswap list`` plain and with bars at the widths where one gives way to the
+other, ``cswap status``, their ``--json`` and the list a switch prints. The
+clocks, the time zone, the terminal width and the colour depth are pinned.
+
+A ``.txt`` golden ends every line in ``|``, so trailing blanks stay visible,
+and writes each ESC byte as the four characters ``\\x1b``. A ``.json``
+golden holds the payload the CLI prints, or only its token part
+(``_projection``).
+
+To accept a change to the views, run::
+
+    CSWAP_GOLDENS_UPDATE=1 uv run pytest tests/test_display_goldens.py -n 0
+
+It rewrites each golden the run renders differently, or writes it for a new
+case, and fails that case, so the run lists them for review.
+
+The module is skipped where ``time.tzset`` is missing, that is on Windows.
 """
 
+import difflib
+import itertools
 import json
 import os
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -22,6 +40,8 @@ from claude_swap.process_detection import ClaudeSession
 from claude_swap.settings import set_setting
 from claude_swap.subscription import identity_key
 from claude_swap.usage_store import UsageEntry, with_sentinel
+
+pytestmark = pytest.mark.skipif(not hasattr(time, "tzset"), reason="the time zone needs time.tzset")
 
 # A whole minute, so log stamps parse back exactly; no DST change falls
 # inside any period the views render.
@@ -34,6 +54,8 @@ MIL = 1_000_000
 WEEK = 5 * D + 12 * H
 FABLE = "claude-fable-5-1"
 OPUS_48 = "claude-opus-4-8"
+
+GOLDENS = Path(__file__).parent / "goldens" / "display"
 
 
 # -- Made-up accounts ---------------------------------------------------------
@@ -258,7 +280,347 @@ def fleet() -> Scenario:
     return Scenario(accounts, "1", intervals, cleanup_days=20)
 
 
-# -- The home and the clocks --------------------------------------------------
+def small(
+    *,
+    cleanup_days: int = 20,
+    max_created: str = "2025-07-03T06:20:00Z",
+    ultra_created: str = "2026-03-14T07:30:00Z",
+    team_created: str | None = None,
+    ultra_resets_in: float = 2 * D,
+    ultra_age: float = 0.0,
+) -> Scenario:
+    """Three accounts for the notes, with a warning and a running session.
+
+    Slot 3 reads exactly as slot 1, which raises the lockstep warning, so the
+    order of the notes, the warnings and the running instances is pinned.
+    """
+    max_usage = {"five_hour": window(34, 3 * H + 20 * M), "seven_day": window(62, WEEK),
+                 "scoped": [scoped("Fable", 100, WEEK)]}
+    accounts = (
+        _max(max_usage, created=max_created),
+        _ultra("2", {"seven_day": window(60, ultra_resets_in),
+                     "scoped": [scoped("Fable", 99, ultra_resets_in)]},
+               age=ultra_age, created=ultra_created),
+        Acct("3", "team@acme.example", "org-acme", "Acme Corp",
+             plan=plan("default_claude_max_5x", org_type="claude_team", name="Team",
+                       created=team_created),
+             entry=reading(max_usage)),
+    )
+    intervals = (
+        (-4 * D - 12 * H, "2", (Req(-4 * D - 11 * H, inp=1_000, cache_read=820 * MIL, out=3 * MIL),
+                                Req(-4 * D - 10 * H, FABLE, inp=1_000, cache_read=250 * MIL, out=MIL))),
+        (-3 * D, "1", (Req(-3 * D + 10 * M, inp=1_100, cache_read=2_400 * MIL, out=7_800_000),)),
+        (-2 * D, "3", (Req(-2 * D + 10 * M, inp=400, cache_read=5 * MIL, out=20_000),)),
+        (-15 * H, "1", (Req(-15 * H, FABLE, inp=500, cache_read=310 * MIL, out=1_200_000),
+                        Req(-H, inp=2_000, cache_read=120 * MIL, out=640_000))),
+    )
+    return Scenario(accounts, "1", intervals, cleanup_days=cleanup_days, instances=True)
+
+
+def worst(age: float = 0.0) -> Scenario:
+    """The widest usual block: both weekly rows ahead of pace with a six-character countdown."""
+    acct = _max({"five_hour": window(34, 4 * H + 50 * M), "seven_day": window(62, WEEK),
+                 "scoped": [scoped("Fable", 62, WEEK)]}, age=age, login_in=2 * D)
+    requests = (Req(-D, FABLE, inp=999, cache_read=99 * MIL, out=9_900_000),
+                Req(-10 * M, inp=2_000, cache_read=999 * MIL, out=99_900_000))
+    return Scenario((acct,), "1", ((-D, "1", requests),))
+
+
+def edges() -> Scenario:
+    """Figures at the unit boundaries of ``tokens.human``."""
+    acct = _max({"five_hour": window(34, 3 * H), "seven_day": window(20, 6 * D),
+                 "scoped": [scoped("Fable", 10, 6 * D)]})
+    requests = (Req(-2 * D, inp=998_000_100_001, out=1),
+                Req(-D, FABLE, inp=999_949_999, out=999),
+                Req(-H, inp=999_950_000, out=999_950))
+    return Scenario((acct,), "1", ((-2 * D, "1", requests),))
+
+
+def anchors() -> Scenario:
+    """Today's period rule at its edges.
+
+    Slot 1's anniversary falls later in the current hour, slot 2's anchor
+    lies in the future, slot 3's has no zone and slot 4's is on the 31st.
+    """
+    created = {"1": "2025-06-10T08:55:00Z", "2": "2026-12-20T12:00:00Z",
+               "3": "2025-02-14T07:30:00", "4": "2025-01-31T10:00:00Z"}
+    accounts = tuple(
+        Acct(slot, f"anchor{slot}@example.com", f"org-a{slot}", plan=_max_plan(created[slot]),
+             entry=reading({"seven_day": window(20, 6 * D)}))
+        for slot in ("1", "2", "3", "4")
+    )
+    intervals = (
+        (-26 * D - 3 * H, "3", (Req(-26 * D - 2 * H - 10 * M, inp=5_000, out=50),)),
+        (-15 * D - H, "2", (Req(-15 * D, inp=7_000, out=70),)),
+        (-10 * D - H, "1", (Req(-10 * D, inp=4_000, out=40),)),
+        (-9 * D, "4", (Req(-9 * D + H, inp=6_000, out=60),)),
+        (-H, "1", (Req(-20 * M, inp=3_000, out=30),)),
+    )
+    return Scenario(accounts, "1", intervals)
+
+
+def billing_day() -> Scenario:
+    """Fleet slots 1, 3 and 8 with ``tokens.billingDay`` set.
+
+    The setting moves the two periods without a subscription date, and not
+    the subscription's.
+    """
+    full = fleet()
+    keep = {"1", "3", "8"}
+    return replace(
+        full,
+        accounts=tuple(a for a in full.accounts if a.slot in keep),
+        intervals=tuple(i for i in full.intervals if i[1] in keep),
+        settings={"tokens.billingDay": "9"},
+    )
+
+
+def usable_first() -> Scenario:
+    """The fleet over a 60-day history, with slot 1 at its 5h limit.
+
+    Slot 1, the active account, is usable again in 3h 20m and slot 13 in a
+    day, so under ``--usable-first`` both follow the usable accounts and
+    read ``· usable in``.
+    """
+    full = fleet()
+    first, *others = full.accounts
+    usage = {**first.entry.last_good, "five_hour": window(100, 3 * H + 20 * M)}
+    return replace(full, accounts=(replace(first, entry=reading(usage)), *others), cleanup_days=60)
+
+
+def older() -> Scenario:
+    """Billing periods against a 32-day history.
+
+    Claude Code's cleanup period, 32 days, bounds the history. Slot 7
+    subscribed five days ago, inside the calendar month. Slot 1's first
+    request is older than the history, so it is not counted. Slot 4's
+    header is too long for 80 columns.
+    """
+    accounts = (
+        _max({"five_hour": window(34, 3 * H + 20 * M), "seven_day": window(10, 6 * D)},
+             created="2025-07-06T10:00:00Z"),
+        Acct("2", "dev@example.com", "org-dev",
+             plan=plan("default_claude_ai", org_type="claude_pro", name="Pro",
+                       created="2024-11-08T14:05:00Z"),
+             entry=reading({"five_hour": window(8, H + 50 * M), "seven_day": window(21, 3 * D)})),
+        _ultra("3", {"seven_day": window(20, 2 * D)}),
+        Acct("4", "platform-engineering@acme-corporation.example", "org-acme", "Acme Corp",
+             alias="platform",
+             plan=plan("default_claude_max_5x", org_type="claude_team", name="Team"),
+             entry=reading({"five_hour": window(12, 4 * H + 10 * M)})),
+        Acct("5", "exact@example.com", "org-exact", plan=_max_plan("2025-04-05T08:20:00Z"),
+             entry=reading({"seven_day": window(15, 5 * D)})),
+        Acct("6", "short@example.com", "org-short", plan=_max_plan("2025-03-05T07:20:00Z"),
+             entry=reading({"seven_day": window(25, 5 * D)})),
+        Acct("7", "new@example.com", "org-new", plan=_max_plan("2026-12-05T10:20:00Z"),
+             entry=reading({"seven_day": window(5, 5 * D)})),
+    )
+    intervals = (
+        (-33 * D, "1", (Req(-33 * D + 10 * M, inp=1_000, cache_read=700 * MIL, out=2 * MIL),
+                        Req(-30 * D, inp=2_000, cache_read=1_400 * MIL, out=9 * MIL))),
+        (-28 * D, "3", (Req(-28 * D + 10 * M, inp=3_000, cache_read=410 * MIL, out=1_600_000),
+                        Req(-25 * D + 10 * M, inp=1_000, cache_read=520 * MIL, out=2 * MIL))),
+        (-20 * D, "4", (Req(-20 * D + 10 * M, inp=900, cache_read=88 * MIL, out=400_000),)),
+        (-18 * D, "5", (Req(-18 * D + 10 * M, inp=600, cache_read=61 * MIL, out=250_000),)),
+        (-16 * D, "6", (Req(-16 * D + 10 * M, inp=400, cache_read=37 * MIL, out=120_000),)),
+        (-15 * D, "2", (Req(-15 * D + 10 * M, inp=1_500, cache_read=23 * MIL, out=170_000),)),
+        (-14 * D, "7", (Req(-14 * D + 10 * M, inp=500, cache_read=44 * MIL, out=210_000),)),
+        (-12 * D, "1", (Req(-12 * D + 10 * M, inp=1_200, cache_read=930 * MIL, out=8 * MIL),)),
+        (-7 * D, "7", (Req(-7 * D + 10 * M, inp=300, cache_read=12 * MIL, out=64_000),)),
+        (-5 * D, "4", (Req(-5 * D + 10 * M, inp=700, cache_read=12 * MIL, out=80_000),)),
+        (-4 * D, "5", (Req(-4 * D + 10 * M, inp=300, cache_read=9 * MIL, out=40_000),)),
+        (-3 * D, "1", (Req(-3 * D + 10 * M, inp=1_100, cache_read=1_100 * MIL, out=5 * MIL),)),
+        (-2 * D, "6", (Req(-2 * D + 10 * M, inp=200, cache_read=4 * MIL, out=30_000),)),
+        (-H, "2", (Req(-50 * M, inp=420, cache_read=1_400_000, out=3_400),)),
+    )
+    return Scenario(accounts, "1", intervals, cleanup_days=32)
+
+
+def wire() -> Scenario:
+    """Two accounts read through the real usage collector."""
+    accounts = (
+        Acct("1", "test@example.com",
+             plan=plan("default_claude_max_5x", org_type="claude_team", name="Team"),
+             api={"five_hour": {"utilization": 10, "resets_at": iso(NOW + 3 * H + 30)},
+                  "seven_day": {"utilization": 50, "resets_at": iso(NOW + 2 * D + 30)},
+                  "limits": [{"kind": "weekly_scoped", "percent": 40, "resets_at": iso(NOW + 2 * D + 30),
+                              "scope": {"model": {"display_name": "Fable"}}}]}),
+        Acct("2", "account2@example.com", plan=_ultra_plan(),
+             api={"seven_day": {"utilization": 23, "resets_at": iso(NOW + 4 * D + 30)},
+                  "limits": [{"kind": "weekly_scoped", "percent": 12, "resets_at": iso(NOW + 4 * D + 30),
+                              "scope": {"model": {"display_name": "Fable"}}}]}),
+    )
+    requests = (Req(-100, inp=1_000, cache_read=9 * MIL, out=10_000),
+                Req(-50, FABLE, inp=500, cache_read=MIL, cache_write=500, out=2_000))
+    return Scenario(accounts, "1", ((-H, "1", requests),))
+
+
+def _off(scenario):
+    return lambda: replace(scenario(), settings={"tokens.show": "false"})
+
+
+SCENARIOS = {
+    "fleet": fleet,
+    "fleet-off": _off(fleet),
+    "usable-first": usable_first,
+    "worst": worst,
+    "worst-aged": lambda: worst(age=240),
+    "notes": small,
+    # Every period starts inside a 5-day history; Ultra's 7d and Fable windows do not.
+    "short-history": lambda: small(cleanup_days=5, max_created="2025-07-08T06:20:00Z",
+                                   ultra_created="2026-03-07T07:30:00Z",
+                                   team_created="2025-02-06T11:00:00Z", ultra_resets_in=D),
+    # Ultra's reading is too old to act on: a "last read" head over dimmed bars and cells.
+    "colour": lambda: small(ultra_age=40 * M),
+    "billing-day": billing_day,
+    "edges": edges,
+    "anchors": anchors,
+    "older": older,
+    "wire": wire,
+    "wire-off": _off(wire),
+}
+
+
+# -- Cases --------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Case:
+    """One rendering: a view of a scenario in a state, and the golden it must match.
+
+    ``columns`` None is piped output, rendered with ``COLUMNS`` set to
+    ``piped_columns``; otherwise a terminal that wide. ``usable_first``
+    orders a list as ``--usable-first`` does.
+    """
+
+    golden: str
+    scenario: str
+    view: str
+    columns: int | None = None
+    state: str = "complete"
+    colour: bool = False
+    piped_columns: int = 20
+    usable_first: bool = False
+
+
+# Cases that share a golden render the same bytes and must keep doing so. A
+# terminal narrower than a view's widest plain row or header gets a golden of
+# its own, so a change to how such lines wrap moves only those.
+CASES = [
+    # 'Opus 4.8' widens the fleet's label column: its bars need 102 columns, its plain rows 91.
+    *(Case("fleet--list.txt", "fleet", "list", columns) for columns in (None, 101, 99, 98, 91)),
+    Case("fleet--list--90.txt", "fleet", "list", 90),
+    Case("fleet--list--80.txt", "fleet", "list", 80),
+    Case("fleet--list--102.txt", "fleet", "list", 102),
+    Case("fleet--list--140.txt", "fleet", "list", 140),
+    Case("fleet--status.txt", "fleet", "status"),
+    Case("fleet--status--140.txt", "fleet", "status", 140),
+    # Narrower than the fleet's status rows, which need 88 columns.
+    Case("fleet--status--84.txt", "fleet", "status", 84),
+    Case("fleet--list.json", "fleet", "list-json"),
+    Case("fleet--status.json", "fleet", "status-json"),
+    Case("fleet--switch.txt", "fleet", "switch-2"),
+    Case("fleet-off--list.txt", "fleet-off", "list"),
+    Case("fleet-off--status.txt", "fleet-off", "status"),
+    # The rows need 91 columns plain and 102 with bars; slot 1's header with
+    # "· usable in" fits either way (84 and 88 columns).
+    *(
+        Case(golden, "usable-first", view, columns, usable_first=True)
+        for golden, view, columns in (
+            ("usable-first--list.txt", "list", None),
+            ("usable-first--list--91.txt", "list", 91),
+            ("usable-first--list--90.txt", "list", 90),
+            ("usable-first--list--102.txt", "list", 102),
+            ("usable-first--list.json", "list-json", None),
+        )
+    ),
+    # The widest usual block: its bars need 99 columns in list and 96 in status,
+    # its plain rows 88 and 85, and each 9 more with an age suffix (worst-aged).
+    *(
+        case
+        for name, (lbars, lplain, lfit, lnarrow), (sbars, splain, sfit, snarrow) in (
+            ("worst", (99, 98, 88, 87), (96, 95, 85, 84)),
+            ("worst-aged", (108, 107, 97, 96), (105, 104, 94, 93)),
+        )
+        for case in (
+            Case(f"{name}--list--{lbars}.txt", name, "list", lbars),
+            Case(f"{name}--list.txt", name, "list"),
+            Case(f"{name}--list.txt", name, "list", lplain),
+            Case(f"{name}--list.txt", name, "list", lfit),
+            Case(f"{name}--list--{lnarrow}.txt", name, "list", lnarrow),
+            Case(f"{name}--status--{sbars}.txt", name, "status", sbars),
+            Case(f"{name}--status.txt", name, "status"),
+            Case(f"{name}--status.txt", name, "status", splain),
+            Case(f"{name}--status.txt", name, "status", sfit),
+            Case(f"{name}--status--{snarrow}.txt", name, "status", snarrow),
+        )
+    ),
+    # Narrower than the worst block's plain rows (88 and 85): 80, 60, and in
+    # list 79 and 78, where its bars without token cells fit and no longer do.
+    Case("worst--list--80.txt", "worst", "list", 80),
+    Case("worst--list--79.txt", "worst", "list", 79),
+    Case("worst--list--78.txt", "worst", "list", 78),
+    Case("worst--list--60.txt", "worst", "list", 60),
+    Case("worst--status--80.txt", "worst", "status", 80),
+    Case("worst--status--60.txt", "worst", "status", 60),
+    *(
+        Case(f"notes-{state}--{golden}", "notes", view, state=state)
+        for state in ("complete", "skipped", "failed", "reading", "cut-walk")
+        for golden, view in (("list.txt", "list"), ("status.txt", "status"), ("list.json", "list-json"))
+    ),
+    Case("notes-skipped--status.json", "notes", "status-json", state="skipped"),
+    Case("notes-failed--status.json", "notes", "status-json", state="failed"),
+    Case("notes-reading--list--120.txt", "notes", "list", 120, state="reading"),
+    Case("notes-long-lived--switch.txt", "notes", "switch-2", state="long-lived"),
+    Case("short-history--list.txt", "short-history", "list"),
+    Case("short-history--list.json", "short-history", "list-json"),
+    Case("billing-day--list.txt", "billing-day", "list"),
+    Case("billing-day--list.json", "billing-day", "list-json"),
+    Case("edges--list.txt", "edges", "list"),
+    Case("edges--list--140.txt", "edges", "list", 140),
+    Case("anchors--list.txt", "anchors", "list"),
+    Case("anchors--list.json", "anchors", "list-json"),
+    # The older scenario piped, in colour, and at 140, where every line fits;
+    # at 80 its bars fit but slot 4's header does not; at 72 its plain rows fit
+    # but its bars do not; at 60 neither its rows nor slot 4's head alone fit.
+    Case("older--list.txt", "older", "list"),
+    Case("older--list--colour.txt", "older", "list", colour=True),
+    Case("older--list--140.txt", "older", "list", 140, colour=True),
+    Case("older--list--80.txt", "older", "list", 80, colour=True),
+    Case("older--list--72.txt", "older", "list", 72),
+    Case("older--list--60.txt", "older", "list", 60),
+    # Its status at 80, where the bars fit, and at 60, narrower than its rows.
+    Case("older--status.txt", "older", "status"),
+    Case("older--status--80.txt", "older", "status", 80, colour=True),
+    Case("older--status--60.txt", "older", "status", 60),
+    Case("colour--list--100.txt", "colour", "list", 100, colour=True),
+    Case("colour--list.txt", "colour", "list", colour=True),
+    Case("colour--list.txt", "colour", "list", 88, colour=True),
+    # In colour, narrower than the scenario's plain rows (88 columns).
+    Case("colour--list--80.txt", "colour", "list", 80, colour=True),
+    Case("colour--list--60.txt", "colour", "list", 60, colour=True),
+    *(
+        Case(f"{name}--{golden}", name, view, columns)
+        for name in ("wire", "wire-off")
+        for golden, view, columns in (
+            ("list.txt", "list", None), ("list--140.txt", "list", 140), ("status.txt", "status", None),
+            ("list.json", "list-json", None), ("status.json", "status-json", None),
+            ("switch.txt", "switch-2", None),
+        )
+    ),
+]
+
+# Piped output reads no width, so each piped text case also renders at 10_000
+# columns: a fit test that ran on piped output would move a golden at 20, where
+# no row fits, or at 10_000, where every bar does.
+CASES += [replace(case, piped_columns=10_000) for case in CASES
+          if case.columns is None and case.golden.endswith(".txt")]
+
+# The scenarios whose JSON goldens hold the whole payload; the others hold _projection.
+_FULL_PAYLOADS = ("fleet", "usable-first", "wire", "wire-off")
+
+
+# -- The home, the clocks and the view ----------------------------------------
 
 
 class _FrozenDatetime(datetime):
@@ -384,9 +746,9 @@ def build(
 ) -> switcher.ClaudeAccountSwitcher:
     """Write the scenario into the temporary home and build the switcher over it.
 
-    With ``prescan`` the ledger reads every transcript first, so the
-    command's own read finds nothing new. With ``long_lived`` the switcher
-    is built as the menu bar's is, with no read budget origin.
+    With ``prescan`` the ledger reads every transcript first, so the view's
+    own refresh is throttled and reads nothing. With ``long_lived`` the
+    switcher is built as the menu bar's is, with no read budget origin.
     """
     active = next(a for a in sc.accounts if a.slot == sc.active)
     (home / ".claude.json").write_text(json.dumps(_config(active)), encoding="utf-8")
@@ -409,7 +771,8 @@ def build(
     })
     # Bound to time.time as a default argument, which patching time.time does not reach.
     sw._usage_store.clock = lambda: NOW
-    for key, value in sc.settings.items():
+    # The figures are off by default; a scenario that hides them sets tokens.show false.
+    for key, value in {"tokens.show": "true", **sc.settings}.items():
         set_setting(sw.backup_dir, key, value)
 
     # Fresh records, so the plan store fetches none of them.
@@ -453,3 +816,331 @@ def build(
     if prescan:
         ledger.refresh(sw.token_roster(), force=True)
     return sw
+
+
+class _NoRead:
+    """A refresh that has finished without reading anything.
+
+    The view then shows the ledger as the state left it. A real refresh
+    would read the unread files, because a ledger with files pending is not
+    throttled.
+    """
+
+    def __init__(self, ledger):
+        self.ledger = ledger
+        self.deadline = time.monotonic()
+        self.failed = False
+
+    def wait(self, timeout):
+        return True
+
+    def cancel(self):
+        return None
+
+
+def _complete(sw, monkeypatch, home):
+    """The prescan read every transcript."""
+
+
+def _skipped(sw, monkeypatch, home):
+    """The view's refresh misses its deadline, so the view drops the figures."""
+    late = MagicMock()
+    late.deadline = time.monotonic()
+    late.wait.return_value = False
+    monkeypatch.setattr(tokens, "start_refresh", lambda *_a, **_kw: late)
+
+
+def _failed(sw, monkeypatch, home):
+    """The sums raise, which ``_token_counts`` swallows."""
+    def fail(*_a, **_kw):
+        raise RuntimeError("golden failure")
+
+    monkeypatch.setattr(tokens.Ledger, "span_totals", fail)
+
+
+def _reading(sw, monkeypatch, home):
+    """A transcript left unread by a refresh whose deadline had passed."""
+    _write_requests(_project(home) / "late.jsonl", "late", (Req(-2 * D, inp=9_000, out=900),))
+    ledger = tokens.ledger_for(sw.backup_dir)
+    with monkeypatch.context() as patched:
+        patched.setattr(tokens, "MIN_SCAN_S", 0.0)
+        # The walk lists fewer than 500 entries, so it is not cut; the read
+        # stops before the file's first piece.
+        ledger.refresh(sw.token_roster(), deadline=time.monotonic() - 10, force=True)
+    monkeypatch.setattr(tokens, "start_refresh", lambda shared, *_a, **_kw: _NoRead(shared))
+
+
+def _cut_walk(sw, monkeypatch, home):
+    """A walk cut at its 500th entry, with new requests only in the files it never lists."""
+    project = _project(home)
+    line = _line(_reply(NOW - 100, "c000", Req(-100, inp=1)))
+    assert 600 * (len(line) + 8) < 1_000_000
+    for i in range(600):
+        path = project / f"c{i:03d}.jsonl"
+        path.write_text(_line(_reply(NOW - 100, f"c{i:03d}", Req(-100, inp=1))), encoding="utf-8")
+        os.utime(path, (NOW - 99, NOW - 99))
+    ledger = tokens.ledger_for(sw.backup_dir)
+    roster = sw.token_roster()
+    ledger.refresh(roster, force=True)
+    with os.scandir(project) as entries:
+        unlisted = [entry.name for entry in entries][-50:]
+    for name in unlisted:
+        with open(project / name, "a", encoding="utf-8") as fh:
+            fh.write(_line(_reply(NOW - 1, f"{Path(name).stem}-late", Req(-1, inp=1_000))))
+        os.utime(project / name, (NOW - 1, NOW - 1))
+    with monkeypatch.context() as patched:
+        for constant in ("MIN_SCAN_S", "SAVE_RESERVE_S", "SAVE_RESERVE_PER_REQUEST_S"):
+            patched.setattr(tokens, constant, 0.0)
+        # A clock that ticks a second per read is past the deadline at the walk's first check.
+        ticks = itertools.count()
+        patched.setattr(tokens.time, "monotonic", lambda: float(next(ticks)))
+        ledger.refresh(roster, deadline=tokens.time.monotonic(), force=True)
+    monkeypatch.setattr(tokens, "start_refresh", lambda shared, *_a, **_kw: _NoRead(shared))
+
+
+def _long_lived(sw, monkeypatch, home):
+    """The menu bar's switcher, which ``build`` makes with no read budget origin."""
+
+
+STATES = {
+    "complete": _complete,
+    "skipped": _skipped,
+    "failed": _failed,
+    "reading": _reading,
+    "cut-walk": _cut_walk,
+    "long-lived": _long_lived,
+}
+
+
+def _usage_endpoint(sc: Scenario):
+    """An ``urlopen`` that answers each account's usage request with its ``api`` dict.
+
+    The account is told by the request's bearer token.
+    """
+    answers = {f"Bearer golden-access-{a.slot}": a.api for a in sc.accounts if a.api is not None}
+
+    def urlopen(req, *_a, **_kw):
+        response = MagicMock()
+        response.read.return_value = json.dumps(answers[req.get_header("Authorization")]).encode()
+        response.headers = {}
+        response.__enter__ = lambda self: self
+        response.__exit__ = MagicMock(return_value=False)
+        return response
+
+    return urlopen
+
+
+def _projection(payload: dict) -> dict:
+    """The token part of a payload: its keys, ``tokenScan`` and each row's ``tokens``."""
+    rows = payload["accounts"] if "accounts" in payload else [payload["active"]]
+    return {
+        "keys": list(payload),
+        "tokenScan": payload.get("tokenScan", "(absent)"),
+        "rows": [{"number": row.get("number"), "tokens": row.get("tokens", "(absent)")} for row in rows],
+    }
+
+
+def render(case: Case, home: Path, monkeypatch, capsys) -> str:
+    """The case's view, encoded as its golden holds it (module docstring)."""
+    sc = SCENARIOS[case.scenario]()
+    collector = case.scenario in ("wire", "wire-off")
+    sw = build(
+        home, sc, monkeypatch,
+        prescan=not collector and sc.settings.get("tokens.show") != "false",
+        long_lived=case.state == "long-lived",
+    )
+    if collector:
+        monkeypatch.setattr(oauth.urllib.request, "urlopen", _usage_endpoint(sc))
+        # The read budget counts from an hour ahead, so the cold read always
+        # finishes however busy the machine: no golden depends on a time budget.
+        sw._token_budget_from = time.monotonic() + 3600
+    STATES[case.state](sw, monkeypatch, home)
+    monkeypatch.setattr(printer, "stdout_is_terminal", lambda: case.columns is not None)
+    # shutil.get_terminal_size reads COLUMNS first.
+    monkeypatch.setenv("COLUMNS", str(case.columns or case.piped_columns))
+    monkeypatch.setattr(printer, "_colors_enabled", case.colour)
+    capsys.readouterr()
+    if case.view == "list":
+        sw.list_accounts(usable_first=case.usable_first)
+    elif case.view == "status":
+        sw.status()
+    elif case.view.endswith("-json"):
+        if case.view == "list-json":
+            payload = sw.list_accounts(json_output=True, usable_first=case.usable_first)
+        else:
+            payload = sw.status(json_output=True)
+        if case.scenario not in _FULL_PAYLOADS:
+            payload = _projection(payload)
+        # As cli.main prints it.
+        print(json.dumps(payload, indent=2))
+        return capsys.readouterr().out
+    else:
+        sw.switch_to(case.view.removeprefix("switch-"))
+    out = capsys.readouterr().out
+    assert out.endswith("\n")
+    return "".join(line.replace("\x1b", "\\x1b") + "|\n" for line in out[:-1].split("\n"))
+
+
+# -- Goldens ------------------------------------------------------------------
+
+
+# The case of this run that matched or wrote each golden: a later case that differs fails.
+_SEEN: dict[str, Case] = {}
+
+
+def _check_golden(case: Case, actual: str, update: bool) -> None:
+    """Pass if ``actual`` is ``case``'s golden, else fail.
+
+    With ``update`` a golden that differs, or is missing, is written first.
+    Cases that share a golden must render the same bytes, so a case that
+    differs from the golden another case of this run matched or wrote fails
+    and writes nothing.
+    """
+    path = GOLDENS / case.golden
+    expected = path.read_text(encoding="utf-8") if path.exists() else None
+    if actual == expected:
+        _SEEN[case.golden] = case
+        return
+    if update:
+        if case.golden in _SEEN:
+            pytest.fail(
+                f"{case} renders other bytes than {_SEEN[case.golden]}, which this run matched or wrote;"
+                " one of them needs a golden of its own",
+                pytrace=False,
+            )
+        GOLDENS.mkdir(parents=True, exist_ok=True)
+        path.write_text(actual, encoding="utf-8")
+        _SEEN[case.golden] = case
+        pytest.fail(f"{case.golden} written", pytrace=False)
+    diff = "".join(difflib.unified_diff(
+        (expected or "").splitlines(keepends=True), actual.splitlines(keepends=True),
+        f"tests/goldens/display/{case.golden}", "rendered",
+    ))
+    pytest.fail(
+        f"{case.golden} renders differently:\n{diff}\n"
+        "CSWAP_GOLDENS_UPDATE=1 with -n 0 rewrites it (module docstring).",
+        pytrace=False,
+    )
+
+
+def _case_id(case: Case) -> str:
+    return f"{case.golden}@{case.columns or f'piped{case.piped_columns}'}"
+
+
+@pytest.mark.parametrize("case", CASES, ids=_case_id)
+def test_the_view_renders_its_golden(case, temp_home, frozen, monkeypatch, capsys):
+    update = os.environ.get("CSWAP_GOLDENS_UPDATE") == "1"
+    if update and os.environ.get("PYTEST_XDIST_WORKER"):
+        # One process sees every case of a golden, so it can tell when two of them differ.
+        pytest.fail("CSWAP_GOLDENS_UPDATE runs with -n 0", pytrace=False)
+    _check_golden(case, render(case, temp_home, monkeypatch, capsys), update)
+
+
+@pytest.mark.parametrize("case", [case for case in CASES if case.scenario == "wire"], ids=_case_id)
+def test_a_wire_golden_holds_however_slowly_the_cold_read_runs(
+    case, temp_home, frozen, monkeypatch, capsys
+):
+    """The cold read finishes on a clock that ticks a second per read.
+
+    ``render`` counts the read budget from an hour ahead; counted from the
+    switcher's start, it would stop the read within a few ticks and the
+    figures would be lower bounds.
+    """
+    ticks = itertools.count()
+    monkeypatch.setattr(time, "monotonic", lambda: float(next(ticks)))
+    _check_golden(case, render(case, temp_home, monkeypatch, capsys), update=False)
+
+
+def test_every_golden_belongs_to_a_case():
+    assert {path.name for path in GOLDENS.iterdir()} == {case.golden for case in CASES}
+
+
+def _goldens_in(tmp_path: Path, monkeypatch, *names: str) -> None:
+    """Point the module at copies of ``names`` in ``tmp_path``, so nothing under tests/ is written."""
+    for name in names:
+        (tmp_path / name).write_bytes((GOLDENS / name).read_bytes())
+    monkeypatch.setitem(globals(), "GOLDENS", tmp_path)
+    monkeypatch.setitem(globals(), "_SEEN", {})
+
+
+def _case(golden: str) -> Case:
+    return next(case for case in CASES if case.golden == golden)
+
+
+def test_an_update_rewrites_each_golden_the_run_renders_differently(tmp_path, monkeypatch):
+    """Its case fails, so the run lists what it wrote; a golden that matches stays as it is."""
+    _goldens_in(tmp_path, monkeypatch, "edges--list.txt", "older--list.txt")
+    edges = _case("edges--list.txt")
+    edges_text = (tmp_path / "edges--list.txt").read_text(encoding="utf-8")
+    older_text = (tmp_path / "older--list.txt").read_text(encoding="utf-8")
+
+    # Without an update the case fails with its diff and the golden stays.
+    with pytest.raises(pytest.fail.Exception, match=r"(?s)edges--list\.txt renders differently.*\+moved\|"):
+        _check_golden(edges, "moved|\n", update=False)
+    assert (tmp_path / "edges--list.txt").read_text(encoding="utf-8") == edges_text
+
+    _check_golden(_case("older--list.txt"), older_text, update=True)
+    with pytest.raises(pytest.fail.Exception, match=r"^edges--list\.txt written$"):
+        _check_golden(edges, "moved|\n", update=True)
+    # A new case's golden is written the same way.
+    with pytest.raises(pytest.fail.Exception, match=r"^edges--list--140\.txt written$"):
+        _check_golden(_case("edges--list--140.txt"), "new|\n", update=True)
+
+    assert (tmp_path / "older--list.txt").read_text(encoding="utf-8") == older_text
+    assert (tmp_path / "edges--list.txt").read_text(encoding="utf-8") == "moved|\n"
+    assert (tmp_path / "edges--list--140.txt").read_text(encoding="utf-8") == "new|\n"
+
+
+def test_an_update_creates_the_goldens_directory(tmp_path, monkeypatch):
+    """An update creates a missing goldens directory, so deleting it records every golden afresh."""
+    _goldens_in(tmp_path / "display", monkeypatch)
+    with pytest.raises(pytest.fail.Exception, match=r"^edges--list\.txt written$"):
+        _check_golden(_case("edges--list.txt"), "new|\n", update=True)
+    assert (tmp_path / "display" / "edges--list.txt").read_text(encoding="utf-8") == "new|\n"
+
+
+def test_an_update_keeps_a_golden_another_case_of_the_run_rendered_otherwise(tmp_path, monkeypatch):
+    """Cases that share a golden render the same bytes, so the later case fails and writes nothing."""
+    _goldens_in(tmp_path, monkeypatch, "edges--list.txt", "older--list.txt")
+    edges, older = _case("edges--list.txt"), _case("older--list.txt")
+    older_text = (tmp_path / "older--list.txt").read_text(encoding="utf-8")
+
+    _check_golden(older, older_text, update=True)
+    with pytest.raises(pytest.fail.Exception, match="renders other bytes"):
+        _check_golden(replace(older, columns=90), "other|\n", update=True)
+    with pytest.raises(pytest.fail.Exception, match="written"):
+        _check_golden(edges, "moved|\n", update=True)
+    with pytest.raises(pytest.fail.Exception, match="renders other bytes"):
+        _check_golden(replace(edges, columns=90), "other|\n", update=True)
+
+    assert (tmp_path / "older--list.txt").read_text(encoding="utf-8") == older_text
+    assert (tmp_path / "edges--list.txt").read_text(encoding="utf-8") == "moved|\n"
+
+
+@pytest.mark.parametrize(
+    ("value", "worker", "outcome"),
+    [
+        pytest.param(None, None, "renders differently", id="unset"),
+        pytest.param("0", None, "renders differently", id="zero"),
+        pytest.param("1", None, "written", id="update"),
+        pytest.param("1", "gw0", "runs with -n 0", id="update-under-xdist"),
+    ],
+)
+def test_only_an_update_in_one_process_rewrites_a_stale_golden(
+    value, worker, outcome, tmp_path, temp_home, frozen, monkeypatch, capsys
+):
+    """A case whose golden is stale fails; ``CSWAP_GOLDENS_UPDATE=1`` without xdist rewrites it first."""
+    case = _case("wire-off--list.txt")
+    _goldens_in(tmp_path, monkeypatch, case.golden)
+    golden = tmp_path / case.golden
+    committed = golden.read_text(encoding="utf-8")
+    golden.write_text("stale|\n", encoding="utf-8")
+    for name, setting in (("CSWAP_GOLDENS_UPDATE", value), ("PYTEST_XDIST_WORKER", worker)):
+        if setting is None:
+            monkeypatch.delenv(name, raising=False)
+        else:
+            monkeypatch.setenv(name, setting)
+
+    with pytest.raises(pytest.fail.Exception, match=outcome):
+        test_the_view_renders_its_golden(case, temp_home, frozen, monkeypatch, capsys)
+    assert golden.read_text(encoding="utf-8") == (committed if outcome == "written" else "stale|\n")

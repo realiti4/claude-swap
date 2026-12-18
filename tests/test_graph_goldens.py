@@ -142,7 +142,7 @@ def _edges() -> Scenario:
 
 
 SCENARIOS = {
-    # The thirteen accounts of display.fleet over a 20-day history.
+    # The display goldens' thirteen accounts over a 20-day history.
     "fleet": lambda home, monkeypatch: display.build(home, display.fleet(), monkeypatch),
     "switches": _build_switches,
     "busy": lambda home, monkeypatch: display.build(home, _busy(), monkeypatch),
@@ -505,6 +505,8 @@ def test_only_an_update_in_one_process_rewrites_a_stale_golden(
     golden = tmp_path / case.golden
     committed = golden.read_text(encoding="utf-8")
     golden.write_text("stale|\n", encoding="utf-8")
+    # The display goldens' variable does not reach this module's goldens.
+    monkeypatch.setenv("CSWAP_GOLDENS_UPDATE", "1")
     for name, setting in ((UPDATE_VARIABLE, value), ("PYTEST_XDIST_WORKER", worker)):
         if setting is None:
             monkeypatch.delenv(name, raising=False)

@@ -1132,8 +1132,8 @@ def test_a_retry_announced_out_of_reach_moves_no_send_time(env, delay):
 
 
 def test_hours_filter_uses_the_send_time(env):
-    # Sent before the cut-off, written after it: outside the window (one
-    # notion of time).
+    # Sent before the cut-off, written after it: outside the window, like
+    # the list's figures (one notion of time).
     backup, config, project = env
     base = time.time() - 1000
     _write(project / "s.jsonl", [_user(base + 90), _reply(base + 110, "m1")])
@@ -2103,8 +2103,8 @@ def test_a_session_decided_again_for_a_stored_login_keeps_that_decision_where_no
     # As above, with b-new's own record naming account 3, the stored login of
     # slot 3, which is not active: once a-run is read, b-new is decided for
     # account 3, and its entry names that owner. A roster that names no
-    # login, or holds the live slot alone, keeps that decision, in this
-    # command and the next.
+    # login, or holds the live slot alone as cswap status sums with, keeps
+    # that decision, in this command and the next.
     backup, config, project = env
     base = time.time() - 5000
     copied = [_user(base + 100), _reply(base + 101, "r1")]
@@ -2482,6 +2482,16 @@ def test_a_cancelled_refresh_saves_nothing(env):
     assert not (backup / "history" / tokens.CACHE_FILENAME).exists()
 
 
+def test_the_refresh_thread_finishes_and_can_be_waited_for(env):
+    backup, config, project = env
+    now = time.time()
+    _write(project / "s.jsonl", [_user(now - 10), _reply(now - 9, "m1")])
+    ledger = tokens.Ledger(backup, config_dir=config)
+    refresh = tokens.start_refresh(ledger, ROSTER, None, force=True)
+    assert refresh.wait(10.0)
+    assert ledger.prompts()[0].calls == 1
+
+
 def test_a_refresh_that_stops_on_an_error_says_so_and_names_only_its_type(env, monkeypatch, caplog):
     backup, config, project = env
     now = time.time()
@@ -2497,6 +2507,99 @@ def test_a_refresh_that_stops_on_an_error_says_so_and_names_only_its_type(env, m
     # Nothing it read counts as complete, and the next refresh is not throttled.
     assert not ledger.coverage().complete
     assert ledger.refresh(ROSTER) is False
+    refresh = tokens.start_refresh(ledger, ROSTER, None, force=True)
+    assert refresh.wait(10.0) and refresh.failed
+    monkeypatch.undo()
+    refresh = tokens.start_refresh(ledger, ROSTER, None, force=True)
+    assert refresh.wait(10.0) and not refresh.failed
+
+
+def _held_load(monkeypatch) -> tuple[threading.Event, list[float]]:
+    """Hold ``tokens.ledger_for`` until the returned event is set. The list
+    gets the ``time.monotonic`` each load returned at."""
+    release = threading.Event()
+    loads: list[float] = []
+    load = tokens.ledger_for
+
+    def held(*args, **kwargs):
+        assert release.wait(10.0)
+        ledger = load(*args, **kwargs)
+        loads.append(time.monotonic())
+        return ledger
+
+    monkeypatch.setattr(tokens, "ledger_for", held)
+    return release, loads
+
+
+def test_a_scan_loads_the_ledger_on_a_thread_of_its_own_then_refreshes_it(env, monkeypatch):
+    # start_scan returns while the load is held, so the caller fetches usage
+    # meanwhile; the refresh started on the loaded ledger reads the transcript.
+    backup, config, project = env
+    now = time.time()
+    _write(project / "s.jsonl", [_user(now - 10), _reply(now - 9, "m1", inp=7)])
+    release, loads = _held_load(monkeypatch)
+    before = time.monotonic()
+    # The command began two seconds before the scan.
+    scan = tokens.start_scan(backup, ROSTER, before - 2.0)
+    returned = time.monotonic()
+    assert loads == [] and scan.load_s is None
+    release.set()
+    refresh = scan.loaded()
+    # How long the load took, held until the release, from the scan's start.
+    [loaded_at] = loads
+    assert loaded_at - returned <= scan.load_s <= time.monotonic() - before
+    assert refresh.wait(10.0) and not refresh.failed
+    assert refresh.ledger is tokens.ledger_for(backup, config)
+    assert refresh.ledger.totals(0)["1"]["sent"] == 7
+
+
+@pytest.mark.parametrize("spent", [False, True], ids=["budget-left", "budget-spent"])
+def test_a_scan_takes_its_deadline_once_the_ledger_is_loaded(env, monkeypatch, spent):
+    # The load counts against the command's budget, and a refresh started
+    # after the budget is spent still reads for MIN_SCAN_S.
+    backup, _config, _project = env
+    started = time.monotonic() - (10.0 if spent else 0.0)
+    release, loads = _held_load(monkeypatch)
+    scan = tokens.start_scan(backup, ROSTER, started)
+    release.set()
+    refresh = scan.loaded()
+    after = time.monotonic()
+    [loaded_at] = loads
+    budget_end = started + tokens.SCAN_BUDGET_S
+    assert max(budget_end, loaded_at + tokens.MIN_SCAN_S) <= refresh.deadline
+    assert refresh.deadline <= max(budget_end, after + tokens.MIN_SCAN_S)
+
+
+def test_a_scan_loads_the_config_home_of_when_it_started(env, monkeypatch, tmp_path):
+    # The load thread takes no path from the environment, so one that
+    # outlives its command, or its test, still reads the ledger it was
+    # started for.
+    backup, config, _project = env
+    release, _loads = _held_load(monkeypatch)
+    scan = tokens.start_scan(backup, ROSTER, time.monotonic())
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "elsewhere"))
+    release.set()
+    refresh = scan.loaded()
+    assert refresh.ledger.config_home == config
+    assert refresh.ledger is tokens.ledger_for(backup, config)
+
+
+class _Stop(BaseException):
+    """Raised past every ``except Exception``, as the suite's write guard is."""
+
+
+@pytest.mark.parametrize("error", [OSError("unreadable"), _Stop("refused")], ids=["error", "base-exception"])
+def test_a_scan_whose_load_fails_raises_that_where_it_is_waited_for(env, monkeypatch, error):
+    backup, _config, _project = env
+
+    def fail(*_args, **_kwargs):
+        raise error
+
+    monkeypatch.setattr(tokens, "ledger_for", fail)
+    scan = tokens.start_scan(backup, ROSTER, time.monotonic())
+    with pytest.raises(type(error)) as raised:
+        scan.loaded()
+    assert raised.value is error
 
 
 def test_a_second_scan_within_the_throttle_reads_nothing_new(env):
@@ -2528,7 +2631,7 @@ def test_a_scan_that_reads_and_changes_nothing_stamps_its_start_and_leaves_the_l
     assert (cache.read_bytes(), cache.stat().st_mtime_ns) == (saved, mtime_ns)
     later = tokens.Ledger(backup, config_dir=config, clock=_clock(now + 70))
     assert later.coverage().scanned_at == now + 60
-    # A refresh within the throttle of the stamped scan reads nothing.
+    # A list within the throttle of the stamped scan reads nothing.
     walks = []
     monkeypatch.setattr(later, "_walk", lambda *args: walks.append(args) or ([], False))
     assert later.refresh(ROSTER)
@@ -2766,6 +2869,11 @@ def test_a_scan_that_moves_only_the_history_start_saves_it(env):
     _ledger(backup, config, clock=_clock(_when(2026, 12, 12, 6)))
     coverage = tokens.Ledger(backup, config_dir=config).coverage()
     assert (coverage.history_from, coverage.models_from) == (_when(2026, 12, 11, 6), _when(2026, 12, 11, 12))
+
+
+def test_a_command_reads_for_three_seconds_and_a_list_at_most_every_fifteen():
+    # docs/tokens.md states both numbers.
+    assert (tokens.SCAN_BUDGET_S, tokens.REFRESH_MIN_S) == (3.0, 15.0)
 
 
 @pytest.mark.parametrize("platform", ["linux", "darwin", "win32"])
@@ -3072,6 +3180,10 @@ def _append(path, sent, msg_id, **usage):
     os.utime(path, (sent + 2, sent + 2))
 
 
+def test_the_hourly_sums_are_kept_for_a_year_of_billing_periods():
+    assert tokens.HISTORY_DAYS >= 400
+
+
 def test_span_totals_by_window_and_model(env):
     backup, config, project = env
     base = time.time() - 1000
@@ -3127,7 +3239,7 @@ def test_a_damaged_cache_entry_is_dropped_and_the_ledger_reads_on(env, damage, c
             "events": [], "hours": {}, "sessions": {}, "copies": {}}
     cache.write_text(json.dumps({**base, **damage}), encoding="utf-8")
     ledger = tokens.Ledger(backup, config_dir=config)
-    ledger.refresh(ROSTER)  # not forced, so the throttle applies
+    ledger.refresh(ROSTER)  # not forced, as a list runs it
     assert [p.sent for p in ledger.prompts()] == [42]
     [count] = ledger.span_totals([tokens.Span(ROSTER.tags()["1"], now - 3600)], ROSTER)
     assert count.sent == 42
@@ -3660,8 +3772,8 @@ def test_the_ledger_file_keeps_no_unsplit_hours_and_a_load_reads_none(env):
 
 def test_a_first_fold_of_weeks_of_rows_keeps_every_figure(env, monkeypatch):
     # A ledger that kept raw rows for 45 days, with hours of no known model
-    # before them, folds every row older than eight days at once. No span's
-    # total may change. 600 requests.
+    # before them, folds every row older than eight days at once. No span the
+    # views ask for may change. 600 requests.
     backup, config, project = env
     now = time.time()
     monkeypatch.setattr(tokens, "RETENTION_S", 45 * DAY)
@@ -3913,7 +4025,7 @@ def test_a_scan_time_ahead_of_the_clock_does_not_hold_back_the_next_read(env):
     _ledger(backup, config, clock=_clock(now + 3600))  # the clock was an hour ahead
     _write(project / "s.jsonl", [_user(now - 5), _reply(now - 4, "m2")], mode="a")
     ledger = tokens.Ledger(backup, config_dir=config, clock=_clock(now))
-    ledger.refresh(ROSTER)  # not forced, so the throttle applies
+    ledger.refresh(ROSTER)  # not forced, as a list runs it
     assert [r.msg_id for r in ledger._requests] == ["m1", "m2"]
 
 

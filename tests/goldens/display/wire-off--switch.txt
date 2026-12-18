@@ -1,0 +1,13 @@
+Switched to Account-2 (account2@example.com)|
+Accounts:|
+  1: test@example.com · Team|
+     ├ 5h:     10%   resets 12:40         in 3h 0m|
+     ├ 7d:     50%   resets Dec 12 09:40  in 2d 0h|
+     └ Fable:  40%   resets Dec 12 09:40  in 2d 0h|
+|
+  2: account2@example.com (active) · Ultra|
+     ├ 7d:     23%   resets Dec 14 09:40  in 4d 0h|
+     └ Fable:  12%   resets Dec 14 09:40  in 4d 0h|
+|
+New account is active on your next message — no restart needed.|
+|

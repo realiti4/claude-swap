@@ -1,0 +1,6 @@
+Status: Account-1 (max@example.com) · ↑1.1G ↓109.8M since Dec 3|
+  Total managed accounts: 1|
+  ├ 5h:     34%   ↑ 999.0M ↓  99.9M   resets 14:30         in 4h 50m|
+  ├ 7d:     62%   ↑   1.1G ↓ 109.8M   resets Dec 15 21:40  in 5d 12h  (ahead of pace)|
+  ├ Fable:  62%   ↑  99.0M ↓   9.9M   resets Dec 15 21:40  in 5d 12h  (ahead of pace) · 4m ago|
+  └ login:                           expires Dec 12 09:40  in 2d 0h|

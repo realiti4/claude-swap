@@ -1,0 +1,7 @@
+Status: Account-1 (max@example.com)|
+  Total managed accounts: 13|
+  ├ 5h:        34%   resets 13:00         in 3h 20m|
+  ├ 7d:        62%   resets Dec 15 21:40  in 5d 12h  (ahead of pace)|
+  ├ Fable:    100%   resets Dec 15 21:40  in 5d 12h  (!)|
+  ├ Opus 4.8:  41%   resets Dec 15 21:40  in 5d 12h  (ahead of pace)|
+  └ login:          expires Dec 12 09:40  in 2d 0h|

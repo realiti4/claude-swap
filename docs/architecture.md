@@ -29,7 +29,7 @@ It works on the same files and Keychain items Claude Code uses, and takes Claude
 - `usage_store.py`: `UsageStore`, the per-account usage table. `poll_policy.py` holds every polling number. `snapshot_source.py` is the read path for dashboards.
 - `oauth.py`: the token, usage and profile endpoints, the header probe, and the formatting of reset times. `subscription.py` reads the plan label; `pace.py` computes the weekly pace marker.
 - `transfer.py`: export and import. `settings.py`: `settings.json`. `migrations.py`: one-time data migrations. `update_check.py`: the PyPI version check.
-- `tokens.py`: `Ledger`, the token counts read from Claude Code's transcripts and credited to accounts by the switch history, or a `cswap run` session to the account it runs as.
+- `tokens.py`: `Ledger`, the token counts read from Claude Code's transcripts and credited to accounts by the switch history, or a `cswap run` session to the account it runs as. `token_windows.py` decides which span of it each usage row and the billing period cover, as `pace.py` does for the pace marker.
 
 **Storage and platform.** Leaf modules that the core calls.
 
@@ -53,7 +53,7 @@ It is one class of about 8,000 lines. The methods sit in roughly this order:
 | Fetching usage | `_fetch_active_usage`, `_fetch_account_usage`, `_collect_usage_entries` |
 | What dashboards read | `accounts_snapshot` |
 | `cswap list` and `cswap status` | `list_accounts`, `status` |
-| `cswap tokens` | `token_roster`, `token_report` |
+| Token figures beside the usage rows | `token_roster`, `_token_counts`, `token_report` |
 | Switching | `switch`, `switch_to`, `_classify_outgoing_credential`, `_perform_switch` |
 
 ## State on disk
@@ -89,13 +89,13 @@ Read next: the module docstrings of `usage_store.py`, `poll_policy.py` and `snap
 
 ### Token figures
 
-`cswap tokens` runs one bounded refresh through `token_report`: it stops reading at a deadline counted from the start the CLI passes as `token_budget_from` (`tokens.deadline_for`) and saves where it got to, so the next command continues; the report then reads the ledger's totals and prompts.
+With `tokens.show` on, `list_accounts` and `status` call `tokens.start_scan` right after the account list is built: a thread loads the ledger and starts a `tokens.Refresh` thread on it, so the ledger is loaded and the transcripts are read while usage is collected over the network. The refresh stops reading at a deadline counted from the start the CLI passes as `token_budget_from` for `list`, `status` and a switch (`tokens.deadline_for`); a switcher built without one, as the menu bar, the TUI and `cswap auto` hold, starts no scan. The refresh saves where it got to, and the next command continues; `_token_counts` waits for the load and then for the refresh (its docstring says how long), then joins each slot's usage reading, plan record and settings into spans (`token_windows.account_spans`) and sums them in one pass over the ledger (`Ledger.span_totals`). The row helpers draw the result; `json_output.tokens_to_json` owns its JSON. `cswap tokens` runs the same bounded refresh through `token_report`.
 
 Every caller passes the ledger a `tokens.Roster` built by `token_roster`: each slot's identity today, the live slot and the stored logins (`_stored_logins`). The ledger replays the logged account changes from it to credit each request to an identity, and credits a `cswap run` session to the identity of the stored login its transcript names.
 
 Each ledger file has a lock of its own beside it in `history/` (`.tokens.lock`, or `.tokens.<hash>.lock` for `tokens.<hash>.json`), a leaf lock: it is never held together with cswap's lock or Claude Code's, and no network runs under it. A refresh that finds it held returns at once with what the ledger already holds.
 
-Read next: the module docstring of `tokens.py`. The rules as users see them are in [tokens.md](tokens.md).
+Read next: the module docstrings of `tokens.py` and `token_windows.py`. The rules as users see them are in [tokens.md](tokens.md).
 
 ### A switch
 
@@ -152,7 +152,7 @@ Read next: the module docstring of `autoswitch.py`. The rules as users see them 
 - **Polling numbers live in `poll_policy.py` only.**
 - **Collection and the engine tick never raise.** A failure becomes a state or an event.
 - **Surfaces hold no account logic.** Dashboards read through `SnapshotSource`; the engine does not print.
-- **Import direction.** `session.py`, `signin.py`, `desktop.py` and `credentials.py` do not import `switcher.py`. `fsutil.py` imports nothing from the package. The TUI's heavy imports stay inside `tui.run`, and `usage_bars.py` imports no Textual, so the CLI can draw bars without it.
+- **Import direction.** `session.py`, `signin.py`, `desktop.py` and `credentials.py` do not import `switcher.py`. `fsutil.py` imports nothing from the package. The TUI's heavy imports stay inside `tui.run`, and `usage_bars.py` imports no Textual, so the CLI can draw bars without it. `tokens.py` and `token_windows.py` are imported only on the paths that use them, so while `tokens.show` is off no command but `cswap tokens` loads them.
 - **Paths come from `paths.py`.** Do not hardcode `~/.claude`; Claude Code's own resolution has cases that differ.
 - **`cache/` holds only what can be fetched or read again.** The move from `~/.claude-swap-backup` may wipe it. What cannot be rebuilt, the token ledger, lives in `history/` (`paths.get_history_dir`), which that move carries across instead of wiping.
 
@@ -162,4 +162,4 @@ Read next: the module docstring of `autoswitch.py`. The rules as users see them 
 
 Tests cannot write the real account store: `tests/conftest.py` installs a process-wide guard that refuses any write under the real data paths, on top of the per-test temporary home.
 
-`tests/test_graph_goldens.py` pins `cswap tokens` byte for byte; its docstring says how to rewrite a golden after a change to the output.
+`tests/test_display_goldens.py` pins the token figures of list and status byte for byte; its docstring says how to rewrite a golden after a change to the views. `tests/test_graph_goldens.py` pins `cswap tokens` the same way, with goldens and an update variable of its own.

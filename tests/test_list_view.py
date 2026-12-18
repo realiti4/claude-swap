@@ -681,3 +681,84 @@ class TestInstanceAlignment:
             "  ● CLI      ~/a    (2 sessions)",
             "  ● Desktop  ~/bcd  (1 session)",
         ]
+
+
+# ---------------------------------------------------------------------------
+# Token cells
+# ---------------------------------------------------------------------------
+
+
+class TestTokenCells:
+    def _tokens(self):
+        from claude_swap.token_windows import AccountTokens, Figure
+
+        return AccountTokens(
+            period=Figure(0.0, 9_800_000_000, 41_200_000, True),
+            anchor="calendar",
+            five_hour=Figure(0.0, 1_200_000, 3400, True),
+            seven_day=Figure(0.0, 2_900_000_000, 11_400_000, False),
+            scoped={},
+        )
+
+    def test_rows_with_cells_keep_the_clock_column(self):
+        printer._colors_enabled = False
+        now = time.time()
+        layout = _layout(tail_width=60)
+        lines = _usage_entry_lines(
+            UsageEntry(last_good=_measured(), fetched_at=now), now + 2 * DAY, 1, layout, self._tokens()
+        )
+        assert "↑   1.2M ↓   3.4k" in lines[0]
+        assert "↑≥  2.9G ↓≥ 11.4M" in lines[1]
+        clocks = {_clock_column(line) for line in lines}
+        assert len(clocks) == 1, lines
+
+    def test_a_bar_row_with_neither_clock_nor_figure_ends_at_its_percentage(self):
+        from claude_swap.usage_rows import build_usage_rows, with_token_cells
+
+        printer._colors_enabled = False
+        [row] = with_token_cells(build_usage_rows({"five_hour": {"pct": 0.0}}), {})
+        assert list_view.tail_width(row) == 4
+        assert list_view.to_ansi(list_view.usage_row_text(row, _layout())).endswith(" 0%")
+
+    def test_an_age_suffix_follows_a_bare_last_row_directly(self):
+        printer._colors_enabled = False
+        usage = {**_measured(), "scoped": [{"name": "Fable", "pct": 5.0}]}
+        entry = UsageEntry(last_good=usage, fetched_at=time.time() - 240, age_s=240.0)
+        for layout in (None, _layout(tail_width=60)):
+            last = _usage_entry_lines(entry, None, 1, layout, self._tokens())[-1]
+            assert last.endswith(" 5% · 4m ago"), last
+
+    def test_without_cells_the_rows_are_unchanged(self):
+        printer._colors_enabled = False
+        now = time.time()
+        entry = UsageEntry(last_good=_measured(), fetched_at=now)
+        assert _usage_entry_lines(entry, None, 1, _layout()) == _usage_entry_lines(
+            entry, None, 1, _layout(), None
+        )
+
+    def test_tail_width_grows_by_the_cell(self):
+        from claude_swap.usage_rows import TOKEN_CELL_WIDTH, TokenCell, with_token_cells
+        from claude_swap.usage_rows import build_usage_rows
+
+        [row] = build_usage_rows({"five_hour": {"pct": 34.0, "resets_at": _iso_in(3600)}}, None)
+        [with_cell] = with_token_cells([row], {"5h": TokenCell(1, 1)})
+        assert list_view.tail_width(with_cell) == list_view.tail_width(row) + TOKEN_CELL_WIDTH + 3
+
+    def test_the_header_carries_the_period_figures(self):
+        printer._colors_enabled = False
+        header = list_view.to_ansi(
+            list_view.account_header(
+                Palette.DARK, 8, "a@example.com", alias=None, tag=None, active=False,
+                disabled=False, plan=None, plan_age=None, tokens=("↑9.8G ↓41.2M", "Nov 14"),
+            )
+        )
+        assert header.endswith("· ↑9.8G ↓41.2M since Nov 14")
+
+
+def _clock_column(line: str) -> int:
+    """Where the reset or expiry clock starts on a line, whether it shows a
+    time of day or a date."""
+    for word in ("resets ", "expires ", "reset  "):
+        if word in line:
+            return line.index(word) + len(word)
+    raise AssertionError(line)

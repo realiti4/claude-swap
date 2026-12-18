@@ -1,0 +1,23 @@
+Switched to Account-2 (ultra@example.com)|
+Accounts:|
+  1: max@example.com · Max 5x|
+     ├ 5h:     34%   resets 13:00         in 3h 20m|
+     ├ 7d:     62%   resets Dec 15 21:40  in 5d 12h  (ahead of pace)|
+     └ Fable: 100%   resets Dec 15 21:40  in 5d 12h  (!)|
+|
+  2: ultra@example.com (active) · Ultra|
+     ├ 7d:     60%   resets Dec 12 09:40  in 2d 0h|
+     └ Fable:  99%   resets Dec 12 09:40  in 2d 0h  (ahead of pace)|
+|
+  3: team@acme.example · Team|
+     ├ 5h:     34%   resets 13:00         in 3h 20m|
+     ├ 7d:     62%   resets Dec 15 21:40  in 5d 12h  (ahead of pace)|
+     └ Fable: 100%   resets Dec 15 21:40  in 5d 12h  (!)|
+|
+Account-1 and Account-3 report identical usage and matching reset times — they may be the same account (issue #117). If it persists, sign the missing account in again: cswap login N|
+|
+Running instances:|
+  ● CLI   /home/u/work  (1 session)|
+|
+New account is active on your next message — no restart needed.|
+|

@@ -1,10 +1,26 @@
 # Token figures
 
-`cswap tokens` shows how many tokens this computer sent to and received from the model, totalled per account and listed per prompt. The figures come from the transcripts Claude Code writes under its config directory (`~/.claude/projects`, or `projects` in `CLAUDE_CONFIG_DIR` when that is set); nothing is asked of the usage API for them.
+With `tokens.show` on, `cswap list`, `cswap status` and the list `cswap switch` prints show, beside each usage window, how many tokens this computer sent to and received from the model on that account while the window has been open, and on the account header how many since the billing period began; the TUI, `cswap watch`, the menu bar and `cswap auto` read no transcripts. The figures come from the transcripts Claude Code writes under its config directory (`~/.claude/projects`, or `projects` in `CLAUDE_CONFIG_DIR` when that is set); nothing is asked of the usage API for them.
+
+```
+  8: name@example.com · Team · ↑9.8G ↓41.2M since Nov 14
+     ├ 5h:      0%   ↑   1.2M ↓   3.4k
+     ├ 7d:     93%   ↑   2.9G ↓  11.4M   resets 15:00         in 1h 0m
+     ├ Fable: 100%   ↑   1.1G ↓   4.2M   resets 15:00         in 1h 0m  (!)
+     └ login:                           expires Dec 8 07:09   in 6d 17h
+```
+
+## What the figures mean
+
+- `↑` is **sent**: input tokens plus the tokens read from and written to the prompt cache, everything a request carried to the model. `↓` is **received**: the tokens the model generated.
+- A window's figure covers the requests sent since that window opened, which is its reset time minus its length (five hours, or seven days for the weekly and per-model rows). A per-model row counts only that model's requests. A window whose reset has passed shows no figure, like its percentage.
+- A `5h` row at 0% with no reset shows the tokens sent since that reading was taken: any request since then would have opened the window.
+- The header figure covers the current **billing period**, taken to renew on the subscription's monthly anniversary (nothing cswap reads states the renewal date), from the start of its hour, when the account's profile reports when the subscription began (`plan.subscriptionCreatedAt` in `--json`; a time without a zone is read as UTC, and a subscription whose first hour has not begun is not used), else from local midnight of the day of the month set with `cswap config set tokens.billingDay N`, else of the first of the month (in a zone whose offset is not a whole number of hours, from the next whole hour). `since` names the day it started, and `--json` says which rule applied (`anchor`).
+- `≥` marks a lower bound: transcripts that could add to the figure have not all been read yet (see below).
 
 ## Which account a request is charged to
 
-Per-account figures are an estimate: each request is credited from cswap's switch log, and the server's usage reading wins where they disagree. `cswap tokens` prints that sentence under its title, and its `--json` carries `accountsEstimated: true`. Only the split between accounts is estimated: each API response counts once, on one account, even when a resumed, forked or compacted session copies it into another transcript. It counts with the largest input and output any copy of it records. A reply whose four usage counts are all zero made no request and is skipped, its time included: Claude Code 2.1.287 and 2.1.346 write the copy of a reply from before a session's compaction that way, with that reply's time, when the session goes on in a new transcript, and that time is neither when the new transcript began nor when its next request was sent.
+Per-account figures are an estimate: each request is credited from cswap's switch log, and the server's usage reading wins where they disagree. `cswap tokens` prints that sentence under its title, `cswap list` and `cswap status` print no note, and the `--json` of all three carries `accountsEstimated: true`. Only the split between accounts is estimated: each API response counts once, on one account, even when a resumed, forked or compacted session copies it into another transcript. It counts with the largest input and output any copy of it records. A reply whose four usage counts are all zero made no request and is skipped, its time included: Claude Code 2.1.287 and 2.1.346 write the copy of a reply from before a session's compaction that way, with that reply's time, when the session goes on in a new transcript, and that time is neither when the new transcript began nor when its next request was sent.
 
 The switch log is every account change cswap logs: switches, forced activations, a `cswap add` or credential update of the login Claude Code is using, and the swaps, moves, removals and additions that renumber slots. A transcript does not say which login sent each request, so a request is credited to the account that was active when it was sent, and one already in flight when a switch lands stays with the account that sent it. Requests sent within a minute after a switch are the ones whose account rests on Claude Code having picked up the new login at once; `cswap tokens` lists their share.
 
@@ -14,16 +30,21 @@ The estimate has one known limitation. A running Claude Code, the VS Code extens
 
 ## The first run reads in slices
 
-A first read of a month of transcripts takes longer than a command may run, so each `cswap tokens` reads for up to three seconds, newest sessions first, and remembers where it stopped. Until the read is complete, the report says how far back it is complete; later runs finish the job. A transcript that cannot be opened counts as not yet read until it can be. Once complete, a run reads only what Claude Code appended since the last one.
+A first read of a month of transcripts takes longer than a command may run, so each `cswap list`, `cswap status` or `cswap tokens` reads for up to three seconds, newest sessions first, and remembers where it stopped. Figures whose span the read has not yet reached carry `≥`, with a note saying how far back the read is complete; later runs finish the job. A transcript that cannot be opened counts as not yet read until it can be. Once complete, a run reads only what Claude Code appended since the last one, and a `cswap list` or `cswap status` within fifteen seconds of the last read reads nothing new.
 
-Everything older than Claude Code's own session cleanup (`cleanupPeriodDays`, which Claude Code 2.1.287 takes as 30 days when it is unset) was never there to read. The same holds after cswap read nothing for longer than that period: Claude Code may have deleted transcripts it never read.
+Everything older than Claude Code's own session cleanup (`cleanupPeriodDays`, which Claude Code 2.1.287 takes as 30 days when it is unset) was never there to read, so a figure whose span began before then (a billing period, or a usage window when that period is under a week) is a lower bound and says so. The same holds after cswap read nothing for longer than that period: Claude Code may have deleted transcripts it never read.
 
 ## Where the history is kept
 
-`cswap tokens` keeps what it reads in a ledger, `history/tokens.json` under the [backup directory](../README.md#data-locations); the transcripts of another `CLAUDE_CONFIG_DIR` get a ledger of their own beside it. It keeps hourly sums per account and model for 400 days, longer than Claude Code keeps the transcripts they come from. A first run builds the ledger from the transcripts alone: the ledger `cswap tokens` of releases 1.6.0 and 1.7.0 keeps in `cache/tokens_ledger.json` is neither read nor written. What each file holds is listed in [architecture.md](architecture.md#state-on-disk).
+The figures and `cswap tokens` are summed from one ledger, `history/tokens.json` under the [backup directory](../README.md#data-locations), so it is there once either has read the transcripts; the transcripts of another `CLAUDE_CONFIG_DIR` get a ledger of their own beside it. It keeps hourly sums per account and model for 400 days, longer than Claude Code keeps the transcripts they come from. A first run builds the ledger from the transcripts alone: the ledger `cswap tokens` of releases 1.6.0 and 1.7.0 keeps in `cache/tokens_ledger.json` is neither read nor written. What each file holds is listed in [architecture.md](architecture.md#state-on-disk).
+
+## Settings
+
+- The figures are off by default; `cswap config set tokens.show true` turns them on. Off, no transcript is read, and the views show no figure or token note; [json-output.md](json-output.md#tokenscan-and-accountsestimated) says which `--json` fields they then leave out. `cswap tokens` reads the transcripts whatever `tokens.show` says, since reading them is what it is for.
+- `cswap config set tokens.billingDay 14` starts the billing period on the 14th for accounts without a usable subscription date: none in the profile, a subscription not begun yet, or a lapsed plan.
 
 ## Not visible here
 
 Usage that never passed through this computer (claude.ai, other machines on the same account), `cswap run` sessions with `run.shareHistory` off (they keep their transcripts in their own config directory), requests whose usage Claude Code writes to no transcript (compaction, title generation and away summaries may be among them), transcripts Claude Code deleted before the first read, and a login changed outside cswap, until `cswap add` records it (requests between Claude Code's own sign-in and the add stay with the previous account).
 
-The numbers behind these rules, and how the transcripts are read, are in the docstring of `src/claude_swap/tokens.py`. The `--json` fields are in [json-output.md](json-output.md).
+The numbers behind these rules, and how the transcripts are read, are in the docstring of `src/claude_swap/tokens.py`; which span each row covers is derived in `src/claude_swap/token_windows.py`. The `--json` fields are in [json-output.md](json-output.md).

@@ -41,14 +41,15 @@ that ran twenty tool calls shows as one row with twenty calls.
 
 One notion of time
 ------------------
-A request's *send time* decides everything: which account paid, which hour it
-is rolled into, and whether ``--hours`` includes it. The transcript only
-stamps a reply with the time it was *written*, which can be many seconds after
-the request left, so the send time is taken from the record that triggered the
-request: the user's prompt or the tool result just before the reply
-(:data:`_MAX_REQUEST_S` says when that guess is not trusted). A ``system``
-record of subtype ``api_error`` announces a retry ``retryInMs`` later; the
-retried request is the one that counts, so its send time moves to then.
+A request's *send time* decides everything: which account paid, which usage
+window it falls in, which hour it is rolled into, and whether ``--hours``
+includes it. The transcript only stamps a reply with the time it was
+*written*, which can be many seconds after the request left, so the send
+time is taken from the record that triggered the request: the user's prompt
+or the tool result just before the reply (:data:`_MAX_REQUEST_S` says when
+that guess is not trusted). A ``system`` record of subtype ``api_error``
+announces a retry ``retryInMs`` later; the retried request is the one that
+counts, so its send time moves to then.
 
 Which account paid
 ------------------
@@ -112,11 +113,12 @@ which in practice is a ``cswap run`` one; for a default-login session after
 a ``/login`` cswap did not see, the owner is still the better guess. An
 owner no stored login matches is credited by time. Where the roster cannot
 name the owner's identity (its account was removed since, or the roster
-holds the live slot alone), the session keeps what the last refresh decided
-for that owner: credited to it, so its requests show as ``?`` once that
-account is removed, or by time. A session whose owner changed since, because
-a record was read or its start moved, is decided again by the next roster
-that names the new owner, and goes by time until then.
+holds the live slot alone, as ``cswap status`` sums with), the session keeps
+what the last refresh decided for that owner: credited to it, so its
+requests show as ``?`` once that account is removed, or by time. A session
+whose owner changed since, because a record was read or its start moved, is
+decided again by the next roster that names the new owner, and goes by time
+until then.
 
 A session starts at its first request that no other session's transcript
 also holds: a resumed or forked session copies earlier records with their
@@ -146,9 +148,9 @@ Measured on one machine during an auto-switch rotation that changed accounts
 every few minutes (reported on issue #612), an account whose fresh usage
 reading showed no open 5-hour window was credited 89 requests from the last
 five hours, so a running session (most of them from the VS Code extension) can
-keep an old login far longer than that band. Where the server's usage readings
-(``cswap list``) and these counts disagree, the server is right about who
-paid. To test it by hand: start a long task, ``cswap switch`` part-way
+keep an old login far longer than that band. ``cswap list`` shows the server's
+figures beside these counts; where they disagree, the server is right about
+who paid. To test it by hand: start a long task, ``cswap switch`` part-way
 through, and watch both accounts' usage (``cswap list``). The account whose
 usage rises in the next minute is the one paying.
 
@@ -285,9 +287,9 @@ CACHE_VERSION = 1
 # slack for a window that reset late.
 RETENTION_S = 8 * 86400
 
-# How long the hourly per-account sums are kept: a year plus a month of
-# slack. Claude Code deletes the transcripts behind them, so a dropped sum
-# cannot be rebuilt.
+# How long the hourly per-account sums are kept: a year of billing periods
+# plus a month of slack. Claude Code deletes the transcripts behind them, so
+# a dropped sum cannot be rebuilt.
 HISTORY_DAYS = 400
 HISTORY_S = HISTORY_DAYS * 86400
 
@@ -342,6 +344,7 @@ _USAGE_FIELDS = (
 _LOG_BACKUPS = 3
 
 _HOUR_S = 3600
+FIVE_HOUR_S = 5 * 3600
 
 # A log line's prefix as logging_config stamps it: local time, no zone.
 _STAMP = r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d,\d+) - \w+ - "
@@ -2403,6 +2406,95 @@ def deadline_for(started: float) -> float:
     started at ``started`` must stop reading by: :data:`SCAN_BUDGET_S` after
     the start, or :data:`MIN_SCAN_S` from now when that has passed."""
     return max(started + SCAN_BUDGET_S, time.monotonic() + MIN_SCAN_S)
+
+
+class Refresh:
+    """A refresh running in its own thread (``start_refresh``). ``failed``
+    turns True when it stopped on an error (:meth:`Ledger.refresh`)."""
+
+    def __init__(self, ledger: Ledger, roster: Roster, deadline: float | None, force: bool):
+        self.ledger = ledger
+        self.deadline = deadline
+        self.failed = False
+        self._cancel = threading.Event()
+        self._thread = threading.Thread(
+            target=self._run,
+            args=(roster, force),
+            name="cswap-tokens",
+            daemon=True,
+        )
+        self._thread.start()
+
+    def _run(self, roster: Roster, force: bool) -> None:
+        ok = self.ledger.refresh(roster, deadline=self.deadline, cancel=self._cancel, force=force)
+        self.failed = not ok
+
+    def wait(self, timeout: float | None) -> bool:
+        """Wait up to ``timeout`` seconds; True once the refresh has finished."""
+        self._thread.join(max(0.0, timeout) if timeout is not None else None)
+        return not self._thread.is_alive()
+
+    def cancel(self) -> None:
+        """Stop the read at its next piece and skip this slice's save."""
+        self._cancel.set()
+
+
+def start_refresh(
+    ledger: Ledger, roster: Roster, deadline: float | None, *, force: bool = False
+) -> Refresh:
+    """Run ``ledger.refresh`` in a daemon thread, so a command can collect
+    usage over the network meanwhile. The ledger holds its paths, so the
+    thread takes none from the environment."""
+    return Refresh(ledger, roster, deadline, force)
+
+
+class Scan:
+    """A ledger loaded in a daemon thread that then starts its
+    :class:`Refresh` (``start_scan``). ``load_s`` is how many seconds the
+    load took, once it is done."""
+
+    def __init__(self, backup_root: Path, config_dir: Path, roster: Roster, started: float):
+        self.load_s: float | None = None
+        self._refresh: Refresh | None = None
+        self._error: BaseException | None = None
+        self._thread = threading.Thread(
+            target=self._load,
+            args=(backup_root, config_dir, roster, started),
+            name="cswap-tokens-load",
+            daemon=True,
+        )
+        self._begun = time.monotonic()
+        self._thread.start()
+
+    def _load(self, backup_root: Path, config_dir: Path, roster: Roster, started: float) -> None:
+        try:
+            ledger = ledger_for(backup_root, config_dir)
+            self.load_s = time.monotonic() - self._begun
+            self._refresh = start_refresh(ledger, roster, deadline_for(started))
+        except BaseException as e:  # noqa: BLE001 - raised again by loaded()
+            self._error = e
+
+    def loaded(self) -> Refresh:
+        """Wait for the load and return the refresh it started, or raise,
+        on the waiting thread, what stopped the load."""
+        self._thread.join()
+        if self._error is not None:
+            raise self._error
+        return self._refresh
+
+
+def start_scan(backup_root: Path, roster: Roster, started: float) -> Scan:
+    """Load the shared ledger of ``backup_root`` in a daemon thread, which
+    then starts its refresh with ``roster`` (:func:`start_refresh`), so a
+    command collects usage over the network while both run.
+
+    The refresh reads until :func:`deadline_for` of ``started``, the
+    command's start, taken once the ledger is loaded: the load counts
+    against the budget, and a refresh that starts after the budget is spent
+    still reads for :data:`MIN_SCAN_S`. The config home is resolved here, on
+    the calling thread, so the thread takes no path from the environment.
+    """
+    return Scan(backup_root, get_claude_config_home(), roster, started)
 
 
 def human(n: int | float) -> str:
