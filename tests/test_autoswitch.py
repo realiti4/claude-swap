@@ -8422,7 +8422,7 @@ class TestWarmthAndAlternation:
         sooner on either side -- is never swapped to, even once the
         dwell chunk has fully elapsed. Must go red if a later author
         drops the landing floor, the only headroom bar that refuses
-        this partner (its 15 is past `SPENT_HEADROOM_PCT`).
+        this partner (its 15 is above `SPENT_HEADROOM_PCT`).
         """
         h = self._harness(temp_home)
         chunk = h.engine.settings.alternation_chunk_seconds

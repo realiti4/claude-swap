@@ -256,8 +256,8 @@ def _about_to_wall(
 
     THE ONE predicate `dynamic`'s proactive-arm trigger classification and
     its ranking pass both read: a second, independently-written copy
-    is exactly the kind of two-call-site drift this file has already paid
-    for once (see ``_dynamic_active_headroom``'s docstring).
+    is exactly the kind of two-call-site drift this file guards against
+    (see ``_dynamic_active_headroom``'s docstring).
     """
     return (active_headroom or 0.0) <= wall
 
@@ -325,8 +325,8 @@ def _classify_dynamic_trigger(
     """`dynamic`'s own trigger classification: the bare `threshold` is not
     read, `_about_to_wall` (``wall``, SPENT_HEADROOM_PCT unless the active
     has its own switch threshold) is the only bar for the proactive arm;
-    that `best` and `consume-first` do not move with it is pinned by
-    `TestWarmthBaseDigest`.
+    a mutant restoring the bare-threshold shape is the digest control
+    (`TestWarmthBaseDigest`).
     """
     if active_headroom <= 0:
         return "at-limit"
@@ -1498,9 +1498,9 @@ def _dynamic_active_headroom(
     is a fleet-wide blackout: a real candidate still open on the model
     axis (this account's own window bites nobody else) must read the
     active as genuinely walled, or the engine calls a fully-blocked active
-    HEALTHY and never leaves it (measured: pinned on a
-    Fable-100% active for a full poll window with a Fable-82% candidate
-    sitting idle).
+    HEALTHY and never leaves it (an active with Fable at 100% stays
+    pinned while a candidate with Fable at 82% has room and sits
+    idle).
     """
     if settings.strategy != "dynamic" or not models or active_headroom is None:
         return active_headroom
