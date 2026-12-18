@@ -341,22 +341,9 @@ class UsageEntry:
         still expires normally. Bounded by ``RECENT_429_WINDOW_S`` past the
         anchor so it clears once the saturated window has aged out.
         """
-        if self.last_429_at is None:
-            return False
-        anchor = self.last_429_at
-        # Use the backoff anchor only while the LIVE backoff is a 429 backoff.
-        # last429At is never cleared, but backoffUntil/lastError are rewritten by
-        # any later failure — so without the lastError guard an unrelated timeout
-        # on a token that 429'd long ago would install a fresh backoffUntil and
-        # spuriously re-arm the post-429 cadence. Success clears lastError and
-        # backoffUntil; only a 429 sets last429At and backoffUntil together.
-        if (
-            self.last_error == "http-429"
-            and self.backoff_until is not None
-            and self.backoff_until > anchor
-        ):
-            anchor = self.backoff_until
-        return now < anchor + RECENT_429_WINDOW_S
+        return _recent_429(
+            self.last_429_at, self.last_error, self.backoff_until, now
+        )
 
     def claimed(self, now: float) -> bool:
         """Whether another collector's bounded fetch lease is still live."""
@@ -1062,6 +1049,7 @@ class UsageStore:
         respect_plans: bool,
         repair_overslept: bool = False,
         struck_ok: Iterable[str] = (),
+        explicit: bool = False,
     ) -> dict[str, str]:
         """Atomically win the right to fetch: re-check eligibility and stamp
         a bounded lease in one locked pass, returning slot → fencing id.
@@ -1091,6 +1079,15 @@ class UsageStore:
         and will save it before it fetches. Every other gate still applies,
         so the attempt is paced like any fetch, and the strike itself is left
         for the outcome to clear.
+
+        ``explicit`` is the user asking for a refresh now (the dashboards'
+        Refresh now): in either mode a stale entry is then enough, whatever
+        its poll plan. Staleness stays the floor, so a user pressing the
+        button over and over still fetches an account at most once per
+        ``SERVE_TTL_S``, the sustained rate ``poll_policy`` budgets for. A
+        token that answered 429 within ``RECENT_429_WINDOW_S`` keeps its plan:
+        that plan is the congestion control the 429 set, not a freshness
+        choice. Every other gate above still applies.
         """
         nums = list(nums)
         if not nums:
@@ -1113,6 +1110,7 @@ class UsageStore:
                         respect_plans,
                         repair_overslept,
                         struck_ok=num in struck_ok,
+                        explicit=explicit,
                     ):
                         continue
                 claim_id = uuid.uuid4().hex
@@ -1381,6 +1379,32 @@ def _num_or_none(value: object) -> float | None:
     return float(value) if isinstance(value, (int, float)) else None
 
 
+def _recent_429(
+    last_429_at: float | None,
+    last_error: object,
+    backoff_until: float | None,
+    now: float,
+) -> bool:
+    """The definition behind :meth:`UsageEntry.recent_429`, on raw fields so
+    :func:`_row_eligible` can apply it to a stored row."""
+    if last_429_at is None:
+        return False
+    anchor = last_429_at
+    # Use the backoff anchor only while the LIVE backoff is a 429 backoff.
+    # last429At is never cleared, but backoffUntil/lastError are rewritten by
+    # any later failure — so without the lastError guard an unrelated timeout
+    # on a token that 429'd long ago would install a fresh backoffUntil and
+    # spuriously re-arm the post-429 cadence. Success clears lastError and
+    # backoffUntil; only a 429 sets last429At and backoffUntil together.
+    if (
+        last_error == "http-429"
+        and backoff_until is not None
+        and backoff_until > anchor
+    ):
+        anchor = backoff_until
+    return now < anchor + RECENT_429_WINDOW_S
+
+
 def _row_eligible(
     row: dict,
     now: float,
@@ -1388,10 +1412,11 @@ def _row_eligible(
     repair_overslept: bool = False,
     *,
     struck_ok: bool = False,
+    explicit: bool = False,
 ) -> bool:
     """Fetch eligibility of a stored row, evaluated under the write lock
-    (see :meth:`UsageStore.reserve` for the two caller modes and
-    ``struck_ok``)."""
+    (see :meth:`UsageStore.reserve` for the two caller modes, ``struck_ok``
+    and ``explicit``)."""
     if not struck_ok and int(row.get("authDeadStrikes") or 0) >= AUTH_DEAD_STRIKES:
         return False
     backoff_until = _num_or_none(row.get("backoffUntil"))
@@ -1408,6 +1433,17 @@ def _row_eligible(
         return False
     fetched_at = _num_or_none(row.get("fetchedAt"))
     stale = fetched_at is None or (now - fetched_at) > SERVE_TTL_S
+    if (
+        explicit
+        and stale
+        and not _recent_429(
+            _num_or_none(row.get("last429At")),
+            row.get("lastError"),
+            backoff_until,
+            now,
+        )
+    ):
+        return True
     next_poll_at = _num_or_none(row.get("nextPollAt"))
     poll_due = next_poll_at is not None and now >= next_poll_at
     overslept = repair_overslept and _plan_oversleeps_interval(

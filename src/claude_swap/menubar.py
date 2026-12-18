@@ -654,14 +654,54 @@ def _adapt_snapshot(snap) -> dict:
     }
 
 
+class RefreshGate:
+    """Admits one display refresh at a time without dropping an explicit one.
+
+    ``SnapshotSource`` keeps pacing state that only one worker may touch, so
+    a refresh asked for while another runs is not started beside it. A
+    routine request is dropped: the running pass already covers it. A Refresh
+    now is remembered instead, and :meth:`finish` hands it to the running
+    worker, which runs it next. However many clicks land meanwhile, that is
+    one more pass.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._running = False
+        self._full_pending = False
+
+    @property
+    def running(self) -> bool:
+        return self._running
+
+    def start(self, full: bool) -> bool:
+        """True when the caller should start a worker now."""
+        with self._lock:
+            if self._running:
+                self._full_pending = self._full_pending or full
+                return False
+            self._running = True
+            return True
+
+    def finish(self) -> bool:
+        """Called by the worker after each pass: True when it should run one
+        more, explicit pass (the gate stays held), False when it is done."""
+        with self._lock:
+            if self._full_pending:
+                self._full_pending = False
+                return True
+            self._running = False
+            return False
+
+
 def _take_worker_snapshot(
     snapshot_source, *, full: bool, has_engine: bool
 ) -> tuple[dict, bool]:
     """Take and adapt one display snapshot; returns ``(snap, store_only)``.
 
     Routine ticks read store-only while the hosted auto-switch engine is
-    running; an explicit Refresh now (``full=True``) still runs a store-governed
-    on-demand pass.
+    running; an explicit Refresh now (``full=True``) still runs the explicit
+    on-demand pass (``SnapshotSource.take``).
     """
     store_only = has_engine and not full
     raw = snapshot_source.take(full=full, store_only=store_only)
@@ -812,7 +852,7 @@ def run(switcher) -> int:
             self.snapshot = dict(EMPTY_SNAPSHOT)
             self._dirty = False
             self._snapshot_at = 0.0
-            self._refreshing = False
+            self._refresh_gate = RefreshGate()
             self._config_path = switcher._get_claude_config_path()
             self._config_mtime = 0.0
             self._config_email: str | None = None  # the account the config last named
@@ -841,37 +881,45 @@ def run(switcher) -> int:
 
         # ---- display refresh plumbing ----------------------------------------
         def refresh_async(self, full=False):
-            if self._refreshing:
-                return  # in-flight guard: one worker at a time (SnapshotSource
-                        # pacing state is only touched by this single worker)
-            self._refreshing = True
-            threading.Thread(target=self._worker, args=(full,), daemon=True).start()
+            # One worker at a time (SnapshotSource pacing state is only
+            # touched by this single worker); a Refresh now that arrives
+            # while one runs is run by that worker next (RefreshGate).
+            if self._refresh_gate.start(full):
+                threading.Thread(target=self._worker, args=(full,), daemon=True).start()
 
         def _worker(self, full):
+            while True:
+                try:
+                    self._refresh_once(full)
+                except Exception:
+                    # The gate must still be released or handed on.
+                    self.switcher._logger.debug("menubar refresh failed", exc_info=True)
+                if not self._refresh_gate.finish():
+                    return
+                full = True
+
+        def _refresh_once(self, full):
             # Lock-free handoff: worker only rebinds plain attributes (atomic in
             # CPython); the main-thread sync tick reads them. While the engine
             # runs it already paces all fetching, so routine display ticks read
-            # store-only; an explicit Refresh now (full=True) still runs a
-            # store-governed pass.
+            # store-only; an explicit Refresh now (full=True) still runs the
+            # explicit on-demand pass.
             try:
-                try:
-                    snap, store_only = _take_worker_snapshot(
-                        self._snapshot_source,
-                        full=full,
-                        has_engine=self._engine is not None,
-                    )
-                except Exception:
-                    # Keep the last good snapshot rather than blanking the menu.
-                    self.switcher._logger.debug("menubar snapshot failed", exc_info=True)
-                    return
-                self._log_usage(snap)
-                self.snapshot = snap
-                self._snapshot_at = time.time()
-                self._dirty = True  # picked up by on_sync_tick on the main thread
-                if store_only:
-                    self._snapshot_source.refresh_plans()
-            finally:
-                self._refreshing = False
+                snap, store_only = _take_worker_snapshot(
+                    self._snapshot_source,
+                    full=full,
+                    has_engine=self._engine is not None,
+                )
+            except Exception:
+                # Keep the last good snapshot rather than blanking the menu.
+                self.switcher._logger.debug("menubar snapshot failed", exc_info=True)
+                return
+            self._log_usage(snap)
+            self.snapshot = snap
+            self._snapshot_at = time.time()
+            self._dirty = True  # picked up by on_sync_tick on the main thread
+            if store_only:
+                self._snapshot_source.refresh_plans()
 
         def _log_usage(self, snap):
             """Log each account's session/weekly limits when they change.
@@ -940,7 +988,7 @@ def run(switcher) -> int:
             # with the last name seen, not with the active account: the two
             # can differ for as long as another host's relabel stands, and
             # every rewrite of the file would start a refresh.
-            if self._refreshing:
+            if self._refresh_gate.running:
                 return  # a worker is already in-flight; it refreshes the marker
             try:
                 mtime = self._config_path.stat().st_mtime
