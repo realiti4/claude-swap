@@ -2881,8 +2881,8 @@ class TestUnswitchableRowsAreListed:
 
     def test_a_spend_only_account_shows_its_spend_not_usage_unknown(self):
         """An extra-usage (pay-as-you-go) account has no 5h/7d window, so the
-        binding-window helper answers None and the row read "usage unknown"
-        while the watch screen showed `$$ 51%  $10.29 / $20.00` for the same
+        binding-window helper answers None, and a row left at "usage unknown"
+        would contradict the watch screen's `$$ 51%  $10.29 / $20.00` for the same
         account from the same `last_good`. One account cannot read two ways.
 
         `relevant_windows` excludes `spend` deliberately — it is a separate

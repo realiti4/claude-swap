@@ -604,9 +604,9 @@ class TestALaterLoginDoesNotWaitForTheSlotToDie:
 
     def test_CONTROL_an_older_but_UNEXPIRED_credential_is_still_refused(
             self, switcher):
-        """THE CONTROL THAT ACTUALLY TESTS THE COMPARISON. The first draft
-        used `EXPIRED` here, which the spent guard already refuses -- so it
-        passed a build with the recency check deleted. Both sides must be
+        """THE CONTROL THAT ACTUALLY TESTS THE COMPARISON. With `EXPIRED`
+        here the spent guard already refuses, so the case would
+        pass a build with the recency check deleted. Both sides must be
         live-dated for the comparison to be the only thing deciding."""
         older = _dated("rt-older-live", _NOW_MS + 10 * _DAY_MS)
         newer = _dated("rt-newer-live", _NOW_MS + 40 * _DAY_MS)

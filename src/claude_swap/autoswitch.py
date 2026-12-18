@@ -3390,7 +3390,7 @@ class AutoSwitchEngine:
             and best_candidate_headroom <= SPENT_HEADROOM_PCT
         )
 
-        # `dynamic` keeps its own landing rule and keys (adr/0009); every other
+        # `dynamic` keeps its own landing rule and keys; every other
         # strategy takes upstream's.
         dynamic_landing = settings.strategy == "dynamic"
 
@@ -3486,7 +3486,7 @@ class AutoSwitchEngine:
             # A forced (proactive) move first prefers targets with the
             # hysteresis margin of room (#504): one a few points under its line
             # would need leaving again within the cooldown it is about to
-            # start. `dynamic` keeps its own bar and keys (adr/0009), so for it
+            # start. `dynamic` keeps its own bar and keys, so for it
             # this is False on every candidate and orders nothing.
             tight = (
                 not dynamic_landing
@@ -4060,9 +4060,9 @@ class AutoSwitchEngine:
         # account it authenticates as cannot be moved from out here: escaping
         # a limit helps the NEXT session and leaves that one as blocked as it
         # was. `_freshen_target` asks about live sessions on the slot being
-        # switched TO; nobody asked about the one being LEFT, which is the
-        # session that is actually stuck. The switch is still right; the
-        # silence was not.
+        # switched TO; this asks about the one being LEFT, which is the
+        # session that is actually stuck. The switch is still right, and
+        # the warning names what it cannot reach.
         departing = result.get("from") or {}
         dep_num, dep_email = departing.get("number"), departing.get("email")
         if dep_num and dep_email:
