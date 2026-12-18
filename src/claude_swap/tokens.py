@@ -317,6 +317,53 @@ class Prompt:
         return len(self.accounts) > 1
 
 
+def read_switch_log(
+    log_path: Path,
+) -> tuple[list[tuple[float, str, str]], list[float]]:
+    """Every account switch and slot renumbering in claude-swap.log.
+
+    Returns ``(switches, renumbers)``: ``(ts, from slot, to slot)`` per
+    switch and the time of each ``move``/``swap``/``remove``, both oldest
+    first.
+
+    ``switcher.py`` logs these lines, and ``logging_config`` stamps them
+    with logging's default ``%(asctime)s``: local time, no zone. They are
+    parsed as local time to match.
+
+    The log rotates at 1 MB into ``claude-swap.log.1`` .. ``.3`` (``.3``
+    oldest). Those are read oldest first, so switches older than the
+    current file still credit requests from that time correctly.
+    """
+    log_files = [
+        log_path.with_name(f"{log_path.name}.{n}")
+        for n in range(_LOG_BACKUPS, 0, -1)
+    ] + [log_path]
+
+    switches: list[tuple[float, str, str]] = []
+    renumbers: list[float] = []
+    for log_file in log_files:
+        try:
+            with open(log_file, encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    renumber = _RENUMBER_LINE.match(line)
+                    if renumber:
+                        when = datetime.strptime(renumber.group(1), "%Y-%m-%d %H:%M:%S")
+                        renumbers.append(when.timestamp() + int(renumber.group(2)) / 1000)
+                        continue
+                    match = _SWITCH_LINE.match(line)
+                    if not match:
+                        continue
+                    when = datetime.strptime(match.group(1), "%Y-%m-%d %H:%M:%S")
+                    switch_ts = when.timestamp() + int(match.group(2)) / 1000
+                    switches.append((switch_ts, match.group(3), match.group(4)))
+        except OSError:
+            continue  # no such backup (or no log yet): nothing to add
+    # Normally already in order. Sorting guards against a clock change.
+    switches.sort()
+    renumbers.sort()
+    return switches, renumbers
+
+
 def _parse_iso_timestamp(value) -> float | None:
     """Turn a transcript timestamp ("2026-11-24T14:15:02.123Z") into Unix time."""
     if not isinstance(value, str):
@@ -836,45 +883,9 @@ class Ledger:
         return entries[i - 1][1] if i else None
 
     def _load_switches(self) -> None:
-        """Re-read every account switch from claude-swap.log and its backups.
-
-        ``switcher.py`` logs these lines, and ``logging_config`` stamps them
-        with logging's default ``%(asctime)s``: local time, no zone. They are
-        parsed as local time to match.
-
-        The log rotates at 1 MB into ``claude-swap.log.1`` .. ``.3`` (``.3``
-        oldest). Those are read oldest first, so switches older than the
-        current file still credit requests from that time correctly.
-        """
-        log_files = [
-            self.log_path.with_name(f"{self.log_path.name}.{n}")
-            for n in range(_LOG_BACKUPS, 0, -1)
-        ] + [self.log_path]
-
-        switches: list[tuple[float, str, str]] = []
-        renumbers: list[float] = []
-        for log_file in log_files:
-            try:
-                with open(log_file, encoding="utf-8", errors="replace") as fh:
-                    for line in fh:
-                        renumber = _RENUMBER_LINE.match(line)
-                        if renumber:
-                            when = datetime.strptime(renumber.group(1), "%Y-%m-%d %H:%M:%S")
-                            renumbers.append(when.timestamp() + int(renumber.group(2)) / 1000)
-                            continue
-                        match = _SWITCH_LINE.match(line)
-                        if not match:
-                            continue
-                        when = datetime.strptime(match.group(1), "%Y-%m-%d %H:%M:%S")
-                        switch_ts = when.timestamp() + int(match.group(2)) / 1000
-                        switches.append((switch_ts, match.group(3), match.group(4)))
-            except OSError:
-                continue  # no such backup (or no log yet): nothing to add
-        # Normally already in order. Sorting guards against a clock change.
-        switches.sort()
-        renumbers.sort()
-        self._switches = switches
-        self._renumbers = renumbers
+        """Re-read every account switch from claude-swap.log and its backups
+        (see :func:`read_switch_log`)."""
+        self._switches, self._renumbers = read_switch_log(self.log_path)
 
     # -- queries ----------------------------------------------------------
 

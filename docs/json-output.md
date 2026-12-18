@@ -26,6 +26,7 @@ These apply to `list` rows and the managed active row from `status --json`. All 
 |---|---|---|
 | `usageFetchedAt`, `usageAgeSeconds` | the row has decision-trusted usage | How old the measurement is. |
 | `lastGoodUsage`, `lastGoodFetchedAt`, `lastGoodAgeSeconds` | `usage` is null but a last-known measurement exists: data too old to drive a decision (`usageStatus` stays `unavailable`), or a row in a non-`ok` state such as `token_expired` | Preserves the human display without making the account actionable. |
+| `usageLiveAt`, `usageLiveAgeSeconds` (`lastGoodLiveAt`, `lastGoodLiveAgeSeconds` beside `lastGoodUsage`) | `fiveHour` and `sevenDay` are the figures Claude Code last gave its status line (`cswap statusline`), newer than the fetch | When those figures were taken. `usageFetchedAt` still dates the fetch, and the per-model windows and `spend` are still the fetch's. A weekly window's pace fields are worked out at `usageLiveAt`. |
 | `usageError` | `usage` is null and nothing else explains it (`usageStatus` is `unavailable`) | The last fetch failure by kind (e.g. `http-429`, `timeout`). |
 | `usageRetryAt` | the cache is backing off from that failure | The time of the next attempt. |
 | `disabled` | the account is held out of rotation with `cswap disable` | `true`; absent otherwise. |

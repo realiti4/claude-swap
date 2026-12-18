@@ -51,6 +51,23 @@ When the usage API reports no `five_hour` window for an account (verified Ultra 
 
 Usage polling is adaptive — a couple of accounts per check, busy alternates watched more closely, and exhausted ones checked about every ten minutes (or slower after 429s) — so API traffic stays flat no matter how many accounts you manage.
 
+### Usage from Claude Code's status line
+
+Claude Code tells its status line command the active account's 5h and 7d usage after each reply. Put `cswap statusline --` in front of that command in `~/.claude/settings.json`, and cswap keeps those figures as the account's live reading:
+
+```json
+{ "statusLine": { "type": "command", "command": "cswap statusline -- ~/.claude/statusline.sh" } }
+```
+
+Your command gets the same input, and its output and exit code are passed through. With no command after `--`, nothing is shown. A command written as a shell string goes in `sh -c '...'`.
+
+The figures cost no request. While a live reading is newer than the last fetch, every surface shows its 5h and 7d windows in place of the fetched ones; per-model windows and spend still come from the fetch.
+
+- **Which account.** The status line's input names no account. A reading from a `cswap run` session goes to that session's account while its profile is still signed in as it. A reading from your normal login goes to the live login, unless cswap switched accounts less than a minute before that reply's request was sent, or later. A session with any other `CLAUDE_CONFIG_DIR` is not used.
+- **When it was taken.** The time of the latest reply in the session's transcript. A session that has had no reply since it was opened or resumed shows old figures, and they are dated by that old reply, so a newer fetch wins.
+- **What is refused.** A reading whose 7d reset is more than an hour from the stored one (another account's week), whose 5h or 7d figure is more than one point below the newest stored figure for the same window, or that is older than the stored reading. The hour allows for the status line rounding resets to the hour while the usage endpoint does not.
+- **What it does not change.** Polling cadence and trust: a live reading never delays or skips a fetch, and the reading as a whole stays decision-trusted only as long as the fetch would be.
+
 ## When something fails
 
 It fails safe: if a usage check errors it keeps trusting the last-known numbers, for a bounded time, while retries back off, and an expired token on an idle machine makes it hold rather than fail over (Claude Code refreshes the token on your next message).

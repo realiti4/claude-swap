@@ -41,6 +41,7 @@ from claude_swap.poll_policy import (
     EDGE_BACKOFF_S,
     EXHAUSTED_INTERVAL_S,
     JITTER_FRAC,
+    MOVEMENT_DELTA_PCT,
     RECENT_429_WINDOW_S,
     RESET_SLACK_S,
     SERVE_TTL_S,
@@ -234,6 +235,39 @@ AUTH_DEAD_STRIKES = 1
 # a credential with no refresh token cannot be healed by any retry.
 PERMANENT_AUTH_ERRORS = frozenset({"invalid_grant", "no_refresh_token"})
 
+# A reading Claude Code handed its status line (``cswap statusline``, see
+# ``statusline.py``) is kept per row as ``live``: ``{"usage": {five_hour,
+# seven_day}, "observedAt": epoch}``, where ``observedAt`` is when the reply
+# that carried the figures was written. It sits next to ``lastGood`` and
+# never replaces it: ``fetchedAt``, the poll plan and every other fetch field
+# are left alone, so polling runs exactly as it would without it. While it is
+# newer than ``fetchedAt``, ``entries()`` serves its two windows in place of
+# the fetched ones (see :func:`_live_overlay`). The per-model and spend
+# windows only the usage endpoint reports keep coming from the fetch.
+#
+# The status-line JSON names no account, so :meth:`UsageStore.record_live`
+# takes a reading only when it agrees with the slot's stored one: the same
+# weekly window, and no figure below what that window already showed.
+# Usage only rises within a window (see RATE_LIMIT_TRUST_MAX_AGE_S), so a
+# lower figure is another account's or an older reply's.
+LIVE_WINDOWS = ("five_hour", "seven_day")
+# How far the status line's 7d reset may be from the stored one and still be
+# the same window. The usage endpoint reports resets to the microsecond
+# (``09:10:00.960992``, ``05:59:59.941560`` in claude-swap 0.30.0 output),
+# while the status-line example in #575 (Claude Code 2.1.322) gives whole
+# epoch seconds that both fall on the hour. Until one account is read both
+# ways at once, the match allows one hour. The next weekly window is seven
+# days away, so this cannot take the following week's reading for this one.
+LIVE_RESET_MATCH_S = 3600.0
+# How far a live figure may fall below the stored one before it reads as
+# lower. The status line gives whole percentages in the #575 example, the
+# usage endpoint does not.
+LIVE_PCT_SLACK = MOVEMENT_DELTA_PCT
+# A status line refreshes many times per reply. A reading equal to the stored
+# live one is written again only when the stored one is this old, so the age
+# shown stays close without a write per refresh.
+LIVE_REWRITE_S = 60.0
+
 # (email, organizationUuid) — the identity a slot number currently maps to.
 Identity = tuple[str, str]
 
@@ -315,6 +349,19 @@ class UsageEntry:
     # import-usage``) keeps every collector off this slot. Appended for the
     # same positional compatibility as ``claim_until``.
     held_until: float | None = None
+    # When the status-line reading served in ``last_good``'s 5h/7d windows
+    # was taken (``UsageStore.record_live``); None when ``last_good`` is the
+    # fetched reading as it is. ``fetched_usage`` is that fetched reading,
+    # set only alongside ``live_at``: the poll planner compares fetch with
+    # fetch, so a status line never changes the cadence. Appended for the
+    # same positional compatibility as ``claim_until``.
+    live_at: float | None = None
+    fetched_usage: dict | None = None
+
+    @property
+    def measured_usage(self) -> dict | None:
+        """The last fetched reading, without any status-line windows."""
+        return self.fetched_usage if self.live_at is not None else self.last_good
 
     def fresh(self, now: float, ttl: float = SERVE_TTL_S) -> bool:
         return self.fetched_at is not None and (now - self.fetched_at) <= ttl
@@ -507,6 +554,72 @@ def _earliest_reset(last_good: dict | None, models: tuple[str, ...] = ()) -> flo
         if (ts := parse_reset_ts(resets_at)) is not None
     ]
     return min(resets) if resets else None
+
+
+def _live_overlay(
+    fetched: dict | None, live: object, fetched_at: float | None
+) -> tuple[dict | None, float | None]:
+    """The reading to serve for a row, and when its live windows were taken.
+
+    A stored status-line reading (``row["live"]``, see
+    :meth:`UsageStore.record_live`) newer than ``fetchedAt`` replaces the
+    fetched 5h/7d windows in a copy of ``fetched``; everything else (scoped
+    windows, spend, source) stays the fetch's. Each replaced window carries
+    ``observed_at`` so pace runs on the time its figure was taken
+    (:func:`claude_swap.pace.compute_pace`). Read model only: the row on disk
+    is never rewritten from this. Returns ``(fetched, None)`` when nothing
+    applies.
+    """
+    if not isinstance(fetched, dict) or not isinstance(live, dict) or fetched_at is None:
+        return fetched, None
+    observed_at = _num_or_none(live.get("observedAt"))
+    usage = live.get("usage")
+    if observed_at is None or observed_at <= fetched_at or not isinstance(usage, dict):
+        return fetched, None
+    served = dict(fetched)
+    applied = False
+    for key in LIVE_WINDOWS:
+        window = usage.get(key)
+        if isinstance(window, dict) and isinstance(window.get("pct"), (int, float)):
+            served[key] = {**window, "observed_at": observed_at}
+            applied = True
+    return (served, observed_at) if applied else (fetched, None)
+
+
+def _same_window(a: object, b: object) -> bool:
+    """Same figure and reset, or both windows absent."""
+    if not isinstance(a, dict) or not isinstance(b, dict):
+        return a is None and b is None
+    return a.get("pct") == b.get("pct") and a.get("resets_at") == b.get("resets_at")
+
+
+def _live_window_conflict(
+    stored: object, live: dict, *, same_reset_required: bool
+) -> str | None:
+    """Why ``live`` cannot be the same account's reading as ``stored``.
+
+    Both are 5h/7d window dicts as :func:`oauth.build_usage_result` builds
+    them. ``same_reset_required`` (the 7d window) asks for the same window;
+    without it (5h) a different reset is a new window and anything goes.
+    Within one window a lower figure is refused.
+    """
+    if not isinstance(stored, dict):
+        return "no-window" if same_reset_required else None
+    stored_reset = parse_reset_ts(stored.get("resets_at"))
+    live_reset = parse_reset_ts(live.get("resets_at"))
+    if stored_reset is None or live_reset is None:
+        return "no-reset" if same_reset_required else None
+    if abs(stored_reset - live_reset) > LIVE_RESET_MATCH_S:
+        return "other-window" if same_reset_required else None
+    stored_pct = stored.get("pct")
+    live_pct = live.get("pct")
+    if (
+        isinstance(stored_pct, (int, float))
+        and isinstance(live_pct, (int, float))
+        and live_pct < stored_pct - LIVE_PCT_SLACK
+    ):
+        return "lower"
+    return None
 
 
 def _rate_limited_trust_ok(
@@ -954,6 +1067,8 @@ class UsageStore:
             if not isinstance(fetched_at, (int, float)):
                 fetched_at = None
             last_good = row.get("lastGood")
+            fetched_usage = last_good if isinstance(last_good, dict) else None
+            last_good, live_at = _live_overlay(fetched_usage, row.get("live"), fetched_at)
             age_s = (now - fetched_at) if fetched_at is not None else None
             consecutive_failures = int(row.get("consecutiveFailures") or 0)
             next_poll_at = _num_or_none(row.get("nextPollAt"))
@@ -1012,6 +1127,8 @@ class UsageStore:
                 trust_extended=trust_extended,
                 claim_until=claim_until,
                 held_until=held_until,
+                live_at=live_at,
+                fetched_usage=fetched_usage if live_at is not None else None,
             )
         return out
 
@@ -1297,6 +1414,101 @@ class UsageStore:
 
         self._mutate(identities, readings.keys(), apply)
         return adopted
+
+    def record_live(
+        self,
+        num: str,
+        identity: Identity,
+        usage: dict,
+        observed_at: float,
+    ) -> str:
+        """Keep a status-line reading for ``num`` next to its fetched one.
+
+        ``usage`` holds ``five_hour``/``seven_day`` windows in the shape
+        :func:`oauth.build_usage_result` builds; ``observed_at`` is when the
+        reply that carried them was written. Kept as ``row["live"]`` only when
+        it is newer than both the fetched reading and the live one already
+        stored, and when it agrees with them (see the comment above
+        ``LIVE_WINDOWS``): the 7d reset matches the stored 7d window, which
+        must not have ended, and neither figure is lower than the newest one
+        stored for the same window. Fetch state is never touched. A row with
+        no fetched reading takes nothing: there is no window to check
+        against yet. Returns ``"recorded"``, or the reason nothing was kept.
+        """
+        live_usage = {
+            key: usage[key] for key in LIVE_WINDOWS if isinstance(usage.get(key), dict)
+        }
+        if "seven_day" not in live_usage:
+            return "no-window"
+        now = self.clock()
+
+        def apply(row: dict) -> str:
+            fetched = row.get("lastGood")
+            fetched_at = _num_or_none(row.get("fetchedAt"))
+            if not isinstance(fetched, dict) or fetched_at is None:
+                return "no-reading"
+            if observed_at <= fetched_at:
+                return "older"
+            current = row.get("live")
+            current_at = None
+            if isinstance(current, dict):
+                current_at = _num_or_none(current.get("observedAt"))
+            if current_at is not None and observed_at <= current_at:
+                return "older"
+            stored_reset = parse_reset_ts((fetched.get("seven_day") or {}).get("resets_at"))
+            if stored_reset is not None and stored_reset <= now:
+                return "window-ended"
+            # The newest stored figure per window: the live one when it is
+            # newer than the fetch, else the fetch's.
+            newest, _ = _live_overlay(fetched, current, fetched_at)
+            assert newest is not None
+            for key in LIVE_WINDOWS:
+                window = live_usage.get(key)
+                if window is None:
+                    continue
+                reason = _live_window_conflict(
+                    newest.get(key), window, same_reset_required=key == "seven_day"
+                )
+                if reason is not None:
+                    return reason
+            row["live"] = {"usage": live_usage, "observedAt": observed_at}
+            return "recorded"
+
+        with self._lock():
+            rows = self._read_rows()
+            row = rows.get(num)
+            if not self._matches(row, identity) or not isinstance(row, dict):
+                return "no-reading"
+            outcome = apply(row)
+            if outcome == "recorded":
+                self._write_rows(rows)
+        return outcome
+
+    def live_unchanged(self, usage: dict, observed_at: float) -> bool:
+        """Whether ``usage`` is already some row's live reading.
+
+        Lock-free and account-blind, for the status line's every refresh:
+        equal figures and resets, stored at or after ``observed_at`` or less
+        than ``LIVE_REWRITE_S`` before it. Should another account's reading
+        match, the skip costs one refresh: the next one past
+        ``LIVE_REWRITE_S`` gets through. A False is only a cue to try
+        :meth:`record_live`, which decides under the lock.
+        """
+        for row in self._read_rows().values():
+            current = row.get("live") if isinstance(row, dict) else None
+            if not isinstance(current, dict):
+                continue
+            current_at = _num_or_none(current.get("observedAt"))
+            stored = current.get("usage")
+            if current_at is None or not isinstance(stored, dict):
+                continue
+            if observed_at - current_at >= LIVE_REWRITE_S:
+                continue
+            if all(
+                _same_window(stored.get(key), usage.get(key)) for key in LIVE_WINDOWS
+            ):
+                return True
+        return False
 
     def set_poll_plan(
         self,
