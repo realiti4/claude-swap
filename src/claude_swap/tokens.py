@@ -2,13 +2,14 @@
 
 Claude Code writes every conversation to a JSON Lines transcript under
 ``<config home>/projects/<project>/<session id>.jsonl``. Subagent
-conversations go to ``<session id>/subagents/*.jsonl`` next to it. Each
-assistant record carries the API ``usage`` block for the request that
-produced it. This module reads those files incrementally and keeps a
-ledger of what each request cost and who paid for it, for
-:data:`RETENTION_S` after it was sent. The layout and field names described
-here are as read from Claude Code 2.1.287 transcripts, and the
-``session-owner`` records as 2.1.331 and 2.1.332 write them.
+conversations go to files below ``<session id>/`` next to it:
+``subagents/<name>.jsonl`` and ``subagents/workflows/<run>/<name>.jsonl``.
+Each assistant record carries the API ``usage`` block for the request that
+produced it. This module reads those files incrementally and keeps a ledger of
+what each request cost and who paid for it, for :data:`RETENTION_S` after it
+was sent. The layout and field names described here are as read from Claude
+Code 2.1.287 transcripts, and the ``session-owner`` records as 2.1.331 and
+2.1.332 write them.
 
 Privacy
 -------
@@ -1278,11 +1279,11 @@ class Ledger:
                     except OSError:
                         continue
                     path = Path(entry.path)
-                    is_subagent = path.parent.name == "subagents"
+                    is_subagent = depth >= 2
                     if st.st_mtime < since:
                         continue
                     key = _file_key(path)
-                    file_session = path.parent.parent.name if is_subagent else path.stem
+                    file_session = session if is_subagent else path.stem
                     walked.append((path, key, ino, st.st_size, st.st_mtime, file_session, is_subagent))
         except OSError:
             pass

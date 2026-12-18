@@ -301,6 +301,21 @@ def test_subagent_requests_join_the_parent_prompt(env):
     assert prompts[0].calls == 2
 
 
+def test_workflow_agent_files_join_the_parent_prompt(env):
+    # Workflow runs write deeper: <session>/subagents/workflows/<run>/<agent>.jsonl.
+    # Any file below the session's directory is one of its subagents.
+    backup, config, project = env
+    now = time.time()
+    _write(project / "sess1.jsonl", [_user(now - 100), _reply(now - 99, "m1")])
+    run = project / "sess1" / "subagents" / "workflows" / "wf_1"
+    run.mkdir(parents=True)
+    _write(run / "agent-a.jsonl", [
+        _user(now - 98, "do a thing", isSidechain=True), _reply(now - 97, "s1"),
+    ])
+    [prompt] = _ledger(backup, config).prompts()
+    assert prompt.key == "sess1:1" and prompt.calls == 2
+
+
 def test_incremental_read_and_partial_line(env):
     backup, config, project = env
     now = time.time()
