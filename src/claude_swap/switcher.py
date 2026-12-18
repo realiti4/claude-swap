@@ -4731,7 +4731,7 @@ class ClaudeAccountSwitcher:
         self._refuse_session_shell()
         self._setup_directories()
         self._init_sequence_file()
-        self._migrate_org_fields()
+        self._get_sequence_data_migrated()
 
         if alias is not None:
             try:
@@ -5041,7 +5041,7 @@ class ClaudeAccountSwitcher:
 
         self._setup_directories()
         self._init_sequence_file()
-        self._migrate_org_fields()
+        self._get_sequence_data_migrated()
 
         # Synthesize a placeholder email when one isn't provided. These tokens
         # have no real email metadata, so requiring users to invent one is
@@ -5286,7 +5286,7 @@ class ClaudeAccountSwitcher:
         self._refuse_session_shell()
         self._setup_directories()
         self._init_sequence_file()
-        self._migrate_org_fields()
+        self._get_sequence_data_migrated()
 
         if alias is not None:
             try:

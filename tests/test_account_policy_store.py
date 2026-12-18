@@ -12,13 +12,15 @@ there is a P0 stop.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import threading
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
 
-from claude_swap.exceptions import AccountNotFoundError, ConfigError
+from claude_swap.exceptions import AccountNotFoundError, ConfigError, LockError
 from claude_swap.locking import FileLock, held_by_current_thread
 from claude_swap.models import AccountPolicy, Platform
 from claude_swap.switcher import ClaudeAccountSwitcher
@@ -810,3 +812,71 @@ class TestPolicyWritesHoldTheAccountLock(PolicyStoreBase):
         record = self._record(s, "2")
         assert record["priority"] == 3
         assert "organizationUuid" in record
+
+    @staticmethod
+    @contextlib.contextmanager
+    def _lock_held_elsewhere(
+        monkeypatch: pytest.MonkeyPatch, s: ClaudeAccountSwitcher
+    ) -> Iterator[None]:
+        """Another thread holds the account lock, as `cswap auto` does through
+        a token refresh, and every FileLock gives up after 0.2 s instead of 10."""
+        init = FileLock.__init__
+        monkeypatch.setattr(
+            FileLock, "__init__",
+            lambda lock, path, timeout=10.0: init(lock, path, timeout=0.2),
+        )
+        taken, done = threading.Event(), threading.Event()
+
+        def hold() -> None:
+            with FileLock(s.lock_file):
+                taken.set()
+                done.wait(timeout=10)
+
+        holder = threading.Thread(target=hold)
+        holder.start()
+        try:
+            assert taken.wait(timeout=10)
+            yield
+        finally:
+            done.set()
+            holder.join(timeout=10)
+
+    _ADDS = pytest.mark.parametrize(
+        "add",
+        [
+            lambda s, home: s.add_account_from_token(
+                "token-new", "new@example.test", slot=4
+            ),
+            lambda s, home: (
+                TestPolicySurvivesSlotReadd._make_live(home, "new@example.test", 4),
+                s.add_account(slot=4),
+            ),
+        ],
+        ids=["add-token", "add"],
+    )
+
+    @_ADDS
+    def test_an_add_with_nothing_to_migrate_does_not_wait_for_the_lock(
+        self, temp_home: Path, monkeypatch: pytest.MonkeyPatch, add
+    ):
+        """`cswap add` and `add-token` run the org-field migration first. On a
+        roster that has nothing to migrate it writes nothing, so it must not
+        wait out a lock held through a token refresh, or fail behind one."""
+        s = self._fleet(temp_home)
+        with self._lock_held_elsewhere(monkeypatch, s):
+            add(s, temp_home)
+        assert self._record(s, "4")["email"] == "new@example.test"
+
+    @_ADDS
+    def test_an_add_on_a_pre_org_roster_still_migrates_under_the_lock(
+        self, temp_home: Path, monkeypatch: pytest.MonkeyPatch, add
+    ):
+        """The other half: a migration that writes still waits for the lock."""
+        s = self._fleet(temp_home)
+        data = s._get_sequence_data() or {}
+        for record in data["accounts"].values():
+            record.pop("organizationUuid")
+        s._write_json(s.sequence_file, data)
+        with self._lock_held_elsewhere(monkeypatch, s), pytest.raises(LockError):
+            add(s, temp_home)
+        assert "organizationUuid" not in self._record(s, "1")
