@@ -1057,3 +1057,188 @@ class TestTokenFields:
         assert never == {"scannedAt": None, "complete": False, "pendingUntil": None, "historyFrom": None}
         assert json_output.token_scan_to_json(None, skipped=True) == {**never, "skipped": True}
         assert json_output.token_scan_to_json(None, failed=True) == {**never, "failed": True}
+
+
+class TestTokenGraphJson:
+    """The ``cswap tokens --graph --json`` document (token_graph_to_json)."""
+
+    @staticmethod
+    def at(*args) -> float:
+        return datetime(*args, tzinfo=timezone.utc).timestamp()
+
+    def _window(self, start, end, sent=300, *, complete=True, approximate=False, current=False):
+        from claude_swap.token_series import Window
+
+        return Window(start, end, sent, 7, 200, 50, complete, approximate, current)
+
+    def _coverage(self, **kw):
+        from claude_swap.tokens import Coverage
+
+        fields = dict(scanned_at=self.at(2026, 12, 20, 8, 40), pending_until=None, pending_bytes=0,
+                      history_from=self.at(2026, 11, 9, 6), ingest_from=self.at(2026, 12, 12, 8),
+                      models_from=self.at(2026, 11, 11, 13))
+        fields.update(kw)
+        return Coverage(**fields)
+
+    def _account(self, **kw):
+        from claude_swap.token_series import AccountSeries, GraphAccount, Series
+
+        at = self.at
+        billing = Series("billing", (
+            self._window(at(2026, 11, 10, 6), at(2026, 12, 10, 6), complete=False),
+            self._window(at(2026, 12, 10, 6), at(2027, 1, 10, 6), current=True),
+        ))
+        reading = dict(pct=73.0, resets_at="2026-12-22T14:00:00.512000Z", fetched_at=at(2026, 12, 20, 8, 30))
+        seven_day = Series("7d", (
+            self._window(at(2026, 12, 8, 14), at(2026, 12, 15, 14)),
+            self._window(at(2026, 12, 15, 14), at(2026, 12, 22, 14), current=True),
+        ), **reading)
+        fable = Series("Fable", (self._window(at(2026, 12, 15, 14), at(2026, 12, 22, 14), current=True),),
+                       **{**reading, "pct": 99.0})
+        five_hour = Series("5h", (
+            self._window(at(2026, 12, 19, 21, 10), at(2026, 12, 20, 2, 10), approximate=True),
+            self._window(at(2026, 12, 20, 6, 20), at(2026, 12, 20, 11, 20), current=True),
+        ), 61.0, "2026-12-20T11:20:00.310000Z", at(2026, 12, 20, 8, 30), True)
+        series = dict(billing=billing, anchor="subscription", seven_day=seven_day, scoped=(fable,),
+                      five_hour=five_hour)
+        series.update(kw)
+        return GraphAccount(8, "team@example.com", "dev", "Acme", {"plan": {}}, AccountSeries(**series))
+
+    def _graph(self, *accounts, coverage=None, failed=False):
+        from claude_swap.token_series import TokenGraph
+
+        return TokenGraph(tuple(accounts), coverage, self.at(2026, 12, 20, 8, 40), failed=failed)
+
+    def _fields(self, start, end, *, cache=True, complete=True, approximate=False, current=False):
+        return {"start": start, "end": end, "sent": 300, "received": 7,
+                "cacheRead": 200 if cache else None, "cacheWrite": 50 if cache else None,
+                "complete": complete, "approximate": approximate, "current": current}
+
+    def test_every_window_of_each_row_with_the_reading_it_was_placed_by(self):
+        doc = json_output.token_graph_to_json(self._graph(self._account(), coverage=self._coverage()))
+        reading = {"pct": 73.0, "usageFetchedAt": "2026-12-20T08:30:00Z",
+                   "resetsAt": "2026-12-22T14:00:00.512000Z"}
+        assert doc == {
+            "schemaVersion": 1,
+            "accountsEstimated": True,
+            "graph": {"accounts": [{
+                "number": 8,
+                "email": "team@example.com",
+                "alias": "dev",
+                "billing": {"anchor": "subscription", "windows": [
+                    # It starts before modelsFrom, which the cache counts need.
+                    self._fields("2026-11-10T06:00:00Z", "2026-12-10T06:00:00Z", cache=False, complete=False),
+                    self._fields("2026-12-10T06:00:00Z", "2027-01-10T06:00:00Z", current=True),
+                ]},
+                "sevenDay": {**reading, "windows": [
+                    self._fields("2026-12-08T14:00:00Z", "2026-12-15T14:00:00Z"),
+                    self._fields("2026-12-15T14:00:00Z", "2026-12-22T14:00:00Z", current=True),
+                ]},
+                "scoped": [{"name": "Fable", **reading, "pct": 99.0, "windows": [
+                    self._fields("2026-12-15T14:00:00Z", "2026-12-22T14:00:00Z", current=True),
+                ]}],
+                "fiveHour": {"pct": 61.0, "usageFetchedAt": "2026-12-20T08:30:00Z",
+                             "resetsAt": "2026-12-20T11:20:00.310000Z", "rebuildConfirmed": True, "windows": [
+                                 self._fields("2026-12-19T21:10:00Z", "2026-12-20T02:10:00Z", approximate=True),
+                                 self._fields("2026-12-20T06:20:00Z", "2026-12-20T11:20:00Z", current=True),
+                             ]},
+            }]},
+            "tokenScan": {"scannedAt": "2026-12-20T08:40:00Z", "complete": True, "pendingUntil": None,
+                          "historyFrom": "2026-11-09T06:00:00Z", "modelsFrom": "2026-11-11T13:00:00Z"},
+        }
+
+    def test_the_keys_come_in_a_fixed_order(self):
+        doc = json_output.token_graph_to_json(self._graph(self._account(), coverage=self._coverage()))
+        assert list(doc) == ["schemaVersion", "accountsEstimated", "graph", "tokenScan"]
+        [account] = doc["graph"]["accounts"]
+        assert list(account) == ["number", "email", "alias", "billing", "sevenDay", "scoped", "fiveHour"]
+        assert list(account["billing"]) == ["anchor", "windows"]
+        assert list(account["sevenDay"]) == ["pct", "usageFetchedAt", "resetsAt", "windows"]
+        assert list(account["scoped"][0]) == ["name", "pct", "usageFetchedAt", "resetsAt", "windows"]
+        assert list(account["fiveHour"]) == ["pct", "usageFetchedAt", "resetsAt", "rebuildConfirmed", "windows"]
+        assert list(account["fiveHour"]["windows"][0]) == [
+            "start", "end", "sent", "received", "cacheRead", "cacheWrite", "complete", "approximate", "current"]
+        assert list(doc["tokenScan"]) == ["scannedAt", "complete", "pendingUntil", "historyFrom", "modelsFrom"]
+        # The document is plain JSON.
+        assert json.loads(json.dumps(doc)) == doc
+
+    def test_what_the_account_or_its_reading_lacks_is_left_out(self):
+        from claude_swap.token_series import Series
+
+        idle = Series("5h", (), 0.0, None, None, False)
+        account = self._account(seven_day=None, scoped=(), five_hour=idle)
+        account = type(account)(3, "x@example.com", None, None, None, account.series)
+        [row] = json_output.token_graph_to_json(self._graph(account, coverage=self._coverage()))["graph"]["accounts"]
+        assert list(row) == ["number", "email", "billing", "fiveHour"]
+        # A reading kept without its fetch time, of an idle window with no reset.
+        assert row["fiveHour"] == {"pct": 0.0, "rebuildConfirmed": False, "windows": []}
+        # A window the usage API reported without a figure keeps its null.
+        series = self._account().series
+        null = type(series.seven_day)("7d", series.seven_day.windows, None, None, None)
+        [row] = json_output.token_graph_to_json(
+            self._graph(self._account(seven_day=null), coverage=self._coverage()))["graph"]["accounts"]
+        assert list(row["sevenDay"]) == ["pct", "windows"] and row["sevenDay"]["pct"] is None
+
+    def test_a_row_whose_reading_places_no_window_keeps_an_empty_list(self):
+        from claude_swap.token_series import Series
+
+        # Weekly readings that name no reset, with none recorded: no window to place.
+        fetched = self.at(2026, 12, 20, 8, 30)
+        account = self._account(seven_day=Series("7d", (), 0.0, None, fetched),
+                                scoped=(Series("Fable", (), 0.0, None, fetched),))
+        [row] = json_output.token_graph_to_json(self._graph(account, coverage=self._coverage()))["graph"]["accounts"]
+        reading = {"pct": 0.0, "usageFetchedAt": "2026-12-20T08:30:00Z", "windows": []}
+        assert row["sevenDay"] == reading
+        assert row["scoped"] == [{"name": "Fable", **reading}]
+
+    def test_each_window_keeps_its_flags_and_the_account_its_confirmation(self):
+        from dataclasses import replace
+
+        five_hour = self._account().series.five_hour
+
+        def five_hour_row(approximate: bool) -> dict:
+            windows = tuple(replace(window, approximate=approximate) for window in five_hour.windows)
+            account = self._account(five_hour=replace(five_hour, windows=windows))
+            return json_output.token_graph_to_json(
+                self._graph(account, coverage=self._coverage()))["graph"]["accounts"][0]["fiveHour"]
+
+        # Every window shown was placed by a reading: the account's rebuilds stay confirmed.
+        placed = five_hour_row(False)
+        assert placed["rebuildConfirmed"] is True
+        assert [window["approximate"] for window in placed["windows"]] == [False, False]
+        # Every window rebuilt, the running one too.
+        rebuilt = five_hour_row(True)
+        assert [(window["approximate"], window["current"]) for window in rebuilt["windows"]] == [
+            (True, False), (True, True)]
+
+    @pytest.mark.parametrize("offset, known", [(-3600, False), (-1, False), (0, True), (3600, True)])
+    def test_cache_counts_are_null_for_a_window_that_starts_before_models_from(self, offset, known):
+        models_from = self.at(2026, 11, 11, 13)
+        window = self._window(models_from + offset, models_from + offset + 7 * 86400)
+        account = self._account(billing=type(self._account().series.billing)("billing", (window,)))
+        [row] = json_output.token_graph_to_json(
+            self._graph(account, coverage=self._coverage(models_from=models_from)))["graph"]["accounts"]
+        [fields] = row["billing"]["windows"]
+        assert (fields["cacheRead"], fields["cacheWrite"]) == ((200, 50) if known else (None, None))
+        assert fields["sent"] == 300
+
+    def test_without_a_history_start_no_window_has_cache_counts(self):
+        coverage = self._coverage(history_from=None, models_from=None, pending_until=self.at(2026, 12, 20, 8))
+        doc = json_output.token_graph_to_json(self._graph(self._account(), coverage=coverage))
+        account = doc["graph"]["accounts"][0]
+        rows = [account["billing"], account["sevenDay"], *account["scoped"], account["fiveHour"]]
+        assert {(w["cacheRead"], w["cacheWrite"]) for row in rows for w in row["windows"]} == {(None, None)}
+        assert doc["tokenScan"] == {"scannedAt": "2026-12-20T08:40:00Z", "complete": False,
+                                    "pendingUntil": "2026-12-20T08:00:00Z", "historyFrom": None, "modelsFrom": None}
+
+    def test_with_nothing_to_draw_the_document_says_why(self):
+        empty = {"schemaVersion": 1, "graph": {"accounts": []}}
+        # No account managed, or no transcripts and no ledger here.
+        assert json_output.token_graph_to_json(None) == empty
+        assert json_output.token_graph_to_json(self._graph()) == empty
+        # An error stopped the read: no figures to estimate.
+        assert json_output.token_graph_to_json(self._graph(failed=True)) == {
+            "schemaVersion": 1, "graph": {"accounts": []},
+            "tokenScan": {"scannedAt": None, "complete": False, "pendingUntil": None, "historyFrom": None,
+                          "modelsFrom": None, "failed": True},
+        }

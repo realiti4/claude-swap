@@ -14,7 +14,7 @@ It works on the same files and Keychain items Claude Code uses, and takes Claude
 
 **Surfaces.** They parse input and render output, and hold no account logic.
 
-- `cli.py`: argument parsing and one function per command. `printer.py` styles the output; `json_output.py` owns the shapes of `--json` for list, status and switch.
+- `cli.py`: argument parsing and one function per command. `printer.py` styles the output; `json_output.py` owns the shapes of `--json` for list, status, switch and `cswap tokens --graph`.
 - `list_view.py`: the terminal layout of `cswap list` and `cswap status`, with a usage bar per window. Piped or captured output keeps the plain layout. `usage_rows.py` walks a measurement into the rows both layouts print, and `usage_bars.py` holds the bar and the palette that this layout and the TUI paint with. `graph_view.py` draws `cswap tokens --graph` in that palette, the one output fitted to `COLUMNS` also when piped.
 - `tui/`: the Textual dashboard. Blocking work runs in thread workers, never on the UI loop.
 - `menubar.py`: the macOS menu bar shell. `launch_agent.py` runs it under launchd and `app_bundle.py` gives it a bundle identifier.

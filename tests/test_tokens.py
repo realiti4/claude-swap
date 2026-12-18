@@ -21,7 +21,7 @@ from datetime import datetime, timezone
 
 import pytest
 
-from claude_swap import subscription, token_series, token_windows, tokens, usage_readings
+from claude_swap import json_output, subscription, token_series, token_windows, tokens, usage_readings
 from claude_swap.locking import FileLock
 
 DAY = 86400
@@ -3188,6 +3188,25 @@ def test_a_cold_build_reads_back_only_as_far_as_claude_code_keeps_sessions(env):
     assert ledger._hours == {}
     [count] = ledger.span_totals([tokens.Span(ROSTER.tags()["1"], 0)], ROSTER)
     assert count.sent == 1
+
+
+def test_a_first_read_whose_walk_is_cut_sets_no_history_start(env):
+    # Until a read has listed every transcript, the graph's tokenScan has a
+    # null historyFrom and its rows start at the first read's cleanup line.
+    backup, config, project = env
+    now = _when(2026, 12, 10, 12, 10)
+    _append(project / "s.jsonl", now - 100, "m1")
+    ledger = tokens.Ledger(backup, config_dir=config, clock=_clock(now))
+    walk = ledger._walk
+    with pytest.MonkeyPatch.context() as patched:
+        patched.setattr(ledger, "_walk", lambda stop_at: (walk(stop_at)[0], True))
+        assert ledger.refresh(ROSTER, force=True)
+    coverage = ledger.coverage()
+    graph = json_output.token_graph_to_json(token_series.TokenGraph((), coverage, now))
+    assert coverage.history_from is None and graph["tokenScan"]["historyFrom"] is None
+    assert token_series.earliest(coverage, now) == tokens._history_floor(now, 30 * DAY)
+    assert ledger.refresh(ROSTER, force=True)
+    assert ledger.coverage().history_from == tokens._history_floor(now, 30 * DAY)
 
 
 def test_a_scan_weeks_later_keeps_the_hourly_sums_and_the_history_start(env):

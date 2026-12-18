@@ -13,7 +13,8 @@ from 40 to 200 columns, with colour in each palette and turned off by
 none, 20 and 400 days, while the read is complete, still reading, failed or
 without transcripts, with no account at all, and with past 5-hour windows
 rebuilt from requests that the recorded readings confirm for one account
-and not for another. The clocks and the time zone are those of
+and not for another; and the graph's ``--json`` in most of those states.
+The clocks and the time zone are those of
 ``tests/test_display_goldens.py``, whose builder writes the scenarios; the
 goldens and their update variable are this module's own.
 
@@ -478,6 +479,24 @@ CASES = [
     Case("graph--failed.txt", "graph", ("--graph",), state="failed"),
     Case("graph--empty.txt", "graph", ("--graph",), state="empty"),
     Case("graph--nobody.txt", "nobody", ("--graph",)),
+    # The graph's every window as JSON: over the whole history, from what the
+    # ledger kept once projects/ is gone, with colour asked for on a terminal,
+    # and on one 40 columns wide; for one account over the last two weeks and
+    # during a cut read; with past 5-hour windows rebuilt from requests, after
+    # a failed read, and with nothing to draw: no transcripts and no ledger, or
+    # no account.
+    *_forms("graph.json", ("--graph", "--json"), ("--json", "--graph"), ("--g", "--j"),
+            ("--graph", "--weeks", "1000", "--json"), scenario="graph"),
+    Case("graph.json", "graph", ("--graph", "--json"), state="kept"),
+    Case("graph.json", "graph", ("--graph", "--json"), colour=True, terminal=True),
+    Case("graph.json", "graph", ("--graph", "--json"), columns=40, terminal=True),
+    *_forms("graph--one--weeks2.json", ("--graph", "1", "--weeks", "2", "--json"),
+            ("--json", "--we=2", "--graph", "max@example.com"), scenario="graph"),
+    Case("graph--one--reading.json", "graph", ("--graph", "1", "--json"), state="reading"),
+    Case("graph--gate.json", "graph-gate", ("--graph", "--json")),
+    Case("graph--failed.json", "graph", ("--graph", "--json"), state="failed"),
+    Case("graph--empty.json", "graph", ("--graph", "--json"), state="empty"),
+    Case("graph--empty.json", "nobody", ("--graph", "--json")),
 ]
 
 
@@ -659,9 +678,8 @@ REFUSALS = [
     (("--graph", "--limit", "1", "--hours", "1"), "--hours cannot be combined with --graph"),
     (("--graph", "--hours", "1", "--json"), "--hours cannot be combined with --graph"),
     (("--graph", "--limit", "1", "--json"), "--limit cannot be combined with --graph"),
-    (("--graph", "--json"), "--json cannot be combined with --graph"),
     (("--graph", "--weeks", "0"), "--weeks must be a positive number of weeks"),
-    (("--graph", "--weeks", "-3", "--json"), "--json cannot be combined with --graph"),
+    (("--graph", "--weeks", "-3", "--json"), "--weeks must be a positive number of weeks"),
     (("--graph", "--weeks", "two"), "argument --weeks: invalid int value: 'two'"),
     (("--graph", "1", "--weeks", "2", "3"), "unrecognized arguments: 3"),
 ]

@@ -458,6 +458,94 @@ def token_scan_to_json(coverage, *, skipped: bool = False, failed: bool = False)
     return out
 
 
+def _graph_window_fields(window, models_from: float | None) -> dict:
+    """One window of the graph (``token_series.Window``) as JSON.
+
+    Its cache counts are null when it starts before ``models_from``, whose
+    hourly sums may not split them out (``tokens.Coverage.models_from``), and
+    for every window while that is None.
+    """
+    split = models_from is not None and window.start >= models_from
+    return {
+        "start": _timestamp(window.start),
+        "end": _timestamp(window.end),
+        "sent": window.sent,
+        "received": window.received,
+        "cacheRead": window.cache_read if split else None,
+        "cacheWrite": window.cache_write if split else None,
+        "complete": window.complete,
+        "approximate": window.approximate,
+        "current": window.current,
+    }
+
+
+def _graph_reading_fields(series) -> dict:
+    """The stored reading a row of the graph was placed by (``token_series.Series``), as read."""
+    out: dict = {"pct": series.pct}
+    if series.fetched_at is not None:
+        out["usageFetchedAt"] = _timestamp(series.fetched_at)
+    if series.resets_at is not None:
+        out["resetsAt"] = series.resets_at
+    return out
+
+
+def token_graph_to_json(graph) -> dict:
+    """Return the ``cswap tokens --graph --json`` document.
+
+    ``graph`` is a ``token_series.TokenGraph``, or None when no account is
+    managed. Each of its accounts, in list order, has its windows per
+    billing period (``billing``, with the ``anchor`` that started the
+    periods), per week of its weekly window (``sevenDay``) and of each
+    per-model window (``scoped``), and per 5-hour window (``fiveHour``,
+    with ``rebuildConfirmed``); a row its stored reading does not name is
+    left out. ``tokenScan`` is :func:`token_scan_to_json` with
+    ``modelsFrom`` after ``historyFrom``. Documented in docs/json-output.md.
+    """
+    out: dict = {"schemaVersion": SCHEMA_VERSION}
+    if graph is None:
+        out["graph"] = {"accounts": []}
+        return out
+    coverage = graph.coverage
+    models_from = coverage.models_from if coverage is not None else None
+    if coverage is not None:
+        out["accountsEstimated"] = True
+
+    def windows(series) -> list[dict]:
+        return [_graph_window_fields(window, models_from) for window in series.windows]
+
+    accounts = []
+    for account in graph.accounts:
+        series = account.series
+        row: dict = {"number": account.number, "email": account.email}
+        if account.alias:
+            row["alias"] = account.alias
+        row["billing"] = {"anchor": series.anchor, "windows": windows(series.billing)}
+        if series.seven_day is not None:
+            row["sevenDay"] = {**_graph_reading_fields(series.seven_day), "windows": windows(series.seven_day)}
+        if series.scoped:
+            row["scoped"] = [
+                {"name": scoped.label, **_graph_reading_fields(scoped), "windows": windows(scoped)}
+                for scoped in series.scoped
+            ]
+        five_hour = series.five_hour
+        if five_hour is not None:
+            row["fiveHour"] = {
+                **_graph_reading_fields(five_hour),
+                "rebuildConfirmed": five_hour.rebuild_confirmed,
+                "windows": windows(five_hour),
+            }
+        accounts.append(row)
+    out["graph"] = {"accounts": accounts}
+    if coverage is not None or graph.failed:
+        scan = token_scan_to_json(coverage, failed=graph.failed)
+        failed = scan.pop("failed", False)
+        scan["modelsFrom"] = _timestamp(models_from) if models_from is not None else None
+        if failed:
+            scan["failed"] = True
+        out["tokenScan"] = scan
+    return out
+
+
 def token_payload_fields(coverage, *, skipped: bool = False, failed: bool = False) -> dict:
     """Return the additive payload fields of the token figures.
 

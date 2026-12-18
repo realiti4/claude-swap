@@ -14,7 +14,7 @@ from datetime import datetime, timezone
 
 from claude_swap import __version__, oauth, paths, printer
 from claude_swap.exceptions import ClaudeSwitchError, ConfigError, SessionError
-from claude_swap.json_output import error_envelope, token_scan_to_json
+from claude_swap.json_output import error_envelope, token_graph_to_json, token_scan_to_json
 from claude_swap.models import (
     ACCOUNT_PRIORITY_MAX,
     ACCOUNT_THRESHOLD_MAX,
@@ -539,7 +539,7 @@ _TOKENS_MAX_HOURS = 192.0
 
 def _tokens_command(argv: list[str]) -> None:
     """Handle `cswap tokens [--hours N] [--limit N] [--json]` and
-    `cswap tokens --graph [NUM|EMAIL|ALIAS ...] [--weeks N]`.
+    `cswap tokens --graph [NUM|EMAIL|ALIAS ...] [--weeks N] [--json]`.
 
     Shows how many tokens Claude Code on this computer sent and received,
     totalled per cswap account and listed per prompt, or with ``--graph``
@@ -602,12 +602,11 @@ Examples:
 def _graph_command(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
     """Draw `cswap tokens --graph`: each named account's tokens per usage
     window over time (``switcher.token_graph``, ``graph_view``), as wide as
-    ``COLUMNS``, else the terminal, else 100 columns, piped output too."""
+    ``COLUMNS``, else the terminal, else 100 columns, piped output too; or
+    with ``--json`` print every window (``json_output.token_graph_to_json``)."""
     for flag, value in (("--hours", args.hours), ("--limit", args.limit)):
         if value is not None:
             parser.error(f"{flag} cannot be combined with --graph")
-    if args.json:
-        parser.error("--json cannot be combined with --graph")
     if args.weeks is not None and args.weeks < 1:
         parser.error("--weeks must be a positive number of weeks")
     from claude_swap import token_series
@@ -617,7 +616,9 @@ def _graph_command(parser: argparse.ArgumentParser, args: argparse.Namespace) ->
     try:
         switcher = ClaudeAccountSwitcher(token_budget_from=time.monotonic())
         graph = switcher.token_graph(args.graph, weeks)
-        if graph is None:
+        if args.json:
+            print(json.dumps(token_graph_to_json(graph), indent=2))
+        elif graph is None:
             print(dimmed("No accounts are managed yet."))
         elif graph.failed:
             print(dimmed("Token counts failed: an error stopped them this run (see claude-swap.log)."))
@@ -630,10 +631,14 @@ def _graph_command(parser: argparse.ArgumentParser, args: argparse.Namespace) ->
             for line in graph_view.compact(graph, columns, list_view.palette()):
                 print(list_view.to_ansi(line))
     except ClaudeSwitchError as e:
-        error(f"Error: {e}")
+        # Under --json, stdout stays one JSON document: the error envelope.
+        if args.json:
+            print(json.dumps(error_envelope(e), indent=2))
+        else:
+            error(f"Error: {e}")
         sys.exit(1)
     except KeyboardInterrupt:
-        print(f"\n{dimmed('Operation cancelled')}")
+        print(f"\n{dimmed('Operation cancelled')}", file=sys.stderr if args.json else sys.stdout)
         sys.exit(130)
 
 

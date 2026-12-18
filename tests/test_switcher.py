@@ -17953,6 +17953,25 @@ class TestTokenGraph:
         assert second.series.seven_day.pct_now(graph.now) == 40.0
         assert graph.coverage is not None and not graph.failed
 
+    def test_a_row_keeps_the_last_good_reading_and_when_it_was_taken(
+        self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict
+    ):
+        from claude_swap import json_output
+
+        now = time.time()
+        switcher = self._graph_switcher(temp_home, sample_sequence_data, now)
+        identities = {"2": ("account2@example.com", "")}
+        taken = switcher._usage_store.entries(identities)["2"].fetched_at
+        # A fetch since then failed: the reading stays, and so does when it was taken.
+        switcher._usage_store.record({"2": FetchRecord(error="timeout")}, identities)
+        entry = switcher._usage_store.entries(identities)["2"]
+        assert entry.last_error == "timeout" and entry.last_attempt_at > entry.fetched_at == taken
+        graph = switcher.token_graph(["2"])
+        assert graph.accounts[0].series.seven_day.fetched_at == taken
+        [row] = json_output.token_graph_to_json(graph)["graph"]["accounts"]
+        assert row["sevenDay"]["pct"] == 40.0
+        assert row["sevenDay"]["usageFetchedAt"] == json_output._timestamp(taken)
+
     def test_the_named_accounts_only_and_the_weeks_asked_for(
         self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict
     ):

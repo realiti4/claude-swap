@@ -3522,6 +3522,46 @@ class TestTokensCommand:
         assert exc.value.code == code
         assert {"out": out, "err": err}[stream] == text and {"out": err, "err": out}[stream] == ""
 
+    @pytest.mark.parametrize("argv", [["--graph", "--json"], ["--json", "--graph", "3"], ["--graph", "3", "--js"]],
+                             ids=["every-account", "named", "abbreviated"])
+    @pytest.mark.parametrize("state", ["drawn", "no-account", "failed"])
+    def test_graph_json_prints_the_document_of_the_switcher_s_rows(self, capsys, argv, state):
+        from claude_swap.json_output import token_graph_to_json
+        from claude_swap.token_series import TokenGraph
+        from claude_swap.tokens import Coverage
+
+        graph = {
+            "drawn": TokenGraph((), Coverage(1_764_000_000.0, None, 0, 1_761_000_000.0, 0.0), 0.0),
+            "no-account": None,
+            "failed": TokenGraph((), None, 0.0, failed=True),
+        }[state]
+        with patch("claude_swap.cli.ClaudeAccountSwitcher") as switcher_cls, \
+             patch.object(sys, "argv", ["claude-swap", "tokens", *argv]):
+            switcher_cls.return_value.token_graph.return_value = graph
+            switcher_cls.return_value.token_report.side_effect = AssertionError("report")
+            cli.main()
+        out, err = capsys.readouterr()
+        assert err == ""
+        assert out == json.dumps(token_graph_to_json(graph), indent=2) + "\n"
+        assert switcher_cls.return_value.token_graph.call_args.args[0] == [a for a in argv if a == "3"]
+
+    @pytest.mark.parametrize("raised, code, stream, text", [
+        (AccountNotFoundError("No account found with identifier: nobody"), 1, "out",
+         json.dumps({"schemaVersion": 1, "error": {"type": "AccountNotFoundError",
+                                                   "message": "No account found with identifier: nobody"}},
+                    indent=2) + "\n"),
+        (KeyboardInterrupt(), 130, "err", "\nOperation cancelled\n"),
+    ], ids=["unknown-account", "interrupted"])
+    def test_graph_json_keeps_its_output_a_json_document_on_a_handled_error(self, capsys, raised, code, stream, text):
+        with patch("claude_swap.cli.ClaudeAccountSwitcher") as switcher_cls, \
+             patch.object(sys, "argv", ["claude-swap", "tokens", "--graph", "nobody", "--json"]), \
+             pytest.raises(SystemExit) as exc:
+            switcher_cls.return_value.token_graph.side_effect = raised
+            cli.main()
+        out, err = capsys.readouterr()
+        assert exc.value.code == code
+        assert {"out": out, "err": err}[stream] == text and {"out": err, "err": out}[stream] == ""
+
     @pytest.mark.parametrize("failed", [False, True], ids=["no-transcripts", "failed"])
     def test_human_report_without_a_read_says_only_whether_it_failed(self, capsys, failed):
         with patch("claude_swap.cli.ClaudeAccountSwitcher") as switcher_cls, \

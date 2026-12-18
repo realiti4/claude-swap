@@ -1,0 +1,1432 @@
+{
+  "schemaVersion": 1,
+  "accountsEstimated": true,
+  "graph": {
+    "accounts": [
+      {
+        "number": 1,
+        "email": "max@example.com",
+        "billing": {
+          "anchor": "subscription",
+          "windows": [
+            {
+              "start": "2026-11-03T06:00:00Z",
+              "end": "2026-12-03T06:00:00Z",
+              "sent": 0,
+              "received": 0,
+              "cacheRead": null,
+              "cacheWrite": null,
+              "complete": false,
+              "approximate": false,
+              "current": false
+            },
+            {
+              "start": "2026-12-03T06:00:00Z",
+              "end": "2027-01-03T06:00:00Z",
+              "sent": 5183446300,
+              "received": 17902000,
+              "cacheRead": 5183400000,
+              "cacheWrite": 40000,
+              "complete": true,
+              "approximate": false,
+              "current": true
+            }
+          ]
+        },
+        "sevenDay": {
+          "pct": 62,
+          "usageFetchedAt": "2026-12-10T08:40:00Z",
+          "resetsAt": "2026-12-15T20:40:00Z",
+          "windows": [
+            {
+              "start": "2026-11-17T20:40:00Z",
+              "end": "2026-11-24T20:40:00Z",
+              "sent": 0,
+              "received": 0,
+              "cacheRead": null,
+              "cacheWrite": null,
+              "complete": false,
+              "approximate": false,
+              "current": false
+            },
+            {
+              "start": "2026-11-24T20:40:00Z",
+              "end": "2026-12-01T20:40:00Z",
+              "sent": 0,
+              "received": 0,
+              "cacheRead": 0,
+              "cacheWrite": 0,
+              "complete": true,
+              "approximate": false,
+              "current": false
+            },
+            {
+              "start": "2026-12-01T20:40:00Z",
+              "end": "2026-12-08T20:40:00Z",
+              "sent": 2400001100,
+              "received": 7800000,
+              "cacheRead": 2400000000,
+              "cacheWrite": 0,
+              "complete": true,
+              "approximate": false,
+              "current": false
+            },
+            {
+              "start": "2026-12-08T20:40:00Z",
+              "end": "2026-12-15T20:40:00Z",
+              "sent": 2783445200,
+              "received": 10102000,
+              "cacheRead": 2783400000,
+              "cacheWrite": 40000,
+              "complete": true,
+              "approximate": false,
+              "current": true
+            }
+          ]
+        },
+        "scoped": [
+          {
+            "name": "Fable",
+            "pct": 100,
+            "usageFetchedAt": "2026-12-10T08:40:00Z",
+            "resetsAt": "2026-12-15T20:40:00Z",
+            "windows": [
+              {
+                "start": "2026-11-17T20:40:00Z",
+                "end": "2026-11-24T20:40:00Z",
+                "sent": 0,
+                "received": 0,
+                "cacheRead": null,
+                "cacheWrite": null,
+                "complete": false,
+                "approximate": false,
+                "current": false
+              },
+              {
+                "start": "2026-11-24T20:40:00Z",
+                "end": "2026-12-01T20:40:00Z",
+                "sent": 0,
+                "received": 0,
+                "cacheRead": 0,
+                "cacheWrite": 0,
+                "complete": true,
+                "approximate": false,
+                "current": false
+              },
+              {
+                "start": "2026-12-01T20:40:00Z",
+                "end": "2026-12-08T20:40:00Z",
+                "sent": 0,
+                "received": 0,
+                "cacheRead": 0,
+                "cacheWrite": 0,
+                "complete": true,
+                "approximate": false,
+                "current": false
+              },
+              {
+                "start": "2026-12-08T20:40:00Z",
+                "end": "2026-12-15T20:40:00Z",
+                "sent": 318401100,
+                "received": 1252000,
+                "cacheRead": 318400000,
+                "cacheWrite": 0,
+                "complete": true,
+                "approximate": false,
+                "current": true
+              }
+            ]
+          },
+          {
+            "name": "Opus 4.8",
+            "pct": 41,
+            "usageFetchedAt": "2026-12-10T08:40:00Z",
+            "resetsAt": "2026-12-15T20:40:00Z",
+            "windows": [
+              {
+                "start": "2026-11-17T20:40:00Z",
+                "end": "2026-11-24T20:40:00Z",
+                "sent": 0,
+                "received": 0,
+                "cacheRead": null,
+                "cacheWrite": null,
+                "complete": false,
+                "approximate": false,
+                "current": false
+              },
+              {
+                "start": "2026-11-24T20:40:00Z",
+                "end": "2026-12-01T20:40:00Z",
+                "sent": 0,
+                "received": 0,
+                "cacheRead": 0,
+                "cacheWrite": 0,
+                "complete": true,
+                "approximate": false,
+                "current": false
+              },
+              {
+                "start": "2026-12-01T20:40:00Z",
+                "end": "2026-12-08T20:40:00Z",
+                "sent": 0,
+                "received": 0,
+                "cacheRead": 0,
+                "cacheWrite": 0,
+                "complete": true,
+                "approximate": false,
+                "current": false
+              },
+              {
+                "start": "2026-12-08T20:40:00Z",
+                "end": "2026-12-15T20:40:00Z",
+                "sent": 45000900,
+                "received": 210000,
+                "cacheRead": 45000000,
+                "cacheWrite": 0,
+                "complete": true,
+                "approximate": false,
+                "current": true
+              }
+            ]
+          }
+        ],
+        "fiveHour": {
+          "pct": 34,
+          "usageFetchedAt": "2026-12-10T08:40:00Z",
+          "resetsAt": "2026-12-10T12:00:00Z",
+          "rebuildConfirmed": false,
+          "windows": [
+            {
+              "start": "2026-12-03T22:40:00Z",
+              "end": "2026-12-04T03:40:00Z",
+              "sent": 2400001100,
+              "received": 7800000,
+              "cacheRead": 2400000000,
+              "cacheWrite": 0,
+              "complete": true,
+              "approximate": true,
+              "current": false
+            },
+            {
+              "start": "2026-12-09T16:50:00Z",
+              "end": "2026-12-09T21:50:00Z",
+              "sent": 2655042600,
+              "received": 9410000,
+              "cacheRead": 2655000000,
+              "cacheWrite": 40000,
+              "complete": true,
+              "approximate": true,
+              "current": false
+            },
+            {
+              "start": "2026-12-10T07:00:00Z",
+              "end": "2026-12-10T12:00:00Z",
+              "sent": 128402600,
+              "received": 692000,
+              "cacheRead": 128400000,
+              "cacheWrite": 0,
+              "complete": true,
+              "approximate": false,
+              "current": true
+            }
+          ]
+        }
+      },
+      {
+        "number": 2,
+        "email": "dev@example.com",
+        "billing": {
+          "anchor": "subscription",
+          "windows": [
+            {
+              "start": "2026-11-08T14:00:00Z",
+              "end": "2026-12-08T14:00:00Z",
+              "sent": 31001500,
+              "received": 120000,
+              "cacheRead": null,
+              "cacheWrite": null,
+              "complete": false,
+              "approximate": false,
+              "current": false
+            },
+            {
+              "start": "2026-12-08T14:00:00Z",
+              "end": "2027-01-08T14:00:00Z",
+              "sent": 1400420,
+              "received": 3400,
+              "cacheRead": 1400000,
+              "cacheWrite": 0,
+              "complete": true,
+              "approximate": false,
+              "current": true
+            }
+          ]
+        },
+        "sevenDay": {
+          "pct": 21,
+          "usageFetchedAt": "2026-12-10T08:40:00Z",
+          "resetsAt": "2026-12-13T08:40:00Z",
+          "windows": [
+            {
+              "start": "2026-11-15T08:40:00Z",
+              "end": "2026-11-22T08:40:00Z",
+              "sent": 0,
+              "received": 0,
+              "cacheRead": null,
+              "cacheWrite": null,
+              "complete": false,
+              "approximate": false,
+              "current": false
+            },
+            {
+              "start": "2026-11-22T08:40:00Z",
+              "end": "2026-11-29T08:40:00Z",
+              "sent": 0,
+              "received": 0,
+              "cacheRead": 0,
+              "cacheWrite": 0,
+              "complete": true,
+              "approximate": false,
+              "current": false
+            },
+            {
+              "start": "2026-11-29T08:40:00Z",
+              "end": "2026-12-06T08:40:00Z",
+              "sent": 0,
+              "received": 0,
+              "cacheRead": 0,
+              "cacheWrite": 0,
+              "complete": true,
+              "approximate": false,
+              "current": false
+            },
+            {
+              "start": "2026-12-06T08:40:00Z",
+              "end": "2026-12-13T08:40:00Z",
+              "sent": 32401920,
+              "received": 123400,
+              "cacheRead": 32400000,
+              "cacheWrite": 0,
+              "complete": true,
+              "approximate": false,
+              "current": true
+            }
+          ]
+        },
+        "fiveHour": {
+          "pct": 8,
+          "usageFetchedAt": "2026-12-10T08:40:00Z",
+          "resetsAt": "2026-12-10T10:30:00Z",
+          "rebuildConfirmed": false,
+          "windows": [
+            {
+              "start": "2026-12-06T08:50:00Z",
+              "end": "2026-12-06T13:50:00Z",
+              "sent": 31001500,
+              "received": 120000,
+              "cacheRead": 31000000,
+              "cacheWrite": 0,
+              "complete": true,
+              "approximate": true,
+              "current": false
+            },
+            {
+              "start": "2026-12-10T05:30:00Z",
+              "end": "2026-12-10T10:30:00Z",
+              "sent": 1400420,
+              "received": 3400,
+              "cacheRead": 1400000,
+              "cacheWrite": 0,
+              "complete": true,
+              "approximate": false,
+              "current": true
+            }
+          ]
+        }
+      },
+      {
+        "number": 3,
+        "email": "dev@example.com",
+        "alias": "acme",
+        "billing": {
+          "anchor": "calendar",
+          "windows": [
+            {
+              "start": "2026-10-31T23:00:00Z",
+              "end": "2026-11-30T23:00:00Z",
+              "sent": 0,
+              "received": 0,
+              "cacheRead": null,
+              "cacheWrite": null,
+              "complete": false,
+              "approximate": false,
+              "current": false
+            },
+            {
+              "start": "2026-11-30T23:00:00Z",
+              "end": "2026-12-31T23:00:00Z",
+              "sent": 1555001900,
+              "received": 5120000,
+              "cacheRead": 1555000000,
+              "cacheWrite": 0,
+              "complete": true,
+              "approximate": false,
+              "current": true
+            }
+          ]
+        },
+        "scoped": [
+          {
+            "name": "Fable",
+            "pct": 55,
+            "usageFetchedAt": "2026-12-10T08:40:00Z",
+            "resetsAt": "2026-12-12T08:40:00Z",
+            "windows": [
+              {
+                "start": "2026-11-14T08:40:00Z",
+                "end": "2026-11-21T08:40:00Z",
+                "sent": 0,
+                "received": 0,
+                "cacheRead": null,
+                "cacheWrite": null,
+                "complete": false,
+                "approximate": false,
+                "current": false
+              },
+              {
+                "start": "2026-11-21T08:40:00Z",
+                "end": "2026-11-28T08:40:00Z",
+                "sent": 0,
+                "received": 0,
+                "cacheRead": 0,
+                "cacheWrite": 0,
+                "complete": true,
+                "approximate": false,
+                "current": false
+              },
+              {
+                "start": "2026-11-28T08:40:00Z",
+                "end": "2026-12-05T08:40:00Z",
+                "sent": 0,
+                "received": 0,
+                "cacheRead": 0,
+                "cacheWrite": 0,
+                "complete": true,
+                "approximate": false,
+                "current": false
+              },
+              {
+                "start": "2026-12-05T08:40:00Z",
+                "end": "2026-12-12T08:40:00Z",
+                "sent": 300000800,
+                "received": 2000000,
+                "cacheRead": 300000000,
+                "cacheWrite": 0,
+                "complete": true,
+                "approximate": false,
+                "current": true
+              }
+            ]
+          }
+        ],
+        "fiveHour": {
+          "pct": 12,
+          "usageFetchedAt": "2026-12-10T08:40:00Z",
+          "resetsAt": "2026-12-10T12:50:00Z",
+          "rebuildConfirmed": false,
+          "windows": [
+            {
+              "start": "2026-12-01T08:50:00Z",
+              "end": "2026-12-01T13:50:00Z",
+              "sent": 1250000700,
+              "received": 3100000,
+              "cacheRead": 1250000000,
+              "cacheWrite": 0,
+              "complete": true,
+              "approximate": true,
+              "current": false
+            },
+            {
+              "start": "2026-12-08T08:50:00Z",
+              "end": "2026-12-08T13:50:00Z",
+              "sent": 305001200,
+              "received": 2020000,
+              "cacheRead": 305000000,
+              "cacheWrite": 0,
+              "complete": true,
+              "approximate": true,
+              "current": false
+            },
+            {
+              "start": "2026-12-10T07:50:00Z",
+              "end": "2026-12-10T12:50:00Z",
+              "sent": 0,
+              "received": 0,
+              "cacheRead": 0,
+              "cacheWrite": 0,
+              "complete": true,
+              "approximate": false,
+              "current": true
+            }
+          ]
+        }
+      },
+      {
+        "number": 4,
+        "email": "ops@globex.example",
+        "billing": {
+          "anchor": "subscription",
+          "windows": [
+            {
+              "start": "2026-11-05T23:00:00Z",
+              "end": "2026-12-05T23:00:00Z",
+              "sent": 0,
+              "received": 0,
+              "cacheRead": null,
+              "cacheWrite": null,
+              "complete": false,
+              "approximate": false,
+              "current": false
+            },
+            {
+              "start": "2026-12-05T23:00:00Z",
+              "end": "2027-01-05T23:00:00Z",
+              "sent": 41001550,
+              "received": 225000,
+              "cacheRead": 41000000,
+              "cacheWrite": 0,
+              "complete": true,
+              "approximate": false,
+              "current": true
+            }
+          ]
+        },
+        "sevenDay": {
+          "pct": 18,
+          "usageFetchedAt": "2026-12-10T08:36:00Z",
+          "resetsAt": "2026-12-16T08:40:00Z",
+          "windows": [
+            {
+              "start": "2026-11-18T08:40:00Z",
+              "end": "2026-11-25T08:40:00Z",
+              "sent": 0,
+              "received": 0,
+              "cacheRead": null,
+              "cacheWrite": null,
+              "complete": false,
+              "approximate": false,
+              "current": false
+            },
+            {
+              "start": "2026-11-25T08:40:00Z",
+              "end": "2026-12-02T08:40:00Z",
+              "sent": 0,
+              "received": 0,
+              "cacheRead": 0,
+              "cacheWrite": 0,
+              "complete": true,
+              "approximate": false,
+              "current": false
+            },
+            {
+              "start": "2026-12-02T08:40:00Z",
+              "end": "2026-12-09T08:40:00Z",
+              "sent": 0,
+              "received": 0,
+              "cacheRead": 0,
+              "cacheWrite": 0,
+              "complete": true,
+              "approximate": false,
+              "current": false
+            },
+            {
+              "start": "2026-12-09T08:40:00Z",
+              "end": "2026-12-16T08:40:00Z",
+              "sent": 41001550,
+              "received": 225000,
+              "cacheRead": 41000000,
+              "cacheWrite": 0,
+              "complete": true,
+              "approximate": false,
+              "current": true
+            }
+          ]
+        },
+        "scoped": [
+          {
+            "name": "Fable",
+            "pct": 9,
+            "usageFetchedAt": "2026-12-10T08:36:00Z",
+            "resetsAt": "2026-12-16T08:40:00Z",
+            "windows": [
+              {
+                "start": "2026-11-18T08:40:00Z",
+                "end": "2026-11-25T08:40:00Z",
+                "sent": 0,
+                "received": 0,
+                "cacheRead": null,
+                "cacheWrite": null,
+                "complete": false,
+                "approximate": false,
+                "current": false
+              },
+              {
+                "start": "2026-11-25T08:40:00Z",
+                "end": "2026-12-02T08:40:00Z",
+                "sent": 0,
+                "received": 0,
+                "cacheRead": 0,
+                "cacheWrite": 0,
+                "complete": true,
+                "approximate": false,
+                "current": false
+              },
+              {
+                "start": "2026-12-02T08:40:00Z",
+                "end": "2026-12-09T08:40:00Z",
+                "sent": 0,
+                "received": 0,
+                "cacheRead": 0,
+                "cacheWrite": 0,
+                "complete": true,
+                "approximate": false,
+                "current": false
+              },
+              {
+                "start": "2026-12-09T08:40:00Z",
+                "end": "2026-12-16T08:40:00Z",
+                "sent": 12000500,
+                "received": 64000,
+                "cacheRead": 12000000,
+                "cacheWrite": 0,
+                "complete": true,
+                "approximate": false,
+                "current": true
+              }
+            ]
+          }
+        ],
+        "fiveHour": {
+          "pct": null,
+          "usageFetchedAt": "2026-12-10T08:36:00Z",
+          "resetsAt": "2026-12-10T10:40:00Z",
+          "rebuildConfirmed": false,
+          "windows": [
+            {
+              "start": "2026-12-09T12:50:00Z",
+              "end": "2026-12-09T17:50:00Z",
+              "sent": 38001200,
+              "received": 214000,
+              "cacheRead": 38000000,
+              "cacheWrite": 0,
+              "complete": true,
+              "approximate": true,
+              "current": false
+            },
+            {
+              "start": "2026-12-10T05:40:00Z",
+              "end": "2026-12-10T10:40:00Z",
+              "sent": 3000350,
+              "received": 11000,
+              "cacheRead": 3000000,
+              "cacheWrite": 0,
+              "complete": true,
+              "approximate": false,
+              "current": true
+            }
+          ]
+        }
+      },
+      {
+        "number": 5,
+        "email": "ultra@example.com",
+        "billing": {
+          "anchor": "subscription",
+          "windows": [
+            {
+              "start": "2026-11-14T07:00:00Z",
+              "end": "2026-12-14T07:00:00Z",
+              "sent": 1710006000,
+              "received": 5900000,
+              "cacheRead": null,
+              "cacheWrite": null,
+              "complete": false,
+              "approximate": false,
+              "current": true
+            }
+          ]
+        },
+        "sevenDay": {
+          "pct": 60,
+          "usageFetchedAt": "2026-12-10T08:40:00Z",
+          "resetsAt": "2026-12-12T08:40:00Z",
+          "windows": [
+            {
+              "start": "2026-11-14T08:40:00Z",
+              "end": "2026-11-21T08:40:00Z",
+              "sent": 0,
+              "received": 0,
+              "cacheRead": null,
+              "cacheWrite": null,
+              "complete": false,
+              "approximate": false,
+              "current": false
+            },
+            {
+              "start": "2026-11-21T08:40:00Z",
+              "end": "2026-11-28T08:40:00Z",
+              "sent": 640002000,
+              "received": 1900000,
+              "cacheRead": 640000000,
+              "cacheWrite": 0,
+              "complete": true,
+              "approximate": false,
+              "current": false
+            },
+            {
+              "start": "2026-11-28T08:40:00Z",
+              "end": "2026-12-05T08:40:00Z",
+              "sent": 0,
+              "received": 0,
+              "cacheRead": 0,
+              "cacheWrite": 0,
+              "complete": true,
+              "approximate": false,
+              "current": false
+            },
+            {
+              "start": "2026-12-05T08:40:00Z",
+              "end": "2026-12-12T08:40:00Z",
+              "sent": 1070004000,
+              "received": 4000000,
+              "cacheRead": 1070000000,
+              "cacheWrite": 0,
+              "complete": true,
+              "approximate": false,
+              "current": true
+            }
+          ]
+        },
+        "scoped": [
+          {
+            "name": "Fable",
+            "pct": 99,
+            "usageFetchedAt": "2026-12-10T08:40:00Z",
+            "resetsAt": "2026-12-12T08:40:00Z",
+            "windows": [
+              {
+                "start": "2026-11-14T08:40:00Z",
+                "end": "2026-11-21T08:40:00Z",
+                "sent": 0,
+                "received": 0,
+                "cacheRead": null,
+                "cacheWrite": null,
+                "complete": false,
+                "approximate": false,
+                "current": false
+              },
+              {
+                "start": "2026-11-21T08:40:00Z",
+                "end": "2026-11-28T08:40:00Z",
+                "sent": 0,
+                "received": 0,
+                "cacheRead": 0,
+                "cacheWrite": 0,
+                "complete": true,
+                "approximate": false,
+                "current": false
+              },
+              {
+                "start": "2026-11-28T08:40:00Z",
+                "end": "2026-12-05T08:40:00Z",
+                "sent": 0,
+                "received": 0,
+                "cacheRead": 0,
+                "cacheWrite": 0,
+                "complete": true,
+                "approximate": false,
+                "current": false
+              },
+              {
+                "start": "2026-12-05T08:40:00Z",
+                "end": "2026-12-12T08:40:00Z",
+                "sent": 250001000,
+                "received": 1000000,
+                "cacheRead": 250000000,
+                "cacheWrite": 0,
+                "complete": true,
+                "approximate": false,
+                "current": true
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "number": 6,
+        "email": "api-key-6@token.local",
+        "billing": {
+          "anchor": "calendar",
+          "windows": [
+            {
+              "start": "2026-10-31T23:00:00Z",
+              "end": "2026-11-30T23:00:00Z",
+              "sent": 0,
+              "received": 0,
+              "cacheRead": null,
+              "cacheWrite": null,
+              "complete": false,
+              "approximate": false,
+              "current": false
+            },
+            {
+              "start": "2026-11-30T23:00:00Z",
+              "end": "2026-12-31T23:00:00Z",
+              "sent": 45000,
+              "received": 1200,
+              "cacheRead": 0,
+              "cacheWrite": 0,
+              "complete": true,
+              "approximate": false,
+              "current": true
+            }
+          ]
+        }
+      },
+      {
+        "number": 7,
+        "email": "old-max@example.com",
+        "billing": {
+          "anchor": "calendar",
+          "windows": [
+            {
+              "start": "2026-10-31T23:00:00Z",
+              "end": "2026-11-30T23:00:00Z",
+              "sent": 0,
+              "received": 0,
+              "cacheRead": null,
+              "cacheWrite": null,
+              "complete": false,
+              "approximate": false,
+              "current": false
+            },
+            {
+              "start": "2026-11-30T23:00:00Z",
+              "end": "2026-12-31T23:00:00Z",
+              "sent": 900250,
+              "received": 7000,
+              "cacheRead": 900000,
+              "cacheWrite": 0,
+              "complete": true,
+              "approximate": false,
+              "current": true
+            }
+          ]
+        },
+        "sevenDay": {
+          "pct": 50,
+          "usageFetchedAt": "2026-12-10T08:38:00Z",
+          "resetsAt": "2026-12-10T07:40:00Z",
+          "windows": [
+            {
+              "start": "2026-11-19T07:40:00Z",
+              "end": "2026-11-26T07:40:00Z",
+              "sent": 0,
+              "received": 0,
+              "cacheRead": null,
+              "cacheWrite": null,
+              "complete": false,
+              "approximate": false,
+              "current": false
+            },
+            {
+              "start": "2026-11-26T07:40:00Z",
+              "end": "2026-12-03T07:40:00Z",
+              "sent": 0,
+              "received": 0,
+              "cacheRead": 0,
+              "cacheWrite": 0,
+              "complete": true,
+              "approximate": false,
+              "current": false
+            },
+            {
+              "start": "2026-12-03T07:40:00Z",
+              "end": "2026-12-10T07:40:00Z",
+              "sent": 900250,
+              "received": 7000,
+              "cacheRead": 900000,
+              "cacheWrite": 0,
+              "complete": true,
+              "approximate": false,
+              "current": false
+            },
+            {
+              "start": "2026-12-10T07:40:00Z",
+              "end": "2026-12-17T07:40:00Z",
+              "sent": 0,
+              "received": 0,
+              "cacheRead": 0,
+              "cacheWrite": 0,
+              "complete": true,
+              "approximate": false,
+              "current": true
+            }
+          ]
+        },
+        "fiveHour": {
+          "pct": 20,
+          "usageFetchedAt": "2026-12-10T08:38:00Z",
+          "resetsAt": "2026-12-10T09:10:00Z",
+          "rebuildConfirmed": false,
+          "windows": [
+            {
+              "start": "2026-12-10T04:10:00Z",
+              "end": "2026-12-10T09:10:00Z",
+              "sent": 900250,
+              "received": 7000,
+              "cacheRead": 900000,
+              "cacheWrite": 0,
+              "complete": true,
+              "approximate": false,
+              "current": true
+            }
+          ]
+        }
+      },
+      {
+        "number": 8,
+        "email": "lapsed@example.com",
+        "billing": {
+          "anchor": "calendar",
+          "windows": [
+            {
+              "start": "2026-10-31T23:00:00Z",
+              "end": "2026-11-30T23:00:00Z",
+              "sent": 0,
+              "received": 0,
+              "cacheRead": null,
+              "cacheWrite": null,
+              "complete": false,
+              "approximate": false,
+              "current": false
+            },
+            {
+              "start": "2026-11-30T23:00:00Z",
+              "end": "2026-12-31T23:00:00Z",
+              "sent": 2000300,
+              "received": 8100,
+              "cacheRead": 2000000,
+              "cacheWrite": 0,
+              "complete": true,
+              "approximate": false,
+              "current": true
+            }
+          ]
+        },
+        "sevenDay": {
+          "pct": 3,
+          "usageFetchedAt": "2026-12-10T08:38:00Z",
+          "resetsAt": "2026-12-16T08:40:00Z",
+          "windows": [
+            {
+              "start": "2026-11-18T08:40:00Z",
+              "end": "2026-11-25T08:40:00Z",
+              "sent": 0,
+              "received": 0,
+              "cacheRead": null,
+              "cacheWrite": null,
+              "complete": false,
+              "approximate": false,
+              "current": false
+            },
+            {
+              "start": "2026-11-25T08:40:00Z",
+              "end": "2026-12-02T08:40:00Z",
+              "sent": 0,
+              "received": 0,
+              "cacheRead": 0,
+              "cacheWrite": 0,
+              "complete": true,
+              "approximate": false,
+              "current": false
+            },
+            {
+              "start": "2026-12-02T08:40:00Z",
+              "end": "2026-12-09T08:40:00Z",
+              "sent": 0,
+              "received": 0,
+              "cacheRead": 0,
+              "cacheWrite": 0,
+              "complete": true,
+              "approximate": false,
+              "current": false
+            },
+            {
+              "start": "2026-12-09T08:40:00Z",
+              "end": "2026-12-16T08:40:00Z",
+              "sent": 2000300,
+              "received": 8100,
+              "cacheRead": 2000000,
+              "cacheWrite": 0,
+              "complete": true,
+              "approximate": false,
+              "current": true
+            }
+          ]
+        },
+        "fiveHour": {
+          "pct": 0.0,
+          "usageFetchedAt": "2026-12-10T08:38:00Z",
+          "rebuildConfirmed": false,
+          "windows": [
+            {
+              "start": "2026-12-09T14:50:00Z",
+              "end": "2026-12-09T19:50:00Z",
+              "sent": 2000300,
+              "received": 8100,
+              "cacheRead": 2000000,
+              "cacheWrite": 0,
+              "complete": true,
+              "approximate": true,
+              "current": false
+            }
+          ]
+        }
+      },
+      {
+        "number": 9,
+        "email": "relogin@example.com",
+        "billing": {
+          "anchor": "subscription",
+          "windows": [
+            {
+              "start": "2026-10-22T05:00:00Z",
+              "end": "2026-11-22T05:00:00Z",
+              "sent": 0,
+              "received": 0,
+              "cacheRead": null,
+              "cacheWrite": null,
+              "complete": false,
+              "approximate": false,
+              "current": false
+            },
+            {
+              "start": "2026-11-22T05:00:00Z",
+              "end": "2026-12-22T05:00:00Z",
+              "sent": 88001000,
+              "received": 410000,
+              "cacheRead": 88000000,
+              "cacheWrite": 0,
+              "complete": true,
+              "approximate": false,
+              "current": true
+            }
+          ]
+        },
+        "sevenDay": {
+          "pct": 41,
+          "usageFetchedAt": "2026-12-10T05:40:00Z",
+          "resetsAt": "2026-12-14T08:40:00Z",
+          "windows": [
+            {
+              "start": "2026-11-16T08:40:00Z",
+              "end": "2026-11-23T08:40:00Z",
+              "sent": 0,
+              "received": 0,
+              "cacheRead": null,
+              "cacheWrite": null,
+              "complete": false,
+              "approximate": false,
+              "current": false
+            },
+            {
+              "start": "2026-11-23T08:40:00Z",
+              "end": "2026-11-30T08:40:00Z",
+              "sent": 88001000,
+              "received": 410000,
+              "cacheRead": 88000000,
+              "cacheWrite": 0,
+              "complete": true,
+              "approximate": false,
+              "current": false
+            },
+            {
+              "start": "2026-11-30T08:40:00Z",
+              "end": "2026-12-07T08:40:00Z",
+              "sent": 0,
+              "received": 0,
+              "cacheRead": 0,
+              "cacheWrite": 0,
+              "complete": true,
+              "approximate": false,
+              "current": false
+            },
+            {
+              "start": "2026-12-07T08:40:00Z",
+              "end": "2026-12-14T08:40:00Z",
+              "sent": 0,
+              "received": 0,
+              "cacheRead": 0,
+              "cacheWrite": 0,
+              "complete": true,
+              "approximate": false,
+              "current": true
+            }
+          ]
+        },
+        "fiveHour": {
+          "pct": 41,
+          "usageFetchedAt": "2026-12-10T05:40:00Z",
+          "resetsAt": "2026-12-10T09:40:00Z",
+          "rebuildConfirmed": false,
+          "windows": [
+            {
+              "start": "2026-11-23T08:50:00Z",
+              "end": "2026-11-23T13:50:00Z",
+              "sent": 88001000,
+              "received": 410000,
+              "cacheRead": 88000000,
+              "cacheWrite": 0,
+              "complete": true,
+              "approximate": true,
+              "current": false
+            },
+            {
+              "start": "2026-12-10T04:40:00Z",
+              "end": "2026-12-10T09:40:00Z",
+              "sent": 0,
+              "received": 0,
+              "cacheRead": 0,
+              "cacheWrite": 0,
+              "complete": true,
+              "approximate": false,
+              "current": true
+            }
+          ]
+        }
+      },
+      {
+        "number": 10,
+        "email": "busy@example.com",
+        "billing": {
+          "anchor": "subscription",
+          "windows": [
+            {
+              "start": "2026-11-01T12:00:00Z",
+              "end": "2026-12-01T12:00:00Z",
+              "sent": 0,
+              "received": 0,
+              "cacheRead": null,
+              "cacheWrite": null,
+              "complete": false,
+              "approximate": false,
+              "current": false
+            },
+            {
+              "start": "2026-12-01T12:00:00Z",
+              "end": "2027-01-01T12:00:00Z",
+              "sent": 72000900,
+              "received": 330000,
+              "cacheRead": 72000000,
+              "cacheWrite": 0,
+              "complete": true,
+              "approximate": false,
+              "current": true
+            }
+          ]
+        }
+      },
+      {
+        "number": 11,
+        "email": "expired@example.com",
+        "billing": {
+          "anchor": "calendar",
+          "windows": [
+            {
+              "start": "2026-10-31T23:00:00Z",
+              "end": "2026-11-30T23:00:00Z",
+              "sent": 0,
+              "received": 0,
+              "cacheRead": null,
+              "cacheWrite": null,
+              "complete": false,
+              "approximate": false,
+              "current": false
+            },
+            {
+              "start": "2026-11-30T23:00:00Z",
+              "end": "2026-12-31T23:00:00Z",
+              "sent": 0,
+              "received": 0,
+              "cacheRead": 0,
+              "cacheWrite": 0,
+              "complete": true,
+              "approximate": false,
+              "current": true
+            }
+          ]
+        },
+        "sevenDay": {
+          "pct": 41,
+          "usageFetchedAt": "2026-12-10T08:20:00Z",
+          "resetsAt": "2026-12-14T08:40:00Z",
+          "windows": [
+            {
+              "start": "2026-11-16T08:40:00Z",
+              "end": "2026-11-23T08:40:00Z",
+              "sent": 0,
+              "received": 0,
+              "cacheRead": null,
+              "cacheWrite": null,
+              "complete": false,
+              "approximate": false,
+              "current": false
+            },
+            {
+              "start": "2026-11-23T08:40:00Z",
+              "end": "2026-11-30T08:40:00Z",
+              "sent": 0,
+              "received": 0,
+              "cacheRead": 0,
+              "cacheWrite": 0,
+              "complete": true,
+              "approximate": false,
+              "current": false
+            },
+            {
+              "start": "2026-11-30T08:40:00Z",
+              "end": "2026-12-07T08:40:00Z",
+              "sent": 0,
+              "received": 0,
+              "cacheRead": 0,
+              "cacheWrite": 0,
+              "complete": true,
+              "approximate": false,
+              "current": false
+            },
+            {
+              "start": "2026-12-07T08:40:00Z",
+              "end": "2026-12-14T08:40:00Z",
+              "sent": 0,
+              "received": 0,
+              "cacheRead": 0,
+              "cacheWrite": 0,
+              "complete": true,
+              "approximate": false,
+              "current": true
+            }
+          ]
+        },
+        "fiveHour": {
+          "pct": 41,
+          "usageFetchedAt": "2026-12-10T08:20:00Z",
+          "resetsAt": "2026-12-10T09:40:00Z",
+          "rebuildConfirmed": false,
+          "windows": [
+            {
+              "start": "2026-12-10T04:40:00Z",
+              "end": "2026-12-10T09:40:00Z",
+              "sent": 0,
+              "received": 0,
+              "cacheRead": 0,
+              "cacheWrite": 0,
+              "complete": true,
+              "approximate": false,
+              "current": true
+            }
+          ]
+        }
+      },
+      {
+        "number": 12,
+        "email": "idle@example.com",
+        "billing": {
+          "anchor": "subscription",
+          "windows": [
+            {
+              "start": "2026-11-06T09:00:00Z",
+              "end": "2026-12-06T09:00:00Z",
+              "sent": 0,
+              "received": 0,
+              "cacheRead": null,
+              "cacheWrite": null,
+              "complete": false,
+              "approximate": false,
+              "current": false
+            },
+            {
+              "start": "2026-12-06T09:00:00Z",
+              "end": "2027-01-06T09:00:00Z",
+              "sent": 4000600,
+              "received": 45200,
+              "cacheRead": 4000000,
+              "cacheWrite": 0,
+              "complete": true,
+              "approximate": false,
+              "current": true
+            }
+          ]
+        },
+        "sevenDay": {
+          "pct": 5,
+          "usageFetchedAt": "2026-12-10T02:40:00Z",
+          "resetsAt": "2026-12-13T08:40:00Z",
+          "windows": [
+            {
+              "start": "2026-11-15T08:40:00Z",
+              "end": "2026-11-22T08:40:00Z",
+              "sent": 0,
+              "received": 0,
+              "cacheRead": null,
+              "cacheWrite": null,
+              "complete": false,
+              "approximate": false,
+              "current": false
+            },
+            {
+              "start": "2026-11-22T08:40:00Z",
+              "end": "2026-11-29T08:40:00Z",
+              "sent": 0,
+              "received": 0,
+              "cacheRead": 0,
+              "cacheWrite": 0,
+              "complete": true,
+              "approximate": false,
+              "current": false
+            },
+            {
+              "start": "2026-11-29T08:40:00Z",
+              "end": "2026-12-06T08:40:00Z",
+              "sent": 0,
+              "received": 0,
+              "cacheRead": 0,
+              "cacheWrite": 0,
+              "complete": true,
+              "approximate": false,
+              "current": false
+            },
+            {
+              "start": "2026-12-06T08:40:00Z",
+              "end": "2026-12-13T08:40:00Z",
+              "sent": 4000600,
+              "received": 45200,
+              "cacheRead": 4000000,
+              "cacheWrite": 0,
+              "complete": true,
+              "approximate": false,
+              "current": true
+            }
+          ]
+        },
+        "fiveHour": {
+          "pct": 0.0,
+          "usageFetchedAt": "2026-12-10T02:40:00Z",
+          "rebuildConfirmed": false,
+          "windows": [
+            {
+              "start": "2026-12-07T08:50:00Z",
+              "end": "2026-12-07T13:50:00Z",
+              "sent": 4000600,
+              "received": 45200,
+              "cacheRead": 4000000,
+              "cacheWrite": 0,
+              "complete": true,
+              "approximate": true,
+              "current": false
+            }
+          ]
+        }
+      },
+      {
+        "number": 13,
+        "email": "setup-token-13@token.local",
+        "billing": {
+          "anchor": "calendar",
+          "windows": [
+            {
+              "start": "2026-10-31T23:00:00Z",
+              "end": "2026-11-30T23:00:00Z",
+              "sent": 0,
+              "received": 0,
+              "cacheRead": null,
+              "cacheWrite": null,
+              "complete": false,
+              "approximate": false,
+              "current": false
+            },
+            {
+              "start": "2026-11-30T23:00:00Z",
+              "end": "2026-12-31T23:00:00Z",
+              "sent": 812,
+              "received": 96,
+              "cacheRead": 0,
+              "cacheWrite": 0,
+              "complete": true,
+              "approximate": false,
+              "current": true
+            }
+          ]
+        },
+        "sevenDay": {
+          "pct": 100,
+          "usageFetchedAt": "2026-12-10T08:40:00Z",
+          "resetsAt": "2026-12-11T08:40:00Z",
+          "windows": [
+            {
+              "start": "2026-11-13T08:40:00Z",
+              "end": "2026-11-20T08:40:00Z",
+              "sent": 0,
+              "received": 0,
+              "cacheRead": null,
+              "cacheWrite": null,
+              "complete": false,
+              "approximate": false,
+              "current": false
+            },
+            {
+              "start": "2026-11-20T08:40:00Z",
+              "end": "2026-11-27T08:40:00Z",
+              "sent": 0,
+              "received": 0,
+              "cacheRead": 0,
+              "cacheWrite": 0,
+              "complete": true,
+              "approximate": false,
+              "current": false
+            },
+            {
+              "start": "2026-11-27T08:40:00Z",
+              "end": "2026-12-04T08:40:00Z",
+              "sent": 0,
+              "received": 0,
+              "cacheRead": 0,
+              "cacheWrite": 0,
+              "complete": true,
+              "approximate": false,
+              "current": false
+            },
+            {
+              "start": "2026-12-04T08:40:00Z",
+              "end": "2026-12-11T08:40:00Z",
+              "sent": 812,
+              "received": 96,
+              "cacheRead": 0,
+              "cacheWrite": 0,
+              "complete": true,
+              "approximate": false,
+              "current": true
+            }
+          ]
+        }
+      }
+    ]
+  },
+  "tokenScan": {
+    "scannedAt": "2026-12-10T08:40:00Z",
+    "complete": true,
+    "pendingUntil": null,
+    "historyFrom": "2026-11-20T08:00:00Z",
+    "modelsFrom": "2026-11-20T08:00:00Z"
+  }
+}
