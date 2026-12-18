@@ -158,7 +158,7 @@ class TestSetAccountThreshold(PolicyStoreBase):
         s.set_account_threshold("account-3@example.test", 90.0)
         assert self._record(s, "3")["threshold"] == pytest.approx(90.0)
 
-    def test_unknown_identifier_raises_and_writes_nothing(self, temp_home: Path):
+    def test_unknown_identifier_on_a_migrated_roster_raises_and_writes_nothing(self, temp_home: Path):
         s = self._fleet(temp_home)
         before = s.sequence_file.read_bytes()
         with pytest.raises(AccountNotFoundError):
@@ -166,6 +166,30 @@ class TestSetAccountThreshold(PolicyStoreBase):
         assert s.sequence_file.read_bytes() == before, (
             "a failed resolve must leave sequence.json byte-identical"
         )
+
+    def test_unknown_identifier_on_a_pre_org_roster_keeps_only_the_backfill(
+        self, temp_home: Path
+    ):
+        """Resolving the identifier backfills the organisation fields first,
+        as any read does, and that write stays when the identifier is then
+        rejected. Nothing else in the file changes."""
+        s = self._fleet(temp_home)
+        data = s._get_sequence_data() or {}
+        for record in data["accounts"].values():
+            record.pop("organizationUuid")
+            record.pop("organizationName")
+        s._write_json(s.sequence_file, data)
+
+        with pytest.raises(AccountNotFoundError):
+            s.set_account_threshold("nope@example.test", 85.0)
+
+        after = s._get_sequence_data() or {}
+        for record in after["accounts"].values():
+            assert record.pop("organizationUuid") == ""
+            assert record.pop("organizationName") == ""
+        after.pop("lastUpdated")
+        data.pop("lastUpdated")
+        assert after == data
 
     def test_no_managed_accounts_raises_config_error(self, temp_home: Path):
         s = self._setup(temp_home)

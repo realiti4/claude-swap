@@ -2527,8 +2527,12 @@ class ClaudeAccountSwitcher:
         does its write there. FileLock is not reentrant, so nothing in the
         body may take it; the org-field migration in ``resolve_account``
         sees it held and does not take it again. Every raising path here
-        comes before any write, so a rejected call leaves ``sequence.json``
-        byte-identical.
+        comes before the setter's write, so a rejected call leaves every
+        record's settings as they were. On a roster from before organisation
+        support, ``resolve_account`` first backfills the organisation fields
+        and ``lastUpdated``, as any read through
+        ``_get_sequence_data_migrated`` does, and that write stays even when
+        the identifier is then rejected.
 
         Yields:
             ``(account_num, email, data, record)``.
