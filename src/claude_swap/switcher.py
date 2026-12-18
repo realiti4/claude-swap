@@ -4720,6 +4720,17 @@ class ClaudeAccountSwitcher:
         identity = self._live_login_identity(ask_server=False)
         return identity is not None and identity == (email, org_uuid or "")
 
+    def _login_ids_without_pin_stamp(self, creds: str):
+        """The account ids a login carries, minus the pinned account's stamp.
+
+        Under a pin Claude Code stamps the pinned account's ids on whatever
+        login is live, so they say nothing about whose login it is. Without a
+        pin the ids are read as they are.
+        """
+        from claude_swap import pin
+
+        return oauth.login_account_ids(pin.without_pinned_ids(self, creds))
+
     def _live_login_is_slots(
         self, live: str, account_num: str, email: str, org_uuid: str
     ) -> bool:
@@ -4739,7 +4750,7 @@ class ClaudeAccountSwitcher:
         nothing: a login without them, an empty or non-OAuth store, a slot
         with no recorded uuid.
         """
-        ids = oauth.login_account_ids(live)
+        ids = self._login_ids_without_pin_stamp(live)
         if ids:
             data = self._get_sequence_data() or {}
             owner = self._slot_for_login_ids(data, *ids)
@@ -4959,7 +4970,7 @@ class ClaudeAccountSwitcher:
         if not live or active.keychain_unavailable or active.degraded:
             return label_slot, active
         ruled_out: set[str] = set()
-        ids = oauth.login_account_ids(live)
+        ids = self._login_ids_without_pin_stamp(live)
         if ids:
             owner = self._slot_for_login_ids(data, *ids)
             if owner is not None:
@@ -10221,7 +10232,7 @@ class ClaudeAccountSwitcher:
         ids settle nothing because this slot records no uuid, gets
         :meth:`_verdict_without_identity`.
         """
-        ids = oauth.login_account_ids(original_creds)
+        ids = self._login_ids_without_pin_stamp(original_creds)
         owner = self._slot_for_login_ids(data, *ids) if ids else None
         if owner is not None and owner != current_account:
             return self._foreign_verdict(owner, original_creds, data)

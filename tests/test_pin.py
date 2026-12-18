@@ -13450,3 +13450,77 @@ class TestAPinKeepsItsIdsOutOfSlotBackups:
         assert self._ids(backed_up) == {}
         assert sw._read_account_credentials("1", "test@example.com") == slot1, (
             "DEFECT: a listed account's login stamped with the pin landed in slot 1")
+
+
+class TestPinStampDoesNotNameTheActiveSlot:
+    """Claude Code stamps the pinned account's ids on whatever login is live.
+    Those ids are not evidence of which slot the login belongs to."""
+
+    PIN = ("pin@example.com", "org-1", "uuid-1")
+    TWO = ("two@example.com", "org-2", "uuid-2")
+    LIVE = ("live@example.com", "org-3", "uuid-3")
+
+    @staticmethod
+    def _creds(at, rt, ids=None):
+        d = {"accessToken": at, "refreshToken": rt, "expiresAt": 4102444800000,
+             "refreshTokenExpiresAt": 4102444800000, "scopes": ["user:inference"]}
+        if ids:
+            d["accountUuid"], d["organizationUuid"] = ids
+        return json.dumps({"claudeAiOauth": d})
+
+    def _build(self, temp_home, stamped_ids, live_slot="3"):
+        from claude_swap import settings as _s
+        from claude_swap.models import Platform
+        from claude_swap.switcher import ClaudeAccountSwitcher
+
+        s = ClaudeAccountSwitcher()
+        s.platform = Platform.LINUX
+        s._setup_directories()
+        rows = (self.PIN, self.TWO, self.LIVE)
+        accounts = {str(n): {"email": e, "uuid": u, "organizationUuid": o,
+                             "organizationName": "", "added": "2024-01-01T00:00:00Z"}
+                    for n, (e, o, u) in enumerate(rows, start=1)}
+        s._write_json(s.sequence_file, {"activeAccountNumber": 3,
+                                        "lastUpdated": "2024-01-01T00:00:00Z",
+                                        "sequence": [1, 2, 3], "accounts": accounts})
+        for n, (e, o, u) in enumerate(rows, start=1):
+            s._write_account_credentials(str(n), e, self._creds(f"at-{n}-old", f"rt-{n}-old"))
+            s._write_account_config(str(n), e, json.dumps({"oauthAccount": {
+                "emailAddress": e, "organizationUuid": o, "accountUuid": u}}))
+        _s.atomic_write_json(_s.settings_path(s.backup_dir), {"remoteControl": {
+            "pinnedEmail": self.PIN[0], "pinnedOrganizationUuid": self.PIN[1]}})
+        (temp_home / ".claude.json").write_text(json.dumps({"oauthAccount": {
+            "emailAddress": self.PIN[0], "organizationUuid": self.PIN[1],
+            "accountUuid": self.PIN[2]}}))
+        live = self._creds(f"at-{live_slot}-new", f"rt-{live_slot}-old" if live_slot == "1" else "rt-3-new", stamped_ids)
+        (temp_home / ".claude" / ".credentials.json").write_text(live)
+        return s, live
+
+    def _profile(self, who):
+        return lambda _token: {"uuid": who[2], "email": who[0], "organizationUuid": who[1]}
+
+    def test_a_stamped_login_of_another_slot_stays_that_slot(self, temp_home):
+        from unittest.mock import patch
+
+        s, live = self._build(temp_home, (self.PIN[2], self.PIN[1]))
+        with patch("claude_swap.oauth.fetch_oauth_profile",
+                   side_effect=self._profile(self.LIVE)), \
+             patch.object(s._logger, "warning", wraps=s._logger.warning) as warn:
+            num = s.current_account_number()
+            assert num == "3"
+            assert s._live_login_is_slots(live, "3", *self.LIVE[:2]) is True
+            assert s._live_login_is_slots(live, "1", *self.PIN[:2]) is False
+            row = s._get_sequence_data()["accounts"]["3"]
+            s._resync_rotated_backup(num, row["email"], row["organizationUuid"], live)
+        said = " ".join(" ".join(str(c.args[0]).split()) for c in warn.call_args_list if c.args)
+        assert "foreign credential under a stale config" not in said
+        backup = s._read_account_credentials("3", self.LIVE[0])
+        assert json.loads(backup)["claudeAiOauth"]["refreshToken"] == "rt-3-new"
+
+    def test_a_genuine_login_as_the_pinned_account_stays_the_pinned_slot(self, temp_home):
+        from unittest.mock import patch
+
+        s, live = self._build(temp_home, (self.PIN[2], self.PIN[1]), live_slot="1")
+        with patch("claude_swap.oauth.fetch_oauth_profile",
+                   side_effect=self._profile(self.PIN)):
+            assert s.current_account_number() == "1"
