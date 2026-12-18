@@ -8844,25 +8844,31 @@ class TestSwitchLogNamesItsReason:
         assert any(isinstance(e, SwitchEvent) for e in harness.events)
 
     @pytest.mark.parametrize(
-        ("departed", "left", "found"),
+        ("rewrite", "left", "found"),
         [
-            ({"number": None, "email": "x@example.com"}, "unmanaged",
-             "the switch left an account cswap does not manage"),
-            (None, "none", "the switch found no live login"),
+            (lambda config: config.pop("oauthAccount"), "none",
+             ".claude.json named no account"),
+            (lambda config: config["oauthAccount"].update(
+                emailAddress="x@example.com", accountUuid="uuid-x",
+            ), "unmatched", "the account .claude.json named matched no slot"),
         ],
-        ids=["unmanaged", "no-live-login"],
+        ids=["no-config-account", "unmatched-config-account"],
     )
-    def test_a_departure_with_no_account_number_is_named(
-        self, harness, caplog, departed, left, found
+    def test_a_departure_with_no_account_number_names_the_config(
+        self, harness, caplog, rewrite, left, found
     ):
-        # The live login is no managed account by the time the switch runs,
-        # though the check judged slot 1: the switch reports a `from` with no
-        # number, or none at all.
+        # The check judged slot 1, whose login stays live. Before the switch
+        # runs, .claude.json is rewritten to name no account, or one no slot
+        # holds, so the switch reports a `from` with no number, or none at
+        # all. That is a statement about the config, not the live login.
         real_switch = harness.switcher.switch_to
+        config_path = harness.temp_home / ".claude.json"
 
         def switch_to(number, **kwargs):
-            result = real_switch(number, **kwargs)
-            return {**result, "from": departed}
+            config = json.loads(config_path.read_text())
+            rewrite(config)
+            config_path.write_text(json.dumps(config))
+            return real_switch(number, **kwargs)
 
         with (
             caplog.at_level(logging.INFO, logger="claude-swap"),

@@ -2873,7 +2873,7 @@ class AutoSwitchEngine:
             if departed is None:
                 left_label = "none"
             elif departed.get("number") is None:
-                left_label = "unmanaged"
+                left_label = "unmatched"
             else:
                 left_label = str(departed["number"])
             try:
@@ -2941,10 +2941,11 @@ class AutoSwitchEngine:
         the log is the record that explains a night of switches later.
 
         ``left`` is the account the switch actually left: its number,
-        ``unmanaged`` when the live login is an account cswap does not
-        manage, or ``none`` when there was no live login. A manual switch
-        during the tick can make it another than ``current``, and the line
-        then names both.
+        ``unmatched`` when the account ``.claude.json`` named matched no
+        slot, or ``none`` when it named no account. Neither says whether a
+        live login was there: the switch reads the config's label, not the
+        login. A manual switch during the tick can make ``left`` another
+        than ``current``, and the line then names both.
 
         ``failure`` is the failure that set an ``active-stale`` or
         ``failover`` trigger, read before a refetch replaced ``usage``.
@@ -2985,8 +2986,8 @@ class AutoSwitchEngine:
         reason = f"{trigger} (strategy {settings.strategy}): {from_side}; {to_side}"
         if left != current:
             found = {
-                "unmanaged": "the switch left an account cswap does not manage",
-                "none": "the switch found no live login",
+                "unmatched": "the account .claude.json named matched no slot",
+                "none": ".claude.json named no account",
             }.get(left, f"the switch left account {left}")
             reason = f"{found}; the check judged account {current}: {reason}"
         return reason
