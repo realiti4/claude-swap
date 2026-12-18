@@ -8591,6 +8591,31 @@ class TestSwitchLogNamesItsReason:
             "unreadable (no credentials) on this check, "
         )
 
+    def test_a_failover_on_a_reading_with_no_window_names_that_reading(
+        self, temp_home, caplog
+    ):
+        """The decision ran on a recent reading that has no window figure,
+        not on the 429 the store kept from an earlier fetch, so the line
+        names the reading."""
+        h = self._three(temp_home, unhealthy_ticks=1)
+        now = h.clock.now
+        with caplog.at_level(logging.INFO, logger="claude-swap"):
+            h.tick_with_entries({
+                "1": UsageEntry(
+                    last_good={"five_hour": None, "seven_day": None},
+                    fetched_at=now,
+                    age_s=0.0,
+                    last_error="http-429",
+                ),
+                "2": _entry_for(_usage(10), now),
+                "3": _entry_for(_usage(50), now),
+            })
+        [line] = self._lines(caplog)
+        assert line.startswith(
+            "Auto switch 1 -> 2: failover (strategy best): account 1 usage "
+            "unreadable (no window in the reading) on this check, "
+        )
+
     def test_dry_run_writes_no_switch_line(self, harness, caplog):
         harness.engine = harness._make_engine(dry_run=True)
         with caplog.at_level(logging.INFO, logger="claude-swap"):

@@ -1274,6 +1274,10 @@ class AutoSwitchEngine:
                 else (100.0 - active_headroom) < thresholds[current]
             )
         active_entry = entries.get(current)
+        # For the switch log line: the failure that set an active-stale or
+        # failover trigger, taken where the trigger is decided and before a
+        # refetch below replaces `entries` and `usage`.
+        active_failure: str | None = None
         if (active_headroom is None or below) and _active_reading_blind(
             active_entry, self.clock()
         ):
@@ -1294,6 +1298,7 @@ class AutoSwitchEngine:
                 )
                 return TickOutcome.NO_ACTION
             trigger = "active-stale"
+            active_failure = active_entry.last_error
         elif active_headroom is not None:
             self._unhealthy_ticks = 0
             self._idle_hold_since = None
@@ -1395,18 +1400,19 @@ class AutoSwitchEngine:
                 )
                 return TickOutcome.NO_ACTION
             trigger = "failover"
-
-        # For the switch log line: the failure that set the trigger, read
-        # before a refetch below replaces `entries` and `usage`. A sentinel
-        # decides ahead of a stored fetch error, as in `decision_value`.
-        active_failure: str | None = None
-        if trigger in ("active-stale", "failover"):
+            # What the headroom-less decision value was: a sentinel, a
+            # reading with no window figure, or no trusted reading, whose
+            # cause is the stored fetch error.
             active_value = usage.get(current)
-            active_failure = (
-                active_value if isinstance(active_value, str)
-                else (active_entry.last_error if active_entry is not None else None)
-                or "no reading"
-            )
+            if isinstance(active_value, str):
+                active_failure = active_value
+            elif active_value is not None:
+                active_failure = "no window in the reading"
+            else:
+                active_failure = (
+                    active_entry.last_error if active_entry is not None else None
+                ) or "no reading"
+
         unhealthy_ticks = self._unhealthy_ticks
 
         if (
