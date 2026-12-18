@@ -838,6 +838,18 @@ class TestAccountRowDisabled:
         assert "disabled" not in row
 
 
+def test_the_relogin_remedy_runs_from_any_active_slot():
+    """A slot is normally quarantined while some OTHER account is active.
+    `cswap add` captures the ACTIVE credential and refuses then, which is why
+    the remedy once named a switch first. `cswap login` signs a slot in
+    without touching the active login, so the remedy needs no switch."""
+    from claude_swap.switcher import SENTINEL_NOTES
+    from claude_swap.json_output import USAGE_RELOGIN_REQUIRED
+    relogin = SENTINEL_NOTES[USAGE_RELOGIN_REQUIRED]
+    assert relogin.endswith("cswap login"), relogin
+    assert "switch" not in relogin.lower(), relogin
+
+
 class TestUsageFromJson:
     """``list --json`` usage read back into the internal dict (import-usage)."""
 
