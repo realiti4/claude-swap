@@ -17,7 +17,7 @@ cswap run                       # the account mapped to this directory (see cswa
 
 You can run the same account in several terminals; they share one profile.
 
-API-key accounts cannot be run in session mode. Make one your default login with `cswap switch` instead.
+An API-key account runs the same way. Its profile holds no login, only the onboarding state and the key's approval, so Claude Code does not ask about the key. The key itself is not copied: `cswap run` hands it to claude as `ANTHROPIC_API_KEY`, and drops any other auth variable of your shell. Running the account that is your default login behaves as for any account.
 
 ## Profiles
 

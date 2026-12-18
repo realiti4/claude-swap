@@ -75,6 +75,7 @@ from typing import TYPE_CHECKING, NoReturn
 
 from claude_swap import macos_keychain, spawn
 from claude_swap.claude_locks import proper_lockfile
+from claude_swap.credentials import approved_form, looks_like_api_key
 from claude_swap.exceptions import (
     AccountNotFoundError,
     ClaudeCodeLockTimeout,
@@ -836,9 +837,6 @@ class SessionManager:
         # The guards and the fast path below judge this account, so it is the
         # one setup_session has to find under ``identifier`` as well.
         identity = (email, org_uuid)
-        # Guard before the same-account direct-launch fast path below (which
-        # _exec's claude and never returns) — and before setup_session.
-        self._ensure_not_api_key(account_num, email)
 
         config_dir_preset = os.environ.get("CLAUDE_CONFIG_DIR")
         # Same-account fast path: never create a second credential copy
@@ -916,15 +914,21 @@ class SessionManager:
                 "credential store than the selected account's profile."
             )
 
-        session_dir, account_num, email = self.setup_session(
-            identifier, share, requested_history, expected_identity=identity
-        )
+        if self.switcher._account_kind(account_num) == "api_key":
+            session_dir, env = self._setup_api_key_session(
+                account_num, email, identity, share, share_history
+            )
+        else:
+            session_dir, account_num, email = self.setup_session(
+                identifier, share, requested_history, expected_identity=identity
+            )
+            env = _probe_env(session_dir)
 
         print(
             f"{accent('Launching')} Account-{account_num} ({email}) "
             f"{muted('[session mode]')}"
         )
-        self._exec(claude_bin, claude_args, env=_probe_env(session_dir))
+        self._exec(claude_bin, claude_args, env=env)
 
     def _history_on_the_fast_path(
         self, session_dir: Path, share_history: bool
@@ -1101,18 +1105,78 @@ class SessionManager:
         raise AssertionError("unreachable")  # pragma: no cover
 
     def _ensure_not_api_key(self, account_num: str, email: str) -> None:
-        """Reject API-key accounts in session mode (not supported yet).
+        """Reject API-key accounts where a session needs an OAuth login.
 
-        Session bootstrap is OAuth-shaped — it seeds ``.credentials.json`` and
-        ``_is_session_valid`` requires ``authMethod == "claude.ai"`` — so an API-key
-        account would otherwise fail validation opaquely. Raise early with guidance.
+        ``setup_session`` seeds ``.credentials.json`` and ``_is_session_valid``
+        requires ``authMethod == "claude.ai"``, so an API-key account would
+        otherwise fail validation opaquely. ``run`` does not come here: it
+        launches such an account through ``_setup_api_key_session``.
         """
         if self.switcher._account_kind(account_num) == "api_key":
             raise SessionError(
                 f"Account-{account_num} ({email}) is an API-key account; "
-                "'cswap run' (session mode) does not support API-key accounts yet. "
-                "Use 'cswap --switch-to' to make it your default login instead."
+                "a login-seeded session profile does not support API-key "
+                "accounts. Launch it with 'cswap run' instead."
             )
+
+    def _setup_api_key_session(
+        self,
+        account_num: str,
+        email: str,
+        identity: tuple[str, str],
+        share: bool,
+        share_history: bool,
+    ) -> tuple[Path, dict[str, str]]:
+        """Prepare a session profile for an API-key account; returns it and
+        the launch env.
+
+        An API key has no login to seed, so the profile holds only the
+        onboarding state and the key's approval (``customApiKeyResponses``,
+        which Claude Code asks about otherwise). The key itself goes to the
+        launched claude as ``ANTHROPIC_API_KEY`` and is written nowhere new:
+        Claude Code 2.1.346 reports ``authMethod: api_key`` from it in a fresh
+        profile (``claude auth status --json``). The other auth overrides are
+        dropped as in ``_probe_env``.
+        """
+        session_dir = session_dir_for(self.switcher.backup_dir, account_num, email)
+        with FileLock(self.switcher.lock_file, timeout=_BOOTSTRAP_LOCK_TIMEOUT):
+            # Swap and move renumber slots under this lock: once the slot is
+            # seen to hold this account, the key read below is its own.
+            self._resolve_expecting(account_num, identity)
+            key = self.switcher.read_account_credentials(account_num, email).strip()
+            if not looks_like_api_key(key):
+                raise SessionError(
+                    f"Account-{account_num} has no stored API key. "
+                    f"Re-add with: cswap add-token --slot {account_num}"
+                )
+            session_dir.mkdir(parents=True, exist_ok=True)
+            if sys.platform != "win32":
+                os.chmod(session_dir, 0o700)
+            config_path = session_dir / ".claude.json"
+            config: dict = {}
+            if config_path.exists():
+                try:
+                    config = json.loads(config_path.read_text(encoding="utf-8")) or {}
+                except (json.JSONDecodeError, OSError):
+                    config = {}
+            responses = config.get("customApiKeyResponses")
+            if not isinstance(responses, dict):
+                responses = {}
+            approved = responses.get("approved")
+            if not isinstance(approved, list):
+                approved = []
+            if approved_form(key) not in approved:
+                approved.append(approved_form(key))
+            responses["approved"] = approved
+            responses.setdefault("rejected", [])
+            config["customApiKeyResponses"] = responses
+            config["hasCompletedOnboarding"] = True
+            config.setdefault("theme", "dark")
+            atomic_write_text(config_path, json.dumps(config, indent=2))
+            self._sync_sharing(session_dir, share, share_history)
+        env = _probe_env(session_dir)
+        env["ANTHROPIC_API_KEY"] = key
+        return session_dir, env
 
     @staticmethod
     def _account_changed_error(identifier: str, email: str) -> SessionError:
