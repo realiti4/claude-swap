@@ -5544,8 +5544,10 @@ class ClaudeAccountSwitcher:
     def remove_account(self, identifier: str, assume_yes: bool = False) -> None:
         """Remove account from managed accounts.
 
-        When ``assume_yes`` is True the confirmation prompt is skipped (used by
-        the TUI, which collects confirmation before calling).
+        When ``assume_yes`` is True nothing is asked (``cswap remove --yes``,
+        and the TUI, which collects confirmation before calling): the
+        confirmation prompt is skipped, and an address that names several
+        accounts is refused instead of asking which one.
         """
         self._refuse_session_shell()
         if not self.sequence_file.exists():
@@ -5568,6 +5570,11 @@ class ClaudeAccountSwitcher:
                     num for num, acc in (data or {}).get("accounts", {}).items()
                     if acc.get("email") == identifier
                 ]
+                if len(matches) > 1 and assume_yes:
+                    raise ValidationError(
+                        f"'{identifier}' names {len(matches)} accounts "
+                        f"({', '.join(matches)}): remove one by its number"
+                    )
                 if len(matches) > 1:
                     print(f"Multiple accounts found for '{identifier}':")
                     for num in matches:
