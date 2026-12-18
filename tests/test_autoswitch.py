@@ -8428,6 +8428,36 @@ class TestSwitchLogNamesItsReason:
             "ranked; " in line
         )
 
+    def test_the_out_of_rotation_reason_is_the_one_the_tick_ranked_on(
+        self, temp_home, caplog
+    ):
+        """`cswap enable 1` lands after the tick ranked and before the line
+        is built: the line still says why the tick held account 1 out."""
+        h = self._three(temp_home, strategy="priority-consume-first")
+        h.switcher.set_account_priority("1", 100)
+        h.switcher.set_account_priority("2", 1)
+        h.switcher.set_account_disabled("1", True)
+        now = h.clock.now
+        real_switch = h.switcher.switch_to
+
+        def enable_then_switch(*args, **kwargs):
+            h.switcher.set_account_disabled("1", False)
+            return real_switch(*args, **kwargs)
+
+        with (
+            caplog.at_level(logging.INFO, logger="claude-swap"),
+            patch.object(h.switcher, "switch_to", side_effect=enable_then_switch),
+        ):
+            h.tick_with_usage({
+                "1": _usage7(20, 20, _iso_at(now + 3600)),
+                "2": _usage7(10, 10, _iso_at(now + 7200)),
+                "3": _usage7(10, 10, _iso_at(now + 9000)),
+            })
+        [line] = self._lines(caplog)
+        assert (
+            ", priority 100, out of rotation (disabled) so not ranked; " in line
+        )
+
     def test_active_stale(self, temp_home, caplog):
         h = self._three(temp_home, unhealthy_ticks=1)
         now = h.clock.now

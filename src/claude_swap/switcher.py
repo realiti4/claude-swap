@@ -2420,13 +2420,23 @@ class ClaudeAccountSwitcher:
         valid explicit ``cswap switch <num|email>`` targets — they are only
         held out of automatic rotation and the usage-aware strategies.
         """
+        return self.rotation_standing()[0]
+
+    def rotation_standing(self) -> tuple[list[str], dict[str, str]]:
+        """``switchable_account_numbers``, and from the same read why each
+        other sequenced slot is held out: ``disabled``, or ``no usable
+        stored login``."""
         data = self._get_sequence_data() or {}
-        return [
-            str(num)
-            for num in data.get("sequence", [])
-            if self._account_is_switchable(str(num))
-            and not self._disabled_from_data(data, str(num))
-        ]
+        switchable: list[str] = []
+        held_out: dict[str, str] = {}
+        for num in (str(n) for n in data.get("sequence", [])):
+            if self._disabled_from_data(data, num):
+                held_out[num] = "disabled"
+            elif self._account_is_switchable(num):
+                switchable.append(num)
+            else:
+                held_out[num] = "no usable stored login"
+        return switchable, held_out
 
     @staticmethod
     def _disabled_from_data(data: dict, account_num: str) -> bool:
