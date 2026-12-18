@@ -362,48 +362,6 @@ def list_ide_instances(claude_dir: Path | None = None) -> list[IdeInstance]:
     return instances
 
 
-def _desktop_sessions_dirs() -> list[Path]:
-    """Where Claude Desktop files its Claude Code sessions, per platform."""
-    tail = ("Claude", "claude-code-sessions")
-    home = Path.home()
-    if sys.platform == "darwin":
-        return [home.joinpath("Library", "Application Support", *tail)]
-    if sys.platform == "win32":
-        appdata = os.environ.get("APPDATA")
-        return [Path(appdata).joinpath(*tail)] if appdata else []
-    return [home.joinpath(".config", *tail)]
-
-
-def desktop_session_accounts(session_ids: set[str]) -> dict[str, tuple[str, str]]:
-    """``{session id: (account uuid, organization uuid)}`` for the sessions
-    Claude Desktop runs.
-
-    Desktop keeps one record per session at
-    ``claude-code-sessions/<account uuid>/<organization uuid>/local_*.json``
-    (seen on macOS), whose ``cliSessionId`` is the id in Claude Code's own
-    session record. A session with no record, or an unreadable one, is left out.
-    """
-    found: dict[str, tuple[str, str]] = {}
-    records: list[tuple[float, Path]] = []
-    for base in _desktop_sessions_dirs():
-        for path in base.glob("*/*/local_*.json"):
-            try:
-                records.append((path.stat().st_mtime, path))
-            except OSError:
-                continue
-    # Newest first: running sessions are recent, so this stops early.
-    for _mtime, path in sorted(records, reverse=True):
-        if len(found) == len(session_ids):
-            break
-        try:
-            session_id = json.loads(path.read_text(encoding="utf-8"))["cliSessionId"]
-        except (OSError, ValueError, KeyError, TypeError):
-            continue
-        if session_id in session_ids and session_id not in found:
-            found[session_id] = (path.parent.parent.name, path.parent.name)
-    return found
-
-
 def get_running_instances(
     claude_dir: Path | None = None,
 ) -> tuple[list[ClaudeSession], list[IdeInstance]]:

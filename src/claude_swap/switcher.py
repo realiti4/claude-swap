@@ -99,7 +99,7 @@ from claude_swap.paths import (
     get_legacy_backup_root,
     migrate_legacy_backup_dir,
 )
-from claude_swap.process_detection import desktop_session_accounts, get_running_instances
+from claude_swap.process_detection import get_running_instances
 from claude_swap import poll_policy
 from claude_swap.settings import (
     UsageSettings,
@@ -271,11 +271,11 @@ ERROR_NOTES = {
 TOKEN_PLACEHOLDER_DOMAIN = "@token.local"
 
 SENTINEL_NOTES = {
-    USAGE_TOKEN_EXPIRED: "token expired. Retries automatically",
-    USAGE_FOREIGN_CREDENTIAL: "live credential belongs to another account. A switch repairs it",
+    USAGE_TOKEN_EXPIRED: "token expired — refresh deferred this pass; retries automatically",
+    USAGE_FOREIGN_CREDENTIAL: "live credential belongs to another account — a switch repairs it",
     USAGE_API_KEY: "API key (no quota)",
-    USAGE_KEYCHAIN_UNAVAILABLE: "keychain unavailable. Try again",
-    USAGE_RELOGIN_REQUIRED: "re-login needed. Run: cswap login",
+    USAGE_KEYCHAIN_UNAVAILABLE: "keychain unavailable — locked or in use; try again",
+    USAGE_RELOGIN_REQUIRED: "re-login needed — refresh token dead; run: cswap login",
 }
 
 
@@ -488,11 +488,11 @@ def _bar_entry_lines(
             style = pal.muted
         else:
             style = pal.sev_warn
-        head = Text(list_view._sentence(sentinel_note(entry.sentinel, account_num)), style=style)
+        head = Text(sentinel_note(entry.sentinel, account_num), style=style)
         children = []
         last_seen = last_seen_note(entry)
         if last_seen is not None and entry.sentinel != USAGE_API_KEY:
-            children.append(Text(list_view._sentence(last_seen), style=pal.muted))
+            children.append(Text(last_seen, style=pal.muted))
         if compact_login is not None:
             children.append(compact_login)
         return [list_view.to_ansi(t) for t in (head, *list_view.tree(children))]
@@ -506,14 +506,14 @@ def _bar_entry_lines(
             lines[-1].append(suffix, style="dim")
         if login_row is not None:
             lines.append(list_view.login_row_text(*login_row, login_expired, layout))
-        out = [Text(list_view._sentence(head), style=pal.sev_warn)] if head else []
+        out = [Text(head, style=pal.sev_warn)] if head else []
         out.extend(list_view.tree(lines))
         return [list_view.to_ansi(t) for t in out]
 
     detail = "usage unavailable"
     if entry.last_error:
         detail += f" ({ERROR_NOTES.get(entry.last_error, entry.last_error)})"
-    out = [Text(list_view._sentence(detail), style=pal.sev_warn)]
+    out = [Text(detail, style=pal.sev_warn)]
     if compact_login is not None:
         out.extend(list_view.tree([compact_login]))
     return [list_view.to_ansi(t) for t in out]
@@ -7775,7 +7775,6 @@ class ClaudeAccountSwitcher:
                     plan=plan["plan"] if plan else None,
                     plan_age=plan_age,
                     usable_in=usable_in,
-                    plan_end=layout.plan_end,
                 )
                 print(list_view.to_ansi(header))
             else:
@@ -7839,23 +7838,8 @@ class ClaudeAccountSwitcher:
 
                     print(_lv.to_ansi(_lv.rule(layout.columns)))
                     print()
-                sections = None
+                print(bolded("Running instances:"))
                 if layout is not None:
-                    try:
-                        sections = self._session_sections(
-                            accounts_info, seq_data, sessions, ide_instances
-                        )
-                    except Exception:
-                        self._logger.debug("Failed to match sessions to accounts", exc_info=True)
-                print(bolded("Running sessions:" if sections else "Running instances:"))
-                if sections:
-                    from claude_swap import list_view
-
-                    for line in list_view.session_lines(
-                        sections, layout.palette, layout.columns
-                    ):
-                        print(list_view.to_ansi(line))
-                elif layout is not None:
                     from claude_swap import list_view
 
                     for line in list_view.instance_lines(
@@ -7873,50 +7857,6 @@ class ClaudeAccountSwitcher:
                         print(f"  {dimmed('●')} {muted(label)}   {muted(cwd)}  {dimmed(f'({", ".join(parts)})')}")
         except Exception:
             self._logger.debug("Failed to detect running instances", exc_info=True)
-
-    def _session_sections(self, accounts_info, seq_data, sessions, ide_instances) -> list:
-        """The running instances by account: ``[(heading, {(label, folder):
-        counts})]``, an account's section for each account that runs one,
-        then "Other". A Desktop session belongs to the account Desktop files
-        it under. A terminal or VS Code session on the default profile uses
-        the active login. Anything else is left unattributed."""
-        from rich.text import Text
-
-        desktop = desktop_session_accounts(
-            {s.session_id for s in sessions if s.entrypoint == "claude-desktop"}
-        )
-        slots = {
-            (rec.get("uuid"), rec.get("organizationUuid") or ""): num
-            for num, rec in seq_data.get("accounts", {}).items()
-            if rec.get("uuid")
-        }
-        active = next((str(info[0]) for info in accounts_info if info[4]), None)
-        by_slot: dict[str | None, dict] = {}
-
-        def add(slot: str | None, key: tuple[str, str], kind: str) -> None:
-            groups = by_slot.setdefault(slot, {})
-            groups.setdefault(key, {"sessions": 0, "ide": 0})[kind] += 1
-
-        for session in sessions:
-            if session.entrypoint == "claude-desktop":
-                slot = slots.get(desktop.get(session.session_id))
-            elif session.entrypoint in ("cli", "claude-vscode"):
-                slot = active
-            else:
-                slot = None
-            add(slot, (entrypoint_label(session.entrypoint), abbreviate_path(session.cwd)), "sessions")
-        for ide in ide_instances:
-            for folder in ide.workspace_folders:
-                add(active, (ide_short_name(ide.ide_name), abbreviate_path(folder)), "ide")
-        sections = []
-        for info in accounts_info:
-            groups = by_slot.get(str(info[0]))
-            if groups:
-                heading = Text.assemble((f"{info[0]:>3}  ", "dim"), (info[6] or info[1], "bold"))
-                sections.append((heading, groups))
-        if by_slot.get(None):
-            sections.append((Text("Other", style="dim"), by_slot[None]))
-        return sections
 
     def _bar_layout(
         self,

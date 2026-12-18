@@ -693,7 +693,7 @@ def test_the_relogin_note_names_the_account_when_it_is_known():
         SENTINEL_NOTES, USAGE_RELOGIN_REQUIRED, USAGE_API_KEY, sentinel_note,
     )
 
-    assert sentinel_note(USAGE_RELOGIN_REQUIRED, 3).endswith("Run: cswap login 3")
-    assert sentinel_note(USAGE_RELOGIN_REQUIRED).endswith("Run: cswap login")
+    assert sentinel_note(USAGE_RELOGIN_REQUIRED, 3).endswith("run: cswap login 3")
+    assert sentinel_note(USAGE_RELOGIN_REQUIRED).endswith("run: cswap login")
     assert sentinel_note(USAGE_API_KEY, 3) == SENTINEL_NOTES[USAGE_API_KEY]
     assert sentinel_note("some other state", 3) == "some other state"
