@@ -73,7 +73,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, NoReturn
 
-from claude_swap import macos_keychain, spawn
+from claude_swap import macos_keychain, proxy as network_proxy, spawn
 from claude_swap.claude_locks import proper_lockfile
 from claude_swap.exceptions import (
     AccountNotFoundError,
@@ -786,6 +786,29 @@ class SessionManager:
 
     # -- launch ----------------------------------------------------------
 
+    def _managed_proxy_env(
+        self,
+        env: dict[str, str],
+        *,
+        account_num: str | None = None,
+        follow_active: bool = False,
+    ) -> dict[str, str]:
+        """Apply a managed route only when the configured accounts need one."""
+        if follow_active:
+            has_proxies = getattr(self.switcher, "has_account_proxies", None)
+            if has_proxies is None or not has_proxies():
+                return env
+        else:
+            get_proxy = getattr(self.switcher, "account_proxy_url", None)
+            if account_num is None or get_proxy is None or not get_proxy(account_num):
+                return env
+        local_url = network_proxy.start_detached_proxy(
+            self.switcher.sequence_file,
+            None if follow_active else account_num,
+            os.getpid(),
+        )
+        return network_proxy.proxy_environment(env, local_url)
+
     def run(
         self,
         identifier: str,
@@ -894,6 +917,7 @@ class SessionManager:
             env = dict(os.environ)
             # Run on the default login, not on the preset profile.
             env.pop("CLAUDE_CONFIG_DIR", None)
+            env = self._managed_proxy_env(env, follow_active=True)
             self._exec(claude_bin, claude_args, env=env)
         if config_dir_preset:
             warning(
@@ -924,7 +948,10 @@ class SessionManager:
             f"{accent('Launching')} Account-{account_num} ({email}) "
             f"{muted('[session mode]')}"
         )
-        self._exec(claude_bin, claude_args, env=_probe_env(session_dir))
+        env = self._managed_proxy_env(
+            _probe_env(session_dir), account_num=account_num
+        )
+        self._exec(claude_bin, claude_args, env=env)
 
     def _history_on_the_fast_path(
         self, session_dir: Path, share_history: bool
@@ -1070,17 +1097,18 @@ class SessionManager:
         """Launch plain Claude Code with the current default login.
 
         Used by `cswap run` (no account, no ``--require-session``) when the
-        cwd has no mapping, or its mapped account no longer exists. Equivalent
-        to typing `claude` directly: the unmodified environment is passed
-        through (no session profile, no auth-override scrubbing), so whatever
-        the default login resolves to is what runs.
+        cwd has no mapping, or its mapped account no longer exists. With no
+        configured account proxies this is equivalent to typing `claude`
+        directly. A managed proxy makes the launch follow the default login's
+        route while preserving the rest of the environment.
         """
         claude_bin = shutil.which("claude")
         if not claude_bin:
             raise SessionError(
                 "'claude' was not found on PATH. Install Claude Code first."
             )
-        self._exec(claude_bin, claude_args, env=dict(os.environ))
+        env = self._managed_proxy_env(dict(os.environ), follow_active=True)
+        self._exec(claude_bin, claude_args, env=env)
 
     def _exec(self, claude_bin: str, claude_args: list[str], env: dict[str, str]) -> NoReturn:
         """Hand the terminal over to claude. Never returns.

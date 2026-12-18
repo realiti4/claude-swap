@@ -1254,6 +1254,72 @@ def _priority_command(argv: list[str]) -> None:
         sys.exit(130)
 
 
+def _proxy_command(argv: list[str]) -> None:
+    """Set, clear, or list per-account HTTP/SOCKS5 egress proxies."""
+    from claude_swap.proxy import display_proxy_url
+
+    parser = argparse.ArgumentParser(
+        prog="cswap proxy",
+        description=(
+            "Assign an HTTP or SOCKS5 proxy to an account. Launches through "
+            "`cswap run` use the assigned route; a default-account launch "
+            "follows manual and automatic account switches."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""
+Examples:
+  cswap proxy 2 http://user:pass@proxy.example:3128
+  cswap proxy 2 socks5://proxy.example:1080
+  cswap proxy 2 --unset
+  cswap proxy                         # list every account's route
+        """,
+    )
+    parser.add_argument("account", nargs="?", metavar="NUM|EMAIL|ALIAS")
+    parser.add_argument("proxy_url", nargs="?", metavar="URL")
+    parser.add_argument(
+        "--unset", action="store_true", help="Use the ordinary network route"
+    )
+    parser.add_argument("--debug", action="store_true")
+    args = parser.parse_args(argv)
+    if args.unset and args.proxy_url is not None:
+        parser.error("--unset does not take a URL")
+    if args.unset and args.account is None:
+        parser.error("NUM|EMAIL|ALIAS is required with --unset")
+    if args.account is not None and args.proxy_url is None and not args.unset:
+        parser.error("URL is required (or pass --unset)")
+
+    try:
+        switcher = ClaudeAccountSwitcher(debug=args.debug)
+        _guard_root(switcher)
+        if args.account is None:
+            rows = switcher.list_account_proxies()
+            if not rows:
+                print(dimmed("No accounts managed"))
+                return
+            print(bolded("Account proxies:"))
+            for num, email, proxy_url in rows:
+                route = display_proxy_url(proxy_url) if proxy_url else dimmed("direct")
+                print(f"  Account-{num}  {email}  {route}")
+            print(dimmed("Launch with `cswap run` to apply managed proxy routes."))
+            return
+        num, email, proxy_url = switcher.set_account_proxy(
+            args.account, None if args.unset else args.proxy_url
+        )
+        if proxy_url is None:
+            print(f"{accent('Cleared')} proxy for Account-{num} ({email}).")
+        else:
+            print(
+                f"{accent('Set')} proxy for Account-{num} ({email}): "
+                f"{display_proxy_url(proxy_url)}"
+            )
+            print(dimmed("Start or restart `cswap run` to apply it to Claude."))
+    except (ValueError, ClaudeSwitchError) as e:
+        error(f"Error: {e}")
+        sys.exit(1)
+    except KeyboardInterrupt:
+        sys.exit(130)
+
+
 def _auto_command(argv: list[str]) -> None:
     """Handle `cswap auto [--once] [--json] [...]`.
 
@@ -2053,6 +2119,9 @@ def main() -> None:
     if argv and argv[0] == "priority":
         _priority_command(argv[1:])
         return
+    if argv and argv[0] == "proxy":
+        _proxy_command(argv[1:])
+        return
     if argv and argv[0] == "swap":
         _swap_command(argv[1:])
         return
@@ -2094,6 +2163,9 @@ Commands:
   %(prog)s threshold                  list the global default and overrides
   %(prog)s priority <num|email> <tier>  set priority (higher first; default 0)
   %(prog)s priority                   list account priorities
+  %(prog)s proxy <num|email> <url>    set an HTTP/SOCKS5 proxy for an account
+  %(prog)s proxy <num|email> --unset  use the ordinary network route
+  %(prog)s proxy                      list account proxies
   %(prog)s run <num|email> [-- ...]   run as an account, this terminal only
   %(prog)s run                        run the current dir's mapped account
   %(prog)s rc <num|email> [name]      Remote Control as an account

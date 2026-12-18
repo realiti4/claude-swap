@@ -144,6 +144,10 @@ Defaults like the threshold and cooldown are configurable with `cswap config set
 
 The exact rules (margins, landing, polling cadence, tier handling) are in [docs/auto-switch.md](https://github.com/realiti4/claude-swap/blob/main/docs/auto-switch.md).
 
+### Per-account proxies
+
+Give each account a different egress IP with `cswap proxy 2 socks5://proxy.example:1080` (or an `http://` proxy), then launch through `cswap run`. Default-account launches follow manual and automatic switches onto the new account's proxy; isolated sessions stay on their own account's route. cswap's usage, token-refresh and re-login requests use the account's proxy too. See [docs/proxy.md](docs/proxy.md).
+
 ### Run multiple accounts at the same time (session mode)
 
 Launch Claude Code as a specific account in the current terminal only — every other terminal and the VS Code extension stay on your default account, so two accounts can work in parallel.
@@ -235,6 +239,9 @@ cswap threshold                 # Show the global default and every per-account 
 cswap priority 2 100            # Use account 2 before lower tiers (priority-consume-first strategy)
 cswap priority 2 --unset        # Return account 2 to tier 0
 cswap priority                  # Show every account's tier
+cswap proxy 2 socks5://host:1080  # Route account 2 through its own proxy
+cswap proxy 2 --unset           # Return account 2 to a direct route
+cswap proxy                     # List account routes (passwords redacted)
 cswap alias 2 dev               # Give an account a short alias (usable anywhere NUM|EMAIL is)
 cswap alias 2 --unset           # Remove an account's alias
 cswap alias                     # List all aliases

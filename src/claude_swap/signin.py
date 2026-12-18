@@ -85,6 +85,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from claude_swap import oauth
+from claude_swap import proxy as network_proxy
 from claude_swap.exceptions import SignInError
 from claude_swap.locking import FileLock
 from claude_swap.models import Platform
@@ -126,7 +127,11 @@ def scratch_dir(backup_dir: Path) -> Path:
     return backup_dir / SCRATCH_DIR_NAME
 
 
-def sign_in_env(scratch: Path, open_browser: bool = False) -> dict[str, str]:
+def sign_in_env(
+    scratch: Path,
+    open_browser: bool = False,
+    proxy_url: str | None = None,
+) -> dict[str, str]:
     """The environment ``claude auth login`` gets for a scratch sign-in.
 
     With ``open_browser`` the caller's own ``BROWSER``, if any, is left to
@@ -138,6 +143,10 @@ def sign_in_env(scratch: Path, open_browser: bool = False) -> dict[str, str]:
     env["ANTHROPIC_CONFIG_DIR"] = str(scratch / "anthropic")
     if not open_browser:
         env["BROWSER"] = "true"
+    if proxy_url:
+        network_proxy.proxy_environment(
+            env, network_proxy.local_proxy_url(proxy_url)
+        )
     return env
 
 
@@ -182,6 +191,7 @@ def run(
     email: str | None = None,
     sso: bool = False,
     open_browser: bool = False,
+    proxy_url: str | None = None,
 ) -> SignIn | None:
     """Run one sign-in and return what it stored; ``None`` when cancelled.
 
@@ -222,7 +232,7 @@ def run(
         try:
             returncode = subprocess.run(
                 sign_in_command(claude_bin, email, sso),
-                env=sign_in_env(scratch, open_browser),
+                env=sign_in_env(scratch, open_browser, proxy_url),
                 cwd=scratch,
             ).returncode
         except KeyboardInterrupt:
