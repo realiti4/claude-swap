@@ -1260,19 +1260,39 @@ class ClaudeAccountSwitcher:
         be activated without re-adding the account. Tolerates stale sequence
         entries that reference a removed account record.
         """
+        return bool(self._switchable_credentials(account_num))
+
+    def _switchable_credentials(self, account_num: str) -> str:
+        """The stored credentials of a switchable slot, else ``""``."""
         data = self._get_sequence_data() or {}
         record = data.get("accounts", {}).get(str(account_num))
         if not record:
-            return False
+            return ""
         email = record.get("email", "")
         # Eligibility only (the snapshot's `switchable` flag, rotation
         # candidates): served from the display read cache. Every activation
         # path re-reads the backup fresh before using it.
-        if not self._read_account_credentials(str(account_num), email, cached=True):
-            return False
-        if not self._read_account_config(str(account_num), email):
-            return False
-        return True
+        creds = self._read_account_credentials(str(account_num), email, cached=True)
+        if not creds or not self._read_account_config(str(account_num), email):
+            return ""
+        return creds
+
+    def _account_is_rotation_eligible(self, account_num: str) -> bool:
+        """Switchable, and the stored login has not passed its end."""
+        creds = self._switchable_credentials(account_num)
+        return bool(creds) and (
+            oauth.login_expires_at_epoch(creds) or math.inf
+        ) > time.time()
+
+    def _note_lapsed_skip(
+        self, account_num: str, json_output: bool, warnings: list[str]
+    ) -> None:
+        """Report a slot automatic selection passed over for its ended login."""
+        reason = f"(login ended, run cswap login {account_num})"
+        if json_output:
+            warnings.append(f"Skipped Account-{account_num} {reason}")
+        else:
+            print(f"{accent('Skipping')} Account-{account_num} {reason}")
 
     def _write_account_config(
         self, account_num: str, email: str, config: str
@@ -2411,17 +2431,26 @@ class ClaudeAccountSwitcher:
     def switchable_account_numbers(self) -> list[str]:
         """Account numbers in rotation order eligible for automatic selection.
 
-        Excludes slots without usable stored backups and slots the user has
-        disabled (``cswap disable``). Disabled slots stay managed and remain
-        valid explicit ``cswap switch <num|email>`` targets — they are only
-        held out of automatic rotation and the usage-aware strategies.
+        Excludes slots without usable stored backups, slots whose stored login
+        has passed its end and slots the user has disabled (``cswap disable``).
+        The login's end holds a switch into a slot, so it never drops the live
+        one.
+        Disabled slots stay managed and remain valid explicit
+        ``cswap switch <num|email>`` targets: they are only held out of
+        automatic rotation and the usage-aware strategies.
         """
         data = self._get_sequence_data() or {}
         return [
             str(num)
             for num in data.get("sequence", [])
-            if self._account_is_switchable(str(num))
-            and not self._disabled_from_data(data, str(num))
+            if not self._disabled_from_data(data, str(num))
+            and (
+                self._account_is_rotation_eligible(str(num))
+                or (
+                    self._account_is_switchable(str(num))
+                    and str(num) == self.current_account_number()
+                )
+            )
         ]
 
     @staticmethod
@@ -7480,7 +7509,7 @@ class ClaudeAccountSwitcher:
         others = [
             str(n) for n in data.get("sequence", [])
             if str(n) != str(current_num)
-            and self._account_is_switchable(str(n))
+            and self._account_is_rotation_eligible(str(n))
             and not self._disabled_from_data(data, str(n))
         ]
         if not others:
@@ -7953,9 +7982,9 @@ class ClaudeAccountSwitcher:
         org_name = acct.get("organizationName", "") or ""
         org_uuid = acct.get("organizationUuid", "") or ""
         alias = acct.get("alias", "") or ""
-        entry, _login_expires_at = self._active_account_usage(
-            account_num, email, org_uuid, live
-        )
+        if live is None:
+            live = self._read_active_credentials()
+        entry, _ = self._active_account_usage(account_num, email, org_uuid, live)
         # Decision-grade projection, same rule as the --list payload: stale
         # beyond STALE_OK_S reports unavailable, not "ok" with old numbers.
         status, usage = usage_fields(entry.decision_value(), entry.fetched_at)
@@ -7971,6 +8000,9 @@ class ClaudeAccountSwitcher:
         }
         if alias:
             active["alias"] = alias
+        login_expires_at = oauth.login_expires_at_iso(live.value or "")
+        if login_expires_at:
+            active["loginExpiresAt"] = login_expires_at
         if usage is not None:
             active.update(usage_freshness_fields(entry.fetched_at, entry.age_s))
         else:
@@ -8186,9 +8218,13 @@ class ClaudeAccountSwitcher:
 
             target = str(preferred)
             target_disabled = self._disabled_from_data(data, target)
-            if target_disabled or not self._account_is_switchable(target):
+            if target_disabled or not self._account_is_rotation_eligible(target):
                 if target_disabled:
                     reason = console_reason = "(disabled)"
+                elif self._account_is_switchable(target):
+                    reason = console_reason = (
+                        f"(login ended, run cswap login {target})"
+                    )
                 else:
                     reason = "(no stored credentials/config)"
                     console_reason = (
@@ -8199,16 +8235,29 @@ class ClaudeAccountSwitcher:
                     warnings.append(f"Skipped Account-{target} {reason}")
                 else:
                     print(f"{accent('Skipping')} Account-{target} {console_reason}")
-                fallback = next(
-                    (str(num) for num in sequence
-                     if str(num) != target
-                     and not self._disabled_from_data(data, str(num))
-                     and self._account_is_switchable(str(num))),
-                    None,
-                )
+                fallback = None
+                for num in map(str, sequence):
+                    if num == target or self._disabled_from_data(data, num):
+                        continue
+                    if self._account_is_rotation_eligible(num):
+                        fallback = num
+                        break
+                    if self._account_is_switchable(num):
+                        self._note_lapsed_skip(num, json_output, warnings)
                 if not fallback:
+                    # An enabled slot that only needs a login comes first.
                     if any(
-                        self._account_is_switchable(str(num)) for num in sequence
+                        not self._disabled_from_data(data, str(num))
+                        and self._account_is_switchable(str(num))
+                        for num in sequence
+                    ):
+                        raise ConfigError(
+                            "No stored login in rotation is still valid. Log in "
+                            "again with: cswap login <number>"
+                        )
+                    if any(
+                        self._account_is_switchable(str(num))
+                        for num in sequence
                     ):
                         raise ConfigError(
                             "No accounts remain in rotation. Re-enable one with: "
@@ -8293,6 +8342,16 @@ class ClaudeAccountSwitcher:
             target, note = self._select_best_switchable(
                 current_num, models, best_usage
             )
+            # On "none" the rotation below walks the slots and reports them.
+            if note != "none":
+                for num in map(str, sequence):
+                    if (
+                        num != current_num
+                        and not self._disabled_from_data(data, num)
+                        and self._account_is_switchable(num)
+                        and not self._account_is_rotation_eligible(num)
+                    ):
+                        self._note_lapsed_skip(num, json_output, warnings)
             if target is not None:
                 op = self._perform_switch(target, emit_output=not json_output)
                 return (
@@ -8402,6 +8461,7 @@ class ClaudeAccountSwitcher:
 
         next_account: str | None = None
         skipped_exhausted: list[str] = []
+        skipped_lapsed = False
         for offset in range(1, len(sequence)):
             candidate = str(sequence[(current_index + offset) % len(sequence)])
             if self._disabled_from_data(data, candidate):
@@ -8421,6 +8481,10 @@ class ClaudeAccountSwitcher:
                         f"(no stored credentials/config, re-add with "
                         f"cswap --add-account --slot {candidate})"
                     )
+                continue
+            if not self._account_is_rotation_eligible(candidate):
+                skipped_lapsed = True
+                self._note_lapsed_skip(candidate, json_output, warnings)
                 continue
             if strategy == "next-available":
                 headroom = oauth.account_headroom(usage.get(candidate), models)
@@ -8471,16 +8535,18 @@ class ClaudeAccountSwitcher:
             return None
 
         if next_account is None:
+            message = "No other accounts have valid stored credentials/config."
+            remedy = "Re-add a skipped slot with: cswap --add-account --slot <number>"
+            if skipped_lapsed:
+                message = "No other account can be switched to."
+                remedy = "Log a skipped slot in again with: cswap login <number>"
             if json_output:
                 return self._switch_noop(
                     strategy=strategy_label, reason="no-valid-target",
                     to_ref=current_ref, warnings=warnings,
-                    message="No other accounts have valid stored credentials/config.",
+                    message=message,
                 )
-            print(dimmed(
-                "No other accounts have valid stored credentials/config.\n"
-                "Re-add a skipped slot with: cswap --add-account --slot <number>"
-            ))
+            print(dimmed(f"{message}\n{remedy}"))
             return None
 
         # A rotation does not pick the slot it starts from, so this guards only
