@@ -233,6 +233,63 @@ Examples:
 """
 
 
+def _rc_keep_command(argv: list[str]) -> None:
+    """Handle `cswap rc-keep [--background] [-- <claude args>]`.
+
+    Pre-dispatched like `run`. Turns Remote Control back on after a switch
+    drops it (see remote_control.py): for a claude it launches behind a pty
+    relay, or with ``--background`` for every ``claude --bg`` session.
+    """
+    if "--" in argv:
+        split = argv.index("--")
+        head, tail = argv[:split], argv[split + 1 :]
+    else:
+        head, tail = argv, []
+
+    parser = argparse.ArgumentParser(
+        prog=f"{_prog_name()} rc-keep",
+        usage="%(prog)s [-h] [--background] [-- <claude args>]",
+        description=(
+            "Turn Remote Control back on after a switch. Claude Code stops "
+            "Remote Control whenever the signed-in account changes; about 30s "
+            "later, once the session is idle, this runs /remote-control for "
+            "you, keeping any unsent draft via Claude Code's stash (Ctrl+S). "
+            "Without --background it launches Claude Code on the default login "
+            "behind a relay. With --background it watches every background "
+            "session (claude --bg) and reconnects each through a hidden "
+            "`claude attach`, until you stop it. macOS/Linux/WSL only."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""
+Examples:
+  cswap rc-keep
+  cswap rc-keep -- --remote-control
+  cswap rc-keep --background
+  alias claude='cswap rc-keep --'     # every claude you start
+        """,
+    )
+    parser.add_argument(
+        "--background",
+        action="store_true",
+        help="reconnect background sessions (claude --bg) instead of launching claude",
+    )
+    args = parser.parse_args(head)
+    if args.background and tail:
+        parser.error("--background takes no claude arguments")
+
+    try:
+        from claude_swap import remote_control
+        from claude_swap.logging_config import setup_logging
+
+        setup_logging(paths.get_backup_root())
+        if args.background:
+            remote_control.launch_background()
+        remote_control.launch(tail)
+    except ClaudeSwitchError as e:
+        error(f"Error: {e}")
+        sys.exit(1)
+
+
 def _rc_command(verb: str, argv: list[str]) -> None:
     """Handle `cswap rc [NUM|EMAIL] [NAME] [options] [-- <claude args>]`.
 
@@ -2020,6 +2077,9 @@ def main() -> None:
     if argv and argv[0] == "run":
         _run_command(argv[1:])
         return  # only reachable in tests where exec/exit is mocked
+    if argv and argv[0] == "rc-keep":
+        _rc_keep_command(argv[1:])
+        return  # only reachable in tests where exec/exit is mocked
     if argv and argv[0] in ("rc", "remote-control"):
         _rc_command(argv[0], argv[1:])
         return  # only reachable in tests where exec/exit is mocked
@@ -2097,6 +2157,8 @@ Commands:
   %(prog)s run <num|email> [-- ...]   run as an account, this terminal only
   %(prog)s run                        run the current dir's mapped account
   %(prog)s rc <num|email> [name]      Remote Control as an account
+  %(prog)s rc-keep [-- ...]           run claude, reconnecting Remote Control after a switch
+  %(prog)s rc-keep --background       reconnect Remote Control in background sessions
   %(prog)s desktop <num|email>        Claude Desktop window for an account (macOS, Windows)
   %(prog)s desktop                    list the Claude Desktop windows
   %(prog)s map <num|email> [path]     map a directory to an account
