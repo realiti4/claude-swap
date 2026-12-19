@@ -798,15 +798,20 @@ def test_background_catches_up_on_a_notice_from_before_it_started(tmp_path):
         "bbbbbbbb-back": [notice(900), active(800)],
         # Lost it two days ago: too old to act on.
         "cccccccc-stale": [active(3 * 86400), notice(2 * 86400)],
+        # Lost it, and the switch back restored it without a transcript entry:
+        # only the session record's bridge id shows it is on again.
+        "dddddddd-restored": [active(3600), notice(600)],
     }
+    bridges = {"dddddddd-restored": "session_01restored"}
     procs = []
     for sid, lines in transcripts.items():
         (projects / f"{sid}.jsonl").write_text("\n".join(lines) + "\n")
         proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
         procs.append(proc)
-        (claude_dir / "sessions" / f"{proc.pid}.json").write_text(
-            json.dumps({"pid": proc.pid, "sessionId": sid, "kind": "bg", "status": "idle"})
-        )
+        record = {"pid": proc.pid, "sessionId": sid, "kind": "bg", "status": "idle"}
+        if sid in bridges:
+            record["bridgeSessionId"] = bridges[sid]
+        (claude_dir / "sessions" / f"{proc.pid}.json").write_text(json.dumps(record))
 
     fake = tmp_path / "fake_attach.py"
     fake.write_text(FAKE_ATTACH)

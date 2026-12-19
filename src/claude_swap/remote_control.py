@@ -106,6 +106,7 @@ PANEL = "panel"
 UNCONFIRMED = "unconfirmed"
 STASH_HELD = "stash_held"
 RATE_LIMITED = "rate_limited"
+RESTORED = "restored"
 
 
 def transcript_event(entry: object) -> tuple[str, str] | None:
@@ -215,6 +216,11 @@ class SessionWatcher:
         except OSError:
             pass
         return False
+
+    @property
+    def bridge_on(self) -> bool:
+        """The session record names a Remote Control bridge."""
+        return bool(self.state.get("bridgeSessionId"))
 
     @property
     def idle(self) -> bool:
@@ -348,6 +354,10 @@ class Reconnector:
     def active(self) -> bool:
         return self.pending or self.attempt is not None
 
+    def due(self, now: float) -> bool:
+        """A reconnect is owed and its delay has passed."""
+        return self.pending and now >= self.due_at
+
     def notice(self, now: float) -> None:
         self.pending, self.due_at = True, now + self.reconnect_delay_s
 
@@ -376,10 +386,14 @@ class Reconnector:
         dialog_open: bool,
         last_input: float = 0.0,
         stash_maybe_held: bool = False,
+        bridge_on: bool = False,
     ) -> tuple[str | None, list[tuple[float, bytes]]]:
         """Advance one tick; return ``(outcome or None, keys to type)``.
 
         Call it only once the keys it handed back earlier have been typed.
+        ``bridge_on``: the session record shows a Remote Control bridge, which
+        switching back to the account it ran under restores without a
+        transcript entry; a reconnect that comes due then is no longer owed.
         """
         attempt = self.attempt
         if attempt is not None:
@@ -401,12 +415,12 @@ class Reconnector:
                 return UNCONFIRMED, []
             return None, []
 
-        if (
-            not self.pending
-            or now < self.due_at
-            or not session_idle
-            or now - last_input < self.user_idle_s
-        ):
+        if not self.due(now):
+            return None, []
+        if bridge_on:
+            self.pending = False
+            return RESTORED, []
+        if not session_idle or now - last_input < self.user_idle_s:
             return None, []
         self.pending = False
         self._tries = [t for t in self._tries if now - t < self.window_s]
@@ -432,6 +446,7 @@ def _log_outcome(outcome: str, session_id: str | None, reconnector: Reconnector)
             "a stashed prompt may be held, which Ctrl+S would bring back; "
             "leaving Remote Control off",
         ),
+        RESTORED: (logging.INFO, "Remote Control came back without cswap"),
         RATE_LIMITED: (
             logging.WARNING,
             f"{reconnector.max_tries} tries in {reconnector.window_s // 60:.0f} min, "
@@ -570,6 +585,7 @@ def run_relay(
                 dialog_open=watcher.dialog_open,
                 last_input=last_input,
                 stash_maybe_held=keys.stash_maybe_held,
+                bridge_on=watcher.bridge_on,
             )
             queued.extend(new_keys)
             if outcome:
@@ -707,7 +723,8 @@ def watch_background(
 
     Each session is followed like the relay follows its child. A session
     whose last Remote Control event, when first seen, is a notice at most
-    ``CATCH_UP_WINDOW_S`` old is owed a reconnect as well. When one is owed, a
+    ``CATCH_UP_WINDOW_S`` old is owed a reconnect as well, unless its record
+    shows a bridge again by the time the reconnect is due. When one is owed, a
     hidden ``claude attach`` types the keys and is closed once the attempt is
     over. Nothing tracks keys typed in other attaches, so
     a stash of the user's own in a background session is not guarded.
@@ -766,7 +783,7 @@ def watch_background(
 
             if now < next_poll:
                 continue
-            due = any(r.pending and now >= r.due_at for _, r in sessions.values())
+            due = any(r.due(now) for _, r in sessions.values())
             next_poll = now + (POLL_ACTIVE_S if in_flight or due else POLL_INTERVAL_S)
             for pid, (watcher, reconnector) in sessions.items():
                 _apply_events(watcher, reconnector, now)
@@ -774,7 +791,10 @@ def watch_background(
                 if attach and attach.queued:
                     continue
                 outcome, keys = reconnector.step(
-                    now, session_idle=watcher.idle, dialog_open=watcher.dialog_open,
+                    now,
+                    session_idle=watcher.idle,
+                    dialog_open=watcher.dialog_open,
+                    bridge_on=watcher.bridge_on,
                 )
                 if keys and watcher.session_id:
                     if attach is None:
