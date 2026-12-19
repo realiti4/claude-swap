@@ -1316,3 +1316,283 @@ class TestADepartureOnTheAccountsOwnLineKeepsTheTargetLoopExits:
             outcome, _ = _tick(h, [self._snapshot(active=60.0)])
         assert outcome is TickOutcome.ERROR
         assert any(isinstance(e, ErrorEvent) for e in h.events)
+
+
+class TestThresholdMapWeekly:
+    """`ThresholdMap.weekly(num)` resolves per-account weekly lines with fallback."""
+
+    def test_present_weekly_key_returns_its_override(self):
+        tm = ThresholdMap({}, GLOBAL, {"2": 50.0}, 98.0)
+        assert tm.weekly("2") == pytest.approx(50.0)
+
+    def test_absent_weekly_key_returns_global_weekly_default(self):
+        tm = ThresholdMap({}, GLOBAL, {"2": 50.0}, 98.0)
+        assert tm.weekly("1") == pytest.approx(98.0)
+
+    def test_absent_weekly_key_with_no_global_weekly_returns_none(self):
+        tm = ThresholdMap({"1": 60.0}, GLOBAL, {"2": 50.0}, None)
+        assert tm.weekly("1") is None
+        assert tm.weekly("2") == pytest.approx(50.0)
+
+    def test_two_arg_construction_still_returns_none_for_weekly(self):
+        tm = ThresholdMap({"1": 60.0}, GLOBAL)
+        assert tm.weekly("1") is None
+
+
+class TestThePerAccountWeeklyLine:
+    """Per-account weekly line across departure, landing, events, escalation,
+    anti-flap, recovery scheduling, and poll cadence."""
+
+    PEERS = {"2": _usage7(10.0, 10.0), "3": _usage7(10.0, 10.0)}
+
+    def test_active_departs_on_its_own_weekly_line_under_higher_fleet_weekly(
+        self, temp_home
+    ):
+        h = _fleet(temp_home, weekly_threshold=98.0)
+        h.switcher.set_account_weekly_threshold("1", 90.0)
+        h.engine = h._make_engine()
+        outcome = h.tick_with_usage({"1": _usage7(20.0, 91.0), **self.PEERS})
+        assert outcome is TickOutcome.SWITCHED, _reasons(h)
+        assert h.active_number() != 1
+
+    def test_same_usage_holds_with_only_a_threshold_override_under_fleet_weekly(
+        self, temp_home
+    ):
+        """Identity control: threshold override alone governs 5h only when fleet weekly is set."""
+        h = _fleet(temp_home, weekly_threshold=98.0)
+        h.switcher.set_account_threshold("1", 90.0)
+        h.engine = h._make_engine()
+        outcome = h.tick_with_usage({"1": _usage7(20.0, 91.0), **self.PEERS})
+        assert outcome is TickOutcome.NO_ACTION
+        assert _details(h)[0] == "7d 91% < 98%"
+
+    def test_weekly_line_works_without_a_global_weekly_line(self, temp_home):
+        """5h keeps global 90%, 7d uses account's own 50%."""
+        h = _fleet(temp_home)
+        h.switcher.set_account_weekly_threshold("1", 50.0)
+        h.engine = h._make_engine()
+
+        # 5h 85% (< 90, line headroom 15) holds and quotes 90% when 7d is quiet.
+        outcome = h.tick_with_usage({"1": _usage7(85.0, 20.0), **self.PEERS})
+        assert outcome is TickOutcome.NO_ACTION
+        assert _details(h)[-1] == "5h 85% < 90%"
+
+        # 7d 48% (< 50, line headroom 13.6 < 15) binds and quotes its 50% line.
+        outcome = h.tick_with_usage({"1": _usage7(85.0, 48.0), **self.PEERS})
+        assert outcome is TickOutcome.NO_ACTION
+        assert _details(h)[-1] == "7d 48% < 50%"
+
+        # 5h 20% and 7d 51% (>= 50) -> switches.
+        outcome = h.tick_with_usage({"1": _usage7(20.0, 51.0), **self.PEERS})
+        assert outcome is TickOutcome.SWITCHED, _reasons(h)
+        assert h.active_number() != 1
+
+    def test_raising_weekly_line_above_fleet_weekly_holds(self, temp_home):
+        h = _fleet(temp_home, weekly_threshold=90.0)
+        h.switcher.set_account_weekly_threshold("1", 98.0)
+        h.engine = h._make_engine()
+        outcome = h.tick_with_usage({"1": _usage7(20.0, 95.0), **self.PEERS})
+        assert outcome is TickOutcome.NO_ACTION
+        assert _details(h)[0] == "7d 95% < 98%"
+
+    def test_per_model_window_uses_the_accounts_own_weekly_line(self, temp_home):
+        h = _fleet(temp_home, model="Fable", weekly_threshold=98.0)
+        h.switcher.set_account_weekly_threshold("1", 80.0)
+        h.engine = h._make_engine()
+        active_usage = {
+            **_usage7(10.0, 10.0),
+            "scoped": [{"name": "Fable", "pct": 85.0, "resets_at": _R_LATEST}],
+        }
+        outcome = h.tick_with_usage({"1": active_usage, **self.PEERS})
+        assert outcome is TickOutcome.SWITCHED, _reasons(h)
+        assert h.active_number() != 1
+
+    def test_candidate_over_its_own_weekly_line_is_not_landed_on(self, temp_home):
+        """Account 2 has lower raw usage (7d 55%) than Account 3 (7d 60%),
+        but Account 2 has a 50% weekly line so it is rejected and 3 wins."""
+        h = _fleet(temp_home)
+        h.switcher.set_account_weekly_threshold("2", 50.0)
+        h.engine = h._make_engine()
+        snap = {
+            "1": _usage7(95.0, 20.0),
+            "2": _usage7(10.0, 55.0),
+            "3": _usage7(10.0, 60.0),
+        }
+        outcome = h.tick_with_usage(snap)
+        assert outcome is TickOutcome.SWITCHED, _reasons(h)
+        assert h.active_number() == 3
+
+    def test_candidate_over_weekly_line_identity_control(self, temp_home):
+        """Without the weekly override on 2, 2 has more headroom (45 vs 40) and wins."""
+        h = _fleet(temp_home)
+        snap = {
+            "1": _usage7(95.0, 20.0),
+            "2": _usage7(10.0, 55.0),
+            "3": _usage7(10.0, 60.0),
+        }
+        outcome = h.tick_with_usage(snap)
+        assert outcome is TickOutcome.SWITCHED, _reasons(h)
+        assert h.active_number() == 2
+
+    def test_poll_event_carries_the_active_accounts_weekly_line(self, temp_home):
+        h = _fleet(temp_home, weekly_threshold=98.0)
+        h.switcher.set_account_weekly_threshold("1", 80.0)
+        h.switcher.set_account_weekly_threshold("2", 50.0)
+        h.engine = h._make_engine()
+        h.tick_with_usage({"1": _usage7(20.0, 40.0), **self.PEERS})
+        poll = _polls(h)[0]
+        assert poll.weekly_threshold == pytest.approx(80.0)
+
+    def test_escalation_band_uses_the_active_accounts_own_weekly_line(
+        self, temp_home
+    ):
+        """Active has own weekly 50% under fleet weekly 98%: 7d 40% >= 35% escalates."""
+        h = _fleet(temp_home, weekly_threshold=98.0)
+        h.switcher.set_account_weekly_threshold("1", 50.0)
+        h.engine = h._make_engine()
+        snap = {"1": _usage7(10.0, 40.0), **self.PEERS}
+        _outcome, mock = _tick(h, [snap])
+        assert mock.call_count == 3
+
+        # Mirror: global weekly 50%, active own weekly 98%, 7d 40% stays shut.
+        h2 = _fleet(temp_home, weekly_threshold=50.0)
+        h2.switcher.set_account_weekly_threshold("1", 98.0)
+        h2.engine = h2._make_engine()
+        _outcome2, mock2 = _tick(h2, [snap])
+        assert mock2.call_count == 2
+
+    def test_poll_pin_follows_active_accounts_weekly_line_not_peers(self, temp_home):
+        h = _fleet(temp_home, weekly_threshold=98.0)
+        h.switcher.set_account_weekly_threshold("2", 50.0)
+        h.engine = h._make_engine()
+        # Active is 1 (no own weekly -> 98), peer 2's 50 must NOT drag pin to 50.
+        assert h.switcher._poll_inputs_override[1] == pytest.approx(98.0)
+        h.tick_with_usage({"1": _usage7(10.0, 10.0), **self.PEERS})
+        assert h.switcher._poll_inputs_override[1] == pytest.approx(98.0)
+
+        # Persisted change on active 1 updates the pin on next tick.
+        h.switcher.set_account_weekly_threshold("1", 75.0)
+        h.tick_with_usage({"1": _usage7(10.0, 10.0), **self.PEERS})
+        assert h.switcher._poll_inputs_override[1] == pytest.approx(75.0)
+
+        # After switching to 2, the next tick pins 2's own 50.
+        h.switcher.switch_to("2", json_output=True)
+        h.tick_with_usage({"1": _usage7(10.0, 10.0), **self.PEERS})
+        assert h.switcher._poll_inputs_override[1] == pytest.approx(50.0)
+
+    def test_no_return_and_failover_recovery_read_barred_weekly_line(self, temp_home):
+        h = _fleet(temp_home, weekly_threshold=98.0)
+        state = {
+            "lastSwitchFrom": 2,
+            "lastSwitchTo": "1",
+            "leftHeadroom": 4.0,
+            "leftRecoveryAt": None,
+            "leftTrigger": "proactive",
+        }
+        # Barred account 2 is at 7d 60%: over its own 50 weekly line, under fleet 98.
+        tm_low = ThresholdMap({}, GLOBAL, {"2": 50.0}, 98.0)
+        tm_high = ThresholdMap({}, GLOBAL, {"2": 95.0}, 98.0)
+        assert h.engine._no_return_account(
+            "proactive", dict(state), {"2": 40.0}, None, True,
+            h.settings, "1", thresholds=tm_low, usage={"2": _usage7(10.0, 60.0)},
+        ) == "2"
+        assert h.engine._no_return_account(
+            "proactive", dict(state), {"2": 40.0}, None, True,
+            h.settings, "1", thresholds=tm_high, usage={"2": _usage7(10.0, 60.0)},
+        ) is None
+
+        failover_state = {
+            "lastSwitchFrom": 2,
+            "leftHeadroom": None,
+            "leftRecoveryAt": None,
+            "leftTrigger": "failover",
+        }
+        common = dict(
+            usage={"1": _usage7(99.0, 10.0), "2": _usage7(10.0, 60.0)},
+            headroom={"1": 1.0, "2": 40.0},
+            active_headroom=None,
+            settings=h.settings,
+            now=h.clock.now,
+            current="1",
+        )
+        assert h.engine._left_account_recovered(
+            dict(failover_state), thresholds=tm_low, **common
+        ) is False
+        assert h.engine._left_account_recovered(
+            dict(failover_state), thresholds=tm_high, **common
+        ) is True
+
+    def test_recovery_scheduling_reads_each_accounts_own_weekly_line(self, temp_home):
+        """5h 70% (resets soon) vs 7d 60% (resets latest):
+        with own weekly 50%, 7d is over line so 7d binds (resets latest);
+        with fleet weekly 98%, 5h binds (resets soon)."""
+        h = _fleet(temp_home, weekly_threshold=98.0)
+        dual = {
+            "five_hour": {"pct": 70.0, "resets_at": _R_SOON},
+            "seven_day": {"pct": 60.0, "resets_at": _R_LATEST},
+        }
+        now = h.clock.now
+        soon_ts = _parse_reset_ts(_R_SOON)
+        latest_ts = _parse_reset_ts(_R_LATEST)
+
+        # 1. Departure snapshot records 7d's latest reset when 1 has weekly 50%.
+        h.switcher.set_account_weekly_threshold("1", 50.0)
+        h.engine = h._make_engine()
+        outcome = h.tick_with_usage({"1": dual, **self.PEERS})
+        assert outcome is TickOutcome.SWITCHED
+        state = h.engine._read_state()
+        assert state["leftRecoveryAt"] == pytest.approx(latest_ts)
+
+        # 2. Ordinary recovery leg: barred account 2 at `dual` with leftRecoveryAt
+        #    far past latest_ts recovers against its own weekly line.
+        tm_low = ThresholdMap({}, GLOBAL, {"2": 50.0}, 98.0)
+        tm_high = ThresholdMap({}, GLOBAL, {}, 98.0)
+        mid_ts = (soon_ts + latest_ts) / 2
+        ord_state = {
+            "lastSwitchFrom": 2,
+            "lastSwitchTo": "1",
+            "leftHeadroom": 30.0,
+            "leftRecoveryAt": mid_ts,
+            "leftTrigger": "proactive",
+        }
+        common = dict(
+            usage={"1": _usage7(80.0, 10.0), "2": dual},
+            headroom={"1": 20.0, "2": 30.0},
+            active_headroom=20.0,
+            settings=h.settings,
+            now=now,
+            current="1",
+        )
+        # Under tm_high (98), 5h (soon_ts < mid_ts) binds -> recovered True.
+        # Under tm_low (50), 7d (latest_ts > mid_ts) binds -> recovered False.
+        assert h.engine._left_account_recovered(
+            dict(ord_state), thresholds=tm_high, **common
+        ) is True
+        assert h.engine._left_account_recovered(
+            dict(ord_state), thresholds=tm_low, **common
+        ) is False
+
+    def test_verified_landings_respect_candidate_weekly_line(self, temp_home):
+        h = _fleet(temp_home)
+        h.switcher.set_account_weekly_threshold("2", 50.0)
+        h.engine = h._make_engine()
+        now = h.clock.now
+        # 2 is at 7d 45% (only 5 pts under its 50 line, < 10 hysteresis); 3 is at 7d 60% (30 pts under 90).
+        entries = {
+            "2": _entry_for(_usage7(10.0, 45.0), now),
+            "3": _entry_for(_usage7(10.0, 60.0), now),
+        }
+        usage = {n: e.decision_value() for n, e in entries.items()}
+        headroom = {"2": 55.0, "3": 40.0}
+        thresholds = h.engine._resolve_thresholds()
+        ranked = h.engine._rank_verified_landings(
+            oauth_candidates=["2", "3"],
+            entries=entries,
+            usage=usage,
+            headroom=headroom,
+            settings=h.settings,
+            now=now,
+            thresholds=thresholds,
+            policies=h.switcher.account_policies(),
+        )
+        assert ranked == ["3"]

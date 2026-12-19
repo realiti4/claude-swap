@@ -17,6 +17,10 @@ from claude_swap.models import (
     ACCOUNT_PRIORITY_MAX,
     ACCOUNT_THRESHOLD_MAX,
     ACCOUNT_THRESHOLD_MIN,
+    ACCOUNT_WEEKLY_THRESHOLD_MAX,
+    ACCOUNT_WEEKLY_THRESHOLD_MIN,
+    normalize_account_threshold,
+    normalize_account_weekly_threshold,
 )
 from claude_swap.printer import (
     abbreviate_path,
@@ -1104,35 +1108,40 @@ Examples:
         sys.exit(130)
 
 
+_WEEKLY_FLAG_ONLY: object = object()
+
+
 def _threshold_command(argv: list[str]) -> None:
-    """Handle `cswap threshold [NUM|EMAIL|ALIAS] [PCT] [--unset]`.
+    """Handle `cswap threshold [NUM|EMAIL|ALIAS] [PCT] [--weekly [PCT]] [--unset] [--unset-weekly]`.
 
-    With no arguments, prints the global `autoswitch.threshold` and every
-    per-account override. Otherwise sets (or, with --unset, removes) one
-    account's own switch-away threshold. Pre-dispatched before the main parser
-    for the same reason as `alias`: the main parser's required
-    mutually-exclusive group cannot hold a positional subcommand.
+    With no arguments, prints the global `autoswitch.threshold` (and global
+    weekly line when set) plus every per-account override. Otherwise sets or
+    clears one account's threshold and/or weekly threshold. Pre-dispatched
+    before the main parser for the same reason as `alias`: the main parser's
+    required mutually-exclusive group cannot hold a positional subcommand.
 
-    The value is validated inside `set_account_threshold`, before any file is
-    touched, so a rejected value leaves `sequence.json` byte-identical.
+    Every value is validated before any file is touched, so a rejected value
+    leaves `sequence.json` byte-identical.
     """
     parser = argparse.ArgumentParser(
         prog="cswap threshold",
         description=(
-            "Set, remove, or list a per-account switch-away threshold. The "
-            "per-account value replaces autoswitch.threshold for that account "
-            "only, so one shared account can reserve headroom without capping "
-            "the whole fleet."
+            "Set, remove, or list per-account switch-away thresholds. A "
+            "per-account threshold replaces autoswitch.threshold for that "
+            "account only; --weekly sets a separate line for its 7-day and "
+            "per-model weekly windows."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=f"""
 Examples:
   cswap threshold 2 85
-  cswap threshold user@example.com 99.9
-  cswap threshold 2 --unset           # back to the global default
-  cswap threshold                     # list the global default and overrides
+  cswap threshold 2 --weekly 50        # 7d and per-model windows at 50%
+  cswap threshold 2 50 --weekly 85     # 5h at 50%, weekly windows at 85%
+  cswap threshold 2 --unset            # clear threshold override
+  cswap threshold 2 --weekly --unset   # clear weekly override (or --unset-weekly)
+  cswap threshold                      # list global defaults and overrides
 
-Valid range: {ACCOUNT_THRESHOLD_MIN:g}-{ACCOUNT_THRESHOLD_MAX:g} (percent used).
+Valid ranges: {ACCOUNT_THRESHOLD_MIN:g}-{ACCOUNT_THRESHOLD_MAX:g} (threshold), {ACCOUNT_WEEKLY_THRESHOLD_MIN:g}-{ACCOUNT_WEEKLY_THRESHOLD_MAX:g} (--weekly).
         """,
     )
     parser.add_argument(
@@ -1151,17 +1160,54 @@ Valid range: {ACCOUNT_THRESHOLD_MIN:g}-{ACCOUNT_THRESHOLD_MAX:g} (percent used).
         ),
     )
     parser.add_argument(
-        "--unset", action="store_true", help="Remove the account's override"
+        "--weekly",
+        nargs="?",
+        const=_WEEKLY_FLAG_ONLY,
+        default=None,
+        metavar="PCT",
+        help=(
+            f"Separate weekly switch-away line for 7d and per-model windows "
+            f"({ACCOUNT_WEEKLY_THRESHOLD_MIN:g}-{ACCOUNT_WEEKLY_THRESHOLD_MAX:g}). "
+            "Combine bare --weekly with --unset to clear it."
+        ),
+    )
+    parser.add_argument(
+        "--unset",
+        action="store_true",
+        help="Remove the account's threshold override (or weekly override with --weekly)",
+    )
+    parser.add_argument(
+        "--unset-weekly",
+        action="store_true",
+        help="Remove the account's weekly threshold override",
     )
     parser.add_argument("--debug", action="store_true", help="Enable debug logging")
     args = parser.parse_args(argv)
 
-    if args.unset and args.threshold:
+    weekly_flag_only = args.weekly is _WEEKLY_FLAG_ONLY
+    weekly_value = None if (args.weekly is None or weekly_flag_only) else args.weekly
+
+    if args.unset and args.threshold is not None:
         parser.error("--unset does not take a PCT argument")
-    if args.unset and args.account is None:
-        parser.error("NUM|EMAIL is required with --unset")
-    if args.account is not None and not args.unset and args.threshold is None:
-        parser.error("PCT is required (or pass --unset to remove the override)")
+    if args.unset and weekly_value is not None:
+        parser.error("--unset cannot be combined with --weekly PCT")
+    if args.unset_weekly and weekly_value is not None:
+        parser.error("--unset-weekly cannot be combined with --weekly PCT")
+    if weekly_flag_only and not (args.unset or args.unset_weekly):
+        parser.error("--weekly requires a PCT value (or pass --unset to clear it)")
+
+    clear_weekly = args.unset_weekly or (args.unset and weekly_flag_only)
+    clear_threshold = args.unset and not weekly_flag_only
+    set_threshold = args.threshold is not None
+    set_weekly = weekly_value is not None
+
+    any_action = clear_threshold or clear_weekly or set_threshold or set_weekly
+    if any_action and args.account is None:
+        parser.error("NUM|EMAIL is required when setting or unsetting thresholds")
+    if args.account is not None and not any_action:
+        parser.error(
+            "PCT or --weekly PCT is required (or pass --unset / --unset-weekly)"
+        )
 
     try:
         switcher = ClaudeAccountSwitcher(debug=args.debug)
@@ -1171,11 +1217,42 @@ Valid range: {ACCOUNT_THRESHOLD_MIN:g}-{ACCOUNT_THRESHOLD_MAX:g} (percent used).
             _print_threshold_table(switcher)
             return
 
-        switcher.set_account_threshold(
-            args.account, None if args.unset else args.threshold
+        # Validate both values before writing either so a bad second argument
+        # leaves sequence.json byte-identical.
+        norm_threshold = (
+            normalize_account_threshold(args.threshold) if set_threshold else None
         )
+        norm_weekly = (
+            normalize_account_weekly_threshold(weekly_value) if set_weekly else None
+        )
+
+        if clear_threshold:
+            switcher.set_account_threshold(args.account, None)
+        elif set_threshold:
+            switcher.set_account_threshold(args.account, norm_threshold)
+
+        if clear_weekly:
+            switcher.set_account_weekly_threshold(args.account, None)
+        elif set_weekly:
+            switcher.set_account_weekly_threshold(args.account, norm_weekly)
+
+        if set_threshold and not (set_weekly or clear_weekly):
+            from claude_swap.settings import load_settings
+
+            global_weekly = load_settings(switcher.backup_dir).weekly_threshold
+            if global_weekly is not None:
+                account_num, _, _ = switcher.resolve_account(args.account)
+                policy = switcher.account_policies().get(account_num)
+                if policy is None or policy.weekly_threshold is None:
+                    print(
+                        dimmed(
+                            f"Note: weekly windows still use the global "
+                            f"{global_weekly:g}% line — use "
+                            f"'cswap threshold {account_num} --weekly PCT' to move them."
+                        )
+                    )
     except ValueError as e:
-        # normalize_account_threshold's message; it always names the range.
+        # normalize_account*_threshold's message always names the valid range.
         error(f"Error: {e}")
         sys.exit(1)
     except ClaudeSwitchError as e:
@@ -1187,30 +1264,38 @@ Valid range: {ACCOUNT_THRESHOLD_MIN:g}-{ACCOUNT_THRESHOLD_MAX:g} (percent used).
 
 
 def _print_threshold_table(switcher: ClaudeAccountSwitcher) -> None:
-    """Print the global switch-away threshold and every per-account override.
+    """Print the global switch-away thresholds and every per-account override.
 
     The global line is printed unconditionally: an operator reading a list of
     overrides needs to know what the accounts *without* one are using.
     """
     from claude_swap.settings import load_settings
 
-    default = load_settings(switcher.backup_dir).threshold
+    loaded = load_settings(switcher.backup_dir)
+    global_text = f"{loaded.threshold:g}%"
+    if loaded.weekly_threshold is not None:
+        global_text += f", weekly {loaded.weekly_threshold:g}%"
     print(bolded("Switch-away thresholds:"))
-    print(f"  {dimmed('global default')}  {default:g}%")
+    print(f"  {dimmed('global default')}  {global_text}")
 
     rows = sorted(
         (
-            (num, policy.threshold)
+            (num, policy)
             for num, policy in switcher.account_policies().items()
-            if policy.threshold is not None
+            if policy.threshold is not None or policy.weekly_threshold is not None
         ),
         key=lambda row: (not row[0].isdigit(), int(row[0]) if row[0].isdigit() else 0),
     )
     if not rows:
         print(dimmed("  No per-account overrides set"))
         return
-    for num, value in rows:
-        print(f"  Account-{num}  {value:g}%")
+    for num, policy in rows:
+        parts: list[str] = []
+        if policy.threshold is not None:
+            parts.append(f"{policy.threshold:g}%")
+        if policy.weekly_threshold is not None:
+            parts.append(f"weekly {policy.weekly_threshold:g}%")
+        print(f"  Account-{num}  {', '.join(parts)}")
 
 
 def _priority_command(argv: list[str]) -> None:
@@ -2090,6 +2175,7 @@ Commands:
   %(prog)s disable <num|email>        hold an account out of auto-rotation
   %(prog)s enable <num|email>         return a disabled account to rotation
   %(prog)s threshold <num|email> <pct>  set one account's switch-away point
+  %(prog)s threshold <num|email> --weekly <pct>  set one account's weekly line
   %(prog)s threshold <num|email> --unset  clear it (use the global default)
   %(prog)s threshold                  list the global default and overrides
   %(prog)s priority <num|email> <tier>  set priority (higher first; default 0)

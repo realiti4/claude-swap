@@ -72,6 +72,7 @@ from claude_swap.models import (
     get_timestamp,
     normalize_account_priority,
     normalize_account_threshold,
+    normalize_account_weekly_threshold,
     normalize_alias,
     org_tag_shown,
 )
@@ -517,6 +518,23 @@ def _bar_entry_lines(
     if compact_login is not None:
         out.extend(list_view.tree([compact_login]))
     return [list_view.to_ansi(t) for t in out]
+
+
+def _account_bar_layout(
+    layout: BarLayout | None, policy: AccountPolicy
+) -> BarLayout | None:
+    """Resolve bar-tick switch lines for one account from the shared layout."""
+    if layout is None or layout.threshold is None:
+        return layout
+    threshold = policy.threshold if policy.threshold is not None else layout.threshold
+    weekly = (
+        policy.weekly_threshold
+        if policy.weekly_threshold is not None
+        else layout.weekly_threshold
+    )
+    if threshold == layout.threshold and weekly == layout.weekly_threshold:
+        return layout
+    return dataclasses.replace(layout, threshold=threshold, weekly_threshold=weekly)
 
 
 def _bar_row_widths(
@@ -2435,7 +2453,9 @@ class ClaudeAccountSwitcher:
     #: rewrites from the new credential. ``add_account`` and
     #: ``add_account_from_token`` rebuild a ``--slot`` record wholesale and
     #: carry exactly these across; a new per-account setting belongs here.
-    USER_ACCOUNT_SETTINGS: tuple[str, ...] = ("alias", "disabled", "threshold", "priority")
+    USER_ACCOUNT_SETTINGS: tuple[str, ...] = (
+        "alias", "disabled", "threshold", "weeklyThreshold", "priority"
+    )
 
     @classmethod
     def _carried_settings(cls, record: dict | None) -> dict:
@@ -2491,11 +2511,24 @@ class ClaudeAccountSwitcher:
                 # Hand-edited garbage, out-of-range, NaN/inf: inherit the
                 # global default rather than propagate an unusable number.
                 threshold = None
+        raw_weekly = record.get("weeklyThreshold")
+        weekly_threshold: float | None
+        if raw_weekly is None:
+            weekly_threshold = None
+        else:
+            try:
+                weekly_threshold = normalize_account_weekly_threshold(raw_weekly)
+            except ValueError:
+                weekly_threshold = None
         try:
             priority = normalize_account_priority(record.get("priority", 0))
         except ValueError:
             priority = 0
-        return AccountPolicy(threshold=threshold, priority=priority)
+        return AccountPolicy(
+            threshold=threshold,
+            priority=priority,
+            weekly_threshold=weekly_threshold,
+        )
 
     def account_policies(self) -> dict[str, AccountPolicy]:
         """Every managed slot's auto-switch policy, from one sequence read.
@@ -2612,6 +2645,68 @@ class ClaudeAccountSwitcher:
             )
             print(f"{accent('Set')} Account-{account_num} ({email}) "
                   f"threshold to {normalized:g}%.")
+
+    def set_account_weekly_threshold(
+        self, identifier: str, weekly_threshold: object | None
+    ) -> None:
+        """Set or clear one account's own weekly switch-away threshold.
+
+        The per-account value replaces ``autoswitch.weeklyThreshold`` for this
+        account's 7-day and per-model windows (leaving the 5-hour window on the
+        account's threshold or global default). ``weekly_threshold=None`` pops
+        the key so an untouched store stays free of default values.
+        """
+        normalized = (
+            None
+            if weekly_threshold is None
+            else normalize_account_weekly_threshold(weekly_threshold)
+        )
+
+        account_num, email, data, record = self._resolve_for_policy_write(identifier)
+
+        current = record.get("weeklyThreshold")
+        if normalized is None and "weeklyThreshold" not in record:
+            print(dimmed(
+                f"Account-{account_num} ({email}) has no weekly threshold override "
+                f"— already using the fallback."
+            ))
+            return
+        if normalized is not None and current == normalized:
+            print(dimmed(
+                f"Account-{account_num} ({email}) weekly threshold is already at "
+                f"{normalized:g}%."
+            ))
+            return
+
+        if normalized is None:
+            record.pop("weeklyThreshold", None)
+        else:
+            record["weeklyThreshold"] = normalized
+        data["lastUpdated"] = get_timestamp()
+        self._write_json(self.sequence_file, data)
+
+        if normalized is None:
+            self._logger.info(
+                f"Cleared weekly threshold for account {account_num}: {email}"
+            )
+            global_weekly = load_settings(self.backup_dir).weekly_threshold
+            fallback = (
+                f"global {global_weekly:g}% weekly line"
+                if global_weekly is not None
+                else "its threshold on every window"
+            )
+            print(
+                f"{accent('Cleared')} weekly threshold for Account-{account_num} "
+                f"({email}) — now using {fallback}."
+            )
+        else:
+            self._logger.info(
+                f"Set weekly threshold {normalized:g} for account {account_num}: {email}"
+            )
+            print(
+                f"{accent('Set')} Account-{account_num} ({email}) "
+                f"weekly threshold to {normalized:g}%."
+            )
 
     def set_account_priority(self, identifier: str, priority: object | None) -> None:
         """Set a priority tier, or remove it with None/0. Validate before writing."""
@@ -7808,7 +7903,10 @@ class ClaudeAccountSwitcher:
                     markers += f" {muted(f'· usable in {usable_in}')}"
                 print(f"  {num}: {label}{tag}{markers}")
             login_expires_at = oauth.login_expires_at_epoch(creds)
-            for line in _usage_entry_lines(entries[str(num)], login_expires_at, num, layout):
+            acc_layout = _account_bar_layout(
+                layout, self._policy_from_data(seq_data, str(num))
+            )
+            for line in _usage_entry_lines(entries[str(num)], login_expires_at, num, acc_layout):
                 print(f"     {line}")
 
             if show_token_status:
@@ -8029,7 +8127,10 @@ class ClaudeAccountSwitcher:
                 account_num, email, org_uuid, live
             )
             layout = self._bar_layout(indent=2, blocks=[(entry, login_expires_at)])
-            for line in _usage_entry_lines(entry, login_expires_at, account_num, layout):
+            acc_layout = _account_bar_layout(
+                layout, self._policy_from_data(data, account_num)
+            )
+            for line in _usage_entry_lines(entry, login_expires_at, account_num, acc_layout):
                 print(f"  {line}")
         elif self._find_account_slot(data, current_email, current_org_uuid):
             # The config names a managed account, and the login is not its.

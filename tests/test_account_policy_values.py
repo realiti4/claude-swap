@@ -18,9 +18,12 @@ import pytest
 from claude_swap.models import (
     ACCOUNT_THRESHOLD_MAX,
     ACCOUNT_THRESHOLD_MIN,
+    ACCOUNT_WEEKLY_THRESHOLD_MAX,
+    ACCOUNT_WEEKLY_THRESHOLD_MIN,
     AccountPolicy,
     AccountSnapshot,
     normalize_account_threshold,
+    normalize_account_weekly_threshold,
 )
 from claude_swap.settings import SETTING_SPECS
 from claude_swap.usage_store import UsageEntry
@@ -123,6 +126,64 @@ class TestNormalizeAccountThreshold:
             normalize_account_threshold(True)
 
 
+class TestNormalizeAccountWeeklyThreshold:
+    """The write-boundary validator for a per-account weekly threshold."""
+
+    @pytest.mark.parametrize(
+        "raw,expected",
+        [
+            (50, 50.0),
+            (50.0, 50.0),
+            (85, 85.0),
+            (85.5, 85.5),
+            (99.9, 99.9),
+            ("50", 50.0),
+            ("85", 85.0),
+            ("  85.5  ", 85.5),
+            ("99.9", 99.9),
+        ],
+    )
+    def test_accepts_int_float_and_numeric_str_in_range(self, raw, expected):
+        result = normalize_account_weekly_threshold(raw)
+        assert result == pytest.approx(expected)
+        assert isinstance(result, float)
+
+    @pytest.mark.parametrize("raw", [40, 49.9, 0, -85, 100, 99.91, 1000])
+    def test_rejects_out_of_range(self, raw):
+        with pytest.raises(ValueError):
+            normalize_account_weekly_threshold(raw)
+
+    @pytest.mark.parametrize("raw", ["abc", "", "  ", "85%", None, [], {}, True])
+    def test_rejects_non_numeric(self, raw):
+        with pytest.raises(ValueError):
+            normalize_account_weekly_threshold(raw)
+
+    @pytest.mark.parametrize(
+        "raw", [float("nan"), float("inf"), float("-inf"), "nan", "inf", "-inf"]
+    )
+    def test_rejects_nan_and_infinity(self, raw):
+        with pytest.raises(ValueError):
+            normalize_account_weekly_threshold(raw)
+
+    @pytest.mark.parametrize("raw", [40, 100, "abc", float("nan"), float("inf")])
+    def test_error_message_names_the_valid_range(self, raw):
+        with pytest.raises(ValueError) as excinfo:
+            normalize_account_weekly_threshold(raw)
+        message = str(excinfo.value)
+        assert "50" in message
+        assert "99.9" in message
+
+    def test_boundaries_are_inclusive(self):
+        assert (
+            normalize_account_weekly_threshold(ACCOUNT_WEEKLY_THRESHOLD_MIN)
+            == ACCOUNT_WEEKLY_THRESHOLD_MIN
+        )
+        assert (
+            normalize_account_weekly_threshold(ACCOUNT_WEEKLY_THRESHOLD_MAX)
+            == ACCOUNT_WEEKLY_THRESHOLD_MAX
+        )
+
+
 class TestThresholdBoundsMatchSettings:
     """The bounds are declared in `models.py` but owned by `SETTING_SPECS`."""
 
@@ -143,6 +204,15 @@ class TestThresholdBoundsMatchSettings:
     def test_constants_are_floats(self):
         assert isinstance(ACCOUNT_THRESHOLD_MIN, float)
         assert isinstance(ACCOUNT_THRESHOLD_MAX, float)
+
+    def test_weekly_constants_match_the_global_weekly_threshold_spec_bounds(self):
+        spec = SETTING_SPECS["autoswitch.weeklyThreshold"]
+        assert ACCOUNT_WEEKLY_THRESHOLD_MIN == 50.0
+        assert ACCOUNT_WEEKLY_THRESHOLD_MAX == 99.9
+        assert ACCOUNT_WEEKLY_THRESHOLD_MIN == spec.lo
+        assert ACCOUNT_WEEKLY_THRESHOLD_MAX == spec.hi
+        assert isinstance(ACCOUNT_WEEKLY_THRESHOLD_MIN, float)
+        assert isinstance(ACCOUNT_WEEKLY_THRESHOLD_MAX, float)
 
 
 class TestAccountPolicy:
@@ -179,9 +249,12 @@ class TestAccountPolicy:
 
     def test_field_types_are_declared_as_specified(self):
         fields = {f.name: f for f in dataclasses.fields(AccountPolicy)}
-        assert set(fields) == {"threshold", "priority"}
+        assert set(fields) == {"threshold", "priority", "weekly_threshold"}
         assert fields["threshold"].default is None
         assert fields["priority"].default == 0
+        assert fields["weekly_threshold"].default is None
+        names = [f.name for f in dataclasses.fields(AccountPolicy)]
+        assert names == ["threshold", "priority", "weekly_threshold"]
 
 
 class TestAccountSnapshotPolicyField:
