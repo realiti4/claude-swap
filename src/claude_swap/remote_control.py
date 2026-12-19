@@ -52,6 +52,7 @@ import sys
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import NoReturn
 
@@ -70,6 +71,7 @@ RECONNECT_REASONS = (
     "run /remote-control to reconnect",
 )
 ACTIVE_PREFIX = "/remote-control is active"
+_ACTIVE_BYTES = ACTIVE_PREFIX.encode()
 
 STASH = b"\x13"  # Ctrl+S: chat:stash in Claude Code's default keybindings
 ESC = b"\x1b"
@@ -185,18 +187,34 @@ class SessionWatcher:
         lines = (self._partial + data).split(b"\n")
         self._partial = lines.pop()
 
-        events = []
-        for line in lines:
-            if ACTIVE_PREFIX.encode() not in line and b"Remote Control" not in line:
-                continue
-            try:
-                entry = json.loads(line)
-            except ValueError:
-                continue
-            event = transcript_event(entry)
-            if event:
-                events.append(event)
-        return events
+        return [(kind, text) for kind, text, _ in _rc_events(lines)]
+
+    def owed_from_before(self, max_age_s: float) -> bool:
+        """Whether the transcript, up to where this watcher started reading,
+        ends on a disconnect notice at most ``max_age_s`` old: a reconnect owed
+        from before the watcher ran (a reboot, a restart after the switch).
+
+        Only the last Remote Control event counts, so the transcript is read
+        backwards from that point, at most ``CATCH_UP_SCAN_BYTES`` of it.
+        """
+        if not self.transcript:
+            return False
+        try:
+            with open(self.transcript, "rb") as f:
+                end, tail = self._offset, b""
+                while end > 0 and self._offset - end < CATCH_UP_SCAN_BYTES:
+                    start = max(0, end - _SCAN_CHUNK)
+                    f.seek(start)
+                    lines = (f.read(end - start) + tail).split(b"\n")
+                    tail = lines.pop(0) if start else b""  # may be cut: finish it next chunk
+                    for kind, _, timestamp in reversed(list(_rc_events(lines))):
+                        return kind == NOTICE and _is_recent(timestamp, max_age_s)
+                    end = start
+                for kind, _, timestamp in _rc_events([tail]):
+                    return kind == NOTICE and _is_recent(timestamp, max_age_s)
+        except OSError:
+            pass
+        return False
 
     @property
     def idle(self) -> bool:
@@ -206,6 +224,29 @@ class SessionWatcher:
     @property
     def dialog_open(self) -> bool:
         return bool(self.state.get("waitingFor"))
+
+
+def _rc_events(lines: list[bytes]):
+    """Yield ``(kind, text, timestamp)`` for the Remote Control events in ``lines``."""
+    for line in lines:
+        if _ACTIVE_BYTES not in line and b"Remote Control" not in line:
+            continue
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            continue
+        event = transcript_event(entry)
+        if event:
+            yield (*event, entry.get("timestamp"))
+
+
+def _is_recent(timestamp: object, max_age_s: float) -> bool:
+    """Whether an entry's ISO timestamp is at most ``max_age_s`` old; False if undated."""
+    try:
+        when = datetime.fromisoformat(timestamp)
+        return (datetime.now(timezone.utc) - when).total_seconds() <= max_age_s
+    except (TypeError, ValueError):  # missing, malformed, or without a zone
+        return False
 
 
 def _size(path: str) -> int:
@@ -547,6 +588,9 @@ def run_relay(
 ATTACH_SETTLE_S = 5.0  # let `claude attach` draw the session before typing
 BACKGROUND_RUN_KEYS = ((ATTACH_SETTLE_S, STASH),) + RUN_KEYS[1:]
 DISCOVER_INTERVAL_S = 10.0
+CATCH_UP_WINDOW_S = 12 * 3600  # a notice older than this, found at start, is left alone
+CATCH_UP_SCAN_BYTES = 32 * 1024 * 1024  # how far back to look for it
+_SCAN_CHUNK = 256 * 1024
 ATTACH_EXIT_GRACE_S = 2.0  # per signal, for a closed attach to exit
 _ATTACH_WINSIZE = (50, 160)
 
@@ -661,9 +705,11 @@ def watch_background(
 ) -> None:
     """Reconnect Remote Control for every background session, until ``stop``.
 
-    Each session is followed like the relay follows its child. When one is
-    owed a reconnect, a hidden ``claude attach`` types the keys and is closed
-    once the attempt is over. Nothing tracks keys typed in other attaches, so
+    Each session is followed like the relay follows its child. A session
+    whose last Remote Control event, when first seen, is a notice at most
+    ``CATCH_UP_WINDOW_S`` old is owed a reconnect as well. When one is owed, a
+    hidden ``claude attach`` types the keys and is closed once the attempt is
+    over. Nothing tracks keys typed in other attaches, so
     a stash of the user's own in a background session is not guarded.
     """
     import select
@@ -691,8 +737,15 @@ def watch_background(
                 for pid in live - sessions.keys():
                     watcher = SessionWatcher(pid, claude_dir)
                     watcher.poll()  # start at the transcript's end
-                    sessions[pid] = (watcher, make_reconnector())
+                    reconnector = make_reconnector()
+                    sessions[pid] = (watcher, reconnector)
                     _logger.info("rc: watching background session %s", watcher.session_id)
+                    if watcher.owed_from_before(CATCH_UP_WINDOW_S):
+                        _logger.info(
+                            "rc: session %s: lost Remote Control before cswap started watching",
+                            watcher.session_id,
+                        )
+                        reconnector.notice(now)
                 for pid in sessions.keys() - live:
                     del sessions[pid]
                     close(pid, now)

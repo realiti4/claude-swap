@@ -9,6 +9,7 @@ import subprocess
 import sys
 import textwrap
 import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 
@@ -658,7 +659,7 @@ def test_background_reconnect_lifecycle(tmp_path):
     sid = "bb4222a5-0000-0000-0000-000000000000"
     transcript = projects / f"{sid}.jsonl"
     notice = json.dumps({"type": "system", "subtype": "informational", "content": ACCOUNT_CHANGED})
-    transcript.write_text(notice + "\n")  # from before the watcher started: must not count
+    transcript.write_text(notice + "\n")  # from before the watcher started, undated: not owed
 
     session = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
     interactive = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
@@ -767,3 +768,87 @@ def test_attach_close_never_blocks_on_a_child_stuck_exiting(tmp_path):
     # Never reported done while stuck, let go of the pty after the grace, and
     # reaped once the child could be.
     assert out.split() == [b"done", b"True", b"reaped"]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="needs a pty")
+def test_background_catches_up_on_a_notice_from_before_it_started(tmp_path):
+    """A watcher started after the switch (a reboot, a restart) still owes the
+    reconnect when a session's last Remote Control event is a recent notice."""
+    claude_dir = tmp_path / "claude"
+    (claude_dir / "sessions").mkdir(parents=True)
+    projects = claude_dir / "projects" / "-work-app"
+    projects.mkdir(parents=True)
+
+    def entry(subtype, content, age_s):
+        when = datetime.now(timezone.utc) - timedelta(seconds=age_s)
+        stamp = when.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+        return json.dumps(
+            {"type": "system", "subtype": subtype, "content": content, "timestamp": stamp}
+        )
+
+    def notice(age_s):
+        return entry("informational", ACCOUNT_CHANGED, age_s)
+
+    def active(age_s):
+        return entry("bridge_status", ACTIVE, age_s)
+    transcripts = {
+        # Lost Remote Control 10 minutes ago and never got it back: owed.
+        "aaaaaaaa-owed": [active(3600), notice(600)],
+        # Lost it, then came back: nothing owed.
+        "bbbbbbbb-back": [notice(900), active(800)],
+        # Lost it two days ago: too old to act on.
+        "cccccccc-stale": [active(3 * 86400), notice(2 * 86400)],
+    }
+    procs = []
+    for sid, lines in transcripts.items():
+        (projects / f"{sid}.jsonl").write_text("\n".join(lines) + "\n")
+        proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        procs.append(proc)
+        (claude_dir / "sessions" / f"{proc.pid}.json").write_text(
+            json.dumps({"pid": proc.pid, "sessionId": sid, "kind": "bg", "status": "idle"})
+        )
+
+    fake = tmp_path / "fake_attach.py"
+    fake.write_text(FAKE_ATTACH)
+    out = tmp_path / "attach.json"
+    argv_log = tmp_path / "argv.json"
+    driver = textwrap.dedent(
+        f"""
+        import json, sys, time
+        from pathlib import Path
+        from claude_swap import remote_control as rc
+        rc.POLL_INTERVAL_S = 0.2
+        rc.POLL_ACTIVE_S = 0.2
+        rc._SCAN_CHUNK = 64  # every entry spans chunks: the backwards scan must rejoin them
+        projects = Path({str(projects)!r})
+        out = Path({str(out)!r})
+        seen = []
+        def attach_argv(session_id):
+            seen.append(session_id)
+            Path({str(argv_log)!r}).write_text(json.dumps(seen))
+            return [sys.executable, {str(fake)!r}, str(projects / f"{{session_id}}.jsonl"), str(out)]
+        start = time.monotonic()
+        rc.watch_background(
+            "claude",
+            Path({str(claude_dir)!r}),
+            make_reconnector=lambda: rc.Reconnector(
+                reconnect_delay_s=1.0, retry_delay_s=1.0, panel_check_s=0.6,
+                confirm_within_s=5, run_keys=((0.5, rc.STASH),) + rc.RUN_KEYS[1:],
+            ),
+            attach_argv=attach_argv,
+            # Long enough for every session to be tried if it were owed.
+            stop=lambda: time.monotonic() - start > (6 if out.exists() else 15),
+        )
+        """
+    )
+    env = {**os.environ, "PYTHONPATH": str(Path(rc.__file__).parents[1])}
+    proc = subprocess.Popen([sys.executable, "-c", driver], env=env, start_new_session=True)
+    try:
+        proc.wait(timeout=30)
+    finally:
+        for p in (proc, *procs):
+            if p.poll() is None:
+                p.kill()
+
+    assert json.loads(argv_log.read_text()) == ["aaaaaaaa-owed"]
+    assert json.loads(out.read_text())["received"] == "\x13/remote-control\r"
