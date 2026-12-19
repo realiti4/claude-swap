@@ -221,7 +221,10 @@ def export_accounts(
     # live login and the live config are each read once, here, so a switch
     # landing while the slots are read cannot put another account's login or
     # config into this slot's entry.
-    live_config_text, current_identity = _read_live_config(switcher)
+    # THE LOGIN, NOT THE IDENTITY FILE: under a pin the file names the
+    # pinned account, and the label must be the un-spliced one.
+    live_config_text = _read_live_config(switcher)[0]
+    current_identity = switcher._live_login_identity()
     active_num: str | None = None
     live_login = None
     if current_identity is not None:
@@ -239,7 +242,10 @@ def export_accounts(
         # The live config goes with the live login only while it names the
         # same account. Relabelled by another host, it describes that host's
         # account, and this slot's own config is the one in its backup.
-        live_config = is_active and current_identity == (email, org_uuid)
+        live_config = (
+            is_active and live_config_text is not None
+            and current_identity == (email, org_uuid)
+        )
 
         if is_active:
             creds_text = (
@@ -253,7 +259,9 @@ def export_accounts(
         else:
             creds_text = switcher._read_account_credentials(num, email)
         if live_config:
-            config_text = live_config_text
+            # UN-SPLICE IT. `_slim_config` keeps `oauthAccount`, so under a pin
+            # the export would record the PIN as this slot's identity.
+            config_text = switcher._config_naming_slot(live_config_text, num, email)
         else:
             config_text = switcher._read_account_config(num, email)
             if not creds_text or not config_text:
@@ -588,8 +596,13 @@ def import_accounts(
                 target_num = str(switcher._get_next_account_number())
             outcome = "imported"
 
+        # attributed=True: `target_num` is either a fresh/empty slot, or
+        # `entry["email"]`'s OWN existing slot (matched by identity above),
+        # overwritten only under explicit `--force` or the identity-guarded
+        # dead-token auto-heal — never a different account's slot.
         switcher._write_account_credentials(
-            target_num, entry["email"], entry["creds_text"]
+            target_num, entry["email"], entry["creds_text"], attributed=True,
+            keep_tier=False,
         )
         switcher._write_account_config(
             target_num, entry["email"], entry["config_text"]
@@ -689,7 +702,9 @@ def import_accounts(
     # live login, a plain switch would back the (possibly stale) live
     # credentials up over it (issue #79) — point at the explicit activation
     # path instead.
-    identity = switcher._get_current_account()
+    # THE LIVE LOGIN: seeds activeAccountNumber, so the pin's
+    # identity here would record the wrong slot as active.
+    identity = switcher._live_login_identity()
     if identity is not None and final is not None:
         live_slot = switcher._active_slot(final, identity)[0]
         if live_slot is not None and live_slot in written_slots:
