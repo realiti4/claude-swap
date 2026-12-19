@@ -61,6 +61,7 @@ session-aware guards); it receives a ``ClaudeAccountSwitcher`` instance.
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import os
@@ -1143,7 +1144,18 @@ class SessionManager:
             # Swap and move renumber slots under this lock: once the slot is
             # seen to hold this account, the key read below is its own.
             self._resolve_expecting(account_num, identity)
-            key = self.switcher.read_account_credentials(account_num, email).strip()
+            stored, unreadable = self.switcher._read_account_credentials_ex(
+                account_num, email
+            )
+            key = stored.strip()
+            if not key and unreadable:
+                # Same reason as in _bootstrap: a locked Keychain holds a
+                # valid key, and a re-add would overwrite it.
+                raise SessionError(
+                    f"Account-{account_num}'s API key is in the macOS Keychain "
+                    f"but it is unreadable right now (locked or no GUI "
+                    f"session). Retry from a GUI terminal; do not re-add."
+                )
             if not looks_like_api_key(key):
                 raise SessionError(
                     f"Account-{account_num} has no stored API key. "
@@ -1152,31 +1164,69 @@ class SessionManager:
             session_dir.mkdir(parents=True, exist_ok=True)
             if sys.platform != "win32":
                 os.chmod(session_dir, 0o700)
-            config_path = session_dir / ".claude.json"
-            config: dict = {}
-            if config_path.exists():
-                try:
-                    config = json.loads(config_path.read_text(encoding="utf-8")) or {}
-                except (json.JSONDecodeError, OSError):
-                    config = {}
-            responses = config.get("customApiKeyResponses")
-            if not isinstance(responses, dict):
-                responses = {}
-            approved = responses.get("approved")
-            if not isinstance(approved, list):
-                approved = []
-            if approved_form(key) not in approved:
-                approved.append(approved_form(key))
-            responses["approved"] = approved
-            responses.setdefault("rejected", [])
-            config["customApiKeyResponses"] = responses
-            config["hasCompletedOnboarding"] = True
-            config.setdefault("theme", "dark")
-            atomic_write_text(config_path, json.dumps(config, indent=2))
+            self._approve_api_key(session_dir, key)
             self._sync_sharing(session_dir, share, share_history)
         env = _probe_env(session_dir)
         env["ANTHROPIC_API_KEY"] = key
+        # The key belongs to Anthropic's endpoint: a base URL from the shell
+        # would hand it to whatever host that names.
+        if env.pop("ANTHROPIC_BASE_URL", None):
+            warning(
+                "Ignoring ANTHROPIC_BASE_URL for this session: it would send "
+                "the account's API key to another provider."
+            )
         return session_dir, env
+
+    def _approve_api_key(self, session_dir: Path, key: str) -> None:
+        """Record onboarding and *key*'s approval in the profile's ``.claude.json``.
+
+        A claude may be running in this profile (several terminals share it),
+        so the read-modify-write holds the lock that claude takes for its own
+        writes to that file, and nothing is written when the file already
+        says it. Fail-open as ``_sync_mcp_servers`` is: a file that is not a
+        regular JSON object (unreadable, torn, symlinked) or a lock that
+        stays held is left as it is, with a warning, and the launch goes on:
+        claude then asks about the key itself.
+        """
+        config_path = session_dir / ".claude.json"
+        # Type-check before reading: a FIFO would hang the launch, and a
+        # symlink must never be replaced.
+        if config_path.is_symlink() or (
+            config_path.exists() and not config_path.is_file()
+        ):
+            warning(f"Not approving the API key: {config_path} is not a regular file.")
+            return
+        lock_dir = config_path.parent / (config_path.name + ".lock")
+        try:
+            with proper_lockfile(lock_dir):
+                config: dict = {}
+                if config_path.exists():
+                    loaded = self._load_json_object(config_path)
+                    if loaded is None:
+                        warning(
+                            f"Not approving the API key: {config_path} cannot "
+                            f"be read as JSON, so cswap leaves it as it is."
+                        )
+                        return
+                    config = loaded
+                updated = copy.deepcopy(config)
+                responses = updated.get("customApiKeyResponses")
+                if not isinstance(responses, dict):
+                    responses = {}
+                approved = responses.get("approved")
+                if not isinstance(approved, list):
+                    approved = []
+                if approved_form(key) not in approved:
+                    approved.append(approved_form(key))
+                responses["approved"] = approved
+                responses.setdefault("rejected", [])
+                updated["customApiKeyResponses"] = responses
+                updated["hasCompletedOnboarding"] = True
+                updated.setdefault("theme", "dark")
+                if updated != config:
+                    atomic_write_text(config_path, json.dumps(updated, indent=2))
+        except (ClaudeCodeLockTimeout, OSError) as e:
+            warning(f"Could not approve the API key in {config_path} ({e}).")
 
     @staticmethod
     def _account_changed_error(identifier: str, email: str) -> SessionError:

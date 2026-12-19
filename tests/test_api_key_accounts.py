@@ -432,6 +432,210 @@ class TestSessionMode:
         assert not (session_dir / ".credentials.json").exists()
 
 
+class TestApiKeySessionLaunch:
+    """What ``cswap run`` does around an API-key account's session profile."""
+
+    EMAIL = "api-key-2@token.local"
+
+    @pytest.fixture
+    def launch(self, temp_home: Path, monkeypatch):
+        s = _linux_switcher()
+        s.add_account_from_token(API_KEY, slot=2)
+        mgr = SessionManager(s)
+        launched: dict = {}
+
+        def fake_exec(self, claude_bin, claude_args, env):
+            launched["env"] = env
+            raise SystemExit(0)
+
+        monkeypatch.setattr(session_mod.SessionManager, "_exec", fake_exec)
+        monkeypatch.setattr(session_mod.shutil, "which", lambda name: "/fake/claude")
+
+        def go() -> dict:
+            with pytest.raises(SystemExit):
+                mgr.run("2", [], share=False)
+            return launched["env"]
+
+        go.mgr = mgr
+        go.config_path = lambda: Path(
+            s._session_dir("2", self.EMAIL)
+        ) / ".claude.json"
+        return go
+
+    def test_base_url_is_dropped_with_a_warning(
+        self, launch, monkeypatch, capsys
+    ):
+        monkeypatch.setenv("ANTHROPIC_BASE_URL", "https://proxy.example.com")
+
+        env = launch()
+
+        assert "ANTHROPIC_BASE_URL" not in env
+        assert env["ANTHROPIC_API_KEY"] == API_KEY
+        assert "ANTHROPIC_BASE_URL" in capsys.readouterr().out
+
+    def test_no_base_url_no_warning(self, launch, monkeypatch, capsys):
+        monkeypatch.delenv("ANTHROPIC_BASE_URL", raising=False)
+
+        launch()
+
+        assert "ANTHROPIC_BASE_URL" not in capsys.readouterr().out
+
+    def test_a_second_launch_writes_nothing(self, launch, monkeypatch):
+        launch()
+        before = launch.config_path().stat().st_mtime_ns
+        writes: list = []
+        real = session_mod.atomic_write_text
+        monkeypatch.setattr(
+            session_mod,
+            "atomic_write_text",
+            lambda path, *a, **kw: writes.append(path.name) or real(path, *a, **kw),
+        )
+
+        launch()
+
+        assert ".claude.json" not in writes
+        assert launch.config_path().stat().st_mtime_ns == before
+
+    def test_the_profile_config_is_written_under_claudes_config_lock(
+        self, launch, monkeypatch
+    ):
+        events: list = []
+        real_lock = session_mod.proper_lockfile
+        real_write = session_mod.atomic_write_text
+
+        from contextlib import contextmanager
+
+        @contextmanager
+        def recording_lock(lock_dir, *a, **kw):
+            events.append(("lock", lock_dir.name))
+            with real_lock(lock_dir, *a, **kw):
+                yield
+            events.append(("unlock", lock_dir.name))
+
+        def recording_write(path, *a, **kw):
+            events.append(("write", path.name))
+            return real_write(path, *a, **kw)
+
+        monkeypatch.setattr(session_mod, "proper_lockfile", recording_lock)
+        monkeypatch.setattr(session_mod, "atomic_write_text", recording_write)
+
+        launch()
+
+        mine = [e for e in events if e[1].startswith(".claude.json")]
+        assert mine == [
+            ("lock", ".claude.json.lock"),
+            ("write", ".claude.json"),
+            ("unlock", ".claude.json.lock"),
+        ]
+
+    def test_other_keys_and_earlier_approvals_survive(self, launch):
+        launch()
+        path = launch.config_path()
+        config = json.loads(path.read_text(encoding="utf-8"))
+        config["projects"] = {"/a": {"allowedTools": []}}
+        config["customApiKeyResponses"]["approved"].insert(0, "earlier-key-tail")
+        path.write_text(json.dumps(config), encoding="utf-8")
+
+        launch()
+
+        after = json.loads(path.read_text(encoding="utf-8"))
+        assert after["projects"] == {"/a": {"allowedTools": []}}
+        assert after["customApiKeyResponses"]["approved"] == [
+            "earlier-key-tail",
+            API_KEY[-20:],
+        ]
+
+    @pytest.mark.parametrize(
+        "content", ["", "{not json", '{"projects": {"/a": {}}', "[]", "null"]
+    )
+    def test_an_unreadable_config_is_left_as_it_is(
+        self, launch, capsys, content: str
+    ):
+        launch()
+        path = launch.config_path()
+        path.write_text(content, encoding="utf-8")
+
+        env = launch()
+
+        assert path.read_text(encoding="utf-8") == content
+        assert env["ANTHROPIC_API_KEY"] == API_KEY
+        assert "Not approving the API key" in capsys.readouterr().out
+
+    def test_a_held_config_lock_does_not_block_the_launch(
+        self, launch, monkeypatch, capsys
+    ):
+        from claude_swap.exceptions import ClaudeCodeLockTimeout
+
+        def held(*a, **kw):
+            raise ClaudeCodeLockTimeout("held")
+
+        monkeypatch.setattr(session_mod, "proper_lockfile", held)
+
+        env = launch()
+
+        assert env["ANTHROPIC_API_KEY"] == API_KEY
+        assert "Could not approve the API key" in capsys.readouterr().out
+        assert not launch.config_path().exists()
+
+    def test_an_unreadable_keychain_is_not_a_missing_key(
+        self, launch, monkeypatch
+    ):
+        monkeypatch.setattr(
+            ClaudeAccountSwitcher,
+            "_read_account_credentials_ex",
+            lambda self, *a, **kw: ("", True),
+        )
+
+        with pytest.raises(SessionError, match="unreadable right now") as exc:
+            launch.mgr.run("2", [], share=False)
+
+        assert "do not re-add" in str(exc.value)
+        assert "add-token" not in str(exc.value)
+
+    def test_a_missing_key_says_to_re_add(self, launch, monkeypatch):
+        monkeypatch.setattr(
+            ClaudeAccountSwitcher,
+            "_read_account_credentials_ex",
+            lambda self, *a, **kw: ("", False),
+        )
+
+        with pytest.raises(SessionError, match="add-token --slot 2"):
+            launch.mgr.run("2", [], share=False)
+
+
+class TestApiKeySlotNeverAdoptsASessionLogin:
+    """A session profile signed in to the slot's email holds an OAuth login,
+    not a newer generation of the stored API key."""
+
+    EMAIL = "api-key-2@token.local"
+
+    def test_profile_login_is_not_ahead_and_not_adopted(self, temp_home: Path):
+        s = _linux_switcher()
+        s.add_account_from_token(API_KEY, slot=2)
+        session_dir = s._session_dir("2", self.EMAIL)
+        session_dir.mkdir(parents=True)
+        (session_dir / ".credentials.json").write_text(
+            json.dumps(
+                {
+                    "claudeAiOauth": {
+                        "accessToken": "at",
+                        "refreshToken": "rt",
+                        "expiresAt": 4_102_444_800_000,
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        (session_dir / ".claude.json").write_text(
+            json.dumps({"oauthAccount": {"emailAddress": self.EMAIL}}),
+            encoding="utf-8",
+        )
+
+        assert s._session_profile_ahead("2", self.EMAIL, "") is None
+        assert s._adopt_session_credential("2", self.EMAIL, "") is False
+        assert s._read_account_credentials("2", self.EMAIL) == API_KEY
+
+
 # ---------------------------------------------------------------------------
 # Export / import of raw keys
 # ---------------------------------------------------------------------------
