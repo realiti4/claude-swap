@@ -76,7 +76,7 @@ from typing import TYPE_CHECKING, NoReturn
 
 from claude_swap import macos_keychain, spawn
 from claude_swap.claude_locks import proper_lockfile
-from claude_swap.credentials import approved_form, looks_like_api_key
+from claude_swap.credentials import approve_api_key, looks_like_api_key
 from claude_swap.exceptions import (
     AccountNotFoundError,
     ClaudeCodeLockTimeout,
@@ -838,6 +838,7 @@ class SessionManager:
         # The guards and the fast path below judge this account, so it is the
         # one setup_session has to find under ``identifier`` as well.
         identity = (email, org_uuid)
+        api_key = self.switcher._account_kind(account_num) == "api_key"
 
         config_dir_preset = os.environ.get("CLAUDE_CONFIG_DIR")
         # Same-account fast path: never create a second credential copy
@@ -852,8 +853,10 @@ class SessionManager:
         else:
             labelled = self.switcher._get_current_account()
         # The config only names an account. Which account the default login
-        # is, the login itself says.
-        current = self._default_login_account(labelled)
+        # is, the login itself says. An API key is handed to claude, never
+        # copied into the profile, so there is no second copy to drift, and
+        # only a session keeps the shell's base URL and keys away from it.
+        current = None if api_key else self._default_login_account(labelled)
         # A default login with no usable token cannot run claude, and holds no
         # refresh token a session could spend twice, so the account's session
         # profile is the launch that works.
@@ -915,7 +918,7 @@ class SessionManager:
                 "credential store than the selected account's profile."
             )
 
-        if self.switcher._account_kind(account_num) == "api_key":
+        if api_key:
             session_dir, env = self._setup_api_key_session(
                 account_num, email, identity, share, share_history
             )
@@ -1040,7 +1043,6 @@ class SessionManager:
         an empty result would say nothing about the login claude uses.
         """
         from claude_swap import oauth as _oauth
-        from claude_swap.credentials import looks_like_api_key
 
         if os.environ.get("CLAUDE_SECURESTORAGE_CONFIG_DIR"):
             return False
@@ -1183,22 +1185,43 @@ class SessionManager:
         A claude may be running in this profile (several terminals share it),
         so the read-modify-write holds the lock that claude takes for its own
         writes to that file, and nothing is written when the file already
-        says it. Fail-open as ``_sync_mcp_servers`` is: a file that is not a
-        regular JSON object (unreadable, torn, symlinked) or a lock that
-        stays held is left as it is, with a warning, and the launch goes on:
-        claude then asks about the key itself.
+        says it. As in ``_sync_mcp_servers``, a profile that already says it
+        is seen without the lock: claude replaces the file atomically, and
+        a lock held by a running claude would otherwise stall every launch.
+        Fail-open as there too: a file that is not a regular JSON object
+        (unreadable, torn, symlinked) or a lock that stays held is left as
+        it is, with a warning, and the launch goes on: claude then asks
+        about the key itself.
         """
         config_path = session_dir / ".claude.json"
-        # Type-check before reading: a FIFO would hang the launch, and a
-        # symlink must never be replaced.
-        if config_path.is_symlink() or (
-            config_path.exists() and not config_path.is_file()
-        ):
-            warning(f"Not approving the API key: {config_path} is not a regular file.")
-            return
+
+        def approved(config: dict) -> dict:
+            updated = copy.deepcopy(config)
+            approve_api_key(updated, key)
+            updated["hasCompletedOnboarding"] = True
+            # An API-key slot's stored config holds no theme to take, unlike
+            # the login _bootstrap seeds from.
+            updated.setdefault("theme", "dark")
+            return updated
+
         lock_dir = config_path.parent / (config_path.name + ".lock")
         try:
+            # is_file() first: reading a FIFO would hang the launch.
+            if config_path.is_file() and not config_path.is_symlink():
+                current = self._load_json_object(config_path)
+                if current is not None and approved(current) == current:
+                    return
             with proper_lockfile(lock_dir):
+                # Type-checked under the lock: the file may have been swapped
+                # while this waited. A symlink must never be replaced.
+                if config_path.is_symlink() or (
+                    config_path.exists() and not config_path.is_file()
+                ):
+                    warning(
+                        f"Not approving the API key: {config_path} is not a "
+                        f"regular file."
+                    )
+                    return
                 config: dict = {}
                 if config_path.exists():
                     loaded = self._load_json_object(config_path)
@@ -1209,20 +1232,7 @@ class SessionManager:
                         )
                         return
                     config = loaded
-                updated = copy.deepcopy(config)
-                responses = updated.get("customApiKeyResponses")
-                if not isinstance(responses, dict):
-                    responses = {}
-                approved = responses.get("approved")
-                if not isinstance(approved, list):
-                    approved = []
-                if approved_form(key) not in approved:
-                    approved.append(approved_form(key))
-                responses["approved"] = approved
-                responses.setdefault("rejected", [])
-                updated["customApiKeyResponses"] = responses
-                updated["hasCompletedOnboarding"] = True
-                updated.setdefault("theme", "dark")
+                updated = approved(config)
                 if updated != config:
                     atomic_write_text(config_path, json.dumps(updated, indent=2))
         except (ClaudeCodeLockTimeout, OSError) as e:

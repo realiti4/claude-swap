@@ -451,12 +451,13 @@ class TestApiKeySessionLaunch:
         monkeypatch.setattr(session_mod.SessionManager, "_exec", fake_exec)
         monkeypatch.setattr(session_mod.shutil, "which", lambda name: "/fake/claude")
 
-        def go() -> dict:
+        def go(**kw) -> dict:
             with pytest.raises(SystemExit):
-                mgr.run("2", [], share=False)
+                mgr.run("2", [], share=False, **kw)
             return launched["env"]
 
         go.mgr = mgr
+        go.switcher = s
         go.config_path = lambda: Path(
             s._session_dir("2", self.EMAIL)
         ) / ".claude.json"
@@ -602,6 +603,91 @@ class TestApiKeySessionLaunch:
         with pytest.raises(SessionError, match="add-token --slot 2"):
             launch.mgr.run("2", [], share=False)
 
+    def test_the_default_login_still_runs_in_a_session(
+        self, launch, monkeypatch, capsys
+    ):
+        # No fast path to plain claude: it would take the shell's base URL
+        # and keys along.
+        launch.switcher.switch_to("2")
+        monkeypatch.setenv("ANTHROPIC_BASE_URL", "https://proxy.example.com")
+        monkeypatch.setenv("ANTHROPIC_API_KEY", OTHER_KEY)
+
+        env = launch(require_session=True)
+
+        assert env["CLAUDE_CONFIG_DIR"] == str(launch.config_path().parent)
+        assert env["ANTHROPIC_API_KEY"] == API_KEY
+        assert "ANTHROPIC_BASE_URL" not in env
+        assert "launching claude directly" not in capsys.readouterr().out
+
+    def test_an_approved_profile_takes_no_lock(self, launch, monkeypatch):
+        launch()
+        locks: list = []
+        real_lock = session_mod.proper_lockfile
+
+        def recording_lock(lock_dir, *a, **kw):
+            locks.append(lock_dir.name)
+            return real_lock(lock_dir, *a, **kw)
+
+        monkeypatch.setattr(session_mod, "proper_lockfile", recording_lock)
+
+        launch()
+
+        assert ".claude.json.lock" not in locks
+
+    @pytest.mark.parametrize("when", ["before the launch", "while it waits"])
+    def test_a_symlinked_config_is_never_written_through(
+        self, launch, monkeypatch, capsys, tmp_path, when
+    ):
+        launch()
+        path = launch.config_path()
+        target = tmp_path / "elsewhere.json"
+        target.write_text("{}", encoding="utf-8")
+
+        def link() -> None:
+            path.unlink()
+            try:
+                path.symlink_to(target)
+            except OSError:
+                pytest.skip("symlinks need privileges here")
+
+        if when == "before the launch":
+            link()
+        else:
+            path.write_text("{}", encoding="utf-8")
+            real_lock = session_mod.proper_lockfile
+
+            def swapping_lock(lock_dir, *a, **kw):
+                link()
+                return real_lock(lock_dir, *a, **kw)
+
+            monkeypatch.setattr(session_mod, "proper_lockfile", swapping_lock)
+
+        env = launch()
+
+        assert path.is_symlink()
+        assert target.read_text(encoding="utf-8") == "{}"
+        assert env["ANTHROPIC_API_KEY"] == API_KEY
+        assert "is not a regular file" in capsys.readouterr().out
+
+    def test_a_slot_renumbered_while_waiting_for_the_lock_launches_nothing(
+        self, launch, monkeypatch
+    ):
+        s = launch.switcher
+        real_lock = session_mod.FileLock
+
+        class RenumberingLock(real_lock):
+            # What a `cswap move` holding the lock leaves behind.
+            def __enter__(self):
+                data = json.loads(s.sequence_file.read_text(encoding="utf-8"))
+                data["accounts"]["2"]["email"] = "someone-else@example.com"
+                s.sequence_file.write_text(json.dumps(data), encoding="utf-8")
+                return super().__enter__()
+
+        monkeypatch.setattr(session_mod, "FileLock", RenumberingLock)
+
+        with pytest.raises(SessionError, match="Nothing was launched"):
+            launch()
+
 
 class TestApiKeySlotNeverAdoptsASessionLogin:
     """A session profile signed in to the slot's email holds an OAuth login,
@@ -633,6 +719,22 @@ class TestApiKeySlotNeverAdoptsASessionLogin:
 
         assert s._session_profile_ahead("2", self.EMAIL, "") is None
         assert s._adopt_session_credential("2", self.EMAIL, "") is False
+        assert s._read_account_credentials("2", self.EMAIL) == API_KEY
+
+    def test_a_live_session_is_no_stale_token_warning(
+        self, temp_home: Path, monkeypatch, capsys
+    ):
+        s = _linux_switcher()
+        s.add_account_from_token(API_KEY, slot=2)
+        live = type("Live", (), {"pid": 4242})()
+        monkeypatch.setattr(
+            session_mod, "scan_live_sessions", lambda session_dir: ([live], 0)
+        )
+
+        s.switch_to("2")
+
+        out = capsys.readouterr()
+        assert "go stale" not in out.out + out.err
         assert s._read_account_credentials("2", self.EMAIL) == API_KEY
 
 
