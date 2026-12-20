@@ -119,27 +119,13 @@ def test_set_password_small_payload_uses_security_i_stdin():
         assert '-a "acct"' in stdin and '-s "svc"' in stdin
 
 
-def test_set_password_large_payload_falls_back_to_argv():
-    big = "x" * macos_keychain.SECURITY_STDIN_LINE_LIMIT  # hex doubles the length
-    with patch("claude_swap.macos_keychain.subprocess.run") as run:
-        run.return_value = _completed(0)
-        macos_keychain.set_password("svc", "acct", big)
-
-        args = run.call_args.args[0]
-        assert args[:3] == ["/usr/bin/security", "add-generic-password", "-U"]  # argv path
-        assert "input" not in run.call_args.kwargs  # not via stdin
-        # Hex value passed as a raw list element (no shell, no quoting).
-        assert big.encode().hex() in args
-        assert "acct" in args and "svc" in args
-
-
 def _longest_stdin_value(service: str, account: str) -> str:
     """The longest value whose command still fits ``security -i``'s line buffer."""
     frame = f'add-generic-password -U -a "{account}" -s "{service}" -X \n'
     return "x" * ((macos_keychain.SECURITY_STDIN_LINE_LIMIT - len(frame)) // 2)
 
 
-def test_fits_stdin_ends_exactly_where_set_password_turns_to_argv():
+def test_fits_stdin_ends_exactly_where_set_password_rejects_the_write():
     service, account = "claude-swap", "account-1-a@example.com"
     longest = _longest_stdin_value(service, account)
     assert macos_keychain.fits_stdin(service, account, longest)
@@ -149,8 +135,10 @@ def test_fits_stdin_ends_exactly_where_set_password_turns_to_argv():
         run.return_value = _completed(0)
         macos_keychain.set_password(service, account, longest)
         assert run.call_args.args[0] == ["/usr/bin/security", "-i"]
-        macos_keychain.set_password(service, account, longest + "x")
-        assert run.call_args.args[0][:2] == ["/usr/bin/security", "add-generic-password"]
+        run.reset_mock()
+        with pytest.raises(ValueError, match="exceeds the stdin line limit"):
+            macos_keychain.set_password(service, account, longest + "x")
+        run.assert_not_called()
 
 
 def test_fits_stdin_counts_the_account_and_the_encoded_bytes():
@@ -233,18 +221,17 @@ def test_timeout_becomes_keychain_error(fn, args):
 
 
 def test_set_password_timeout_keeps_the_command_line_out_of_a_traceback():
-    # The argv branch: the command line that timed out holds the secret as hex.
-    big = "x" * macos_keychain.SECURITY_STDIN_LINE_LIMIT
+    secret = "synthetic-password"
 
     def timed_out(args, **kwargs):
         raise subprocess.TimeoutExpired(cmd=args, timeout=5)
 
     with patch("claude_swap.macos_keychain.subprocess.run", side_effect=timed_out):
         with pytest.raises(macos_keychain.KeychainTimeout) as raised:
-            macos_keychain.set_password("svc", "acct", big)
+            macos_keychain.set_password("svc", "acct", secret)
     rendered = "".join(traceback.format_exception(raised.value))
     assert "timed out after" in rendered
-    assert big.encode().hex() not in rendered
+    assert secret.encode().hex() not in rendered
 
 
 def test_item_exists_stays_false_on_timeout_and_missing_binary():
