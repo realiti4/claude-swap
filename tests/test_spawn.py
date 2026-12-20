@@ -210,7 +210,7 @@ class TestCallSites:
             macos_keychain.get_password("svc", "acct")
         with pytest.raises(macos_keychain.KeychainError):
             macos_keychain.set_password("svc", "acct", "value")
-        with pytest.raises(macos_keychain.KeychainError):
+        with pytest.raises(macos_keychain.KeychainPayloadTooLarge):
             macos_keychain.set_password(
                 "svc", "acct", "v" * (macos_keychain.SECURITY_STDIN_LINE_LIMIT + 1)
             )
@@ -220,7 +220,6 @@ class TestCallSites:
             ["/usr/bin/security", "find-generic-password"],
             ["/usr/bin/security", "find-generic-password"],
             ["/usr/bin/security", "-i"],
-            ["/usr/bin/security", "add-generic-password"],
             ["/usr/bin/security", "delete-generic-password"],
         ]
 
