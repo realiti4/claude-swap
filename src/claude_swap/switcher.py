@@ -47,6 +47,7 @@ from claude_swap.credentials import (  # noqa: F401  (constants re-exported for 
     SECURITY_SERVICE,
     ActiveCredentials,
     CredentialStore,
+    _active_profile_is_default,
     looks_like_api_key,
     merge_shared_credential_fields,
     shared_credential_fields,
@@ -3617,7 +3618,8 @@ class ClaudeAccountSwitcher:
             if alias is not None:
                 seq["accounts"][account_num]["alias"] = alias
 
-            seq["activeAccountNumber"] = int(account_num)
+            if _active_profile_is_default():
+                seq["activeAccountNumber"] = int(account_num)
             seq["lastUpdated"] = get_timestamp()
             self._write_json(self.sequence_file, seq)
 
@@ -3772,7 +3774,11 @@ class ClaudeAccountSwitcher:
         if int(account_num) not in data["sequence"]:
             data["sequence"].append(int(account_num))
             data["sequence"].sort()
-        data["activeAccountNumber"] = int(account_num)
+        # Only the default profile's login is the live one: an add from another
+        # CLAUDE_CONFIG_DIR stores that profile's login and leaves the default
+        # login's account active.
+        if _active_profile_is_default():
+            data["activeAccountNumber"] = int(account_num)
         data["lastUpdated"] = get_timestamp()
 
         self._write_json(self.sequence_file, data)
@@ -4677,6 +4683,20 @@ class ClaudeAccountSwitcher:
             retry_after_s=outcome.retry_after_s,
         )
 
+    @staticmethod
+    def _backup_outlives(backup: str, live: str) -> bool:
+        """Whether the slot backup's login ends later than the live one's.
+
+        A rotation keeps its login's ``refreshTokenExpiresAt``; only a new
+        ``/login`` moves it later. So a backup that outlives the live credential
+        was logged in afresh and stored into the slot (``cswap add`` from
+        another config dir) -- resyncing would put the older login back over
+        it. Unknown ends (logins from before Claude Code recorded the field)
+        answer False, keeping the resync as it was.
+        """
+        ends = [oauth.login_expires_at_iso(c) for c in (backup, live)]
+        return all(ends) and ends[0] > ends[1]
+
     def _resync_rotated_backup(
         self, account_num: str, email: str, org_uuid: str, creds: str
     ) -> None:
@@ -4721,6 +4741,8 @@ class ClaudeAccountSwitcher:
                 == oauth.credential_fingerprint(backup)
             ):
                 return  # same lineage — nothing drifted
+            if backup and self._backup_outlives(backup, creds):
+                return  # a newer login stored into the slot, not a consumed predecessor
             fp = oauth.credential_fingerprint(creds) or ""
             verdict = self._probe_verdicts.get(
                 self._lineage_key(account_num, email, fp)

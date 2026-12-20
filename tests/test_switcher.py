@@ -2658,6 +2658,35 @@ class TestActiveAccountRefresh:
             call("1", "test@example.com", self._REFRESHED),
         ]
 
+    def test_fresh_fetch_keeps_a_backup_whose_login_outlives_the_live_one(
+        self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict
+    ):
+        """A rotation keeps its login's end; only a new /login moves it later.
+        A backup whose ``refreshTokenExpiresAt`` is later than the live
+        credential's is a newer login stored into the slot (``cswap add`` from
+        another config dir), not a consumed predecessor: resyncing would put
+        the older login back over it."""
+        switcher = self._switcher(sample_sequence_data)
+        live = json.dumps({"claudeAiOauth": {
+            "accessToken": "sk-old", "refreshToken": "rt-old",
+            "expiresAt": 9999999999000, "refreshTokenExpiresAt": 1000000000000}})
+        newer = json.dumps({"claudeAiOauth": {
+            "accessToken": "sk-relogin", "refreshToken": "rt-relogin",
+            "expiresAt": 9999999999000, "refreshTokenExpiresAt": 2000000000000}})
+
+        with patch.object(switcher, "_read_credentials", return_value=live), \
+             patch.object(switcher, "_read_account_credentials", return_value=newer), \
+             patch.object(switcher, "_write_account_credentials") as write_backup, \
+             patch("claude_swap.oauth.fetch_oauth_profile",
+                   return_value=self._PROFILE_SELF) as mock_probe, \
+             patch("claude_swap.oauth.try_fetch_usage_for_account",
+                   return_value=oauth.UsageOutcome({"five_hour": {"pct": 3}})):
+            result = switcher._fetch_active_usage("1", "test@example.com", live)
+
+        assert result.usage == {"five_hour": {"pct": 3}}
+        write_backup.assert_not_called()
+        mock_probe.assert_not_called()
+
     def test_fresh_fetch_same_lineage_skips_the_resync(
         self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict
     ):
@@ -4847,6 +4876,28 @@ class TestAddAccountSlot:
         assert data["activeAccountNumber"] == 5
         assert 5 in data["sequence"]
         assert "Added" in capsys.readouterr().out
+
+    def test_add_from_another_config_dir_keeps_the_active_account(self, temp_home, tmp_path):
+        """``add`` with CLAUDE_CONFIG_DIR naming another profile stores that
+        profile's login, not the default one, so the default login's account
+        stays the active one -- for a new slot and for an update alike."""
+        fake_creds = json.dumps({"claudeAiOauth": {"accessToken": "tok"}})
+        switcher = self._make_switcher(temp_home)
+        with patch.object(switcher, "_read_active_credentials", return_value=ActiveCredentials(fake_creds, False)), \
+             patch.object(switcher, "_write_account_credentials"):
+            switcher.add_account(slot=3)
+        other = tmp_path / "scratch"
+        other.mkdir()
+        (other / ".claude.json").write_text(json.dumps({"oauthAccount": {
+            "emailAddress": "b@example.com", "accountUuid": "uuid-b", "organizationUuid": "", "organizationName": ""}}))
+        for slot in (5, None):  # added, then updated in place as a bare `cswap add` does
+            with patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(other)}), \
+                 patch.object(switcher, "_read_capture_credentials", return_value=fake_creds), \
+                 patch.object(switcher, "_write_account_credentials"):
+                switcher.add_account(slot=slot, assume_yes=True)
+            data = switcher._get_sequence_data()
+            assert data["accounts"]["5"]["email"] == "b@example.com"
+            assert data["activeAccountNumber"] == 3
 
     def test_add_without_slot_auto_assigns(self, temp_home):
         """Without --slot, should auto-assign next number (original behavior)."""
