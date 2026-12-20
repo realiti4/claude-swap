@@ -1190,3 +1190,17 @@ class TestADeniedKeychainSurvivesAnUnreadableFallbackFile:
         assert ac.keychain_unavailable is True, (
             "the keychain WAS denied; an unreadable fallback cannot clear that"
         )
+
+
+def test_credential_write_error_envelope_omits_storage_details(temp_home, monkeypatch):
+    from claude_swap.json_output import error_envelope
+
+    def fail_write(_credential):
+        raise OSError("synthetic private storage detail")
+
+    store = _linux_switcher()._store
+    monkeypatch.setattr(store, "_write_active_credentials_file", fail_write)
+    with pytest.raises(CredentialWriteError) as raised:
+        store._write_oauth_credentials('{"claudeAiOauth": {}}')
+
+    assert error_envelope(raised.value)["error"]["message"] == "Failed to write credentials"

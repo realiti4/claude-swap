@@ -589,10 +589,10 @@ def fetch_oauth_profile(access_token: str) -> dict | None:
                 "ownership; proceeding without identity (pre-fix behavior)."
             )
         else:
-            _logger.debug("OAuth profile fetch failed: %r", e)
+            _logger.debug("OAuth profile fetch failed")
         return None
-    except Exception as e:
-        _logger.debug("OAuth profile fetch failed: %r", e)
+    except Exception:
+        _logger.debug("OAuth profile fetch failed")
         return None
     account = data.get("account") if isinstance(data, dict) else None
     if not isinstance(account, dict):
@@ -1049,8 +1049,8 @@ def _probe_scoped_limit(
             return None
         _kind, retry_after = _classify_usage_error(e)
         return _scoped_limit_from_headers(e.headers, prefix, retry_after, now)
-    except Exception as e:
-        _logger.debug("Scoped usage probe (%s) failed: %r", model, e)
+    except Exception:
+        _logger.debug("Scoped usage probe (%s) failed", model)
         return None
 
 
@@ -1150,13 +1150,11 @@ def _usage_from_probe(
         kind, retry_after = _classify_usage_error(e)
         cause = kind if retry_after is None else f"{kind}, retry-after {retry_after:.0f}s"
         _logger.warning("Usage header probe failed %s: %s", context, cause)
-        _logger.debug("Usage header probe failure detail %s: %r", context, e)
         return UsageOutcome(None, error=kind, retry_after_s=retry_after)
     try:
         usage = build_usage_result(data) or {}
     except Exception as e:
         kind, _ = _classify_usage_error(e)
-        _logger.debug("Usage header probe failure detail %s: %r", context, e)
         if not (isinstance(e, _InvalidUsageResponse) and "rejected" in data):
             _logger.warning("Usage header probe failed %s: %s", context, kind)
             return UsageOutcome(None, error=kind)
@@ -1288,11 +1286,11 @@ def _classify_usage_error(e: Exception) -> tuple[str, float | None]:
 
 
 def _log_usage_failure(
-    context: str, e: Exception, kind: str, retry_after_s: float | None = None
+    context: str, kind: str, retry_after_s: float | None = None
 ) -> None:
     """One WARNING line with the cause so it lands in the default log file
-    (issue #85 was undiagnosable with failures swallowed at DEBUG); the full
-    exception repr stays at DEBUG. The line is what users paste into public
+    (issue #85 was undiagnosable with failures swallowed at DEBUG).
+    The line is what users paste into public
     issues, so ``context`` must not carry the email, and the server's
     Retry-After rides along when present (it answers the backoff-tuning
     question without a second ask)."""
@@ -1308,7 +1306,6 @@ def _log_usage_failure(
         # and backoff plus the adaptive cadence are the recovery.
         cause += " (usage-endpoint budget reached; backing off)"
     _logger.warning("Usage fetch failed%s: %s", where, cause)
-    _logger.debug("Usage fetch failure detail%s: %r", where, e)
 
 
 
@@ -1351,8 +1348,8 @@ def build_usage_result(data: dict) -> dict | None:
                     spend_entry["resets_at"] = eu["resets_at"]
                     spend_entry["countdown"], spend_entry["clock"] = format_reset(eu["resets_at"])
                 result["spend"] = spend_entry
-            except (TypeError, ValueError) as e:
-                _logger.debug("extra_usage parse failed: %r", e)
+            except (TypeError, ValueError):
+                _logger.debug("extra_usage parse failed")
 
     # Per-model weekly limits live in the newer ``limits`` array as
     # ``weekly_scoped`` entries carrying a ``scope.model.display_name`` (e.g.
@@ -1594,7 +1591,7 @@ def fetch_usage(access_token: str) -> dict | None:
         return build_usage_result(data)
     except Exception as e:
         kind, _ = _classify_usage_error(e)
-        _log_usage_failure("", e, kind)
+        _log_usage_failure("", kind)
         return None
 
 
@@ -1674,7 +1671,7 @@ def try_fetch_usage_for_account(
             or not oauth
             or not oauth.get("refreshToken")
         ):
-            _log_usage_failure(context, e, kind, retry_after)
+            _log_usage_failure(context, kind, retry_after)
             return UsageOutcome(None, error=kind, retry_after_s=retry_after)
 
         # The server refused the access token and the request came back, so
@@ -1688,7 +1685,7 @@ def try_fetch_usage_for_account(
         else:
             refresh = try_refresh_oauth_credentials(working_credentials)
         if not refresh.credentials:
-            _log_usage_failure(context, e, kind)
+            _log_usage_failure(context, kind)
             dead = refresh.error in ("invalid_grant", "no_refresh_token")
             # Deterministic kinds keep their identity here too — collapsing
             # them to "refresh-failed" would hide the ERROR_NOTES remedy
@@ -1718,11 +1715,11 @@ def try_fetch_usage_for_account(
             return UsageOutcome(build_usage_result(data))
         except Exception as retry_error:
             kind, retry_after = _classify_usage_error(retry_error)
-            _log_usage_failure(context + " after refresh", retry_error, kind, retry_after)
+            _log_usage_failure(context + " after refresh", kind, retry_after)
             return UsageOutcome(None, error=kind, retry_after_s=retry_after)
     except Exception as e:
         kind, retry_after = _classify_usage_error(e)
-        _log_usage_failure(context, e, kind, retry_after)
+        _log_usage_failure(context, kind, retry_after)
         return UsageOutcome(None, error=kind, retry_after_s=retry_after)
 
 
@@ -1750,14 +1747,13 @@ def _persist(
         return
     try:
         callback(account_num, email, credentials)
-    except Exception as e:
+    except Exception:
         _logger.warning(
-            "Refreshed OAuth token for account %s (%s) but failed to persist it: %r. "
+            "Refreshed OAuth token for account %s (%s) but failed to persist it. "
             "The refresh token on disk may now be stale; if the next refresh fails "
             "with invalid_grant, re-run `cswap --add-account` after logging in.",
             account_num,
             email,
-            e,
         )
         # stderr, not stdout: this runs inside ``cswap list --json`` and the
         # other ``--json`` commands, whose stdout is one machine-readable object.

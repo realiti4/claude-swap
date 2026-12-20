@@ -532,7 +532,8 @@ class TestFetchUsage:
             assert result is None
             debug_output = capsys.readouterr().err
             assert "Usage fetch failed" in debug_output
-            assert "<HTTPError 429: 'Too Many Requests'>" in debug_output
+            assert "http-429" in debug_output
+            assert "Too Many Requests" not in debug_output
         finally:
             logger.removeHandler(handler)
             logger.setLevel(logging.WARNING)
