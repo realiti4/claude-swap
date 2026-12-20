@@ -1192,7 +1192,7 @@ class ClaudeAccountSwitcher:
                 self._logger.warning(
                     "Stored account %s's credential but could not invalidate "
                     "its session profile; marked it stale so the next run "
-                    "re-bootstraps.", account_num,
+                    "re-bootstraps.", account_num, exc_info=True,
                 )
             else:
                 # Nothing recorded the superseded profile: the marker is what
@@ -1203,7 +1203,7 @@ class ClaudeAccountSwitcher:
                     "Stored account %s's credential but could NOT invalidate "
                     "its session profile OR mark it stale; the profile may "
                     "keep serving the superseded generation until its token "
-                    "expires.", account_num,
+                    "expires.", account_num, exc_info=True,
                 )
 
     def _delete_account_credentials(self, account_num: str, email: str) -> None:
@@ -3329,7 +3329,7 @@ class ClaudeAccountSwitcher:
             self._logger.warning(
                 "Could not retire account %s's stash entry %s; leaving it for "
                 "the next pass (`cswap unclaimed --purge` drops it by hand).",
-                account_num, entry_id,
+                account_num, entry_id, exc_info=True,
             )
 
     def _adopt_stashed_successor(
@@ -9668,19 +9668,20 @@ class ClaudeAccountSwitcher:
                     f"Switched from account {current_account} to {target_account}"
                 )
 
-            except Exception:
-                self._logger.error("Switch failed, attempting rollback")
+            except Exception as e:
+                cause = str(e) if isinstance(e, ClaudeSwitchError) else type(e).__name__
+                self._logger.error("Switch failed: %s, attempting rollback", cause)
                 if transaction.completed_steps:
                     success = transaction.rollback(self)
                     if success:
                         self._logger.info("Rollback successful")
                         raise SwitchError(
-                            "Switch failed and was rolled back"
+                            f"Switch failed and was rolled back: {cause}"
                         ) from None
                     else:
                         self._logger.error("Rollback failed!")
                         raise SwitchError(
-                            "Switch failed and rollback also failed. "
+                            f"Switch failed and rollback also failed: {cause}. "
                             "Manual recovery may be needed."
                         ) from None
                 raise
@@ -9810,7 +9811,7 @@ class ClaudeAccountSwitcher:
                         "Could not preserve the live credential before "
                         "activation (safety-copy write failed); "
                         "aborting rather than destroying it"
-                    )
+                    ) from None
                 msg = (
                     "Could not preserve the replaced live credential "
                     "(safety-copy write failed) — proceeding "
