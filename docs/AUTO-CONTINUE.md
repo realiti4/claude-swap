@@ -131,6 +131,20 @@ That's why the design is:
    `cswap auto` has moved to a different one. You get one notification
    naming the account.
 
+   A different error means the opposite wait: Claude Code can refuse a
+   continue because the live sign-in isn't who the *session* belongs to
+   (`stored_login_refused`/`session_owner_profile` — nothing is sent, the
+   same restriction behind the VS Code dialog "Nothing was sent: This
+   session can't continue on your current sign-in"). There, switching to
+   just any other account is refused the same way, so claude-swap instead
+   waits for `cswap auto` to land specifically back on the account the
+   session was on when it stopped. If that account is disabled or gone for
+   good, the one way to pick the session back up is to sign into it there
+   directly, or use Claude Code's own `/fork` to keep your current sign-in
+   (it resends the earlier messages as a new session, which its
+   organization's admins can then read — the same tradeoff the dialog
+   itself warns about).
+
 The waiter stops by itself when:
 
 - you continue the session yourself;
@@ -284,6 +298,16 @@ Tested on Windows 11 with Claude Code 2.1.314:
   run against the live usage store, exclude that slot. This is a replay of
   recorded data plus unit tests. No real limit has hit the new code yet, and
   `cswap resume test` doesn't exercise these paths.
+
+- The 2026-12-20 wrong-owner fix, against this machine's real transcripts:
+  three live continues (sessions `885d0a03`, `d93edac5`, `8e8ade71`) that
+  `cswap auto`'s account switch sent onto the wrong login landed on the
+  synthetic `stored_login_refused`/`session_owner_profile` record and were
+  logged generic `invalid_request` failures, one of them `gave-up` after
+  repeated retries on accounts that could never have worked. Unit tests
+  reproduce that exact record shape and the correct remedy (wait for the
+  owning account specifically, not just any other one). The fix itself
+  hasn't yet seen a real stop in production.
 
 Not tested yet: the interactive terminal UI's limit dialog, macOS and Linux.
 The unit tests cover the policy, the loop guard and the waiter.

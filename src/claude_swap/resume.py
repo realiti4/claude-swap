@@ -190,6 +190,11 @@ class ResumeRecord:
     # live login is a different one before trying again.
     refused_email: str | None = None
     refused_org: str | None = None
+    # The last continue was refused as a wrong-owner session
+    # (``stored_login_refused``/``session_owner_profile``): unlike
+    # ``refused_email``/``refused_org``, the remedy is the opposite -- wait
+    # until the live login matches ``identity`` again, not until it differs.
+    needs_owner: bool = False
 
     @property
     def identity(self) -> tuple[str, str] | None:
@@ -593,6 +598,12 @@ def evaluate(
     if refused is not None and live.identity == refused:
         # Continuing on it again would only be refused again, reset or not.
         return Readiness(False, f"waiting-for-another-account ({refused[0]} refused the continue)")
+    if record.needs_owner and live.identity != record.identity:
+        # The opposite remedy from `refused` above: this session continues
+        # on nothing but the account it belongs to, so a switch to anyone
+        # else would only be refused again too.
+        owner = record.identity_email or "another account"
+        return Readiness(False, f"waiting-for-owner ({owner} is the only account this session continues on)")
     reset_due = record.resets_at + settings.slack_seconds if record.resets_at else None
     if reset_due is not None and now >= reset_due:
         return Readiness(True, "limit-reset", 0.0)
@@ -649,6 +660,7 @@ def note_stall(
         updated_at=now,
         refused_email=None,  # a new stop is a new situation
         refused_org=None,
+        needs_owner=False,
     )
     if consecutive >= settings.max_consecutive:
         return replace(
@@ -730,6 +742,7 @@ def arm(
             updated_at=now,
             refused_email=base.refused_email if base else None,
             refused_org=base.refused_org if base else None,
+            needs_owner=base.needs_owner if base else False,
         )
         if stall is not None and stall.uuid != record.stall_uuid:
             record = note_stall(record, stall, state, settings, identity, now)
@@ -1179,10 +1192,12 @@ class Waiter:
         landed on a slot whose subscription had lapsed, got 403, and was
         logged as resumed while the session sat stopped).
 
-        The session is still stopped, so the record waits again: after an
-        account refusal, until the live login is a different account; after
-        anything else, for another try. Each failure counts toward
-        ``resume.maxConsecutive``. A rehearsal just reports it."""
+        The session is still stopped, so the record waits again: after a
+        wrong-owner refusal, until the live login matches the account the
+        session was on at the stop; after an account refusal, until the live
+        login is a different account; after anything else, for another try.
+        Each failure counts toward ``resume.maxConsecutive``. A rehearsal
+        just reports it."""
         identity = read_identity(record.global_config_path) if reply.account_refused else None
         if identity and reply.org_uuid and identity[1] and identity[1] != reply.org_uuid:
             # The refused request ran under another organization: an old
@@ -1190,7 +1205,18 @@ class Waiter:
             # The live login is untried, so don't hold the session off it.
             identity = None
         where = f" on {identity[0]}" if identity else ""
-        if identity:
+        if reply.wrong_owner:
+            # The opposite remedy from the branches below: this session
+            # continues on nothing but the one account it belongs to
+            # (found 2026-12-20: Claude Code 2.1.353 refuses a continue from
+            # any other sign-in with ``stored_login_refused`` /
+            # ``session_owner_profile`` and sends nothing).
+            owner = record.identity_email or "another account"
+            detail = (
+                f"the continue was refused ({reply.error}): this session only "
+                f"continues on {owner}; waiting for cswap auto to land there again"
+            )
+        elif identity:
             detail = (
                 f"the continue was refused{where} ({reply.error}); waiting for "
                 "cswap auto to switch to a working account"
@@ -1214,6 +1240,7 @@ class Waiter:
                 resumed_stall_uuid=None,  # the stop was not handled after all
                 refused_email=identity[0] if identity else None,
                 refused_org=identity[1] if identity else None,
+                needs_owner=reply.wrong_owner,
                 updated_at=now,
             )
             if record.rehearsal:
@@ -1224,12 +1251,14 @@ class Waiter:
                     f"{reply.error}{where}: {reply.text}",
                 )
             if consecutive >= max_consecutive:
-                return replace(
-                    updated,
-                    state=GAVE_UP,
-                    detail=f"{reply.error}{where} after {consecutive} automatic "
-                    "continues in a row; type 'continue' there",
+                give_up_detail = (
+                    f"{reply.error}: only {owner} can continue this session; "
+                    "sign in as it there, or run /fork to keep your current one"
+                    if reply.wrong_owner
+                    else f"{reply.error}{where} after {consecutive} automatic "
+                    "continues in a row; type 'continue' there"
                 )
+                return replace(updated, state=GAVE_UP, detail=give_up_detail)
             return updated
 
         updated = mutate_record(self.backup_root, self.session_id, mutator)
@@ -1244,7 +1273,7 @@ class Waiter:
             updated.state,
         )
         # A plain retry is quiet; holding off an account, or giving up, is news.
-        needs_you = updated.state != WAITING or identity is not None
+        needs_you = updated.state != WAITING or identity is not None or reply.wrong_owner
         if needs_you and self.on_gave_up and self.settings.notify:
             self.on_gave_up(_session_label(record, session), updated.detail)
         return RETRY if updated.state == WAITING else updated.state

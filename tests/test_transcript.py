@@ -114,6 +114,33 @@ def refused(uuid: str, at: float) -> dict:
     }
 
 
+def wrong_owner(uuid: str, at: float) -> dict:
+    """What a continue gets when the live sign-in isn't this session's
+    owner: a synthetic, never-sent record (measured live, Claude Code
+    2.1.353, 2026-12-20) -- the backend-side counterpart of the VS Code
+    "Nothing was sent: This session can't continue on your current
+    sign-in" dialog."""
+    return {
+        "type": "assistant",
+        "uuid": uuid,
+        "timestamp": _ts(at),
+        "isSidechain": False,
+        "model": "<synthetic>",
+        "isApiErrorMessage": True,
+        "error": "invalid_request",
+        "apiError": "stored_login_refused",
+        "apiErrorParams": {"refusal": "session_owner_profile"},
+        "message": {
+            "content": [
+                {
+                    "type": "text",
+                    "text": "Nothing was sent: this session can't continue on your current sign-in.",
+                }
+            ]
+        },
+    }
+
+
 def credential_org(org_uuid: str, at: float) -> dict:
     """The attachment Claude Code records before a request: its organization."""
     return {
@@ -357,6 +384,23 @@ class TestReplyOutcome:
             refused("e1", 46),
         )
         assert tx.reply_outcome(path, self.NEEDLE, 35).org_uuid == "org-4"
+
+    def test_a_wrong_owner_refusal_is_reported(self, tmp_path: Path):
+        # Live 2026-12-20: cswap auto switched accounts mid-stop and every
+        # continue onto the new one hit this instead of running the limit
+        # back down; none of them are an account_refused (no apiErrorStatus,
+        # it's a synthetic record that never reached the API).
+        path = write(
+            tmp_path / "t.jsonl",
+            limit_stop("s1", 30),
+            self._continue("m1", 40),
+            wrong_owner("e1", 46),
+        )
+        outcome = tx.reply_outcome(path, self.NEEDLE, 35)
+        assert outcome is not None and not outcome.ok and outcome.wrong_owner
+        assert not outcome.account_refused
+        assert outcome.error == "invalid_request"
+        assert "current sign-in" in outcome.text
 
     def test_a_transient_error_is_no_account_refusal(self, tmp_path: Path):
         overload = {

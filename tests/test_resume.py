@@ -26,6 +26,7 @@ from tests.test_transcript import (
     refused,
     task_notification,
     write,
+    wrong_owner,
 )
 from tests.test_transcript import _ts as iso_ts
 
@@ -713,6 +714,77 @@ class TestARefusedAccountInThePolicy:
             )
         record = rs.load_record(backup, SID)
         assert record.state == rs.WAITING and record.refused_identity == B
+
+
+class TestAWrongOwnerSessionInThePolicy:
+    """2026-12-20: Claude Code 2.1.353 refuses a continue from any sign-in
+    but the one this session belongs to (``stored_login_refused`` /
+    ``session_owner_profile``), client-side, nothing sent. The opposite
+    remedy from an account refusal: ANY other login is refused the same
+    way, so only the account the session was on at the stop (``_record()``
+    default identity, A) is ever worth retrying on."""
+
+    def test_it_holds_while_the_live_login_is_not_the_owner(self):
+        record = _record(resets_at=1300.0, needs_owner=True)
+        r = evaluate(record, 5000.0, LiveContext(identity=B, last_switch_at=4000.0), SETTINGS)
+        assert not r.ready and r.reason.startswith("waiting-for-owner")
+
+    def test_unlike_a_refusal_no_other_login_is_fair_game(self):
+        record = _record(resets_at=1300.0, needs_owner=True)
+        assert not evaluate(record, 5000.0, LiveContext(identity=C), SETTINGS).ready
+
+    def test_the_owner_itself_is_ready(self):
+        record = _record(resets_at=1300.0, needs_owner=True)  # owner is A
+        r = evaluate(record, 5000.0, LiveContext(identity=A, last_switch_at=4000.0), SETTINGS)
+        assert r.ready
+
+    def test_a_new_stop_forgets_it(self):
+        record = _record(needs_owner=True)
+        stall = tx.Stall(uuid="s2", at=2000.0, resets_at=9000.0, limit_type="five_hour", text="")
+        noted = note_stall(record, stall, tx.TranscriptState(tx.STALLED), SETTINGS, None, 2000.0)
+        assert noted.needs_owner is False
+
+    def test_a_repeat_hook_event_keeps_it(self, env_home, backup, stalled_transcript):
+        held = _record(transcript_path=str(stalled_transcript), needs_owner=True)
+        rs.mutate_record(backup, SID, lambda _: held)
+        with patch.object(rs, "find_session", return_value=_session()):
+            arm(
+                backup,
+                _hook_input(stalled_transcript),
+                ENV,
+                clock=lambda: 1001.0,
+                spawn=lambda _: None,
+            )
+        record = rs.load_record(backup, SID)
+        assert record.state == rs.WAITING and record.needs_owner
+
+
+class TestAWrongOwnerContinue:
+    """Live, 2026-12-20: cswap auto switched accounts mid-stop and the
+    continue landed on the new one, which Claude Code refused because it
+    isn't who the session belongs to. Waiting for "any other login", the
+    401/403 remedy, would spin through every account in rotation and never
+    land: only the one the session was on at the stop (here A) works."""
+
+    def test_it_waits_for_the_owner_specifically(self, backup, stalled_transcript):
+        h = WaiterHarness(backup, stalled_transcript, _record(resets_at=1300.0), LiveContext(B))
+        h.answers = [lambda u, t: wrong_owner(u, t + 6.0), lambda u, t: assistant(u, t + 1.0)]
+        original = h.clock.sleep
+
+        def sleep_then_switch(seconds: float) -> None:
+            original(seconds)
+            if h.clock.now > 1000.0 + 3600 and h.live.identity == B:
+                assert len(h.posted) == 1  # refused once; never retried on B
+                record = h.record()
+                assert record.state == rs.WAITING and record.needs_owner
+                h.live = LiveContext(identity=A)  # cswap auto lands back on the owner
+
+        h.waiter.sleep = sleep_then_switch
+        assert h.run() == rs.RESUMED
+        assert len(h.posted) == 2
+        [(_name, detail)] = h.gave_up  # the user hears about it once
+        assert "only continues on a@example.com" in detail
+        assert h.record().state == rs.RESUMED
 
 
 class TestATaskNotificationAfterTheStop:

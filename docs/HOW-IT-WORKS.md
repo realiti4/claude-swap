@@ -487,6 +487,20 @@ answer for up to `REPLY_TIMEOUT_S` (120 s) with `transcript.reply_outcome`:
   token was still in flight after `cswap auto` left the account, so the
   waiter retries on the new login instead of blaming it. All 13 real
   refusals named slot 4's organization.
+- **A wrong-owner refusal** (`stored_login_refused` / `session_owner_profile`,
+  measured live, Claude Code 2.1.353, 2026-12-20): the session belongs to a
+  specific account, and the live login isn't it. Claude Code never sends the
+  request — this is the auto-continue counterpart of the VS Code dialog
+  "Nothing was sent: This session can't continue on your current sign-in" —
+  and records a synthetic reply instead. The record goes back to `waiting`
+  with `needsOwner`. Unlike an account refusal, `evaluate` doesn't wait for
+  "a different login" (every other login is refused the same way); it waits
+  for the live login to become `identity` again — the account the session was
+  on at the stop. A session whose owning account is disabled or gone for good
+  never continues this way: the one fix is signing into it directly in that
+  window, or `/fork` to keep the current sign-in by resending the earlier
+  messages as a new session (its org can then read them, so Claude Code warns
+  before doing it).
 - **Any other API error:** back to `waiting`, retried after `POLL_S`
   without a notification.
 
@@ -659,6 +673,7 @@ Not detectable and therefore not modelled:
 | Row `undelivered` | The session held or refused the message: check `crossSessionInbound`, or it was the peer fallback against a bypass session. Type "continue" there. |
 | Row `gave-up` | The loop guard tripped: continues kept hitting the limit, or the API kept answering them with an error (the detail names it). Wait for a real reset, or raise `resume.maxConsecutive`. |
 | Row `waiting-for-another-account (<email> refused the continue)` | That account answered 401/403, typically a lapsed subscription. It continues once `cswap auto` switches away. If the account is dead for good, `cswap disable <n>` keeps it out of rotation. |
+| Row `waiting-for-owner (<email> is the only account this session continues on)` | Claude Code refused the continue because the live login isn't who the session belongs to (`stored_login_refused`/`session_owner_profile`). It continues once `cswap auto` lands back on that account; if it's disabled or gone for good, sign into it there directly, or `/fork` the session to keep your current sign-in (resends the earlier messages, readable by its org). |
 | `resumed`, but the session sits on "Claude Code can't use your Claude subscription" | Fixed 2026-11-10 (see 4.8 "The answer"). A waiter from older code may still report it this way. |
 | Row `waiting` · `held` | Stopped longer ago than `resume.maxWaitHours`. `cswap resume now <name>` continues it, `cswap resume cancel <name>` drops it. |
 | Row `waiting` · `paused` / header says paused | `cswap resume off` is in effect; `cswap resume on` re-enables. |

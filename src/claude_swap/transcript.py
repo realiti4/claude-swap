@@ -229,6 +229,14 @@ class ReplyOutcome:
     # ``credential_org`` attachment Claude Code records before a request;
     # "" when none was recorded.
     org_uuid: str = ""
+    # The live sign-in isn't this session's owner: a synthetic, never-sent
+    # record (``apiError: "stored_login_refused"``, ``apiErrorParams.refusal:
+    # "session_owner_profile"``), the client-side counterpart of the
+    # VS Code "Nothing was sent: This session can't continue on your current
+    # sign-in" dialog (measured Claude Code 2.1.353, 2026-12-20). Unlike
+    # ``account_refused``, the fix is never "try a different account" -- it
+    # is "land back on the one that owns this session" (``record.identity``).
+    wrong_owner: bool = False
 
 
 def reply_outcome(
@@ -241,7 +249,10 @@ def reply_outcome(
     subscription answers 403 ``oauth_org_not_allowed``) ends in an API error
     that is no usage-limit stop, so no hook re-arms it: the session just sits
     there. Telling that apart from real output is what keeps a failed
-    continue from being reported as "resumed".
+    continue from being reported as "resumed". The same is true, for a
+    different reason, when the live sign-in is simply not who this session
+    belongs to: Claude Code never sends the request and records a synthetic
+    ``stored_login_refused`` / ``session_owner_profile`` refusal instead.
     """
     try:
         records = _tail_records(Path(path), tail_bytes)
@@ -270,12 +281,18 @@ def reply_outcome(
         if not record.get("isApiErrorMessage") or usage_limit_stall(record) is not None:
             return ReplyOutcome(ok=True)
         error = record.get("error") or record.get("apiError") or "api-error"
+        params = record.get("apiErrorParams")
+        refusal = params.get("refusal") if isinstance(params, dict) else None
         return ReplyOutcome(
             ok=False,
             error=str(error),
             text=_text_of(record).strip(),
             account_refused=record.get("apiErrorStatus") in (401, 403),
             org_uuid=org_uuid,
+            wrong_owner=(
+                record.get("apiError") == "stored_login_refused"
+                and refusal == "session_owner_profile"
+            ),
         )
     return None
 
