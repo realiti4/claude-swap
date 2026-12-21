@@ -934,8 +934,9 @@ the variable must be present in every process that continues the session.
 The sessions were made without it, so it works per process, not per session:
 a stranded session goes on in place once a process that has it resumes the
 session. The prompt hook still noted the message (the session belongs to
-another account); its watcher saw the reply land and stood down without
-copying. Copies stay the fallback for processes already running when the
+another account: a `.watch.lock` appeared); no copy was made and no watcher
+was left running, though `claude-swap.log` has no line for the stand-down
+itself. Copies stay the fallback for processes already running when the
 variable was set (whether a running process picks up the settings change is
 unverified).
 
