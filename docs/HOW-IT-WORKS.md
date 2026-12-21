@@ -923,6 +923,18 @@ VS Code both the hook and the refusal are on record (07e960b7:
 `hook_success UserPromptSubmit`, then the refusal). The prompt hook costs ~0.7 s of a background process per prompt
 (async: typing never waits).
 
+**With `claude.disableAccountDialog` on (upstream's setting).** It writes
+`CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1` into the `env` block of
+`~/.claude/settings.json`. Measured on 2.1.353 (2026-12-21, three disposable
+sessions stranded on account 3 as above, then removed), 3 of 3: plain `-p
+--resume` was refused without the variable and went on **in place** with it
+(same transcript, no copy). The owner records still named account 3, and the
+next run without the variable was refused again, so ownership never moves:
+the variable must be present in every process that continues the session.
+The prompt hook still noted the message (the session belongs to another
+account); its watcher saw the reply land and stood down without copying.
+Copies stay the fallback for sessions started before the variable was set.
+
 **Limits.** The original tab keeps its dialog; the copy is opened from the
 session list (claude-swap doesn't open tabs). A copy that stops on a usage
 limit while running headless isn't re-carried: its `-p` process exits, so its
@@ -991,6 +1003,29 @@ file conflicted. The four conflicts were all keep-both:
 Two upstream TUI timing tests (`test_login_expiry.py` card width,
 `test_tui.py` refresh counts) failed once in 2 parallel full runs under load.
 They passed in every serial run.
+
+The fourth sync (2026-12-21) took 127 commits, up to `1d3669b` (v1.7.0 plus
+6): Claude Desktop accounts, session mode, `cswap login`, the `claude`
+settings section with `claude.disableAccountDialog`, and CI on Linux,
+Windows and macOS across Python 3.12-3.15. Ten files conflicted, all
+keep-both except one line upstream superseded:
+
+- `settings.py`, `tests/test_settings.py`: upstream's `claude` section next
+  to the fork's `resume` section (the second sync's shape again). The key
+  counts in `test_config_cli.py` are now 28.
+- `autoswitch.py`: the fork's `limit_stop` branch runs first, ahead of
+  upstream's new blind-reading check (`_active_reading_blind`). The fork's
+  pre-warm and limit-stop methods sit before upstream's `_room`.
+- `cli.py`: `apply-preset` next to upstream's new `path` help, and the
+  `--count` checks next to upstream's `login` flag checks. The fork's old
+  `--email` check was dropped: upstream's version also allows `login`.
+- `tests/test_cli.py`, `tests/test_locking.py`, `pyproject.toml`,
+  `README.md`: both sides' additions.
+- `uv.lock`: upstream's, regenerated with `uv lock`.
+
+The merge passed 4841 tests (197 skipped) on Python 3.15.0b3 and on 3.12.13. mypy segfaults
+under that beta here; the CI lint job runs on 3.12, so lint locally in a 3.12
+environment: `UV_PROJECT_ENVIRONMENT=.venv312 uv sync --python 3.12`.
 
 After a sync, `cswap --version` still shows the old version and suggests
 `pipx upgrade claude-swap`. Never run that on this fork: it replaces the

@@ -236,6 +236,30 @@ until another one is signed in.
 
 `cswap resume copy off` turns it off again and removes the second hook.
 
+### Continuing in place instead: `claude.disableAccountDialog`
+
+`cswap config set claude.disableAccountDialog true` (from upstream) puts
+`CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1` in the `env` block of
+`~/.claude/settings.json`. Claude Code then stops tying a session to the
+account it started on: after a switch, the session simply goes on in the same
+tab, on the new account. No copy is needed.
+
+- It applies to sessions **started after** it is set. A session that was
+  already open keeps asking, and carry-on copies still cover it, so keep both
+  on.
+- Measured on Claude Code 2.1.353 (2026-12-21, three disposable sessions
+  owned by another real account, then removed): `claude -p --resume` was
+  refused without the variable and went on in place with it, 3 of 3. The
+  session keeps its original owner, so a later run without the variable is
+  refused again. VS Code's "Nothing was sent" dialog itself can't be
+  reproduced headless; upstream read the variable as turning that check off
+  (2.1.337).
+- With it on, Claude Code continues a session on whatever account is signed
+  in, team and enterprise ones included (organizations with restricted
+  retention still ask). claude-swap's rule of copying only between personal
+  accounts doesn't apply to it. Leave it off if an account in your roster
+  belongs to an organization whose conversations must stay there.
+
 ## Commands
 
 ```bash
