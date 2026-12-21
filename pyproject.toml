@@ -87,6 +87,7 @@ include = [
     "src/claude_swap/notifications.py",
     "src/claude_swap/resume.py",
     "src/claude_swap/resume_cli.py",
+    "src/claude_swap/resume_copy.py",
     "src/claude_swap/transcript.py",
     "tests/test_antigravity.py",
     "tests/test_antigravity_resume.py",
@@ -96,6 +97,7 @@ include = [
     "tests/test_notifications.py",
     "tests/test_resume.py",
     "tests/test_resume_cli.py",
+    "tests/test_resume_copy.py",
     "tests/test_transcript.py",
 ]
 
@@ -108,3 +110,7 @@ ignore_missing_imports = true
 disallow_untyped_defs = false
 warn_unused_ignores = true
 warn_redundant_casts = true
+# Only the files CI lists report errors (the fork-owned modules); what they
+# import is still read for its types. Upstream's modules keep their own
+# typing debt, the same split as the Ruff include list below.
+follow_imports = "silent"

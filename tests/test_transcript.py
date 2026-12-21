@@ -134,7 +134,9 @@ def wrong_owner(uuid: str, at: float) -> dict:
             "content": [
                 {
                     "type": "text",
-                    "text": "Nothing was sent: this session can't continue on your current sign-in.",
+                    "text": (
+                        "Nothing was sent: this session can't continue on your current sign-in."
+                    ),
                 }
             ]
         },

@@ -187,9 +187,7 @@ def _matches(group: dict, spec: _Spec) -> bool:
     return group.get("matcher") == spec.matcher
 
 
-def _install(
-    spec: _Spec, snapshot_dir: Path, command: str | None, path: Path | None
-) -> HookChange:
+def _install(spec: _Spec, snapshot_dir: Path, command: str | None, path: Path | None) -> HookChange:
     path = path or claude_settings_path()
     command = command or default_hook_command(spec.args)
     data = _read(path)
@@ -220,10 +218,10 @@ def _install(
                 return HookChange(True, path, command, snapshot)
 
     snapshot = _snapshot(path, snapshot_dir)
-    group: dict = {"hooks": [entry]}
+    added: dict = {"hooks": [entry]}
     if spec.matcher is not None:
-        group = {"matcher": spec.matcher, **group}
-    groups.append(group)
+        added = {"matcher": spec.matcher, **added}
+    groups.append(added)
     hooks[spec.event] = groups
     data["hooks"] = hooks
     _write(path, data)

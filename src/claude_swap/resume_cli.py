@@ -272,7 +272,7 @@ def resume_set_copy(backup_root: Path, enabled: bool) -> None:
         warning("Auto-continue's StopFailure hook isn't installed: run `cswap resume install`.")
     print("Carry-on copies are on. When Claude Code won't continue a session on the")
     print("active account (it started on another one), cswap carries it on by itself")
-    print("in a copy owned by the active account, like \"Continue in a copy\", and")
+    print('in a copy owned by the active account, like "Continue in a copy", and')
     print("tells you its name. Only between personal Pro/Max accounts cswap manages.")
 
 

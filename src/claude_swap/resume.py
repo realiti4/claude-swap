@@ -608,7 +608,9 @@ def evaluate(
         # on nothing but the account it belongs to, so a switch to anyone
         # else would only be refused again too.
         owner = record.identity_email or "another account"
-        return Readiness(False, f"waiting-for-owner ({owner} is the only account this session continues on)")
+        return Readiness(
+            False, f"waiting-for-owner ({owner} is the only account this session continues on)"
+        )
     reset_due = record.resets_at + settings.slack_seconds if record.resets_at else None
     if reset_due is not None and now >= reset_due:
         return Readiness(True, "limit-reset", 0.0)
@@ -1373,8 +1375,8 @@ class Waiter:
         # A wrong-owner refusal is news unless a copy is about to carry the
         # session on (the next round of the loop makes it).
         copying = reply.wrong_owner and self.settings.auto_copy and not record.rehearsal
-        needs_you = updated.state != WAITING or identity is not None or (
-            reply.wrong_owner and not copying
+        needs_you = (
+            updated.state != WAITING or identity is not None or (reply.wrong_owner and not copying)
         )
         if needs_you and self.on_gave_up and self.settings.notify:
             self.on_gave_up(_session_label(record, session), updated.detail)
