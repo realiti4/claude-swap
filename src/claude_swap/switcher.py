@@ -86,6 +86,7 @@ from claude_swap.printer import (
     format_age,
     ide_short_name,
     muted,
+    session_details,
     warning,
     yellowed,
 )
@@ -3609,6 +3610,14 @@ class ClaudeAccountSwitcher:
         sessions, _ = scan_live_sessions(self._session_dir(account_num, email))
         return [s.pid for s in sessions]
 
+    def live_session_details(self, account_num: str, email: str) -> str:
+        """The lines that describe an account's live sessions, to append to a
+        message about them. Display only: empty when they have just exited."""
+        from claude_swap.session import scan_live_sessions
+
+        sessions, _ = scan_live_sessions(self._session_dir(account_num, email))
+        return session_details(sessions)
+
     def _ensure_no_live_session(self, account_num: str, email: str, action: str) -> None:
         """Refuse a destructive operation while a session-mode claude is live.
 
@@ -3625,6 +3634,7 @@ class ClaudeAccountSwitcher:
                 f"Account-{account_num} ({email}) has a live session-mode Claude "
                 f"instance (PID {', '.join(map(str, pids))}). "
                 f"Exit it first, then retry {action}."
+                f"{self.live_session_details(account_num, email)}"
             )
         session_dir = self._session_dir(account_num, email)
         _, unreadable = scan_live_sessions(session_dir)
@@ -9295,7 +9305,7 @@ class ClaudeAccountSwitcher:
                         "activating it would fail with invalid_grant on its first "
                         "refresh. Exit the session (its credential is adopted into "
                         "the backup once nothing runs against it), or switch to "
-                        "another account."
+                        f"another account.{session_details(sessions)}"
                     )
                 if pids:
                     msg = (
@@ -9305,7 +9315,7 @@ class ClaudeAccountSwitcher:
                         "account as both the default login and a session can make "
                         "one copy's token go stale if the server rotates it. If the "
                         "session later fails to authenticate, exit it and re-run "
-                        f"'cswap run {target_account}'."
+                        f"'cswap run {target_account}'.{session_details(sessions)}"
                     )
                     if emit_output:
                         warning(msg)
@@ -9995,17 +10005,18 @@ class ClaudeAccountSwitcher:
         for d in session_dirs:
             sessions, bad = scan_live_sessions(d)
             if sessions:
-                live[d.name] = [s.pid for s in sessions]
+                live[d.name] = sessions
             elif bad:
                 unreadable[d.name] = bad
         if live:
             details = "; ".join(
-                f"{name} (PID {', '.join(map(str, pids))})"
-                for name, pids in live.items()
+                f"{name} (PID {', '.join(str(s.pid) for s in sessions)})"
+                for name, sessions in live.items()
             )
             raise SessionError(
                 f"Live session-mode Claude instance(s) found: {details}. "
                 "Exit them first, then retry --purge."
+                f"{session_details(s for sessions in live.values() for s in sessions)}"
             )
         if unreadable:
             details = "; ".join(

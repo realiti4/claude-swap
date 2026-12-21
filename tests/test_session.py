@@ -288,12 +288,12 @@ def token_endpoint(monkeypatch):
     return endpoint
 
 
-def make_live(session_dir: Path, pid: int | None = None) -> None:
+def make_live(session_dir: Path, pid: int | None = None, **record: object) -> None:
     """Simulate a live claude instance in a profile (own PID is always alive)."""
     pid = pid or os.getpid()
     pid_dir = session_dir / "sessions"
     pid_dir.mkdir(parents=True, exist_ok=True)
-    (pid_dir / f"{pid}.json").write_text(json.dumps({"pid": pid}))
+    (pid_dir / f"{pid}.json").write_text(json.dumps({"pid": pid, **record}))
 
 
 def _mark_stale(session_dir: Path, legacy_location: bool = False) -> None:
@@ -2655,6 +2655,36 @@ class TestGuards:
             seeded_switcher.read_account_credentials(ACCOUNT_NUM, ACCOUNT_EMAIL)
             == CREDS
         )
+
+    @pytest.mark.parametrize("action", ["switch", "refused", "remove", "purge"])
+    def test_a_message_about_a_live_session_says_which_one(
+        self, seeded_switcher, monkeypatch, capsys, action
+    ):
+        """A PID alone does not tell the user which window to close."""
+        session_dir = session_dir_for(
+            seeded_switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
+        )
+        make_live(session_dir, name="Fix the login page", cwd="/srv/app")
+        monkeypatch.setattr(seeded_switcher, "_get_current_account", lambda: None)
+        monkeypatch.setattr(seeded_switcher, "list_accounts", lambda **kw: None)
+
+        if action == "switch":
+            seeded_switcher._perform_switch(ACCOUNT_NUM)
+            message = capsys.readouterr().out
+        else:
+            if action == "refused":
+                (session_dir / ".credentials.json").write_text(ROTATED_CREDS)
+                (session_dir / ".claude.json").write_text(CONFIG)
+            run = {
+                "refused": lambda: seeded_switcher._perform_switch(ACCOUNT_NUM),
+                "remove": lambda: seeded_switcher.remove_account(ACCOUNT_NUM),
+                "purge": seeded_switcher.purge,
+            }[action]
+            with pytest.raises((SessionError, SwitchError)) as exc:
+                run()
+            message = str(exc.value)
+
+        assert f'\n  PID {os.getpid()}  "Fix the login page"  /srv/app' in message
 
     def test_switch_adopts_exited_session_credential_first(
         self, seeded_switcher, monkeypatch

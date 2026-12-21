@@ -580,6 +580,7 @@ def import_accounts(
                     f"session-mode instance (PID {', '.join(map(str, live_pids))}); "
                     "its session profile keeps the pre-import credentials until "
                     "it is restarted via 'cswap run'."
+                    f"{switcher.live_session_details(target_num, entry['email'])}"
                 )
         else:
             if entry["exported_num"] not in data.get("accounts", {}):

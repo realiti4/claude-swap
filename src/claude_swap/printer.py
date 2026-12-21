@@ -11,7 +11,12 @@ import contextlib
 import os
 import sys
 import time
+from collections.abc import Iterable
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from claude_swap.process_detection import ClaudeSession
 
 # ANSI escape codes -- structural, theme-independent
 _RESET = "\033[0m"
@@ -250,3 +255,56 @@ def format_age(started_at_ms: int) -> str:
     if elapsed < 86400:
         return f"{elapsed // 3600}h ago"
     return f"{elapsed // 86400}d ago"
+
+
+_SESSION_NAME_MAX = 60
+
+
+def _record_text(value: object) -> str:
+    """A session record's field as one printable line, or "" when it is not
+    text. Names are free text, so escape sequences and line breaks go."""
+    if not isinstance(value, str):
+        return ""
+    return " ".join(
+        "".join(c if c.isprintable() else " " for c in value).split()
+    )
+
+
+def describe_session(session: ClaudeSession) -> str:
+    """One line that lets the user find a running session: its PID, name and
+    directory, then what kind it is, its status, its age and where it runs.
+    Whatever the record or ``ps`` does not give is left out."""
+    # Imported here because process_detection reaches oauth through paths and
+    # models, and oauth imports this module.
+    from claude_swap.process_detection import session_host
+
+    name = _record_text(session.name)
+    if len(name) > _SESSION_NAME_MAX:
+        name = name[: _SESSION_NAME_MAX - 3].rstrip() + "..."
+    host = session_host(session.pid)
+    started = session.started_at
+    facts = [
+        entrypoint_label(_record_text(session.entrypoint)),
+        _record_text(session.status),
+        f"started {format_age(started)}"
+        if isinstance(started, int) and started > 0
+        else "",
+        host.tty or "",
+        f"under claude remote-control, PID {host.remote_control_pid}"
+        if host.remote_control_pid
+        else "",
+    ]
+    known = ", ".join(fact for fact in facts if fact)
+    parts = [
+        f"PID {session.pid}",
+        f'"{name}"' if name else "",
+        abbreviate_path(_record_text(session.cwd)),
+        f"({known})" if known else "",
+    ]
+    return "  ".join(part for part in parts if part)
+
+
+def session_details(sessions: Iterable[ClaudeSession]) -> str:
+    """``describe_session`` per session, each on an indented line of its own,
+    to append to a message that says why the sessions are in the way."""
+    return "".join(f"\n  {describe_session(session)}" for session in sessions)

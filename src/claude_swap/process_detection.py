@@ -44,7 +44,19 @@ class ClaudeSession:
     started_at: int  # epoch milliseconds
     kind: str  # "interactive", "bg", "daemon", "daemon-worker"
     entrypoint: str  # "cli", "claude-vscode", "claude-desktop", "sdk-cli", "mcp"
-    status: str | None = None  # "busy", "idle", "waiting"
+    status: str | None = None  # "busy", "idle", "waiting", "shell"
+    # What Claude Code calls the session: the title it generated or the user
+    # set, else a name made from the directory ("workspace-4b"). Present in
+    # every record seen from 2.1.321 to 2.1.353.
+    name: str | None = None
+
+
+@dataclass(frozen=True)
+class SessionHost:
+    """Where a running session can be found, as far as ``ps`` can tell."""
+
+    tty: str | None = None  # "ttys037", "pts/3"
+    remote_control_pid: int | None = None  # the server that started it
 
 
 @dataclass
@@ -191,6 +203,26 @@ def process_is_claude(pid: int) -> bool | None:
     return "claude" in text.lower()
 
 
+def session_host(pid: int) -> SessionHost:
+    """The terminal ``pid`` runs in and the Remote Control server above it.
+
+    A session started by ``claude remote-control`` is a child of that server
+    (measured on macOS with 2.1.353), and the server is what the user sees in
+    the terminal. The parent's command line is only searched for that word
+    and never returned, because arguments can hold secrets. Costs up to two
+    ``ps`` calls, so it is for messages and not for scans. Empty on Windows
+    and whenever ``ps`` fails.
+    """
+    fields = (_ps(pid, "tty", "ppid") or "").split()
+    if len(fields) != 2 or not fields[1].isdigit():
+        return SessionHost()
+    tty = None if fields[0] in ("?", "??", "-") else fields[0]
+    parent = int(fields[1])
+    parent_args = (_ps(parent, "args") or "").split() if parent > 1 else []
+    is_server = "remote-control" in parent_args
+    return SessionHost(tty=tty, remote_control_pid=parent if is_server else None)
+
+
 def pid_matches_record(pid: int, proc_start: str | None) -> bool:
     """Is the live process at ``pid`` the one that wrote a record stamped
     ``proc_start``, claude's reading of its own start?
@@ -292,6 +324,7 @@ def scan_sessions(claude_dir: Path | None = None) -> tuple[list[ClaudeSession], 
                 kind=data.get("kind", ""),
                 entrypoint=data.get("entrypoint", ""),
                 status=data.get("status"),
+                name=data.get("name"),
             ))
         except (
             json.JSONDecodeError,   # malformed JSON

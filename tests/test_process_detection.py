@@ -15,7 +15,9 @@ from claude_swap.process_detection import (
     PID_REUSE_SLACK_S,
     ClaudeSession,
     IdeInstance,
+    SessionHost,
     _lstart_seconds,
+    _ps,
     _stat_start_ticks,
     get_claude_dir,
     get_running_instances,
@@ -27,6 +29,7 @@ from claude_swap.process_detection import (
     process_start_ticks,
     process_started_at,
     scan_sessions,
+    session_host,
 )
 from claude_swap.printer import abbreviate_path, entrypoint_label, format_age
 
@@ -308,6 +311,42 @@ class TestPidMatchesRecord:
             assert pid_matches_record(1234, LSTART) is True
 
 
+# --- session_host ---
+
+
+class TestSessionHost:
+    @staticmethod
+    def _host(answers: dict[int, str | None]) -> SessionHost:
+        with patch(
+            "claude_swap.process_detection._ps",
+            side_effect=lambda pid, *columns: answers.get(pid),
+        ):
+            return session_host(4242)
+
+    def test_a_session_under_a_remote_control_server(self):
+        host = self._host(
+            {4242: "ttys037   4200", 4200: "/opt/bin/claude remote-control"}
+        )
+        assert host == SessionHost("ttys037", 4200)
+
+    def test_a_session_started_from_a_shell(self):
+        assert self._host({4242: "pts/3 4200", 4200: "-zsh"}) == SessionHost("pts/3")
+
+    @pytest.mark.parametrize("tty", ["?", "??"])
+    def test_no_terminal(self, tty):
+        assert self._host({4242: f"{tty} 1"}) == SessionHost()
+
+    @pytest.mark.parametrize("answer", [None, "ttys037", "ttys037 x"])
+    def test_an_unusable_answer_is_an_empty_host(self, answer):
+        assert self._host({4242: answer}) == SessionHost()
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="ps is POSIX only")
+    def test_the_real_ps_answers_in_the_expected_shape(self):
+        fields = _ps(os.getpid(), "tty", "ppid").split()
+        assert len(fields) == 2
+        assert int(fields[1]) == os.getppid()
+
+
 # --- list_sessions ---
 
 
@@ -340,6 +379,17 @@ class TestListSessions:
         assert len(result) == 2
         pids = {s.pid for s in result}
         assert pids == {1001, 1002}
+
+    def test_reads_the_name(self, tmp_path):
+        sessions_dir = tmp_path / "sessions"
+        sessions_dir.mkdir()
+        _write_session(sessions_dir, 1001, name="Fix the login page")
+        _write_session(sessions_dir, 1002)
+
+        with patch("claude_swap.process_detection.is_pid_alive", return_value=True):
+            names = {s.pid: s.name for s in list_sessions(tmp_path)}
+
+        assert names == {1001: "Fix the login page", 1002: None}
 
     def test_filters_dead_pids(self, tmp_path):
         sessions_dir = tmp_path / "sessions"

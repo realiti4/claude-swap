@@ -2004,7 +2004,7 @@ class TestImportClearsDeadTokenQuarantine:
         pid_dir = session_dir / "sessions"
         pid_dir.mkdir(parents=True)
         (pid_dir / f"{_os.getpid()}.json").write_text(
-            json.dumps({"pid": _os.getpid()})
+            json.dumps({"pid": _os.getpid(), "name": "Fix the login page"})
         )
         (session_dir / ".credentials.json").write_text("pre-import creds")
 
@@ -2012,6 +2012,7 @@ class TestImportClearsDeadTokenQuarantine:
 
         err = capsys.readouterr().err
         assert "live" in err
+        assert "Fix the login page" in err
         assert "Replaced bob@example.com" in err
         # Live session untouched; the heal itself still completed.
         assert (session_dir / ".credentials.json").read_text() == "pre-import creds"
