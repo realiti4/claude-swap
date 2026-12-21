@@ -244,14 +244,16 @@ until another one is signed in.
 account it started on: after a switch, the session simply goes on in the same
 tab, on the new account. No copy is needed.
 
-- It applies to sessions **started after** it is set. A session that was
-  already open keeps asking, and carry-on copies still cover it, so keep both
-  on.
+- It works per Claude Code **process**, not per session. A session stranded
+  earlier goes on in place as soon as a process that has the variable opens
+  it: after a VS Code or machine restart, every session continues in its own
+  tab. Whether a tab that is already open picks it up isn't known, and
+  carry-on copies still cover those, so keep both on.
 - Measured on Claude Code 2.1.353 (2026-12-21, three disposable sessions
-  owned by another real account, then removed): `claude -p --resume` was
-  refused without the variable and went on in place with it, 3 of 3. The
-  session keeps its original owner, so a later run without the variable is
-  refused again. VS Code's "Nothing was sent" dialog itself can't be
+  made without the variable and owned by another real account, then
+  removed): `claude -p --resume` was refused without the variable and went on
+  in place with it, 3 of 3. The session keeps its original owner, so a later
+  run without the variable is refused again. VS Code's "Nothing was sent" dialog itself can't be
   reproduced headless; upstream read the variable as turning that check off
   (2.1.337).
 - With it on, Claude Code continues a session on whatever account is signed

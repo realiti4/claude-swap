@@ -931,9 +931,13 @@ sessions stranded on account 3 as above, then removed), 3 of 3: plain `-p
 (same transcript, no copy). The owner records still named account 3, and the
 next run without the variable was refused again, so ownership never moves:
 the variable must be present in every process that continues the session.
-The prompt hook still noted the message (the session belongs to another
-account); its watcher saw the reply land and stood down without copying.
-Copies stay the fallback for sessions started before the variable was set.
+The sessions were made without it, so it works per process, not per session:
+a stranded session goes on in place once a process that has it resumes the
+session. The prompt hook still noted the message (the session belongs to
+another account); its watcher saw the reply land and stood down without
+copying. Copies stay the fallback for processes already running when the
+variable was set (whether a running process picks up the settings change is
+unverified).
 
 **Limits.** The original tab keeps its dialog; the copy is opened from the
 session list (claude-swap doesn't open tabs). A copy that stops on a usage
