@@ -19,6 +19,7 @@ from claude_swap.paths import (
     LEGACY_BACKUP_DIRNAME,
     get_backup_root,
     get_claude_config_home,
+    get_claude_settings_path,
     get_credentials_path,
     get_default_global_config_path,
     get_global_config_path,
@@ -49,6 +50,18 @@ class TestGetClaudeConfigHome:
         custom = tmp_path / "custom-claude"
         monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(custom))
         assert get_claude_config_home() == custom
+
+
+class TestGetClaudeSettingsPath:
+    def test_default_is_settings_json_in_dot_claude(self, isolated_home: Path):
+        assert get_claude_settings_path() == isolated_home / ".claude" / "settings.json"
+
+    def test_respects_claude_config_dir(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        custom = tmp_path / "custom-claude"
+        monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(custom))
+        assert get_claude_settings_path() == custom / "settings.json"
 
 
 class TestGetGlobalConfigPath:
@@ -123,6 +136,23 @@ class TestGetCredentialsPath:
         custom = tmp_path / "ccd"
         monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(custom))
         assert get_credentials_path() == custom / ".credentials.json"
+
+    def test_follows_a_defined_secure_storage_override(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Claude Code 2.1.322 reads the file from the secure-storage directory,
+        which the override names ahead of ``CLAUDE_CONFIG_DIR``."""
+        monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "ccd"))
+        secure = tmp_path / "secure"
+        monkeypatch.setenv("CLAUDE_SECURESTORAGE_CONFIG_DIR", str(secure))
+        assert get_credentials_path() == secure / ".credentials.json"
+
+    def test_an_empty_secure_storage_override_selects_the_default_home(
+        self, isolated_home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "ccd"))
+        monkeypatch.setenv("CLAUDE_SECURESTORAGE_CONFIG_DIR", "")
+        assert get_credentials_path() == isolated_home / ".claude" / ".credentials.json"
 
 
 class TestGetBackupRoot:

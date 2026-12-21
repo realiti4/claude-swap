@@ -22,6 +22,7 @@ from claude_swap.credentials import (
     CLAUDE_CODE_MANAGED_KEYCHAIN_SERVICE,
     approved_form,
     looks_like_api_key,
+    looks_like_session_key,
 )
 from unittest.mock import patch
 
@@ -47,6 +48,8 @@ OTHER_KEY = "sk-ant-api03-" + "z9y8x7w6v5" * 4
 PERSONAL_KEY = "sk-ant-usr-" + "u1v2w3x4y5" * 9  # 101 chars
 SETUP_TOKEN = "sk-ant-oat01-" + "o9p8q7r6s5" * 4
 REFRESH_TOKEN = "sk-ant-ort01-" + "r4s3t2u1v0" * 4
+# A claude.ai browser session cookie (#87): neither a key nor a Claude Code login.
+SESSION_KEY = "sk-ant-sid01-" + "s1d2e3f4g5" * 9
 OAUTH_JSON = json.dumps(
     {"claudeAiOauth": {"accessToken": "tok", "refreshToken": "rtok", "expiresAt": 9}}
 )
@@ -111,6 +114,21 @@ class TestKindDetection:
     def test_non_api_key(self, value):
         assert looks_like_api_key(value) is False
 
+    @pytest.mark.parametrize(
+        ("value", "expected"),
+        [
+            (SESSION_KEY, True),
+            (f"  {SESSION_KEY}\n", True),
+            (API_KEY, False),
+            (PERSONAL_KEY, False),
+            (SETUP_TOKEN, False),
+            ("", False),
+            (None, False),
+        ],
+    )
+    def test_session_key_detected(self, value, expected):
+        assert looks_like_session_key(value) is expected
+
     def test_approved_form_is_last_20(self):
         assert approved_form(API_KEY) == API_KEY[-20:]
         assert len(approved_form(API_KEY)) == 20
@@ -158,6 +176,27 @@ class TestAddTokenApiKey:
         assert email == "setup-token-1@token.local"
         blob = json.loads(s._read_account_credentials("1", email))
         assert blob["claudeAiOauth"]["accessToken"] == token
+
+    @pytest.mark.parametrize(
+        "token", [SESSION_KEY, f"  {SESSION_KEY}\n"], ids=["bare", "padded"]
+    )
+    def test_session_key_refused(self, temp_home: Path, token):
+        # #87: a claude.ai session key passes the API-key test (sk-ant-, no OAuth
+        # prefix). add-token refuses it rather than store it, and nothing is written.
+        s = _linux_switcher()
+        with pytest.raises(ValidationError, match="session key") as excinfo:
+            s.add_account_from_token(token)
+        assert "cswap login" in str(excinfo.value)
+        assert SESSION_KEY not in str(excinfo.value)  # never echo the secret
+        assert s._get_sequence_data()["accounts"] == {}
+
+    def test_session_key_refused_on_an_occupied_slot(self, temp_home: Path):
+        s = _linux_switcher()
+        s.add_account_from_token(API_KEY, slot=2)
+        with pytest.raises(ValidationError, match="session key"):
+            s.add_account_from_token(SESSION_KEY, slot=2, assume_yes=True)
+        email = s._get_sequence_data()["accounts"]["2"]["email"]
+        assert s._read_account_credentials("2", email) == API_KEY
 
     def test_refresh_in_place_same_api_key_account(self, temp_home: Path):
         s = _linux_switcher()

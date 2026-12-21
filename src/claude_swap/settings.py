@@ -2,21 +2,35 @@
 
 One versioned JSON file for user-tunable claude-swap preferences, written
 atomically with the backup dir's 0600/0700 modes. v1 carries the
-``autoswitch``, ``ui``, ``run``, ``updates``, ``usage`` and ``resume`` sections;
-other sections can be added additively.
+``autoswitch``, ``claude``, ``ui``, ``run``, ``updates``, ``usage`` and ``resume``
+sections; other sections can be added additively.
 Unknown keys (future fields, other tools' experiments) survive a round trip.
+One key reaches outside the backup root: ``claude.disableAccountDialog`` is
+also carried into Claude Code's own settings file when the user sets it (see
+``apply_disable_account_dialog``).
+
+``settings.local.json`` beside it is opt-in: once someone creates it, it
+overrides ``settings.json`` (a section present in both merges key by key, local
+wins; any other value is replaced) and takes every write, so a version-controlled
+``settings.json`` is left alone. ``settings_write_path`` names the file a write
+lands in.
 
 Reading is forgiving — a missing or corrupt file yields defaults with a logged
 warning, never a crash — so a bad hand edit degrades to default behavior.
+A key nothing reads (a typo, or a key from another version) is kept in the
+file but changes nothing. ``unrecognized_keys`` finds those: `cswap config`
+lists them and the auto-switch loop logs them as it starts.
 """
 
 from __future__ import annotations
 
 import dataclasses
+import difflib
 import json
 import logging
 import math
 import os
+import stat
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -26,6 +40,8 @@ from claude_swap.fsutil import atomic_write_text, publish_target
 
 SETTINGS_SCHEMA_VERSION = 1
 SETTINGS_FILENAME = "settings.json"
+LOCAL_SETTINGS_FILENAME = "settings.local.json"
+CLAUDE_DISABLE_ACCOUNT_DIALOG_ENV = "CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG"
 AUTOSWITCH_STRATEGIES = (
     "best", "weekly-first", "consume-first", "priority-consume-first",
 )
@@ -51,7 +67,9 @@ class AutoSwitchSettings:
     re-triggers next tick) and beat the active account by at least
     ``hysteresis_pct`` points of headroom measured against those lines, so two
     accounts hovering at the line never ping-pong while a strictly better
-    account is always taken.
+    account is always taken. Under the ``consume-first`` strategy
+    ``hysteresis_pct`` is instead the room a landing needs: that many points
+    left under each of the target's own lines (``lines.line_room``).
     """
 
     threshold: float = 90.0
@@ -81,9 +99,12 @@ class AutoSwitchSettings:
 @dataclass(frozen=True)
 class UiSettings:
     """Appearance preferences (``ui`` section). ``theme`` selects the TUI/CLI
-    color theme; ``auto`` follows terminal-background detection."""
+    color theme; ``auto`` follows terminal-background detection. ``org_tag``
+    picks when listings draw the ``[org]`` tag: ``on``, ``off``, or ``auto``
+    (only on accounts sharing an email with another managed account)."""
 
     theme: str = "auto"
+    org_tag: str = "auto"
 
 
 @dataclass(frozen=True)
@@ -116,9 +137,35 @@ class UsageSettings:
     headers of a 1-output-token Haiku request instead. Each probe is a real,
     if tiny, request against that account's quota, sent at the normal poll
     cadence, so it is opt-in; off leaves such accounts at "usage unavailable".
+
+    ``fable_probe``: those headers report Fable's weekly limit only on a
+    Fable response, so also send a 1-output-token Fable request per poll and
+    show its row. A second opt-in because it spends Fable quota, which
+    agreeing to a Haiku token did not cover. It acts only with
+    ``header_probe`` on.
+
+    ``request_log``: log one INFO line per usage endpoint request (outcome,
+    slot, a token tag, process, request and cf-ray ids) so a 429 can be traced
+    to what sent it. Off by default; it adds no request.
     """
 
     header_probe: bool = False
+    fable_probe: bool = False
+    request_log: bool = False
+
+
+@dataclass(frozen=True)
+class ClaudeSettings:
+    """What cswap sets up in Claude Code itself (``claude`` section).
+
+    ``disable_account_dialog``: whether open Claude Code sessions carry on
+    after a switch without asking. `cswap config set` applies the choice to
+    Claude Code's own settings file as it stores it (see
+    ``apply_disable_account_dialog``); nothing else acts on the value. Off by
+    default, and an unset key leaves Claude Code's file alone.
+    """
+
+    disable_account_dialog: bool = False
 
 
 @dataclass(frozen=True)
@@ -160,6 +207,7 @@ class ResumeSettings:
 
 _SECTION_DEFAULT_SOURCES = {
     "autoswitch": AutoSwitchSettings,
+    "claude": ClaudeSettings,
     "ui": UiSettings,
     "run": RunSettings,
     "updates": UpdateSettings,
@@ -201,7 +249,7 @@ SETTING_SPECS: dict[str, SettingSpec] = {
     spec.dotted: spec
     for spec in (
         SettingSpec(
-            "autoswitch", "threshold", "threshold", "float", 50.0, 99.9,
+            "autoswitch", "threshold", "threshold", "float", 40.0, 99.9,
             help="Switch when the 5h window (or any window, if no weekly line) reaches this pct",
         ),
         SettingSpec(
@@ -246,8 +294,16 @@ SETTING_SPECS: dict[str, SettingSpec] = {
             help="Also ping the active account when it has no 5h window running",
         ),
         SettingSpec(
+            "claude", "disableAccountDialog", "disable_account_dialog", "bool",
+            help="Open Claude Code sessions continue after a switch without asking (sets a variable in Claude Code's settings.json)",
+        ),
+        SettingSpec(
             "ui", "theme", "theme", "choice", choices=("dark", "light", "auto"),
             help="Color theme; auto follows the terminal background",
+        ),
+        SettingSpec(
+            "ui", "orgTag", "org_tag", "choice", choices=("auto", "on", "off"),
+            help="Show the [org] tag beside accounts; auto only where accounts share an email",
         ),
         SettingSpec(
             "run", "shareHistory", "share_history", "bool",
@@ -260,6 +316,14 @@ SETTING_SPECS: dict[str, SettingSpec] = {
         SettingSpec(
             "usage", "headerProbe", "header_probe", "bool",
             help="Read setup-token usage from a 1-token Haiku request's rate-limit headers (opt-in: uses quota)",
+        ),
+        SettingSpec(
+            "usage", "fableProbe", "fable_probe", "bool",
+            help="With usage.headerProbe, also read Fable's weekly limit from a 1-token Fable request (opt-in: uses Fable quota)",
+        ),
+        SettingSpec(
+            "usage", "requestLog", "request_log", "bool",
+            help="Log one line per usage request (slot, token tag, request id, cf-ray) to trace a 429 (opt-in)",
         ),
         SettingSpec(
             "resume", "slackSeconds", "slack_seconds", "float", 0.0, 3600.0,
@@ -319,9 +383,88 @@ _AUTOSWITCH_KEYS: dict[str, str] = {
     if spec.section == "autoswitch"
 }
 
+# Every key the loaders read, per section. Anything else in the file is read
+# by nothing.
+_SECTION_KEYS: dict[str, tuple[str, ...]] = {
+    section: tuple(
+        spec.json_key for spec in SETTING_SPECS.values() if spec.section == section
+    )
+    for section in _SECTION_DEFAULT_SOURCES
+}
+
+# How alike two names must be (difflib ratio, compared without case) before
+# one is offered as the spelling the other meant. 0.9 admits one wrong,
+# missing or extra character in all but the shortest names, and another word
+# separator ("weekly_threshold"). A name that only shares a word with a real
+# key ("maxThreshold", "holdSeconds") scores below it.
+_TYPO_CUTOFF = 0.9
+
+# A shortened name scores too low for that and is matched as a prefix:
+# "interval" and "cooldown", which are `cswap auto` flag names, for
+# intervalSeconds and cooldownSeconds. Shorter than this is not a name.
+_PREFIX_MIN_LENGTH = 3
+
+
+@dataclass(frozen=True)
+class UnrecognizedKey:
+    """A key in settings.json that nothing reads, so it changes nothing.
+
+    ``dotted`` is ``section.key`` for a key inside a known section and the
+    bare name for a top-level key that is not a section. ``suggestion`` is
+    the valid name it most resembles, when one is close enough to be a typo.
+    The two are equal for a setting written flat at the top level
+    (``"autoswitch.threshold": 80``): the right name in the wrong place.
+    """
+
+    dotted: str
+    suggestion: str | None = None
+
+    def describe(self) -> str:
+        # The key is the file's own text, so it is quoted: a stray space or a
+        # newline in it stays visible and on one line.
+        if self.suggestion is None:
+            hint = ""
+        elif self.suggestion == self.dotted:
+            section, _, key = self.dotted.partition(".")
+            hint = f"; it belongs inside {section!r} as {key!r}"
+        else:
+            hint = f"; did you mean {self.suggestion}?"
+        return (
+            f"{self.dotted!r} is not a key this version reads, "
+            f"so it has no effect{hint}"
+        )
+
 
 def settings_path(backup_root: Path) -> Path:
     return backup_root / SETTINGS_FILENAME
+
+
+def settings_stamp(backup_root: Path) -> tuple[float | None, float | None]:
+    """Change token for the effective settings: both files' mtimes."""
+    stamp = []
+    for path in (settings_path(backup_root), backup_root / LOCAL_SETTINGS_FILENAME):
+        try:
+            stamp.append(path.stat().st_mtime)
+        except OSError:
+            stamp.append(None)
+    return tuple(stamp)
+
+
+def settings_write_path(backup_root: Path) -> Path:
+    """The file a settings write lands in: ``settings.local.json`` once someone
+    has created it, else ``settings.json``. ``lexists``: a dangling link counts,
+    as it does for ``atomic_write_json``."""
+    local = backup_root / LOCAL_SETTINGS_FILENAME
+    return local if os.path.lexists(local) else settings_path(backup_root)
+
+
+def _overlay(base: dict, local: dict) -> dict:
+    """``base`` with ``local`` laid over it, one level under each section."""
+    out = dict(base)
+    for key, value in local.items():
+        old = out.get(key)
+        out[key] = {**old, **value} if isinstance(value, dict) and isinstance(old, dict) else value
+    return out
 
 
 def parse_model_names(value: str | None) -> tuple[str, ...]:
@@ -400,8 +543,13 @@ def _clamped(settings):
 
 
 def _read_raw(path: Path) -> dict:
+    """``settings.json`` with the ``settings.local.json`` beside it laid over it."""
+    return _overlay(_read_file(path), _read_file(path.with_name(LOCAL_SETTINGS_FILENAME)))
+
+
+def _read_file(path: Path) -> dict:
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
+        raw = json.loads(path.read_text(encoding="utf-8").strip() or "{}")
     except FileNotFoundError:
         return {}
     except (OSError, json.JSONDecodeError, UnicodeDecodeError) as e:
@@ -411,6 +559,64 @@ def _read_raw(path: Path) -> dict:
         _logger.warning("%s is not a JSON object; using defaults", path)
         return {}
     return raw
+
+
+def _nearest(name: str, valid: tuple[str, ...]) -> str | None:
+    """The valid name ``name`` most resembles, or None when none is close:
+    the only one it is a prefix of, else the nearest spelling."""
+    by_lower = {v.lower(): v for v in valid}
+    lowered = name.lower()
+    if len(lowered) >= _PREFIX_MIN_LENGTH:
+        longer = [v for low, v in by_lower.items() if low.startswith(lowered)]
+        if len(longer) == 1:
+            return longer[0]
+    close = difflib.get_close_matches(lowered, by_lower, n=1, cutoff=_TYPO_CUTOFF)
+    return by_lower[close[0]] if close else None
+
+
+def _unrecognized(raw: dict) -> list[UnrecognizedKey]:
+    """Keys in a parsed settings file that no loader reads, in file order."""
+    found = []
+    for name, value in raw.items():
+        if name == "schemaVersion":
+            continue
+        known = _SECTION_KEYS.get(name)
+        if known is None:
+            # A dotted setting name here is the spelling `cswap config`
+            # prints, written as one flat key.
+            flat = name if name in SETTING_SPECS else None
+            found.append(
+                UnrecognizedKey(name, flat or _nearest(name, tuple(_SECTION_KEYS)))
+            )
+        elif isinstance(value, dict):
+            for key in value:
+                if key not in known:
+                    near = _nearest(key, known)
+                    found.append(
+                        UnrecognizedKey(
+                            f"{name}.{key}", f"{name}.{near}" if near else None
+                        )
+                    )
+    return found
+
+
+def unrecognized_keys(backup_root: Path) -> list[UnrecognizedKey]:
+    """Keys in settings.json that nothing reads: a typo'd or misplaced key,
+    or one written by another version. They survive every write; they just
+    do nothing, which the file alone does not show."""
+    return _unrecognized(_read_raw(settings_path(backup_root)))
+
+
+def log_unrecognized_keys(backup_root: Path) -> None:
+    """Log one warning per key ``unrecognized_keys`` finds.
+
+    For a process that keeps running to call once as it starts, not for the
+    loaders: they run on every command, so a key left in the file would add
+    a line to the log each time, and the first of them runs before the log
+    file is attached, where a warning lands on stderr instead.
+    """
+    for item in unrecognized_keys(backup_root):
+        _logger.warning("settings.json: %s", item.describe())
 
 
 def load_settings(backup_root: Path) -> AutoSwitchSettings:
@@ -447,21 +653,154 @@ def load_resume_settings(backup_root: Path) -> ResumeSettings:
     return _clamped(settings)
 
 
+def load_claude_settings(backup_root: Path) -> ClaudeSettings:
+    """Load the claude section; missing/corrupt file or non-bool value → default."""
+    raw = _read_raw(settings_path(backup_root))
+    section = raw.get("claude")
+    default = ClaudeSettings()
+    if not isinstance(section, dict):
+        return default
+    value = section.get("disableAccountDialog", default.disable_account_dialog)
+    if not isinstance(value, bool):
+        _logger.warning(
+            "settings.json: claude.disableAccountDialog %r is not true or false; using %r",
+            value, default.disable_account_dialog,
+        )
+        return default
+    return ClaudeSettings(disable_account_dialog=value)
+
+
+def explicit_disable_account_dialog(backup_root: Path) -> bool | None:
+    """``claude.disableAccountDialog`` as the user set it; None when unset.
+
+    The `cswap auto` reminder needs the difference: someone who never chose
+    is told about the setting, someone who answered ``false`` is not.
+    """
+    section = _read_raw(settings_path(backup_root)).get("claude")
+    value = (
+        section.get("disableAccountDialog") if isinstance(section, dict) else None
+    )
+    return value if isinstance(value, bool) else None
+
+
+def stored_disable_account_dialog(backup_root: Path) -> bool | None:
+    """``claude.disableAccountDialog`` in the file writes land in; None when absent.
+
+    What `cswap config` puts back when it has to undo its own write. Not the
+    effective value: with ``settings.local.json`` in play the key may be set
+    in ``settings.json`` only, and writing that value into the local file
+    would hide later changes to it.
+    """
+    section = _read_file(settings_write_path(backup_root)).get("claude")
+    value = (
+        section.get("disableAccountDialog") if isinstance(section, dict) else None
+    )
+    return value if isinstance(value, bool) else None
+
+
+def apply_disable_account_dialog(claude_settings: Path, disable: bool) -> bool:
+    """Set or remove ``CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG`` in Claude Code's settings.
+
+    Claude Code ties an open session to the account that started it. When the
+    login changes under it, every request of that session is refused until
+    someone answers "This session belongs to another account"; a background
+    agent cannot answer and is ended instead. The variable turns that check
+    off. In Claude Code 2.1.337, the last version whose code could be read,
+    any non-empty value counts, it is taken from the process environment or
+    from the ``env`` block of the user's ``settings.json`` (a project's
+    cannot set it), a session started without it keeps asking, and a session
+    owned by an organization with restricted retention is asked regardless.
+    Claude Code's changelog names the variable from 2.1.339.
+
+    ``claude_settings`` is that user file (``paths.get_claude_settings_path``).
+    ``disable`` true stores the documented value ``"1"``; false removes the
+    entry whatever it holds, and an ``env`` block left empty with it. Every
+    other key is kept, text outside ASCII stays as typed, the file keeps its
+    mode, and a symlinked file is written through. Returns whether the file
+    changed. A file that cannot be read, parsed or written raises
+    ``ConfigError`` and stays as it was.
+
+    Called only for `cswap config set|unset claude.disableAccountDialog`. The
+    file is Claude Code's and nothing locks it, so cswap edits it when the
+    user asks and at no other time.
+    """
+    remedy = "fix it and run this again"
+    raw = _read_raw_for_write(claude_settings, remedy=remedy)
+    env = raw.get("env")
+    if env is not None and not isinstance(env, dict):
+        raise ConfigError(f'{claude_settings}: "env" is not a JSON object; {remedy}')
+    if disable:
+        if env is not None and env.get(CLAUDE_DISABLE_ACCOUNT_DIALOG_ENV) == "1":
+            return False
+        raw["env"] = {**(env or {}), CLAUDE_DISABLE_ACCOUNT_DIALOG_ENV: "1"}
+    else:
+        if not env or CLAUDE_DISABLE_ACCOUNT_DIALOG_ENV not in env:
+            return False
+        del env[CLAUDE_DISABLE_ACCOUNT_DIALOG_ENV]
+        if not env:
+            del raw["env"]
+    try:
+        mode = stat.S_IMODE(claude_settings.stat().st_mode)
+    except OSError:
+        mode = 0o644
+    try:
+        claude_settings.parent.mkdir(parents=True, exist_ok=True)
+        # ensure_ascii off: Claude Code writes this file as plain UTF-8, and
+        # people edit it by hand.
+        text = json.dumps(raw, indent=2, ensure_ascii=False) + "\n"
+        atomic_write_text(claude_settings, text, mode=mode)
+    except (OSError, UnicodeEncodeError) as e:
+        raise ConfigError(f"could not write {claude_settings}: {e}") from e
+    return True
+
+
+def account_dialog_disabled(claude_settings: Path) -> bool:
+    """Whether a Claude Code started now would find the variable set.
+
+    True for a non-empty value in this process's environment, which a Claude
+    Code started from the same shell shares, or in the ``env`` block of
+    ``claude_settings``. A file that cannot be read counts as not set.
+    """
+    if os.environ.get(CLAUDE_DISABLE_ACCOUNT_DIALOG_ENV):
+        return True
+    try:
+        env = json.loads(claude_settings.read_text(encoding="utf-8")).get("env")
+    except (OSError, ValueError, AttributeError):
+        return False
+    return isinstance(env, dict) and bool(env.get(CLAUDE_DISABLE_ACCOUNT_DIALOG_ENV))
+
+
+def account_dialog_hint_due(backup_root: Path, claude_settings: Path) -> bool:
+    """Whether `cswap auto` should mention ``claude.disableAccountDialog``.
+
+    Yes while the variable is not set and the user has not answered with an
+    explicit ``false``, which is how someone who wants Claude Code to keep
+    asking turns the reminder off.
+    """
+    return (
+        explicit_disable_account_dialog(backup_root) is not False
+        and not account_dialog_disabled(claude_settings)
+    )
+
+
 def load_ui_settings(backup_root: Path) -> UiSettings:
-    """Load the ui section; missing/corrupt file or unknown theme → default."""
+    """Load the ui section; missing/corrupt file or a bad value → its default."""
     raw = _read_raw(settings_path(backup_root))
     section = raw.get("ui")
     default = UiSettings()
     if not isinstance(section, dict):
         return default
-    theme = section.get("theme", default.theme)
-    if theme not in SETTING_SPECS["ui.theme"].choices:
-        _logger.warning(
-            "settings.json: unsupported ui.theme %r; using %r",
-            theme, default.theme,
-        )
-        return default
-    return UiSettings(theme=theme)
+    fields = {}
+    for spec in (SETTING_SPECS["ui.theme"], SETTING_SPECS["ui.orgTag"]):
+        value = section.get(spec.json_key, spec.default)
+        if value not in spec.choices:
+            _logger.warning(
+                "settings.json: unsupported %s %r; using %r",
+                spec.dotted, value, spec.default,
+            )
+            value = spec.default
+        fields[spec.field] = value
+    return UiSettings(**fields)
 
 
 def load_run_settings(backup_root: Path) -> RunSettings:
@@ -502,26 +841,34 @@ def load_update_settings(backup_root: Path) -> UpdateSettings:
 
 
 def load_usage_settings(backup_root: Path) -> UsageSettings:
-    """Load the usage section; missing/corrupt file or non-bool → default."""
+    """Load the usage section; missing/corrupt file → defaults, and a
+    non-bool value → that key's default."""
     raw = _read_raw(settings_path(backup_root))
     section = raw.get("usage")
     default = UsageSettings()
     if not isinstance(section, dict):
         return default
-    header_probe = section.get("headerProbe", default.header_probe)
-    if not isinstance(header_probe, bool):
-        _logger.warning(
-            "settings.json: usage.headerProbe must be true or false, got %r; "
-            "using %r", header_probe, default.header_probe,
-        )
-        return default
-    return UsageSettings(header_probe=header_probe)
+    values: dict[str, bool] = {}
+    for spec in SETTING_SPECS.values():  # every usage key is a boolean
+        if spec.section != "usage":
+            continue
+        field, json_key = spec.field, spec.json_key
+        fallback = getattr(default, field)
+        value = section.get(json_key, fallback)
+        if not isinstance(value, bool):
+            _logger.warning(
+                "settings.json: usage.%s must be true or false, got %r; "
+                "using %r", json_key, value, fallback,
+            )
+            value = fallback
+        values[field] = value
+    return UsageSettings(**values)
 
 
 def save_settings(backup_root: Path, settings: AutoSwitchSettings) -> None:
     """Write the autoswitch section, preserving unknown keys and sections."""
-    path = settings_path(backup_root)
-    raw = _read_raw(path)
+    path = settings_write_path(backup_root)
+    raw = _read_file(path)
     raw["schemaVersion"] = raw.get("schemaVersion", SETTINGS_SCHEMA_VERSION)
     section = raw.get("autoswitch")
     if not isinstance(section, dict):
@@ -612,12 +959,15 @@ def format_setting_value(value) -> str:
     return str(value)
 
 
-def _read_raw_for_write(path: Path) -> dict:
+def _read_raw_for_write(
+    path: Path, *, remedy: str = "fix or delete it before changing settings"
+) -> dict:
     """Raw read for the config write path: a corrupt file errors, never {}.
 
     ``_read_raw``'s degrade-to-defaults is right for reads, but a
     read-modify-write starting from ``{}`` would replace a malformed (and
-    maybe hand-recoverable) file with a near-empty one.
+    maybe hand-recoverable) file with a near-empty one. ``remedy`` ends the
+    error; the default suits cswap's own file, which is safe to delete.
     """
     try:
         text = path.read_text(encoding="utf-8")
@@ -626,17 +976,11 @@ def _read_raw_for_write(path: Path) -> dict:
     except (OSError, UnicodeDecodeError) as e:
         raise ConfigError(f"could not read {path}: {e}") from e
     try:
-        raw = json.loads(text)
+        raw = json.loads(text.strip() or "{}")  # a touched, empty file is {}
     except json.JSONDecodeError as e:
-        raise ConfigError(
-            f"{path} is not valid JSON ({e}); fix or delete it before "
-            "changing settings"
-        ) from e
+        raise ConfigError(f"{path} is not valid JSON ({e}); {remedy}") from e
     if not isinstance(raw, dict):
-        raise ConfigError(
-            f"{path} is not a JSON object; fix or delete it before "
-            "changing settings"
-        )
+        raise ConfigError(f"{path} is not a JSON object; {remedy}")
     return raw
 
 
@@ -650,7 +994,7 @@ def set_setting(backup_root: Path, dotted_key: str, raw_value: str):
     """
     spec = setting_spec(dotted_key)
     value = parse_setting_value(spec, raw_value)
-    path = settings_path(backup_root)
+    path = settings_write_path(backup_root)
     raw = _read_raw_for_write(path)
     raw["schemaVersion"] = raw.get("schemaVersion", SETTINGS_SCHEMA_VERSION)
     section = raw.get(spec.section)
@@ -674,9 +1018,9 @@ def apply_preset(backup_root: Path, name: str) -> list[tuple[str, object]]:
 
 
 def unset_setting(backup_root: Path, dotted_key: str) -> bool:
-    """Remove one key from settings.json; False if it wasn't set (no write)."""
+    """Remove one key from the file writes land in; False if not set there (no write)."""
     spec = setting_spec(dotted_key)
-    path = settings_path(backup_root)
+    path = settings_write_path(backup_root)
     raw = _read_raw_for_write(path)
     section = raw.get(spec.section)
     if not isinstance(section, dict) or spec.json_key not in section:
@@ -692,13 +1036,15 @@ def unset_setting(backup_root: Path, dotted_key: str) -> bool:
 def effective_settings(backup_root: Path) -> list[tuple[SettingSpec, object, bool]]:
     """(spec, effective value, explicitly set?) per key, in registry order.
 
-    "Set" means the key is present in the raw file — an explicit value equal
-    to the default still counts — so `cswap config`'s "(default)" marker
-    reflects the file, not value equality.
+    "Set" means the key is present in the merged settings.json plus
+    settings.local.json — an explicit value equal to the default still counts
+    — so `cswap config`'s "(default)" marker reflects the files, not value
+    equality.
     """
     raw = _read_raw(settings_path(backup_root))
     loaded = {
         "autoswitch": load_settings(backup_root),
+        "claude": load_claude_settings(backup_root),
         "ui": load_ui_settings(backup_root),
         "run": load_run_settings(backup_root),
         "updates": load_update_settings(backup_root),

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import stat
 import os
 import sys
@@ -13,28 +14,40 @@ import pytest
 
 from claude_swap.exceptions import ConfigError
 from claude_swap.settings import (
+    CLAUDE_DISABLE_ACCOUNT_DIALOG_ENV,
     SETTING_SPECS,
     atomic_write_json,
     PRESETS,
     AutoSwitchSettings,
+    ClaudeSettings,
     ResumeSettings,
     RunSettings,
     UiSettings,
+    UnrecognizedKey,
     UpdateSettings,
     UsageSettings,
+    _read_raw,
+    account_dialog_disabled,
+    account_dialog_hint_due,
+    apply_disable_account_dialog,
     apply_preset,
     effective_settings,
+    explicit_disable_account_dialog,
     explicit_share_history,
+    load_claude_settings,
     load_resume_settings,
     load_run_settings,
     load_settings,
     load_ui_settings,
     load_update_settings,
     load_usage_settings,
+    log_unrecognized_keys,
     merged_with_cli,
     save_settings,
     set_setting,
     settings_path,
+    settings_write_path,
+    unrecognized_keys,
     unset_setting,
 )
 
@@ -182,6 +195,21 @@ class TestUiSettings:
         with pytest.raises(ConfigError, match="dark, light"):
             set_setting(tmp_path, "ui.theme", "purple")
 
+    def test_org_tag_defaults_auto_round_trips_and_ignores_bad_values(
+        self, tmp_path: Path
+    ):
+        assert load_ui_settings(tmp_path).org_tag == "auto"
+        assert set_setting(tmp_path, "ui.orgTag", "off") == "off"
+        assert load_ui_settings(tmp_path).org_tag == "off"
+        with pytest.raises(ConfigError, match="auto, on, off"):
+            set_setting(tmp_path, "ui.orgTag", "sometimes")
+        raw = {"ui": {"orgTag": "no", "theme": "light"}}
+        settings_path(tmp_path).write_text(json.dumps(raw))
+        assert load_ui_settings(tmp_path) == UiSettings(theme="light")
+        raw = {"ui": {"orgTag": "on", "theme": "purple"}}
+        settings_path(tmp_path).write_text(json.dumps(raw))
+        assert load_ui_settings(tmp_path) == UiSettings(org_tag="on")
+
 
 class TestRunSettings:
     def test_missing_file_defaults_to_shared_history(self, tmp_path: Path):
@@ -269,6 +297,37 @@ class TestUsageSettings:
         assert unset_setting(tmp_path, "usage.headerProbe") is True
         assert load_usage_settings(tmp_path).header_probe is False
 
+    def test_fable_probe_is_an_opt_in_of_its_own(self, tmp_path: Path):
+        # Agreeing to a Haiku token is not agreeing to spend Fable quota.
+        assert set_setting(tmp_path, "usage.headerProbe", "true") is True
+        assert load_usage_settings(tmp_path) == UsageSettings(
+            header_probe=True, fable_probe=False
+        )
+        assert set_setting(tmp_path, "usage.fableProbe", "true") is True
+        assert load_usage_settings(tmp_path) == UsageSettings(
+            header_probe=True, fable_probe=True
+        )
+        assert unset_setting(tmp_path, "usage.fableProbe") is True
+        assert load_usage_settings(tmp_path).fable_probe is False
+
+    def test_request_log_is_off_until_set(self, tmp_path: Path):
+        assert load_usage_settings(tmp_path).request_log is False
+        assert set_setting(tmp_path, "usage.requestLog", "true") is True
+        assert load_usage_settings(tmp_path) == UsageSettings(request_log=True)
+        assert unset_setting(tmp_path, "usage.requestLog") is True
+        assert load_usage_settings(tmp_path).request_log is False
+
+    def test_a_non_bool_key_does_not_take_the_other_one_down(
+        self, tmp_path: Path, caplog
+    ):
+        settings_path(tmp_path).write_text(
+            json.dumps({"usage": {"headerProbe": True, "fableProbe": "yes"}})
+        )
+        with caplog.at_level(logging.WARNING, logger="claude-swap"):
+            loaded = load_usage_settings(tmp_path)
+        assert loaded == UsageSettings(header_probe=True, fable_probe=False)
+        assert "usage.fableProbe must be true or false" in caplog.text
+
 
 class TestSettingSpecs:
     def test_registry_covers_every_dataclass_field(self):
@@ -277,6 +336,9 @@ class TestSettingSpecs:
             by_section.setdefault(spec.section, set()).add(spec.field)
         assert by_section["autoswitch"] == {
             f.name for f in AutoSwitchSettings.__dataclass_fields__.values()
+        }
+        assert by_section["claude"] == {
+            f.name for f in ClaudeSettings.__dataclass_fields__.values()
         }
         assert by_section["ui"] == {
             f.name for f in UiSettings.__dataclass_fields__.values()
@@ -297,6 +359,7 @@ class TestSettingSpecs:
     def test_defaults_match_dataclass(self):
         sources = {
             "autoswitch": AutoSwitchSettings(),
+            "claude": ClaudeSettings(),
             "ui": UiSettings(),
             "run": RunSettings(),
             "updates": UpdateSettings(),
@@ -320,9 +383,15 @@ class TestSetUnsetSetting:
             set_setting(tmp_path, "autoswitch.unhealthyTicks", "3.5")
 
     def test_set_rejects_out_of_range_without_writing(self, tmp_path: Path):
-        with pytest.raises(ConfigError, match="between 50 and 99.9"):
+        with pytest.raises(ConfigError, match="between 40 and 99.9"):
             set_setting(tmp_path, "autoswitch.threshold", "200")
+        with pytest.raises(ConfigError, match="between 40 and 99.9"):
+            set_setting(tmp_path, "autoswitch.threshold", "39.9")
         assert not settings_path(tmp_path).exists()
+
+    def test_set_accepts_the_lower_bound(self, tmp_path: Path):
+        assert set_setting(tmp_path, "autoswitch.threshold", "40") == 40.0
+        assert load_settings(tmp_path).threshold == 40.0
 
     def test_set_rejects_unknown_key(self, tmp_path: Path):
         with pytest.raises(ConfigError, match="unknown setting"):
@@ -386,6 +455,153 @@ class TestEffectiveSettings:
         by_key = {spec.dotted: is_set for spec, _, is_set in effective_settings(tmp_path)}
         assert by_key["autoswitch.threshold"] is True
         assert by_key["autoswitch.intervalSeconds"] is False
+
+
+def _settings_warnings(caplog) -> list[str]:
+    """The settings.json lines in the captured log, and no one else's."""
+    return [
+        message
+        for message in (r.getMessage() for r in caplog.records)
+        if message.startswith("settings.json:")
+    ]
+
+
+class TestUnrecognizedKeys:
+    """A key nothing reads stays in the file and changes nothing;
+    `unrecognized_keys` is what names it."""
+
+    def test_typoed_keys_are_named_with_the_key_they_resemble(self, tmp_path: Path):
+        settings_path(tmp_path).write_text(json.dumps({
+            "schemaVersion": 1,
+            "autoswitch": {
+                "threshold": 98.0, "hysteresisPCT": 5, "cooldownSecond": 600,
+            },
+        }))
+        assert unrecognized_keys(tmp_path) == [
+            UnrecognizedKey("autoswitch.hysteresisPCT", "autoswitch.hysteresisPct"),
+            UnrecognizedKey("autoswitch.cooldownSecond", "autoswitch.cooldownSeconds"),
+        ]
+        # The file is still read as before: the correct key applies and the
+        # mistyped ones leave their settings at the default.
+        loaded = load_settings(tmp_path)
+        assert loaded.threshold == 98.0
+        assert loaded.hysteresis_pct == AutoSwitchSettings().hysteresis_pct
+        assert loaded.cooldown_seconds == AutoSwitchSettings().cooldown_seconds
+
+    def test_mistyped_section_is_named(self, tmp_path: Path):
+        settings_path(tmp_path).write_text(
+            json.dumps({"autoSwitch": {"threshold": 70}})
+        )
+        assert unrecognized_keys(tmp_path) == [
+            UnrecognizedKey("autoSwitch", "autoswitch")
+        ]
+        assert load_settings(tmp_path) == AutoSwitchSettings()
+
+    def test_unrelated_key_gets_no_suggestion(self, tmp_path: Path):
+        settings_path(tmp_path).write_text(json.dumps({
+            "futureSection": {"x": 1},
+            "autoswitch": {"graceSeconds": 30},
+            "ui": {"font": "mono"},
+        }))
+        assert unrecognized_keys(tmp_path) == [
+            UnrecognizedKey("futureSection"),
+            UnrecognizedKey("autoswitch.graceSeconds"),
+            UnrecognizedKey("ui.font"),
+        ]
+
+    @pytest.mark.parametrize(
+        "written, meant",
+        [
+            ("Strategy", "strategy"),
+            ("treshold", "threshold"),
+            ("models", "model"),
+            ("weekly_threshold", "weeklyThreshold"),
+            # A shortened name, as the `cswap auto` flags spell these two.
+            ("interval", "intervalSeconds"),
+            ("cooldown", "cooldownSeconds"),
+            ("hysteresis", "hysteresisPct"),
+            # Shares a word with a real key, or is too short to mean one.
+            ("graceSeconds", None),
+            ("holdSeconds", None),
+            ("maxThreshold", None),
+            ("order", None),
+            ("th", None),
+        ],
+    )
+    def test_suggestion_only_for_a_near_miss(self, tmp_path: Path, written, meant):
+        settings_path(tmp_path).write_text(
+            json.dumps({"autoswitch": {written: 1}})
+        )
+        (item,) = unrecognized_keys(tmp_path)
+        assert item.dotted == f"autoswitch.{written}"
+        assert item.suggestion == (f"autoswitch.{meant}" if meant else None)
+
+    def test_setting_written_flat_at_the_top_level_is_told_where_it_belongs(
+        self, tmp_path: Path
+    ):
+        settings_path(tmp_path).write_text(json.dumps({"autoswitch.threshold": 80}))
+        (item,) = unrecognized_keys(tmp_path)
+        assert item == UnrecognizedKey("autoswitch.threshold", "autoswitch.threshold")
+        assert item.describe() == (
+            "'autoswitch.threshold' is not a key this version reads, so it has "
+            "no effect; it belongs inside 'autoswitch' as 'threshold'"
+        )
+        assert load_settings(tmp_path) == AutoSwitchSettings()
+
+    def test_key_is_quoted_so_stray_whitespace_shows(self, tmp_path: Path):
+        settings_path(tmp_path).write_text(
+            json.dumps({"autoswitch": {"threshold ": 80, "a\nb": 1}})
+        )
+        spaced, broken = (item.describe() for item in unrecognized_keys(tmp_path))
+        assert spaced.startswith("'autoswitch.threshold ' is not a key")
+        assert spaced.endswith("did you mean autoswitch.threshold?")
+        assert "\n" not in broken
+
+    def test_every_registered_key_is_recognized(self, tmp_path: Path):
+        raw: dict = {"schemaVersion": 1}
+        for spec in SETTING_SPECS.values():
+            raw.setdefault(spec.section, {})[spec.json_key] = spec.default
+        settings_path(tmp_path).write_text(json.dumps(raw))
+        assert unrecognized_keys(tmp_path) == []
+
+    @pytest.mark.parametrize("content", [None, "{not json", "[1, 2]", "{}"])
+    def test_missing_corrupt_or_empty_file_reports_nothing(
+        self, tmp_path: Path, content
+    ):
+        if content is not None:
+            settings_path(tmp_path).write_text(content)
+        assert unrecognized_keys(tmp_path) == []
+
+    def test_section_that_is_not_an_object_is_not_searched(self, tmp_path: Path):
+        settings_path(tmp_path).write_text(json.dumps({"autoswitch": "best"}))
+        assert unrecognized_keys(tmp_path) == []
+
+    def test_log_names_each_ignored_key(self, tmp_path: Path, caplog):
+        settings_path(tmp_path).write_text(json.dumps({
+            "autoswitch": {"hysteresisPCT": 5, "futureKnob": True},
+        }))
+        with caplog.at_level(logging.WARNING, logger="claude-swap"):
+            log_unrecognized_keys(tmp_path)
+        assert _settings_warnings(caplog) == [
+            "settings.json: 'autoswitch.hysteresisPCT' is not a key this version "
+            "reads, so it has no effect; did you mean autoswitch.hysteresisPct?",
+            "settings.json: 'autoswitch.futureKnob' is not a key this version "
+            "reads, so it has no effect",
+        ]
+
+    def test_loading_does_not_log_ignored_keys(self, tmp_path: Path, caplog):
+        """The loaders run on every command; only a starting loop logs."""
+        settings_path(tmp_path).write_text(
+            json.dumps({"autoswitch": {"hysteresisPCT": 5}, "ui": {"them": "dark"}})
+        )
+        with caplog.at_level(logging.WARNING, logger="claude-swap"):
+            load_settings(tmp_path)
+            load_ui_settings(tmp_path)
+            load_run_settings(tmp_path)
+            load_update_settings(tmp_path)
+            load_usage_settings(tmp_path)
+            effective_settings(tmp_path)
+        assert _settings_warnings(caplog) == []
 
 
 class TestMergedWithCli:
@@ -653,3 +869,290 @@ class TestResumeSection:
         assert rows["resume.notify"] == (False, True)
         assert rows["resume.slackSeconds"] == (90.0, False)
         assert rows["autoswitch.preWarmActive"] == (False, False)
+
+
+def _local(root: Path) -> Path:
+    return root / "settings.local.json"
+
+
+class TestLocalOverlay:
+    """``settings.local.json`` is opt-in: until someone creates it,
+    settings.json is the only file; once it exists it overrides settings.json
+    and takes every write."""
+
+    def test_without_an_overlay_nothing_creates_one(self, tmp_path: Path):
+        assert settings_write_path(tmp_path) == settings_path(tmp_path)
+        set_setting(tmp_path, "autoswitch.threshold", "80")
+        assert not _local(tmp_path).exists()
+        assert json.loads(settings_path(tmp_path).read_text())["autoswitch"] == {
+            "threshold": 80.0
+        }
+
+    @pytest.mark.parametrize(
+        "base, local, merged",
+        [
+            ({"a": {"k": 1, "j": 2}}, {"a": {"k": 3}}, {"a": {"k": 3, "j": 2}}),
+            ({"x": [1], "y": 1}, {"x": [2]}, {"x": [2], "y": 1}),
+            ({"a": {"k": 1}}, {"a": 5}, {"a": 5}),
+            ({}, {"a": {"k": 1}}, {"a": {"k": 1}}),
+        ],
+    )
+    def test_reads_see_local_over_base(self, tmp_path: Path, base, local, merged):
+        settings_path(tmp_path).write_text(json.dumps(base))
+        _local(tmp_path).write_text(json.dumps(local))
+        assert _read_raw(settings_path(tmp_path)) == merged
+
+    @pytest.mark.parametrize(
+        "write",
+        [
+            lambda root: set_setting(root, "autoswitch.threshold", "70"),
+            lambda root: save_settings(root, AutoSwitchSettings(threshold=70.0)),
+        ],
+        ids=["set", "save"],
+    )
+    def test_with_an_overlay_writes_go_to_it_alone(self, tmp_path: Path, write):
+        settings_path(tmp_path).write_text(json.dumps({"autoswitch": {"threshold": 80}}))
+        before = settings_path(tmp_path).read_bytes()
+        _local(tmp_path).write_text("{}")
+        assert settings_write_path(tmp_path) == _local(tmp_path)
+        write(tmp_path)
+        assert settings_path(tmp_path).read_bytes() == before
+        assert json.loads(_local(tmp_path).read_text())["autoswitch"]["threshold"] == 70.0
+        assert load_settings(tmp_path).threshold == 70.0
+
+    def test_unset_with_an_overlay_shows_the_base_value(self, tmp_path: Path):
+        before = json.dumps({"autoswitch": {"threshold": 80}})
+        settings_path(tmp_path).write_text(before)
+        _local(tmp_path).write_text(json.dumps({"autoswitch": {"threshold": 70}}))
+        assert unset_setting(tmp_path, "autoswitch.threshold") is True
+        assert "autoswitch" not in json.loads(_local(tmp_path).read_text())
+        assert settings_path(tmp_path).read_text() == before
+        _, value, is_set = next(
+            row for row in effective_settings(tmp_path) if row[0].dotted == "autoswitch.threshold"
+        )
+        assert (value, is_set) == (80.0, True)
+
+    def test_unset_of_a_key_only_the_base_sets_writes_nothing(self, tmp_path: Path):
+        settings_path(tmp_path).write_text(json.dumps({"autoswitch": {"threshold": 80}}))
+        _local(tmp_path).write_text("{}")
+        assert unset_setting(tmp_path, "autoswitch.threshold") is False
+        assert _local(tmp_path).read_text() == "{}"
+
+    def test_a_bool_equal_to_the_base_literal_still_lands(self, tmp_path: Path):
+        """Python reads ``1 == True``; a write must not compare values."""
+        settings_path(tmp_path).write_text(json.dumps({"usage": {"headerProbe": 1}}))
+        _local(tmp_path).write_text("{}")
+        value = set_setting(tmp_path, "usage.headerProbe", "true")
+        assert json.loads(_local(tmp_path).read_text())["usage"]["headerProbe"] is value
+        assert next(
+            v for s, v, _ in effective_settings(tmp_path) if s.dotted == "usage.headerProbe"
+        ) is value
+
+    @pytest.mark.parametrize("body", ["", " \n"], ids=["touched", "whitespace"])
+    def test_an_empty_local_file_is_an_empty_overlay(
+        self, tmp_path: Path, caplog, body
+    ):
+        """``touch settings.local.json`` is the natural way to opt in."""
+        settings_path(tmp_path).write_text(json.dumps({"autoswitch": {"threshold": 80}}))
+        before = settings_path(tmp_path).read_bytes()
+        _local(tmp_path).write_text(body)
+        with caplog.at_level(logging.WARNING):
+            assert load_settings(tmp_path).threshold == 80.0
+        assert not caplog.records
+        set_setting(tmp_path, "autoswitch.threshold", "70")
+        assert json.loads(_local(tmp_path).read_text())["autoswitch"]["threshold"] == 70.0
+        assert settings_path(tmp_path).read_bytes() == before
+
+    def test_a_dangling_local_link_still_takes_the_write(self, tmp_path: Path):
+        _local(tmp_path).symlink_to(tmp_path / "gone" / "settings.local.json")
+        assert settings_write_path(tmp_path) == _local(tmp_path)
+
+    def test_corrupt_local_degrades_reads_and_refuses_writes(self, tmp_path: Path):
+        settings_path(tmp_path).write_text(json.dumps({"autoswitch": {"threshold": 80}}))
+        _local(tmp_path).write_text("{not json")
+        assert load_settings(tmp_path).threshold == 80.0
+        with pytest.raises(ConfigError, match="not valid JSON"):
+            set_setting(tmp_path, "autoswitch.cooldownSeconds", "600")
+        assert _local(tmp_path).read_text() == "{not json"
+
+
+class TestClaudeSettings:
+    def test_off_and_unset_by_default(self, tmp_path: Path):
+        assert load_claude_settings(tmp_path) == ClaudeSettings(disable_account_dialog=False)
+        assert explicit_disable_account_dialog(tmp_path) is None
+
+    @pytest.mark.parametrize("word, chosen", [("true", True), ("false", False)])
+    def test_loads_what_the_user_chose(self, tmp_path: Path, word: str, chosen: bool):
+        set_setting(tmp_path, "claude.disableAccountDialog", word)
+        assert load_claude_settings(tmp_path) == ClaudeSettings(disable_account_dialog=chosen)
+        assert explicit_disable_account_dialog(tmp_path) is chosen
+
+    def test_non_bool_warns_and_uses_default(self, tmp_path: Path, caplog):
+        settings_path(tmp_path).write_text(
+            json.dumps({"claude": {"disableAccountDialog": "nope"}})
+        )
+        with caplog.at_level(logging.WARNING, logger="claude-swap"):
+            loaded = load_claude_settings(tmp_path)
+        assert loaded == ClaudeSettings(disable_account_dialog=False)
+        assert explicit_disable_account_dialog(tmp_path) is None
+        assert "claude.disableAccountDialog" in caplog.text
+
+
+@pytest.fixture
+def claude_settings(tmp_path: Path) -> Path:
+    """Where Claude Code's user settings file would be; not created."""
+    return tmp_path / "claude" / "settings.json"
+
+
+def _write(path: Path, body) -> str:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    text = body if isinstance(body, str) else json.dumps(body)
+    path.write_text(text, encoding="utf-8")
+    return text
+
+
+def _read(path: Path) -> dict:
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+class TestApplyDisableAccountDialog:
+    def test_creates_the_file_when_missing(self, claude_settings: Path):
+        assert apply_disable_account_dialog(claude_settings, True) is True
+        assert _read(claude_settings) == {"env": {CLAUDE_DISABLE_ACCOUNT_DIALOG_ENV: "1"}}
+
+    def test_keeps_other_keys_and_env_entries(self, claude_settings: Path):
+        _write(claude_settings, {"model": "opus", "env": {"FOO": "bar"}})
+        assert apply_disable_account_dialog(claude_settings, True) is True
+        assert _read(claude_settings) == {
+            "model": "opus",
+            "env": {"FOO": "bar", CLAUDE_DISABLE_ACCOUNT_DIALOG_ENV: "1"},
+        }
+
+    def test_text_outside_ascii_stays_as_typed(self, claude_settings: Path):
+        _write(claude_settings, '{"env": {"GREETING": "günaydın"}}')
+        assert apply_disable_account_dialog(claude_settings, True) is True
+        assert '"günaydın"' in claude_settings.read_text(encoding="utf-8")
+
+    def test_text_that_cannot_be_encoded_is_refused(self, claude_settings: Path):
+        body = _write(claude_settings, '{"note": "\\ud83d"}')  # half of a surrogate pair
+        with pytest.raises(ConfigError, match="could not write"):
+            apply_disable_account_dialog(claude_settings, True)
+        assert claude_settings.read_text(encoding="utf-8") == body
+
+    def test_no_write_when_already_1(self, claude_settings: Path):
+        before = _write(claude_settings, {"env": {CLAUDE_DISABLE_ACCOUNT_DIALOG_ENV: "1"}})
+        assert apply_disable_account_dialog(claude_settings, True) is False
+        assert claude_settings.read_text(encoding="utf-8") == before
+
+    def test_another_value_becomes_the_documented_1(self, claude_settings: Path):
+        _write(claude_settings, {"env": {CLAUDE_DISABLE_ACCOUNT_DIALOG_ENV: "0"}})
+        assert apply_disable_account_dialog(claude_settings, True) is True
+        assert _read(claude_settings) == {"env": {CLAUDE_DISABLE_ACCOUNT_DIALOG_ENV: "1"}}
+
+    def test_false_removes_the_entry_and_an_emptied_env(self, claude_settings: Path):
+        _write(claude_settings, {"model": "opus", "env": {CLAUDE_DISABLE_ACCOUNT_DIALOG_ENV: "1"}})
+        assert apply_disable_account_dialog(claude_settings, False) is True
+        assert _read(claude_settings) == {"model": "opus"}
+
+    def test_false_keeps_other_env_entries(self, claude_settings: Path):
+        _write(claude_settings, {"env": {"FOO": "bar", CLAUDE_DISABLE_ACCOUNT_DIALOG_ENV: "1"}})
+        assert apply_disable_account_dialog(claude_settings, False) is True
+        assert _read(claude_settings) == {"env": {"FOO": "bar"}}
+
+    def test_false_removes_the_entry_whatever_it_holds(self, claude_settings: Path):
+        # Claude Code 2.1.337 reads any non-empty value as "do not ask".
+        _write(claude_settings, {"env": {CLAUDE_DISABLE_ACCOUNT_DIALOG_ENV: "0"}})
+        assert apply_disable_account_dialog(claude_settings, False) is True
+        assert _read(claude_settings) == {}
+
+    def test_false_does_not_create_a_missing_file(self, claude_settings: Path):
+        assert apply_disable_account_dialog(claude_settings, False) is False
+        assert not claude_settings.exists()
+        assert not claude_settings.parent.exists()
+
+    def test_false_leaves_a_file_without_the_entry_alone(self, claude_settings: Path):
+        before = _write(claude_settings, '{"model":"opus","env":{"FOO":"bar"}}')
+        assert apply_disable_account_dialog(claude_settings, False) is False
+        assert claude_settings.read_text(encoding="utf-8") == before
+
+    @pytest.mark.parametrize("disable", [True, False])
+    @pytest.mark.parametrize(
+        "body",
+        ["{not json", '{"model": "opus",}', '["list"]', '{"env": "not-an-object"}'],
+        ids=["corrupt-json", "trailing-comma", "non-object", "non-object-env"],
+    )
+    def test_a_file_it_cannot_parse_is_refused_and_left_as_it_was(
+        self, claude_settings: Path, body: str, disable: bool
+    ):
+        _write(claude_settings, body)
+        with pytest.raises(ConfigError, match="settings.json"):
+            apply_disable_account_dialog(claude_settings, disable)
+        assert claude_settings.read_text(encoding="utf-8") == body
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX symlink and mode check")
+    def test_writes_through_symlink_and_keeps_mode(self, tmp_path: Path, claude_settings: Path):
+        real_target = tmp_path / "dotfiles" / "settings.json"
+        _write(real_target, '{"model": "opus"}\n')
+        os.chmod(real_target, 0o640)
+        claude_settings.parent.mkdir()
+        claude_settings.symlink_to(real_target)
+
+        assert apply_disable_account_dialog(claude_settings, True) is True
+        assert claude_settings.is_symlink()
+        assert _read(real_target) == {
+            "model": "opus",
+            "env": {CLAUDE_DISABLE_ACCOUNT_DIALOG_ENV: "1"},
+        }
+        assert stat.S_IMODE(real_target.stat().st_mode) == 0o640
+
+
+class TestAccountDialogHint:
+    """When `cswap auto` mentions claude.disableAccountDialog."""
+
+    @pytest.fixture(autouse=True)
+    def _variable_not_in_environment(self, monkeypatch):
+        # A developer who opted in has it in every shell Claude Code starts.
+        monkeypatch.delenv(CLAUDE_DISABLE_ACCOUNT_DIALOG_ENV, raising=False)
+
+    def test_due_while_nothing_is_set(self, tmp_path: Path, claude_settings: Path):
+        assert account_dialog_disabled(claude_settings) is False
+        assert account_dialog_hint_due(tmp_path, claude_settings) is True
+
+    def test_not_due_once_claude_code_settings_hold_the_variable(
+        self, tmp_path: Path, claude_settings: Path
+    ):
+        apply_disable_account_dialog(claude_settings, True)
+        assert account_dialog_disabled(claude_settings) is True
+        assert account_dialog_hint_due(tmp_path, claude_settings) is False
+
+    def test_not_due_when_the_environment_holds_it(
+        self, tmp_path: Path, claude_settings: Path, monkeypatch
+    ):
+        monkeypatch.setenv(CLAUDE_DISABLE_ACCOUNT_DIALOG_ENV, "1")
+        assert account_dialog_hint_due(tmp_path, claude_settings) is False
+
+    def test_an_explicit_false_turns_it_off(self, tmp_path: Path, claude_settings: Path):
+        set_setting(tmp_path, "claude.disableAccountDialog", "false")
+        assert account_dialog_hint_due(tmp_path, claude_settings) is False
+
+    def test_due_again_when_true_is_stored_but_the_variable_is_gone(
+        self, tmp_path: Path, claude_settings: Path
+    ):
+        set_setting(tmp_path, "claude.disableAccountDialog", "true")
+        assert account_dialog_hint_due(tmp_path, claude_settings) is True
+
+    @pytest.mark.parametrize(
+        "body",
+        [
+            "{not json",
+            '["list"]',
+            '{"env": "not-an-object"}',
+            '{"env": {"CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG": ""}}',
+        ],
+        ids=["corrupt-json", "non-object", "non-object-env", "empty-value"],
+    )
+    def test_a_file_that_does_not_set_it_counts_as_not_set(
+        self, claude_settings: Path, body: str
+    ):
+        _write(claude_settings, body)
+        assert account_dialog_disabled(claude_settings) is False

@@ -33,6 +33,13 @@ def _replace_login(acc: AccountSnapshot, login_expires_at: float | None) -> Acco
     return dataclasses.replace(acc, login_expires_at=login_expires_at)
 
 
+def _with_login(accounts: list[AccountSnapshot], login_expires_at: float) -> list[AccountSnapshot]:
+    """``accounts`` with a login expiry, for a render compared with one of
+    ``accounts`` itself. Both then show the same reset times: a list built
+    twice reads the clock twice, and a minute can pass in between."""
+    return [_replace_login(acc, login_expires_at) for acc in accounts]
+
+
 async def _workers_done(pilot) -> None:
     """Wait for the thread workers only (the engine worker runs until its screen
     stops it); the caller then pushes its screen, or pauses once."""
@@ -188,11 +195,24 @@ class TestCliList:
         assert len(lines) == 1
 
     def test_age_note_stays_on_the_last_usage_row(self):
+        # A reading waiting for its next scheduled poll.
         now = time.time()
-        entry = UsageEntry(last_good=_MEASURED, fetched_at=now - 3 * 3600, age_s=3 * 3600)
+        entry = UsageEntry(last_good=_MEASURED, fetched_at=now - 240, age_s=240)
         with_note = _usage_entry_lines(entry, now + DUE)
         assert "ago" in with_note[-2] and "7d:" in with_note[-2]
         assert "login:" in with_note[-1] and "ago" not in with_note[-1]
+
+    def test_a_headed_block_still_ends_with_the_login_row(self):
+        # A reading whose latest fetch failed carries its age above the rows.
+        now = time.time()
+        entry = UsageEntry(
+            last_good=_MEASURED, fetched_at=now - 3 * 3600, age_s=3 * 3600,
+            last_error="timeout", consecutive_failures=4,
+        )
+        head, *rows = _usage_entry_lines(entry, now + DUE)
+        assert head == "last read 3h ago (timeout)"
+        assert "7d:" in rows[-2] and "login:" in rows[-1]
+        assert not any("ago" in row for row in rows)
 
 
 # ---------------------------------------------------------------------------
@@ -274,6 +294,8 @@ async def _dashboard(tmp_path, accounts, size):
 
     from claude_swap.tui.widgets import AccountsPanel, MenuItem
 
+    # The widths below are calibrated with every org tag drawn.
+    (tmp_path / "settings.json").write_text('{"ui": {"orgTag": "on"}}')
     app = make_app(FakeSwitcher(accounts, tmp_path))
     async with app.run_test(size=size) as pilot:
         await _workers_done(pilot)
@@ -289,8 +311,9 @@ class TestDashboardFit:
     async def test_fresh_logins_render_exactly_as_without_the_field(self, tmp_path):
         # The mixed case that once wrapped: the rows must be the ones a
         # snapshot without any expiry renders, column for column.
-        fresh, size, shown = await _dashboard(tmp_path, _mixed(time.time() + FAR), (80, 24))
-        bare, _size, bare_shown = await _dashboard(tmp_path, _mixed(None), (80, 24))
+        accounts = _mixed(None)
+        fresh, size, shown = await _dashboard(tmp_path, _with_login(accounts, time.time() + FAR), (80, 24))
+        bare, _size, bare_shown = await _dashboard(tmp_path, accounts, (80, 24))
         assert fresh == bare
         assert size.height == len(fresh)  # nothing wrapped
         assert shown == bare_shown > 0
@@ -309,8 +332,9 @@ class TestDashboardFit:
     async def test_due_note_goes_before_usage_does(self, tmp_path):
         # 80 columns: not even the short note fits, so the rows read as
         # before and keep their usage figures and the menu its rows.
-        lines, size, shown = await _dashboard(tmp_path, _seven(time.time() + DUE), (80, 24))
-        bare, _size, bare_shown = await _dashboard(tmp_path, _seven(None), (80, 24))
+        accounts = _seven(None)
+        lines, size, shown = await _dashboard(tmp_path, _with_login(accounts, time.time() + DUE), (80, 24))
+        bare, _size, bare_shown = await _dashboard(tmp_path, accounts, (80, 24))
         assert lines == bare
         assert size.height == len(lines)
         assert shown == bare_shown > 0
@@ -385,6 +409,7 @@ async def test_switch_screen_card_header_keeps_the_note_within_the_width(tmp_pat
         make_account(1, active=True, email="dev-account-1@a.io", alias="work"), time.time() + DUE
     )
     # 76 columns: the full note overflows the header, the short one fits.
+    (tmp_path / "settings.json").write_text('{"ui": {"orgTag": "on"}}')
     for size, expect in (((100, 24), "re-login in 5d 12h"), ((76, 24), "re-login in 5d")):
         app = make_app(FakeSwitcher([acc, make_account(2)], tmp_path))
         async with app.run_test(size=size) as pilot:
