@@ -235,6 +235,22 @@ class TestArm:
         # The token is never written to disk.
         assert CHILD_TOKEN not in json.dumps(record.to_json())
 
+    def test_a_stop_already_carried_on_in_a_copy_is_not_armed_again(
+        self, env_home, backup, tmp_path
+    ):
+        transcript = write(tmp_path / "t.jsonl", limit_stop("s1", 1000.0))
+        rs.mutate_record(
+            backup,
+            SID,
+            lambda _: _record(transcript_path=str(transcript), state=rs.COPIED, stall_uuid="s1"),
+        )
+        spawned: list[str] = []
+        outcome = arm(
+            backup, _hook_input(transcript), ENV, clock=lambda: 1001.0, spawn=spawned.append
+        )
+        assert outcome == "copied" and spawned == []
+        assert rs.load_record(backup, SID).state == rs.COPIED
+
     def test_repeat_events_with_a_live_waiter_spawn_nothing(self, env_home, backup, tmp_path):
         transcript = write(tmp_path / "t.jsonl", limit_stop("s1", 1000.0))
         spawned: list[str] = []

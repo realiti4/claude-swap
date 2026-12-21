@@ -1125,34 +1125,64 @@ Examples:
         sys.exit(130)
 
 
+def _read_hook_input() -> dict:
+    raw = sys.stdin.read()
+    try:
+        hook_input = json.loads(raw) if raw.strip() else {}
+    except ValueError:
+        hook_input = {}
+    return hook_input if isinstance(hook_input, dict) else {}
+
+
 def _resume_hook_entry(action: str, argv: list[str]) -> None:
-    """Internal entry points: ``arm`` (the StopFailure hook) and ``wait``
-    (the detached waiter it spawns). Never print, never fail loudly — a hook
-    must not disturb the Claude Code session it runs under."""
+    """Internal entry points: ``arm`` (the StopFailure hook), ``wait`` (the
+    detached waiter it spawns), ``prompt`` (the UserPromptSubmit hook) and
+    ``carry`` (the watcher that one spawns). Never print, never fail loudly —
+    a hook must not disturb the Claude Code session it runs under."""
     from claude_swap.logging_config import setup_logging
-    from claude_swap.notifications import notify_continue_stopped, notify_session_continued
-    from claude_swap.paths import get_backup_root
+    from claude_swap.notifications import (
+        notify_continue_stopped,
+        notify_session_continued,
+        notify_session_copied,
+    )
+    from claude_swap.paths import get_backup_root, get_claude_config_home, get_global_config_path
     from claude_swap.resume import Waiter, arm, valid_session_id
 
     backup_root = get_backup_root()
     logger = setup_logging(backup_root)
     try:
         if action == "arm":
-            raw = sys.stdin.read()
-            try:
-                hook_input = json.loads(raw) if raw.strip() else {}
-            except ValueError:
-                hook_input = {}
-            if not isinstance(hook_input, dict):
-                hook_input = {}
+            hook_input = _read_hook_input()
             outcome = arm(backup_root, hook_input, os.environ, on_gave_up=notify_continue_stopped)
             logger.debug("auto-continue: arm -> %s", outcome)
-        elif argv and valid_session_id(argv[0]):
+        elif action == "prompt":
+            from claude_swap.resume_copy import note_prompt
+
+            outcome = note_prompt(
+                backup_root,
+                _read_hook_input(),
+                config_home=get_claude_config_home(),
+                global_config=get_global_config_path(),
+            )
+            logger.debug("auto-continue: prompt -> %s", outcome)
+        elif action == "carry" and argv and valid_session_id(argv[0]):
+            from claude_swap.resume_copy import PromptWatcher, default_carrier
+
+            outcome = PromptWatcher(
+                backup_root,
+                argv[0],
+                carrier=default_carrier(backup_root),
+                on_copied=notify_session_copied,
+                on_failed=notify_continue_stopped,
+            ).run()
+            logger.debug("auto-continue: carry -> %s", outcome)
+        elif action == "wait" and argv and valid_session_id(argv[0]):
             Waiter(
                 backup_root,
                 argv[0],
                 on_resumed=notify_session_continued,
                 on_gave_up=notify_continue_stopped,
+                on_copied=notify_session_copied,
             ).run()
     except Exception:
         logger.exception("auto-continue: %s failed", action)
@@ -1166,7 +1196,7 @@ def _resume_command(argv: list[str]) -> None:
     automatically once there is capacity again (an account switch landed, or
     the limit reset). Pre-dispatched like `auto` and `config`.
     """
-    if argv and argv[0] in ("arm", "wait"):
+    if argv and argv[0] in ("arm", "wait", "prompt", "carry"):
         _resume_hook_entry(argv[0], argv[1:])
         return
 
@@ -1192,13 +1222,20 @@ Examples:
   cswap resume now --all     # continue every waiting session right away
   cswap resume cancel --all  # don't continue any of them (e.g. done for the day)
   cswap resume off | on      # pause / re-enable auto-continue entirely
+  cswap resume copy on       # carry sessions an account switch strands on in a copy
   cswap resume test          # (ask Claude to run it) rehearse on that session
   cswap resume uninstall     # remove the hook again
+
+Copies: Claude Code 2.1.353+ won't continue a session on any account but the
+one it started on. With `copy on`, when it refuses to (a continue after a
+switch, or a message you typed), cswap carries the session on by itself in a
+copy owned by the active account, the way "Continue in a copy" does. Only
+between personal Pro/Max accounts that cswap manages.
         """,
     )
     parser.add_argument("--debug", action="store_true", help="Enable debug logging")
     sub = parser.add_subparsers(
-        dest="action", metavar="{install,uninstall,status,now,cancel,off,on,test}"
+        dest="action", metavar="{install,uninstall,status,now,cancel,off,on,copy,test}"
     )
     p_install = sub.add_parser("install", help="Add the StopFailure hook (enables auto-continue)")
     p_install.add_argument(
@@ -1221,6 +1258,10 @@ Examples:
     p_cancel.add_argument("--all", action="store_true", help="Every waiting session")
     sub.add_parser("off", help="Pause auto-continue (stops are still tracked)")
     sub.add_parser("on", help="Re-enable auto-continue")
+    p_copy = sub.add_parser(
+        "copy", help="Carry stranded sessions on in a copy on the active account (on|off)"
+    )
+    p_copy.add_argument("state", choices=("on", "off"))
     args = parser.parse_args(argv)
     action = args.action or "status"
 
@@ -1228,6 +1269,7 @@ Examples:
         resume_cancel,
         resume_install,
         resume_now,
+        resume_set_copy,
         resume_set_enabled,
         resume_status,
         resume_test,
@@ -1245,6 +1287,8 @@ Examples:
             resume_test(root)
         elif action in ("off", "on"):
             resume_set_enabled(root, action == "on")
+        elif action == "copy":
+            resume_set_copy(root, args.state == "on")
         elif action == "cancel":
             if not args.sessions and not args.all:
                 parser.error("name a SESSION or pass --all")

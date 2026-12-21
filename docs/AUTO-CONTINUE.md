@@ -138,12 +138,10 @@ That's why the design is:
    session can't continue on your current sign-in"). There, switching to
    just any other account is refused the same way, so claude-swap instead
    waits for `cswap auto` to land specifically back on the account the
-   session was on when it stopped. If that account is disabled or gone for
-   good, the one way to pick the session back up is to sign into it there
-   directly, or use Claude Code's own `/fork` to keep your current sign-in
-   (it resends the earlier messages as a new session, which its
-   organization's admins can then read — the same tradeoff the dialog
-   itself warns about).
+   session was on when it stopped. With carry-on copies on
+   (`cswap resume copy on`, see [below](#sessions-that-belong-to-another-account-carry-on-copies)),
+   it doesn't wait: it carries the session on in a copy on the account
+   that's signed in now.
 
 The waiter stops by itself when:
 
@@ -202,6 +200,42 @@ switches. Turn it off with `cswap config set resume.switchOnStop false`.
 
 ---
 
+## Sessions that belong to another account: carry-on copies
+
+Claude Code 2.1.353 ties each session to the account it was started on. After
+a switch, that session refuses to send anything — your own messages and
+claude-swap's continue alike — and shows "Nothing was sent: This session
+can't continue on your current sign-in", with **Sign in** and **Continue in a
+copy**. The only way a session goes on under another account is as a copy.
+
+`cswap resume copy on` makes claude-swap press that button for you:
+
+- **A continue that's refused.** The waiter carries the session on at once,
+  in a copy on the live account, with the usual "continue where you left
+  off" message.
+- **A message you type that's refused.** A second hook (`UserPromptSubmit`,
+  installed by `copy on`) notes what you typed. If Claude Code refuses it,
+  claude-swap waits `resume.copyAfterSeconds` (20 s) — time for you to press
+  the button yourself — then sends your message, word for word, into a copy.
+  If you did press it, or the message went through after all, it stands down.
+
+The copy is named after the session plus " (continued)", keeps its model and
+permission mode, and runs in the same folder. It runs in the background and
+you get a notification. **Open it from Claude Code's session list**; the
+original tab keeps showing the dialog and can't send any more.
+
+Later messages typed into the original tab go on in the **same** copy, as
+long as nothing new happened in the original. After another account switch,
+the copy is copied again, onto the new account.
+
+Copies are made only between personal accounts (Pro or Max) that claude-swap
+manages. A session on a team or enterprise account, or a live login on one, is
+never copied: you get one notification saying so, and claude-swap waits for
+the original account as before. A disabled or exhausted live account waits
+until another one is signed in.
+
+`cswap resume copy off` turns it off again and removes the second hook.
+
 ## Commands
 
 ```bash
@@ -212,7 +246,9 @@ cswap resume now my-session    # one session, by name or session-id prefix
 cswap resume cancel my-session # don't continue this one (or --all: none of them)
 cswap resume off               # pause auto-continue, e.g. when you're done for the day
 cswap resume on                # turn it back on
-cswap resume uninstall         # remove the hook (also snapshotted first)
+cswap resume copy on           # carry stranded sessions on in a copy (see above)
+cswap resume copy off          # wait for the session's own account instead
+cswap resume uninstall         # remove the hooks (also snapshotted first)
 ```
 
 `cswap resume now` on a session that already has a waiter just tells that
@@ -237,6 +273,8 @@ by a waiter.
 | `resume.enabled` | `true` | the master switch; `cswap resume off`/`on` set it |
 | `resume.maxWaitHours` | `24` | hold sessions stopped longer ago than this (0 = no cap) |
 | `resume.switchOnStop` | `true` | `cswap auto` leaves an account the moment a session stops on its limit |
+| `resume.autoCopy` | `false` | carry on, in a copy on the live account, a session that belongs to another account; `cswap resume copy on`/`off` set it |
+| `resume.copyAfterSeconds` | `20` | how long after a typed message is refused before it goes on in a copy |
 
 ```bash
 cswap config set resume.slackSeconds 300
@@ -269,6 +307,11 @@ cswap config set resume.slackSeconds 300
   next time any session hits a limit, or when you run `cswap resume status`
   (`moved-on` if it carried on, `session-gone` if it isn't running). If it's
   restored and still stopped, the row shows "waiter not running".
+- **Carry-on copies are separate sessions.** The copy holds the whole
+  conversation, so the account it runs on (and its organization) can read it;
+  that's why only personal accounts are used. claude-swap doesn't open the
+  copy's tab for you. A copy that itself stops on a usage limit isn't
+  continued by itself yet: type "continue" in it once you've opened it.
 - **Logs** go to `claude-swap.log` in the backup dir. Search for
   `auto-continue`.
 

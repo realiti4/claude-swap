@@ -149,6 +149,13 @@ class ResumeSettings:
     # stopped on that account's limit, without waiting for the usage endpoint
     # to confirm (it is often what's failing when this matters).
     switch_on_stop: bool = True
+    # Claude Code (2.1.353+) won't continue a session on any account but the
+    # one it started on. On: when it refuses to, carry the session on in a
+    # copy owned by the active account (personal Pro/Max accounts only).
+    auto_copy: bool = False
+    # How long after such a refusal of a typed message to wait before
+    # copying: time to press "Continue in a copy" by hand instead.
+    copy_after_seconds: float = 20.0
 
 
 _SECTION_DEFAULT_SOURCES = {
@@ -281,6 +288,15 @@ SETTING_SPECS: dict[str, SettingSpec] = {
         SettingSpec(
             "resume", "switchOnStop", "switch_on_stop", "bool",
             help="cswap auto leaves an account the moment a session stops on its limit",
+        ),
+        SettingSpec(
+            "resume", "autoCopy", "auto_copy", "bool",
+            help="Carry on, in a copy on the active account, a session Claude Code won't "
+            "continue on it (personal accounts only)",
+        ),
+        SettingSpec(
+            "resume", "copyAfterSeconds", "copy_after_seconds", "float", 0.0, 3600.0,
+            help="Wait this long after a typed message is refused before copying the session",
         ),
     )
 }

@@ -15,7 +15,15 @@ from pathlib import Path
 from typing import Any
 
 from claude_swap import transcript as tx
-from claude_swap.hooks import claude_settings_path, install_hook, installed_command, uninstall_hook
+from claude_swap.hooks import (
+    claude_settings_path,
+    install_hook,
+    install_prompt_hook,
+    installed_command,
+    installed_prompt_command,
+    uninstall_hook,
+    uninstall_prompt_hook,
+)
 from claude_swap.inbox import InboxError, peer_token, post_message
 from claude_swap.paths import get_claude_config_home
 from claude_swap.printer import dimmed, muted, warning
@@ -157,30 +165,42 @@ def _view_json(view: SessionView) -> dict[str, Any]:
         or (stall.limit_type if stall else None),
         "lastResumeAt": record.last_resume_at if record else None,
         "consecutive": record.consecutive if record else 0,
+        "copySessionId": record.copy_session_id if record else None,
         "permissionMode": view.transcript.permission_mode if view.transcript else None,
     }
 
 
 def resume_status(backup_root: Path, json_output: bool = False) -> None:
     command = installed_command()
+    prompt_command = installed_prompt_command()
+    settings = load_resume_settings(backup_root)
     views = collect_views(backup_root)
     if json_output:
         payload = {
             "schemaVersion": 1,
             "hookInstalled": command is not None,
             "hookCommand": command,
+            "autoCopy": settings.auto_copy,
+            "promptHookInstalled": prompt_command is not None,
             "settingsPath": str(claude_settings_path()),
             "sessions": [_view_json(v) for v in views],
         }
         print(json.dumps(payload, indent=2))
         return
-    if command and not load_resume_settings(backup_root).enabled:
+    if command and not settings.enabled:
         print(f"Auto-continue: paused {dimmed('- `cswap resume on` to re-enable')}")
     elif command:
         where = dimmed(f"(StopFailure hook in {claude_settings_path()})")
         print(f"Auto-continue: on {where}")
     else:
         print(f"Auto-continue: off {dimmed('- run `cswap resume install` to enable')}")
+    if settings.auto_copy and prompt_command:
+        print(f"Carry-on copies: on {dimmed('(stranded sessions go on in a copy)')}")
+    elif settings.auto_copy:
+        hint = dimmed("- run `cswap resume copy on`")
+        print(f"Carry-on copies: on, typed messages not covered {hint}")
+    else:
+        print(f"Carry-on copies: off {dimmed('- `cswap resume copy on` to enable')}")
     if not views:
         print(muted("No sessions are waiting on, or stopped by, a usage limit."))
         return
@@ -220,10 +240,40 @@ def resume_install(backup_root: Path, command: str | None = None) -> None:
             f"crossSessionInbound is '{inbound}' in your Claude Code settings, so "
             "sessions won't accept the continue message. Remove it or set 'accept'."
         )
+    if load_resume_settings(backup_root).auto_copy:
+        _install_prompt_hook(backup_root)
     print()
     print("When a usage limit stops a session, it now continues by itself as soon as")
     print("an account switch lands or the limit resets. Running sessions pick the")
     print("hook up automatically. See `cswap resume status`.")
+
+
+def _install_prompt_hook(backup_root: Path) -> None:
+    change = install_prompt_hook(resume_dir(backup_root) / "snapshots")
+    if change.changed:
+        print(f"Installed the UserPromptSubmit hook in {change.settings_path}")
+        if change.snapshot:
+            print(dimmed(f"  previous settings saved to {change.snapshot}"))
+    print(dimmed(f"  prompt hook command: {change.command}"))
+
+
+def resume_set_copy(backup_root: Path, enabled: bool) -> None:
+    """``cswap resume copy on|off``: carry stranded sessions on in a copy."""
+    set_setting(backup_root, "resume.autoCopy", "true" if enabled else "false")
+    if not enabled:
+        change = uninstall_prompt_hook(resume_dir(backup_root) / "snapshots")
+        if change.changed:
+            print(f"Removed the UserPromptSubmit hook from {change.settings_path}")
+        print("Carry-on copies are off: a session its own account can't continue")
+        print("waits for that account again (auto-continue) or for you.")
+        return
+    _install_prompt_hook(backup_root)
+    if installed_command() is None:
+        warning("Auto-continue's StopFailure hook isn't installed: run `cswap resume install`.")
+    print("Carry-on copies are on. When Claude Code won't continue a session on the")
+    print("active account (it started on another one), cswap carries it on by itself")
+    print("in a copy owned by the active account, like \"Continue in a copy\", and")
+    print("tells you its name. Only between personal Pro/Max accounts cswap manages.")
 
 
 def resume_test(backup_root: Path) -> None:
@@ -276,6 +326,9 @@ def resume_cancel(backup_root: Path, wanted: list[str], all_sessions: bool = Fal
 
 
 def resume_uninstall(backup_root: Path) -> None:
+    prompt_change = uninstall_prompt_hook(resume_dir(backup_root) / "snapshots")
+    if prompt_change.changed:
+        print(f"Removed the UserPromptSubmit hook from {prompt_change.settings_path}")
     change = uninstall_hook(resume_dir(backup_root) / "snapshots")
     if change.changed:
         print(f"Removed the StopFailure hook from {change.settings_path}")

@@ -630,6 +630,21 @@ class TestResumeSection:
         with pytest.raises(ConfigError, match="between"):
             set_setting(tmp_path, "resume.maxConsecutive", "0")
 
+    def test_carry_on_copies_are_off_until_asked_for(self, tmp_path: Path):
+        defaults = load_resume_settings(tmp_path)
+        assert defaults.auto_copy is False
+        assert defaults.copy_after_seconds == 20.0
+        set_setting(tmp_path, "resume.autoCopy", "true")
+        set_setting(tmp_path, "resume.copyAfterSeconds", "45")
+        loaded = load_resume_settings(tmp_path)
+        assert (loaded.auto_copy, loaded.copy_after_seconds) == (True, 45.0)
+
+    def test_copy_grace_clamps_to_an_hour(self, tmp_path: Path):
+        settings_path(tmp_path).write_text(json.dumps({"resume": {"copyAfterSeconds": 99999}}))
+        assert load_resume_settings(tmp_path).copy_after_seconds == 3600.0
+        with pytest.raises(ConfigError, match="between"):
+            set_setting(tmp_path, "resume.copyAfterSeconds", "-1")
+
     def test_effective_settings_reports_both_sections(self, tmp_path: Path):
         set_setting(tmp_path, "resume.notify", "false")
         rows = {

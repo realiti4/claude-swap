@@ -213,6 +213,11 @@ sequenceDiagram
 - Before every write, the file is copied into `resume/snapshots/`. Only our
   entry is touched, recognized by a command ending in `resume arm` that
   contains `cswap` / `claude_swap` / `claude-swap`.
+- `cswap resume copy on` adds a second entry the same way:
+  `hooks.UserPromptSubmit[] = {hooks: [{type: command, command: "<python> -m
+  claude_swap resume prompt", timeout: 30, async: true}]}` (no matcher; that
+  event has none). It's recognized by a command ending in `resume prompt`.
+  Each install/uninstall touches only its own entry (§4.14).
 
 **`transcript.py` — reading a transcript**
 - Reads only the last 512 KB.
@@ -252,6 +257,9 @@ sequenceDiagram
 
 **`resume.py` — `arm`, policy and waiter.** Covered in the sections below.
 
+**`resume_copy.py` — carry-on copies.** Running a session on as a copy on the
+live account when Claude Code won't send its messages from it (§4.14).
+
 **`resume_cli.py` — commands**
 - `status` joins records with live sessions, and also lists live sessions
   stopped on a limit with no record (e.g. stopped before install).
@@ -271,6 +279,7 @@ stateDiagram-v2
     waiting --> session_gone: session process ended or /clear'd
     waiting --> timed_out: waited > 8 days
     waiting --> cancelled: cswap resume cancel
+    waiting --> copied: wrong-owner refusal + resume.autoCopy → carried on in a copy (§4.14)
     note right of waiting: sub-states held (older than maxWaitHours) and paused (resume off) never auto-deliver; resume now / on still work
     resumed --> waiting: next limit stop (new arm)
 ```
@@ -307,6 +316,7 @@ How the waiter loop works (`Waiter._loop`):
 | `stallUuid`, `stalledAt`, `resetsAt`, `limitType` | The stop being waited on. |
 | `state`, `detail` | Lifecycle state (§4.4) and a human reason. |
 | `consecutive`, `lastResumeAt`, `resumedStallUuid` | Loop-guard bookkeeping. |
+| `copySessionId` | State `copied` only: the copy the session went on in (§4.14). |
 | `armedAt`, `updatedAt` | Timestamps (epoch seconds). |
 
 **The own-child token is never written to disk.** It lives only in the
@@ -496,11 +506,11 @@ answer for up to `REPLY_TIMEOUT_S` (120 s) with `transcript.reply_outcome`:
   with `needsOwner`. Unlike an account refusal, `evaluate` doesn't wait for
   "a different login" (every other login is refused the same way); it waits
   for the live login to become `identity` again — the account the session was
-  on at the stop. A session whose owning account is disabled or gone for good
-  never continues this way: the one fix is signing into it directly in that
-  window, or `/fork` to keep the current sign-in by resending the earlier
-  messages as a new session (its org can then read them, so Claude Code warns
-  before doing it).
+  on at the stop. With `resume.autoCopy` on, the waiter doesn't wait for it:
+  it carries the session on in a copy on the live account and the record
+  ends `copied` (§4.14). Without it, a session whose owning account is
+  disabled or gone for good never continues this way: the fix is signing into
+  it directly in that window, or a copy (`/fork`, "Continue in a copy").
 - **Any other API error:** back to `waiting`, retried after `POLL_S`
   without a notification.
 
@@ -674,6 +684,10 @@ Not detectable and therefore not modelled:
 | Row `gave-up` | The loop guard tripped: continues kept hitting the limit, or the API kept answering them with an error (the detail names it). Wait for a real reset, or raise `resume.maxConsecutive`. |
 | Row `waiting-for-another-account (<email> refused the continue)` | That account answered 401/403, typically a lapsed subscription. It continues once `cswap auto` switches away. If the account is dead for good, `cswap disable <n>` keeps it out of rotation. |
 | Row `waiting-for-owner (<email> is the only account this session continues on)` | Claude Code refused the continue because the live login isn't who the session belongs to (`stored_login_refused`/`session_owner_profile`). It continues once `cswap auto` lands back on that account; if it's disabled or gone for good, sign into it there directly, or `/fork` the session to keep your current sign-in (resends the earlier messages, readable by its org). |
+| Row `copied` · `carried on in a copy: “<name>” (<id>)` | Claude Code wouldn't continue the session on the live account, so it went on in a copy. Open `<name>` from Claude Code's session list. `copySessionId` in `--json` is its id. |
+| Row `waiting` · `waiting to carry it on in a copy: …` | A copy is wanted but not possible yet: no login, the live account disabled or exhausted, or the session back on its own account. It retries every minute. |
+| Notification "not carried on in a copy: … team/enterprise …" | Copies never cross into or out of a non-personal plan, or to an account claude-swap doesn't manage. The waiter goes back to waiting for the owner account. |
+| A typed message was refused and nothing happened | `cswap resume status`: `Carry-on copies` must be on with the prompt hook installed. Check `resume/copies/<id>.pending.json` (what was noted, until it's sent) and `grep "auto-continue" claude-swap.log`. The watcher waits `resume.copyAfterSeconds` first. |
 | `resumed`, but the session sits on "Claude Code can't use your Claude subscription" | Fixed 2026-11-10 (see 4.8 "The answer"). A waiter from older code may still report it this way. |
 | Row `waiting` · `held` | Stopped longer ago than `resume.maxWaitHours`. `cswap resume now <name>` continues it, `cswap resume cancel <name>` drops it. |
 | Row `waiting` · `paused` / header says paused | `cswap resume off` is in effect; `cswap resume on` re-enables. |
@@ -781,6 +795,132 @@ it searches the CLI's data directory and answers "not found". It also leaves
 | Need details | `grep "antigravity:" <backup dir>/claude-swap.log` |
 
 ---
+
+### 4.14 Carry-on copies (`resume_copy.py`, `resume.autoCopy`)
+
+**The problem (measured, Claude Code 2.1.353, 2026-12-20).** Every session's
+transcript carries `session-owner` records (`accountUuid`, `organizationUuid`,
+`via: "login"`), re-appended before each request. A session whose owner record
+has `via` is pinned: after a switch, every message to it — typed or sent by
+the waiter — is refused with a synthetic assistant record (`model
+"<synthetic>"`, `isApiErrorMessage`, `apiError: "stored_login_refused"`,
+`apiErrorParams.refusal: "session_owner_profile"`). Nothing reaches the API.
+An older owner record without `via` still continued in place.
+
+| Tried (on clones of real sessions) | Result |
+|---|---|
+| `claude -p --resume <id>` | refused: "add --allow-account-switch (same session) or --fork-session (a copy)" |
+| `-p --resume <id> --allow-account-switch` | runs, but the owner stays the old account |
+| stream-json (the VS Code extension's mode) + `--allow-account-switch` | **refused** — so a `claudeCode.claudeProcessWrapper` can't fix the open tab |
+| `-p --resume <id> --fork-session --session-id <new>` | runs; the copy is owned by the live account and opens in VS Code with no flags |
+
+So a copy is the only way on, and it's what the dialog's "Continue in a copy"
+does too. claude-swap makes it in the background:
+
+```
+claude -p --resume <source> --fork-session --session-id <new> --name "<title> (continued)"
+       [--model <last model>] [--permission-mode <mode>]
+       [--allow-dangerously-skip-permissions]   # bypassPermissions only
+```
+
+- **Run from the session's `cwd`**, with the prompt on stdin and output to
+  `resume/copies/<new>.log`. Detached the same way as the waiter. The prompt
+  is a file under `resume/copies/` that removes itself: the copy holds it
+  open as stdin while it runs, and on Windows it can't be deleted until then
+  (WinError 32, found live: deleting it crashed the watcher after the copy
+  had started). It's opened delete-on-close (`O_TEMPORARY`), so it goes when
+  the copy exits; elsewhere it's unlinked once open. What the user typed
+  isn't kept beyond the transcripts.
+- **Environment.** Every `CLAUDE_CODE_*`, `CLAUDE_AGENT_SDK_*`, `CLAUDECODE`,
+  `CLAUDE_PID` and `CLAUDE_EFFORT` is removed (keeping a short allowlist of
+  user settings such as `CLAUDE_CODE_GIT_BASH_PATH`). A partial strip leaked
+  the invoking session into the copy's `derived-from` record as `via:
+  "subprocess"`. `CLAUDE_CONFIG_DIR` is removed too: these are default-profile
+  sessions, and on macOS it changes the keychain entry name.
+- **Binary.** The IDE extension's bundled CLI of the session's own version
+  (`sessions/<pid>.json` `version`) first, then `claude` on PATH,
+  `~/.local/bin`, then the newest bundled one.
+- **Confirmation.** `reply_outcome` on the copy's transcript, for the marker
+  message: real output → done; another wrong-owner refusal → failed; the
+  process exited without an answer → failed with the log tail; still working
+  after `CONFIRM_START_S` → done ("the copy is working on it").
+- **Copy markers.** 2.1.353 copies have no `forkedFrom`; they carry a
+  `derived-from` record listing `{id, via: "fork" | "compact" | "subprocess"}`.
+  Older copies and the extension's button use `forkedFrom.sessionId`.
+  `copied_from` reads both.
+
+**Two triggers.**
+
+1. *A continue that's refused* (the waiter, §4.4). On a wrong-owner answer
+   with `autoCopy` on, `_try_copy` runs the carrier at once with the usual
+   continue message, worded to say why it's a copy. It never runs when the
+   live login is the owner again: then the plain continue works.
+2. *A message the user typed that's refused.* `UserPromptSubmit` fires
+   **before** the refusal is written (measured), so `cswap resume prompt`
+   (`note_prompt`) only notes the prompt in `resume/copies/<id>.pending.json` and
+   starts one `cswap resume carry <id>` watcher (`PromptWatcher`, one per
+   session under `resume/copies/<id>.watch.lock`; later prompts join it). The
+   watcher finds the user turn, waits for its answer, and on a wrong-owner
+   refusal waits `copyAfterSeconds` for the user to press "Continue in a
+   copy" themselves (a sibling transcript newer than the refusal whose
+   `copied_from` names the session → stand down). Then it sends every pending
+   message, quoted unchanged under a header explaining where they came from.
+   The hook ignores the waiter's own marker messages and prompts to sessions
+   already on the live account.
+
+**Ledger (`resume/copies.json`).** `copies[<source>] = {copyId,
+anchor, at, email, org, name, source}`, written after a confirmed fork.
+`anchor` is the source's last real answer uuid at copy time. A later message
+for the same source follows the chain (up to `MAX_CHAIN`) while each link's
+anchor still matches, so it goes on in the existing copy instead of a new one:
+
+- the copy is on the live account → `-p --resume <copy>` in place, no fork;
+- another switch happened → fork the copy onto the new account;
+- the copy is open in a tab (a live session with another pid) → nothing is
+  sent; the user is told to type there;
+- our own earlier run on it is still working (`runs[<copy>]` pid alive and
+  its transcript written within `RUN_IDLE_MAX_S`) → wait for it.
+
+A repeated continue for a stop already carried on returns `already` without
+a second run, and `arm` won't re-arm a `copied` record for the same stall.
+`resume/copies/<source>.lock` serializes carriers for one session.
+
+**Where copies may go (`copy_blocker`).** Both orgs' plan types come from the
+plan cache (`cache/subscription_plans.json`); only `claude_pro` and
+`claude_max` count as personal, and an unknown plan blocks. The live account
+must be a cswap slot. Those are permanent: notified once, then the waiter
+waits for the owner as before. No login, a disabled slot or a 100% usage
+reading are transient: retried. Continuing a copy in place on its own account
+skips the plan checks (nothing crosses accounts).
+
+**Verified live (2026-12-20, clones of real sessions, then removed):** the
+fork ran in bypass mode with a working Bash tool, saw the refused message,
+took the `--name` as its title, was owned by the live org, had a
+`derived-from` naming only the source, and opened in stream-json mode with no
+flags.
+
+**Verified end to end (2026-12-21, disposable haiku sessions, then removed).**
+A session made on account 1, its `session-owner` records then set to account
+3 (real ids), so plain `-p --resume` refused it ("started with another
+account"). The real hook command ran with a `UserPromptSubmit` input, then the
+transcript got the user turn and a refusal record copied from a real VS Code
+refusal. The watcher waited the grace, forked through the real `claude`, and
+the record ended `copied` ~27 s after the refusal; the copy answered the
+message. A second refused message went on **in place** in the same copy (no
+new transcript). Two steps were supplied by hand because a headless run
+doesn't reproduce VS Code: on this test session a `--input-format
+stream-json` run fired no `UserPromptSubmit` hook (nothing was noted) and
+wasn't refused (it answered), unlike the clone of a real session in the
+table above. What else the extension's refusal keys on isn't pinned down; in
+VS Code both the hook and the refusal are on record (07e960b7:
+`hook_success UserPromptSubmit`, then the refusal). The prompt hook costs ~0.7 s of a background process per prompt
+(async: typing never waits).
+
+**Limits.** The original tab keeps its dialog; the copy is opened from the
+session list (claude-swap doesn't open tabs). A copy that stops on a usage
+limit while running headless isn't re-carried: its `-p` process exits, so its
+waiter ends `session-gone`. If the user also presses "Continue in a copy"
+after the grace period, two copies can exist.
 
 ## 5. Windows deployment notes (this machine)
 

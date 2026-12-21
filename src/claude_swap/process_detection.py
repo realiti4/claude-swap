@@ -50,6 +50,7 @@ class ClaudeSession:
     messaging_socket_path: str | None = None
     name: str | None = None  # the session's display name (/rename or derived)
     proc_start: str | None = None  # process start stamp, pairs the session with its key file
+    version: str | None = None  # the Claude Code build running it ("2.1.353")
 
 
 @dataclass
@@ -302,6 +303,7 @@ def scan_sessions(claude_dir: Path | None = None) -> tuple[list[ClaudeSession], 
                 proc_start=(
                     str(data["procStart"]) if data.get("procStart") is not None else None
                 ),
+                version=data["version"] if isinstance(data.get("version"), str) else None,
             ))
         except (
             json.JSONDecodeError,   # malformed JSON

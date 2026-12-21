@@ -182,6 +182,16 @@ def notify_session_continued(session: str, why: str) -> None:
     notify("Claude session continued", f"{session}\n{why}", urgency="normal")
 
 
+def notify_session_copied(session: str, detail: str) -> None:
+    """A session its own account can't continue was carried on in a copy."""
+    notify(
+        "Claude session continued in a copy",
+        f"{session}: {detail}.\nOpen the copy from Claude Code's session list; "
+        "the original tab can't send any more.",
+        urgency="normal",
+    )
+
+
 def notify_continue_stopped(session: str, detail: str) -> None:
     """Auto-continue stopped retrying a session (loop guard)."""
     notify(

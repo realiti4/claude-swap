@@ -17,11 +17,15 @@ from claude_swap.exceptions import ConfigError
 from claude_swap.hooks import (
     HOOK_EVENT,
     HOOK_MATCHER,
+    PROMPT_HOOK_EVENT,
     default_hook_command,
     install_hook,
+    install_prompt_hook,
     installed_command,
+    installed_prompt_command,
     is_our_command,
     uninstall_hook,
+    uninstall_prompt_hook,
 )
 
 CMD = "C:/Users/me/.local/bin/cswap.exe resume arm"
@@ -160,3 +164,43 @@ class TestRecognition:
             command = default_hook_command()
         assert command.endswith(" -m claude_swap resume arm")
         assert Path(sys.executable).as_posix() in command
+
+
+PROMPT_CMD = "C:/Users/me/.local/bin/cswap.exe resume prompt"
+
+
+class TestPromptHook:
+    """``UserPromptSubmit`` has no matcher; the entry must still be ours alone
+    and live beside the StopFailure one."""
+
+    def test_installs_async_with_no_matcher_next_to_the_stop_hook(self, tmp_path, settings):
+        install_hook(tmp_path / "snaps", CMD, settings)
+        change = install_prompt_hook(tmp_path / "snaps", PROMPT_CMD, settings)
+        assert change.changed
+        data = _read(settings)
+        [group] = data["hooks"][PROMPT_HOOK_EVENT]
+        assert "matcher" not in group
+        assert group["hooks"] == [
+            {"type": "command", "command": PROMPT_CMD, "timeout": 30, "async": True}
+        ]
+        assert installed_prompt_command(settings) == PROMPT_CMD
+        assert installed_command(settings) == CMD  # each finds only its own
+        assert data["hooks"]["Stop"] == EXISTING["hooks"]["Stop"]
+
+    def test_is_idempotent(self, tmp_path, settings):
+        install_prompt_hook(tmp_path / "snaps", PROMPT_CMD, settings)
+        assert not install_prompt_hook(tmp_path / "snaps", PROMPT_CMD, settings).changed
+
+    def test_uninstall_removes_only_the_prompt_hook(self, tmp_path, settings):
+        install_hook(tmp_path / "snaps", CMD, settings)
+        install_prompt_hook(tmp_path / "snaps", PROMPT_CMD, settings)
+        assert uninstall_prompt_hook(tmp_path / "snaps", settings).changed
+        data = _read(settings)
+        assert PROMPT_HOOK_EVENT not in data["hooks"]
+        assert installed_command(settings) == CMD
+
+    def test_the_stop_hook_uninstall_leaves_the_prompt_hook(self, tmp_path, settings):
+        install_hook(tmp_path / "snaps", CMD, settings)
+        install_prompt_hook(tmp_path / "snaps", PROMPT_CMD, settings)
+        uninstall_hook(tmp_path / "snaps", settings)
+        assert installed_prompt_command(settings) == PROMPT_CMD
