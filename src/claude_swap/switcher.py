@@ -86,7 +86,6 @@ from claude_swap.printer import (
     format_age,
     ide_short_name,
     muted,
-    session_details,
     warning,
     yellowed,
 )
@@ -100,7 +99,7 @@ from claude_swap.paths import (
     get_legacy_backup_root,
     migrate_legacy_backup_dir,
 )
-from claude_swap.process_detection import get_running_instances
+from claude_swap.process_detection import ClaudeSession, get_running_instances
 from claude_swap import poll_policy
 from claude_swap.settings import (
     UsageSettings,
@@ -3605,18 +3604,15 @@ class ClaudeAccountSwitcher:
         usage heuristics that read this; a destructive guard must use
         ``_ensure_no_live_session``, which asks the readability question too.
         """
+        return [s.pid for s in self.live_sessions_for(account_num, email)]
+
+    def live_sessions_for(self, account_num: str, email: str) -> list[ClaudeSession]:
+        """Claude instances running against an account's session profile.
+        Scan-shaped like ``_live_session_pids``."""
         from claude_swap.session import scan_live_sessions
 
         sessions, _ = scan_live_sessions(self._session_dir(account_num, email))
-        return [s.pid for s in sessions]
-
-    def live_session_details(self, account_num: str, email: str) -> str:
-        """The lines that describe an account's live sessions, to append to a
-        message about them. Display only: empty when they have just exited."""
-        from claude_swap.session import scan_live_sessions
-
-        sessions, _ = scan_live_sessions(self._session_dir(account_num, email))
-        return session_details(sessions)
+        return sessions
 
     def _ensure_no_live_session(self, account_num: str, email: str, action: str) -> None:
         """Refuse a destructive operation while a session-mode claude is live.
@@ -3626,18 +3622,16 @@ class ClaudeAccountSwitcher:
         ``.credentials.json`` overwritten) and slot removal, so treating an
         unreadable record as an absent one runs them under a live instance.
         """
-        from claude_swap.session import scan_live_sessions
+        from claude_swap.session import scan_live_sessions, session_details
 
-        pids = self._live_session_pids(account_num, email)
-        if pids:
+        session_dir = self._session_dir(account_num, email)
+        sessions, unreadable = scan_live_sessions(session_dir)
+        if sessions:
             raise SessionError(
                 f"Account-{account_num} ({email}) has a live session-mode Claude "
-                f"instance (PID {', '.join(map(str, pids))}). "
-                f"Exit it first, then retry {action}."
-                f"{self.live_session_details(account_num, email)}"
+                f"instance (PID {', '.join(str(s.pid) for s in sessions)}). "
+                f"Exit it first, then retry {action}.{session_details(sessions)}"
             )
-        session_dir = self._session_dir(account_num, email)
-        _, unreadable = scan_live_sessions(session_dir)
         if unreadable:
             raise SessionError(
                 f"Account-{account_num} ({email}) has {unreadable} session "
@@ -9267,7 +9261,7 @@ class ClaudeAccountSwitcher:
         The post-switch display runs after the lock releases so that persist
         callbacks inside list_accounts() can re-acquire it.
         """
-        from claude_swap.session import scan_live_sessions
+        from claude_swap.session import scan_live_sessions, session_details
 
         self._refuse_session_shell()
         warnings_out: list[str] = []
@@ -9998,7 +9992,7 @@ class ClaudeAccountSwitcher:
             if sessions_root.is_dir()
             else []
         )
-        from claude_swap.session import scan_live_sessions
+        from claude_swap.session import scan_live_sessions, session_details
 
         live = {}
         unreadable = {}
@@ -10016,7 +10010,7 @@ class ClaudeAccountSwitcher:
             raise SessionError(
                 f"Live session-mode Claude instance(s) found: {details}. "
                 "Exit them first, then retry --purge."
-                f"{session_details(s for sessions in live.values() for s in sessions)}"
+                f"{session_details([s for group in live.values() for s in group])}"
             )
         if unreadable:
             details = "; ".join(

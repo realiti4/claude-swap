@@ -11,12 +11,11 @@ import contextlib
 import os
 import sys
 import time
-from collections.abc import Iterable
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from claude_swap.process_detection import ClaudeSession
+    from claude_swap.process_detection import ClaudeSession, SessionHost
 
 # ANSI escape codes -- structural, theme-independent
 _RESET = "\033[0m"
@@ -238,11 +237,19 @@ def ide_short_name(ide_name: str) -> str:
 
 
 def abbreviate_path(path: str) -> str:
-    """Replace the user's home directory prefix with ~."""
+    """Replace the user's home directory prefix with ~.
+
+    Only the home directory itself or a path inside it: ``/home/ann`` must
+    not turn ``/home/annex`` into ``~ex``. Case-insensitive where the
+    platform's paths are.
+    """
     home = str(Path.home())
-    if path.startswith(home):
-        return "~" + path[len(home):]
-    return path
+    if os.path.normcase(path[: len(home)]) != os.path.normcase(home):
+        return path
+    rest = path[len(home):]
+    if rest and rest[0] not in ("/", os.sep):
+        return path
+    return "~" + rest
 
 
 def format_age(started_at_ms: int) -> str:
@@ -261,8 +268,9 @@ _SESSION_NAME_MAX = 60
 
 
 def _record_text(value: object) -> str:
-    """A session record's field as one printable line, or "" when it is not
-    text. Names are free text, so escape sequences and line breaks go."""
+    """A session record's free-text field as one printable line, or "" when
+    it is not text: escape sequences and line breaks become spaces, and runs
+    of spaces become one."""
     if not isinstance(value, str):
         return ""
     return " ".join(
@@ -270,25 +278,28 @@ def _record_text(value: object) -> str:
     )
 
 
-def describe_session(session: ClaudeSession) -> str:
-    """One line that lets the user find a running session: its PID, name and
-    directory, then what kind it is, its status, its age and where it runs.
-    Whatever the record or ``ps`` does not give is left out."""
-    # Imported here because process_detection reaches oauth through paths and
-    # models, and oauth imports this module.
-    from claude_swap.process_detection import session_host
+def _record_path(value: object) -> str:
+    """A session record's directory, printable, or "" when it is not text.
+    Spaces are kept as they are, so the path stays one that exists, and a
+    character that cannot be printed shows as ``?``."""
+    if not isinstance(value, str):
+        return ""
+    return abbreviate_path("".join(c if c.isprintable() else "?" for c in value))
 
+
+def describe_session(session: ClaudeSession, host: SessionHost) -> str:
+    """One line that lets the user find a running session: its PID, name and
+    directory, then what kind it is, its status, its age and, from ``host``,
+    where it runs. Whatever the record or ``ps`` does not give is left out."""
     name = _record_text(session.name)
     if len(name) > _SESSION_NAME_MAX:
         name = name[: _SESSION_NAME_MAX - 3].rstrip() + "..."
-    host = session_host(session.pid)
     started = session.started_at
     facts = [
         entrypoint_label(_record_text(session.entrypoint)),
         _record_text(session.status),
-        f"started {format_age(started)}"
-        if isinstance(started, int) and started > 0
-        else "",
+        # type(), not isinstance(): JSON's true is an int to isinstance.
+        f"started {format_age(started)}" if type(started) is int and started > 0 else "",
         host.tty or "",
         f"under claude remote-control, PID {host.remote_control_pid}"
         if host.remote_control_pid
@@ -298,13 +309,7 @@ def describe_session(session: ClaudeSession) -> str:
     parts = [
         f"PID {session.pid}",
         f'"{name}"' if name else "",
-        abbreviate_path(_record_text(session.cwd)),
+        _record_path(session.cwd),
         f"({known})" if known else "",
     ]
     return "  ".join(part for part in parts if part)
-
-
-def session_details(sessions: Iterable[ClaudeSession]) -> str:
-    """``describe_session`` per session, each on an indented line of its own,
-    to append to a message that says why the sessions are in the way."""
-    return "".join(f"\n  {describe_session(session)}" for session in sessions)

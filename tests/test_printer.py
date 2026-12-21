@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from claude_swap import printer, process_detection
+from claude_swap import printer
 from claude_swap.process_detection import ClaudeSession, SessionHost
 from tests.conftest import _deterministic_colour
 
@@ -328,12 +328,6 @@ class TestEntryAssertionsCatchAPoisonedGlobal:
 
 
 class TestDescribeSession:
-    @pytest.fixture(autouse=True)
-    def _no_host(self, monkeypatch):
-        monkeypatch.setattr(
-            process_detection, "session_host", lambda pid: SessionHost()
-        )
-
     @staticmethod
     def _session(**fields) -> ClaudeSession:
         values = {
@@ -348,11 +342,13 @@ class TestDescribeSession:
         }
         return ClaudeSession(**{**values, **fields})
 
-    def test_names_everything_that_helps_to_find_it(self, monkeypatch):
-        monkeypatch.setattr(
-            process_detection, "session_host", lambda pid: SessionHost("ttys037", 4200)
-        )
-        assert printer.describe_session(self._session()) == (
+    @staticmethod
+    def _describe(session: ClaudeSession, host: SessionHost | None = None) -> str:
+        return printer.describe_session(session, host or SessionHost())
+
+    def test_names_everything_that_helps_to_find_it(self):
+        host = SessionHost("ttys037", 4200)
+        assert self._describe(self._session(), host) == (
             f'PID 4242  "Fix the login page"  ~{os.sep}app  (CLI, idle, '
             "started 2h ago, ttys037, under claude remote-control, PID 4200)"
         )
@@ -361,7 +357,7 @@ class TestDescribeSession:
         bare = self._session(
             cwd="", started_at=0, entrypoint="", status=None, name=None
         )
-        assert printer.describe_session(bare) == "PID 4242"
+        assert self._describe(bare) == "PID 4242"
 
     def test_fields_that_are_not_text_are_left_out(self):
         """This runs while a refusal is being worded, so a malformed record
@@ -369,19 +365,21 @@ class TestDescribeSession:
         odd = self._session(
             cwd=["x"], started_at="then", entrypoint={}, status=3, name=7
         )
-        assert printer.describe_session(odd) == "PID 4242"
+        assert self._describe(odd) == "PID 4242"
+
+    def test_a_json_true_start_is_no_age(self):
+        assert self._describe(self._session(started_at=True)) == (
+            f'PID 4242  "Fix the login page"  ~{os.sep}app  (CLI, idle)'
+        )
 
     def test_a_name_cannot_break_the_line_or_style_the_terminal(self):
-        line = printer.describe_session(self._session(name="a\x1b[31m\nb\u202ec"))
+        line = self._describe(self._session(name="a\x1b[31m\nb\u202ec"))
         assert '"a [31m b c"' in line
 
-    def test_a_long_name_is_cut(self):
-        line = printer.describe_session(self._session(name="x" * 200))
-        assert f'"{"x" * 57}..."' in line
+    def test_a_directory_keeps_its_spaces_and_shows_what_cannot_print(self):
+        line = self._describe(self._session(cwd="/srv/My  Project\x1b[2J "))
+        assert "  /srv/My  Project?[2J   (CLI" in line
 
-    def test_details_give_each_session_its_own_line(self):
-        sessions = [self._session(pid=1001), self._session(pid=1002)]
-        lines = printer.session_details(sessions).split("\n")
-        assert lines[0] == ""
-        assert [line[:10] for line in lines[1:]] == ["  PID 1001", "  PID 1002"]
-        assert printer.session_details([]) == ""
+    def test_a_long_name_is_cut(self):
+        line = self._describe(self._session(name="x" * 200))
+        assert f'"{"x" * 57}..."' in line
