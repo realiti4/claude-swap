@@ -88,6 +88,10 @@ MAX_MESSAGE_CHARS = 50_000
 PROMPT_LOOKBACK_S = 120.0
 PROMPT_RECORD_WAIT_S = 30.0
 MAX_CHAIN = 20
+# A typed message that can't go on yet (a copy being made, no usable account)
+# is retried this often, for this long, before the user is told.
+COPY_RETRY_S = 15.0
+COPY_RETRY_MAX_S = 30 * 60.0
 PERMISSION_MODES = frozenset(
     {"acceptEdits", "auto", "bypassPermissions", "default", "dontAsk", "manual", "plan"}
 )
@@ -331,7 +335,7 @@ def _open_prompt(path: Path) -> BinaryIO:
     copy exits, even if we don't outlive it. Elsewhere an open file stays
     readable after it's unlinked."""
     if sys.platform == "win32":
-        flags = os.O_RDONLY | os.O_BINARY | os.O_TEMPORARY  # type: ignore[attr-defined]
+        flags = os.O_RDONLY | os.O_BINARY | os.O_TEMPORARY
         return os.fdopen(os.open(path, flags), "rb")
     handle = path.open("rb")
     path.unlink(missing_ok=True)
@@ -463,6 +467,7 @@ class CopyOutcome:
     name: str | None = None
     transient: bool = False  # not done, but worth trying again later
     already: bool = False  # this point of the conversation was carried on before
+    own_account: bool = False  # its own account is signed in again: no copy needed
 
 
 @dataclass(frozen=True)
@@ -606,7 +611,9 @@ class Carrier:
         if target.entry is None and not crosses:
             # Never run the user's own session in the background: it is open
             # in a tab, and on its own account it continues there as usual.
-            return CopyOutcome(False, "it is on its own account again", transient=True)
+            return CopyOutcome(
+                False, "it is on its own account again", transient=True, own_account=True
+            )
         blocker = copy_blocker(self.accounts, owner.org_uuid, live, now, crosses_accounts=crosses)
         if blocker is not None:
             return CopyOutcome(False, blocker.reason, transient=blocker.transient)
@@ -676,9 +683,13 @@ class Carrier:
     def _prompt(self, messages: list[str], owner: str, live: str) -> str:
         if not messages:
             return COPY_CONTINUE_MESSAGE.format(owner=owner, live=live)
-        what, verb = ("Your last message", "it is") if len(messages) == 1 else (
-            "Your last messages",
-            "they are",
+        what, verb = (
+            ("Your last message", "it is")
+            if len(messages) == 1
+            else (
+                "Your last messages",
+                "they are",
+            )
         )
         header = COPY_MESSAGES_HEADER.format(owner=owner, live=live, what=what, verb=verb)
         return f"{header}\n\n{_quote_messages(messages)}"
@@ -725,9 +736,7 @@ class Carrier:
                 reply = tx.reply_outcome(copy_path, MARKER, started - SKEW_S)
                 if reply is not None and reply.ok:
                     return CopyOutcome(True, "the copy took over")
-                return CopyOutcome(
-                    False, f"Claude Code exited ({exited}): {_log_tail(log_file)}"
-                )
+                return CopyOutcome(False, f"Claude Code exited ({exited}): {_log_tail(log_file)}")
             if self.clock() >= deadline:
                 return CopyOutcome(True, "the copy is working on it")
             self.sleep(POLL_S)
@@ -825,7 +834,8 @@ def note_prompt(
     copies_dir(backup_root).mkdir(parents=True, exist_ok=True)
     with _ledger_lock(backup_root):
         pending = _load_pending(backup_root, session_id)
-        prompts = pending.get("prompts") if isinstance(pending.get("prompts"), list) else []
+        noted = pending.get("prompts")
+        prompts: list = noted if isinstance(noted, list) else []
         prompts.append({"text": prompt, "at": now})
         pending.update(transcript=transcript, cwd=cwd, prompts=prompts)
         atomic_write_json(_pending_path(backup_root, session_id), pending)
@@ -839,10 +849,21 @@ def note_prompt(
 
 def _take_pending(backup_root: Path, session_id: str, upto: float) -> list[str]:
     """Remove and return the noted prompts made at or before ``upto``."""
+    return _pending_texts(backup_root, session_id, upto, take=True)
+
+
+def _peek_pending(backup_root: Path, session_id: str, upto: float) -> list[str]:
+    """The noted prompts made at or before ``upto``, left in place: they're
+    only taken once they went on in a copy or can't."""
+    return _pending_texts(backup_root, session_id, upto, take=False)
+
+
+def _pending_texts(backup_root: Path, session_id: str, upto: float, *, take: bool) -> list[str]:
     taken: list[str] = []
     with _ledger_lock(backup_root):
         pending = _load_pending(backup_root, session_id)
-        prompts = pending.get("prompts") if isinstance(pending.get("prompts"), list) else []
+        noted = pending.get("prompts")
+        prompts: list = noted if isinstance(noted, list) else []
         keep = []
         for item in prompts:
             if isinstance(item, dict) and isinstance(item.get("at"), (int, float)):
@@ -850,6 +871,8 @@ def _take_pending(backup_root: Path, session_id: str, upto: float) -> list[str]:
                     taken.append(item["text"])
                     continue
                 keep.append(item)
+        if not take:
+            return taken
         path = _pending_path(backup_root, session_id)
         if keep:
             pending["prompts"] = keep
@@ -935,19 +958,43 @@ class PromptWatcher:
         session = find_session(self.carrier.config_home, self.session_id)
         label = (session.name if session else None) or tx.session_title(transcript)
         folder = cwd if isinstance(cwd, str) and cwd else (session.cwd if session else "")
-        upto = self.clock()
-        messages = _take_pending(self.backup_root, self.session_id, upto)
-        if not messages:
-            return "nothing-left"
-        result = self.carrier.carry_on(
-            self.session_id,
-            transcript,
-            folder,
-            messages=messages,
-            label=label,
-            version=session.version if session else None,
-        )
         shown = label or self.session_id[:8]
+        give_up_at = self.clock() + COPY_RETRY_MAX_S
+        while True:
+            upto = self.clock()
+            messages = _peek_pending(self.backup_root, self.session_id, upto)
+            if not messages:
+                return "nothing-left"
+            result = self.carrier.carry_on(
+                self.session_id,
+                transcript,
+                folder,
+                messages=messages,
+                label=label,
+                version=session.version if session else None,
+            )
+            final = result.ok or not result.transient or result.own_account
+            if final or self.clock() >= give_up_at:
+                _take_pending(self.backup_root, self.session_id, upto)
+                break
+            # Busy (the waiter is carrying a continue right now), or no
+            # usable account yet: what was typed stays noted for the retry.
+            _logger.info(
+                "auto-continue: carrying session %s on waits: %s",
+                self.session_id[:8],
+                result.detail,
+            )
+            self.sleep(COPY_RETRY_S)
+            standing_down = self._stand_down(transcript, answer.at)
+            if standing_down is not None:
+                _take_pending(self.backup_root, self.session_id, self.clock())
+                return standing_down
+        if result.own_account:
+            if self.on_failed:
+                self.on_failed(
+                    shown, "its own account is signed in again, so type your message there again"
+                )
+            return "own-account"
         if result.ok:
             mark_copied(
                 self.backup_root,
@@ -1001,14 +1048,20 @@ class PromptWatcher:
         reason to stand down, or ``None`` to go ahead."""
         until = refusal.at + max(0.0, seconds)
         while True:
-            if self._copied_by_hand(transcript, refusal.at):
-                return "copied-by-hand"
-            later = tx.answer_since(transcript, refusal.at + 0.001)
-            if later is not None and later.ok:
-                return "went-through"
-            if self.clock() >= until:
-                return None
+            standing_down = self._stand_down(transcript, refusal.at)
+            if standing_down is not None or self.clock() >= until:
+                return standing_down
             self.sleep(min(POLL_S, max(0.0, until - self.clock())))
+
+    def _stand_down(self, transcript: Path, refused_at: float) -> str | None:
+        """The user dealt with it: copied the session by hand, or signed in
+        and the session answered after all."""
+        if self._copied_by_hand(transcript, refused_at):
+            return "copied-by-hand"
+        later = tx.answer_since(transcript, refused_at + 0.001)
+        if later is not None and later.ok:
+            return "went-through"
+        return None
 
     def _copied_by_hand(self, transcript: Path, since: float) -> bool:
         ours = {

@@ -865,6 +865,13 @@ claude -p --resume <source> --fork-session --session-id <new> --name "<title> (c
    copy" themselves (a sibling transcript newer than the refusal whose
    `copied_from` names the session → stand down). Then it sends every pending
    message, quoted unchanged under a header explaining where they came from.
+   The messages stay noted until they've gone on or can't: a transient
+   outcome (the waiter is making a copy right now and holds the carry lock,
+   no login, the live account disabled or exhausted) is retried every
+   `COPY_RETRY_S` (15 s) for up to `COPY_RETRY_MAX_S` (30 min), re-checking
+   each round whether the user copied it by hand or it went through. When the
+   session's own account is signed in again, the user is told to type the
+   message there again.
    The hook ignores the waiter's own marker messages and prompts to sessions
    already on the live account.
 

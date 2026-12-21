@@ -111,8 +111,12 @@ class FakeLauncher:
         at = self.clock.now
         records = [
             owner_record(LIVE[1]),
-            {"type": "user", "uuid": f"u{len(self.calls)}", "timestamp": _ts(at),
-             "message": {"role": "user", "content": prompt}},
+            {
+                "type": "user",
+                "uuid": f"u{len(self.calls)}",
+                "timestamp": _ts(at),
+                "message": {"role": "user", "content": prompt},
+            },
         ]
         if self.answer == "ok":
             records.append(assistant(f"c{len(self.calls)}", at + 1, "carrying on"))
@@ -203,8 +207,10 @@ class TestTranscriptFacts:
     def test_copies_are_recognized_by_either_marker(self, tmp_path):
         new = write(
             tmp_path / "new.jsonl",
-            {"type": "derived-from", "sessions": [{"id": "src-1", "via": "fork"},
-                                                   {"id": "x", "via": "compact"}]},
+            {
+                "type": "derived-from",
+                "sessions": [{"id": "src-1", "via": "fork"}, {"id": "x", "via": "compact"}],
+            },
         )
         forked = {**human("h", 1.0), "forkedFrom": {"sessionId": "src-2"}}
         old = write(tmp_path / "old.jsonl", forked)
@@ -212,8 +218,12 @@ class TestTranscriptFacts:
         assert tx.copied_from(old) == {"src-2"}
 
     def test_answer_since_tells_a_refusal_from_a_reply(self, tmp_path):
-        path = write(tmp_path / "t.jsonl", assistant("a0", 10.0), wrong_owner("r", 20.0),
-                     assistant("a1", 30.0))
+        path = write(
+            tmp_path / "t.jsonl",
+            assistant("a0", 10.0),
+            wrong_owner("r", 20.0),
+            assistant("a1", 30.0),
+        )
         assert tx.answer_since(path, 15.0).wrong_owner
         assert tx.answer_since(path, 25.0).ok
         assert tx.answer_since(path, 35.0) is None
@@ -265,8 +275,9 @@ class TestLaunchShape:
     def test_a_fork_names_its_id_and_keeps_bypass_mode(self):
         argv = rc.build_argv(
             "claude",
-            rc.CopyRequest(SID, True, "copy-1", "X (continued)", "claude-opus-5-5[1m]",
-                           "bypassPermissions"),
+            rc.CopyRequest(
+                SID, True, "copy-1", "X (continued)", "claude-opus-5-5[1m]", "bypassPermissions"
+            ),
         )
         assert argv[:4] == ["claude", "-p", "--resume", SID]
         assert argv[argv.index("--session-id") + 1] == "copy-1"
@@ -275,26 +286,42 @@ class TestLaunchShape:
         assert "--allow-account-switch" not in argv  # useless outside print mode
 
     def test_in_place_has_no_fork_flags_and_default_mode_no_flag(self):
-        argv = rc.build_argv("claude", rc.CopyRequest("copy-1", False, "copy-1", None,
-                                                      "bad model; rm -rf", "default"))
+        argv = rc.build_argv(
+            "claude",
+            rc.CopyRequest("copy-1", False, "copy-1", None, "bad model; rm -rf", "default"),
+        )
         assert "--fork-session" not in argv and "--session-id" not in argv
         assert "--permission-mode" not in argv and "--model" not in argv
 
     def test_the_child_env_drops_everything_that_binds_the_parent_session(self):
-        env = rc.child_env({
-            "PATH": "p", "CLAUDECODE": "1", "CLAUDE_PID": "7", "CLAUDE_EFFORT": "high",
-            "CLAUDE_CODE_SESSION_ID": "s", "CLAUDE_CODE_MESSAGING_TOKEN": "t",
-            "CLAUDE_AGENT_SDK_VERSION": "1", "CLAUDE_CONFIG_DIR": "/x",
-            "CLAUDE_CODE_GIT_BASH_PATH": "C:/git/bash.exe",
-        })
+        env = rc.child_env(
+            {
+                "PATH": "p",
+                "CLAUDECODE": "1",
+                "CLAUDE_PID": "7",
+                "CLAUDE_EFFORT": "high",
+                "CLAUDE_CODE_SESSION_ID": "s",
+                "CLAUDE_CODE_MESSAGING_TOKEN": "t",
+                "CLAUDE_AGENT_SDK_VERSION": "1",
+                "CLAUDE_CONFIG_DIR": "/x",
+                "CLAUDE_CODE_GIT_BASH_PATH": "C:/git/bash.exe",
+            }
+        )
         assert env == {"PATH": "p", "CLAUDE_CODE_GIT_BASH_PATH": "C:/git/bash.exe"}
 
     def test_the_build_matching_the_session_is_preferred(self, tmp_path):
         home = tmp_path
         name = "claude.exe" if os.name == "nt" else "claude"
         for version in ("2.1.300", "2.1.353", "2.1.400"):
-            binary = (home / ".vscode" / "extensions" / f"anthropic.claude-code-{version}-win32-x64"
-                      / "resources" / "native-binary" / name)
+            binary = (
+                home
+                / ".vscode"
+                / "extensions"
+                / f"anthropic.claude-code-{version}-win32-x64"
+                / "resources"
+                / "native-binary"
+                / name
+            )
             binary.parent.mkdir(parents=True)
             binary.write_text("")
         found = rc.find_claude_binary("2.1.353", {"PATH": ""}, home=home)
@@ -311,8 +338,11 @@ class TestLaunchShape:
 
         prompt, log = tmp_path / "x.prompt.txt", tmp_path / "x.log"
         prompt.write_text("typed " * 5000, encoding="utf-8")  # past any pipe buffer
-        child = [sys.executable, "-c",
-                 "import sys,time; d=sys.stdin.read(); time.sleep(1); print(len(d))"]
+        child = [
+            sys.executable,
+            "-c",
+            "import sys,time; d=sys.stdin.read(); time.sleep(1); print(len(d))",
+        ]
         process = rc.launch(child, str(tmp_path), dict(os.environ), prompt, log)
         try:
             rc._discard(prompt)  # while the copy still holds it: never raises
@@ -334,8 +364,12 @@ class TestLaunchShape:
 class TestCarrier:
     def test_a_stranded_session_is_forked_with_the_unsent_message(self, world):
         w = world
-        result = run(w, lambda: w.carrier.carry_on(SID, w.source, str(w.cwd),
-                                                    messages=["please fix the login page"]))
+        result = run(
+            w,
+            lambda: w.carrier.carry_on(
+                SID, w.source, str(w.cwd), messages=["please fix the login page"]
+            ),
+        )
         assert result.ok and result.name == "Login page fixes (continued)"
         [call] = w.launcher.calls
         assert "--fork-session" in call["argv"] and call["cwd"] == str(w.cwd)
@@ -408,9 +442,14 @@ class TestCarrier:
         alive = iter([True, True, False])
         with (
             patch.object(rc, "is_pid_alive", side_effect=lambda _pid: next(alive, False)),
-            patch.object(rc.Path, "stat", autospec=True,
-                         side_effect=lambda p, **k: os.stat_result((0,) * 7 + (w.clock.now,) * 3)
-                         if p == copy_path else os.stat(p)),
+            patch.object(
+                rc.Path,
+                "stat",
+                autospec=True,
+                side_effect=lambda p, **k: (
+                    os.stat_result((0,) * 7 + (w.clock.now,) * 3) if p == copy_path else os.stat(p)
+                ),
+            ),
         ):
             second = run(w, lambda: w.carrier.carry_on(SID, w.source, str(w.cwd), messages=["two"]))
         assert second.ok and len(w.launcher.calls) == 2
@@ -418,8 +457,14 @@ class TestCarrier:
     def test_a_copy_open_in_a_tab_is_left_to_the_user(self, world):
         w = world
         first = run(w, lambda: w.carrier.carry_on(SID, w.source, str(w.cwd), messages=["one"]))
-        tab = ClaudeSession(pid=1234, session_id=first.copy_id, cwd=str(w.cwd), started_at=0,
-                            kind="interactive", entrypoint="claude-vscode")
+        tab = ClaudeSession(
+            pid=1234,
+            session_id=first.copy_id,
+            cwd=str(w.cwd),
+            started_at=0,
+            kind="interactive",
+            entrypoint="claude-vscode",
+        )
         with (
             patch.object(rc, "read_identity", side_effect=lambda _p: w.live),
             patch.object(rc, "find_session", return_value=tab),
@@ -437,11 +482,16 @@ class TestPrune:
         for path, age in ((old_log, 8 * 86400), (new_log, 3600)):
             path.write_text("x")
             os.utime(path, (now - age, now - age))
-        rc._update_ledger(backup, lambda d: d.update(
-            runs={"old": {"pid": 1, "at": now - 8 * 86400}, "new": {"pid": 2, "at": now - 60}},
-            copies={"old": {"copyId": "c1", "at": now - 31 * 86400},
-                    "week": {"copyId": "c2", "at": now - 8 * 86400}},
-        ))
+        rc._update_ledger(
+            backup,
+            lambda d: d.update(
+                runs={"old": {"pid": 1, "at": now - 8 * 86400}, "new": {"pid": 2, "at": now - 60}},
+                copies={
+                    "old": {"copyId": "c1", "at": now - 31 * 86400},
+                    "week": {"copyId": "c2", "at": now - 8 * 86400},
+                },
+            ),
+        )
         rc.prune_copies(backup, now)
         ledger = rc.load_ledger(backup)
         assert set(ledger["runs"]) == {"new"}
@@ -459,15 +509,24 @@ def _settings(backup: Path, **resume) -> None:
 
 
 def _hook(w, prompt="please fix the login page") -> dict:
-    return {"session_id": SID, "transcript_path": str(w.source), "cwd": str(w.cwd),
-            "prompt": prompt, "hook_event_name": "UserPromptSubmit"}
+    return {
+        "session_id": SID,
+        "transcript_path": str(w.source),
+        "cwd": str(w.cwd),
+        "prompt": prompt,
+        "hook_event_name": "UserPromptSubmit",
+    }
 
 
 def note(w, hook_input, spawned):
     with patch.object(rc, "read_identity", side_effect=lambda _p: w.live):
         return rc.note_prompt(
-            w.backup, hook_input, config_home=w.project.parent.parent,
-            global_config=w.project / "g.json", clock=w.clock, spawn=spawned.append,
+            w.backup,
+            hook_input,
+            config_home=w.project.parent.parent,
+            global_config=w.project / "g.json",
+            clock=w.clock,
+            spawn=spawned.append,
         )
 
 
@@ -512,17 +571,27 @@ class FakeCarrier:
         )
     )
     calls: list = field(default_factory=list)
+    first: list = field(default_factory=list)  # outcomes returned before ``result``
+    backup: Path | None = None  # set: record whether the typed messages are still noted
+    seen_pending: list = field(default_factory=list)
 
     def carry_on(self, session_id, transcript, cwd, **kwargs):
         self.calls.append((session_id, kwargs))
-        return self.result
+        if self.backup is not None:
+            self.seen_pending.append(rc._pending_path(self.backup, session_id).exists())
+        return self.first.pop(0) if self.first else self.result
 
 
 def watcher(w, carrier):
     copied, failed = [], []
     watch = rc.PromptWatcher(
-        w.backup, SID, carrier=carrier, clock=w.clock, sleep=w.clock.sleep,
-        on_copied=lambda n, d: copied.append(d), on_failed=lambda n, d: failed.append(d),
+        w.backup,
+        SID,
+        carrier=carrier,
+        clock=w.clock,
+        sleep=w.clock.sleep,
+        on_copied=lambda n, d: copied.append(d),
+        on_failed=lambda n, d: failed.append(d),
     )
     with patch.object(rc, "find_session", return_value=None):
         return watch.run(), copied, failed
@@ -550,9 +619,12 @@ class TestPromptWatcher:
     def test_a_prompt_that_went_through_is_left_alone(self, world):
         w = world
         w.source.write_text("")
-        write(w.source, owner_record(OWNER[1]), human("h2", w.clock.now - 1,
-                                                    "please fix the login page"),
-              assistant("ok", w.clock.now + 1))
+        write(
+            w.source,
+            owner_record(OWNER[1]),
+            human("h2", w.clock.now - 1, "please fix the login page"),
+            assistant("ok", w.clock.now + 1),
+        )
         self._noted(w)
         carrier = FakeCarrier(w.project.parent.parent, w.project / "g.json")
         outcome, copied, _ = watcher(w, carrier)
@@ -561,8 +633,10 @@ class TestPromptWatcher:
     def test_a_copy_made_by_hand_stands_the_watcher_down(self, world):
         w = world
         self._noted(w)
-        hand = write(w.project / "hand-made.jsonl",
-                     {"type": "derived-from", "sessions": [{"id": SID, "via": "fork"}]})
+        hand = write(
+            w.project / "hand-made.jsonl",
+            {"type": "derived-from", "sessions": [{"id": SID, "via": "fork"}]},
+        )
         os.utime(hand, (w.clock.now + 3, w.clock.now + 3))  # made just after the refusal
         carrier = FakeCarrier(w.project.parent.parent, w.project / "g.json")
         outcome, _, _ = watcher(w, carrier)
@@ -571,10 +645,51 @@ class TestPromptWatcher:
     def test_a_failure_is_said(self, world):
         w = world
         self._noted(w)
-        carrier = FakeCarrier(w.project.parent.parent, w.project / "g.json",
-                              result=rc.CopyOutcome(False, "the active account is on a team plan"))
+        carrier = FakeCarrier(
+            w.project.parent.parent,
+            w.project / "g.json",
+            result=rc.CopyOutcome(False, "the active account is on a team plan"),
+        )
         outcome, copied, failed = watcher(w, carrier)
         assert outcome == "not-copied" and not copied and "team plan" in failed[0]
+        assert not rc._load_pending(w.backup, SID)  # a lasting reason: nothing to retry
+
+    def test_a_message_typed_while_a_copy_is_being_made_waits_for_it(self, world):
+        """The waiter holds the carry lock while it carries a refused
+        continue; "carry on pls" typed meanwhile must not be dropped."""
+        w = world
+        self._noted(w)
+        busy = rc.CopyOutcome(False, "another copy of it is being made", transient=True)
+        carrier = FakeCarrier(
+            w.project.parent.parent, w.project / "g.json", first=[busy, busy], backup=w.backup
+        )
+        outcome, copied, failed = watcher(w, carrier)
+        assert outcome == rs.COPIED and copied and not failed
+        assert [c[1]["messages"] for c in carrier.calls] == [["please fix the login page"]] * 3
+        assert carrier.seen_pending == [True, True, True]  # kept until it went on
+        assert not rc._load_pending(w.backup, SID)
+
+    def test_a_copy_that_never_becomes_possible_is_said_after_a_while(self, world):
+        w = world
+        self._noted(w)
+        no_login = rc.CopyOutcome(False, "no account is signed in", transient=True)
+        carrier = FakeCarrier(w.project.parent.parent, w.project / "g.json", result=no_login)
+        start = w.clock.now
+        outcome, copied, failed = watcher(w, carrier)
+        assert outcome == "not-copied" and "no account" in failed[0]
+        assert w.clock.now - start >= rc.COPY_RETRY_MAX_S
+        assert not rc._load_pending(w.backup, SID)
+
+    def test_its_own_account_back_means_typing_it_there_again(self, world):
+        w = world
+        self._noted(w)
+        back = rc.CopyOutcome(
+            False, "it is on its own account again", transient=True, own_account=True
+        )
+        carrier = FakeCarrier(w.project.parent.parent, w.project / "g.json", result=back)
+        outcome, copied, failed = watcher(w, carrier)
+        assert outcome == "own-account" and len(carrier.calls) == 1
+        assert "type your message there again" in failed[0]
 
 
 # ---------------------------------------------------------------------------
@@ -588,8 +703,12 @@ class TestWaiterCopies:
 
         _settings(backup, autoCopy=auto_copy)
         transcript = write(tmp_path / "t.jsonl", human("h1", 900.0), limit_stop("s1", 1000.0))
-        h = WaiterHarness(backup, transcript, _record(resets_at=1300.0),
-                          rs.LiveContext(identity=("b@example.com", "")))
+        h = WaiterHarness(
+            backup,
+            transcript,
+            _record(resets_at=1300.0),
+            rs.LiveContext(identity=("b@example.com", "")),
+        )
         h.answers = [lambda u, t: wrong_owner(u, t + 6.0)]
         h.copied = []
         h.waiter.on_copied = lambda n, d: h.copied.append(d)
