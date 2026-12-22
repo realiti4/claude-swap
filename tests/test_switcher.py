@@ -7802,6 +7802,30 @@ class TestUsageAwareSwitch:
         assert "Skipping" not in out
         assert s._get_sequence_data()["activeAccountNumber"] == 2
 
+    def test_switch_given_no_models_uses_the_configured_limits(
+        self, temp_home: Path, capsys
+    ):
+        """The TUI and the menu bar pass no models."""
+        s = self._setup(temp_home)
+        self._seed(s, 1, "a@example.com")
+        self._seed(s, 2, "b@example.com")
+        self._seed(s, 3, "c@example.com")
+        self._make_live(temp_home, "a@example.com", 1)
+        set_setting(s.backup_dir, "autoswitch.model", "Fable")
+
+        usage = {
+            "1": self._model_usage(0, 10),
+            "2": self._model_usage(5, 100),
+            "3": self._model_usage(20, 20),
+        }
+        with patch.object(s, "_usage_by_account", return_value=usage), \
+             patch.object(s, "list_accounts"):
+            s.switch(strategy="next-available")
+
+        out = capsys.readouterr().out
+        assert "Using configured model limits: Fable (from autoswitch.model)" in out
+        assert s._get_sequence_data()["activeAccountNumber"] == 3
+
     def test_best_noop_json_keeps_inert_model_warning(self, temp_home: Path):
         """The typo warning must survive into the JSON payload even when
         `best` decides to stay (already-best / exhausted no-ops)."""
