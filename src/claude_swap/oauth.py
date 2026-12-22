@@ -1552,6 +1552,34 @@ def build_usage_result(data: dict) -> dict | None:
 FIVE_HOUR_LABEL = "5h"
 
 
+def five_hour_live(usage: dict | str | None) -> bool:
+    """Whether the reading carries a RUNNING 5-hour window: a utilization above 0.
+
+    An absent or null ``five_hour`` and the idle ``{0, resets_at: null}`` are
+    "no running 5h window", and so is a ``{0, rolling resets_at}``. A reset
+    time is not required: a running window whose reset the API withholds is
+    still running. The plan name never decides this: the 5h window is being
+    removed account by account.
+
+    shortcut: a window that rounds to 0% on its first poll draws no 5h chip for
+    one poll, upgrade when the API names a removed window.
+    """
+    window = usage.get("five_hour") if isinstance(usage, dict) else None
+    pct = window.get("pct") if isinstance(window, dict) else None
+    return isinstance(pct, (int, float)) and pct > 0
+
+
+def display_usage(usage: dict | str | None) -> dict | str | None:
+    """``usage`` with a 5h window that is not running left out, for the screens:
+    no bar, chip or "resets" text is drawn for a window that is not running.
+    A window reported without a figure (``pct`` None) is unknown, not idle: it stays."""
+    if isinstance(usage, dict) and "five_hour" in usage and not five_hour_live(usage):
+        window = usage["five_hour"]
+        if not (isinstance(window, dict) and "pct" in window and window["pct"] is None):
+            return {k: v for k, v in usage.items() if k != "five_hour"}
+    return usage
+
+
 # Label of the window a refused header probe adds (see relevant_windows).
 REJECTED_LABEL = "rejected"
 
