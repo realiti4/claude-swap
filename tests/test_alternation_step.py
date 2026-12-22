@@ -248,7 +248,7 @@ def test_an_account_without_room_for_the_step_is_not_admissible_even_warm(temp_h
 
 def test_a_zero_percent_account_with_no_reset_is_not_the_primary(temp_home):
     """The primary is the soonest reset there is. 3, reset-from-full, has
-    none, so 2 (3 days out, headroom 20) is landed on before it, as `expiring-window`."""
+    none, so 2 (3 days out, headroom 20) is landed on before it, from the wall."""
     h = _harness(temp_home)
     now = h.clock.now + 360.0
     outcome = _tick(h, {
@@ -257,7 +257,7 @@ def test_a_zero_percent_account_with_no_reset_is_not_the_primary(temp_home):
         "3": _u(0.0, 0.0),                              # cold, reset-from-full: no resets_at
     })
     assert outcome is TickOutcome.SWITCHED
-    assert (h.active_number(), _trigger(h)) == (2, "expiring-window")
+    assert (h.active_number(), _trigger(h)) == (2, "proactive")
 
 
 # -- the binding window of an account without a 5h window ---------------------

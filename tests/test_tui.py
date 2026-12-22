@@ -2467,6 +2467,93 @@ class TestPanelOrderIsTheEnginesOrder:
             _autoview_text(snap, "1", settings, last_active_at),
         )
 
+    @pytest.mark.parametrize(
+        ("sooner_h", "lands_on"), [(120, 1), (96, 2)], ids=["held", "taken-over"]
+    )
+    def test_dynamic_names_the_primary_the_tick_does_by_the_measured_burn(
+        self, temp_home, sooner_h, lands_on
+    ):
+        """1 (active, 67 points to 99%) and 2 (39 points) at 2 points an hour: 2's
+        reset is taken early only once half that burn cannot spend both by it."""
+        from claude_swap.autoswitch import TickOutcome
+        from tests.test_autoswitch import EngineHarness
+
+        h = EngineHarness(temp_home, strategy="dynamic")
+        h.clock.now = time.time()
+        for num in (1, 2, 3):
+            h.seed(num, f"user{num}@example.com")
+        h.make_live("user1@example.com", 1)
+
+        def w(seven, secs):
+            return {
+                "five_hour": {"pct": 10.0},
+                "seven_day": {"pct": seven, "resets_at": _iso_in(secs)},
+            }
+
+        fleet = {
+            "1": w(32.0, 6 * 86400),
+            "2": w(60.0, sooner_h * 3600),
+            "3": w(10.0, 6.5 * 86400),
+        }
+        burn = {
+            "since": h.clock.now - 3 * 3600, "at": h.clock.now, "levels": {},
+            "rises": [[h.clock.now, 6.0]],
+        }
+        state_file = h.switcher.backup_dir / "autoswitch_state.json"
+        state_file.write_text(json.dumps({"schemaVersion": 1, "burn": burn}))
+        state = tui_data.read_engine_state(h.switcher.backup_dir)
+        outcome = h.tick_with_usage(fleet)
+        assert h.active_number() == lands_on, outcome
+        assert (outcome is TickOutcome.SWITCHED) is (lands_on == 2)
+        snap = AccountsSnapshot(
+            accounts=[
+                make_account(
+                    num, active=num == "1",
+                    entry=UsageEntry(last_good=value, fetched_at=time.time(), age_s=0.0),
+                )
+                for num, value in fleet.items()
+            ],
+            active_number="1", taken_at=0.0,
+        )
+        ordered, axis, *_ = tui_data.rank_switch_candidates(
+            snap, AutoSwitchSettings(strategy="dynamic"), time.time(), "1", state=state
+        )
+        assert axis.startswith("expiring window") is (lands_on == 2), (ordered, axis)
+        if lands_on == 2:
+            assert ordered[0] == "2", ordered
+
+    @pytest.mark.asyncio
+    async def test_the_engine_log_states_the_plan_of_a_held_primary_without_a_turn(
+        self, temp_home, tmp_path, fake_engine
+    ):
+        from claude_swap.autoswitch import NoSwitchEvent
+        from tests.test_autoswitch import EngineHarness
+        from textual.widgets import RichLog
+
+        h = EngineHarness(temp_home, strategy="dynamic")
+        h.clock.now = time.time()
+        for num in (1, 2, 3):
+            h.seed(num, f"user{num}@example.com")
+        h.make_live("user1@example.com", 1)
+        h.tick_with_usage({
+            str(num): {
+                "five_hour": {"pct": 10.0},
+                "seven_day": {"pct": 40.0, "resets_at": _iso_in(num * 86400)},
+            }
+            for num in (1, 2, 3)
+        })
+        hold = next(e for e in h.events if isinstance(e, NoSwitchEvent))
+        app = make_app(FakeSwitcher([make_account(1, active=True)], tmp_path))
+        async with app.run_test(size=(200, 40)) as pilot:
+            await push_auto(app)
+            app.screen._on_engine_event(hold)
+            await pilot.pause()
+            shown = " ".join(
+                line.text.strip() for line in app.screen.query_one("#event-log", RichLog).lines
+            )
+            assert "pts to 99%" in shown, shown
+            assert "warming" not in shown, shown
+
     @pytest.mark.parametrize("active_pct", [50.0, 96.0])
     def test_priority_consume_first_lists_tier_first_then_the_soonest_reset(
         self, temp_home, active_pct
@@ -2738,8 +2825,8 @@ class TestPanelOrderIsTheEnginesOrder:
         ids=["the-active-is-the-primary", "a-partner-is-the-primary"],
     )
     def test_dynamic_prints_no_plan_line(self, active_resets_in):
-        """The engine's hold line (`_plan_note`: points to 99%, share of turns, the
-        partner kept warm) stays in its decisions log; the panel never prints it."""
+        """The engine's hold line (`_plan_note`: points to 99%, share of turns) stays
+        in its decisions log; the panel never prints it."""
         now = time.time()
         rendered = _autoview_text(
             self._plan_snap(active_resets_in), "1",
@@ -2747,7 +2834,7 @@ class TestPanelOrderIsTheEnginesOrder:
             {"2": now - 3000, "3": now - 100},
         )
         assert rendered.startswith("Next best"), rendered
-        for text in ("pts to", "warming", "of turns"):
+        for text in ("pts to", "of turns"):
             assert text not in rendered, rendered
 
     def test_a_capped_api_key_peer_is_not_the_last_resort(self):

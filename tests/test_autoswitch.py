@@ -2259,11 +2259,6 @@ class TestAdaptiveScheduler:
             }
 
         usage = {"1": week(50, 0.1), "2": week(10, 6), "3": week(30, 1)}
-        # Warm peers: `dynamic` gives a cold partner its warm turn at once, and
-        # that rotation would move the active before it goes blind.
-        h.engine._mutate_state(
-            lambda s: s.update(lastActiveAt={"2": h.clock.now, "3": h.clock.now})
-        )
         counts: dict[str, int] = {}
         self._tick(h, counts, usage)
         self._refuse(h, "1")
@@ -8581,12 +8576,11 @@ class TestWarmthAndAlternation:
         assert sw.trigger == "expiring-window", sw.trigger  # the primary
         assert h.active_number() == 2
 
-    def test_control_the_floor_still_binds_when_the_candidates_reset_is_later(
+    def test_control_a_later_reset_is_not_taken_from_the_primary(
         self, temp_home
     ):
-        """Same two accounts, but #2's reset is LATER than #1's -- not
-        perishing, so today's floor still refuses it (`below-floor`, the
-        same hold this scenario reports without the carve-out)."""
+        """Same two accounts, but #2's reset is LATER than #1's: #1 is the
+        primary and holds."""
         h = self._harness(temp_home, threshold=90.0)
         chunk = h.engine.settings.alternation_chunk_seconds
         now = h.clock.now
@@ -8597,11 +8591,10 @@ class TestWarmthAndAlternation:
         }
         outcome = h.tick_with_usage(usage)
         assert outcome is TickOutcome.NO_ACTION, (
-            f"got {outcome} — #2's reset is later than #1's, so it is "
-            "not perishing and the ordinary floor still applies"
+            f"got {outcome}: #2's reset is later than #1's"
         )
         reasons = [e.reason for e in h.events if isinstance(e, NoSwitchEvent)]
-        assert reasons == ["below-floor"], reasons
+        assert reasons == ["below-threshold"], reasons
         assert h.active_number() == 1
 
     def test_a_perishing_warm_candidate_is_also_exempt_from_the_floor(
@@ -17833,7 +17826,9 @@ class TestPerAccountSwitchThreshold:
         [
             ("no-comparison", TickOutcome.BLOCKED, {"1": (10, 9, 99.0), "2": (53, 1, 10.0), "3": None}),
             ("below-threshold", TickOutcome.NO_ACTION, {"1": (78, None, 56.0), "2": (53, 1, 10.0), "3": (96, 5, 10.0)}),
-            ("below-floor", TickOutcome.NO_ACTION, {"1": (30, 9, 10.0), "2": (53, 1, 10.0), "3": (96, 5, 10.0)}),
+            # No reset on the active and 3's 5h too full to land on: no primary,
+            # and the step off so that the landing floor is what holds.
+            ("below-floor", TickOutcome.NO_ACTION, {"1": (30, None, 10.0), "2": (53, 1, 10.0), "3": (96, 5, 10.0)}),
         ],
     )
     def test_every_hold_names_a_vetoed_peer_once(
@@ -17841,7 +17836,8 @@ class TestPerAccountSwitchThreshold:
     ):
         """Fail closed: the clause rides every NoSwitchEvent of a tick that
         vetoed a peer, whichever emitter speaks, and never twice."""
-        h = self._harness(temp_home, "dynamic")
+        step = 0.0 if reason == "below-floor" else 20.0
+        h = self._harness(temp_home, "dynamic", alternation_chunk_pct=step)
         self._set(h, 2, 50.0)
         got = h.tick_with_usage({
             n: None if v is None
@@ -18805,12 +18801,23 @@ def _xw_tick(h, usage) -> TickOutcome:
     return h.tick_with_usage(usage)
 
 
+def _xw_state(h, **keys) -> None:
+    """Write ``keys`` into the engine's state file, keeping the rest."""
+    path = h.switcher.backup_dir / "autoswitch_state.json"
+    path.write_text(json.dumps({"schemaVersion": 1, **h.state(), **keys}))
+
+
 def _xw_stamp(h, **ages: float) -> None:
     """lastActiveAt: account number -> seconds ago."""
-    path = h.switcher.backup_dir / "autoswitch_state.json"
-    raw = json.loads(path.read_text()) if path.exists() else {"schemaVersion": 1}
-    raw["lastActiveAt"] = {n: h.clock.now - age for n, age in ages.items()}
-    path.write_text(json.dumps(raw))
+    _xw_state(h, lastActiveAt={n: h.clock.now - age for n, age in ages.items()})
+
+
+def _xw_burn(h, pts_per_hour: float) -> None:
+    """The burn record of an engine that has measured ``pts_per_hour`` over the last 3 h."""
+    _xw_state(h, burn={
+        "since": h.clock.now - 3 * _H, "at": h.clock.now, "levels": {},
+        "rises": [[h.clock.now, pts_per_hour * 3]],
+    })
 
 
 def _xw_switch(h) -> SwitchEvent:
@@ -18819,18 +18826,6 @@ def _xw_switch(h) -> SwitchEvent:
 
 def _xw_hold(h) -> NoSwitchEvent:
     return [e for e in h.events if isinstance(e, NoSwitchEvent)][-1]
-
-
-def _xw_later(h, fleet: dict, rate: float, t0: float, hours: float) -> dict:
-    """``fleet`` (account -> (7d %, seconds to reset) at ``t0``) as it reads ``hours`` on: the
-    clock moves, each reset is that much nearer, and account 4 (spent, never a candidate)
-    has burned ``rate`` points an hour, which keeps the fleet's rate what it was."""
-    h.clock.advance(t0 + hours * _H - h.clock.now)
-    return {
-        n: _xw(h, 100.0 if n == "4" else 10.0, pct + (rate * hours if n == "4" else 0.0),
-               left - hours * _H)
-        for n, (pct, left) in fleet.items()
-    }
 
 
 class TestAnExpiringWindowPullsTheSwitch:
@@ -18935,7 +18930,7 @@ class TestAnExpiringWindowPullsTheSwitch:
         assert _xw_tick(h, usage) is TickOutcome.SWITCHED
         assert h.active_number() == 3
         # Now on the sooner one (the primary) with the step due (traffic ran, the 7d
-        # reading unmoved) and 1 a warm, roomy partner: its turn is not due, no rotation.
+        # reading unmoved) and 1 a warm, roomy partner: no rotation.
         h.events.clear()
         h.clock.advance(1000.0)
         path = h.switcher.backup_dir / "autoswitch_state.json"
@@ -18953,7 +18948,7 @@ class TestAnExpiringWindowPullsTheSwitch:
         assert _xw_tick(h, usage) is TickOutcome.NO_ACTION
         assert h.active_number() == 3
         assert _xw_hold(h).reason == "below-threshold"
-        assert "#3: " in _xw_hold(h).detail and "warming #1 every 50 min" in _xw_hold(h).detail
+        assert "#3: " in _xw_hold(h).detail
 
     def test_another_strategy_keeps_the_threshold_wording(self, temp_home):
         h = _xw_harness(temp_home)
@@ -19055,8 +19050,8 @@ class TestAnExpiringWindowPullsTheSwitch:
 
 class TestThePrimaryIsSpentToItsWall:
     """The soonest-resetting usable account is the engine's default landing and
-    is spent to a 1-point band (leave at a 99% reading, `proactive`); one partner gets a
-    short warm turn inside the cache TTL. Partners keep the 97% line."""
+    is spent to a 1-point band (leave at a 99% reading, `proactive`). Every other
+    account keeps the 97% line."""
 
     @staticmethod
     def _fleet(h, **over) -> dict:
@@ -19071,7 +19066,6 @@ class TestThePrimaryIsSpentToItsWall:
 
     def test_the_candidate_resetting_first_is_landed_on_and_spent_to_99(self, temp_home):
         h = _xw_harness(temp_home)
-        _xw_stamp(h, **{"3": 120.0})  # the partner is warm: no turn is due
         assert _xw_tick(h, self._fleet(h)) is TickOutcome.SWITCHED
         assert (h.active_number(), _xw_switch(h).trigger) == (2, "expiring-window")
         assert h.engine._read_state()["leftTrigger"] == "alternation"
@@ -19084,8 +19078,8 @@ class TestThePrimaryIsSpentToItsWall:
         h.clock.advance(400.0)
         usage = self._fleet(h, **{"2": _xw(h, 10.0, 99.0, 4 * _H - 1600.0)})
         assert _xw_tick(h, usage) is TickOutcome.SWITCHED
-        # The landing is the new primary (3 resets before 1): one switch, `expiring-window`.
-        assert (h.active_number(), _xw_switch(h).trigger) == (3, "expiring-window")
+        # The landing is the new primary (3 resets before 1): one switch, at the wall.
+        assert (h.active_number(), _xw_switch(h).trigger) == (3, "proactive")
         assert h.engine._read_state()["leftTrigger"] == "proactive"
 
     def test_the_sooner_reset_is_the_primary(self, temp_home):
@@ -19105,29 +19099,23 @@ class TestThePrimaryIsSpentToItsWall:
             "4": _xw(h, 100.0, 1.0, 6 * _D),
         }
         assert _xw_tick(h, usage) is TickOutcome.SWITCHED
-        assert (h.active_number(), _xw_switch(h).trigger) == (2, "expiring-window")
+        assert (h.active_number(), _xw_switch(h).trigger) == (2, "proactive")
 
-    def test_the_hold_on_the_primary_says_its_room_its_share_and_the_partner_it_warms(
-        self, temp_home
-    ):
-        """Active 1 resets first, in 26 h, with 19 points to 99%: 190 points over 57.1 h
-        of mean elapsed time is 3.3 pts/h, so 19 points cover about 22% of the turns
-        until the reset. 2 is the partner kept warm, a turn every 50 minutes (the TTL
-        3600 s less the 600 s chunk), but only once the hand-off is within two TTLs: 19
-        points at 3.3 pts/h hand off in 5.7 h, so the turn opens 3.7 h from now, 17:29Z."""
+    def test_the_hold_on_the_primary_says_its_room_and_its_share(self, temp_home):
+        """Active 1 resets first, in 26 h, with 19 points to 99%: at a measured burn of
+        190 points over 57.1 h (3.3 pts/h) they cover about 22% of the turns until the
+        reset."""
         h = _xw_harness(temp_home)
-        _xw_stamp(h, **{"2": 120.0})
+        _xw_burn(h, 190 / 57.1)
         fleet = {
-            "1": (80.0, 26 * _H), "2": (20.0, 5 * _D), "3": (30.0, 5.5 * _D),
-            "4": (60.0, 6.9 * _D),
+            "1": _xw(h, 10.0, 80.0, 26 * _H), "2": _xw(h, 10.0, 20.0, 5 * _D),
+            "3": _xw(h, 10.0, 30.0, 5.5 * _D), "4": _xw_spent(h),
         }
-        assert _xw_tick(h, _xw_later(h, fleet, 190 / 57.1, h.clock.now, 0.0)) is (
-            TickOutcome.NO_ACTION
-        )
+        assert _xw_tick(h, fleet) is TickOutcome.NO_ACTION
         assert _xw_hold(h).reason == "below-threshold"
         assert _xw_hold(h).detail == (
             "active account is healthy (20% headroom, not about to wall); "
-            "#1: 19 pts to 99% by Tue 15:46Z, ~22% of turns; warming #2 every 50 min from 17:29Z"
+            "#1: 19 pts to 99% by Tue 15:46Z, ~22% of turns"
         )
 
     @pytest.mark.parametrize("how", ["weekly-cap", "disabled"])
@@ -19159,26 +19147,6 @@ class TestThePrimaryIsSpentToItsWall:
         assert _xw_tick(h, self._fleet(h, **{"2": _xw(h, 10.0, 96.0, 1 * _H)})) is (
             TickOutcome.SWITCHED
         )
-        assert (h.active_number(), _xw_switch(h).trigger) == (2, "expiring-window")
-
-    def test_the_partner_gets_a_warm_turn_before_its_ttl_and_the_primary_takes_it_back(
-        self, temp_home
-    ):
-        h = _xw_harness(temp_home)
-        h.make_live("acct2@example.invalid", 2)  # the primary is active (no account just left)
-        _xw_stamp(h, **{"3": 3100.0})  # left 3100 s ago: its cache lapses in 500 s
-        # 3's turn is due 50 minutes (ttl 3600 less the 600 s chunk) after it was left.
-        usage = self._fleet(h, **{"2": _xw(h, 10.0, 94.0, 4 * _H)})
-        assert _xw_tick(h, usage) is TickOutcome.SWITCHED
-        assert (h.active_number(), _xw_switch(h).trigger) == (3, "alternation")
-        h.events.clear()
-        h.clock.advance(301.0)  # past the cooldown, short of the chunk: the turn runs on
-        usage = self._fleet(h, **{"2": _xw(h, 10.0, 94.0, 4 * _H - 301.0)})
-        assert _xw_tick(h, usage) is TickOutcome.NO_ACTION
-        assert h.active_number() == 3
-        h.clock.advance(300.0)  # the chunk is served
-        usage = self._fleet(h, **{"2": _xw(h, 10.0, 94.0, 4 * _H - 601.0)})
-        assert _xw_tick(h, usage) is TickOutcome.SWITCHED
         assert (h.active_number(), _xw_switch(h).trigger) == (2, "expiring-window")
 
     def test_a_hand_switch_to_a_partner_returns_to_the_primary_at_once(self, temp_home):
@@ -19214,103 +19182,13 @@ class TestThePrimaryIsSpentToItsWall:
 
     @staticmethod
     def _primary_active(h, partners: dict) -> dict:
-        """1 is the primary (7d 40%, resets in 1 h, inside two TTLs: the hand-off horizon (`handoff_s`) holds a warm turn
-        that is further from the hand-off); ``partners``: number -> (7d %, reset)."""
+        """1 is the primary (7d 40%, resets in 1 h); ``partners``: number -> (7d %, reset)."""
         fleet = {"1": _xw(h, 10.0, 40.0, 1 * _H), "4": _xw(h, 100.0, 100.0, 6.9 * _D)}
         fleet.update({n: _xw(h, 10.0, pct, left) for n, (pct, left) in partners.items()})
         return fleet
 
-    def test_a_due_partner_that_cannot_be_landed_on_passes_its_turn_to_the_next(self, temp_home):
-        """2, warm and due, is the pair and always refused (a long `cswap run`): 3 lands. Later
-        3 is the pair, warm with the latest stamp, so its due turn comes before 2's, which
-        tops the rotation and is landable again but is not tried."""
-        h = _xw_harness(temp_home)
-        _xw_stamp(h, **{"2": 3100.0})
-        fleet = {"2": (19.0, 5.5 * _D), "3": (20.0, 5 * _D)}
-        with patch.object(
-            h.switcher, "live_session_pids_for",
-            side_effect=lambda num, email: [4242] if num == "2" else [],
-        ):
-            assert _xw_tick(h, self._primary_active(h, fleet)) is TickOutcome.SWITCHED
-        assert (h.active_number(), _xw_switch(h).trigger) == (3, "alternation")
-        h.clock.advance(700.0)  # the chunk is served: the primary takes it back
-        assert _xw_tick(h, self._primary_active(h, fleet)) is TickOutcome.SWITCHED
-        assert h.active_number() == 1
-        h.events.clear()
-        h.clock.advance(3000.0)  # 3 left 3000 s ago: due again, and warm; 2 is past its TTL
-        assert _xw_tick(h, self._primary_active(h, fleet)) is TickOutcome.SWITCHED
-        assert (h.active_number(), _xw_switch(h).trigger) == (3, "alternation")
-
-    @pytest.mark.parametrize(
-        "stamps", [{"2": 4000.0, "3": 4000.0}, {"3": 3100.0}], ids=["both-cold", "warm-and-due"]
-    )
-    def test_a_partner_that_keeps_failing_does_not_starve_the_other(self, temp_home, stamps):
-        """3 is the pair (it tops the rotation, or is the one warm) and a long `cswap run`
-        holds it every tick: 2, a fallback, takes the turn instead of never being warmed."""
-        h = _xw_harness(temp_home)
-        _xw_stamp(h, **stamps)
-        usage = self._primary_active(h, {"2": (20.0, 5 * _D), "3": (19.0, 5.5 * _D)})
-        with patch.object(
-            h.switcher, "live_session_pids_for",
-            side_effect=lambda num, email: [4242] if num == "3" else [],
-        ):
-            assert _xw_tick(h, usage) is TickOutcome.SWITCHED
-        assert (h.active_number(), _xw_switch(h).trigger) == (2, "alternation")
-
-    def test_every_partner_failing_holds_with_the_count(self, temp_home):
-        h = _xw_harness(temp_home)
-        usage = self._primary_active(h, {"2": (20.0, 5 * _D), "3": (19.0, 5.5 * _D)})
-        with patch.object(h.switcher, "live_session_pids_for", return_value=[4242]):
-            assert _xw_tick(h, usage) is TickOutcome.NO_ACTION
-        assert h.active_number() == 1
-        assert "2 warming account(s) could not be landed on; #1: " in _xw_hold(h).detail
-
-    def test_a_warm_partner_not_due_holds_the_primary_though_a_cold_one_tops_the_rotation(
-        self, temp_home
-    ):
-        """2 was warmed 100 s ago: it is the pair, and its turn is not due. 3 is cold and has
-        more room, so it tops the rotation, but a cold one is no pair while one is warm."""
-        h = _xw_harness(temp_home)
-        _xw_stamp(h, **{"2": 100.0})
-        usage = self._primary_active(h, {"2": (20.0, 5 * _D), "3": (19.0, 5.5 * _D)})
-        assert _xw_tick(h, usage) is TickOutcome.NO_ACTION
-        assert h.active_number() == 1
-        assert _xw_hold(h).detail.endswith("warming #2 every 50 min")
-
-    @pytest.mark.parametrize(
-        ("stamps", "pair"), [({"2": 3200.0, "3": 3100.0}, 3), ({"2": 3100.0, "3": 3200.0}, 2)]
-    )
-    def test_of_two_warm_partners_the_most_recently_warmed_is_the_pair(
-        self, temp_home, stamps, pair
-    ):
-        h = _xw_harness(temp_home)
-        _xw_stamp(h, **stamps)
-        usage = self._primary_active(h, {"2": (20.0, 5 * _D), "3": (19.0, 5.5 * _D)})
-        assert _xw_tick(h, usage) is TickOutcome.SWITCHED
-        assert (h.active_number(), _xw_switch(h).trigger) == (pair, "alternation")
-
-    def test_the_pair_not_due_holds_though_another_warm_partner_is(self, temp_home):
-        """3 was warmed 200 s ago, 2 3100 s ago (due, cache lapsing): 3 is the pair, so 2's
-        turn is not taken and the hold names 3."""
-        h = _xw_harness(temp_home)
-        _xw_stamp(h, **{"2": 3100.0, "3": 200.0})
-        usage = self._primary_active(h, {"2": (20.0, 5 * _D), "3": (19.0, 5.5 * _D)})
-        assert _xw_tick(h, usage) is TickOutcome.NO_ACTION
-        assert _xw_hold(h).detail.endswith("warming #3 every 50 min")
-
-    def test_a_warm_partner_short_of_room_is_not_the_one_the_hold_names(self, temp_home):
-        """2 resets within a day so it ranks first, but 5h 85 leaves it 15 points, under the
-        step's 23: the partner is 3 (the TUI's panel names the same one)."""
-        h = _xw_harness(temp_home)
-        _xw_stamp(h, **{"2": 100.0, "3": 100.0})
-        usage = self._primary_active(h, {"3": (25.0, 5 * _D)})
-        usage["2"] = _xw(h, 85.0, 20.0, 20 * _H)
-        assert _xw_tick(h, usage) is TickOutcome.NO_ACTION
-        assert _xw_hold(h).detail.endswith("warming #3 every 50 min")
-
     def test_a_partner_at_97_leaves_for_the_primary_at_98_and_it_holds_there(self, temp_home):
         h = _xw_harness(temp_home, switch_cost_pct=0.0)  # the knob has its own tests
-        _xw_stamp(h, **{"3": 120.0})  # the third account is warm: no turn is due on it later
         usage = {
             "1": _xw(h, 97.0, 10.0, 6 * _D),  # headroom 3: its line
             "2": _xw(h, 10.0, 98.0, 4 * _H),  # headroom 2: the primary, under the 3-point cut
@@ -19318,28 +19196,12 @@ class TestThePrimaryIsSpentToItsWall:
             "4": _xw(h, 100.0, 100.0, 6.9 * _D),
         }
         assert _xw_tick(h, usage) is TickOutcome.SWITCHED
-        assert (h.active_number(), _xw_switch(h).trigger) == (2, "expiring-window")
+        assert (h.active_number(), _xw_switch(h).trigger) == (2, "proactive")
         h.events.clear()
         h.clock.advance(400.0)
         later = {**usage, "2": _xw(h, 10.0, 98.0, 4 * _H - 400.0)}
         assert _xw_tick(h, later) is TickOutcome.NO_ACTION
         assert h.active_number() == 2
-
-    def test_one_partner_is_warmed_the_one_already_warm(self, temp_home):
-        """2 left 3000 s ago (its cache lapses in 600 s, its turn is due); 3 has a little more
-        room and no stamp (cold, so ranked first and due at once). A's turn comes again."""
-        h = _xw_harness(temp_home)
-        _xw_stamp(h, **{"2": 3000.0})
-        usage = self._primary_active(h, {"2": (20.0, 5 * _D), "3": (19.0, 5.5 * _D)})
-        assert _xw_tick(h, usage) is TickOutcome.SWITCHED
-        assert (h.active_number(), _xw_switch(h).trigger) == (2, "alternation")
-
-    def test_a_cold_partner_is_taken_when_none_is_warm(self, temp_home):
-        h = _xw_harness(temp_home)
-        _xw_stamp(h, **{"2": 4000.0})  # past the TTL: cold, like 3
-        usage = self._primary_active(h, {"2": (20.0, 5 * _D), "3": (19.0, 5.5 * _D)})
-        assert _xw_tick(h, usage) is TickOutcome.SWITCHED
-        assert (h.active_number(), _xw_switch(h).trigger) == (3, "alternation")
 
     @pytest.mark.parametrize(
         ("bars", "active", "bar"),
@@ -19348,7 +19210,6 @@ class TestThePrimaryIsSpentToItsWall:
     )
     def test_the_poll_line_quotes_the_bar_the_active_leaves_at(self, temp_home, bars, active, bar):
         h = _xw_harness(temp_home)
-        _xw_stamp(h, **{"2": 120.0, "3": 120.0})
         data = h.switcher._get_sequence_data()
         for n, own in bars.items():
             data["accounts"][n]["threshold"] = own
@@ -19360,14 +19221,245 @@ class TestThePrimaryIsSpentToItsWall:
         poll = next(e for e in h.events if isinstance(e, PollEvent))
         assert poll.switch_bar == bar
 
-    def test_a_ttl_under_the_chunk_does_not_make_the_partner_always_due(self, temp_home):
-        h = _xw_harness(temp_home, cache_ttl_seconds=600.0, alternation_chunk_seconds=600.0)
-        _xw_stamp(h, **{"2": 100.0, "3": 100.0})
-        usage = self._primary_active(h, {"2": (20.0, 5 * _D), "3": (25.0, 5.5 * _D)})
-        usage["1"] = _xw(h, 10.0, 40.0, 0.3 * _H)  # inside two 600 s TTLs of its reset
-        assert _xw_tick(h, usage) is TickOutcome.NO_ACTION
+def _xw_spent(h) -> dict:
+    return _xw(h, 100.0, 100.0, 6.9 * _D)
+
+
+class TestASoonerResetTakesOverOnlyWhenWaitingCouldLapse:
+    """1 is active and resets in 6 days. An account that resets sooner is the primary
+    only when the fleet's measured burn, halved, could not spend what must go by its
+    reset: the active's room plus that of every sooner account up to it."""
+
+    @staticmethod
+    def _fleet(h, sooner_left: float) -> dict:
+        """1 has 67 points to 99% and 2 has 39: at 2 pts/h, 106 points lapse nothing
+        while 2 resets 106 h out or later."""
+        return {
+            "1": _xw(h, 10.0, 32.0, 6 * _D),
+            "2": _xw(h, 10.0, 60.0, sooner_left),
+            "3": _xw(h, 10.0, 10.0, 6.5 * _D),
+            "4": _xw_spent(h),
+        }
+
+    def test_room_that_cannot_lapse_is_not_taken(self, temp_home):
+        h = _xw_harness(temp_home)
+        _xw_burn(h, 2.0)
+        assert _xw_tick(h, self._fleet(h, 5 * _D)) is TickOutcome.NO_ACTION
         assert h.active_number() == 1
-        assert _xw_hold(h).detail.endswith("warming #2 every 10 min")
+        assert _xw_hold(h).reason == "below-threshold"
+        poll = next(e for e in h.events if isinstance(e, PollEvent))
+        assert poll.switch_bar == 99.0
+
+    def test_it_is_taken_once_it_could_lapse(self, temp_home):
+        h = _xw_harness(temp_home)
+        _xw_burn(h, 2.0)
+        assert _xw_tick(h, self._fleet(h, 5 * _D)) is TickOutcome.NO_ACTION
+        h.clock.advance(20 * _H)  # 2 now resets in 100 h
+        _xw_burn(h, 2.0)
+        assert _xw_tick(h, self._fleet(h, 5 * _D - 20 * _H)) is TickOutcome.SWITCHED
+        assert (h.active_number(), _xw_switch(h).trigger) == (2, "expiring-window")
+
+    @pytest.mark.parametrize(
+        ("sooner", "active"),
+        [({"2"}, 1), ({"3"}, 1), ({"2", "3"}, 2)],
+        ids=["the-first-alone", "the-second-alone", "only-together"],
+    )
+    def test_the_room_of_the_sooner_accounts_adds_up(self, temp_home, sooner, active):
+        """20 points on 1 and 19 on each of 2 (40 h: half the burn is 40) and 3 (50 h: 50)."""
+        h = _xw_harness(temp_home)
+        _xw_burn(h, 2.0)
+        usage = {
+            "1": _xw(h, 10.0, 79.0, 6 * _D),
+            "2": _xw(h, 10.0, 80.0, 40 * _H) if "2" in sooner else _xw_spent(h),
+            "3": _xw(h, 10.0, 80.0, 50 * _H) if "3" in sooner else _xw_spent(h),
+            "4": _xw_spent(h),
+        }
+        _xw_tick(h, usage)
+        assert h.active_number() == active
+
+    def test_with_no_measured_burn_the_sooner_reset_takes_over_at_once(self, temp_home):
+        h = _xw_harness(temp_home)
+        assert _xw_tick(h, self._fleet(h, 5 * _D)) is TickOutcome.SWITCHED
+        assert (h.active_number(), _xw_switch(h).trigger) == (2, "expiring-window")
+
+    @pytest.mark.parametrize(
+        ("limit", "held_at", "leaves_at", "trigger"),
+        [
+            ({}, 98.0, 99.0, "proactive"),
+            ({"threshold": 95.0}, 94.0, 95.0, "proactive"),
+            ({"weeklyCap": 90.0}, 89.0, 90.0, "weekly-capped"),
+        ],
+        ids=["the-wall", "own-threshold", "weekly-cap"],
+    )
+    def test_an_active_held_by_the_rule_is_spent_to_its_own_wall(
+        self, temp_home, limit, held_at, leaves_at, trigger
+    ):
+        h = _xw_harness(temp_home)
+        data = h.switcher._get_sequence_data()
+        data["accounts"]["1"].update(limit)
+        h.switcher._write_json(h.switcher.sequence_file, data)
+
+        def fleet(seven: float) -> dict:
+            return {
+                "1": _xw(h, 10.0, seven, 6 * _D), "2": _xw(h, 10.0, 80.0, 40 * _H),
+                "3": _xw_spent(h), "4": _xw_spent(h),
+            }
+
+        _xw_burn(h, 2.0)
+        assert _xw_tick(h, fleet(held_at)) is TickOutcome.NO_ACTION
+        assert h.active_number() == 1
+        h.clock.advance(400.0)
+        _xw_burn(h, 2.0)
+        assert _xw_tick(h, fleet(leaves_at)) is TickOutcome.SWITCHED
+        assert (h.active_number(), _xw_switch(h).trigger) == (2, trigger)
+
+    @pytest.mark.parametrize(("cap", "active"), [(None, 2), (80, 1)])
+    def test_a_sooner_accounts_weekly_cap_is_its_room(self, temp_home, cap, active):
+        """2 has 39 points to 99% and 20 under a cap of 80; with 1's 20 only the first
+        is more than the 40 that half the burn spends in 40 h."""
+        h = _xw_harness(temp_home)
+        if cap:
+            h.switcher.set_account_weekly_cap("2", cap)
+        _xw_burn(h, 2.0)
+        _xw_tick(h, {
+            "1": _xw(h, 10.0, 79.0, 6 * _D), "2": _xw(h, 10.0, 60.0, 40 * _H),
+            "3": _xw_spent(h), "4": _xw_spent(h),
+        })
+        assert h.active_number() == active
+
+    def test_a_wall_switch_to_the_primary_keeps_its_own_trigger(self, temp_home):
+        """cswap-pin moves every warm session on `expiring-window`, which is the
+        healthy takeover only."""
+        h = _xw_harness(temp_home)
+        usage = self._fleet(h, 5 * _D) | {"1": _xw(h, 10.0, 99.0, 6 * _D)}
+        assert _xw_tick(h, usage) is TickOutcome.SWITCHED
+        assert (h.active_number(), _xw_switch(h).trigger) == (2, "proactive")
+        assert last_engine_switch(h.switcher.backup_dir) == ("2", "proactive")
+
+    @pytest.mark.parametrize("chunk_pct", [20.0, 0.0], ids=["step", "time-only"])
+    @pytest.mark.parametrize("warm", [True, False], ids=["warm", "cold"])
+    @pytest.mark.parametrize("left", [1 * _H, 5 * _D], ids=["near", "far"])
+    def test_nothing_rotates_while_the_active_is_the_primary(
+        self, temp_home, chunk_pct, warm, left
+    ):
+        h = _xw_harness(temp_home, alternation_chunk_pct=chunk_pct)
+        _xw_stamp(h, **({"2": 100.0, "3": 3100.0} if warm else {}))
+        for tick in range(10):
+            usage = {
+                "1": _xw(h, 10.0, 40.0 + 3 * tick, left),
+                "2": _xw(h, 10.0, 20.0, 5.5 * _D), "3": _xw(h, 10.0, 19.0, 6 * _D),
+                "4": _xw_spent(h),
+            }
+            assert _xw_tick(h, usage) is TickOutcome.NO_ACTION, tick
+            assert _xw_hold(h).reason == "below-threshold"
+            assert "#1: " in _xw_hold(h).detail and "warming" not in _xw_hold(h).detail
+            h.clock.advance(700.0)
+        assert h.active_number() == 1
+
+
+class TestTheBurnIsMeasured:
+    """The fleet's burn, from the rises of the 7d readings of the last 3 h."""
+
+    T0 = 1_000_000.0
+
+    def _record(self, *readings, saved=None, plans=None, gap=60.0, t0=None) -> dict:
+        """The record after one tick per reading (account -> 7d %), ``gap`` s apart."""
+        from claude_swap.autoswitch import _burn_record
+
+        for i, levels in enumerate(readings):
+            saved = _burn_record(saved, levels, plans or {}, (t0 or self.T0) + i * gap)
+        return saved
+
+    @staticmethod
+    def _points(record: dict) -> float:
+        return sum(points for _, points in record["rises"])
+
+    def test_an_account_seen_first_counts_nothing_and_a_rise_counts(self):
+        assert self._points(self._record({"1": 40.0})) == 0.0
+        assert self._points(self._record({"1": 40.0}, {"1": 43.0, "2": 70.0})) == 3.0
+
+    def test_a_roll_adds_nothing_and_the_level_follows(self):
+        record = self._record({"1": 90.0}, {"1": 3.0})
+        assert (self._points(record), record["levels"]) == (0.0, {"1": 3.0})
+        assert self._points(self._record({"1": 5.0}, saved=record, t0=self.T0 + 120)) == 2.0
+
+    def test_a_reading_that_flips_by_a_point_counts_once(self):
+        flips = [{"1": 41.0}, {"1": 40.0}] * 20
+        assert self._points(self._record({"1": 40.0}, *flips)) == 1.0
+
+    def test_a_missing_reading_keeps_the_level(self):
+        assert self._points(self._record({"1": 10.0}, {}, {"1": 12.0})) == 2.0
+
+    def test_a_max_5x_point_counts_a_quarter(self):
+        record = self._record({"1": 10.0}, {"1": 14.0}, plans={"1": "Max 5x"})
+        assert self._points(record) == 1.0
+
+    def test_a_rise_older_than_three_hours_goes(self):
+        record = self._record({"1": 10.0}, {"1": 14.0})
+        for hours in (2.0, 3.5):
+            record = self._record({"1": 14.0}, saved=record, t0=self.T0 + hours * _H)
+        assert record["rises"] == []
+
+    def test_a_record_over_three_hours_old_starts_afresh(self):
+        record = self._record({"1": 10.0}, {"1": 14.0})
+        later = self.T0 + 60 + 3 * _H + 1
+        record = self._record({"1": 30.0}, saved=record, t0=later)
+        assert (record["since"], record["rises"]) == (later, [])
+
+    @pytest.mark.parametrize("broken", [
+        None, [], {}, {"since": "x"}, {"levels": {"1": "a"}}, {"levels": []},
+        {"rises": [[1.0]]}, {"rises": {}}, {"at": None},
+    ])
+    def test_a_malformed_record_starts_afresh_and_has_no_rate(self, broken):
+        from claude_swap.autoswitch import _burn_rate
+
+        if isinstance(broken, dict) and broken:
+            broken = {**self._record({"1": 10.0}), **broken}
+        assert _burn_rate(broken, self.T0) == 0.0
+        record = self._record({"1": 30.0}, saved=broken)
+        assert (record["since"], record["rises"]) == (self.T0, [])
+
+    @pytest.mark.parametrize(
+        ("age", "span"), [(60.0, 600.0), (1 * _H, 1 * _H), (5 * _H, 3 * _H)],
+        ids=["at-least-600s", "since-the-start", "at-most-3h"],
+    )
+    def test_the_rate_is_the_rises_over_the_time_covered(self, age, span):
+        from claude_swap.autoswitch import _burn_rate
+
+        now = self.T0 + age
+        record = {"since": self.T0, "at": now, "levels": {}, "rises": [[now, 6.0]]}
+        assert _burn_rate(record, now) == pytest.approx(6.0 / span)
+
+    def test_the_record_outlives_the_engine(self, temp_home):
+        """Two ticks, each on a new engine, measure 2 pts/h; a third one holds by it."""
+        from claude_swap.autoswitch import _burn_rate
+
+        h = _xw_harness(temp_home)
+
+        def fleet(seven: float, two_left: float) -> dict:
+            return {
+                "1": _xw(h, 10.0, seven, 6 * _D), "2": _xw(h, 10.0, 60.0, two_left),
+                "3": _xw_spent(h), "4": _xw_spent(h),
+            }
+
+        _xw_tick(h, fleet(30.0, 6.5 * _D))
+        h.clock.advance(_H)
+        _xw_tick(h, fleet(32.0, 6.5 * _D))
+        assert _burn_rate(h.state()["burn"], h.clock.now) == pytest.approx(2.0 / _H)
+        # 65 points on 1 and 39 on 2: under the 120 that half the burn spends in 5 days.
+        assert _xw_tick(h, fleet(32.0, 5 * _D)) is TickOutcome.NO_ACTION
+        assert h.active_number() == 1
+
+    def test_a_dry_run_measures_without_writing(self, temp_home):
+        from claude_swap.autoswitch import _burn_rate
+
+        h = _xw_harness(temp_home)
+        h.engine = h._make_engine(dry_run=True)
+        for seven in (30.0, 32.0):
+            h.tick_with_usage({"1": _xw(h, 10.0, seven, 6 * _D), "2": _xw_spent(h)})
+            h.clock.advance(_H)
+        assert "burn" not in h.state()
+        assert _burn_rate(h.engine._burn, h.clock.now - _H) == pytest.approx(2.0 / _H)
 
 
 def _xw_unit(now: float, **accounts: tuple[float, float]) -> dict:
@@ -19383,8 +19475,8 @@ def _xw_room(usage: dict, headroom: dict, caps: dict | None = None, plans: dict 
     from claude_swap.autoswitch import _expiring_walk
 
     rows = _expiring_walk(
-        ["1", "2"], usage, headroom, {}, caps or {}, plans or {}, lambda n: 0.0, 1_000_000.0
-    )[1]
+        ["1", "2"], usage, headroom, {}, caps or {}, plans or {}, lambda n: 0.0, 1_000_000.0, 0.0
+    )
     return next(room for n, room, _ in rows if n == "2")
 
 
@@ -19432,27 +19524,11 @@ def test_it_names_nothing_without_a_readable_reset_and_needs_no_burn_rate():
     assert order(_xw_unit(now, **{"1": (0.0, 6 * _D), "2": (0.0, 2 * _H)})) == ["2"]  # nothing spent
 
 
-@pytest.mark.parametrize("chunk_pct", [20.0, 0.0], ids=["step", "time-only"])
-def test_the_warm_turn_drops_a_warm_partner_short_of_room_on_either_admission(chunk_pct):
-    """The tick and the panel share `primary_warm_turn`: 2 (15 points) clears neither the
-    step's 23 nor the landing floor, so the partner is 3, and it is warm and not due."""
-    from claude_swap.autoswitch import primary_warm_turn
-
-    now = 1_000_000.0
-    got = primary_warm_turn(
-        ["2", "3"], floor_headroom={"2": 15.0, "3": 80.0},
-        usage={n: {"five_hour": {"pct": 10.0}} for n in "23"}, entries={}, current="1",
-        models=(), settings=AutoSwitchSettings(strategy="dynamic", alternation_chunk_pct=chunk_pct),
-        last_active_at={"2": now - 100, "3": now - 100}, now=now,
-    )
-    assert got == ("3", [])
-
-
-def _xw_note(usage: dict, headroom: dict, now: float, warming: str | None = None) -> str:
+def _xw_note(usage: dict, headroom: dict, now: float, burn: float = 0.0) -> str:
     from claude_swap.autoswitch import _expiring_walk, _plan_note
 
-    rate, rows = _expiring_walk(["1", "2"], usage, headroom, {}, {}, {}, lambda n: 0.0, now)
-    return _plan_note(rate, rows, now, {}, warming, AutoSwitchSettings(strategy="dynamic"))
+    rows = _expiring_walk(["1", "2"], usage, headroom, {}, {}, {}, lambda n: 0.0, now, burn)
+    return _plan_note(burn, rows, now, {})
 
 
 def test_the_plan_says_when_no_account_has_room_to_spend():
@@ -19465,11 +19541,11 @@ def test_the_plan_says_when_no_account_has_room_to_spend():
 
 def test_a_reset_a_day_or_more_out_names_its_weekday():
     now = 1_000_000.0  # Mon 1970-01-12 13:46:40Z
-    # 62 points over 36 h mean elapsed is 1.7 pts/h: 2's 69 points to 99% cover a third
-    # of the 120 h to its reset, and hand off in 40 h: the warm turn opens 38 h from now.
+    # At 1.72 pts/h (62 points over 36 h) 2's 69 points to 99% cover a third of the
+    # 120 h to its reset.
     usage = _xw_unit(now, **{"1": (32.0, 6 * _D), "2": (30.0, 5 * _D)})
-    assert _xw_note(usage, {"1": 0.0, "2": 70.0}, now, "1") == (
-        "#2: 69 pts to 99% by Sat 13:46Z, ~33% of turns; warming #1 every 50 min from Wed 03:50Z"
+    assert _xw_note(usage, {"1": 0.0, "2": 70.0}, now, 62 / (36 * _H)) == (
+        "#2: 69 pts to 99% by Sat 13:46Z, ~33% of turns"
     )
 
 
@@ -19510,8 +19586,8 @@ def _sc_walk(usage: dict, headroom: dict, plans: dict | None = None, **settings)
     entries = {n: SimpleNamespace(plan=p) for n, p in (plans or {}).items()}
     return dynamic_expiring_walk(
         "1", ["2", "3"], usage, headroom, {}, {}, entries, {},
-        AutoSwitchSettings(strategy="dynamic", **settings), 1_000_000.0,
-    )[1]
+        AutoSwitchSettings(strategy="dynamic", **settings), 1_000_000.0, 0.0,
+    )
 
 
 class TestTheSwitchCostIsPricedInTheWalk:
@@ -19561,66 +19637,6 @@ class TestTheSwitchCostIsPricedInTheWalk:
             "3": _xw(h, 100.0, 100.0, 6.5 * _D), "4": _xw(h, 100.0, 100.0, 6.9 * _D),
         }
         assert (_xw_tick(h, usage), h.active_number()) == (outcome, active)
-
-
-@pytest.mark.parametrize(
-    ("handoff_s", "due"), [(None, True), (600.0, True), (7200.0, True), (7201.0, False)]
-)
-def test_a_warm_turn_is_not_due_when_the_primary_hands_off_beyond_two_ttls(handoff_s, due):
-    from claude_swap.autoswitch import primary_warm_turn
-
-    now = 1_000_000.0
-    got = primary_warm_turn(
-        ["2", "3"], floor_headroom={"2": 80.0, "3": 80.0},
-        usage={n: {"five_hour": {"pct": 10.0}} for n in "23"}, entries={}, current="1",
-        models=(), settings=AutoSwitchSettings(strategy="dynamic"),
-        last_active_at={"2": now - 3100.0}, now=now, handoff_s=handoff_s,
-    )
-    assert got == ("2", ["2", "3"] if due else [])
-
-
-@pytest.mark.parametrize(
-    ("walk", "current", "expect"),
-    [
-        ((0.01, [("1", 10.0, 5000.0)]), "1", 1000.0),  # its room runs out first
-        ((0.01, [("1", 100.0, 5000.0)]), "1", 4000.0),  # its reset comes first
-        ((0.0, [("1", 100.0, 5000.0)]), "1", 4000.0),  # no measurable rate: the reset
-        ((0.01, [("2", 10.0, 5000.0)]), "1", None),  # the active is not the primary
-        ((0.0, []), "1", None),
-    ],
-)
-def test_the_handoff_is_the_sooner_of_the_primarys_reset_and_its_room_at_the_fleet_rate(
-    walk, current, expect
-):
-    from claude_swap.autoswitch import _handoff_s
-
-    assert _handoff_s(walk, current, 1000.0) == expect
-
-
-def test_the_tick_takes_the_cold_first_turn_once_the_primary_is_within_two_ttls_of_handing_off(
-    temp_home,
-):
-    """From the stamp the engine itself wrote leaving 2 for the primary: while the primary
-    resets 3 h away (past two TTLs, 7200 s) the due turn is held; at 6800 s it is taken."""
-    h = _xw_harness(temp_home)
-    h.make_live("acct2@example.invalid", 2)
-
-    def fleet(left: float) -> dict:
-        return {
-            "1": _xw(h, 10.0, 10.0, left), "2": _xw(h, 10.0, 20.0, 5 * _D),
-            "3": _xw(h, 10.0, 25.0, 5.5 * _D), "4": _xw(h, 100.0, 100.0, 6.9 * _D),
-        }
-
-    assert _xw_tick(h, fleet(3 * _H + 3100.0)) is TickOutcome.SWITCHED
-    assert (h.active_number(), _xw_switch(h).trigger) == (1, "expiring-window")
-    assert "2" in h.engine._read_state()["lastActiveAt"]  # written by the engine, not seeded
-    h.events.clear()
-    h.clock.advance(3100.0)  # 2's cache lapses in 500 s: its turn is due
-    assert _xw_tick(h, fleet(3 * _H)) is TickOutcome.NO_ACTION
-    assert h.active_number() == 1
-    h.clock.advance(4000.0)
-    assert _xw_tick(h, fleet(3 * _H - 4000.0)) is TickOutcome.SWITCHED
-    assert (h.active_number(), _xw_switch(h).trigger) == (2, "alternation")
 
 
 def _dco(

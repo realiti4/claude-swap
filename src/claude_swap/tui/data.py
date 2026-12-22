@@ -29,6 +29,7 @@ from claude_swap.autoswitch import (
     _about_to_wall,
     _active_reading_blind,
     _binding_at,
+    _burn_rate,
     _classify_dynamic_trigger,
     _departure_wall,
     _dynamic_active_headroom,
@@ -433,12 +434,12 @@ def rank_switch_candidates(
     walk = (
         dynamic_expiring_walk(
             active_number, healthy_peers, usage, model_headroom, bars, policies,
-            entries, last, settings, now,
+            entries, last, settings, now, _burn_rate(state.get("burn"), now),
         )
         if settings.strategy == "dynamic"
-        else (0.0, [])
+        else []
     )
-    expiring = [n for n, _, _ in walk[1]]
+    expiring = [n for n, _, _ in walk]
     active_disabled = next(
         (acc.disabled for acc in snap.accounts if acc.number == active_number), False
     )

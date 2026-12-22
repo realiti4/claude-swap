@@ -169,11 +169,19 @@ HORIZON_HEADROOM_RATIO = 2.0
 # this much.
 SPENT_HEADROOM_PCT = 3.0
 
-# The wall of the primary, the soonest-resetting usable account: it is spent
-# to a 1-point band and left at a 99% reading. Not 100: a departure at the limit is a
-# live 429 the pin relays as a 401, which kills subagents. Every other account keeps
+# The wall of the primary (`_expiring_walk`): it is spent to a 1-point band and
+# left at a 99% reading. Not 100: a departure at the limit is a live 429 the pin
+# relays as a 401, which kills subagents. Every other account keeps
 # SPENT_HEADROOM_PCT, and an account's own threshold replaces either.
 PRIMARY_WALL_PCT = 1.0
+
+# Waiting on the active is safe only while what must be spent by a sooner reset fits
+# in this share of the fleet's burn until then, so demand that halves lapses nothing.
+LAPSE_MARGIN = 0.5
+
+# The burn is read from the 7d rises of this long, over at least BURN_MIN_SPAN_S.
+BURN_WINDOW_S = 3 * 3600.0
+BURN_MIN_SPAN_S = 600.0
 
 # The engine's own wake floor while the active is within two margins of that
 # bar. With `intervalSeconds` at 360, the engine can
@@ -493,6 +501,11 @@ WEEKLY_OVER_FIVE_HOUR = 4.4
 _PLAN_COST_SCALE = {"Max 5x": 4.0}
 
 
+def _plan_weight(plan: str | None) -> float:
+    """One of this account's 7d points in Ultra points."""
+    return 1.0 / _PLAN_COST_SCALE.get(plan, 1.0)
+
+
 def _has_no_five_hour(usage: dict | str | None) -> bool:
     """Whether a readable usage reports windows and none is a 5h one (the
     window was removed: ``five_hour`` null or absent). An idle ``{0, null}`` 5h
@@ -530,9 +543,6 @@ def _perish_then_room_key(usage: dict | str | None, headroom: float, now: float)
     return (1, 0.0, -headroom)
 
 
-_SEVEN_DAYS_S = 7 * 24 * 3600.0
-
-
 def expiring_order(
     accounts: Sequence[str],
     usage: Mapping[str, dict | str | None],
@@ -546,13 +556,13 @@ def expiring_order(
     """The primary, as a list of at most one account: the soonest-resetting
     account whose 7d room is worth spending first, spent to ``PRIMARY_WALL_PCT``.
     ``accounts[0]`` is the active, the rest the admissible OAuth candidates. This runs the
-    walk at no switch cost (``switch_cost`` 0): the engine's own primary is the walk
-    ``dynamic_expiring_walk`` runs at ``settings.switch_cost_pct``. See ``_expiring_walk``."""
-    _, rows = _expiring_walk(accounts, usage, headroom, bars, caps, plans, landing_cost, now)
+    walk at no switch cost (``switch_cost`` 0) and no burn: the engine's own primary is
+    the walk ``dynamic_expiring_walk`` runs. See ``_expiring_walk``."""
+    rows = _expiring_walk(accounts, usage, headroom, bars, caps, plans, landing_cost, now, 0.0)
     return [n for n, _, _ in rows]
 
 
-_WalkRows = list[tuple[str, float, float]]  # (account, room, reset): the primary, or none
+_WalkRows = list[tuple[str, float, float]]  # (account, room, reset) rows
 
 
 def _expiring_walk(
@@ -564,36 +574,32 @@ def _expiring_walk(
     plans: Mapping[str, str | None],
     landing_cost: Callable[[str], float],
     now: float,
+    burn: float,
     switch_cost: float = 0.0,
-) -> tuple[float, _WalkRows]:
-    """The fleet's burn rate (7d points per second, 0.0 when none is measurable; it
-    only words the plan) and the primary's ``(account, room, reset)`` row, ``room`` its
-    Ultra points to its wall, or no row when no account qualifies.
+) -> _WalkRows:
+    """The primary's ``(account, room, reset)`` row, ``room`` its Ultra points to its
+    wall, or no row when no account qualifies.
 
-    The primary is the first account in 7d reset order that is readable with room
-    under its wall (its own bar, else ``PRIMARY_WALL_PCT``) and the weekly cap, and
-    that serves (``headroom`` over that wall on every window). A reset's distance is no
-    test, and neither is what a cold landing costs against the room: only a cold
-    landing the 5h window cannot absorb waits for its roll, since it would wall that
-    window on arrival. A switch is not free either: an account other than the
-    active (``accounts[0]``) is the primary only when its room exceeds ``switch_cost``
-    (Ultra points), and when none does the first with room is.
+    An account qualifies when it is readable with room under its wall (its own bar,
+    else ``PRIMARY_WALL_PCT``) and the weekly cap, and serves (``headroom`` over that
+    wall on every window). What a cold landing costs against the room is no test: only
+    a cold landing the 5h window cannot absorb waits for its roll, since it would wall
+    that window on arrival. The first candidate is the first in 7d reset order that is
+    the active (``accounts[0]``) or whose room exceeds ``switch_cost`` (Ultra points),
+    else the first with room.
+
+    It takes over from a qualifying active only when waiting could lapse quota: the
+    active's room plus that of the accounts resetting before it, added in reset order,
+    exceeds ``LAPSE_MARGIN`` of what ``burn`` (Ultra points a second) spends by one of
+    those resets. Otherwise the active is the primary. ``burn`` 0 lets it take over.
     """
-    def weight(n: str) -> float:
-        return 1.0 / _PLAN_COST_SCALE.get(plans.get(n), 1.0)
-
     seen: dict[str, tuple[float, float]] = {}
     for n, value in usage.items():
         pct = _window_pcts(value if isinstance(value, dict) else None, ()).get("7d")
         reset = _seven_day_reset_ts(value, now)
         if pct is not None and reset is not None:
             seen[n] = (pct, reset)
-    if not seen:
-        return 0.0, []
-    elapsed = sum(max(_SEVEN_DAYS_S - (r - now), 0.0) for _, r in seen.values()) / len(seen)
-    spent = sum(pct * weight(n) for n, (pct, _) in seen.items())
-    rate = spent / elapsed if spent > 0 and elapsed > 0 else 0.0
-    fallback: tuple[str, float, float] | None = None
+    rows: _WalkRows = []
     for n in sorted((n for n in accounts if n in seen), key=lambda n: seen[n][1]):
         pct, reset = seen[n]
         wall = _wall_headroom(bars.get(n), PRIMARY_WALL_PCT)
@@ -611,21 +617,77 @@ def _expiring_walk(
             or (five is not None and 100.0 - five - landing_cost(n) <= wall)
         ):
             continue
-        row = (n, room * weight(n), reset)
-        if n in accounts[:1] or row[1] > switch_cost:
-            return rate, [row]
-        fallback = fallback or row
-    return rate, [fallback] if fallback else []
+        rows.append((n, room * _plan_weight(plans.get(n)), reset))
+    if not rows:
+        return []
+    first = next((r for r in rows if r[0] == accounts[0] or r[1] > switch_cost), rows[0])
+    active = next((r for r in rows if r[0] == accounts[0]), None)
+    if active is None or first is active:
+        return [first]
+    must_spend = active[1]
+    for _, room, reset in rows[: rows.index(active)]:
+        must_spend += room
+        if must_spend > LAPSE_MARGIN * burn * (reset - now):
+            return [first]
+    return [active]
 
 
-def _handoff_s(walk: tuple[float, _WalkRows], current: str, now: float) -> float | None:
-    """Seconds until ``current``, when it is the primary, hands off: its 7d reset, or its
-    room spent at the fleet's rate, whichever is first. None when it is not (unknown)."""
-    rate, rows = walk
-    if not rows or rows[0][0] != current:
-        return None
-    _, room, reset = rows[0]
-    return min(reset - now, room / rate if rate > 0 else math.inf)
+def _is_number(value: object) -> bool:
+    """A JSON number: ``bool`` is an ``int`` in Python and none here."""
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _burn_record_is_live(record: object, now: float) -> bool:
+    """Whether a saved burn record can be read on: well formed, and ticked within
+    ``BURN_WINDOW_S``."""
+    return (
+        isinstance(record, dict)
+        and _is_number(record.get("since"))
+        and _is_number(record.get("at"))
+        and abs(now - record["at"]) <= BURN_WINDOW_S
+        and isinstance(record.get("levels"), dict)
+        and all(map(_is_number, record["levels"].values()))
+        and isinstance(record.get("rises"), list)
+        and all(
+            isinstance(r, list) and len(r) == 2 and all(map(_is_number, r))
+            for r in record["rises"]
+        )
+    )
+
+
+def _burn_record(
+    saved: object, levels: Mapping[str, float], plans: Mapping[str, str | None], now: float
+) -> dict:
+    """The burn record after this tick's 7d readings (whole percents, per account):
+    ``since`` when it started, ``at`` this tick, each account's ``levels``, and the
+    ``rises`` ``[time, Ultra points]`` of the last ``BURN_WINDOW_S``.
+
+    An account seen first counts nothing and one with no reading keeps its level. A
+    fall of over a point is a window roll: the level follows. A fall of a point is the
+    reading's jitter: the level stays, so a reading that flips adds nothing. A saved
+    record that is malformed or not ticked within the window starts afresh.
+    """
+    if _burn_record_is_live(saved, now):
+        since, kept, rises = saved["since"], dict(saved["levels"]), saved["rises"]
+    else:
+        since, kept, rises = now, {}, []
+    rises = [r for r in rises if now - r[0] <= BURN_WINDOW_S]
+    for n, level in levels.items():
+        last = kept.get(n)
+        if last is not None and level > last:
+            rises.append([now, (level - last) * _plan_weight(plans.get(n))])
+        if last is None or level > last or level < last - 1:
+            kept[n] = level
+    return {"since": since, "at": now, "levels": kept, "rises": rises}
+
+
+def _burn_rate(record: object, now: float) -> float:
+    """Ultra 7d points a second the fleet burns by ``_burn_record``'s record: its rises
+    over the time it covers. 0.0 with no record to read."""
+    if not _burn_record_is_live(record, now):
+        return 0.0
+    spent = sum(points for at, points in record["rises"] if now - at <= BURN_WINDOW_S)
+    return spent / min(BURN_WINDOW_S, max(BURN_MIN_SPAN_S, now - record["since"]))
 
 
 def _hhmm_z(ts: float, now: float) -> str:
@@ -635,15 +697,10 @@ def _hhmm_z(ts: float, now: float) -> str:
     )
 
 
-def _plan_note(
-    rate: float, rows: _WalkRows, now: float, bars: Mapping[str, float],
-    warming: str | None, settings: AutoSwitchSettings,
-) -> str:
+def _plan_note(burn: float, rows: _WalkRows, now: float, bars: Mapping[str, float]) -> str:
     """What `dynamic` plans, for the holds: the primary's room to its wall and the
-    reset it is spent before, the share of the fleet's turns that room covers at the
-    measured rate, and the partner kept warm (a turn every ``cache_ttl_seconds`` less
-    one ``alternation_chunk_seconds``), from when the primary's hand-off comes within two
-    TTLs when it is further off (`primary_warm_turn` holds the turn until then)."""
+    reset it is spent before, and the share of the fleet's turns that room covers at
+    the measured burn."""
     if not rows:
         return "nothing expiring; no account has 7d room it can spend now"
     n, room, reset = rows[0]
@@ -651,13 +708,8 @@ def _plan_note(
         f"#{n}: {room:.0f} pts to {100.0 - _wall_headroom(bars.get(n), PRIMARY_WALL_PCT):g}% "
         f"by {_hhmm_z(reset, now)}"
     )
-    if rate:
-        note += f", ~{min(room / (rate * (reset - now)), 1.0) * 100:.0f}% of turns"
-    if warming:
-        note += f"; warming #{warming} every {_warming_interval(settings) / 60:g} min"
-        opens = now + _handoff_s((rate, rows), n, now) - 2 * settings.cache_ttl_seconds
-        if opens > now:
-            note += f" from {_hhmm_z(opens, now)}"
+    if burn:
+        note += f", ~{min(room / (burn * (reset - now)), 1.0) * 100:.0f}% of turns"
     return note
 
 
@@ -681,15 +733,11 @@ def _stay_progress(
     per dip, not per stay; upgrade if the step is ever set under about 5.
     """
     level = max(levels.values())
-
-    def num(v: object) -> bool:
-        return isinstance(v, (int, float)) and not isinstance(v, bool)
-
     valid = (
         isinstance(saved, dict)
         and saved.get("account") == account
         and saved.get("since") == since
-        and all(num(saved.get(k)) for k in ("anchor", "rise"))
+        and all(_is_number(saved.get(k)) for k in ("anchor", "rise"))
     )
     if not valid:
         return {
@@ -698,7 +746,7 @@ def _stay_progress(
         }
     anchor, rise, ran = float(saved["anchor"]), float(saved["rise"]), bool(saved.get("ran"))
     prev_levels = saved.get("levels")
-    if not (isinstance(prev_levels, dict) and all(map(num, prev_levels.values()))):
+    if not (isinstance(prev_levels, dict) and all(map(_is_number, prev_levels.values()))):
         prev_levels = None
     prev_level = max(prev_levels.values()) if prev_levels else anchor
     if level < prev_level:
@@ -813,7 +861,8 @@ def dynamic_expiring_walk(
     last_active_at: dict,
     settings: AutoSwitchSettings,
     now: float,
-) -> tuple[float, _WalkRows]:
+    burn: float,
+) -> _WalkRows:
     """`_expiring_walk` on the inputs the tick reads: the tick and the "Next best"
     panel both call it, so one fleet names one primary."""
     def landing_cost(n: str) -> float:
@@ -828,7 +877,7 @@ def dynamic_expiring_walk(
         [current, *oauth_candidates], usage, headroom, bars,
         {n: p.weekly_cap for n, p in policies.items()},
         {n: getattr(e, "plan", None) for n, e in entries.items()},
-        landing_cost, now, settings.switch_cost_pct,
+        landing_cost, now, burn, settings.switch_cost_pct,
     )
 
 
@@ -838,13 +887,6 @@ def _expiring_ahead(
     """The primary a healthy active yields to: ``expiring`` unless the active is it.
     None while it sits at its wall: its escape prices the landing instead."""
     return [] if walled or current in expiring else expiring
-
-
-def _warming_interval(settings: AutoSwitchSettings) -> float:
-    """Seconds between a partner's warm turns: its cache TTL less the turn itself (one
-    chunk). Never under one chunk, or a TTL at or under it would make the partner always due."""
-    chunk = settings.alternation_chunk_seconds
-    return max(settings.cache_ttl_seconds - chunk, chunk)
 
 
 def _step_admissible(
@@ -885,61 +927,6 @@ def _clears_landing_floor(
     if n in cold:
         return h - cold_cost(n) > SPENT_HEADROOM_PCT
     return h >= cold_cost(n)
-
-
-def primary_warm_turn(
-    rotation: Sequence[str],
-    *,
-    floor_headroom: Mapping[str, float | None],
-    usage: Mapping[str, dict | str | None],
-    entries: Mapping[str, UsageEntry],
-    current: str,
-    models: Sequence[str],
-    settings: AutoSwitchSettings,
-    last_active_at: dict,
-    now: float,
-    handoff_s: float | None = None,
-) -> tuple[str | None, list[str]]:
-    """``(pair, admitted)`` for an active that is the primary; the tick calls it (the
-    "Next best" panel names the primary through `dynamic_expiring_walk` and does not read
-    the warm turn). ``rotation`` is `_rotation_order`'s, ``floor_headroom`` and ``models`` its
-    axis. The partners are those the tick admits: the percent step's room cut
-    (`_step_admissible`), or with the step off the landing floor. ``pair`` is the one partner
-    kept warm: the warm one with the latest `last_active_at`, else the top of the rotation.
-    ``admitted`` is empty while its turn is not due (not warm within `_warming_interval`: the
-    primary holds), else the pair then the other partners in rotation order, which are
-    fallbacks for a pair that cannot be landed on. A cold pair is due at once.
-
-    ``handoff_s`` is the seconds until the primary hands off, as `_handoff_s` predicts
-    it: from the 7d reset and the 7d room at the fleet's rate only. Past two cache TTLs no
-    turn is due, cold pair or not, since a turn that far ahead pays its cache rewrite for a
-    cache that lapses again before the hand-off; the primary holds and the first turn is
-    taken once the horizon opens, on a partner that has gone cold meanwhile. The trade: a
-    5h wall, a ``--model`` window wall or a pin 429 wall before that hand-off lands on a
-    partner that may be cold, accepted because the 5h reading is not predictable here and
-    such a landing's cost is bounded by the walled escape (`cold_switch_cost_pct`). None
-    (unknown: the active is not the primary) holds nothing."""
-    cold = {n for n in rotation if not _is_warm(n, last_active_at, now, settings.cache_ttl_seconds)}
-
-    def cold_cost(n: str) -> float:
-        return cold_landing_cost(n, usage, entries, settings)
-
-    if settings.alternation_chunk_pct > 0:
-        admitted = _step_admissible(rotation, floor_headroom, cold, cold_cost, settings)
-    else:
-        admitted = [
-            n for n in rotation
-            if _clears_landing_floor(
-                n, floor_headroom=floor_headroom, usage=usage, current=current, models=models,
-                cold=cold, cold_cost=cold_cost, now=now,
-            )
-        ]
-    warm = [n for n in admitted if n not in cold]
-    pair = max(warm, key=last_active_at.__getitem__) if warm else next(iter(admitted), None)
-    far = handoff_s is not None and handoff_s > 2 * settings.cache_ttl_seconds
-    if far or (warm and _is_warm(pair, last_active_at, now, _warming_interval(settings))):
-        return pair, []
-    return pair, [pair, *(n for n in admitted if n != pair)] if pair else []
 
 
 def _rotation_order(
@@ -1058,7 +1045,7 @@ def dynamic_candidate_order(
     tick's own selection; where that admits nobody, and for any other active, the order
     is `_rotation_order` and the primary (``expiring``), unless the active is it
     (`_expiring_ahead`), goes in front, admitted or not. Admission (the landing floor,
-    the step, the warm turn) is the tick's, not applied here.
+    the step) is the tick's, not applied here.
 
     ``reasons`` is the panel's side channel (see `_rank_dynamic_candidates`); the tick
     passes none.
@@ -1287,11 +1274,7 @@ def last_engine_switch(backup_dir: Path) -> tuple[str, str] | None:
     cswap-pin's session-affinity keep reads it and yields its keep to
     ``expiring-window`` and ``manual``. A missing or malformed field drops that
     entry; ``None`` when neither is left. No lock: the writers are atomic."""
-    return _newest_switch(_read_state_file(backup_dir / STATE_FILENAME))
-
-
-def _newest_switch(state: dict) -> tuple[str, str] | None:
-    """``last_engine_switch`` on a state already read."""
+    state = _read_state_file(backup_dir / STATE_FILENAME)
     engine_trigger = state.get("lastSwitchTrigger") or state.get("leftTrigger")
     limit_trigger = state.get("lastLimitSwitchTrigger") or "at-limit"
     entries = []
@@ -2416,9 +2399,10 @@ class AutoSwitchEngine:
         # Per tick: the vetoed-peer clause `_emit` appends to every NoSwitchEvent,
         # cleared when the tick ends so it never reaches an event outside it.
         self._veto_note = ""
-        # The percent step's tracker: this process's last, kept for a dry run
-        # (which writes no state).
+        # The percent step's tracker and the burn record: this process's last,
+        # kept for a dry run (which writes no state).
         self._stay: dict | None = None
+        self._burn: dict | None = None
         # Idle-hold: when the active token expired while Claude Code owns it
         # (and is therefore idle), crawl instead of counting unhealthy ticks.
         # ``_idle_hold_since`` survives across ticks (elapsed-time cap);
@@ -3217,24 +3201,28 @@ class AutoSwitchEngine:
             ]
             return eligible, vetoed, candidates, oauth_candidates
 
+        # The burn the walk reads: the saved record until this tick has read the fleet.
+        burn_record = self._burn if self.dry_run else state.get("burn")
+
         def _plan_on(entries, usage, oauth_candidates, now):
             """(healthy_peers, walk, wall): the peers a healthy active's own moves
             may name (`_healthy_peers`: a rotation, an expiring window or the
             walled escape does not return to the account left under `active-stale`
             until it is read; at the wall `_dynamic_rank` and the at-limit escape
             rule), the primary's walk over them, and the wall the active leaves at.
-            The primary, the soonest-resetting usable account, is spent to
-            `PRIMARY_WALL_PCT` and the wall is that while it is the active, so the
-            classification below leaves it at a 99% reading. `_bars` stays the
-            owner's thresholds (it also feeds the poll cadence)."""
+            The primary (`_expiring_walk`) is spent to `PRIMARY_WALL_PCT` and the
+            wall is that while it is the active, so the classification below
+            leaves it at a 99% reading. `_bars` stays the owner's thresholds (it
+            also feeds the poll cadence)."""
             healthy_peers = _healthy_peers(settings, state, entries, current, oauth_candidates)
-            walk: tuple[float, _WalkRows] = (0.0, [])
+            walk: _WalkRows = []
             if settings.strategy == "dynamic":
                 walk = dynamic_expiring_walk(
                     current, healthy_peers, usage, _headroom_by_account(usage, self._models),
                     self._bars, policies, entries, last_active_at, settings, now,
+                    _burn_rate(burn_record, now),
                 )
-            wall = _departure_wall(current, [n for n, _, _ in walk[1]], self._bars)
+            wall = _departure_wall(current, [n for n, _, _ in walk], self._bars)
             return healthy_peers, walk, wall
 
         entries, usage, headroom = self._collect_scheduled_usage(
@@ -3259,10 +3247,12 @@ class AutoSwitchEngine:
         # Read for the walk, which only `dynamic` runs: a tick of another strategy
         # reads the clock where it always did (a test pins that order).
         now = self.clock() if settings.strategy == "dynamic" else None
+        if now is not None:
+            burn_record = self._track_burn(burn_record, usage, entries, now)
         healthy_peers, walk, self._active_wall = _plan_on(
             entries, usage, oauth_candidates, now
         )
-        expiring = [n for n, _, _ in walk[1]]
+        expiring = [n for n, _, _ in walk]
         bar = proactive_switch_bar_pct(settings.strategy, settings.threshold)
         unavailable = self._unavailable_peers(usage)
         self._emit(
@@ -3661,18 +3651,17 @@ class AutoSwitchEngine:
                 bar_active = False
             return ordered, bar_active
 
-        # A switch to the primary is logged `expiring-window` while every
-        # gate downstream keeps reading `alternation` (or `proactive`).
+        # A healthy active's switch to the primary is logged `expiring-window`
+        # while every gate downstream keeps reading `alternation`.
         logged_trigger: str | None = None
 
-        # A healthy active that is not the primary yields to it once its warm turn is
-        # served. An active walled on its own model-gated axis leaves by the walled
-        # escape below, which prices the landing and breaks ties by warmth.
+        # A healthy active that is not the primary yields to it. An active walled on
+        # its own model-gated axis leaves by the walled escape below, which prices
+        # the landing and breaks ties by warmth.
         walled = _about_to_wall(raw_active_headroom, self._active_wall)
         healthy = trigger == "dynamic-healthy"
         ahead = _expiring_ahead(expiring, current, walled) if healthy else []
-        # The active is itself the primary: it is spent to its wall, and a partner
-        # takes a turn only when its warming is due.
+        # The active is itself the primary: it is spent to its wall.
         spend_first = healthy and bool(expiring) and not walled and not ahead
 
         dynamic_ordered: list[str] | None = None
@@ -3768,23 +3757,6 @@ class AutoSwitchEngine:
                     floor_headroom.get(n) is not None for n in oauth_candidates
                 )
         elif ahead:
-            # A partner's warm turn (the engine's own `alternation` landing here, no
-            # hand or pin wall switch since) runs its chunk first.
-            since = last_active_at.get(current)
-            if (
-                _newest_switch(state) == (current, "alternation")
-                and since is not None
-                and now - since < settings.alternation_chunk_seconds
-            ):
-                self._emit(NoSwitchEvent(
-                    reason="below-threshold",
-                    detail=(
-                        f"active account is healthy ({pct_label(active_headroom)}% headroom, "
-                        "not about to wall); "
-                        + _plan_note(*walk, now, self._bars, current, settings)
-                    ),
-                ))
-                return TickOutcome.NO_ACTION
             if self._in_cooldown(state):
                 self._emit(NoSwitchEvent(reason="cooldown"))
                 return TickOutcome.NO_ACTION
@@ -3921,19 +3893,10 @@ class AutoSwitchEngine:
                     floor_headroom=floor_headroom,
                     active_headroom=active_headroom, cold_cost=_cold_cost,
                 )
-            partner = next(iter(alternation_admissible), None)
-            # The active is the primary. Neither the step nor the dwell moves it:
-            # one partner (`primary_warm_turn`) takes a turn when its cache would lapse before
-            # the next one (a cold one, never warmed or past the TTL, is due now); one that
-            # cannot be landed on passes the turn to the next, which then becomes the pair.
+            # Neither the step nor the dwell moves the primary.
             if spend_first:
-                rotation_due = True
-                partner, alternation_admissible = primary_warm_turn(
-                    rotation, floor_headroom=floor_headroom, usage=usage, entries=entries,
-                    current=current, models=axis_models, settings=settings,
-                    last_active_at=last_active_at, now=now,
-                    handoff_s=_handoff_s(walk, current, now),
-                )
+                alternation_admissible = []
+            partner = next(iter(alternation_admissible), None)
             # BOUNDED WALLED-ESCAPE: `raw_active_headroom` is the
             # NEVER-widened model-gated reading — the widen above can call
             # this active "healthy" (dynamic-healthy, not at-limit) purely
@@ -3995,8 +3958,11 @@ class AutoSwitchEngine:
                 # returns no partner at all, so the chain above would blame the
                 # floor for what the step holds: `below-threshold`, the
                 # watcher's quiet label for a hold by design.
-                step_holds = settings.alternation_chunk_pct > 0 and not rotation_due
-                if warm_ordered or partner is not None or step_holds:
+                step_holds = (
+                    settings.alternation_chunk_pct > 0 and not rotation_due
+                    and not spend_first
+                )
+                if spend_first or warm_ordered or partner is not None or step_holds:
                     reason = "below-threshold"
                 elif cold_ordered:
                     reason = "below-floor"
@@ -4010,16 +3976,13 @@ class AutoSwitchEngine:
                     "% headroom, not about to wall)"
                 )
                 # The hold says the plan (`_plan_note`) after the cause that holds.
-                if spend_first:
-                    detail = healthy + "; " + _plan_note(
-                        *walk, now, self._bars, partner, settings
+                detail = healthy + (
+                    "; the alternation step is not reached" if step_holds else ""
+                )
+                if spend_first or not expiring:
+                    detail += "; " + _plan_note(
+                        _burn_rate(burn_record, now), walk, now, self._bars
                     )
-                else:
-                    detail = healthy + (
-                        "; the alternation step is not reached" if step_holds else ""
-                    )
-                    if not expiring:
-                        detail += "; " + _plan_note(*walk, now, self._bars, None, settings)
                 self._emit(NoSwitchEvent(reason=reason, detail=detail))
                 return TickOutcome.NO_ACTION
             else:
@@ -4465,13 +4428,6 @@ class AutoSwitchEngine:
                 raise _EngineStopped()
             email = self.switcher.account_email(num)
             is_priority = priority_mode and num in oauth_candidates
-            # Every switch TO the primary is `expiring-window`: the pin rebinds warm
-            # sessions on that label only. A partner's turn stays `alternation`.
-            label = (
-                "expiring-window"
-                if num in expiring and trigger in ("proactive", "alternation")
-                else logged_trigger
-            )
             if trigger in _FRESHEN_GATED_TRIGGERS or is_priority:
                 # The phase-2 refetch is best-effort: the collector refuses
                 # accounts in failure backoff or claimed by a concurrent
@@ -4569,7 +4525,7 @@ class AutoSwitchEngine:
             if self.dry_run:
                 # Dry-run stops at the decision: no token refresh, no
                 # quarantine writes — freshening is a mutation.
-                return self._perform(num, email, trigger, left_snapshot, label)
+                return self._perform(num, email, trigger, left_snapshot, logged_trigger)
             status = self._freshen_target(num, email)
             if self._stop.is_set():
                 # `_freshen_target` POSTs the consume-gate refresh, the one
@@ -4609,24 +4565,18 @@ class AutoSwitchEngine:
                 continue
             if status in ("skip-live-session", "skip-live-login"):
                 continue
-            return self._perform(num, email, trigger, left_snapshot, label)
+            return self._perform(num, email, trigger, left_snapshot, logged_trigger)
 
-        if logged_trigger or spend_first:
-            # A discretionary pull, or the primary's partner turn, never blocks or fails a
-            # healthy active.
+        if logged_trigger:
+            # A discretionary pull never blocks or fails a healthy active.
             self._emit(
                 NoSwitchEvent(
                     reason="below-threshold",
                     detail=(
                         f"active account is healthy ({pct_label(active_headroom)}% headroom, "
-                        f"not about to wall); {len(ordered)} "
-                        f"{'expiring' if logged_trigger else 'warming'} account(s) "
+                        f"not about to wall); {len(ordered)} expiring account(s) "
                         "could not be landed on"
                         + (f"; {_SYSTEMIC_MESSAGES[systemic]}" if systemic else "")
-                        + (
-                            "; " + _plan_note(*walk, now, self._bars, partner, settings)
-                            if spend_first else ""
-                        )
                     ),
                 )
             )
@@ -6495,6 +6445,28 @@ class AutoSwitchEngine:
         if not isinstance(last, (int, float)):
             return False
         return (self.clock() - last) < self.settings.cooldown_seconds
+
+    def _track_burn(
+        self,
+        saved: object,
+        usage: Mapping[str, dict | str | None],
+        entries: Mapping[str, UsageEntry],
+        now: float,
+    ) -> dict:
+        """``saved`` with this tick's 7d readings (`_burn_record`), stored for the
+        next tick; a dry run keeps it in memory."""
+        levels = {
+            num: pcts["7d"]
+            for num, value in usage.items()
+            if "7d" in (pcts := _window_pcts(value if isinstance(value, dict) else None, ()))
+        }
+        plans = {num: getattr(entry, "plan", None) for num, entry in entries.items()}
+        record = _burn_record(saved, levels, plans, now)
+        if self.dry_run:
+            self._burn = record
+        else:
+            self._mutate_state(lambda state: state.__setitem__("burn", record))
+        return record
 
     def _step_alternation(
         self,
