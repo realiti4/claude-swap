@@ -106,6 +106,16 @@ CANDIDATE_MAX_INTERVAL_S = 600.0
 # forward.
 EXHAUSTED_INTERVAL_S = 600.0
 
+# The usage endpoint answers 403 with this kind for a slot whose organization
+# has no plan to read. Re-asking sooner only converts those 403s into an
+# hour-long 429 on the same token. Measured: an enabled slot
+# re-asked every 900 s drew three or four 403s and then 429 Retry-After 3600,
+# in 12 of 12 cycles, so no sub-day rate is in evidence as safe. Every such
+# row, enabled or not, is planned once a day (through the plan, not a backoff)
+# and keeps this kind through later failures.
+NO_PLAN_ERROR = "oauth_not_allowed_for_organization"
+NO_PLAN_POLL_INTERVAL_S = 86_400.0
+
 # An account whose binding (max) pct moved at least this much between polls
 # is being consumed somewhere (this machine, another PC, session mode) →
 # tighten; an unmoved one backs off toward its ceiling. Urgent mode reads the
