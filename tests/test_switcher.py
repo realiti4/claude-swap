@@ -49,7 +49,6 @@ from claude_swap.switcher import (
     SETUP_TOKEN_SCOPES,
     _format_usage_lines,
     _usage_entry_lines,
-    switch_off_at_limit_account,
 )
 from claude_swap import macos_keychain as _kc
 from claude_swap.exceptions import ClaudeSwitchError
@@ -27544,123 +27543,13 @@ class TestCurrentAtLimitOverridesTheFrozenPct:
             "1", usage=usage, current_at_limit=True
         ) == ("2", "")
 
-
-class TestSwitchOffAtLimitAccount:
-    """The seam the pin proxy calls when it sees a 429 on `/v1/messages`."""
-
-    def test_it_switches_and_names_the_account_it_landed_on(self, temp_home):
-        s = TestCurrentAtLimitOverridesTheFrozenPct()._setup(temp_home)
-        seed = TestCurrentAtLimitOverridesTheFrozenPct()._seed
-        seed(s, 1, "a@example.com")
-        seed(s, 2, "b@example.com")
-        (temp_home / ".claude" / ".credentials.json").write_text(
-            json.dumps({"claudeAiOauth": {"accessToken": "sk-live"}})
-        )
-        (temp_home / ".claude.json").write_text(json.dumps({
-            "oauthAccount": {"emailAddress": "a@example.com",
-                             "accountUuid": "uuid-1"}
-        }))
-        usage = {"1": {"five_hour": {"pct": 20.0}, "seven_day": {"pct": 0.0}},
-                 "2": {"five_hour": {"pct": 56.0}, "seven_day": {"pct": 0.0}}}
-
-        with patch.object(s, "_usage_by_account", return_value=usage):
-            result = switch_off_at_limit_account(s)
-
-        assert result["switched"] is True
-        assert result["to"]["email"] == "b@example.com"
-        assert s._get_sequence_data()["activeAccountNumber"] == 2
-
-    def test_nowhere_to_go_reports_it_rather_than_switching(self, temp_home):
-        s = TestCurrentAtLimitOverridesTheFrozenPct()._setup(temp_home)
-        seed = TestCurrentAtLimitOverridesTheFrozenPct()._seed
-        seed(s, 1, "a@example.com")
-        seed(s, 2, "b@example.com")
-        # A live login is load-bearing: without one, switch() takes the
-        # fresh-machine path, which ignores the strategy entirely and rotates.
-        (temp_home / ".claude" / ".credentials.json").write_text(
-            json.dumps({"claudeAiOauth": {"accessToken": "sk-live"}})
-        )
-        (temp_home / ".claude.json").write_text(json.dumps({
-            "oauthAccount": {"emailAddress": "a@example.com",
-                             "accountUuid": "uuid-1"}
-        }))
-        usage = {"1": {"five_hour": {"pct": 20.0}, "seven_day": {"pct": 0.0}},
-                 "2": {"five_hour": {"pct": 100.0}, "seven_day": {"pct": 0.0}}}
-
-        with patch.object(s, "_usage_by_account", return_value=usage):
-            result = switch_off_at_limit_account(s)
-
-        assert result["switched"] is False
-        assert result["reason"] == "candidates-exhausted"
-        assert s._get_sequence_data()["activeAccountNumber"] == 1
-
-    def test_it_does_not_build_an_engine(self, temp_home):
-        """A LIVE engine holds `.auto-live.lock` for its whole lifetime, so a
-        second engine demotes itself to dry-run and switches nothing. This
-        seam must therefore never route through one — and `at-limit` does not
-        need to, since it already skips cooldown, the no-return bar and
-        hysteresis. Measured on the live host: the TUI held the lock, so an
-        engine-tick version of this would have relayed every 429 untouched
-        while passing every test that did not hold the lock first.
-
-        AT RUNTIME, not by reading the source for a name. The text form was
-        defeated by anything that moved the construction one call away --
-        a helper, or `getattr(mod, "Auto" + "SwitchEngine")` -- and `switch()`
-        is 391 lines delegating to 14 private helpers a substring never
-        follows into.
-        """
-        from claude_swap import autoswitch as autoswitch_mod
-
-        built: list[int] = []
-        real_init = autoswitch_mod.AutoSwitchEngine.__init__
-
-        def spy(self, *a, **kw):
-            built.append(1)
-            return real_init(self, *a, **kw)
-
-        s = TestCurrentAtLimitOverridesTheFrozenPct()._setup(temp_home)
-        seed = TestCurrentAtLimitOverridesTheFrozenPct()._seed
-        seed(s, 1, "a@example.com")
-        seed(s, 2, "b@example.com")
-        (temp_home / ".claude" / ".credentials.json").write_text(
-            json.dumps({"claudeAiOauth": {"accessToken": "sk-live"}})
-        )
-        (temp_home / ".claude.json").write_text(json.dumps({
-            "oauthAccount": {"emailAddress": "a@example.com",
-                             "accountUuid": "uuid-1"}
-        }))
-        usage = {"1": {"five_hour": {"pct": 100.0}, "seven_day": {"pct": 0.0}},
-                 "2": {"five_hour": {"pct": 5.0}, "seven_day": {"pct": 0.0}}}
-
-        with patch.object(autoswitch_mod.AutoSwitchEngine, "__init__", spy):
-            # THE CONTROL, first: an instrument that cannot see a construction
-            # reports the same empty list as a seam that makes none.
-            with contextlib.suppress(Exception):
-                autoswitch_mod.AutoSwitchEngine(s, None, None)
-            assert built, "the spy never fired — it cannot answer this"
-            built.clear()
-
-            with patch.object(s, "_usage_by_account", return_value=usage):
-                switch_off_at_limit_account(s)
-            assert built == [], "at-limit routed through an engine"
-
-            with (
-                patch.object(s, "_run_usage_fetches", return_value={}),
-                contextlib.suppress(Exception),
-            ):
-                s.switch()
-            assert built == [], "switch() routed through an engine"
-
-    def test_it_honors_the_configured_model_limit(self, temp_home: Path):
-        """The pin's failover entry omits `models`, so it must resolve the
-        configured `autoswitch.model` itself (as `cli.py --strategy best`
-        does) rather than ranking candidates on 5h/7d alone — a candidate
-        whose named model is exhausted must not be handed back as the
-        target just because 5h/7d still have headroom."""
-        s = TestCurrentAtLimitOverridesTheFrozenPct()._setup(temp_home)
-        seed = TestCurrentAtLimitOverridesTheFrozenPct()._seed
-        seed(s, 1, "a@example.com")
-        seed(s, 2, "b@example.com")
+    def test_switch_honors_the_configured_model_limit(self, temp_home: Path):
+        """A caller that omits `models` gets the configured `autoswitch.model`
+        (as `cli.py --strategy best` does): a candidate whose named model is
+        exhausted is not a target just because 5h/7d still have headroom."""
+        s = self._setup(temp_home)
+        self._seed(s, 1, "a@example.com")
+        self._seed(s, 2, "b@example.com")
         (temp_home / ".claude" / ".credentials.json").write_text(
             json.dumps({"claudeAiOauth": {"accessToken": "sk-live"}})
         )
@@ -27678,7 +27567,9 @@ class TestSwitchOffAtLimitAccount:
         }
 
         with patch.object(s, "_usage_by_account", return_value=usage):
-            result = switch_off_at_limit_account(s)
+            result = s.switch(
+                strategy="best", json_output=True, current_at_limit=True
+            )
 
         assert result["switched"] is False
         assert result["reason"] == "candidates-exhausted"
@@ -27813,9 +27704,8 @@ class TestSwitchPersistsTheAtLimitMark:
     not just zero this one selection (`_select_best_switchable`'s existing
     `current_at_limit` arm) -- so a later reader (autoswitch's tick, the TUI,
     the next switch) sees the same slot at-limit too, even though its own
-    fresh poll reads healthy. `switch_off_at_limit_account` (today's pin's
-    entry point) passes no `exclude`, so it now persists nothing -- see
-    `TestSwitchOffAtLimitAccount` and the no-exclude case below."""
+    fresh poll reads healthy. A call with no `exclude` persists nothing: see
+    the no-exclude case below."""
 
     def _seed_two(self, temp_home):
         s = TestCurrentAtLimitOverridesTheFrozenPct()._setup(temp_home)
@@ -27884,10 +27774,8 @@ class TestSwitchPersistsTheAtLimitMark:
         assert marks["1"]["walledUntil"] > t
 
     def test_switch_with_no_exclude_persists_nothing(self, temp_home):
-        # Today's pin: `current_at_limit=True` with no `exclude` keyword.
-        # Control for the case above -- `switch_off_at_limit_account` (its
-        # actual entry point) exercises this same path in
-        # `TestSwitchOffAtLimitAccount`.
+        # Control for the cases above: `current_at_limit=True` with no
+        # `exclude` keyword.
         s = self._seed_two(temp_home)
         ident = {"1": ("a@example.com", "")}
         usage = {"1": {"five_hour": {"pct": 20.0}, "seven_day": {"pct": 0.0}},

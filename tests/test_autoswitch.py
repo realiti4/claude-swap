@@ -9,6 +9,7 @@ import os
 import re
 import threading
 import time
+from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
@@ -16036,3 +16037,349 @@ class TestHeaderProbeReadings:
         })
         assert outcome is TickOutcome.SWITCHED
         assert h.active_number() == 3
+
+
+class _TickingClock(FakeClock):
+    """Strictly increasing, as wall time is: two reports never share a stamp."""
+
+    def __call__(self) -> float:
+        self.now += 1e-6
+        return self.now
+
+
+class TestReportReply:
+    """`report_reply`: another process reports what a reply said, and the live
+    engine decides on it."""
+
+    @pytest.fixture(autouse=True)
+    def _fast_polls(self, monkeypatch):
+        monkeypatch.setattr(autoswitch, "REPORT_POLL_S", 0.005)
+        monkeypatch.setattr(autoswitch, "REPORT_ANSWER_POLL_S", 0.005)
+        monkeypatch.setattr(autoswitch, "REPORT_WAIT_S", 5.0)
+
+    @pytest.fixture
+    def h(self, harness, no_usage_fetch):
+        clock = _TickingClock()
+        harness.clock = harness.engine.clock = harness.switcher._usage_store.clock = clock
+        assert harness.engine._live_lock is not None, "premise: this engine is LIVE"
+        self._usage_rows(harness, {"1": _usage(5.0), "2": _usage(30.0), "3": _usage(50.0)})
+        return harness
+
+    @staticmethod
+    def _ids(*nums):
+        emails = {"1": "a@example.com", "2": "b@example.com", "3": "c@example.com"}
+        return {n: (emails[n], "") for n in nums or emails}
+
+    def _usage_rows(self, h, usage):
+        h.switcher._usage_store.record(
+            {n: FetchRecord(usage=u) for n, u in usage.items()}, self._ids(*usage)
+        )
+
+    def _entry(self, h, num):
+        return h.switcher._usage_store.entries(self._ids(num))[num]
+
+    @staticmethod
+    def _caller(h):
+        """The reporting process's own switcher, on the same store."""
+        switcher = ClaudeAccountSwitcher()
+        switcher.platform = Platform.LINUX
+        switcher._usage_store.clock = h.clock
+        assert switcher.backup_dir == h.switcher.backup_dir
+        return switcher
+
+    def _report(self, h, number, kind, **kw):
+        return autoswitch.report_reply(self._caller(h), number, kind, **kw)
+
+    @staticmethod
+    @contextmanager
+    def _running(engine):
+        """``engine.run_loop`` in a thread, yielded once it sleeps. ``delays``
+        holds every sleep it asked for; ``asleep`` is set at each."""
+        delays: list[float] = []
+        asleep = threading.Event()
+        real_wait = engine._wake.wait
+
+        def wait(delay=None):
+            delays.append(delay)
+            asleep.set()
+            return real_wait(delay)
+
+        with patch.object(engine._wake, "wait", wait):
+            thread = threading.Thread(target=engine.run_loop, daemon=True)
+            thread.start()
+            try:
+                assert asleep.wait(5)
+                yield delays, asleep
+            finally:
+                engine.stop()
+                thread.join(5)
+                assert not thread.is_alive()
+
+    @staticmethod
+    def _switches(h):
+        return [e for e in h.events if isinstance(e, SwitchEvent)]
+
+    @staticmethod
+    def _until(predicate):
+        deadline = time.monotonic() + 5
+        while not predicate():
+            assert time.monotonic() < deadline
+            time.sleep(0.005)
+
+    def test_a_limit_on_the_active_wakes_the_engine_which_leaves(self, h):
+        with self._running(h.engine) as (delays, _):
+            answer = self._report(
+                h, "1", "limit", reset=h.clock.now + 3600, claim="five_hour"
+            )
+            assert delays[0] >= 30  # it was asleep on a long delay
+
+        assert answer == {"moved": True, "until": None}
+        assert h.active_number() == 2
+        assert [e.trigger for e in self._switches(h)] == ["at-limit"]
+
+    def test_with_no_engine_the_fact_is_stored_and_nothing_switches(self, h):
+        h.engine.stop()
+        reset = h.clock.now + 1000
+
+        answer = self._report(h, "1", "limit", reset=reset, claim="seven_day")
+
+        assert answer == {"moved": False, "until": pytest.approx(reset)}
+        assert self._entry(h, "1").walled_window == "7d"
+        assert h.active_number() == 1
+
+    def test_a_dry_run_engine_does_not_hear_a_report(self, h):
+        h.engine.stop()
+        engine = h._make_engine(dry_run=True)
+        reset = h.clock.now + 1000
+        with self._running(engine) as (delays, _):
+            answer = self._report(h, "1", "limit", reset=reset)
+            assert engine._unheard_report() is None
+            assert len(delays) == 1
+
+        assert answer == {"moved": False, "until": pytest.approx(reset)}
+        assert "reportAnswer" not in h.state()
+        assert h.active_number() == 1
+
+    def test_every_account_full_answers_with_the_engines_next_look(self, h):
+        now = h.clock.now
+        # The active returns first, so the engine has nowhere better to go.
+        self._usage_rows(h, {
+            "1": _usage(100.0, _iso_at(now + 3000)),
+            "2": _usage(100.0, _iso_at(now + 5000)),
+            "3": _usage(100.0, _iso_at(now + 8000)),
+        })
+        with self._running(h.engine):
+            answer = self._report(h, "1", "limit", reset=now + 3000)
+            look = h.engine._sleep_until_ts
+
+        assert answer == {"moved": False, "until": look}
+        assert look == pytest.approx(now + 3000 + autoswitch.RESET_SLACK_S, abs=1)
+
+    def test_a_live_engine_that_does_not_answer_is_waited_for_only_so_long(
+        self, h, monkeypatch
+    ):
+        monkeypatch.setattr(autoswitch, "REPORT_WAIT_S", 0.03)
+
+        answer = self._report(h, "1", "refused")  # LIVE lock held, no loop
+
+        assert answer == {"moved": False, "until": pytest.approx(h.clock.now + 0.03)}
+
+    def test_refused_leaves_stays_barred_and_a_hand_switch_back_holds(self, h):
+        def decisions():
+            return sum(isinstance(e, (NoSwitchEvent, SwitchEvent)) for e in h.events)
+
+        with self._running(h.engine):
+            assert self._report(h, "1", "refused") == {"moved": True, "until": None}
+            assert h.active_number() == 2
+            assert self._switches(h)[-1].detail == "the API refused requests on it"
+
+            h.make_live("a@example.com", 1)
+            h.set_active(1)
+            seen = decisions()
+            h.engine.wake()
+            self._until(lambda: decisions() > seen)
+            assert h.active_number() == 1
+            assert len(self._switches(h)) == 1
+
+            assert self._report(h, "1", "refused")["moved"]
+            assert h.active_number() == 2
+            assert self._report(h, "2", "refused")["moved"]
+
+        assert h.active_number() == 3  # not 1, which has more room but is barred
+
+    def test_overload_is_heard_only_once_the_burst_rule_holds(self, h):
+        with self._running(h.engine):
+            for calls, errors in ((4, 4), (10, 4)):
+                answer = self._report(h, "1", "overload", calls=calls, errors=errors)
+                assert answer == {"moved": False, "until": None}
+            assert "report" not in h.state()
+
+            assert self._report(h, "1", "overload", calls=10, errors=5)["moved"]
+
+        assert [(e.trigger, e.detail) for e in self._switches(h)] == [
+            ("overloaded", "reported server errors")
+        ]
+        assert h.engine.overloaded_account == "1"
+
+    def test_headers_are_heard_only_when_the_reading_was_recorded(self, h):
+        h.engine.stop()
+        self._report(h, "1", "headers", headers={})
+        assert "report" not in h.state()
+
+        self._report(h, "1", "headers", headers={
+            "anthropic-ratelimit-unified-5h-utilization": "0.42",
+        })
+
+        assert h.state()["report"]["kind"] == "headers"
+        assert self._entry(h, "1").last_good["five_hour"]["pct"] == 42.0
+
+    def test_a_report_on_another_slot_is_stored_and_answered_at_once(self, h):
+        answer = self._report(h, "2", "refused")
+
+        assert answer == {"moved": True, "until": None}
+        assert self._entry(h, "2").refused_until
+        assert "report" not in h.state()
+
+    def test_an_unknown_slot_or_kind_stores_nothing(self, h):
+        before = h.switcher._usage_store.path.read_text()
+
+        assert self._report(h, "9", "limit") == {"moved": True, "until": None}
+        with pytest.raises(ValueError):
+            self._report(h, "1", "teapot")
+
+        assert h.switcher._usage_store.path.read_text() == before
+        assert "report" not in h.state()
+
+    def test_two_reports_at_once_switch_once_and_both_are_answered(
+        self, h, monkeypatch
+    ):
+        written = threading.Semaphore(0)
+        real_write = autoswitch.atomic_write_json
+
+        def write(path, data):
+            real_write(path, data)
+            if "report" in data and "reportAnswer" not in data:
+                written.release()
+
+        monkeypatch.setattr(autoswitch, "atomic_write_json", write)
+        answers: list[dict] = []
+        callers = [
+            threading.Thread(
+                target=lambda: answers.append(self._report(h, "1", "refused"))
+            )
+            for _ in range(2)
+        ]
+        for t in callers:
+            t.start()
+        for _ in callers:  # both waiting before the engine hears either
+            assert written.acquire(timeout=5)
+        with self._running(h.engine):
+            for t in callers:
+                t.join(10)
+
+        assert answers == [{"moved": True, "until": None}] * 2
+        assert len(self._switches(h)) == 1
+
+    def test_a_report_older_than_the_wait_moves_nothing(self, h, monkeypatch):
+        h.engine.stop()
+        self._report(h, "1", "refused")  # written, no engine to hear it
+        engine = h._make_engine()
+        assert engine._unheard_report()["number"] == "1", "control: fresh is heard"
+
+        h.clock.advance(autoswitch.REPORT_WAIT_S + 1)
+
+        assert engine._unheard_report() is None
+        with self._running(engine):
+            assert not self._switches(h)
+
+    def test_a_report_during_a_tick_is_answered_by_the_next_one(self, h):
+        in_tick, release = threading.Event(), threading.Event()
+        real_tick = h.engine.tick
+
+        def held_tick():
+            outcome = real_tick()
+            if not in_tick.is_set():
+                in_tick.set()
+                assert release.wait(5)
+            return outcome
+
+        answers: list[dict] = []
+        caller = threading.Thread(
+            target=lambda: answers.append(self._report(h, "1", "refused"))
+        )
+        with patch.object(h.engine, "tick", held_tick):
+            thread = threading.Thread(target=h.engine.run_loop, daemon=True)
+            thread.start()
+            try:
+                assert in_tick.wait(5)
+                caller.start()
+                self._until(lambda: "report" in h.state())
+                release.set()
+                caller.join(10)
+            finally:
+                release.set()
+                h.engine.stop()
+                thread.join(5)
+
+        assert answers == [{"moved": True, "until": None}]
+
+    def test_an_error_in_the_listener_does_not_end_it(self, h, monkeypatch):
+        real = h.engine._unheard_report
+        raised = threading.Event()
+
+        def flaky():
+            if threading.current_thread().name == "cswap-reply-listener":
+                if not raised.is_set():
+                    raised.set()
+                    raise RuntimeError("boom")
+            return real()
+
+        monkeypatch.setattr(h.engine, "_unheard_report", flaky)
+        with self._running(h.engine):
+            assert raised.wait(5)
+            assert self._report(h, "1", "refused")["moved"]
+
+    def test_a_failed_answer_write_does_not_lose_the_sleep(self, h, monkeypatch):
+        monkeypatch.setattr(autoswitch, "REPORT_WAIT_S", 0.1)
+        real_write = autoswitch.atomic_write_json
+
+        def write(path, data):
+            if "reportAnswer" in data:
+                raise OSError("disk full")
+            real_write(path, data)
+
+        monkeypatch.setattr(autoswitch, "atomic_write_json", write)
+        with self._running(h.engine) as (delays, asleep):
+            asleep.clear()
+            self._report(h, "1", "refused")
+            assert asleep.wait(5)
+
+        assert delays[-1] >= 30
+
+    @pytest.mark.parametrize("ending", ["stop", "exception"])
+    def test_no_report_writes_nothing_and_the_listener_ends_with_the_loop(
+        self, h, ending
+    ):
+        def listeners():
+            return [
+                t for t in threading.enumerate() if t.name == "cswap-reply-listener"
+            ]
+
+        seen: list[int] = []
+
+        def wait(delay=None):
+            seen.append(len(listeners()))
+            if ending == "exception":
+                raise RuntimeError("boom")
+            h.engine.stop()
+
+        with patch.object(h.engine._wake, "wait", wait):
+            if ending == "exception":
+                with pytest.raises(RuntimeError):
+                    h.engine.run_loop()
+            else:
+                assert h.engine.run_loop() == 0
+
+        assert seen == [1]
+        assert not listeners()
+        assert not {"report", "reportAnswer"} & set(h.state())

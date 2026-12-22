@@ -73,6 +73,7 @@ from claude_swap.poll_policy import (
 from claude_swap.settings import (
     AutoSwitchSettings,
     atomic_write_json,
+    load_settings,
     log_unrecognized_keys,
     parse_model_names,
 )
@@ -92,8 +93,14 @@ from claude_swap.usage_store import (
 
 STATE_FILENAME = "autoswitch_state.json"
 STATE_SCHEMA_VERSION = 1
+STATE_LOCK_FILENAME = ".autoswitch_state.lock"
 # Held for the lifetime of a LIVE engine; a second one starts dry-run.
 LIVE_LOCK_FILENAME = ".auto-live.lock"
+# `report_reply`: how long its caller waits for the engine, which is also how
+# old a report may be and still be heard; then how often each side looks.
+REPORT_WAIT_S = 30.0
+REPORT_ANSWER_POLL_S = 0.1
+REPORT_POLL_S = 1.0
 
 _logger = logging.getLogger("claude-swap")
 
@@ -241,6 +248,11 @@ _MODEL_CALL_ROUTE = re.compile(
 # short blip, short enough that a fleet with nowhere else to go is not parked
 # for an hour on one account's turn.
 OVERLOAD_BACKOFF_S = 900.0
+
+
+def _is_error_burst(errors: int, calls: int) -> bool:
+    """Whether server errors are enough of the calls to read as overloaded."""
+    return calls >= MESSAGE_ERROR_SAMPLE and errors >= calls * MESSAGE_ERROR_SHARE
 
 
 def _trace_path(switcher: ClaudeAccountSwitcher) -> Path | None:
@@ -1190,6 +1202,121 @@ def _blind_detail(binding: BindingWindow | None, entry: UsageEntry | None) -> st
     )
 
 
+def _read_state_file(path: Path) -> dict:
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+        return {}
+    return raw if isinstance(raw, dict) else {}
+
+
+def _ask_live_engine(
+    switcher: ClaudeAccountSwitcher, number: str, kind: str
+) -> dict | None:
+    """Leave a ``report`` in the engine's state file and wait for the answer.
+    None when no LIVE engine is running to give one."""
+    backup_dir = switcher.backup_dir
+    path = backup_dir / STATE_FILENAME
+    with FileLock(backup_dir / STATE_LOCK_FILENAME):
+        state = _read_state_file(path)
+        at = switcher._usage_store.clock()
+        state["schemaVersion"] = STATE_SCHEMA_VERSION
+        state["report"] = {"at": at, "number": number, "kind": kind}
+        atomic_write_json(path, state)
+    live = FileLock(backup_dir / LIVE_LOCK_FILENAME, timeout=0)
+    try:
+        # An engine starting in this instant loses the lock, and takes it on its next tick.
+        if live.acquire():
+            live.release()
+            return None
+    except (OSError, LockError):
+        return None
+    deadline = time.monotonic() + REPORT_WAIT_S
+    while time.monotonic() < deadline:
+        answer = _read_state_file(path).get("reportAnswer")
+        if (
+            isinstance(answer, dict)
+            and isinstance(answer.get("at"), (int, float))
+            and answer["at"] >= at
+        ):
+            return answer
+        time.sleep(REPORT_ANSWER_POLL_S)
+    return {"until": switcher._usage_store.clock() + REPORT_WAIT_S}
+
+
+def report_reply(
+    switcher: ClaudeAccountSwitcher,
+    number: str,
+    kind: str,
+    *,
+    reset: float | None = None,
+    claim: str | None = None,
+    headers: Mapping[str, str] | None = None,
+    errors: int = 0,
+    calls: int = 0,
+) -> dict:
+    """Take what an API reply said about slot ``number``, from a process that
+    sees the replies, and let the LIVE engine decide on it.
+
+    ``kind`` is ``limit`` (``reset``, ``claim``: see
+    ``UsageStore.mark_at_limit``), ``refused``, ``headers`` (the reply's
+    rate-limit ``headers``) or ``overload`` (``errors`` server errors in
+    ``calls`` requests). A limit, refusal or reading is stored whichever slot
+    it names. The engine is told only about the active one, and is then waited
+    for; with no LIVE engine nothing switches.
+
+    Returns ``{"moved", "until"}``: whether the active account is now another,
+    usable one; else when to look again (None when nothing says).
+
+    Its presence is the capability probe.
+    """
+    if kind not in ("limit", "refused", "overload", "headers"):
+        raise ValueError(f"unknown reply kind: {kind!r}")
+    number = str(number)
+    store = switcher._usage_store
+    info = (switcher._get_sequence_data() or {}).get("accounts", {}).get(number)
+    tell = info is not None
+    if info is not None:
+        ids = {number: (info.get("email", ""), info.get("organizationUuid", "") or "")}
+        if kind == "limit":
+            store.mark_at_limit(
+                number, ids, ("all",), account_uuid=info.get("uuid"),
+                wall_until=reset, claim=claim,
+            )
+        elif kind == "refused":
+            store.mark_refused(number, ids)
+        elif kind == "headers":
+            tell = switcher.record_usage_headers(number, headers or {})
+        else:
+            tell = _is_error_burst(errors, calls)
+    answer = None
+    if tell and number == switcher.current_account_number():
+        answer = _ask_live_engine(switcher, number, kind)
+
+    active = switcher.current_account_number()
+    entry = UsageEntry()
+    if active is not None:
+        entry = switcher.usage_entries_by_account(fetch=set()).get(active, entry)
+    headroom = _headroom_by_account(
+        {active: entry.decision_value()},
+        parse_model_names(load_settings(switcher.backup_dir).model),
+    )[active]
+    moved = (
+        active not in (None, number)
+        and not entry.walled
+        and entry.refused_until is None
+        and (headroom is None or headroom > 0)
+    )
+    if moved:
+        until = None
+    elif answer is not None:
+        until = answer.get("until")
+    else:
+        marks = (entry.walled_until if entry.walled else None, entry.refused_until)
+        until = max((t for t in marks if t is not None), default=None)
+    return {"moved": moved, "until": until}
+
+
 class AutoSwitchEngine:
     """Threshold-policy auto-switcher over a :class:`ClaudeAccountSwitcher`.
 
@@ -1351,6 +1478,10 @@ class AutoSwitchEngine:
         # best" panel asks the engine. The number, not a flag: after a switch
         # the new active is not the overloaded one.
         self.overloaded_account: str | None = None
+        # The `report_reply` report this tick acts on, and the newest one taken
+        # up; only `run_loop` sets them.
+        self._report: dict | None = None
+        self._heard_at = 0.0
         # One-shot typo guard for ``autoswitch.model``: resolved (and possibly
         # warned) on the first tick where every relevant account has readable
         # usage — adaptive polling legitimately leaves gaps before that.
@@ -1394,14 +1525,10 @@ class AutoSwitchEngine:
     # -- state file ---------------------------------------------------------
 
     def _state_lock(self) -> FileLock:
-        return FileLock(self.state_path.parent / ".autoswitch_state.lock")
+        return FileLock(self.state_path.parent / STATE_LOCK_FILENAME)
 
     def _read_state(self) -> dict:
-        try:
-            raw = json.loads(self.state_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError, UnicodeDecodeError):
-            return {}
-        return raw if isinstance(raw, dict) else {}
+        return _read_state_file(self.state_path)
 
     def _mutate_state(self, mutator: Callable[[dict], None]) -> dict:
         """Read-modify-write the state file under its lock; returns new state.
@@ -2140,10 +2267,17 @@ class AutoSwitchEngine:
             self._message_error_carry = (server_errors, calls)
             window_errors = server_errors + carry_errors
             window_calls = calls + carry_calls
-            is_overloaded = (
-                window_calls >= MESSAGE_ERROR_SAMPLE
-                and window_errors >= window_calls * MESSAGE_ERROR_SHARE
-            )
+            is_overloaded = _is_error_burst(window_errors, window_calls)
+        # A reported refusal or error burst on the active account counts as the
+        # trace's burst does, on this one tick.
+        report = self._report or {}
+        reported = ""
+        if report.get("number") == current:
+            if report.get("kind") == "refused":
+                reported = "the API refused requests on it"
+            elif report.get("kind") == "overload":
+                reported = "reported server errors"
+        is_overloaded = is_overloaded or bool(reported)
         self.overloaded_account = current if is_overloaded else None
 
         # A tick with no managed active account keeps the current context;
@@ -2319,7 +2453,9 @@ class AutoSwitchEngine:
             if active_headroom is not None:
                 self._network_outage_logged = False
             trigger = "overloaded"
-            overload_detail = f"{window_errors}/{window_calls} 5xx on /v1/messages"
+            overload_detail = (
+                reported or f"{window_errors}/{window_calls} 5xx on /v1/messages"
+            )
         elif (active_headroom is None or below) and _active_reading_blind(
             active_entry, self.clock()
         ):
@@ -4829,6 +4965,41 @@ class AutoSwitchEngine:
         """Cut the current inter-tick sleep short and tick now."""
         self._wake.set()
 
+    def _unheard_report(self) -> dict | None:
+        """The state file's ``report`` this LIVE engine has yet to take up,
+        while it is at most ``REPORT_WAIT_S`` old."""
+        if self.dry_run:
+            return None
+        report = self._read_state().get("report")
+        at = report.get("at") if isinstance(report, dict) else None
+        if not isinstance(at, (int, float)) or at <= self._heard_at:
+            return None
+        return report if self.clock() - at <= REPORT_WAIT_S else None
+
+    def _listen_for_reports(self, done: threading.Event) -> None:
+        """Cut the sleep short when a report arrives, until ``done``."""
+        while not done.wait(REPORT_POLL_S):
+            try:
+                if self._unheard_report() is not None:
+                    self.wake()
+            except Exception:  # noqa: BLE001 -- the next look asks again
+                _logger.debug("report listener failed", exc_info=True)
+
+    def _answer_report(self, delay: float) -> None:
+        """Tell the `report_reply` caller when this engine looks next."""
+        report, self._report = self._report, None
+        if report is None:
+            return
+        until = self._sleep_until_ts
+        answer = {
+            "at": report["at"],
+            "until": self.clock() + delay if until is None else until,
+        }
+        try:
+            self._mutate_state(lambda state: state.update(reportAnswer=answer))
+        except Exception as exc:  # noqa: BLE001 -- the sleep matters more
+            _logger.warning(f"report answer not written: {exc}")
+
     def apply_threshold(self, threshold: float) -> None:
         """Session override from the TUI: retarget the trigger and poll
         cadence mid-run. Threshold only — the model axes (and their derived
@@ -5028,7 +5199,13 @@ class AutoSwitchEngine:
         releasing here too would race it for `_live_lock` and can make it skip
         that flip.
         """
+        done = threading.Event()
+        listener = threading.Thread(
+            target=self._listen_for_reports, args=(done,),
+            name="cswap-reply-listener", daemon=True,
+        )
         try:
+            listener.start()
             # Once per loop, not per tick: a settings key nothing reads would
             # otherwise leave the loop running on a default with no trace of why.
             log_unrecognized_keys(self.switcher.backup_dir)
@@ -5042,8 +5219,12 @@ class AutoSwitchEngine:
                 if self._consumer_gone:
                     return 0
                 try:
+                    self._report = self._unheard_report()
+                    if self._report is not None:
+                        self._heard_at = self._report["at"]
                     outcome = self.tick()
                     delay = self._next_delay(outcome)
+                    self._answer_report(delay)
                     if delay > self.settings.interval_seconds * 1.5:
                         until = datetime.now(timezone.utc) + timedelta(seconds=delay)
                         self._emit(
@@ -5064,6 +5245,9 @@ class AutoSwitchEngine:
                     delay = self.settings.interval_seconds * (0.9 + 0.2 * random.random())
                 self._wake.wait(delay)
         finally:
+            done.set()
+            if listener.is_alive():
+                listener.join()
             if not self._stop.is_set():
                 reason = "consumer gone" if self._consumer_gone else "unhandled error"
                 event = ErrorEvent(message=f"engine stopped: {reason}", transient=False)

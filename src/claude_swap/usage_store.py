@@ -1581,7 +1581,13 @@ class UsageStore:
                 row["lastGood"] = usage
                 row["fetchedAt"] = now
                 marked_at = _num_or_none(row.get("walledAt"))
-                window = row.get("walledWindow")
+                # A marked per-model window the reading does not list is not
+                # answered by it; nor is any window a claim named.
+                answered = [w[0] for w in oauth.relevant_windows(usage, ("all",))]
+                if not row.get("walledClaim"):
+                    answered += [
+                        None, oauth.FIVE_HOUR_LABEL, "7d", oauth.REJECTED_LABEL,
+                    ]
                 if (
                     started is not None
                     and marked_at is not None
@@ -1591,15 +1597,11 @@ class UsageStore:
                     and _wall_is_contradicted(usage, 0, WALL_LIFT_PCT)
                     # The spend cap is no relevant window, but can be the wall.
                     and (usage.get("spend") or {}).get("pct", 0) < WALL_LIFT_PCT
-                    # A marked per-model window the reading does not list is
-                    # not answered by it.
-                    and window in (
-                        None, oauth.FIVE_HOUR_LABEL, "7d", oauth.REJECTED_LABEL,
-                        *(w[0] for w in oauth.relevant_windows(usage, ("all",))),
-                    )
+                    and row.get("walledWindow") in answered
                 ):
                     for key in (
-                        "walledUntil", "walledAt", "walledUuid", "walledWindow"
+                        "walledUntil", "walledAt", "walledUuid", "walledWindow",
+                        "walledClaim",
                     ):
                         row.pop(key, None)
                     _logger.info(
@@ -1761,6 +1763,7 @@ class UsageStore:
         models: tuple[str, ...] = (),
         account_uuid: str | None = None,
         wall_until: float | None = None,
+        claim: str | None = None,
     ) -> None:
         """Persist that ``num`` is at its limit, per a signal the poller
         cannot see (the pin's own 429 on ``/v1/messages``, not a fetch).
@@ -1794,6 +1797,11 @@ class UsageStore:
         expired, ``entries()`` reports the slot as walled and
         ``UsageEntry.decision_value()`` reads it full for decisions. A
         repeated call overwrites any prior mark with this newer observation.
+
+        ``claim`` is the reply's
+        ``anthropic-ratelimit-unified-representative-claim``, which names the
+        limit: it is the marked window instead of the guess, and only a reading
+        that lists that window lifts the mark.
 
         ``record`` removes the mark early on a fenced, successful fetch that
         started more than ``CLAIM_TTL_S`` (90 s) after it (``walledAt``), reads
@@ -1836,11 +1844,18 @@ class UsageStore:
             # long-standing guess, else the highest weekly one. No reading, no
             # guess (None keeps the full 5h-and-7d synthesis).
             top = max(readings, key=lambda w: w[1], default=("7d", 0.0))
-            row["walledWindow"] = (
-                None if not last_good
-                else top[0] if top[1] >= 100.0 or not five_live
-                else oauth.FIVE_HOUR_LABEL
-            )
+            if claim:
+                row["walledClaim"] = claim
+                row["walledWindow"] = {
+                    "five_hour": oauth.FIVE_HOUR_LABEL, "seven_day": "7d",
+                }.get(claim, claim)
+            else:
+                row.pop("walledClaim", None)
+                row["walledWindow"] = (
+                    None if not last_good
+                    else top[0] if top[1] >= 100.0 or not five_live
+                    else oauth.FIVE_HOUR_LABEL
+                )
 
         self._mutate(identities, [num], apply)
 
