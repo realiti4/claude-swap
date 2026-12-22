@@ -2467,11 +2467,12 @@ class TestPanelOrderIsTheEnginesOrder:
             _autoview_text(snap, "1", settings, last_active_at),
         )
 
+    @pytest.mark.parametrize("dry_run", [False, True], ids=["live", "dry-run"])
     @pytest.mark.parametrize(
         ("sooner_h", "lands_on"), [(120, 1), (96, 2)], ids=["held", "taken-over"]
     )
     def test_dynamic_names_the_primary_the_tick_does_by_the_measured_burn(
-        self, temp_home, sooner_h, lands_on
+        self, temp_home, sooner_h, lands_on, dry_run
     ):
         """1 (active, 67 points to 99%) and 2 (39 points) at 2 points an hour: 2's
         reset is taken early only once half that burn cannot spend both by it."""
@@ -2502,9 +2503,15 @@ class TestPanelOrderIsTheEnginesOrder:
         state_file = h.switcher.backup_dir / "autoswitch_state.json"
         state_file.write_text(json.dumps({"schemaVersion": 1, "burn": burn}))
         state = tui_data.read_engine_state(h.switcher.backup_dir)
+        if dry_run:
+            h.engine = h._make_engine(dry_run=True)
+        written = state_file.read_bytes()
         outcome = h.tick_with_usage(fleet)
-        assert h.active_number() == lands_on, outcome
         assert (outcome is TickOutcome.SWITCHED) is (lands_on == 2)
+        if dry_run:
+            assert state_file.read_bytes() == written
+        else:
+            assert h.active_number() == lands_on, outcome
         snap = AccountsSnapshot(
             accounts=[
                 make_account(

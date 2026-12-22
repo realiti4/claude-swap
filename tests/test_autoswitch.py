@@ -44,7 +44,7 @@ from claude_swap.autoswitch import (
     proactive_switch_bar_pct,
     record_limit_switch,
 )
-from claude_swap.exceptions import ClaudeSwitchError
+from claude_swap.exceptions import ClaudeSwitchError, LockError
 from claude_swap.json_output import USAGE_FOREIGN_CREDENTIAL, USAGE_TOKEN_EXPIRED
 from claude_swap.usage_store import BACKOFF_CAP_S, FetchRecord, UsageEntry
 from claude_swap.models import Platform
@@ -7478,7 +7478,6 @@ class TestDynamicStrategy:
             "10% Fable headroom must stand, not be widened to 38"
         )
 
-        _xw_stamp(h, **{"7": 120.0})  # a cold partner's turn is due at once; 7 is warm
         switches = 0
         reasons = []
         for _ in range(10):
@@ -19278,6 +19277,28 @@ class TestASoonerResetTakesOverOnlyWhenWaitingCouldLapse:
         _xw_tick(h, usage)
         assert h.active_number() == active
 
+    @pytest.mark.parametrize(
+        ("small_left", "roomy_left"),
+        [(6 * _H, 5 * _D), (106.3 * _H, 106.2 * _H)],
+        ids=["resets-before-the-candidate", "resets-after-it"],
+    )
+    def test_an_account_under_the_switch_cost_is_not_tested_for_lapse(
+        self, temp_home, small_left, roomy_left
+    ):
+        """1 has 67 points and 3 has 39: at 2 pts/h they lapse nothing by 3's reset.
+        2 has half a point, too little to be worth a switch, so its reset moves
+        nothing either, and its room adds nothing."""
+        h = _xw_harness(temp_home)
+        _xw_burn(h, 2.0)
+        usage = {
+            "1": _xw(h, 10.0, 32.0, 6 * _D),
+            "2": _xw(h, 10.0, 98.5, small_left),
+            "3": _xw(h, 10.0, 60.0, roomy_left),
+            "4": _xw_spent(h),
+        }
+        assert _xw_tick(h, usage) is TickOutcome.NO_ACTION
+        assert h.active_number() == 1
+
     def test_with_no_measured_burn_the_sooner_reset_takes_over_at_once(self, temp_home):
         h = _xw_harness(temp_home)
         assert _xw_tick(h, self._fleet(h, 5 * _D)) is TickOutcome.SWITCHED
@@ -19368,7 +19389,7 @@ class TestTheBurnIsMeasured:
         from claude_swap.autoswitch import _burn_record
 
         for i, levels in enumerate(readings):
-            saved = _burn_record(saved, levels, plans or {}, (t0 or self.T0) + i * gap)
+            saved = _burn_record(saved, levels, {}, plans or {}, (t0 or self.T0) + i * gap)
         return saved
 
     @staticmethod
@@ -19381,7 +19402,7 @@ class TestTheBurnIsMeasured:
 
     def test_a_roll_adds_nothing_and_the_level_follows(self):
         record = self._record({"1": 90.0}, {"1": 3.0})
-        assert (self._points(record), record["levels"]) == (0.0, {"1": 3.0})
+        assert (self._points(record), record["levels"]["1"][0]) == (0.0, 3.0)
         assert self._points(self._record({"1": 5.0}, saved=record, t0=self.T0 + 120)) == 2.0
 
     def test_a_reading_that_flips_by_a_point_counts_once(self):
@@ -19390,6 +19411,76 @@ class TestTheBurnIsMeasured:
 
     def test_a_missing_reading_keeps_the_level(self):
         assert self._points(self._record({"1": 10.0}, {}, {"1": 12.0})) == 2.0
+
+    @pytest.mark.parametrize(("unread_h", "points"), [(1, 40.0), (12, 0.0)])
+    def test_a_level_read_over_three_hours_ago_counts_as_seen_first(self, unread_h, points):
+        record = self._record({"1": 10.0, "2": 0.0})
+        for hour in range(1, unread_h):  # the record is ticked while 1 is unread
+            record = self._record({"2": 0.0}, saved=record, t0=self.T0 + hour * _H)
+        record = self._record({"1": 50.0}, saved=record, t0=self.T0 + unread_h * _H)
+        assert self._points(record) == points
+
+    def test_a_level_that_does_not_move_is_still_read(self):
+        record = self._record(*[{"1": 10.0}] * 5, gap=_H)
+        record = self._record({"1": 12.0}, saved=record, t0=self.T0 + 5 * _H)
+        assert self._points(record) == 2.0
+
+    def test_a_stored_reading_served_again_keeps_its_own_time(self, temp_home):
+        """2's reading of the first tick is served again 2 h later; the fresh one
+        2 h after that is 4 h from it and counts as seen first."""
+        h = _xw_harness(temp_home)
+        read = h.clock.now
+
+        def tick(seven: float, fetched_at: float) -> None:
+            two = _xw(h, 10.0, seven, read + 6 * _D - h.clock.now)
+            entries = {
+                "1": _entry_for(_xw(h, 10.0, 30.0, 6.5 * _D), h.clock.now),
+                "2": UsageEntry(
+                    last_good=two, fetched_at=fetched_at,
+                    age_s=h.clock.now - fetched_at, trust_extended=True,
+                ),
+                "3": _entry_for(_xw_spent(h), h.clock.now),
+                "4": _entry_for(_xw_spent(h), h.clock.now),
+            }
+            h.tick_with_entries(entries)
+
+        tick(20.0, read)
+        h.clock.advance(2 * _H)
+        tick(20.0, read)
+        h.clock.advance(2 * _H)
+        tick(60.0, h.clock.now)
+        assert h.state()["burn"]["rises"] == []
+
+    def test_a_clock_stepped_back_starts_the_record_afresh(self):
+        record = self._record({"1": 10.0}, {"1": 14.0})
+        record = self._record({"1": 16.0}, saved=record, t0=self.T0 - 60)
+        assert (record["since"], record["rises"]) == (self.T0 - 60, [])
+
+    @pytest.mark.parametrize(
+        "error", [LockError("held"), OSError("disk full")], ids=["lock", "write"]
+    )
+    def test_a_record_that_cannot_be_written_stops_no_switch(
+        self, temp_home, monkeypatch, caplog, error
+    ):
+        """The record only advises the walk: an active at its limit still leaves."""
+        h = _xw_harness(temp_home)
+        h.engine = h._make_engine()
+        real, failures = h.engine._state_lock, [error]
+
+        def lock():
+            if failures:  # the tick's first state write is the burn record
+                raise failures.pop()
+            return real()
+
+        monkeypatch.setattr(h.engine, "_state_lock", lock)
+        outcome = h.tick_with_usage({
+            "1": _xw(h, 10.0, 100.0, 6 * _D), "2": _xw(h, 10.0, 60.0, 5 * _D),
+            "3": _xw_spent(h), "4": _xw_spent(h),
+        })
+        assert (outcome, h.active_number()) == (TickOutcome.SWITCHED, 2)
+        assert any(isinstance(e, PollEvent) for e in h.events)
+        assert "burn" not in h.state()
+        assert "burn record" in caplog.text
 
     def test_a_max_5x_point_counts_a_quarter(self):
         record = self._record({"1": 10.0}, {"1": 14.0}, plans={"1": "Max 5x"})
@@ -19450,17 +19541,6 @@ class TestTheBurnIsMeasured:
         # 65 points on 1 and 39 on 2: under the 120 that half the burn spends in 5 days.
         assert _xw_tick(h, fleet(32.0, 5 * _D)) is TickOutcome.NO_ACTION
         assert h.active_number() == 1
-
-    def test_a_dry_run_measures_without_writing(self, temp_home):
-        from claude_swap.autoswitch import _burn_rate
-
-        h = _xw_harness(temp_home)
-        h.engine = h._make_engine(dry_run=True)
-        for seven in (30.0, 32.0):
-            h.tick_with_usage({"1": _xw(h, 10.0, seven, 6 * _D), "2": _xw_spent(h)})
-            h.clock.advance(_H)
-        assert "burn" not in h.state()
-        assert _burn_rate(h.engine._burn, h.clock.now - _H) == pytest.approx(2.0 / _H)
 
 
 def _xw_unit(now: float, **accounts: tuple[float, float]) -> dict:

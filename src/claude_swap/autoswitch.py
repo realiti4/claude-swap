@@ -589,9 +589,9 @@ def _expiring_walk(
     else the first with room.
 
     It takes over from a qualifying active only when waiting could lapse quota: the
-    active's room plus that of the accounts resetting before it, added in reset order,
-    exceeds ``LAPSE_MARGIN`` of what ``burn`` (Ultra points a second) spends by one of
-    those resets. Otherwise the active is the primary. ``burn`` 0 lets it take over.
+    active's room plus that of the sooner accounts over ``switch_cost``, added in reset
+    order, exceeds ``LAPSE_MARGIN`` of what ``burn`` (Ultra points a second) spends by
+    one of their resets. Otherwise the active is the primary. ``burn`` 0 lets it take over.
     """
     seen: dict[str, tuple[float, float]] = {}
     for n, value in usage.items():
@@ -625,7 +625,7 @@ def _expiring_walk(
     if active is None or first is active:
         return [first]
     must_spend = active[1]
-    for _, room, reset in rows[: rows.index(active)]:
+    for _, room, reset in (r for r in rows[: rows.index(active)] if r[1] > switch_cost):
         must_spend += room
         if must_spend > LAPSE_MARGIN * burn * (reset - now):
             return [first]
@@ -637,35 +637,42 @@ def _is_number(value: object) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 
+def _is_number_pair(value: object) -> bool:
+    return isinstance(value, list) and len(value) == 2 and all(map(_is_number, value))
+
+
 def _burn_record_is_live(record: object, now: float) -> bool:
-    """Whether a saved burn record can be read on: well formed, and ticked within
-    ``BURN_WINDOW_S``."""
+    """Whether a saved burn record can be read on: well formed, and ticked within the
+    ``BURN_WINDOW_S`` before ``now``. A tick after ``now`` is a clock stepped back."""
     return (
         isinstance(record, dict)
         and _is_number(record.get("since"))
         and _is_number(record.get("at"))
-        and abs(now - record["at"]) <= BURN_WINDOW_S
+        and 0 <= now - record["at"] <= BURN_WINDOW_S
         and isinstance(record.get("levels"), dict)
-        and all(map(_is_number, record["levels"].values()))
+        and all(map(_is_number_pair, record["levels"].values()))
         and isinstance(record.get("rises"), list)
-        and all(
-            isinstance(r, list) and len(r) == 2 and all(map(_is_number, r))
-            for r in record["rises"]
-        )
+        and all(map(_is_number_pair, record["rises"]))
     )
 
 
 def _burn_record(
-    saved: object, levels: Mapping[str, float], plans: Mapping[str, str | None], now: float
+    saved: object,
+    levels: Mapping[str, float],
+    read_at: Mapping[str, float],
+    plans: Mapping[str, str | None],
+    now: float,
 ) -> dict:
     """The burn record after this tick's 7d readings (whole percents, per account):
-    ``since`` when it started, ``at`` this tick, each account's ``levels``, and the
-    ``rises`` ``[time, Ultra points]`` of the last ``BURN_WINDOW_S``.
+    ``since`` when it started, ``at`` this tick, each account's ``levels``
+    ``[percent, time read]``, and the ``rises`` ``[time, Ultra points]`` of the last
+    ``BURN_WINDOW_S``. A reading's time is ``read_at``'s, else ``now``.
 
-    An account seen first counts nothing and one with no reading keeps its level. A
+    An account seen first counts nothing, as does one whose last reading is over
+    ``BURN_WINDOW_S`` older than this one; one with no reading keeps its level. A
     fall of over a point is a window roll: the level follows. A fall of a point is the
     reading's jitter: the level stays, so a reading that flips adds nothing. A saved
-    record that is malformed or not ticked within the window starts afresh.
+    record `_burn_record_is_live` refuses starts afresh.
     """
     if _burn_record_is_live(saved, now):
         since, kept, rises = saved["since"], dict(saved["levels"]), saved["rises"]
@@ -673,11 +680,14 @@ def _burn_record(
         since, kept, rises = now, {}, []
     rises = [r for r in rises if now - r[0] <= BURN_WINDOW_S]
     for n, level in levels.items():
-        last = kept.get(n)
-        if last is not None and level > last:
-            rises.append([now, (level - last) * _plan_weight(plans.get(n))])
-        if last is None or level > last or level < last - 1:
-            kept[n] = level
+        read = read_at.get(n, now)
+        last, last_read = kept.get(n, (None, 0.0))
+        if last is not None and read - last_read <= BURN_WINDOW_S:
+            if level > last:
+                rises.append([now, (level - last) * _plan_weight(plans.get(n))])
+            elif level >= last - 1:
+                level = last
+        kept[n] = [level, read]
     return {"since": since, "at": now, "levels": kept, "rises": rises}
 
 
@@ -2399,10 +2409,9 @@ class AutoSwitchEngine:
         # Per tick: the vetoed-peer clause `_emit` appends to every NoSwitchEvent,
         # cleared when the tick ends so it never reaches an event outside it.
         self._veto_note = ""
-        # The percent step's tracker and the burn record: this process's last,
-        # kept for a dry run (which writes no state).
+        # The percent step's tracker: this process's last, kept for a dry run
+        # (which writes no state).
         self._stay: dict | None = None
-        self._burn: dict | None = None
         # Idle-hold: when the active token expired while Claude Code owns it
         # (and is therefore idle), crawl instead of counting unhealthy ticks.
         # ``_idle_hold_since`` survives across ticks (elapsed-time cap);
@@ -3201,8 +3210,9 @@ class AutoSwitchEngine:
             ]
             return eligible, vetoed, candidates, oauth_candidates
 
-        # The burn the walk reads: the saved record until this tick has read the fleet.
-        burn_record = self._burn if self.dry_run else state.get("burn")
+        # The burn the walk reads: the saved record, until a live tick has added this
+        # tick's readings. A dry run reads it as the "Next best" panel does.
+        burn_record = state.get("burn")
 
         def _plan_on(entries, usage, oauth_candidates, now):
             """(healthy_peers, walk, wall): the peers a healthy active's own moves
@@ -3247,7 +3257,7 @@ class AutoSwitchEngine:
         # Read for the walk, which only `dynamic` runs: a tick of another strategy
         # reads the clock where it always did (a test pins that order).
         now = self.clock() if settings.strategy == "dynamic" else None
-        if now is not None:
+        if now is not None and not self.dry_run:
             burn_record = self._track_burn(burn_record, usage, entries, now)
         healthy_peers, walk, self._active_wall = _plan_on(
             entries, usage, oauth_candidates, now
@@ -6454,18 +6464,24 @@ class AutoSwitchEngine:
         now: float,
     ) -> dict:
         """``saved`` with this tick's 7d readings (`_burn_record`), stored for the
-        next tick; a dry run keeps it in memory."""
+        next tick. The record only advises the walk, so a failed write is logged and
+        the tick goes on with it."""
         levels = {
             num: pcts["7d"]
             for num, value in usage.items()
             if "7d" in (pcts := _window_pcts(value if isinstance(value, dict) else None, ()))
         }
         plans = {num: getattr(entry, "plan", None) for num, entry in entries.items()}
-        record = _burn_record(saved, levels, plans, now)
-        if self.dry_run:
-            self._burn = record
-        else:
+        read_at = {
+            num: entry.fetched_at
+            for num, entry in entries.items()
+            if entry.fetched_at is not None
+        }
+        record = _burn_record(saved, levels, read_at, plans, now)
+        try:
             self._mutate_state(lambda state: state.__setitem__("burn", record))
+        except (OSError, LockError):
+            _logger.warning("could not store the burn record", exc_info=True)
         return record
 
     def _step_alternation(
