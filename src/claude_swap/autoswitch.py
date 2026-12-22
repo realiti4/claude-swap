@@ -92,8 +92,8 @@ from claude_swap.usage_store import (
 )
 
 STATE_FILENAME = "autoswitch_state.json"
-STATE_SCHEMA_VERSION = 1
 STATE_LOCK_FILENAME = ".autoswitch_state.lock"
+STATE_SCHEMA_VERSION = 1
 # Held for the lifetime of a LIVE engine; a second one starts dry-run.
 LIVE_LOCK_FILENAME = ".auto-live.lock"
 # `report_reply`: how long its caller waits for the engine, which is also how
@@ -515,6 +515,14 @@ def _now_iso() -> str:
         .isoformat(timespec="seconds")
         .replace("+00:00", "Z")
     )
+
+
+def _read_state_file(path: Path) -> dict:
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+        return {}
+    return raw if isinstance(raw, dict) else {}
 
 
 def pct_label(value: float) -> str:
@@ -1200,14 +1208,6 @@ def _blind_detail(binding: BindingWindow | None, entry: UsageEntry | None) -> st
         f"{binding.label} {pct_label(binding.pct)}% read "
         f"{round(entry.age_s / 60)}m ago, usage refresh rate-limited"
     )
-
-
-def _read_state_file(path: Path) -> dict:
-    try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
-        return {}
-    return raw if isinstance(raw, dict) else {}
 
 
 def _ask_live_engine(
