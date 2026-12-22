@@ -16425,6 +16425,125 @@ class TestReportReply:
 
         assert h.state()["report"]["kind"] == "headers"
 
+    _HEADERS = {"anthropic-ratelimit-unified-5h-utilization": "0.42"}
+
+    def test_a_refusal_already_acted_on_is_not_heard_again(self, h):
+        full = _usage(100.0, _iso_at(h.clock.now + 5000))
+        self._usage_rows(h, {"2": full, "3": full})  # nowhere to go
+        in_tick, release = threading.Event(), threading.Event()
+        real_tick = h.engine.tick
+        overloaded: list[str | None] = []
+
+        def held_tick():
+            outcome = real_tick()
+            overloaded.append(h.engine.overloaded_account)
+            if not in_tick.is_set():
+                in_tick.set()
+                assert release.wait(5)
+            return outcome
+
+        caller = threading.Thread(
+            target=lambda: self._report(h, "1", "headers", headers=self._HEADERS)
+        )
+        h.engine._mutate_state(lambda state: state.update(report={
+            "at": h.clock.now, "kindAt": h.clock.now,
+            "number": "1", "kind": "refused",
+        }))
+        first = h.state()["report"]["at"]
+        with patch.object(h.engine, "tick", held_tick):
+            thread = threading.Thread(target=h.engine.run_loop, daemon=True)
+            thread.start()
+            try:
+                assert in_tick.wait(5)
+                caller.start()
+                self._until(lambda: h.state()["report"]["at"] > first)
+                second = h.state()["report"]["at"]
+                release.set()
+                caller.join(10)
+            finally:
+                release.set()
+                h.engine.stop()
+                thread.join(5)
+
+        assert h.state()["reportAnswer"]["at"] == second
+        assert overloaded[:2] == ["1", None]
+
+    def test_a_chain_of_reports_does_not_keep_a_refusal_past_the_wait(
+        self, h, monkeypatch
+    ):
+        monkeypatch.setattr(autoswitch, "REPORT_WAIT_S", 0.1)
+        self._report(h, "1", "refused")  # LIVE lock held, no loop
+        for _ in range(2):  # each report is still open when the next arrives
+            h.clock.advance(0.06)
+            self._report(h, "1", "headers", headers=self._HEADERS)
+
+        with self._running(h.engine):
+            pass
+
+        assert not self._switches(h)
+
+    def test_a_second_engine_does_not_act_on_a_refusal_answered_before_it(
+        self, h, monkeypatch
+    ):
+        self._leave(h, monkeypatch, "refused")
+        first = h.state()["report"]["at"]
+        self._leave(h, monkeypatch, "headers", headers=self._HEADERS)
+        # The first engine's tick ended after the second report was written.
+        answer = {"at": first, "until": 0}
+        h.engine._mutate_state(lambda state: state.update(reportAnswer=answer))
+        h.engine.stop()
+
+        with self._running(h._make_engine()):
+            pass
+
+        assert not self._switches(h)
+
+    @pytest.mark.parametrize("extra", [{}, {"kindAt": "now"}])
+    def test_a_refusal_without_its_own_time_counts_for_nothing(self, h, extra):
+        report = {"at": h.clock.now, "number": "1", "kind": "refused", **extra}
+        h.engine._mutate_state(lambda state: state.update(report=report))
+
+        with self._running(h.engine):
+            pass
+
+        assert h.state()["reportAnswer"]["at"] == report["at"]
+        assert not self._switches(h)
+
+    def test_a_stamp_from_the_future_does_not_close_a_new_report(self, h):
+        later = h.clock.now + 1000  # the wall clock has since stepped back
+        h.engine._mutate_state(lambda state: state.update(
+            report={"at": later, "number": "1", "kind": "headers"},
+            reportAnswer={"at": later, "until": 0},
+        ))
+
+        with self._running(h.engine):
+            answer = self._report(h, "1", "refused")
+
+        assert answer == {"moved": True, "until": None}
+        assert h.active_number() == 2
+
+    def test_another_callers_probe_is_not_read_as_an_engine(self, h, monkeypatch):
+        h.engine.stop()
+        prober = autoswitch.FileLock(
+            h.switcher.backup_dir / autoswitch.LIVE_LOCK_FILENAME
+        )
+        assert prober.acquire()
+        real_sleep = time.sleep
+
+        def sleep(seconds):  # the other probe ends while this one waits
+            prober.release()
+            real_sleep(seconds)
+
+        monkeypatch.setattr(time, "sleep", sleep)
+        reset = h.clock.now + 1000
+        try:
+            answer = self._report(h, "1", "limit", reset=reset)
+        finally:
+            prober.release()
+
+        assert answer == {"moved": False, "until": pytest.approx(reset)}
+        assert "report" not in h.state()
+
     def test_a_second_engine_does_not_act_on_an_answered_report(self, h):
         with self._running(h.engine):
             assert self._report(h, "1", "refused")["moved"]

@@ -1212,16 +1212,26 @@ def _blind_detail(binding: BindingWindow | None, entry: UsageEntry | None) -> st
     )
 
 
+def _stamp(entry: object, key: str = "at") -> float | None:
+    """The time ``entry`` holds under ``key``, None when it holds none."""
+    value = entry.get(key) if isinstance(entry, dict) else None
+    return value if isinstance(value, (int, float)) else None
+
+
 def _open_report(state: dict, now: float) -> dict | None:
     """The state's ``report`` that no engine has answered, while it is at most
-    ``REPORT_WAIT_S`` old."""
-    report, answer = state.get("report"), state.get("reportAnswer")
-    at = report.get("at") if isinstance(report, dict) else None
-    if not isinstance(at, (int, float)) or now - at > REPORT_WAIT_S:
+    ``REPORT_WAIT_S`` old. A kind no newer than the last answer has been heard,
+    so it is dropped."""
+    report = state.get("report")
+    at, answered = _stamp(report), _stamp(state.get("reportAnswer"))
+    if at is None or now - at > REPORT_WAIT_S:
         return None
-    answered = answer.get("at") if isinstance(answer, dict) else None
-    if isinstance(answered, (int, float)) and at <= answered:
-        return None
+    if answered is not None:
+        if at <= answered:
+            return None
+        kind_at = _stamp(report, "kindAt")
+        if kind_at is not None and kind_at <= answered:
+            return {**report, "kind": None}
     return report
 
 
@@ -1233,7 +1243,8 @@ def _ask_live_engine(
     backup_dir = switcher.backup_dir
     path = backup_dir / STATE_FILENAME
     clock = switcher._usage_store.clock
-    live = FileLock(backup_dir / LIVE_LOCK_FILENAME, timeout=0)
+    # The wait outlasts another caller's probe, which is not an engine.
+    live = FileLock(backup_dir / LIVE_LOCK_FILENAME, timeout=0.2)
     try:
         # An engine starting in this instant loses the lock: a loop takes it on
         # its next tick, `cswap auto --once` runs its one tick as a dry run.
@@ -1245,16 +1256,26 @@ def _ask_live_engine(
     try:
         with FileLock(backup_dir / STATE_LOCK_FILENAME):
             state = _read_state_file(path)
-            at = clock()
-            unheard = _open_report(state, at) or {}
-            # One report is held, and a refusal or burst is nowhere else: it
-            # outlives a later report on the same slot.
-            if unheard.get("number") == number and unheard.get("kind") in (
-                "refused", "overload"
+            now = clock()
+            unheard = _open_report(state, now) or {}
+            # Above both times held, so a wall clock that stepped back neither
+            # closes this report nor lets an old answer answer it.
+            held = (_stamp(state.get(k)) for k in ("report", "reportAnswer"))
+            above = [math.nextafter(t, math.inf) for t in held if t is not None]
+            at = kind_at = max([now, *above])
+            # One report is held, and a refusal or burst is nowhere else: an
+            # open one moves to a later headers or limit report on the same
+            # slot, with its own time.
+            if (
+                kind not in ("refused", "overload")
+                and unheard.get("number") == number
+                and unheard.get("kind") in ("refused", "overload")
             ):
-                kind = unheard["kind"]
+                kind, kind_at = unheard["kind"], unheard.get("kindAt")
             state["schemaVersion"] = STATE_SCHEMA_VERSION
-            state["report"] = {"at": at, "number": number, "kind": kind}
+            state["report"] = {
+                "at": at, "kindAt": kind_at, "number": number, "kind": kind,
+            }
             atomic_write_json(path, state)
     except (OSError, LockError) as exc:
         _logger.warning(f"report not left for the engine: {exc}")
@@ -5003,6 +5024,22 @@ class AutoSwitchEngine:
         report = _open_report(self._read_state(), self.clock())
         return report if report and report["at"] > self._heard_at else None
 
+    def _take_up_report(self) -> dict | None:
+        """The report the next tick acts on. Its kind counts only when the
+        refusal or burst is newer than every report taken up before, and at
+        most ``REPORT_WAIT_S`` old."""
+        report = self._unheard_report()
+        if report is None:
+            return None
+        kind_at = _stamp(report, "kindAt")
+        counts = (
+            kind_at is not None
+            and kind_at > self._heard_at
+            and self.clock() - kind_at <= REPORT_WAIT_S
+        )
+        self._heard_at = report["at"]
+        return report if counts else {**report, "kind": None}
+
     def _listen_for_reports(self, done: threading.Event) -> None:
         """Cut the sleep short when a report arrives, until ``done``."""
         while not done.wait(REPORT_POLL_S):
@@ -5246,9 +5283,7 @@ class AutoSwitchEngine:
                 if self._consumer_gone:
                     return 0
                 try:
-                    self._report = self._unheard_report()
-                    if self._report is not None:
-                        self._heard_at = self._report["at"]
+                    self._report = self._take_up_report()
                     outcome = self.tick()
                     delay = self._next_delay(outcome)
                     self._answer_report(delay)
