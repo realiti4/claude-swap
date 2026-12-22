@@ -14,6 +14,7 @@ snapshot poller runs store-only: the engine is the only fetcher.
 
 from __future__ import annotations
 
+import time
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
@@ -36,7 +37,13 @@ from claude_swap.settings import SETTING_SPECS, load_settings, parse_model_names
 from claude_swap.tui import data
 from claude_swap.tui.modals import ConfirmModal
 from claude_swap.tui.theme import Palette
-from claude_swap.tui.widgets import AccountsPanel, fit_login, login_segment
+from claude_swap.tui.widgets import (
+    AccountsPanel,
+    fit_login,
+    login_segment,
+    spend_row,
+    usage_rows,
+)
 
 if TYPE_CHECKING:
     from claude_swap.tui.app import CswapApp
@@ -319,6 +326,7 @@ class AutoScreen(Screen):
         models = parse_model_names(settings.model) if settings else ()
         threshold = settings.threshold if settings else 90.0
         weekly = settings.weekly_threshold if settings else None
+        now = time.time()
         candidates = [
             acc for acc in snap.accounts
             if acc.number != active_number and acc.switchable
@@ -345,20 +353,51 @@ class AutoScreen(Screen):
                 )
                 ranked.append((998.0, acc.number))
             elif binding is None:
-                entry.append("  usage unknown", style=palette.muted)
+                # An extra-usage (pay-as-you-go) account has no 5h/7d window,
+                # so binding_window answers None; but it is not unknown, it has
+                # a SPEND budget, and the watch screen already renders it.
+                # `relevant_windows` excludes spend on purpose (a separate
+                # axis from a rate-limit window), so this row was the only
+                # place the same account read two different ways.
+                spend = spend_row(
+                    usage_rows(acc.usage.last_good, time.time())
+                )
+                if spend is not None:
+                    _label, spend_pct, spend_suffix, _full = spend
+                    entry.append("  $$ ", style=palette.muted)
+                    entry.append(f"{spend_pct:.0f}%",
+                                 style=palette.severity(spend_pct))
+                    entry.append(f" · {spend_suffix}", style=palette.muted)
+                else:
+                    entry.append("  usage unknown", style=palette.muted)
                 ranked.append((999.0, acc.number))
             else:
-                # The raw pct of the window that binds, and — only once the
-                # lines differ, globally or for this account — the line it is
-                # judged against.
-                entry.append(
-                    f"  {binding.label} {binding.pct:3.0f}% used",
-                    style=palette.severity(binding.pct),
-                )
-                if weekly is not None or acc.policy.threshold is not None:
+                # Per-window chips, from the same helper the dashboard uses
+                # (data.window_chip_label) so one account cannot read two ways.
+                chips = [
+                    (key, label, data.window_pct(acc.usage.last_good, key))
+                    for label, key in (("5h", "five_hour"), ("7d", "seven_day"))
+                ]
+                chips = [c for c in chips if c[2] is not None]
+                if binding.label not in ("5h", "7d"):
+                    # A per-model window binds: no top-level key (None reads
+                    # no countdown in window_chip_label), so chip it from the
+                    # binding itself, which also makes `chips` non-empty.
+                    chips.append((None, binding.label, binding.pct))
+                for i, (key, label, wpct) in enumerate(chips):
+                    entry.append("  " if i == 0 else " · ", style=palette.muted)
                     entry.append(
-                        f" (line {pct_label(binding.line)}%)", style=palette.muted
+                        data.window_chip_label(acc.usage.last_good, key, label, now),
+                        style=palette.muted,
                     )
+                    entry.append(f"{wpct:.0f}%", style=palette.severity(wpct))
+                    if (
+                        weekly is not None or acc.policy.threshold is not None
+                    ) and label == binding.label:
+                        entry.append(
+                            f" (line {pct_label(binding.line)}%)",
+                            style=palette.muted,
+                        )
                 ranked.append((-binding.line_headroom, acc.number))
             lines[acc.number] = (acc, head, entry)
 

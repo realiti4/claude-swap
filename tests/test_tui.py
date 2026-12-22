@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import json
+import re
 import sys
 import threading
 import time
@@ -24,7 +25,7 @@ from claude_swap.json_output import USAGE_API_KEY, USAGE_TOKEN_EXPIRED
 from claude_swap.models import AccountSnapshot, AccountsSnapshot
 from claude_swap.switcher import ClaudeAccountSwitcher
 from claude_swap.tui import data as tui_data
-from claude_swap.usage_store import UsageEntry
+from claude_swap.usage_store import STALE_OK_S, UsageEntry
 
 
 # ---------------------------------------------------------------------------
@@ -410,7 +411,7 @@ class TestFormatting:
         assert seven[:2] == ("7d", 22.0) and seven[2].startswith("resets ")
         assert fable[:3] == ("Fable", None, "reset 3h 5m ago")
         mini = mini_account_text(make_account(2, entry=entry), now).plain
-        assert "5h ? · 7d 22%" in mini and "Fable" not in mini
+        assert "5h ? · 7d(⟳2d23h):22%" in mini and "Fable" not in mini
 
 
 class TestSnapshotSource:
@@ -595,7 +596,7 @@ class TestUsageRows:
         card = account_card_text(make_account(1, entry=entry), 80, now=now).plain
         assert "5h" in card and "usage unknown" in card and " 0%" not in card
         mini = mini_account_text(make_account(2, entry=entry), now).plain
-        assert "5h ? · 7d 12%" in mini
+        assert "5h ? · 7d(" in mini and "):12%" in mini
 
     @pytest.mark.parametrize("key", ["five_hour", "seven_day"])
     @pytest.mark.parametrize("width", [60, 70, 80])
@@ -712,7 +713,7 @@ class TestMiniAccountText:
             age_s=0.0,
         )
         text = mini_account_text(make_account(1, entry=entry), now).plain
-        assert text.endswith("5h 20% · 7d 30% · rejected (!)")
+        assert text.endswith("5h:20% · 7d:30% · rejected (!)")
 
     def test_seven_day_ahead_of_pace_marker(self):
         from claude_swap.tui.widgets import mini_account_text
@@ -759,6 +760,72 @@ class TestMiniAccountText:
         mini = mini_account_text(acc, time.time(), show_tag=show).plain
         assert ("[acme]" in card) is show
         assert ("[acme]" in mini) is show
+
+
+    def test_window_reads_the_same_as_the_auto_views_chip(self):
+        """One account must not read two ways on two screens."""
+        from claude_swap.tui import data
+        from claude_swap.tui.widgets import mini_account_text
+
+        now = time.time()
+        # +1s so the truncating duration format cannot land on 2h27m.
+        last_good = {
+            "five_hour": {"pct": 100.0, "resets_at": _iso_in(3600 * 2 + 1680 + 1)}
+        }
+        acc = make_account(
+            1, entry=UsageEntry(last_good=last_good, fetched_at=now, age_s=0.0)
+        )
+        chip = data.window_chip_label(last_good, "five_hour", "5h", now)
+        assert chip == "5h(⟳2h28m):"
+        assert f"{chip}100%" in mini_account_text(acc, now).plain
+
+    def test_countdown_shows_below_100_too(self):
+        """A window's worth IS when it comes back, so it is not hidden until 100%."""
+        from claude_swap.tui.widgets import mini_account_text
+
+        now = time.time()
+        last_good = {"five_hour": {"pct": 42.0, "resets_at": _iso_in(3600 + 1)}}
+        acc = make_account(
+            1, entry=UsageEntry(last_good=last_good, fetched_at=now, age_s=0.0)
+        )
+        assert "5h(⟳1h):42%" in mini_account_text(acc, now).plain
+
+    def test_a_spend_only_account_shows_spend_not_usage_unknown(self):
+        """An extra-usage account has no 5h or 7d window, only `spend`. An old
+        reading dims its pct like every other one."""
+        from claude_swap.tui.widgets import mini_account_text
+
+        now = time.time()
+        entry = make_entry(
+            pct5=None, pct7=None, age_s=STALE_OK_S + 100,
+            spend={"used": 10.29, "limit": 20.0, "pct": 51.45, "currency": "USD"},
+        )
+        text = mini_account_text(make_account(1, entry=entry), now)
+        out = text.plain
+        assert "usage unknown" not in out, out
+        assert "51%" in out and "$10.29" in out and "$20.00" in out, out
+        pct_span = next(s for s in text.spans if out[s.start : s.end] == "51%")
+        assert "dim" in str(pct_span.style), pct_span.style
+
+    def test_scoped_only_account_below_the_cap_is_shown_not_usage_unknown(self):
+        from claude_swap.tui.widgets import mini_account_text
+
+        now = time.time()
+        entry = make_entry(pct5=None, pct7=None, scoped=[("Fable", 99.0)])
+        out = mini_account_text(make_account(1, entry=entry), now).plain
+        assert "usage unknown" not in out, out
+        assert "Fable" in out and "99%" in out, out
+
+    def test_spend_shows_alongside_a_healthy_window_not_hidden_behind_it(self):
+        from claude_swap.tui.widgets import mini_account_text
+
+        now = time.time()
+        entry = make_entry(
+            pct5=10.0, pct7=None,
+            spend={"used": 19.0, "limit": 20.0, "pct": 95.0, "currency": "USD"},
+        )
+        out = mini_account_text(make_account(1, entry=entry), now).plain
+        assert "10% \u00b7 $$ 95%" in out, out
 
 
 class TestOrgTagSetting:
@@ -899,7 +966,7 @@ class TestDashboard:
 
             panel = app.screen.query_one(AccountsPanel).render().plain
             mini_part = panel.split("user2@example.com", 1)[1]
-            assert "5h 92%" in mini_part
+            assert "5h(" in mini_part and ":92%" in mini_part
             assert "7d" not in mini_part
 
     async def test_menu_is_default_navigation_and_nests(self, tmp_path):
@@ -1771,8 +1838,8 @@ class TestAutoScreen:
             assert plain.index("user2@example.com") < plain.index(
                 "user3@example.com"
             )
-            assert "7d  93% used (line 97%)" in plain
-            assert "5h  95% used (line 85%)" in plain
+            assert re.search(r"7d\S*:93% \(line 97%\)", plain), plain
+            assert re.search(r"5h\S*:95% \(line 85%\)", plain), plain
             summary = app.screen.query_one("#auto-summary", Static).render().plain
             assert "threshold 85%" in summary and "weekly 97%" in summary
             assert app.weekly_threshold_pct == 97.0
@@ -1806,14 +1873,14 @@ class TestAutoScreen:
 
             plain = app.screen.query_one("#candidates", Static).render().plain
             assert plain.index("user3@example.com") < plain.index("user2@example.com")
-            assert "5h  83% used (line 85%)" in plain
+            assert re.search(r"5h\S*:83% \(line 85%\)", plain), plain
             await pilot.press("t", "right", "right", "right")
             await pilot.pause()
             assert app.screen._settings.threshold == 88.0
             plain = app.screen.query_one("#candidates", Static).render().plain
             assert plain.index("user2@example.com") < plain.index("user3@example.com")
-            assert "5h  83% used (line 88%)" in plain
-            assert "7d  93% used (line 97%)" in plain
+            assert re.search(r"5h\S*:83% \(line 88%\)", plain), plain
+            assert re.search(r"7d\S*:93% \(line 97%\)", plain), plain
 
     async def test_candidates_show_no_line_without_a_weekly_one(
         self, tmp_path, fake_engine
@@ -1832,7 +1899,7 @@ class TestAutoScreen:
             from textual.widgets import Static
 
             plain = app.screen.query_one("#candidates", Static).render().plain
-            assert "5h  42% used" in plain
+            assert re.search(r"5h\S*:42%", plain), plain
             assert "(line" not in plain
             summary = app.screen.query_one("#auto-summary", Static).render().plain
             assert "weekly" not in summary
@@ -1873,6 +1940,55 @@ class TestAutoScreen:
             assert plain.index("user3@example.com") < plain.index(
                 "user2@example.com"
             )
+
+
+    async def test_candidates_show_resets_spend_and_a_scoped_binding_window(
+        self, tmp_path, fake_engine
+    ):
+        """Each 'Next best' row reads its windows with their resets, the line
+        beside the window that binds (a per-model one included), and the spend
+        of an account that has no window."""
+        (tmp_path / "settings.json").write_text(json.dumps({
+            "schemaVersion": 1,
+            "autoswitch": {
+                "model": "Fable", "strategy": "best",
+                "threshold": 85, "weeklyThreshold": 97,
+            },
+        }))
+        fake = FakeSwitcher(
+            [
+                make_account(1, active=True, entry=make_entry(91.0, 20.0)),
+                make_account(
+                    2, entry=make_entry(10.0, 5.0, scoped=[("Fable", 95.0)])
+                ),
+                make_account(
+                    3, entry=make_entry(None, None, scoped=[("Fable", 90.0)])
+                ),
+                make_account(
+                    4,
+                    entry=make_entry(
+                        None, None,
+                        spend={"used": 10.29, "limit": 20.0, "pct": 51.45},
+                    ),
+                ),
+            ],
+            tmp_path,
+        )
+        app = make_app(fake)
+        async with app.run_test(size=(100, 40)) as pilot:
+            await self._open(pilot)
+            from textual.widgets import Static
+
+            plain = app.screen.query_one("#candidates", Static).render().plain
+            rows = {
+                n: next(ln for ln in plain.splitlines() if f"user{n}@" in ln)
+                for n in (2, 3, 4)
+            }
+            assert re.search(r"5h\(⟳\S+\):10% · 7d\(⟳\S+\):5%", rows[2]), rows[2]
+            assert re.search(r"Fable\S*:95% \(line 97%\)", rows[2]), rows[2]
+            assert re.search(r"Fable\S*:90% \(line 97%\)", rows[3]), rows[3]
+            assert "$$ 51%" in rows[4] and "$10.29" in rows[4], rows[4]
+            assert "usage unknown" not in rows[4], rows[4]
 
 
 class TestEventText:
