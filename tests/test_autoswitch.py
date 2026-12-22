@@ -18787,7 +18787,7 @@ def _xw(h, five: float, seven: float, left_s: float) -> dict:
 
 def _xw_harness(temp_home, **settings) -> EngineHarness:
     """Four dynamic accounts, 1 active. Account 4 is spent on 5h and 7d: never a
-    candidate, but its reading is what makes the fleet's burn rate measurable."""
+    candidate."""
     h = EngineHarness(temp_home, strategy="dynamic", **settings)
     for n in (1, 2, 3, 4):
         h.seed(n, f"acct{n}@example.invalid")
@@ -18867,10 +18867,11 @@ class TestAnExpiringWindowPullsTheSwitch:
         assert h.tick_with_entries(entries) is TickOutcome.SWITCHED
         assert (h.active_number(), _xw_switch(h).trigger) == (3, "expiring-window")
 
-    def test_a_window_resetting_in_hours_pulls_the_switch_whatever_the_burn_rate(self, temp_home):
-        """2 resets in 6 h with 6 points of room, which a fleet burning 4 pts/h
-        spends in 1.5 h. Within a day it is expiring, so it pulls now."""
+    def test_a_window_resetting_in_hours_pulls_the_switch_from_a_roomy_active(self, temp_home):
+        """2 resets in 6 h with 8 points of room and 1 holds 67: a fleet burning
+        4 pts/h cannot spend both by then, so 2 is taken now."""
         h = _xw_harness(temp_home)
+        _xw_burn(h, 4.0)
         usage = self._fleet(h, **{"2": _xw(h, 10.0, 91.0, 6 * _H)})
         assert _xw_tick(h, usage) is TickOutcome.SWITCHED
         assert (h.active_number(), _xw_switch(h).trigger) == (2, "expiring-window")
