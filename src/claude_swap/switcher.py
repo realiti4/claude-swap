@@ -2184,6 +2184,7 @@ class ClaudeAccountSwitcher:
         """
         return self._usage_by_account()
 
+    @macos_keychain.memo_reads()
     def usage_entries_by_account(
         self, fetch: set[str] | None = None, *, scheduled: bool = False
     ) -> dict[str, UsageEntry]:
@@ -2195,9 +2196,10 @@ class ClaudeAccountSwitcher:
         future plans while still allowing due plans to beat the serve TTL.
         """
         accounts_info = self._build_accounts_info()
-        return self._collect_usage_entries(
-            accounts_info, fetch=fetch, scheduled=scheduled
-        )
+        with macos_keychain.fresh_reads():  # the collect adopts, refreshes and POSTs
+            return self._collect_usage_entries(
+                accounts_info, fetch=fetch, scheduled=scheduled
+            )
 
     def _subscription_store(self) -> subscription.PlanStore:
         return subscription.PlanStore(
@@ -2286,6 +2288,7 @@ class ClaudeAccountSwitcher:
                 self._logger.debug("Could not save subscription plans: %r", e)
         return self._stored_subscription_plans(accounts_info)
 
+    @macos_keychain.memo_reads()
     def accounts_snapshot(self, fetch: set[str] | None = None) -> AccountsSnapshot:
         """One-pass structured snapshot of every managed account, for the TUI.
 
@@ -2298,7 +2301,8 @@ class ClaudeAccountSwitcher:
         this pass.
         """
         accounts_info = self._build_accounts_info()
-        entries = self._collect_usage_entries(accounts_info, fetch=fetch)
+        with macos_keychain.fresh_reads():  # the collect adopts, refreshes and POSTs
+            entries = self._collect_usage_entries(accounts_info, fetch=fetch)
         plans = self._plans_for_pass(accounts_info, fetch)
         seq_data = self._get_sequence_data() or {}
         active_number: str | None = None
@@ -2319,6 +2323,7 @@ class ClaudeAccountSwitcher:
                     usage=entries[n],
                     alias=alias,
                     disabled=self._disabled_from_data(seq_data, n),
+                    access_token_fp=oauth.access_token_fingerprint(creds),
                     login_expires_at=oauth.login_expires_at_epoch(creds),
                     policy=self._policy_from_data(seq_data, n),
                     subscription_plan=plans.get(n),
@@ -2408,6 +2413,7 @@ class ClaudeAccountSwitcher:
             "request_log": usage.request_log,
         }
 
+    @macos_keychain.memo_reads()
     def switchable_account_numbers(self) -> list[str]:
         """Account numbers in rotation order eligible for automatic selection.
 
@@ -4217,7 +4223,10 @@ class ClaudeAccountSwitcher:
         if not accounts or os.environ.get("CLAUDE_SECURESTORAGE_CONFIG_DIR"):
             return label_slot, None
         try:
-            active = self._read_active_credentials()
+            # The live item, never the memo: it decides the slot,
+            # and _build_accounts_info builds the active row from it.
+            with macos_keychain.fresh_reads():
+                active = self._read_active_credentials()
         except Exception:
             self._logger.debug("live credential read failed", exc_info=True)
             return label_slot, None
@@ -5781,7 +5790,10 @@ class ClaudeAccountSwitcher:
 
             if is_active:
                 if active is None:
-                    active = self._read_active_credentials()
+                    # Never the memo: this read's creds and verdict decide the
+                    # refresh under `_fetch_active_usage`'s own fresh read.
+                    with macos_keychain.fresh_reads():
+                        active = self._read_active_credentials()
                 creds = active.value or ""
                 self._record_active_verdict(active)
             else:
