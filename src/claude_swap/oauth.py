@@ -11,6 +11,7 @@ import os
 import socket
 import ssl
 import sys
+import time
 import urllib.error
 import urllib.request
 from collections.abc import Callable, Sequence
@@ -305,13 +306,34 @@ def login_expiry_clock(expires_at: float, now: float | None = None) -> str:
     return reset_clock_string(datetime.fromtimestamp(expires_at, tz=timezone.utc), now_utc)
 
 
-def is_oauth_token_expired(expires_at: object) -> bool:
+def is_oauth_token_expired(expires_at: object, *, buffer_ms: int = OAUTH_EXPIRY_BUFFER_MS) -> bool:
     """Return whether an OAuth token is expired or about to expire."""
-    if not isinstance(expires_at, (int, float)):
+    if not isinstance(expires_at, (int, float)) or (
+        isinstance(expires_at, float) and not math.isfinite(expires_at)
+    ):
         return False
 
     now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
-    return now_ms + OAUTH_EXPIRY_BUFFER_MS >= int(expires_at)
+    return now_ms + buffer_ms >= int(expires_at)
+
+
+def refresh_token_spent(credentials: str, *, buffer_ms: int = OAUTH_EXPIRY_BUFFER_MS) -> bool:
+    """Has this credential's own refresh token expired?
+
+    Unknown is not expired — no field, a non-numeric one, JSON carrying no
+    ``claudeAiOauth``, and non-JSON all answer False. The one predicate for
+    "these bytes can mint nothing", so no caller can disagree about a
+    credential.
+
+    It RAISES on JSON that is not an object (``AttributeError``) and on
+    ``None`` (``TypeError``), both out of ``extract_oauth_data``, so a caller
+    that cannot afford a raise must sit behind one that already parsed these
+    bytes.
+    """
+    return is_oauth_token_expired(
+        (extract_oauth_data(credentials) or {}).get("refreshTokenExpiresAt"),
+        buffer_ms=buffer_ms,
+    )
 
 
 @dataclass(frozen=True)
@@ -360,7 +382,7 @@ class RefreshOutcome:
 
 
 def try_refresh_oauth_credentials(
-    credentials: str, timeout_s: float = 10.0
+    credentials: str, timeout_s: float = 10.0, slot: str | None = None
 ) -> RefreshOutcome:
     """Refresh an OAuth access token via direct token endpoint POST.
 
@@ -370,6 +392,10 @@ def try_refresh_oauth_credentials(
 
     A redirect from the token address is not followed (:func:`open_no_redirect`)
     and comes back as ``transient``.
+
+    ``slot`` is logging only (an account number, when the caller has one) —
+    without it the "Refresh POST for account" line reads None, and the log
+    cannot tell which slot's grant was posted.
     """
     # ``no_refresh_token`` is a PERMANENT verdict (it strikes at
     # AUTH_DEAD_STRIKES=1), so it demands a structurally complete OAuth dict
@@ -386,6 +412,7 @@ def try_refresh_oauth_credentials(
     if not isinstance(oauth, dict) or not oauth.get("refreshToken"):
         return RefreshOutcome(None, "no_refresh_token")
 
+    started = time.monotonic()
     try:
         body = json.dumps({
             "grant_type": "refresh_token",
@@ -406,14 +433,51 @@ def try_refresh_oauth_credentials(
             resp_data = json.loads(resp.read().decode())
 
         now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
-        oauth["accessToken"] = resp_data["access_token"]
-        oauth["expiresAt"] = now_ms + resp_data["expires_in"] * 1000
-        if resp_data.get("refresh_token"):
-            oauth["refreshToken"] = resp_data["refresh_token"]
-        if resp_data.get("scope"):
-            oauth["scopes"] = resp_data["scope"].split()
+        if not isinstance(resp_data, dict):
+            resp_data = {}
+        # The grant is consumed the instant the server answers 200, whatever
+        # the body's shape — read `refresh_token` FIRST and apply it
+        # unconditionally, so a malformed `access_token`/`expires_in` below
+        # can never discard a rotation the server already committed. A
+        # caller that got "transient" here would retry with the refresh
+        # token the server just spent, and the very next response
+        # invalid_grants a live account.
+        new_rt = resp_data.get("refresh_token")
+        if isinstance(new_rt, str) and new_rt:
+            oauth["refreshToken"] = new_rt
+        access_token = resp_data.get("access_token")
+        expires_in = resp_data.get("expires_in")
+        # A valid access_token is kept even when expires_in is missing or
+        # bad: the server DID issue it, and discarding a good token because
+        # a sibling field is malformed loses it for nothing (the caller
+        # would keep serving the OLD, possibly-revoked access token).
+        if isinstance(access_token, str) and access_token:
+            oauth["accessToken"] = access_token
+        if (
+            isinstance(expires_in, (int, float))
+            and not isinstance(expires_in, bool)
+            and math.isfinite(expires_in)
+        ):
+            oauth["expiresAt"] = now_ms + int(expires_in) * 1000
+        else:
+            # Missing, mistyped, or non-finite (Infinity/NaN, which would
+            # otherwise raise out of ``int()`` and into the generic
+            # ``except Exception`` below, reporting a spent grant as
+            # "transient" and making the caller re-POST it) — either way
+            # the grant is spent, so force this generation to read as
+            # already-expired: the next use refreshes again, this time
+            # with whatever refresh token was captured above rather than
+            # the one just consumed.
+            oauth["expiresAt"] = 0
+        scope = resp_data.get("scope")
+        if isinstance(scope, str) and scope:
+            oauth["scopes"] = scope.split()
 
         data["claudeAiOauth"] = oauth
+        _logger.info(
+            "Refresh POST for account %s: ok in %.1f s",
+            slot, time.monotonic() - started,
+        )
         return RefreshOutcome(
             json.dumps(data), None, _parse_token_account(resp_data)
         )
@@ -455,11 +519,19 @@ def try_refresh_oauth_credentials(
         # (client_id rotated/blocked), no evidence about any slot, so it
         # keeps its own kind and lands no strike.
         if err in ("invalid_grant", "invalid_client"):
+            _logger.info(
+                "Refresh POST for account %s: failed (%s) in %.1f s",
+                slot, err, time.monotonic() - started,
+            )
             return RefreshOutcome(None, err)
         if e.code >= 500:
             # Not a verdict on the grant either: a gateway can report an error
             # for a request the origin already acted on.
             _warn_grant_fate_unknown(credentials, f"HTTP {e.code}")
+        _logger.info(
+            "Refresh POST for account %s: failed (transient): %s in %.1f s",
+            slot, _transient_cause(e), time.monotonic() - started,
+        )
         return RefreshOutcome(None, "transient")
     except urllib.error.URLError as e:
         # urllib wraps every failure before the reply is read in URLError:
@@ -490,7 +562,29 @@ def try_refresh_oauth_credentials(
         # name only: a decode error's repr holds the reply bytes.
         _logger.debug("OAuth refresh failed: %s", type(e).__name__)
         _warn_grant_fate_unknown(credentials, type(e).__name__)
+        _logger.info(
+            "Refresh POST for account %s: failed (transient): %s in %.1f s",
+            slot, _transient_cause(e), time.monotonic() - started,
+        )
         return RefreshOutcome(None, "transient")
+
+
+def _transient_cause(e: Exception) -> str:
+    """Log-safe cause of a transient refresh failure: never the body or ``str(e)``.
+
+    Header values are server-controlled, so only a safe character set is kept
+    (a folded header can carry CR/LF and would forge a log line) and capped.
+    """
+    if not isinstance(e, urllib.error.HTTPError):
+        return type(e).__name__
+    parts = [f"HTTP {e.code}"]
+    headers = e.headers or {}  # None when the error was built without hdrs
+    for name in ("retry-after", "x-request-id"):
+        raw = str(headers.get(name) or "")
+        value = "".join(c for c in raw if c.isascii() and (c.isalnum() or c in " ._:-"))[:64].strip()
+        if value:
+            parts.append(f"{name}={value}")
+    return ", ".join(parts)
 
 
 def _warn_grant_fate_unknown(credentials: str, what: str) -> None:
@@ -1683,10 +1777,25 @@ def try_fetch_usage_for_account(
         # refresh-token lineage is permanently dead — surface it distinctly
         # (not the generic "refresh-failed") so the store can quarantine
         # instead of retrying a dead token forever.
+        if refresh_token_spent(working_credentials, buffer_ms=0):
+            _log_usage_failure(context, e, kind)
+            _logger.info(
+                "Account %s: refresh-token grant already past its own "
+                "expiry — decided locally from the stored expiry, no "
+                "retry request made. Reporting invalid_grant without a "
+                "POST.",
+                account_num,
+            )
+            return UsageOutcome(
+                None, error="invalid_grant",
+                struck_fp=credential_fingerprint(working_credentials),
+            )
         if refresh_via is not None:
             refresh = refresh_via(account_num, email, working_credentials)
         else:
-            refresh = try_refresh_oauth_credentials(working_credentials)
+            refresh = try_refresh_oauth_credentials(
+                working_credentials, slot=account_num,
+            )
         if not refresh.credentials:
             _log_usage_failure(context, e, kind)
             dead = refresh.error in ("invalid_grant", "no_refresh_token")
