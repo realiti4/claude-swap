@@ -75,6 +75,9 @@ LEGACY_CLAIM_TTL_S = 10.0  # additive-schema overlap with older collectors
 # Fallback span for `UsageStore.mark_at_limit` when the walled row carries no
 # stored reading to key its expiry on (the widest ordinary window: 5h).
 WALL_FALLBACK_S = 18000.0
+# A later fetch lifts a mark only with every window under this: a reading of 99%
+# has been seen under a minute before a real refusal.
+WALL_LIFT_PCT = 95.0
 # How long `UsageStore.mark_refused` keeps an account out of the engine's
 # landing pick (the span, and the reason, of autoswitch's `OVERLOAD_BACKOFF_S`).
 REFUSAL_BAR_S = 900.0
@@ -389,7 +392,7 @@ class UsageEntry:
     # poller) marked this slot at-limit until a persisted deadline that has
     # not yet passed — see UsageStore.mark_at_limit. Overrides last_good for
     # DECISIONS only; display still reads last_good/age_s as measured. A later
-    # fetch under 100% removes the mark (``record``). A LEGACY mark (no
+    # fetch under WALL_LIFT_PCT removes the mark (``record``). A LEGACY mark (no
     # ``walledUuid``) is not walled while the row's own good poll reads every
     # window under 100% — see _wall_is_contradicted.
     walled: bool = False
@@ -793,14 +796,15 @@ def _header_reset(headers: Mapping[str, str], key: str) -> str | None:
 
 
 def _wall_is_contradicted(
-    last_good: object, consecutive_failures: int
+    last_good: object, consecutive_failures: int, under: float = 100.0
 ) -> bool:
     """Whether a reading contradicts a wall mark: its poll succeeded and every
     window it reports (5h, 7d, every per-model one, the pin's ``all`` basis)
-    reads under 100%.
+    reads below ``under`` percent.
 
-    ``record`` asks this of a fetch that started after the mark. ``entries``
-    asks it of the stored reading for a LEGACY mark (no ``walledUuid``), which
+    ``record`` asks this of a fetch that started after the mark, under
+    ``WALL_LIFT_PCT``. ``entries`` asks it, under 100, of the stored reading
+    for a LEGACY mark (no ``walledUuid``), which
     can be another account's 429, attributed to this slot by a wall memo keyed
     on the slot number (one host, one slot), and records no write time and no
     account. A window the reading lacks is not a window at the wall, and a
@@ -809,7 +813,7 @@ def _wall_is_contradicted(
     if consecutive_failures:
         return False
     pcts = [pct for _, pct, _ in oauth.relevant_windows(last_good, ("all",))]
-    return bool(pcts) and max(pcts) < 100.0
+    return bool(pcts) and max(pcts) < under
 
 
 def _walled_decision_value(
@@ -1582,7 +1586,7 @@ class UsageStore:
                     started is not None
                     and marked_at is not None
                     and started > marked_at
-                    and _wall_is_contradicted(usage, 0)
+                    and _wall_is_contradicted(usage, 0, WALL_LIFT_PCT)
                     # A marked per-model window the reading does not list is
                     # not answered by it.
                     and window in (
@@ -1596,7 +1600,8 @@ class UsageStore:
                         row.pop(key, None)
                     _logger.info(
                         "Account %s: a later fetch reads every window under "
-                        "100%%, so its at-limit mark is removed", num
+                        "%d%%, so its at-limit mark is removed",
+                        num, WALL_LIFT_PCT,
                     )
                 # Replace the old, possibly due plan in the outcome transaction
                 # so no collector can slip into a record→replan gap.
@@ -1787,7 +1792,8 @@ class UsageStore:
         repeated call overwrites any prior mark with this newer observation.
 
         ``record`` removes the mark early on a fenced, successful fetch that
-        started after it (``walledAt``), reads every window under 100%, and
+        started after it (``walledAt``), reads every window under
+        ``WALL_LIFT_PCT``, and
         lists the marked per-model window. A failed fetch, or one already in
         flight, lifts nothing. Nor does ``record_header_reading`` (its reply
         carries no per-model window) or ``adopt`` (its reading has no start

@@ -411,7 +411,7 @@ class TestMarkAtLimit:
 
 class TestMarkLift:
     """A fenced good fetch that started after a mark, with every window under
-    100%, removes it."""
+    ``WALL_LIFT_PCT``, removes it."""
 
     FULL_5H = {"five_hour": {"pct": 100.0}, "seven_day": {"pct": 10.0}}
     FABLE_FULL = dict(USAGE, scoped=[{"name": "Fable", "pct": 100.0}])
@@ -467,6 +467,9 @@ class TestMarkLift:
         (USAGE, FetchRecord(usage=FABLE_FULL)),
         # The marked per-model window is not listed by the later reading.
         (FABLE_FULL, FetchRecord(usage=USAGE)),
+        # A reading this close to full can be one from just before a refusal.
+        (USAGE, FetchRecord(usage=dict(USAGE, seven_day={"pct": 99.0}))),
+        (USAGE, FetchRecord(usage=dict(USAGE, seven_day={"pct": 95.0}))),
     ])
     def test_a_reading_that_does_not_contradict_the_mark_keeps_it(
         self, store, clock, before, after
@@ -474,6 +477,14 @@ class TestMarkLift:
         self._mark(store, clock, before)
         self._fetch(store, after)
         assert store.entries(IDENT)["1"].walled
+
+    def test_a_later_reading_under_the_lift_bound_lifts_the_mark(
+        self, store, clock
+    ):
+        self._mark(store, clock)
+        self._fetch(store, FetchRecord(
+            usage=dict(USAGE, seven_day={"pct": 94.0})))
+        assert not store.entries(IDENT)["1"].walled
 
     def test_a_header_reading_lifts_nothing(self, store, clock):
         self._mark(store, clock)
