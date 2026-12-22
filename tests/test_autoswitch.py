@@ -41,6 +41,7 @@ from claude_swap.json_output import (
 from claude_swap.paths import get_credentials_path
 from claude_swap.usage_store import (
     BACKOFF_CAP_S,
+    CLAIM_TTL_S,
     REFUSAL_BAR_S,
     USAGE_HEADER_5H_PCT,
     WALL_FALLBACK_S,
@@ -1630,6 +1631,7 @@ class TestAtLimitWallMarkOverridesTheActiveReading:
         harness.engine.tick()
         assert harness.active_number() == 1
 
+        harness.clock.advance(CLAIM_TTL_S)
         fetch("2", 10.0)
         assert harness.engine.tick() is TickOutcome.SWITCHED
         assert harness.active_number() == 2

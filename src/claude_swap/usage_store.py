@@ -802,13 +802,13 @@ def _wall_is_contradicted(
     window it reports (5h, 7d, every per-model one, the pin's ``all`` basis)
     reads below ``under`` percent.
 
-    ``record`` asks this of a fetch that started after the mark, under
-    ``WALL_LIFT_PCT``. ``entries`` asks it, under 100, of the stored reading
-    for a LEGACY mark (no ``walledUuid``), which
-    can be another account's 429, attributed to this slot by a wall memo keyed
-    on the slot number (one host, one slot), and records no write time and no
-    account. A window the reading lacks is not a window at the wall, and a
-    failed last poll is not a measurement, so neither voids the mark.
+    ``record`` asks this, under ``WALL_LIFT_PCT``, of a fetch that started more
+    than ``CLAIM_TTL_S`` after the mark. ``entries`` asks it, under 100, of the
+    stored reading for a LEGACY mark (no ``walledUuid``), which can be another
+    account's 429, attributed to this slot by a wall memo keyed on the slot
+    number (one host, one slot), and records no write time and no account. A
+    window the reading lacks is not a window at the wall, and a failed last
+    poll is not a measurement, so neither voids the mark.
     """
     if consecutive_failures:
         return False
@@ -1585,8 +1585,12 @@ class UsageStore:
                 if (
                     started is not None
                     and marked_at is not None
-                    and started > marked_at
+                    # ``switch()`` marks then collects in one call, and the
+                    # usage endpoint may trail the refusal.
+                    and started > marked_at + CLAIM_TTL_S
                     and _wall_is_contradicted(usage, 0, WALL_LIFT_PCT)
+                    # The spend cap is no relevant window, but can be the wall.
+                    and (usage.get("spend") or {}).get("pct", 0) < WALL_LIFT_PCT
                     # A marked per-model window the reading does not list is
                     # not answered by it.
                     and window in (
@@ -1792,12 +1796,12 @@ class UsageStore:
         repeated call overwrites any prior mark with this newer observation.
 
         ``record`` removes the mark early on a fenced, successful fetch that
-        started after it (``walledAt``), reads every window under
-        ``WALL_LIFT_PCT``, and
-        lists the marked per-model window. A failed fetch, or one already in
-        flight, lifts nothing. Nor does ``record_header_reading`` (its reply
-        carries no per-model window) or ``adopt`` (its reading has no start
-        time on this clock).
+        started more than ``CLAIM_TTL_S`` (90 s) after it (``walledAt``), reads
+        every window and any spend cap under ``WALL_LIFT_PCT``, and lists the
+        marked per-model window. A failed fetch, or one started sooner, lifts
+        nothing. A header-probe reading (``source: headers``) lifts nothing
+        either, since it lists no 5h or 7d window, and ``adopt`` lifts nothing,
+        since its reading has no start time on this clock.
         """
         now = self.clock()
         fallback = now + WALL_FALLBACK_S

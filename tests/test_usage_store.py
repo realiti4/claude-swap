@@ -410,8 +410,8 @@ class TestMarkAtLimit:
 
 
 class TestMarkLift:
-    """A fenced good fetch that started after a mark, with every window under
-    ``WALL_LIFT_PCT``, removes it."""
+    """A fenced good fetch that started more than ``CLAIM_TTL_S`` after a mark,
+    with every window under ``WALL_LIFT_PCT``, removes it."""
 
     FULL_5H = {"five_hour": {"pct": 100.0}, "seven_day": {"pct": 10.0}}
     FABLE_FULL = dict(USAGE, scoped=[{"name": "Fable", "pct": 100.0}])
@@ -424,7 +424,7 @@ class TestMarkLift:
     def _mark(self, store, clock, before=USAGE):
         self._fetch(store, FetchRecord(usage=before))
         store.mark_at_limit("1", IDENT, ("all",), account_uuid="u")
-        clock.advance(1.0)
+        clock.advance(CLAIM_TTL_S + 1)
 
     def test_a_later_good_fetch_lifts_the_mark_for_good(
         self, store, clock, caplog
@@ -455,10 +455,20 @@ class TestMarkLift:
         ) == {"1"}
         assert store.entries(IDENT)["1"].walled
 
-    def test_a_claim_at_the_instant_of_the_mark_lifts_nothing(self, store):
+    @pytest.mark.parametrize("delay,walled", [
+        (0.0, True),
+        (1.0, True),
+        (CLAIM_TTL_S, True),
+        (CLAIM_TTL_S + 0.5, False),
+    ])
+    def test_only_a_fetch_claimed_past_the_gap_lifts(
+        self, store, clock, delay, walled
+    ):
         store.mark_at_limit("1", IDENT)
-        self._fetch(store, FetchRecord(usage=USAGE))
-        assert store.entries(IDENT)["1"].walled
+        clock.advance(delay)
+        self._fetch(store, FetchRecord(
+            usage=dict(USAGE, seven_day={"pct": 90.0})))
+        assert store.entries(IDENT)["1"].walled is walled
 
     @pytest.mark.parametrize("before,after", [
         (USAGE, FetchRecord(error="timeout")),
@@ -470,6 +480,7 @@ class TestMarkLift:
         # A reading this close to full can be one from just before a refusal.
         (USAGE, FetchRecord(usage=dict(USAGE, seven_day={"pct": 99.0}))),
         (USAGE, FetchRecord(usage=dict(USAGE, seven_day={"pct": 95.0}))),
+        (USAGE, FetchRecord(usage=dict(USAGE, spend={"pct": 95.0}))),
     ])
     def test_a_reading_that_does_not_contradict_the_mark_keeps_it(
         self, store, clock, before, after
