@@ -375,6 +375,51 @@ class TestListJson:
             assert row["usageError"] == "timeout"
             assert row["usageRetryAt"].endswith("Z")
 
+    def test_read_only_list_names_the_live_slot_without_fetching(
+        self, temp_home: Path, mock_claude_config: Path,
+        sample_sequence_data: dict,
+    ):
+        """A read-only pass answers 'which slot is live' from local reads only:
+        no usage or plan fetch, no reserve claim, and on an unchanged tree the
+        same content an ordinary pass reported."""
+        sample_sequence_data["accounts"]["1"]["email"] = "test@example.com"
+        active_creds = json.dumps({"claudeAiOauth": {"accessToken": "sk-active"}})
+        backup_creds = json.dumps({"claudeAiOauth": {"accessToken": "sk-backup"}})
+        usage = {
+            "five_hour": {"pct": 10.0, "resets_at": "2026-01-01T00:00:00Z",
+                          "countdown": "1h", "clock": "01:00"},
+        }
+
+        switcher = ClaudeAccountSwitcher()
+        switcher._setup_directories()
+        switcher._write_json(switcher.sequence_file, sample_sequence_data)
+
+        with patch.object(switcher, "_read_active_credentials",
+                          return_value=ActiveCredentials(active_creds, False)), \
+             patch.object(switcher, "_read_account_credentials", return_value=backup_creds), \
+             patch("claude_swap.oauth.try_fetch_usage_for_account", return_value=oauth.UsageOutcome(usage)):
+            ordinary = switcher.list_accounts(json_output=True)
+
+        with patch.object(switcher, "_read_active_credentials",
+                          return_value=ActiveCredentials(active_creds, False)), \
+             patch.object(switcher, "_read_account_credentials", return_value=backup_creds), \
+             patch("claude_swap.oauth.try_fetch_usage_for_account") as fetch_mock, \
+             patch.object(switcher, "_collect_subscription_plans") as plans_mock, \
+             patch.object(switcher._usage_store, "reserve") as reserve_mock:
+            payload = switcher.list_accounts(json_output=True, read_only=True)
+
+        fetch_mock.assert_not_called()
+        plans_mock.assert_not_called()
+        reserve_mock.assert_not_called()
+        assert payload["activeAccountNumber"] == ordinary["activeAccountNumber"] == 1
+        assert [
+            (a["number"], a["active"], a["usageStatus"], a["usage"])
+            for a in payload["accounts"]
+        ] == [
+            (a["number"], a["active"], a["usageStatus"], a["usage"])
+            for a in ordinary["accounts"]
+        ]
+
 
 def _iso_in(seconds: float) -> str:
     return (
@@ -549,6 +594,58 @@ class TestStatusJson:
             payload = switcher.status(json_output=True)
 
         assert payload["active"]["alias"] == "dev"
+
+    def test_status_read_only_reaches_the_switcher_unfetched(
+        self, temp_home: Path, mock_claude_config: Path,
+        sample_sequence_data: dict,
+    ):
+        """The real chain down to the store, seeded so an empty store cannot
+        pass it by coincidence: no fetch, and the store is not rewritten."""
+        from claude_swap.usage_store import FetchRecord
+
+        sample_sequence_data["accounts"]["1"]["email"] = "test@example.com"
+        active_creds = json.dumps({"claudeAiOauth": {"accessToken": "sk-active"}})
+
+        switcher = ClaudeAccountSwitcher()
+        switcher._setup_directories()
+        switcher._write_json(switcher.sequence_file, sample_sequence_data)
+        switcher._usage_store.record(
+            {"1": FetchRecord(usage={"five_hour": {"pct": 25.0}})},
+            {"1": ("test@example.com", "")},
+        )
+        before = switcher._usage_store.path.read_bytes()
+
+        with patch.object(switcher, "_read_active_credentials",
+                          return_value=ActiveCredentials(active_creds, False)), \
+             patch("claude_swap.oauth.try_fetch_usage_for_account") as fetch_mock:
+            payload = switcher.status(json_output=True, read_only=True)
+
+        fetch_mock.assert_not_called()
+        assert switcher._usage_store.path.read_bytes() == before
+        active = payload["active"]
+        assert (active["number"], active["usageStatus"]) == (1, "ok")
+        assert active["usage"]["fiveHour"]["pct"] == 25.0
+
+    def test_a_read_only_pass_surfaces_an_expired_active_token(
+        self, temp_home: Path, mock_claude_config: Path,
+        sample_sequence_data: dict,
+    ):
+        """Expiry is a pure read, so read-only reports it rather than serving
+        the last reading as current."""
+        from claude_swap.json_output import USAGE_TOKEN_EXPIRED
+
+        sw = ClaudeAccountSwitcher()
+        sw._setup_directories()
+        sw._write_json(sw.sequence_file, sample_sequence_data)
+        expired = json.dumps({"claudeAiOauth": {
+            "accessToken": "old-access", "refreshToken": "old-refresh",
+            "expiresAt": int((time.time() - 3600) * 1000),
+        }})
+        info = (1, "owner@example.com", "", "", True, expired, "")
+
+        entries = sw._collect_usage_entries([info], fetch=set(), read_only=True)
+
+        assert entries["1"].sentinel == USAGE_TOKEN_EXPIRED
 
 
 # --------------------------------------------------------------------------- #

@@ -6914,6 +6914,7 @@ class ClaudeAccountSwitcher:
         fetch: set[str] | None = None,
         *,
         scheduled: bool = False,
+        read_only: bool = False,
     ) -> dict[str, UsageEntry]:
         """Store-backed usage collection: one :class:`UsageEntry` per account.
 
@@ -6929,7 +6930,11 @@ class ClaudeAccountSwitcher:
         is persisted (``_persist_poll_plans``), making every surface inherit
         the same plan. A failed fetch only updates the entry's error/backoff
         fields, so the last-good measurement keeps being served
-        (stale-on-error).
+        (stale-on-error). ``read_only=True`` still runs the dead-token and
+        expired-credential SCANS below (both pure reads, so a quarantined or
+        expired slot still reports its sentinel), but skips every WRITE: no
+        login adopt, no stale-strike clear, no reserve claim, no fetch --
+        nothing is adopted and no refresh grant is consumed.
         """
         store = self._usage_store
         identities = {
@@ -6961,16 +6966,17 @@ class ClaudeAccountSwitcher:
             entry = entries[num]
             _i = info_by_num[num]
             if self._entry_token_dead(entry, num, _i[1], _i[5], _i[4]):
-                if self._active_login_replaced(entry, _i):
+                if not read_only and self._active_login_replaced(entry, _i):
                     relogged.add(num)
                 elif (
-                    (fetch is None or num in fetch)
+                    not read_only
+                    and (fetch is None or num in fetch)
                     and self._session_login_replaced(entry, _i)
                 ):
                     session_relogged.add(num)
                 else:
                     sentinels[num] = USAGE_RELOGIN_REQUIRED
-            elif entry.auth_dead_strikes and entry.token_dead():
+            elif not read_only and entry.auth_dead_strikes and entry.token_dead():
                 # Struck, but no stored source still matches the condemned
                 # generation — the fingerprint healed the verdict.
                 # Clear the stale strike ROW too: display and fetch
@@ -6983,6 +6989,33 @@ class ClaudeAccountSwitcher:
                     [num], {num: identities[num]}, claims={}
                 )
                 entries = store.entries(identities, models)
+
+        now = store.clock()
+        if read_only:
+            # An expired ACTIVE credential gets the same read-only treatment:
+            # a pure read (no reserve claim, no fetch path runs to surface it
+            # otherwise), so it must be checked here rather than left to the
+            # claims-gated loop below, which read-only never reaches.
+            for num, info in info_by_num.items():
+                if num in sentinels or not info[4]:  # info[4] = is_active
+                    continue
+                if entries[num].held(now):
+                    # Held for another machine's reading: that reading, not
+                    # this token's expiry, is what the row reports. Agrees
+                    # with the write-capable path's own held exemption below.
+                    continue
+                active_oauth = oauth.extract_oauth_data(info[5])
+                if active_oauth and oauth.is_oauth_token_expired(
+                    active_oauth.get("expiresAt")
+                ):
+                    sentinels[num] = USAGE_TOKEN_EXPIRED
+            # Skip the reserve claim and the fetch pool:
+            # read-only means the store is served as-is, so no login is
+            # adopted and no refresh grant is consumed.
+            return {
+                num: with_sentinel(entries[num], sentinels.get(num))
+                for num in info_by_num
+            }
         requested = [
             num
             for num in info_by_num
@@ -7016,7 +7049,6 @@ class ClaudeAccountSwitcher:
         # state so the auto engine idle-holds instead of counting the gap
         # toward a spurious failover (Finding 2). When the gate lifts, the
         # fetch path refreshes the token and the sentinel clears itself.
-        now = store.clock()
         for num, info in info_by_num.items():
             if num in sentinels or not info[4]:  # info[4] = is_active
                 continue
@@ -7730,6 +7762,7 @@ class ClaudeAccountSwitcher:
         json_output: bool = False,
         fetch: set[str] | None = None,
         usable_first: bool = False,
+        read_only: bool = False,
     ) -> dict | None:
         """List all managed accounts.
 
@@ -7738,7 +7771,8 @@ class ClaudeAccountSwitcher:
 
         ``fetch`` restricts which accounts *may* be fetched this pass (the TUI
         watch view's adaptive set); ``None`` — the CLI default — leaves every
-        stale account eligible.
+        stale account eligible. ``read_only`` reads the store as-is: no fetch,
+        no login adopt.
 
         ``usable_first`` orders the accounts by when they can serve requests
         (``_usable_first``) and heads each account at a limit with when it is
@@ -7760,8 +7794,11 @@ class ClaudeAccountSwitcher:
             return None
 
         accounts_info = self._build_accounts_info()
-        entries = self._collect_usage_entries(accounts_info, fetch=fetch)
-        plans = self._plans_for_pass(accounts_info, fetch)
+        entries = self._collect_usage_entries(
+            accounts_info, fetch=fetch, read_only=read_only
+        )
+        # read-only never reaches the network, plan fetch included
+        plans = self._plans_for_pass(accounts_info, set() if read_only else fetch)
 
         if json_output:
             return self._build_list_payload(
@@ -7918,6 +7955,8 @@ class ClaudeAccountSwitcher:
         current_email: str,
         org_uuid: str,
         active: ActiveCredentials | None = None,
+        *,
+        read_only: bool = False,
     ) -> tuple[UsageEntry, float | None]:
         """Store-backed usage entry (+ login expiry) for just the active account.
 
@@ -7934,10 +7973,12 @@ class ClaudeAccountSwitcher:
         creds = active.value or ""
         self._record_active_verdict(active)
         info = (int(account_num), current_email, "", org_uuid or "", True, creds, "")
-        entry = self._collect_usage_entries([info])[str(account_num)]
+        entry = self._collect_usage_entries([info], read_only=read_only)[
+            str(account_num)
+        ]
         return entry, oauth.login_expires_at_epoch(creds)
 
-    def _build_status_payload(self) -> dict:
+    def _build_status_payload(self, *, read_only: bool = False) -> dict:
         """Build the ``--status --json`` payload (no active / unmanaged / managed)."""
         identity = self._get_current_account()
         if identity is None:
@@ -7966,7 +8007,7 @@ class ClaudeAccountSwitcher:
         org_uuid = acct.get("organizationUuid", "") or ""
         alias = acct.get("alias", "") or ""
         entry, _login_expires_at = self._active_account_usage(
-            account_num, email, org_uuid, live
+            account_num, email, org_uuid, live, read_only=read_only
         )
         # Decision-grade projection, same rule as the --list payload: stale
         # beyond STALE_OK_S reports unavailable, not "ok" with old numbers.
@@ -8002,10 +8043,12 @@ class ClaudeAccountSwitcher:
             "totalManagedAccounts": len(data.get("accounts", {})),
         }
 
-    def status(self, json_output: bool = False) -> dict | None:
+    def status(
+        self, json_output: bool = False, *, read_only: bool = False
+    ) -> dict | None:
         """Display current account status (or return the schema-v1 payload)."""
         if json_output:
-            return self._build_status_payload()
+            return self._build_status_payload(read_only=read_only)
 
         identity = self._get_current_account()
         if identity is None:
@@ -8038,7 +8081,7 @@ class ClaudeAccountSwitcher:
             )
             print(f"  {dimmed(f'Total managed accounts: {total}')}")
             entry, login_expires_at = self._active_account_usage(
-                account_num, email, org_uuid, live
+                account_num, email, org_uuid, live, read_only=read_only
             )
             layout = self._bar_layout(indent=2, blocks=[(entry, login_expires_at)])
             for line in _usage_entry_lines(entry, login_expires_at, account_num, layout):

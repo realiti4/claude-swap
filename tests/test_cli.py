@@ -180,6 +180,7 @@ class TestCLI:
             show_token_status=True,
             json_output=False,
             usable_first=False,
+            read_only=False,
         )
 
     def test_usable_first_flag_requires_list(self, capsys):
@@ -209,6 +210,7 @@ class TestCLI:
             show_token_status=False,
             json_output=json_output,
             usable_first=True,
+            read_only=False,
         )
 
     def test_strategy_best_requires_switch(self, capsys):
@@ -1675,7 +1677,8 @@ class TestSubcommandAliases:
             switcher_cls.return_value.list_accounts.return_value = payload
             cli.main()
         switcher_cls.return_value.list_accounts.assert_called_once_with(
-            show_token_status=False, json_output=True, usable_first=False,
+            show_token_status=False, json_output=True,
+            usable_first=False, read_only=False,
         )
 
     def test_run_subcommand_still_dispatches(self, tmp_path):
@@ -1746,7 +1749,8 @@ class TestJsonOutputCli:
             cli.main()
 
         switcher_cls.return_value.list_accounts.assert_called_once_with(
-            show_token_status=False, json_output=True, usable_first=False,
+            show_token_status=False, json_output=True,
+            usable_first=False, read_only=False,
         )
         out = capsys.readouterr().out
         assert json.loads(out) == payload  # exactly one JSON object, no extra text
@@ -1783,6 +1787,31 @@ class TestJsonOutputCli:
         assert out["models"] == ["Fable"]
         assert out["modelSource"] == "cli"
         assert out["switched"] is True
+
+    def test_read_only_rejected_without_list_or_status(self, capsys):
+        with patch.object(sys, "argv", ["claude-swap", "--switch", "--read-only"]):
+            with pytest.raises(SystemExit) as excinfo:
+                cli.main()
+        assert excinfo.value.code == 2
+        assert "--read-only can only be used with 'list' or 'status'" in \
+            capsys.readouterr().err
+
+    @pytest.mark.parametrize("argv, method, expected", [
+        (["list", "--json", "--read-only"], "list_accounts",
+         {"show_token_status": False, "json_output": True,
+          "usable_first": False, "read_only": True}),
+        (["status", "--read-only"], "status",
+         {"json_output": False, "read_only": True}),
+    ])
+    def test_read_only_is_forwarded(self, argv, method, expected):
+        with patch("claude_swap.cli.ClaudeAccountSwitcher") as switcher_cls, \
+             patch.object(sys, "argv", ["claude-swap", *argv]), \
+             patch("os.geteuid", return_value=1000, create=True), \
+             patch("claude_swap.update_check.check_for_update", return_value=None):
+            getattr(switcher_cls.return_value, method).return_value = None
+            cli.main()
+
+        getattr(switcher_cls.return_value, method).assert_called_once_with(**expected)
 
     def test_error_envelope_on_stdout_with_exit_1(self, capsys):
         from claude_swap.exceptions import ConfigError
