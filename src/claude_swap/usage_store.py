@@ -1800,8 +1800,8 @@ class UsageStore:
 
         ``claim`` is the reply's
         ``anthropic-ratelimit-unified-representative-claim``, which names the
-        limit: it is the marked window instead of the guess, and only a reading
-        that lists that window lifts the mark.
+        limit: its window (the claim itself when unknown) is marked instead of
+        the guess, and only a reading that lists that window lifts the mark.
 
         ``record`` removes the mark early on a fenced, successful fetch that
         started more than ``CLAIM_TTL_S`` (90 s) after it (``walledAt``), reads
@@ -1848,6 +1848,7 @@ class UsageStore:
                 row["walledClaim"] = claim
                 row["walledWindow"] = {
                     "five_hour": oauth.FIVE_HOUR_LABEL, "seven_day": "7d",
+                    **{c: name for name, c in oauth._UNIFIED_SCOPED_WINDOWS.values()},
                 }.get(claim, claim)
             else:
                 row.pop("walledClaim", None)

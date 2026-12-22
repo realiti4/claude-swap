@@ -536,6 +536,22 @@ class TestMarkLift:
         assert not store.entries(IDENT)["1"].walled
         assert "walledClaim" not in store._read_rows()["1"]
 
+    @pytest.mark.parametrize("after,walled", [
+        (dict(USAGE, scoped=[{"name": "Fable", "pct": 10.0}]), False),
+        (USAGE, True),
+    ])
+    def test_a_scoped_claim_names_its_window(self, store, clock, after, walled):
+        self._fetch(store, FetchRecord(usage=USAGE))
+        store.mark_at_limit(
+            "1", IDENT, ("all",), account_uuid="u",
+            claim="seven_day_overage_included",
+        )
+        assert store._read_rows()["1"]["walledWindow"] == "Fable"
+        clock.advance(CLAIM_TTL_S + 1)
+        self._fetch(store, FetchRecord(usage=after))
+
+        assert store.entries(IDENT)["1"].walled is walled
+
     def test_a_mark_without_a_claim_drops_the_old_one(self, store, clock):
         store.mark_at_limit("1", IDENT, claim="overage")
         store.mark_at_limit("1", IDENT)

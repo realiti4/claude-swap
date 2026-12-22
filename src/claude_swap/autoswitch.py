@@ -58,6 +58,8 @@ from claude_swap import oauth, poll_policy
 from claude_swap.exceptions import ClaudeSwitchError, LockError
 from claude_swap.json_output import (
     SCHEMA_VERSION,
+    USAGE_FOREIGN_CREDENTIAL,
+    USAGE_NO_CREDENTIALS,
     USAGE_RELOGIN_REQUIRED,
     USAGE_TOKEN_EXPIRED,
 )
@@ -1210,6 +1212,19 @@ def _blind_detail(binding: BindingWindow | None, entry: UsageEntry | None) -> st
     )
 
 
+def _open_report(state: dict, now: float) -> dict | None:
+    """The state's ``report`` that no engine has answered, while it is at most
+    ``REPORT_WAIT_S`` old."""
+    report, answer = state.get("report"), state.get("reportAnswer")
+    at = report.get("at") if isinstance(report, dict) else None
+    if not isinstance(at, (int, float)) or now - at > REPORT_WAIT_S:
+        return None
+    answered = answer.get("at") if isinstance(answer, dict) else None
+    if isinstance(answered, (int, float)) and at <= answered:
+        return None
+    return report
+
+
 def _ask_live_engine(
     switcher: ClaudeAccountSwitcher, number: str, kind: str
 ) -> dict | None:
@@ -1217,31 +1232,44 @@ def _ask_live_engine(
     None when no LIVE engine is running to give one."""
     backup_dir = switcher.backup_dir
     path = backup_dir / STATE_FILENAME
-    with FileLock(backup_dir / STATE_LOCK_FILENAME):
-        state = _read_state_file(path)
-        at = switcher._usage_store.clock()
-        state["schemaVersion"] = STATE_SCHEMA_VERSION
-        state["report"] = {"at": at, "number": number, "kind": kind}
-        atomic_write_json(path, state)
+    clock = switcher._usage_store.clock
     live = FileLock(backup_dir / LIVE_LOCK_FILENAME, timeout=0)
     try:
-        # An engine starting in this instant loses the lock, and takes it on its next tick.
+        # An engine starting in this instant loses the lock: a loop takes it on
+        # its next tick, `cswap auto --once` runs its one tick as a dry run.
         if live.acquire():
             live.release()
             return None
     except (OSError, LockError):
         return None
-    deadline = time.monotonic() + REPORT_WAIT_S
-    while time.monotonic() < deadline:
-        answer = _read_state_file(path).get("reportAnswer")
-        if (
-            isinstance(answer, dict)
-            and isinstance(answer.get("at"), (int, float))
-            and answer["at"] >= at
-        ):
-            return answer
-        time.sleep(REPORT_ANSWER_POLL_S)
-    return {"until": switcher._usage_store.clock() + REPORT_WAIT_S}
+    try:
+        with FileLock(backup_dir / STATE_LOCK_FILENAME):
+            state = _read_state_file(path)
+            at = clock()
+            unheard = _open_report(state, at) or {}
+            # One report is held, and a refusal or burst is nowhere else: it
+            # outlives a later report on the same slot.
+            if unheard.get("number") == number and unheard.get("kind") in (
+                "refused", "overload"
+            ):
+                kind = unheard["kind"]
+            state["schemaVersion"] = STATE_SCHEMA_VERSION
+            state["report"] = {"at": at, "number": number, "kind": kind}
+            atomic_write_json(path, state)
+    except (OSError, LockError) as exc:
+        _logger.warning(f"report not left for the engine: {exc}")
+    else:
+        deadline = time.monotonic() + REPORT_WAIT_S
+        while time.monotonic() < deadline:
+            answer = _read_state_file(path).get("reportAnswer")
+            if (
+                isinstance(answer, dict)
+                and isinstance(answer.get("at"), (int, float))
+                and answer["at"] >= at
+            ):
+                return answer
+            time.sleep(REPORT_ANSWER_POLL_S)
+    return {"until": clock() + REPORT_WAIT_S}
 
 
 def report_reply(
@@ -1303,6 +1331,9 @@ def report_reply(
     )[active]
     moved = (
         active not in (None, number)
+        and entry.sentinel not in (
+            USAGE_NO_CREDENTIALS, USAGE_RELOGIN_REQUIRED, USAGE_FOREIGN_CREDENTIAL,
+        )
         and not entry.walled
         and entry.refused_until is None
         and (headroom is None or headroom > 0)
@@ -4966,15 +4997,11 @@ class AutoSwitchEngine:
         self._wake.set()
 
     def _unheard_report(self) -> dict | None:
-        """The state file's ``report`` this LIVE engine has yet to take up,
-        while it is at most ``REPORT_WAIT_S`` old."""
+        """The state file's open report this LIVE engine has yet to take up."""
         if self.dry_run:
             return None
-        report = self._read_state().get("report")
-        at = report.get("at") if isinstance(report, dict) else None
-        if not isinstance(at, (int, float)) or at <= self._heard_at:
-            return None
-        return report if self.clock() - at <= REPORT_WAIT_S else None
+        report = _open_report(self._read_state(), self.clock())
+        return report if report and report["at"] > self._heard_at else None
 
     def _listen_for_reports(self, done: threading.Event) -> None:
         """Cut the sleep short when a report arrives, until ``done``."""

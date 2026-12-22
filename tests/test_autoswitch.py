@@ -34,8 +34,12 @@ from claude_swap.autoswitch import (
     UnquarantineEvent,
     pct_label,
 )
+from claude_swap.exceptions import LockError
 from claude_swap.json_output import (
+    USAGE_API_KEY,
     USAGE_FOREIGN_CREDENTIAL,
+    USAGE_KEYCHAIN_UNAVAILABLE,
+    USAGE_NO_CREDENTIALS,
     USAGE_RELOGIN_REQUIRED,
     USAGE_TOKEN_EXPIRED,
 )
@@ -16090,6 +16094,24 @@ class TestReportReply:
     def _report(self, h, number, kind, **kw):
         return autoswitch.report_reply(self._caller(h), number, kind, **kw)
 
+    def _leave(self, h, monkeypatch, kind, number="1", **kw):
+        """Report while the LIVE engine is not looking: the caller gives up."""
+        with monkeypatch.context() as m:
+            m.setattr(autoswitch, "REPORT_WAIT_S", 0.02)
+            self._report(h, number, kind, **kw)
+
+    @staticmethod
+    def _overlay(monkeypatch, num, sentinel):
+        """Make slot ``num`` read with the collector's ``sentinel``."""
+        real = ClaudeAccountSwitcher.usage_entries_by_account
+
+        def entries(switcher, **kw):
+            out = real(switcher, **kw)
+            out[num] = replace(out[num], sentinel=sentinel)
+            return out
+
+        monkeypatch.setattr(ClaudeAccountSwitcher, "usage_entries_by_account", entries)
+
     @staticmethod
     @contextmanager
     def _running(engine):
@@ -16146,6 +16168,7 @@ class TestReportReply:
         assert answer == {"moved": False, "until": pytest.approx(reset)}
         assert self._entry(h, "1").walled_window == "7d"
         assert h.active_number() == 1
+        assert "report" not in h.state()
 
     def test_a_dry_run_engine_does_not_hear_a_report(self, h):
         h.engine.stop()
@@ -16153,6 +16176,9 @@ class TestReportReply:
         reset = h.clock.now + 1000
         with self._running(engine) as (delays, _):
             answer = self._report(h, "1", "limit", reset=reset)
+            # One a LIVE engine left behind: a dry run does not take it up.
+            report = {"at": h.clock.now, "number": "1", "kind": "refused"}
+            engine._mutate_state(lambda state: state.update(report=report))
             assert engine._unheard_report() is None
             assert len(delays) == 1
 
@@ -16170,10 +16196,9 @@ class TestReportReply:
         })
         with self._running(h.engine):
             answer = self._report(h, "1", "limit", reset=now + 3000)
-            look = h.engine._sleep_until_ts
 
-        assert answer == {"moved": False, "until": look}
-        assert look == pytest.approx(now + 3000 + autoswitch.RESET_SLACK_S, abs=1)
+        look = now + 3000 + autoswitch.RESET_SLACK_S
+        assert answer == {"moved": False, "until": pytest.approx(look, abs=1)}
 
     def test_a_live_engine_that_does_not_answer_is_waited_for_only_so_long(
         self, h, monkeypatch
@@ -16182,7 +16207,8 @@ class TestReportReply:
 
         answer = self._report(h, "1", "refused")  # LIVE lock held, no loop
 
-        assert answer == {"moved": False, "until": pytest.approx(h.clock.now + 0.03)}
+        until = pytest.approx(h.clock.now + 0.03, abs=0.001)
+        assert answer == {"moved": False, "until": until}
 
     def test_refused_leaves_stays_barred_and_a_hand_switch_back_holds(self, h):
         def decisions():
@@ -16221,12 +16247,13 @@ class TestReportReply:
         ]
         assert h.engine.overloaded_account == "1"
 
-    def test_headers_are_heard_only_when_the_reading_was_recorded(self, h):
-        h.engine.stop()
-        self._report(h, "1", "headers", headers={})
+    def test_headers_are_heard_only_when_the_reading_was_recorded(
+        self, h, monkeypatch
+    ):
+        self._leave(h, monkeypatch, "headers", headers={})
         assert "report" not in h.state()
 
-        self._report(h, "1", "headers", headers={
+        self._leave(h, monkeypatch, "headers", headers={
             "anthropic-ratelimit-unified-5h-utilization": "0.42",
         })
 
@@ -16281,8 +16308,8 @@ class TestReportReply:
         assert len(self._switches(h)) == 1
 
     def test_a_report_older_than_the_wait_moves_nothing(self, h, monkeypatch):
+        self._leave(h, monkeypatch, "refused")
         h.engine.stop()
-        self._report(h, "1", "refused")  # written, no engine to hear it
         engine = h._make_engine()
         assert engine._unheard_report()["number"] == "1", "control: fresh is heard"
 
@@ -16355,6 +16382,134 @@ class TestReportReply:
             assert asleep.wait(5)
 
         assert delays[-1] >= 30
+
+    @pytest.mark.parametrize("later,kw", [
+        ("headers", {"headers": {
+            "anthropic-ratelimit-unified-5h-utilization": "0.42",
+        }}),
+        ("limit", {"reset": 0.0}),  # a mark already over
+    ])
+    def test_a_later_report_does_not_lose_an_unheard_refusal(
+        self, h, monkeypatch, later, kw
+    ):
+        self._leave(h, monkeypatch, "refused")
+        first = h.state()["report"]["at"]
+        self._leave(h, monkeypatch, later, **kw)
+        assert h.state()["report"]["at"] > first  # a running tick missed it
+
+        with self._running(h.engine):
+            pass
+
+        assert h.active_number() == 2
+        assert self._switches(h)[-1].detail == "the API refused requests on it"
+
+    @pytest.mark.parametrize("closed", ["answered", "too old", "another slot"])
+    def test_a_closed_refusal_lends_its_kind_to_nothing(
+        self, h, monkeypatch, closed
+    ):
+        self._leave(h, monkeypatch, "refused")
+        number = "1"
+        if closed == "answered":
+            answer = {"at": h.state()["report"]["at"], "until": 0}
+            h.engine._mutate_state(lambda state: state.update(reportAnswer=answer))
+        elif closed == "too old":
+            h.clock.advance(autoswitch.REPORT_WAIT_S + 1)
+        else:
+            number = "2"
+            h.make_live("b@example.com", 2)
+            h.set_active(2)
+
+        self._leave(h, monkeypatch, "headers", number, headers={
+            "anthropic-ratelimit-unified-5h-utilization": "0.42",
+        })
+
+        assert h.state()["report"]["kind"] == "headers"
+
+    def test_a_second_engine_does_not_act_on_an_answered_report(self, h):
+        with self._running(h.engine):
+            assert self._report(h, "1", "refused")["moved"]
+        h.make_live("a@example.com", 1)
+        h.set_active(1)
+        engine = h._make_engine()
+        assert engine._live_lock is not None, "premise: it is LIVE"
+
+        with self._running(engine):
+            pass
+
+        assert h.active_number() == 1
+        assert len(self._switches(h)) == 1
+
+    @pytest.mark.parametrize("sentinel,moved", [
+        (USAGE_NO_CREDENTIALS, False),
+        (USAGE_RELOGIN_REQUIRED, False),
+        (USAGE_FOREIGN_CREDENTIAL, False),
+        (USAGE_API_KEY, True),
+        (USAGE_TOKEN_EXPIRED, True),
+        (USAGE_KEYCHAIN_UNAVAILABLE, True),
+    ])
+    def test_a_login_with_no_usable_credential_is_not_moved_to(
+        self, h, monkeypatch, sentinel, moved
+    ):
+        self._overlay(monkeypatch, "1", sentinel)
+
+        answer = self._report(h, "2", "refused")
+
+        assert answer == {"moved": moved, "until": None}
+
+    @pytest.mark.parametrize("unusable", [
+        "walled", "walled, token expired", "refused", "full", "dead login",
+    ])
+    def test_a_report_elsewhere_does_not_call_an_unusable_active_moved_to(
+        self, h, monkeypatch, unusable
+    ):
+        store = h.switcher._usage_store
+        until = None
+        if unusable.startswith("walled"):
+            until = h.clock.now + 1000
+            store.mark_at_limit("1", self._ids("1"), wall_until=until)
+            if unusable != "walled":
+                self._overlay(monkeypatch, "1", USAGE_TOKEN_EXPIRED)
+        elif unusable == "refused":
+            until = h.clock.now + REFUSAL_BAR_S
+            store.mark_refused("1", self._ids("1"))
+        elif unusable == "full":
+            self._usage_rows(h, {"1": _usage(100.0)})
+        else:
+            for _ in range(2):  # a lone first strike is doubted as a race
+                store.record({"1": FetchRecord(error="invalid_grant")}, self._ids("1"))
+            entries = self._caller(h).usage_entries_by_account(fetch=set())
+            assert entries["1"].sentinel == USAGE_RELOGIN_REQUIRED, "premise"
+
+        answer = self._report(h, "2", "refused")
+
+        if until is not None:
+            until = pytest.approx(until, abs=0.01)
+        assert answer == {"moved": False, "until": until}
+
+    @pytest.mark.parametrize("failing", ["lock", "write"])
+    def test_a_state_file_it_cannot_write_reads_as_no_answer_in_time(
+        self, h, monkeypatch, failing
+    ):
+        real_lock = autoswitch.FileLock
+
+        def lock(path, **kw):
+            if path.name == autoswitch.STATE_LOCK_FILENAME:
+                raise LockError("held")
+            return real_lock(path, **kw)
+
+        def write(path, data):
+            raise OSError("disk full")
+
+        if failing == "lock":
+            monkeypatch.setattr(autoswitch, "FileLock", lock)
+        else:
+            monkeypatch.setattr(autoswitch, "atomic_write_json", write)
+
+        answer = self._report(h, "1", "refused")
+
+        until = pytest.approx(h.clock.now + autoswitch.REPORT_WAIT_S, abs=0.01)
+        assert answer == {"moved": False, "until": until}
+        assert self._entry(h, "1").refused_until
 
     @pytest.mark.parametrize("ending", ["stop", "exception"])
     def test_no_report_writes_nothing_and_the_listener_ends_with_the_loop(
