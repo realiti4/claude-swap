@@ -489,12 +489,15 @@ class TestMarkLift:
         self._fetch(store, after)
         assert store.entries(IDENT)["1"].walled
 
+    @pytest.mark.parametrize("after", [
+        dict(USAGE, seven_day={"pct": 94.0}),
+        dict(USAGE, spend={"pct": 94.0}),
+    ])
     def test_a_later_reading_under_the_lift_bound_lifts_the_mark(
-        self, store, clock
+        self, store, clock, after
     ):
         self._mark(store, clock)
-        self._fetch(store, FetchRecord(
-            usage=dict(USAGE, seven_day={"pct": 94.0})))
+        self._fetch(store, FetchRecord(usage=after))
         assert not store.entries(IDENT)["1"].walled
 
     def test_a_header_reading_lifts_nothing(self, store, clock):

@@ -1527,8 +1527,8 @@ class UsageStore:
         only the claim and are otherwise never persisted, save the refused
         credential stamp one may carry. Unfenced callers
         (no ``claims``) defer to a live lease but never to an expired one.
-        A fenced success that started after a wall mark and contradicts it
-        removes the mark (see ``mark_at_limit``).
+        A fenced success that started more than ``CLAIM_TTL_S`` after a wall
+        mark and contradicts it removes the mark (see ``mark_at_limit``).
         Returns the accepted slots.
         """
         if not outcomes:
@@ -1799,9 +1799,9 @@ class UsageStore:
         started more than ``CLAIM_TTL_S`` (90 s) after it (``walledAt``), reads
         every window and any spend cap under ``WALL_LIFT_PCT``, and lists the
         marked per-model window. A failed fetch, or one started sooner, lifts
-        nothing. A header-probe reading (``source: headers``) lifts nothing
-        either, since it lists no 5h or 7d window, and ``adopt`` lifts nothing,
-        since its reading has no start time on this clock.
+        nothing. Nothing else lifts it: ``record_header_reading`` and ``adopt``
+        never check, and a header-probe reading (``source: headers``) does not
+        count as complete here.
         """
         now = self.clock()
         fallback = now + WALL_FALLBACK_S

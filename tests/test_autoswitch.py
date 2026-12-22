@@ -41,7 +41,6 @@ from claude_swap.json_output import (
 from claude_swap.paths import get_credentials_path
 from claude_swap.usage_store import (
     BACKOFF_CAP_S,
-    CLAIM_TTL_S,
     REFUSAL_BAR_S,
     USAGE_HEADER_5H_PCT,
     WALL_FALLBACK_S,
@@ -1614,6 +1613,8 @@ class TestAtLimitWallMarkOverridesTheActiveReading:
     def test_a_marked_peer_is_taken_once_a_later_fetch_contradicts_the_mark(
         self, harness, no_usage_fetch
     ):
+        from claude_swap.usage_store import CLAIM_TTL_S
+
         store = harness.switcher._usage_store
         emails = {"1": "a@example.com", "2": "b@example.com", "3": "c@example.com"}
         ident = {num: (email, "") for num, email in emails.items()}
