@@ -257,8 +257,8 @@ class TestExtendedTrust:
 class TestMarkAtLimit:
     """Rule 2: an out-of-band at-limit signal the poller cannot see
     (the pin's own 429 on /v1/messages, via UsageStore.mark_at_limit) makes
-    decision_value() report the slot full until a persisted deadline, whatever
-    a poll taken meanwhile says."""
+    decision_value() report the slot full until a persisted deadline, or until
+    a later fenced fetch contradicts it (see TestMarkLift)."""
 
     def _usage_resetting_at(self, clock, seconds_ahead):
         from datetime import datetime, timezone
@@ -295,7 +295,7 @@ class TestMarkAtLimit:
         assert store.entries(IDENT)["1"].decision_value() == {
             "five_hour": {"pct": 100.0, "resets_at": iso},
             "seven_day": {"pct": 10.0},
-        }  # ...does not clear the mark early, but the polled seven_day
+        }  # ...unfenced, so the mark stays, but the polled seven_day
         # (no resets_at this time) still passes through unchanged.
 
         clock.advance(301.0)  # past the mark's own deadline
@@ -409,6 +409,92 @@ class TestMarkAtLimit:
             assert not store.entries(IDENT)["1"].walled
 
 
+class TestMarkLift:
+    """A fenced good fetch that started after a mark, with every window under
+    100%, removes it."""
+
+    FULL_5H = {"five_hour": {"pct": 100.0}, "seven_day": {"pct": 10.0}}
+    FABLE_FULL = dict(USAGE, scoped=[{"name": "Fable", "pct": 100.0}])
+    MARK = ("walledUntil", "walledAt", "walledUuid", "walledWindow")
+
+    def _fetch(self, store, record):
+        claims = store.claim(["1"], IDENT)
+        store.record({"1": record}, IDENT, claims=claims)
+
+    def _mark(self, store, clock, before=USAGE):
+        self._fetch(store, FetchRecord(usage=before))
+        store.mark_at_limit("1", IDENT, ("all",), account_uuid="u")
+        clock.advance(1.0)
+
+    def test_a_later_good_fetch_lifts_the_mark_for_good(
+        self, store, clock, caplog
+    ):
+        self._mark(store, clock)
+        with caplog.at_level(logging.INFO, logger="claude-swap"):
+            self._fetch(store, FetchRecord(usage=USAGE))
+
+        entry = store.entries(IDENT)["1"]
+        assert not entry.walled
+        assert entry.decision_value() == USAGE
+        assert not set(self.MARK) & set(store._read_rows()["1"])
+        assert "Account 1" in caplog.text
+
+        self._fetch(store, FetchRecord(error="timeout"))
+        assert not store.entries(IDENT)["1"].walled
+
+    @pytest.mark.parametrize("delay", [1.0, CLAIM_TTL_S + 1])
+    def test_a_fetch_in_flight_when_the_mark_was_written_lifts_nothing(
+        self, store, clock, delay
+    ):
+        claims = store.claim(["1"], IDENT)
+        clock.advance(1.0)
+        store.mark_at_limit("1", IDENT)
+        clock.advance(delay)
+        assert store.record(
+            {"1": FetchRecord(usage=USAGE)}, IDENT, claims=claims
+        ) == {"1"}
+        assert store.entries(IDENT)["1"].walled
+
+    def test_a_claim_at_the_instant_of_the_mark_lifts_nothing(self, store):
+        store.mark_at_limit("1", IDENT)
+        self._fetch(store, FetchRecord(usage=USAGE))
+        assert store.entries(IDENT)["1"].walled
+
+    @pytest.mark.parametrize("before,after", [
+        (USAGE, FetchRecord(error="timeout")),
+        (USAGE, FetchRecord(usage=FULL_5H)),
+        (USAGE, FetchRecord(usage=dict(USAGE, seven_day={"pct": 100.0}))),
+        (USAGE, FetchRecord(usage=FABLE_FULL)),
+        # The marked per-model window is not listed by the later reading.
+        (FABLE_FULL, FetchRecord(usage=USAGE)),
+    ])
+    def test_a_reading_that_does_not_contradict_the_mark_keeps_it(
+        self, store, clock, before, after
+    ):
+        self._mark(store, clock, before)
+        self._fetch(store, after)
+        assert store.entries(IDENT)["1"].walled
+
+    def test_a_header_reading_lifts_nothing(self, store, clock):
+        self._mark(store, clock)
+        assert store.record_header_reading("1", IDENT, {
+            usage_store.USAGE_HEADER_5H_PCT: "0.1",
+            usage_store.USAGE_HEADER_7D_PCT: "0.1",
+        })
+        assert store.entries(IDENT)["1"].walled
+
+    def test_an_unfenced_record_lifts_nothing(self, store, clock):
+        self._mark(store, clock)
+        store.record({"1": FetchRecord(usage=USAGE)}, IDENT)
+        assert store.entries(IDENT)["1"].walled
+
+    def test_a_second_mark_after_a_lift_walls_again(self, store, clock):
+        self._mark(store, clock)
+        self._fetch(store, FetchRecord(usage=USAGE))
+        store.mark_at_limit("1", IDENT)
+        assert store.entries(IDENT)["1"].walled
+
+
 class TestMarkRefused:
     """``mark_refused``: the API refused a model request on this account. Not
     a wall: the poll still reads the account as it measures it, and the mark
@@ -432,8 +518,8 @@ class TestMarkRefused:
 
 class TestWallMarkIdentity:
     """A wall mark belongs to the account that drew the 429. A mark written
-    by a caller that names the account (``account_uuid``) is trusted for its
-    whole span, as ``TestMarkAtLimit`` pins. A LEGACY mark (the row has no
+    by a caller that names the account (``account_uuid``) is not voided by the
+    stored reading (only ``TestMarkLift``'s later fetch removes it). A LEGACY mark (the row has no
     ``walledUuid`` key: written before marks recorded their account, when the
     pin's slot-keyed wall memo could attribute a 429 to the wrong slot) names
     nobody, so it holds only while nothing measured contradicts it."""

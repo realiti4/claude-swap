@@ -388,9 +388,10 @@ class UsageEntry:
     # An out-of-band signal (the pin's own 429 on /v1/messages, not this
     # poller) marked this slot at-limit until a persisted deadline that has
     # not yet passed — see UsageStore.mark_at_limit. Overrides last_good for
-    # DECISIONS only; display still reads last_good/age_s as measured. A
-    # LEGACY mark (no ``walledUuid``) is not walled while the row's own good
-    # poll reads every window under 100% — see _legacy_wall_is_contradicted.
+    # DECISIONS only; display still reads last_good/age_s as measured. A later
+    # fetch under 100% removes the mark (``record``). A LEGACY mark (no
+    # ``walledUuid``) is not walled while the row's own good poll reads every
+    # window under 100% — see _wall_is_contradicted.
     walled: bool = False
     # The mark's own deadline (epoch seconds), while `walled` -- the synthetic
     # reading `decision_value()` builds keys its `resets_at` on this, not the
@@ -791,18 +792,18 @@ def _header_reset(headers: Mapping[str, str], key: str) -> str | None:
         return None
 
 
-def _legacy_wall_is_contradicted(
+def _wall_is_contradicted(
     last_good: object, consecutive_failures: int
 ) -> bool:
-    """Whether the row's own reading shows a LEGACY wall mark is not that
-    account's: its last poll succeeded and every window it reports (5h, 7d,
-    every per-model one, the pin's ``all`` basis) reads under 100%.
+    """Whether a reading contradicts a wall mark: its poll succeeded and every
+    window it reports (5h, 7d, every per-model one, the pin's ``all`` basis)
+    reads under 100%.
 
-    A mark written before marks recorded their account (no ``walledUuid``)
-    can be another account's 429, attributed to this slot by a wall memo
-    keyed on the slot number (one host, one slot). It records no write
-    time and no account, so nothing but the row's own measurement can answer
-    for it. A window the reading lacks is not a window at the wall, and a
+    ``record`` asks this of a fetch that started after the mark. ``entries``
+    asks it of the stored reading for a LEGACY mark (no ``walledUuid``), which
+    can be another account's 429, attributed to this slot by a wall memo keyed
+    on the slot number (one host, one slot), and records no write time and no
+    account. A window the reading lacks is not a window at the wall, and a
     failed last poll is not a measurement, so neither voids the mark.
     """
     if consecutive_failures:
@@ -1269,7 +1270,7 @@ class UsageStore:
         wall mark expires at) but is not itself read here: the walled flag on
         each row is a deadline comparison against ``now``, which a LEGACY
         mark (no ``walledUuid``) also needs the row's own reading to leave
-        standing (see ``_legacy_wall_is_contradicted``)."""
+        standing (see ``_wall_is_contradicted``)."""
         now = self.clock()
         rows = self._read_rows()
         out: dict[str, UsageEntry] = {}
@@ -1361,7 +1362,7 @@ class UsageStore:
                 and now < walled_until
                 and (
                     "walledUuid" in row
-                    or not _legacy_wall_is_contradicted(
+                    or not _wall_is_contradicted(
                         last_good, consecutive_failures
                     )
                 ),
@@ -1522,6 +1523,8 @@ class UsageStore:
         only the claim and are otherwise never persisted, save the refused
         credential stamp one may carry. Unfenced callers
         (no ``claims``) defer to a live lease but never to an expired one.
+        A fenced success that started after a wall mark and contradicts it
+        removes the mark (see ``mark_at_limit``).
         Returns the accepted slots.
         """
         if not outcomes:
@@ -1538,6 +1541,10 @@ class UsageStore:
                 if rec.rejected_fp is not None:
                     row["rejectedFingerprint"] = rec.rejected_fp
                 return
+            # The claim's stamp is when this fetch started; unfenced, unknown.
+            started = (
+                None if claims is None else _num_or_none(row.get("lastAttemptAt"))
+            )
             row["lastAttemptAt"] = now
             if rec.plan:
                 row["plan"] = rec.plan
@@ -1569,6 +1576,28 @@ class UsageStore:
                     )
                 row["lastGood"] = usage
                 row["fetchedAt"] = now
+                marked_at = _num_or_none(row.get("walledAt"))
+                window = row.get("walledWindow")
+                if (
+                    started is not None
+                    and marked_at is not None
+                    and started > marked_at
+                    and _wall_is_contradicted(usage, 0)
+                    # A marked per-model window the reading does not list is
+                    # not answered by it.
+                    and window in (
+                        None, oauth.FIVE_HOUR_LABEL, "7d", oauth.REJECTED_LABEL,
+                        *(w[0] for w in oauth.relevant_windows(usage, ("all",))),
+                    )
+                ):
+                    for key in (
+                        "walledUntil", "walledAt", "walledUuid", "walledWindow"
+                    ):
+                        row.pop(key, None)
+                    _logger.info(
+                        "Account %s: a later fetch reads every window under "
+                        "100%%, so its at-limit mark is removed", num
+                    )
                 # Replace the old, possibly due plan in the outcome transaction
                 # so no collector can slip into a record→replan gap.
                 plan = plans.get(num) if plans is not None else None
@@ -1729,9 +1758,9 @@ class UsageStore:
 
         ``account_uuid`` is the roster's account on ``num`` when the caller
         names it, stored as ``walledUuid``. The key's presence (a null value
-        when the uuid is unknown) is what makes the mark trusted for its
-        whole span; a mark without it is LEGACY and yields to the row's own
-        reading (see ``_legacy_wall_is_contradicted``). A mark kept past an
+        when the uuid is unknown) makes the stored reading unable to void the
+        mark; a mark without it is LEGACY and yields to the row's own
+        reading (see ``_wall_is_contradicted``). A mark kept past an
         account change needs no check of its own: the row's
         (email, organizationUuid) guard already reads another account's row
         as empty and replaces it on the next write.
@@ -1754,9 +1783,15 @@ class UsageStore:
         (``oauth.five_hour_live``) takes no part in the span, and is never the
         window marked full (see ``walledWindow``). While the mark has not
         expired, ``entries()`` reports the slot as walled and
-        ``UsageEntry.decision_value()`` reads it full for decisions, whatever
-        a later poll says (a successful poll does not clear the mark early). A
+        ``UsageEntry.decision_value()`` reads it full for decisions. A
         repeated call overwrites any prior mark with this newer observation.
+
+        ``record`` removes the mark early on a fenced, successful fetch that
+        started after it (``walledAt``), reads every window under 100%, and
+        lists the marked per-model window. A failed fetch, or one already in
+        flight, lifts nothing. Nor does ``record_header_reading`` (its reply
+        carries no per-model window) or ``adopt`` (its reading has no start
+        time on this clock).
         """
         now = self.clock()
         fallback = now + WALL_FALLBACK_S
@@ -1784,6 +1819,7 @@ class UsageStore:
             else:
                 until = min(rolled) if rolled else ahead
             row["walledUntil"] = until if wall_until is None else min(until, wall_until)
+            row["walledAt"] = now
             row["walledUuid"] = account_uuid
             # The 429 does not name its window on this path: one already at
             # 100 in the stored reading is the wall, else a running 5h is the

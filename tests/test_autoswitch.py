@@ -1610,6 +1610,30 @@ class TestAtLimitWallMarkOverridesTheActiveReading:
         reasons = [e.reason for e in harness.events if isinstance(e, NoSwitchEvent)]
         assert reasons == ["below-threshold"]
 
+    def test_a_marked_peer_is_taken_once_a_later_fetch_contradicts_the_mark(
+        self, harness, no_usage_fetch
+    ):
+        store = harness.switcher._usage_store
+        emails = {"1": "a@example.com", "2": "b@example.com", "3": "c@example.com"}
+        ident = {num: (email, "") for num, email in emails.items()}
+
+        def fetch(num, pct):
+            claims = store.claim([num], ident)
+            store.record(
+                {num: FetchRecord(usage=_usage(pct))}, ident, claims=claims
+            )
+
+        for num, pct in (("1", 95.0), ("2", 10.0), ("3", 100.0)):
+            fetch(num, pct)
+        store.mark_at_limit("2", ident, account_uuid="uuid-2")
+        harness.clock.advance(1.0)
+        harness.engine.tick()
+        assert harness.active_number() == 1
+
+        fetch("2", 10.0)
+        assert harness.engine.tick() is TickOutcome.SWITCHED
+        assert harness.active_number() == 2
+
     def test_a_straggler_429_across_a_roll_does_not_strand_the_active_account(
         self, temp_home
     ):
