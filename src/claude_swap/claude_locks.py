@@ -32,6 +32,7 @@ References (claude-code 2.1.218 bundle): the ``uKi`` lock-options helper
 
 from __future__ import annotations
 
+import errno
 import logging
 import os
 import random
@@ -110,11 +111,28 @@ def _nap(want: float, start: float, timeout: float) -> None:
         time.sleep(min(want, left))
 
 
-def _remove_if_still_stale(lock_dir: Path, staleness: float) -> bool:
-    """Remove ``lock_dir`` if it is still stale, under the takeover directory.
+def _clear_dead_dir(path: Path) -> None:
+    """Remove a dead holder's directory, renaming it aside if it is not empty.
 
-    Returns True if this call removed it. False means another waiter is mid-
-    takeover, the lock was already gone or retaken, or it can't be removed.
+    ``rmdir`` cannot remove a directory holding a file, and nothing is deleted
+    here, so the whole directory moves to ``<name>.set-aside-<ns>``. The name
+    follows the ``.oauth_refresh.lock.set-aside-`` string in Claude Code 2.1.354.
+    """
+    try:
+        os.rmdir(path)
+    except OSError as e:
+        if e.errno != errno.ENOTEMPTY:
+            raise
+        aside = f"{path}.set-aside-{time.time_ns()}"
+        os.rename(path, aside)
+        _logger.warning("Dead lock %s was not empty; renamed it to %s", path, aside)
+
+
+def _remove_if_still_stale(lock_dir: Path, staleness: float) -> bool:
+    """Clear ``lock_dir`` if it is still stale, under the takeover directory.
+
+    Returns True if this call cleared it. False means another waiter is mid-
+    takeover, the lock was already gone or retaken, or it can't be cleared.
     """
     takeover = lock_dir.with_name(lock_dir.name + TAKEOVER_SUFFIX)
     try:
@@ -123,7 +141,7 @@ def _remove_if_still_stale(lock_dir: Path, staleness: float) -> bool:
         try:
             if time.time() - os.lstat(takeover).st_mtime > TAKEOVER_STALENESS_S:
                 try:
-                    os.rmdir(takeover)  # its holder died mid-takeover
+                    _clear_dead_dir(takeover)  # its holder died mid-takeover
                 except NotADirectoryError:
                     os.unlink(takeover)  # a file or symlink; not ours to keep
         except OSError:
@@ -136,7 +154,7 @@ def _remove_if_still_stale(lock_dir: Path, staleness: float) -> bool:
         # dead lock and taken a fresh one at the same path.
         if time.time() - os.stat(lock_dir).st_mtime <= staleness:
             return False
-        os.rmdir(lock_dir)
+        _clear_dead_dir(lock_dir)
         return True
     except OSError:
         return False

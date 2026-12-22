@@ -542,6 +542,41 @@ class TestProperLockfile:
             assert time.time() - lock_dir.stat().st_mtime < 5.0
         assert not takeover.exists()
 
+    def test_stale_lock_holding_a_file_is_set_aside(self, lock_dir):
+        lock_dir.mkdir()
+        (lock_dir / "owner").write_text("kept")
+        past = time.time() - 30
+        os.utime(lock_dir, (past, past))
+        with proper_lockfile(lock_dir, timeout=2.0):
+            assert list(lock_dir.iterdir()) == []
+        (aside,) = lock_dir.parent.glob(f"{lock_dir.name}.set-aside-*")
+        assert (aside / "owner").read_text() == "kept"
+
+    def test_fresh_lock_holding_a_file_is_never_taken(self, lock_dir):
+        lock_dir.mkdir()
+        (lock_dir / "owner").write_text("kept")
+        with pytest.raises(ClaudeCodeLockTimeout):
+            with proper_lockfile(lock_dir, timeout=0.2):
+                pass
+        assert (lock_dir / "owner").read_text() == "kept"
+        assert list(lock_dir.parent.glob("*.set-aside-*")) == []
+
+    def test_dead_takeover_dir_holding_a_file_does_not_block_takeover(
+        self, lock_dir
+    ):
+        lock_dir.mkdir()
+        takeover = lock_dir.with_name(lock_dir.name + claude_locks.TAKEOVER_SUFFIX)
+        takeover.mkdir()
+        (takeover / "owner").write_text("kept")
+        past = time.time() - 30
+        os.utime(lock_dir, (past, past))
+        os.utime(takeover, (past, past))
+        with proper_lockfile(lock_dir, timeout=2.0):
+            pass
+        assert not takeover.exists()
+        (aside,) = lock_dir.parent.glob(f"{takeover.name}.set-aside-*")
+        assert (aside / "owner").read_text() == "kept"
+
     @pytest.mark.parametrize("dead", [True, False], ids=["dead", "fresh"])
     @pytest.mark.parametrize(
         "kind",
