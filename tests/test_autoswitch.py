@@ -16427,9 +16427,22 @@ class TestReportReply:
 
     _HEADERS = {"anthropic-ratelimit-unified-5h-utilization": "0.42"}
 
-    def test_a_refusal_already_acted_on_is_not_heard_again(self, h):
+    @pytest.mark.parametrize("answer_lost", [False, True])
+    def test_a_refusal_already_acted_on_is_not_heard_again(
+        self, h, monkeypatch, answer_lost
+    ):
         full = _usage(100.0, _iso_at(h.clock.now + 5000))
         self._usage_rows(h, {"2": full, "3": full})  # nowhere to go
+        real_write, lose = autoswitch.atomic_write_json, [answer_lost]
+
+        def write(path, data):
+            # The first answer alone: nothing on disk then says it was heard.
+            if "reportAnswer" in data and lose[0]:
+                lose[0] = False
+                raise OSError("disk full")
+            real_write(path, data)
+
+        monkeypatch.setattr(autoswitch, "atomic_write_json", write)
         in_tick, release = threading.Event(), threading.Event()
         real_tick = h.engine.tick
         overloaded: list[str | None] = []
@@ -16465,6 +16478,7 @@ class TestReportReply:
                 h.engine.stop()
                 thread.join(5)
 
+        assert not lose[0]
         assert h.state()["reportAnswer"]["at"] == second
         assert overloaded[:2] == ["1", None]
 
