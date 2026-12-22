@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 
 import pytest
 
@@ -1375,6 +1376,70 @@ class TestDeadTokenQuarantine:
         claims = self._struck_and_leased(store, clock)
         assert store.clear_dead_token(["1"], IDENT) == {"1"}
         assert store.record(self.OUTCOME, IDENT, claims) == set()
+
+    def test_a_quarantine_says_who_it_quarantined_and_why(self, store, caplog):
+        """A permanent verdict that leaves no trace cannot be diagnosed.
+
+        One `invalid_grant` is enough to quarantine a slot (the threshold is
+        1), the account then reads "re-login needed" until a human logs in
+        again, and nothing anywhere records that it happened. Measured in a
+        live incident: four accounts across two machines were quarantined and
+        the log held not one line about any of them, so the cause took hours
+        to find and could only be reconstructed from the store's own row.
+
+        The strike is the ONE place that knows the slot, the identity and the
+        verdict at the moment it binds.
+        """
+        with caplog.at_level(logging.WARNING, logger="claude-swap"):
+            store.record({"1": FetchRecord(error="invalid_grant")}, IDENT)
+        said = " ".join(r.getMessage() for r in caplog.records)
+        assert "1" in said and "a@x.com" in said, (
+            f"the quarantine names neither the slot nor the account: {said!r}"
+        )
+        assert "invalid_grant" in said, (
+            f"the quarantine does not say what the server answered: {said!r}"
+        )
+
+    def test_a_transient_failure_stays_quiet(self, store, caplog):
+        """The control: a 429 must not produce the quarantine line.
+
+        Without this the assertion above is satisfied by logging on every
+        failure, which buries the one verdict that needs a human.
+        """
+        with caplog.at_level(logging.WARNING, logger="claude-swap"):
+            store.record({"1": FetchRecord(error="http-429")}, IDENT)
+        said = " ".join(r.getMessage() for r in caplog.records)
+        assert "re-login" not in said and "quarantin" not in said, (
+            f"a transient failure produced the quarantine line: {said!r}"
+        )
+
+    def test_a_credential_with_no_refresh_token_demands_a_re_login(
+        self, store, caplog
+    ):
+        """A BOUND strike that no rotation can lift, so the binding is not the
+        question -- rotatability is. ``no_refresh_token`` strikes too
+        (PERMANENT_AUTH_ERRORS), and ``credential_fingerprint`` falls back to a
+        full-CONTENT hash for a blob with no refresh token, which is truthy.
+        Nothing rotates those bytes: only an explicit write replaces them.
+        """
+        with caplog.at_level(logging.WARNING, logger="claude-swap"):
+            store.record({"1": FetchRecord(error="no_refresh_token",
+                                           struck_fp="sha256-full:deadbeef")},
+                         IDENT)
+        said = " ".join(r.getMessage() for r in caplog.records)
+        assert "only a re-login" in said, (
+            f"a content-hash strike was told a rotation may lift it: {said!r}"
+        )
+        assert "rotation clears it" not in said, (
+            f"a credential with no refresh token was promised a rotation: {said!r}"
+        )
+        # ARG SLOTS, not prose. Hardcoding `rec.error` renders a wrong cause
+        # forever and the sentence still reads fine; only the slot catches it.
+        slot, ident, err, remedy = caplog.records[-1].args[:4]
+        assert (slot, ident, err) == ("1", "a@x.com", "no_refresh_token"), (
+            f"the quarantine reported the wrong slot/identity/cause: "
+            f"{(slot, ident, err)!r}"
+        )
 
 
 class TestReserve:
