@@ -3250,6 +3250,66 @@ class TestSharedAccountOrder:
             assert app.auto_settings.strategy == "best"
 
     @pytest.mark.usefixtures("quick_pilot")
+    async def test_listing_screens_read_a_tick_that_lands_while_they_render(
+        self, tmp_path, monkeypatch
+    ):
+        """A burn record ticked as the state file is read holds the primary on the
+        active, so the warm 3 lists before the sooner cold 2."""
+        from textual.widgets import ListView
+
+        from claude_swap.tui.dashboard import SwitchScreen
+        from claude_swap.tui.widgets import AccountItem, AccountsPanel
+
+        def account(num, seven, days, active=False):
+            usage = {
+                "five_hour": {"pct": 10.0},
+                "seven_day": {"pct": seven, "resets_at": _iso_in(days * 86400)},
+            }
+            entry = UsageEntry(last_good=usage, fetched_at=time.time(), age_s=0.0)
+            return make_account(num, active=active, entry=entry)
+
+        (tmp_path / "settings.json").write_text(json.dumps({
+            "schemaVersion": 1,
+            "autoswitch": {"strategy": "dynamic", "alternationChunkPct": 0},
+        }))
+        read = tui_data.read_engine_state
+
+        def read_after_a_tick(backup_dir):
+            now = time.time()
+            burn = {
+                "since": now - 3 * 3600, "at": now, "levels": {},
+                "rises": [[now, 6.0]],
+            }
+            return {**read(backup_dir), "burn": burn, "lastActiveAt": {"3": now - 1200}}
+
+        monkeypatch.setattr(tui_data, "read_engine_state", read_after_a_tick)
+        # The panel's minis keep slot order in its text, so its own order is read.
+        orders: list[list[str]] = []
+        rank = tui_data.ordered_accounts
+
+        def recorded(*args, **kwargs):
+            orders.append(rank(*args, **kwargs))
+            return orders[-1]
+
+        monkeypatch.setattr(tui_data, "ordered_accounts", recorded)
+        accounts = [
+            account(1, 32.0, 6, active=True), account(2, 60.0, 5),
+            account(3, 10.0, 6.5),
+        ]
+        app = make_app(FakeSwitcher(accounts, tmp_path))
+        async with app.run_test(size=(100, 40)) as pilot:
+            await app.workers.wait_for_complete()
+            await pilot.pause()
+            app.screen.query_one(AccountsPanel).render()
+            assert orders[-1] == ["1", "3", "2"]
+            screen = SwitchScreen()
+            await app.push_screen(screen)
+            await pilot.pause()
+            listview = screen.query_one("#accounts", ListView)
+            numbers = [item.number for item in listview.query(AccountItem)]
+            assert numbers == ["1", "3", "2"]
+
+    @pytest.mark.usefixtures("quick_pilot")
     async def test_every_listing_screen_follows_the_shared_order(self, tmp_path):
         """A state file on disk, so the reference order below actually
         depends on `last_active_at` (`dynamic`, the warm-partner fixture)

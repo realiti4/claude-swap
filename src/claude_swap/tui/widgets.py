@@ -500,6 +500,8 @@ class AccountsPanel(Static):
                 "current Claude Code login, or use a setup-token / API key.",
                 style=palette.muted,
             )
+        # Read before the clock: a tick that lands after `now` reads as no burn.
+        state = data.read_engine_state(app.switcher.backup_dir)
         now = time.time()
         panel_width = self.size.width or 80
         width = panel_width - 2
@@ -521,10 +523,7 @@ class AccountsPanel(Static):
         )
         blocks: list[Text] = []
         by_number = {acc.number: acc for acc in snap.accounts}
-        order = data.ordered_accounts(
-            snap, app.auto_settings, now,
-            state=data.read_engine_state(app.switcher.backup_dir),
-        )
+        order = data.ordered_accounts(snap, app.auto_settings, now, state=state)
         for number in order:
             acc = by_number[number]
             if acc.is_active:

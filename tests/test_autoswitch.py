@@ -19425,6 +19425,39 @@ class TestTheBurnIsMeasured:
         record = self._record({"1": 12.0}, saved=record, t0=self.T0 + 5 * _H)
         assert self._points(record) == 2.0
 
+    def test_a_rise_from_a_reading_before_the_record_counts_its_share_after(self):
+        """A first level read 2 h before the record, the next one 10 min after it."""
+        from claude_swap.autoswitch import _burn_record
+
+        saved = _burn_record(None, {"1": 10.0}, {"1": self.T0 - 2 * _H}, {}, self.T0)
+        record = _burn_record(saved, {"1": 26.0}, {}, {}, self.T0 + 600)
+        assert self._points(record) == pytest.approx(16.0 * 10 / 130)
+
+    def test_an_old_reading_first_seen_later_is_cut_and_a_fresh_one_is_not(self):
+        """1 appears 10 min in with a reading 1 h before the record: of its rise over
+        80 min, 20 are the record's. 2, read every tick, counts whole."""
+        from claude_swap.autoswitch import _burn_record
+
+        saved = self._record({"2": 0.0})
+        saved = _burn_record(
+            saved, {"1": 10.0, "2": 0.0}, {"1": self.T0 - _H}, {}, self.T0 + 600
+        )
+        record = _burn_record(saved, {"1": 24.0, "2": 5.0}, {}, {}, self.T0 + 1200)
+        assert self._points(record) == pytest.approx(14.0 * 20 / 80 + 5.0)
+
+    @pytest.mark.parametrize(
+        ("first", "second"), [(-2 * _H, -1 * _H), (-60.0, -60.0)],
+        ids=["both-before-the-start", "one-time"],
+    )
+    def test_a_rise_with_no_time_after_the_start_counts_nothing(self, first, second):
+        from claude_swap.autoswitch import _burn_record
+
+        saved = _burn_record(None, {"1": 10.0}, {"1": self.T0 + first}, {}, self.T0)
+        record = _burn_record(
+            saved, {"1": 20.0}, {"1": self.T0 + second}, {}, self.T0 + 60
+        )
+        assert (self._points(record), record["levels"]["1"][0]) == (0.0, 20.0)
+
     def test_a_stored_reading_served_again_keeps_its_own_time(self, temp_home):
         """2's reading of the first tick is served again 2 h later; the fresh one
         2 h after that is 4 h from it and counts as seen first."""

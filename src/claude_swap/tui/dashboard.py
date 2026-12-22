@@ -281,9 +281,10 @@ class AccountListScreen(Screen):
             return
         listview = self.query_one("#accounts", ListView)
         by_number = {acc.number: acc for acc in snap.accounts}
+        # Read before the clock: a tick that lands after it reads as no burn.
+        state = data.read_engine_state(self.app.switcher.backup_dir)
         numbers = data.ordered_accounts(
-            snap, self.app.auto_settings, time.time(),
-            state=data.read_engine_state(self.app.switcher.backup_dir),
+            snap, self.app.auto_settings, time.time(), state=state
         )
         ordered_accounts_ = [by_number[n] for n in numbers]
         if numbers != self._numbers:

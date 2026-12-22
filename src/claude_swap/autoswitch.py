@@ -669,22 +669,26 @@ def _burn_record(
     ``BURN_WINDOW_S``. A reading's time is ``read_at``'s, else ``now``.
 
     An account seen first counts nothing, as does one whose last reading is over
-    ``BURN_WINDOW_S`` older than this one; one with no reading keeps its level. A
-    fall of over a point is a window roll: the level follows. A fall of a point is the
-    reading's jitter: the level stays, so a reading that flips adds nothing. A saved
-    record `_burn_record_is_live` refuses starts afresh.
+    ``BURN_WINDOW_S`` older than this one; one with no reading keeps its level. A rise
+    counts by the share of the time between its two readings that is after ``since``.
+    A fall of over a point is a window roll: the level follows. A fall of a point is
+    the reading's jitter: the level stays, so a reading that flips adds nothing. A
+    saved record `_burn_record_is_live` refuses starts afresh.
     """
     if _burn_record_is_live(saved, now):
         since, kept, rises = saved["since"], dict(saved["levels"]), saved["rises"]
     else:
         since, kept, rises = now, {}, []
     rises = [r for r in rises if now - r[0] <= BURN_WINDOW_S]
+    # shortcut: a slot's new account can hold a takeover 3 h, store identities if that recurs
     for n, level in levels.items():
         read = read_at.get(n, now)
         last, last_read = kept.get(n, (None, 0.0))
         if last is not None and read - last_read <= BURN_WINDOW_S:
             if level > last:
-                rises.append([now, (level - last) * _plan_weight(plans.get(n))])
+                after = max(0.0, read - max(last_read, since))
+                share = after / (read - last_read) if after else 0.0
+                rises.append([now, (level - last) * _plan_weight(plans.get(n)) * share])
             elif level >= last - 1:
                 level = last
         kept[n] = [level, read]
