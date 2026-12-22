@@ -25,6 +25,13 @@ OAUTH_BETA_HEADER = "oauth-2025-04-20"
 OAUTH_EXPIRY_BUFFER_MS = 5 * 60 * 1000
 OAUTH_TOKEN_URL = "https://platform.claude.com/v1/oauth/token"
 OAUTH_CLIENT_ID = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"
+# Claude Code's own organization_type -> subscriptionType mapping.
+_SUBSCRIPTION_BY_ORG_TYPE = {
+    "claude_max": "max",
+    "claude_pro": "pro",
+    "claude_team": "team",
+    "claude_enterprise": "enterprise",
+}
 
 # What ``claude setup-token`` grants (and what ``cswap add-token`` stores).
 # Such a token can run inference but cannot read the usage endpoint.
@@ -473,6 +480,7 @@ def try_refresh_oauth_credentials(
         if isinstance(scope, str) and scope:
             oauth["scopes"] = scope.split()
 
+        # Keep the tier: CC refills it only in its own refresh, which this one pre-empts.
         data["claudeAiOauth"] = oauth
         _logger.info(
             "Refresh POST for account %s: ok in %.1f s",
@@ -640,6 +648,55 @@ def _parse_token_account(resp_data: dict) -> dict | None:
     }
 
 
+TIER_KEYS = ("subscriptionType", "rateLimitTier", "subscriptionTypeSource", "subscriptionTypeVerifiedAt")
+
+
+def equal_but_tier(a: str, b: str) -> bool:
+    """Whether two blobs are byte-equal or differ only in the tier keys under ``claudeAiOauth``.
+
+    Unparseable content (or no ``claudeAiOauth`` object) is equal only byte for byte.
+    """
+    if a == b:
+        return True
+    try:
+        pair = [json.loads(x) for x in (a, b)]
+        for data in pair:
+            data["claudeAiOauth"] = {k: v for k, v in data["claudeAiOauth"].items() if k not in TIER_KEYS}
+        return pair[0] == pair[1]
+    except Exception:
+        return False
+
+
+def fill_missing_tier(credentials: str) -> str:
+    """Fill a blob's tier from the slot's own profile and stamp it ``sign_in``.
+
+    Claude Code fills the tier only from ``GET /api/oauth/profile`` inside its
+    own token refresh, which cswap's refreshes pre-empt; without it it shows
+    "Claude API" and can hide /remote-control. A blob with a source and a
+    ``rateLimitTier`` is returned as is, with no request, and so is any failure
+    or an organization type with no ``subscriptionType`` mapping. One network
+    request: never call it between a grant POST and the successor's persist,
+    or under a lock.
+    """
+    try:
+        data = json.loads(credentials)
+        blob = data["claudeAiOauth"]
+        source = blob.get("subscriptionTypeSource")
+        if source and blob.get("rateLimitTier") is not None:
+            return credentials
+        profile = fetch_oauth_profile(blob["accessToken"]) or {}
+        if "subscriptionType" not in profile:
+            return credentials
+        blob.pop("rateLimitTier", None)  # the old tier is not this profile's
+        blob.update({k: profile[k] for k in ("subscriptionType", "rateLimitTier") if k in profile})
+        # No verifiedAt: CC's own sign_in writer stores none and its save helpers drop it.
+        blob["subscriptionTypeSource"] = "sign_in"
+        return json.dumps(data)
+    except Exception as e:
+        _logger.debug("Tier fill skipped: %r", e)
+        return credentials
+
+
 def refresh_oauth_credentials(credentials: str) -> str | None:
     """Refresh an OAuth access token; None on any failure (see RefreshOutcome)."""
     return try_refresh_oauth_credentials(credentials).credentials
@@ -650,7 +707,8 @@ def fetch_oauth_profile(access_token: str) -> dict | None:
 
     ``GET /api/oauth/profile`` answers the one question the credential bytes
     can't: *whose* token is this. Returns ``{"uuid", "email",
-    "organizationUuid"}`` or None on any failure — callers treat None as
+    "organizationUuid"}`` (plus ``"subscriptionType"`` / ``"rateLimitTier"``
+    when the response names them) or None on any failure — callers treat None as
     "unresolvable", never as an error. The identity oracle is strictly
     advisory (a switch proceeds pre-fix on None), so the boundary is strict
     the other way: a response counts as resolved only when it carries a
@@ -679,8 +737,8 @@ def fetch_oauth_profile(access_token: str) -> dict | None:
             # expired on an idle machine). Log-file only — the caller falls
             # back to pre-fix behavior and the user sees nothing.
             _logger.warning(
-                "OAuth profile returned 401 while resolving credential "
-                "ownership; proceeding without identity (pre-fix behavior)."
+                "OAuth profile returned 401; the caller proceeds without it "
+                "(pre-fix behavior)."
             )
         else:
             _logger.debug("OAuth profile fetch failed: %r", e)
@@ -699,12 +757,20 @@ def fetch_oauth_profile(access_token: str) -> dict | None:
     email = account.get("email")
     organization = data.get("organization")
     org_uuid = organization.get("uuid") if isinstance(organization, dict) else None
-    return {
+    profile = {
         "uuid": uuid.strip(),
         "email": email if isinstance(email, str) else None,
         "organizationUuid": org_uuid if isinstance(org_uuid, str) else None,
     }
-
+    # Optional, present only when the response names them: the blob's tier fields.
+    if isinstance(organization, dict):
+        subscription = _SUBSCRIPTION_BY_ORG_TYPE.get(str(organization.get("organization_type")))
+        if subscription:
+            profile["subscriptionType"] = subscription
+        tier = organization.get("rate_limit_tier")
+        if isinstance(tier, str) and tier:
+            profile["rateLimitTier"] = tier
+    return profile
 
 
 def build_token_status(credentials: str) -> str | None:

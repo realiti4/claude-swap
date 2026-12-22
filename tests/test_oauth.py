@@ -1196,6 +1196,116 @@ class TestTryRefreshOAuthCredentials:
         assert line in message
         assert "BODYTEXT" not in message and "old-" not in message
 
+    @pytest.mark.no_oauth_profile_fake
+    @pytest.mark.parametrize("extra, profile, filled", [
+        ({}, {"account": {"uuid": "u"}, "organization": {
+            "organization_type": "claude_max", "rate_limit_tier": "default_claude_max_20x"}},
+         {"subscriptionType": "max", "rateLimitTier": "default_claude_max_20x",
+          "subscriptionTypeSource": "sign_in"}),
+        ({}, {"account": {"uuid": "u"}, "organization": {
+            "organization_type": "claude_free", "rate_limit_tier": "default"}}, {}),
+        ({}, urllib.error.URLError("down"), {}),
+        # No source: the slot's own profile corrects the tier and stamps it.
+        ({"subscriptionType": "pro", "rateLimitTier": "default_claude_ai"},
+         {"account": {"uuid": "u"}, "organization": {
+             "organization_type": "claude_max", "rate_limit_tier": "default_claude_max_20x"}},
+         {"subscriptionType": "max", "rateLimitTier": "default_claude_max_20x",
+          "subscriptionTypeSource": "sign_in"}),
+        # A profile that names the type and no tier must not leave the old tier
+        # under the new stamp.
+        ({"subscriptionType": "max", "rateLimitTier": "default_claude_max_20x"},
+         {"account": {"uuid": "u"}, "organization": {"organization_type": "claude_enterprise"}},
+         {"subscriptionType": "enterprise", "rateLimitTier": None,
+          "subscriptionTypeSource": "sign_in"}),
+    ], ids=["max", "unmapped-type", "network", "unsourced-pro", "profile-without-tier"])
+    def test_fill_missing_tier_from_the_profile(self, extra, profile, filled):
+        resp = MagicMock()
+        resp.read.return_value = json.dumps(profile).encode() if isinstance(profile, dict) else b""
+        resp.__enter__ = lambda s: s
+        resp.__exit__ = MagicMock(return_value=False)
+        credentials = json.loads(self._make_credentials())
+        credentials["claudeAiOauth"].update(extra)
+        with patch(
+            "claude_swap.oauth.urllib.request.urlopen",
+            side_effect=profile if isinstance(profile, Exception) else None,
+            return_value=resp,
+        ) as urlopen:
+            result = oauth.fill_missing_tier(json.dumps(credentials))
+
+        blob = json.loads(result)["claudeAiOauth"]
+        assert blob["refreshToken"] == "old-refresh"
+        keys = ("subscriptionType", "rateLimitTier", "subscriptionTypeSource")
+        if filled:
+            assert {k: blob.get(k) for k in keys} == filled
+            # CC's own sign_in writer stores no verifiedAt, and its save helpers drop it
+            # from a sign_in blob: a written one would be ignored and then stripped.
+            assert "subscriptionTypeVerifiedAt" not in blob
+        else:
+            assert result == json.dumps(credentials)
+        assert urlopen.call_count == 1  # one own-profile GET, whatever it answered
+        assert urlopen.call_args[0][0].get_header("Authorization") == "Bearer old-access"
+
+    @pytest.mark.no_oauth_profile_fake
+    @pytest.mark.parametrize("credentials", [
+        "not json",
+        '{"claudeAiOauth": {"accessToken": "t", "subscriptionType": "pro",'
+        ' "subscriptionTypeSource": "sign_in", "rateLimitTier": "default_claude_ai"}}',
+    ])
+    def test_fill_missing_tier_leaves_other_input_alone(self, credentials):
+        with patch("claude_swap.oauth.urllib.request.urlopen") as urlopen:
+            assert oauth.fill_missing_tier(credentials) == credentials
+        urlopen.assert_not_called()
+
+    def test_equal_but_tier_ignores_only_the_tier_keys(self):
+        def blob(**kw):
+            return json.dumps({"claudeAiOauth": {"accessToken": "a", "refreshToken": "r", **kw}})
+
+        assert oauth.equal_but_tier(blob(), blob())
+        assert oauth.equal_but_tier(blob(), blob(**dict.fromkeys(oauth.TIER_KEYS, "x")))
+        for other in (blob(accessToken="b"), blob(expiresAt=1), blob(scopes=["s"])):
+            assert not oauth.equal_but_tier(blob(subscriptionType="max"), other)
+        assert not oauth.equal_but_tier(blob(), json.dumps({"claudeAiOauth": {}, "other": 1}))
+        assert oauth.equal_but_tier("not json", "not json")
+        assert not oauth.equal_but_tier("not json", '{"apiKey": "k"}')
+        assert not oauth.equal_but_tier('{"apiKey": "k"}', '{"apiKey": "j"}')
+
+    @pytest.mark.no_oauth_profile_fake
+    def test_refresh_keeps_the_previous_blobs_tier(self):
+        credentials = json.dumps({
+            "organizationUuid": "org-1",
+            "claudeAiOauth": {
+                "accessToken": "old-access",
+                "refreshToken": "old-refresh",
+                "expiresAt": 0,
+                "subscriptionType": "pro",
+                "rateLimitTier": "default_claude_ai",
+            },
+        })
+        mock_response = MagicMock()
+        mock_response.read.return_value = json.dumps({
+            "access_token": "new-access",
+            "refresh_token": "new-refresh",
+            "expires_in": 3600,
+            "scope": "user:profile user:inference",
+        }).encode()
+        mock_response.__enter__ = lambda s: s
+        mock_response.__exit__ = MagicMock(return_value=False)
+
+        with patch(
+            "claude_swap.oauth.urllib.request.urlopen", return_value=mock_response
+        ) as urlopen:
+            outcome = oauth.try_refresh_oauth_credentials(credentials)
+
+        assert urlopen.call_count == 1  # a blob that has its tier asks the profile nothing
+        rotated = json.loads(outcome.credentials)
+        oauth_blob = rotated["claudeAiOauth"]
+        assert oauth_blob["subscriptionType"] == "pro"
+        assert oauth_blob["rateLimitTier"] == "default_claude_ai"
+        assert rotated["organizationUuid"] == "org-1"
+        assert oauth_blob["accessToken"] == "new-access"
+        assert oauth_blob["refreshToken"] == "new-refresh"
+        assert oauth_blob["scopes"] == ["user:profile", "user:inference"]
+
 
 class TestBuildTokenStatus:
     """Test token status formatting."""

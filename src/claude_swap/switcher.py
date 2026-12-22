@@ -2897,11 +2897,41 @@ class ClaudeAccountSwitcher:
             # blame the network for local serialization working as designed.
             return oauth.RefreshOutcome(None, "consume-busy")
         try:
-            return self._consume_backup_grant_locked(
+            outcome = self._consume_backup_grant_locked(
                 account_num, email, snapshot
             )
         finally:
             consume_lock.release()
+        if outcome.error is None and outcome.credentials:
+            filled = self._fill_slot_tier(account_num, email, outcome.credentials)
+            if filled != outcome.credentials:
+                return dataclasses.replace(outcome, credentials=filled)
+        return outcome
+
+    def _fill_slot_tier(self, account_num: str, email: str, creds: str) -> str:
+        """Fill a tier-less slot credential's tier; the filled bytes, or ``creds``.
+
+        Call it with no lock held, and for a successor only once it is durable:
+        the GET must not widen the window between the grant POST and the
+        persist. The write back is a fingerprint CAS under the slot lock: a
+        newer generation that landed meanwhile keeps the slot. Best effort.
+        """
+        try:
+            filled = oauth.fill_missing_tier(creds)
+            if filled != creds:
+                with FileLock(self.lock_file):
+                    if oauth.credential_fingerprint(
+                        self._read_account_credentials(account_num, email)
+                    ) == oauth.credential_fingerprint(creds):
+                        self._write_account_credentials(
+                            account_num, email, filled
+                        )
+                        return filled
+        except Exception:
+            self._logger.debug(
+                "Tier fill for account %s skipped.", account_num, exc_info=True
+            )
+        return creds
 
     def _consume_backup_grant_locked(
         self, account_num: str, email: str, snapshot: str

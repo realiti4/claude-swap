@@ -27,7 +27,7 @@ import time
 from pathlib import Path
 from typing import NamedTuple, Protocol
 
-from claude_swap import macos_keychain
+from claude_swap import macos_keychain, oauth
 from claude_swap.exceptions import (
     CredentialError,
     CredentialReadError,
@@ -1814,8 +1814,8 @@ class CredentialStore:
             self._host._logger.warning(f"Could not read backup for retention: {e}")
             return
         if unreadable:
-            # WITHDRAWN (round 10): rounds 8 and 9 tried to salvage this path by
-            # checkpointing the INCOMING bytes as `.prev`. Both attempts shipped
+            # WITHDRAWN, nothing is salvaged here: both attempts listed below
+            # checkpointed the INCOMING bytes as `.prev`. Both attempts shipped
             # a regression, each found by the next review:
             #
             #   r8  overwrote a real `.prev` holding a genuine previous
@@ -1848,7 +1848,9 @@ class CredentialStore:
                 "will exist for this write"
             )
             return
-        if not current or current == new_credentials:
+        # A tier-only rewrite is not a new generation. The same refresh token is
+        # not enough: a new access token is, and it needs the `.prev`.
+        if not current or oauth.equal_but_tier(current, new_credentials):
             return
         username = self._prev_backup_username(account_num, email)
         prev_file = self._prev_backup_path(account_num, email)
