@@ -111,7 +111,7 @@ Claude Code may pause an open session after an account switch. If you want it to
 | `best` | when the active account reaches its threshold | the account with the most quota left |
 | `weekly-first` | same as `best` | the account whose weekly window resets soonest |
 | `consume-first` (default) | at the threshold, and earlier whenever an account that resets sooner has room | the account whose weekly window resets soonest |
-| `dynamic` | at a fixed ~97% used on the window in force, whatever `--threshold` says, and after 20 points of use on a healthy account | leaving at its bar, a recently used account first; then a weekly reset within a day, else the most quota left; never an account with no room on that window |
+| `dynamic` | at a fixed ~97% used on the window in force, whatever `--threshold` says (99% on the account it is spending before its weekly reset). A healthy account moves to a sooner weekly reset only when that quota could lapse; with no weekly reset to go by, it rotates after 20 points of use | leaving at its bar, a recently used account first; then a weekly reset within a day, else the most quota left; never an account with no room on that window |
 | `priority-consume-first` | whenever a higher-tier account is usable | your highest tier (`cswap priority`), then the soonest weekly reset |
 
 The weekly ones exist because weekly quota left unused at its reset is lost.
