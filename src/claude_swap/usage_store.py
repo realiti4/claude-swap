@@ -39,6 +39,8 @@ from pathlib import Path
 from claude_swap.locking import FileLock
 from claude_swap import oauth
 from claude_swap.poll_policy import (
+    ATTEMPT_WINDOW_S,
+    ATTEMPTS_PER_HOUR_MAX,
     EDGE_BACKOFF_S,
     EXHAUSTED_INTERVAL_S,
     JITTER_FRAC,
@@ -375,6 +377,11 @@ class UsageEntry:
     # Appended to preserve positional compatibility for the older read-model
     # fields while exposing whether a fetch lease is currently live.
     claim_until: float | None = None
+    # Attempts still inside the trailing ATTEMPT_WINDOW_S (the same pruned
+    # count _row_eligible refuses reserve() on at ATTEMPTS_PER_HOUR_MAX).
+    # Exposed so a read-model consumer like due_candidate can honor the same
+    # cap without a second copy of the count.
+    attempts_in_window: int = 0
     # Until when a reading adopted from another machine (``cswap
     # import-usage``) keeps every collector off this slot. Appended for the
     # same positional compatibility as ``claim_until``.
@@ -505,21 +512,41 @@ def plan_oversleeps_interval(entry: UsageEntry, now: float) -> bool:
     )
 
 
-def due_candidate(
+def due_candidates(
     candidates: list[str], entries: dict[str, UsageEntry], now: float
-) -> str | None:
-    """The due candidate least recently attempted or measured, or None.
+) -> list[str]:
+    """Every due candidate, least recently attempted or measured first.
 
-    Due = past its ``nextPollAt``, not in failure backoff and not held for
-    another machine's reading (``UsageStore.adopt``). Sentinel
-    accounts (api-key / no credentials) have nothing to fetch. A
+    Due = past its ``nextPollAt``, not in failure backoff, not held for
+    another machine's reading (``UsageStore.adopt``), and not already at its
+    hourly attempt cap (``ATTEMPTS_PER_HOUR_MAX``, the same count
+    ``_row_eligible`` refuses ``reserve()`` on — picking a capped row here
+    would waste the pass, since ``reserve()`` would then refuse it too).
+    Sentinel accounts (api-key / no credentials) have nothing to fetch. A
     perpetually failing account can't monopolize the slot: its backoff
     removes it from the due set between attempts.
 
-    The auto engine's one-alternate-per-tick pick. Poll plans
+    Used by the auto engine to poll each due alternate once per pass: a due
+    row stays decision-trusted for one poll interval past ``nextPollAt``
+    (``UsageStore.entries``), so the pass fetches it before that runs out;
+    one left waiting longer reads no decision value and is dropped from the
+    ranking as unreadable.
+    Poll plans
     (``nextPollAt``/``pollIntervalS``) are written by whichever collector
     fetched (see the plan persistence in ``_collect_usage_entries``), so
     every surface inherits the same adaptive cadence.
+
+    THE STRIKE CHECK IS DELIBERATELY UNBOUND — it asks ``token_dead()`` with no
+    ``stored_fp``, so a strike condemning a generation the slot no longer holds
+    still refuses it. The bound verdict ranges over BOTH stored sources (see
+    ``switcher._entry_token_dead``) and this function can read neither. The
+    entries come from ``_collect_usage_entries``, which has already healed
+    every case it could decide and sentinelled every confirmed-dead one; what
+    reaches here is "could not determine", where that scan relies on this
+    refusal to keep the row out of a fetch. Binding it would not merely drop a
+    guard, it would WASTE the pass: ``_row_eligible`` refuses a struck row
+    under the write lock regardless, so ``reserve`` returns nothing and an
+    alternate poll is spent on a row that cannot be fetched.
     """
     due: list[tuple[float, str]] = []
     for num in candidates:
@@ -529,8 +556,10 @@ def due_candidate(
             continue
         if entry.sentinel is not None:
             continue
+        if entry.attempts_in_window >= ATTEMPTS_PER_HOUR_MAX:
+            continue  # reserve() would refuse it too; don't waste the pass
         if entry.token_dead():
-            continue  # dead refresh-token: quarantined, needs a re-login
+            continue  # quarantined; what lifts it is the docstring's business
         if entry.in_backoff(now):
             continue
         if entry.held(now):
@@ -554,10 +583,15 @@ def due_candidate(
         due.append(
             (max(entry.fetched_at or 0.0, entry.last_attempt_at or 0.0), num)
         )
-    if not due:
-        return None
     due.sort()
-    return due[0][1]
+    return [num for *_, num in due]
+
+
+def due_candidate(
+    candidates: list[str], entries: dict[str, UsageEntry], now: float
+) -> str | None:
+    """The first of ``due_candidates``, or None."""
+    return next(iter(due_candidates(candidates, entries, now)), None)
 
 
 def _earliest_reset(last_good: dict | None, models: tuple[str, ...] = ()) -> float | None:
@@ -1080,6 +1114,7 @@ class UsageStore:
                 rejected_fingerprint=row.get("rejectedFingerprint"),
                 trust_extended=trust_extended,
                 claim_until=claim_until,
+                attempts_in_window=len(_pruned_attempts(row, now)),
                 held_until=held_until,
             )
         return out
@@ -1140,7 +1175,11 @@ class UsageStore:
         fetch; the re-check under the lock closes that window. Eligibility:
         not quarantined (dead token), not in failure backoff, not held for
         another machine's reading (:meth:`adopt`), not claimed within
-        ``CLAIM_TTL_S``, and then by caller mode —
+        ``CLAIM_TTL_S``, not already holding ``ATTEMPTS_PER_HOUR_MAX``
+        attempts inside the trailing ``ATTEMPT_WINDOW_S`` (the row's own
+        ``attempts`` ledger, pruned and stamped with ``now`` here on a win —
+        binds in every caller mode below, forced or scheduled), and then by
+        caller mode —
 
         - ``respect_plans=True`` (on-demand callers: list/status/switch,
           dashboards): the entry must be stale (older than ``SERVE_TTL_S``)
@@ -1195,6 +1234,7 @@ class UsageStore:
                 ):
                     row["struckAt"] = row.get("lastAttemptAt")
                 row["lastAttemptAt"] = now
+                row["attempts"] = _pruned_attempts(row, now) + [now]
                 row["claimId"] = claim_id
                 row["claimUntil"] = now + CLAIM_TTL_S
                 won[num] = claim_id
@@ -1528,6 +1568,17 @@ def _num_or_none(value: object) -> float | None:
     return float(value) if isinstance(value, (int, float)) else None
 
 
+def _pruned_attempts(row: dict, now: float) -> list[float]:
+    """The row's ``attempts`` ledger, filtered to timestamps still inside
+    ``ATTEMPT_WINDOW_S``. A row with no ledger (stored without one,
+    or never fetched) reads as empty rather than refusing it."""
+    ledger = row.get("attempts")
+    if not isinstance(ledger, list):
+        return []
+    cutoff = now - ATTEMPT_WINDOW_S
+    return [t for t in ledger if isinstance(t, (int, float)) and t > cutoff]
+
+
 def _row_eligible(
     row: dict,
     now: float,
@@ -1539,6 +1590,11 @@ def _row_eligible(
     """Fetch eligibility of a stored row, evaluated under the write lock
     (see :meth:`UsageStore.reserve` for the two caller modes and
     ``struck_ok``)."""
+    # The hourly attempt cap binds in every mode, forced or scheduled: a row
+    # that already spent its budget this trailing hour is ineligible however
+    # due or stale it looks.
+    if len(_pruned_attempts(row, now)) >= ATTEMPTS_PER_HOUR_MAX:
+        return False
     # A suspected race stays eligible ON PURPOSE: the strike blocks the fetch,
     # and only a fetch can succeed, so vetoing here is what made one
     # `invalid_grant` permanent. Backoff below still paces the single retry.

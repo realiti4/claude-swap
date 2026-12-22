@@ -20,6 +20,7 @@ from claude_swap.usage_store import (
     UsageEntry,
     UsageStore,
     due_candidate,
+    due_candidates,
     with_sentinel,
 )
 
@@ -1177,6 +1178,7 @@ class TestDueCandidate:
             "3": UsageEntry(fetched_at=self.NOW - 300, age_s=300.0),
         }
         assert due_candidate(["2", "3"], entries, self.NOW) == "3"
+        assert due_candidates(["2", "3"], entries, self.NOW) == ["3", "2"]
 
     def test_sentinel_accounts_skipped(self):
         entries = {"2": UsageEntry(sentinel="api-key")}
@@ -1194,6 +1196,7 @@ class TestDueCandidate:
         }
         # "2" is stalest but not yet due per auto's learned plan → "3" wins.
         assert due_candidate(["2", "3"], entries, self.NOW) == "3"
+        assert due_candidates(["2", "3"], entries, self.NOW) == ["3"]
 
     def test_reset_parked_exhausted_plan_is_due_for_repair(self):
         exhausted = {"seven_day": {"pct": 100.0}}
@@ -2092,3 +2095,79 @@ class TestAdopt:
         store.adopt({"2": (USAGE, 0.0)}, IDENT)
         row = json.loads(store.path.read_text(encoding="utf-8"))["accounts"]["2"]
         assert (row["email"], row["organizationUuid"]) == IDENT["2"]
+
+
+class TestAttemptLedger:
+    """The hourly attempt cap: refuses reserve() outright, in every caller
+    mode, once a row already holds ATTEMPTS_PER_HOUR_MAX attempts inside
+    the trailing ATTEMPT_WINDOW_S — independent of backoff/plan state."""
+
+    def _seed(self, store, num, **fields):
+        store.path.parent.mkdir(parents=True, exist_ok=True)
+        rows = {}
+        if store.path.exists():
+            rows = json.loads(store.path.read_text(encoding="utf-8")).get(
+                "accounts", {}
+            )
+        row = {"email": IDENT[num][0], "organizationUuid": IDENT[num][1]}
+        row.update(fields)
+        rows[num] = row
+        store.path.write_text(
+            json.dumps({"schemaVersion": 2, "accounts": rows}), encoding="utf-8"
+        )
+
+    def test_at_cap_blocks_reserve_in_both_modes(self, store, clock):
+        now = clock.now
+        self._seed(
+            store,
+            "1",
+            fetchedAt=now - SERVE_TTL_S - 1,  # stale
+            nextPollAt=now - 1,  # poll-due
+            attempts=[now - i * 10 for i in range(usage_store.ATTEMPTS_PER_HOUR_MAX)],
+        )
+        assert store.reserve(["1"], IDENT, respect_plans=True) == {}
+        assert store.reserve(["1"], IDENT, respect_plans=False) == {}
+
+    def test_due_candidate_skips_a_row_at_the_attempt_cap(self, store, clock):
+        # due_candidate must not spend the auto engine's one alternate poll on
+        # a row reserve() would then refuse outright — the same waste the
+        # strike check's own docstring calls out for a struck row.
+        now = clock.now
+        self._seed(
+            store,
+            "1",
+            fetchedAt=now - SERVE_TTL_S - 1,  # stale, most due
+            nextPollAt=now - 1,  # poll-due
+            attempts=[now - i * 10 for i in range(usage_store.ATTEMPTS_PER_HOUR_MAX)],
+        )
+        entries = store.entries(IDENT)
+        assert usage_store.due_candidate(["1"], entries, now) is None
+
+        # Control: the refusal tracks the trailing window, not something
+        # permanent — once the OLDEST attempt ages past ATTEMPT_WINDOW_S,
+        # exactly one slot frees and the row is picked again.
+        window = usage_store.ATTEMPT_WINDOW_S
+        oldest = now - (usage_store.ATTEMPTS_PER_HOUR_MAX - 1) * 10
+        clock.advance(oldest + window + 1 - now)
+        entries = store.entries(IDENT)
+        assert usage_store.due_candidate(["1"], entries, clock.now) == "1"
+
+    def test_an_aged_out_attempt_frees_a_slot_and_is_recorded(self, store, clock):
+        now = clock.now
+        window = usage_store.ATTEMPT_WINDOW_S
+        attempts = [now - window - 1] + [
+            now - i * 10 for i in range(usage_store.ATTEMPTS_PER_HOUR_MAX - 1)
+        ]
+        self._seed(
+            store,
+            "1",
+            fetchedAt=now - SERVE_TTL_S - 1,
+            nextPollAt=now - 1,
+            attempts=attempts,
+        )
+        assert set(store.reserve(["1"], IDENT, respect_plans=True)) == {"1"}
+        recorded = json.loads(store.path.read_text(encoding="utf-8"))["accounts"][
+            "1"
+        ]["attempts"]
+        assert now in recorded
+        assert all(t > now - window for t in recorded)  # the stale one is pruned

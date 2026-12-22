@@ -73,7 +73,7 @@ from claude_swap.switcher import ClaudeAccountSwitcher
 from claude_swap.usage_store import (
     STALE_OK_S,
     UsageEntry,
-    due_candidate,
+    due_candidates,
     plan_oversleeps_interval,
 )
 
@@ -192,7 +192,7 @@ def _all_above_margin_met(candidate_headroom: float, active_headroom: float) -> 
 
 
 # Adaptive scheduling: the baseline request volume is O(1) per tick — the
-# active account plus ONE due candidate (stalest data first) — instead of
+# active account plus every DUE candidate (stalest data first) — instead of
 # every account in parallel, and the per-account cadence itself (movement,
 # threshold distance, urgent mode, 429 recovery) lives in poll_policy, is
 # persisted in the usage store by whichever collector fetched, and is shared
@@ -1778,14 +1778,19 @@ class AutoSwitchEngine:
                 # but an unusable active account must not be stranded by one
                 # stale candidate when a lower-ranked fresh target can take over.
                 entry = entries.get(num)
-                if entry is None or not entry.fresh(self.clock()):
+                now = self.clock()
+                # A held reading (`UsageStore.adopt`) is usable here too: the
+                # hold is what refuses `reserve()` the refetch in the first
+                # place, and adopt()'s own docstring promises it stays
+                # decision-trusted while the hold lasts.
+                if entry is None or not (entry.fresh(now) or entry.held(now)):
                     self._emit(
                         NoSwitchEvent(
                             reason="stale-usage",
                             detail=(
                                 f"account {num} usage could not be refreshed "
-                                "this tick (backoff or a concurrent poller); "
-                                "retrying"
+                                "this tick (backoff, a hold, or a concurrent "
+                                "poller); retrying"
                             ),
                         )
                     )
@@ -2626,9 +2631,10 @@ class AutoSwitchEngine:
 
         Phase A fetches the active account (when its persisted poll plan says
         it is due — poll_policy's urgent mode is what tightens that cadence
-        near the band) plus ONE due candidate (the one with the stalest data
-        — never-fetched first, then oldest fetch); everyone else is served
-        from the usage store. Phase B refetches ALL candidates and recomputes
+        near the band) plus every due candidate (stalest data first —
+        never-fetched, then oldest fetch; a due row has no decision value, so
+        one left queued would drop out of the ranking); everyone else is
+        served from the usage store. Phase B refetches ALL candidates and recomputes
         before any switch decision when a switch could be near: one of the
         active account's windows within ``ESCALATION_MARGIN_PCT`` of its own
         switch line, or active usage unknown (failover must not run on stale
@@ -2643,8 +2649,9 @@ class AutoSwitchEngine:
         escalation band, so it instead decides *provisionally* on the stored
         snapshot and, only when a switch would fire, re-runs an escalated
         collection and re-verifies the choice in ``_tick_inner`` (two-phase
-        commit), plus a per-target ``UsageEntry.fresh`` gate before
-        performing.
+        commit), plus a per-target ``UsageEntry.fresh`` gate (or a live hold
+        from ``cswap import-usage``, which stands in for freshness while it
+        lasts) before performing.
 
         Stalest-first needs no rotation cursor: it reads the persisted store,
         so the loop and cron-driven ``--once`` runs schedule identically.
@@ -2658,8 +2665,8 @@ class AutoSwitchEngine:
         decision values and ``headroom`` the derived headroom per account.
         """
         now = self.clock()
-        # Quarantined accounts can never be switch targets, so spending the
-        # single alternate poll slot (or an escalation fetch) on one is wasted.
+        # Quarantined accounts can never be switch targets, so spending a
+        # baseline poll (or an escalation fetch) on one is wasted.
         candidates = [
             n
             for n in self.switcher.switchable_account_numbers()
@@ -2705,16 +2712,18 @@ class AutoSwitchEngine:
         ):
             plan.add(current)
         if self._idle_hold_since is None:
-            pick = due_candidate(candidates, pre, now)
-            if pick is None:
+            due = due_candidates(candidates, pre, now)
+            if not due:
+                # Disabled accounts are never ranked; one is polled per tick,
+                # and only when no switchable candidate is due, for the
+                # store-only display surfaces (menu bar, TUI auto screen).
                 disabled = [
                     n
                     for n in self.switcher.disabled_account_numbers()
                     if n != current and n not in quarantined
                 ]
-                pick = due_candidate(disabled, pre, now)
-            if pick is not None:
-                plan.add(pick)
+                due = due_candidates(disabled, pre, now)[:1]
+            plan.update(due)
         entries = self.switcher.usage_entries_by_account(
             fetch=plan,
             # A candidate-style plan on the active slot is deliberately
@@ -3041,6 +3050,38 @@ class AutoSwitchEngine:
     def _respect_poll_plan(self, delay: float) -> float:
         """Shorten a normal-cadence sleep to the store's own next-poll time.
 
+        Takes the min over every row the planner could fetch, plus the
+        active account unconditionally: a candidate's reset-driven wake
+        (``plan_after_fetch`` pins its ``next_poll_at`` to its own reset)
+        must cut the sleep too, or a reset that makes a candidate
+        immediately due waits for the active row's cadence instead.
+
+        Fetchable is a STRUCTURAL test and a STORE-level test, and a row
+        excluded by either must not vote — ``record()`` writes
+        ``nextPollAt`` only on its success branch, so an unfetchable row's
+        plan is frozen wherever it was left and would otherwise pin every
+        sleep at ``URGENT_INTERVAL_S`` forever:
+
+        - structurally: ``{current} | switchable_account_numbers() -
+          quarantined`` mirrors the candidate list ``_collect_scheduled_usage``
+          builds — a disabled slot or one in the engine's own quarantine
+          ledger is never planned or fetched regardless of its stored state;
+        - at the store: ``due_candidates`` additionally skips a row that is
+          ``sentinel``, in backoff, a dead token (e.g. quarantined by
+          ``authDeadStrikes``), or already at its hourly attempt cap
+          (``ATTEMPTS_PER_HOUR_MAX`` — ``reserve()`` would refuse it too)
+          even though it passed the structural test — same reason, a
+          different mechanism recording it.
+
+        The active row is exempt from the store-level test (it always votes
+        when eligible at all), matching every other call site that reads its
+        usage unconditionally; a sentinelled OR backed-off active (e.g. an
+        hour-scale post-429 backoff, where ``last_good`` stays decision-
+        trusted so the tick reads healthy) can still pin a sleep at a past
+        deadline for as long as that state lasts — bounded only by the
+        backoff's own expiry, not by anything in this function or in
+        ``tick()``.
+
         The planner tightens the active row to URGENT_INTERVAL_S while it
         burns toward the threshold, but the loop always slept
         ``interval_seconds`` — so the plan ran late. Measured mid-episode: the
@@ -3049,15 +3090,46 @@ class AutoSwitchEngine:
         Only ever shortens, never below the planner's floor: the 429 budget
         lives in the plan, and this makes the loop obey it rather than
         override it. Best-effort — the unshortened delay is always safe.
+
+        ``current is None`` (an unmanaged or absent login) is a TICK-class
+        exemption, not a row-class one: ``tick()`` returns ``NO_ACTION``
+        before ever calling ``_collect_scheduled_usage`` in that state, so no
+        candidate can be fetched this tick regardless of its plan — a due
+        candidate's vote could never be honoured, so it must not be counted.
         """
         try:
             current = self.switcher.current_account_number()
             if current is None:
                 return delay
-            entry = self.switcher.usage_entries_by_account(fetch=set()).get(current)
-            if entry is None or entry.next_poll_at is None:
+            now = self.clock()
+            state = self._read_state()
+            quarantined = set(
+                state.get("quarantine", {})
+                if isinstance(state.get("quarantine"), dict)
+                else {}
+            )
+            votable = set(self.switcher.switchable_account_numbers()) - quarantined
+            votable.add(current)
+            entries = self.switcher.usage_entries_by_account(fetch=set())
+            due_ats = [
+                entry.next_poll_at
+                for num, entry in entries.items()
+                if entry.next_poll_at is not None
+                and num in votable
+                and (
+                    num == current
+                    or not (
+                        entry.sentinel
+                        or entry.in_backoff(now)
+                        or entry.token_dead()
+                        or entry.attempts_in_window
+                        >= poll_policy.ATTEMPTS_PER_HOUR_MAX
+                    )
+                )
+            ]
+            if not due_ats:
                 return delay
-            due_in = entry.next_poll_at - self.clock()
+            due_in = min(due_ats) - now
             # Clamp the DEADLINE, not the result. max(min(delay, due_in), U)
             # raises a delay that was ALREADY below U: at the configurable
             # floor of 15s it turns a 13.5s jittered sleep into 60s, and at
