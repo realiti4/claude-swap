@@ -1315,7 +1315,9 @@ def report_reply(
     for; with no LIVE engine nothing switches.
 
     Returns ``{"moved", "until"}``: whether the active account is now another,
-    usable one; else when to look again (None when nothing says).
+    usable one; else when to look again (None when nothing says). A refusal or
+    burst is acted on at most once and is not retried, so the caller reports
+    each one it relays, whatever ``until`` says.
 
     Its presence is the capability probe.
     """
