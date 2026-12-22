@@ -62,14 +62,14 @@ TOUCH_INTERVAL_S = 3.0
 DEFAULT_TIMEOUT_S = 9.0
 # A short back-off after an arm declines, so the retry loop cannot spin hot.
 _DECLINE_BACKOFF_S = 0.05
-# A stale-lock takeover is a stat followed by an rmdir, and two waiters that
-# both saw the same dead holder could each run it: the second rmdir then hit
+# A stale-lock takeover is a stat followed by an rmdir or rename, and two waiters
+# that both saw the same dead holder could each run it: the second one then hit
 # the first waiter's fresh lock (#420). Takeovers are serialized through this
 # sibling directory and re-check staleness inside it. Claude Code never looks
 # at it, so the lock protocol itself is unchanged.
 TAKEOVER_SUFFIX = ".takeover"
-# The takeover directory is held for one stat + rmdir; older than this, its
-# holder died mid-takeover.
+# The takeover directory is held for one stat + rmdir or rename; older than this,
+# its holder died mid-takeover.
 TAKEOVER_STALENESS_S = 5.0
 
 _logger = logging.getLogger("claude-swap")
@@ -114,8 +114,8 @@ def _nap(want: float, start: float, timeout: float) -> None:
 def _clear_dead_dir(path: Path) -> None:
     """Remove a dead holder's directory, renaming it aside if it is not empty.
 
-    ``rmdir`` cannot remove a directory holding a file, and nothing is deleted
-    here, so the whole directory moves to ``<name>.set-aside-<ns>``. The name
+    ``rmdir`` cannot remove a directory holding a file, and no file is deleted,
+    so the whole directory moves to ``<name>.set-aside-<ns>``. The name
     follows the ``.oauth_refresh.lock.set-aside-`` string in Claude Code 2.1.354.
     """
     try:
