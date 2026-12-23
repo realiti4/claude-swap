@@ -1085,14 +1085,17 @@ class ClaudeAccountSwitcher:
         """
         if path == self.sequence_file and data.get("removedAccounts"):
             # An account with a row, however it got one, is not a removed one.
-            listed = {
-                ((acc.get("uuid") or "").strip(),
+            listed = [
+                (acc.get("uuid") or "",
                  (acc.get("organizationUuid") or "").strip())
                 for acc in (data.get("accounts") or {}).values()
-            }
+            ]
             data["removedAccounts"] = [
                 gone for gone in data["removedAccounts"]
-                if (gone.get("uuid"), gone.get("organizationUuid")) not in listed
+                if not any(
+                    self._was_removed({"removedAccounts": [gone]}, uuid, org)
+                    for uuid, org in listed
+                )
             ]
         try:
             content = json.dumps(data, indent=2, allow_nan=False)
@@ -10619,11 +10622,6 @@ class ClaudeAccountSwitcher:
                 # predates uuid capture, and never against a DIFFERENT uuid.
                 r_uuid = (resolved.get("uuid") or "").strip()
                 r_email = (resolved.get("email") or "").strip().lower()
-                if r_uuid and self._was_removed(
-                    data, r_uuid,
-                    (resolved.get("organizationUuid") or "").strip(),
-                ):
-                    continue
                 via_lineage = False
                 if uuid and r_uuid:
                     if r_uuid != uuid:
@@ -10640,6 +10638,17 @@ class ClaudeAccountSwitcher:
                         continue
                 elif r_email:
                     if r_email != want_email:
+                        continue
+                    # A slot with no uuid drops no removal record, so the
+                    # record holds only for another organization than the
+                    # slot's.
+                    r_org = (resolved.get("organizationUuid") or "").strip()
+                    if (
+                        r_uuid
+                        and r_org
+                        != (record.get("organizationUuid") or "").strip()
+                        and self._was_removed(data, r_uuid, r_org)
+                    ):
                         continue
                     if self._slot_owning_resolved_identity(
                         data, resolved

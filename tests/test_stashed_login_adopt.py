@@ -176,6 +176,23 @@ class TestAdoptStashedLoginForSlot:
             oauth.credential_fingerprint(FRESH)
         assert entry_id not in switcher._store._list_unclaimed_credentials()
 
+    def test_a_removed_account_taken_back_by_token_takes_its_own_login(
+            self, switcher):
+        """A slot from ``add-token`` has no uuid, so the removal record of its
+        account stays in the list."""
+        switcher.remove_account("2", assume_yes=True)
+        switcher.add_account_from_token(
+            "sk-ant-oat01-fake", email="owner@example.com", slot=2)
+        assert switcher._get_sequence_data()["removedAccounts"]
+        stored, _ = switcher._read_account_credentials_ex(
+            "2", "owner@example.com")
+        entry_id = self._stash(switcher)
+        _strike(switcher, creds=stored)
+
+        assert switcher._adopt_stashed_login_for_slot(
+            "2", "owner@example.com") is True
+        assert entry_id not in switcher._store._list_unclaimed_credentials()
+
     def test_the_adopt_lifts_the_quarantine_it_wrote_over(self, switcher):
         """A strike left standing keeps the healed slot out of every pass."""
         self._stash(switcher)

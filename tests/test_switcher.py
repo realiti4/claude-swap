@@ -864,6 +864,28 @@ class TestActiveSlotFromLogin:
         accounts = s._get_sequence_data()["accounts"]
         assert self._EMAILS["2"] in [a["email"] for a in accounts.values()]
 
+    @pytest.mark.parametrize(
+        "removed_org, listed_org, kept",
+        [("", "o-9", False), ("o-9", "", False), ("o-8", "o-9", True)],
+        ids=[
+            "removed-without-organization", "added-without-organization",
+            "another-organization",
+        ],
+    )
+    def test_a_removal_record_is_dropped_by_the_rule_it_is_read_by(
+        self, temp_home, sample_sequence_data, removed_org, listed_org, kept
+    ):
+        record = {"uuid": "uuid-2", "organizationUuid": removed_org}
+        sample_sequence_data["accounts"]["2"]["organizationUuid"] = listed_org
+        sample_sequence_data["removedAccounts"] = [record]
+        s = self._switcher(sample_sequence_data, self._login("rt-new"))
+
+        s._write_json(s.sequence_file, s._get_sequence_data())
+
+        assert s._get_sequence_data()["removedAccounts"] == (
+            [record] if kept else []
+        )
+
     @pytest.mark.parametrize("step", ["register", "remove"])
     def test_a_null_list_of_removed_accounts_reads_as_empty(
         self, temp_home, sample_sequence_data, step
