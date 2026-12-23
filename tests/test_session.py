@@ -806,6 +806,12 @@ class TestBootstrap:
                 None, "consume-busy"
             ),
         )
+        if token_slot:
+            seeded_switcher._write_account_credentials(
+                ACCOUNT_NUM, ACCOUNT_EMAIL, json.dumps({"claudeAiOauth": {
+                    "accessToken": "stored-access", "expiresAt": 1,
+                }}),
+            )
         session_dir = session_dir_for(
             seeded_switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
         )
@@ -820,12 +826,6 @@ class TestBootstrap:
         monkeypatch.setattr(
             SessionManager, "_is_session_valid", lambda *a, **k: False
         )
-        if token_slot:
-            seeded_switcher._write_account_credentials(
-                ACCOUNT_NUM, ACCOUNT_EMAIL, json.dumps({"claudeAiOauth": {
-                    "accessToken": "stored-access", "expiresAt": 1,
-                }}),
-            )
 
         with pytest.raises(SessionError, match=remedy):
             manager.setup_session("2", share=False)
