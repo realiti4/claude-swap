@@ -362,9 +362,9 @@ def rank_switch_candidates(
         same on both passes; the cold floor of the unmodeled retry (`dropped`) is a
         tick-only admission and is not applied here. `dynamic_candidate_order` picks
         the healthy arm's walled escape from the active's reading, over the candidates
-        the tick's escape admits; where it admits nobody the list is the rotation's. Whether a rotation happens now (the step, the
-        dwell, the landing floor) is a tick-only decision: the list is the order it
-        would take them in.
+        the tick's escape admits; where it admits nobody the list is the rotation's.
+        Whether a rotation happens now (the step, the dwell, the landing floor) is a
+        tick-only decision: the list is the order it would take them in.
         """
         headroom = _headroom_by_account(usage, axis)
         ordered, rank_axis = dynamic_candidate_order(

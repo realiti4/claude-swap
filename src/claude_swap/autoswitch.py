@@ -629,10 +629,8 @@ def _expiring_walk(
     first = next((r for r in rows if r[0] == current or r[1] > switch_cost), rows[0])
     active = next((r for r in rows if r[0] == current), None)
     # An active with no row because it was never measured still serves; one at its wall does not.
-    stands = by_hand and (
-        active is not None
-        or (current not in seen and (headroom.get(current) or 0.0) > _wall_headroom(bars.get(current)))
-    )
+    serves = (headroom.get(current) or 0.0) > _wall_headroom(bars.get(current))
+    stands = by_hand and (active is not None or (current not in seen and serves))
     if first is active or (active is None and not stands):
         return [first]
     if burn or not stands:
@@ -2178,8 +2176,8 @@ def record_manual_switch(
     """A hand switch leaves the engine's trace: a decisions-log line
     (when ``decision_log`` is on) and, for a real move, ``lastActiveAt`` for
     BOTH accounts at the hand's own time, so no dwell or warmth reads the
-    engine's stale stamp, and ``lastManualSwitchAt``/``To``, under which
-    `dynamic` keeps a healthy account on which the user stands (`_newest_switch`).
+    engine's stale stamp, and ``lastManualSwitchAt``/``To``, by which
+    `dynamic` keeps a healthy account the user switched to (`_newest_switch`).
     Not ``lastSwitchTo``/``lastSwitchFrom``/``leftTrigger``: the no-return bar
     is disarmed by a hand switch on purpose.
 
