@@ -9852,17 +9852,22 @@ def _state(switcher) -> tuple:
     )
 
 
+def _start_session(profile: Path) -> None:
+    """Record this process as a claude running on the session profile."""
+    records = profile / "sessions"
+    records.mkdir(parents=True, exist_ok=True)
+    (records / f"{os.getpid()}.json").write_text(json.dumps({"pid": os.getpid()}))
+
+
 class TestAddSlotDeletesNothingEarly:
     """add --slot removes what was there only once the new slot stands."""
 
     def test_a_live_session_on_the_old_slot_leaves_the_occupant(self, temp_home):
         switcher = _move_onto(temp_home, "another-email")
+        _start_session(switcher._session_dir("1", "a@x.com"))
         before = _state(switcher)
 
-        with patch.object(
-            switcher, "_live_session_pids",
-            lambda num, email: [4242] if num == "1" else [],
-        ), pytest.raises(SessionError, match="live session-mode"):
+        with pytest.raises(SessionError, match="live session-mode"):
             switcher.add_account(slot=2, assume_yes=True)
 
         assert _state(switcher) == before
@@ -10085,17 +10090,13 @@ class TestAddAfterTheListIsWritten:
         switcher = _move_onto(temp_home, "same-email")
         profile = switcher._session_dir("2", "a@x.com")
         profile.mkdir(parents=True)
-        write, live = switcher._write_json, []
+        write = switcher._write_json
 
         def write_then_start(path, data):
             write(path, data)
-            live.append(4242)
+            _start_session(profile)
 
-        with patch.object(switcher, "_write_json", write_then_start), \
-             patch.object(
-                 switcher, "_live_session_pids",
-                 lambda num, email: live if num == "2" else [],
-             ):
+        with patch.object(switcher, "_write_json", write_then_start):
             switcher.add_account(slot=2, assume_yes=True)
 
         assert profile.exists()
