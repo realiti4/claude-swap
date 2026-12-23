@@ -15684,6 +15684,38 @@ class TestGateUltraReviewFixes:
         assert entry["reason"] == "consume-gate-post-window"
         assert entry["consumedFp"] == oauth.credential_fingerprint(self._OLD)
 
+    def test_an_interrupted_pass_with_no_stash_on_disk_keeps_the_successor(
+        self, temp_home: Path, sample_sequence_data: dict, monkeypatch
+    ):
+        """Every stash write refuses and Ctrl-C lands: nothing on disk holds
+        the successor, so the process keeps it and adopts it without a POST."""
+        s = self._switcher(sample_sequence_data)
+        s._write_account_credentials("1", "test@example.com", self._OLD)
+
+        def full_disk(*args, **kwargs):
+            raise OSError(28, "No space left on device")
+
+        def interrupted(*args, **kwargs):
+            raise KeyboardInterrupt
+
+        with monkeypatch.context() as m, patch(
+            "claude_swap.oauth.try_refresh_oauth_credentials",
+            return_value=oauth.RefreshOutcome(self._NEW, None),
+        ):
+            m.setattr(s._store, "_write_unclaimed_credential", full_disk)
+            m.setattr(s, "_write_account_credentials", interrupted)
+            with pytest.raises(KeyboardInterrupt):
+                s.consume_backup_grant("1", "test@example.com", self._OLD)
+
+        with patch(
+            "claude_swap.oauth.try_refresh_oauth_credentials",
+            return_value=oauth.RefreshOutcome(None, "invalid_grant"),
+        ) as post:
+            s.consume_backup_grant("1", "test@example.com", self._OLD)
+
+        post.assert_not_called()
+        assert s._read_account_credentials("1", "test@example.com") == self._NEW
+
     def test_an_unreadable_identity_with_a_possible_self_rotation_never_posts_the_backup(
         self, temp_home: Path, sample_sequence_data: dict
     ):

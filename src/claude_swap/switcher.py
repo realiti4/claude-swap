@@ -3499,8 +3499,8 @@ class ClaudeAccountSwitcher:
             # the `except BaseException` arm below, which retries the
             # stash. The remaining unrecoverable window is that retry
             # blocking on the stash manifest's own lock wait (locking.py
-            # default 10s) while a SECOND interrupt lands; only that gap
-            # recovers by re-login.
+            # default 10s) while a SECOND interrupt lands; if the process
+            # also ends there, only a re-login recovers.
             try:
                 early_entry_id = self._store._write_unclaimed_credential(
                     result.credentials,
@@ -3519,6 +3519,13 @@ class ClaudeAccountSwitcher:
                     "after the refresh POST; the kill window is unbounded "
                     "for this pass.", account_num, exc_info=True,
                 )
+            finally:
+                # No entry on disk: this process holds the successor, so no
+                # exit below, an interrupt included, leaves it stored nowhere.
+                if early_entry_id is None:
+                    self._unpersisted[account_num] = (
+                        consumed_fp, result.credentials
+                    )
             try:
                 with FileLock(self.lock_file):
                     store_now, store_unreadable = (
@@ -3626,14 +3633,10 @@ class ClaudeAccountSwitcher:
                     # stashed_reason after its write, so a raising write
                     # left it empty and the guard below reported success on
                     # a spent grant with nothing stashed. Nothing on disk
-                    # holds it now -- keep it in process memory so
-                    # `_adopt_stashed_successor` can still write it back on
-                    # a later pass in THIS process, rather than the
-                    # generation being lost outright.
+                    # holds it now -- the placeholder's `finally` kept it in
+                    # process memory, so `_adopt_stashed_successor` can
+                    # still write it back on a later pass in THIS process.
                     stashed_reason = "consume-gate-unpersisted"
-                    self._unpersisted[account_num] = (
-                        consumed_fp, result.credentials
-                    )
                     self._logger.error(
                         "Account %s's consumed successor could not be "
                         "persisted or stashed — it survives only for this "
@@ -3685,9 +3688,10 @@ class ClaudeAccountSwitcher:
                 else:
                     self._logger.error(
                         "Account %s's consumed successor could not be "
-                        "stashed before an interrupt propagated — it is "
-                        "lost. Fix the storage failure, then `cswap login "
-                        "%s` if the slot strikes.",
+                        "stashed before an interrupt propagated — it "
+                        "survives only while this process runs. Fix the "
+                        "storage failure, then `cswap login %s` if the "
+                        "slot strikes.",
                         account_num, account_num, exc_info=True,
                     )
             raise
