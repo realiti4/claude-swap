@@ -7655,9 +7655,9 @@ class TestActiveAccountRefresh:
         the both-fail pass that stashed a live-sourced successor (see
         `test_live_sourced_stash_successor_is_adopted_without_a_repost`
         above) and the next pass leaves a FRESH switcher with no verdict for
-        live's lineage -- even though the on-disk stash entry itself
-        (`configSlot` == this slot, `consumedFp` == fp(live)) is a record of
-        this tool's own prior POST. That entry must license the adopt too,
+        live's lineage -- even though the on-disk stash entry itself (this
+        slot's account, `consumedFp` == fp(live)) is a record of this tool's
+        own prior POST. That entry must license the adopt too,
         or Claude Code POSTs the already-spent live grant on its next use."""
         live_newer = json.dumps({
             "claudeAiOauth": {
@@ -7699,7 +7699,7 @@ class TestActiveAccountRefresh:
     ):
         """Control for the restart-recovery adopt above: here a `_probe_
         verdicts` entry already says live's lineage belongs to ANOTHER
-        account (`False`). The on-disk stash entry's own `configSlot`/
+        account (`False`). The on-disk stash entry's account and
         `consumedFp` match is what licenses the restart case when NO
         verdict exists -- it must not override a verdict that already
         condemned the lineage. Fail-closed: nothing adopted, no POST,
@@ -7746,10 +7746,11 @@ class TestActiveAccountRefresh:
     def test_live_keyed_adopt_ignores_a_stash_entry_for_another_slot(
         self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict
     ):
-        """Control for the restart-recovery adopt above: a stash entry whose
-        `configSlot` names a DIFFERENT slot must not license anything, even
-        though its `consumedFp` matches live's fingerprint -- the
-        unattributed arm still defers to Claude Code, no POST either."""
+        """Control for the restart-recovery adopt above: an entry that names
+        no account goes by its `configSlot`. One set aside under a DIFFERENT
+        slot is not this slot's, although its `consumedFp` matches live's
+        fingerprint and a verdict says live is this slot's login, so live is
+        posted and the entry stays."""
         live_newer = json.dumps({
             "claudeAiOauth": {
                 "accessToken": "sk-newer", "refreshToken": "rt-newer",
@@ -7758,26 +7759,35 @@ class TestActiveAccountRefresh:
         })
         switcher = self._switcher(sample_sequence_data)
         switcher._write_account_credentials("1", "test@example.com", self._EXPIRED)
+        other = self._REFRESHED.replace("rt-new", "rt-other-slot")
         switcher._store._write_unclaimed_credential(
-            self._REFRESHED,
+            other,
             {
                 "reason": "active-refresh-unpersisted",
                 "configSlot": "2",  # another slot
                 "consumedFp": oauth.credential_fingerprint(live_newer),
-                "fingerprint": oauth.credential_fingerprint(self._REFRESHED),
+                "fingerprint": oauth.credential_fingerprint(other),
             },
         )
+        switcher._probe_verdicts[
+            switcher._lineage_key(
+                "1", "test@example.com",
+                oauth.credential_fingerprint(live_newer),
+            )
+        ] = True
 
         with patch.object(switcher, "_read_credentials", return_value=live_newer), \
-             patch("claude_swap.oauth.try_refresh_oauth_credentials") as mock_refresh:
-            result = switcher._fetch_active_usage("1", "test@example.com", live_newer)
+             patch.object(switcher, "_write_credentials"), \
+             patch("claude_swap.oauth.try_refresh_oauth_credentials",
+                   side_effect=self._refresh_ok) as mock_refresh, \
+             patch("claude_swap.oauth.try_fetch_usage_for_account",
+                   return_value=oauth.UsageOutcome({"five_hour": {"pct": 3}})):
+            switcher._fetch_active_usage("1", "test@example.com", live_newer)
 
-        mock_refresh.assert_not_called()
-        assert result.sentinel == USAGE_TOKEN_EXPIRED
-        assert result.sent is False
+        mock_refresh.assert_called_once()
         assert switcher._read_account_credentials(
             "1", "test@example.com"
-        ) == self._EXPIRED  # untouched
+        ) == self._REFRESHED
         assert len(switcher.list_unclaimed_credentials()) == 1  # survives
 
     def test_live_keyed_stash_unreadable_surfaces_stash_unreadable(
