@@ -12,6 +12,7 @@ import datetime as _dt
 import json
 import plistlib
 import sys
+import threading
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -21,12 +22,14 @@ from claude_swap import app_bundle, menubar, oauth
 from claude_swap.autoswitch import ConfigWarningEvent, ErrorEvent
 from claude_swap.exceptions import ClaudeSwitchError
 from claude_swap.menubar import ENGINE_ERROR_REPEAT_S, should_surface_engine_error
+from claude_swap.session import session_dir_for
 from claude_swap.switcher import (
     USAGE_API_KEY,
     USAGE_RELOGIN_REQUIRED,
     ClaudeAccountSwitcher,
 )
-from tests.test_switcher import _TWO_ORGS, _managing, _rows
+from tests.test_session import make_live
+from tests.test_switcher import _TWO, _TWO_ORGS, _managing, _rows, _sign_in
 
 
 # --- notification identity -----------------------------------------------------
@@ -904,6 +907,47 @@ def test_a_logged_out_landing_is_not_reported_as_a_working_switch():
         f"{title!r} {body!r}"
     )
     assert "/login" in body, f"the recovery step was dropped: {body!r}"
+
+
+def test_a_switch_that_did_not_happen_is_not_reported_as_one():
+    message = "Active account is not managed; run cswap --add-account"
+    title, body = menubar.switch_notification(
+        {"switched": False, "message": message}
+    )
+    assert (title, body) == ("Account not switched", message)
+
+
+def test_a_strategy_switch_keeps_session_titles_out_of_the_log(
+    temp_home, tmp_path, monkeypatch, capsys
+):
+    """Under the LaunchAgent stdout is a log file, and a switch onto an account
+    with a live session prints that session's title and directory."""
+    switcher = _managing(_TWO)
+    _sign_in(temp_home, "a", "a@x.com")
+    make_live(
+        session_dir_for(switcher.backup_dir, "2", "b@x.com"),
+        name="Fix the login page",
+        cwd="/srv/app",
+    )
+    monkeypatch.setattr(
+        switcher,
+        "_usage_by_account",
+        lambda: {"1": {"five_hour": {"pct": 90.0}}, "2": {"five_hour": {"pct": 10.0}}},
+    )
+    thread = threading.Thread
+    app = _menubar_app(tmp_path, monkeypatch, MagicMock())
+    # The helper's stub is process-wide, and a real switch needs its threads.
+    monkeypatch.setattr(threading, "Thread", thread)
+    app.switcher = switcher
+    app.refresh_async = MagicMock()
+    capsys.readouterr()
+
+    app._switch("best")(None)
+
+    out, err = capsys.readouterr()
+    for private in ("Fix the login page", "/srv/app"):
+        assert private not in out + err
+    assert switcher._get_sequence_data()["activeAccountNumber"] == 2
 
 
 def test_a_deliberate_wait_is_not_titled_an_exhausted_fleet():

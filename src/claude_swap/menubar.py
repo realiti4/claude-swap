@@ -685,11 +685,12 @@ def _adapt_snapshot(snap) -> dict:
 
 
 def switch_notification(payload: dict | None = None) -> tuple[str, str]:
-    """``(title, body)`` for the notification a completed switch posts.
+    """``(title, body)`` for the notification a switch request posts.
 
     A ``needsLogin`` landing is a switch onto a slot with no stored login, so
     the machine is now logged out: the propagation note below would tell the
-    user to wait for an account that never arrives.
+    user to wait for an account that never arrives. ``switched: False`` moved
+    nothing, and its message says why.
     """
     if (payload or {}).get("needsLogin"):
         return (
@@ -697,6 +698,8 @@ def switch_notification(payload: dict | None = None) -> tuple[str, str]:
             (payload or {}).get("message")
             or "That slot has no stored login — run /login in Claude Code.",
         )
+    if (payload or {}).get("switched") is False:
+        return "Account not switched", payload["message"]
     return (
         "Account switched",
         "Switch takes effect within ~30s — restart Claude Code to apply "
@@ -1353,8 +1356,13 @@ def run(switcher) -> int:
 
         def _switch(self, strategy):
             def cb(_sender):
-                if self._guard(lambda: self.switcher.switch(strategy=strategy)):
-                    self._notify_switched()
+                payload: dict = {}
+                # JSON mode prints nothing: stdout is a log file here, and the
+                # printed warnings name live sessions' titles and directories.
+                if self._guard(lambda: payload.update(
+                    self.switcher.switch(strategy=strategy, json_output=True) or {}
+                )):
+                    self._notify_switched(payload)
                     self.refresh_async()
             return cb
 
