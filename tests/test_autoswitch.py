@@ -7744,6 +7744,88 @@ class TestFreshenRoutesThroughGate:
 
 
 
+class TestLoginRefusedBySessionLaunch:
+    """`cswap run` refreshes the stored login before it seeds a profile. A
+    refusal there holds for auto-switch too, even though the stored access
+    token has not reached its expiry and the last usage reading is fresh."""
+
+    FAR = 9_999_999_999_000
+    IDENTITIES = {
+        "1": ("a@example.com", ""),
+        "2": ("b@example.com", ""),
+        "3": ("c@example.com", ""),
+    }
+
+    @pytest.fixture
+    def fleet(self, temp_home, monkeypatch):
+        """Account 1 is live and over its line, 2 has the most room, 3 less.
+        ``fleet.refresh`` is what the token endpoint answers."""
+        h = EngineHarness(temp_home)
+        for num, (email, _org) in self.IDENTITIES.items():
+            h.seed(int(num), email, expires_at=self.FAR)
+        h.make_live("a@example.com", 1)
+        h.refresh = oauth.RefreshOutcome(None, "invalid_grant")
+        monkeypatch.setattr(
+            oauth, "try_refresh_oauth_credentials", lambda *a, **k: h.refresh
+        )
+        h.switcher._usage_store.record(
+            {"1": FetchRecord(usage=_usage(95)), "2": FetchRecord(usage=_usage(10)),
+             "3": FetchRecord(usage=_usage(40))},
+            self.IDENTITIES,
+            plans={num: (h.clock.now + 300, 300.0) for num in self.IDENTITIES},
+        )
+        h.engine = h._make_engine(dry_run=True)
+        return h
+
+    @staticmethod
+    def _launch(h: EngineHarness, monkeypatch) -> None:
+        """`cswap run 2` up to the point where it would start claude."""
+        from claude_swap.exceptions import SessionError
+        from claude_swap.session import SessionManager
+
+        verdicts = iter(["invalid", "invalid"])
+        monkeypatch.setattr(
+            SessionManager, "_session_validity",
+            lambda self, *a: next(verdicts, "valid"),
+        )
+        try:
+            SessionManager(h.switcher).setup_session("2", share=False)
+        except SessionError:
+            pass  # whether the launch goes on is not what these tests ask
+
+    @staticmethod
+    def _target(h: EngineHarness) -> int:
+        h.events.clear()
+        assert h.engine.tick() is TickOutcome.SWITCHED
+        return next(e for e in h.events if isinstance(e, SwitchEvent)).to_ref["number"]
+
+    def test_the_refused_account_is_not_a_target(self, fleet, monkeypatch):
+        assert self._target(fleet) == 2
+        self._launch(fleet, monkeypatch)
+        assert self._target(fleet) == 3
+
+    def test_a_login_stored_after_the_refusal_is_a_target_at_once(
+        self, fleet, monkeypatch
+    ):
+        self._launch(fleet, monkeypatch)
+        fleet.switcher._write_account_credentials(
+            "2", "b@example.com",
+            json.dumps({"claudeAiOauth": {
+                "accessToken": "sk-renewed", "refreshToken": "rt-renewed",
+                "expiresAt": self.FAR,
+            }}),
+        )
+        assert self._target(fleet) == 2
+
+    @pytest.mark.parametrize("offline", [True, False])
+    def test_a_refresh_that_got_no_verdict_keeps_the_account(
+        self, fleet, monkeypatch, offline
+    ):
+        fleet.refresh = oauth.RefreshOutcome(None, "transient", offline=offline)
+        self._launch(fleet, monkeypatch)
+        assert self._target(fleet) == 2
+
+
 class TestWeeklyThreshold:
     """`autoswitch.weeklyThreshold`: a separate switch line for the 7d and
     per-model windows, applied where the engine compares (lines.py) while
