@@ -801,35 +801,41 @@ def test_extract_oauth_data_is_none_for_json_that_is_not_an_object():
     from claude_swap import oauth
     assert oauth.extract_oauth_data("[]") is None
     assert oauth.extract_oauth_data('"x"') is None
+@pytest.mark.parametrize("slot", [None, 7], ids=["refresh-in-place", "create"])
 def test_a_config_torn_mid_rewrite_in_that_window_is_refused_not_a_crash(
-    temp_home: Path, mock_claude_config: Path,
+    temp_home: Path, mock_claude_config: Path, slot,
 ):
     """The same window, with the config unreadable rather than changed.
 
-    The second read is not guaranteed to produce a config at all: Claude Code
-    rewrites `.claude.json` constantly, and the ownership probe's network
-    round-trip makes the gap between the two reads seconds wide. `_read_json`
-    answers None for a file caught mid-rewrite, and the `.get` on the next
-    line then died with a raw AttributeError -- which `cli.py` does not catch,
-    so `cswap --json add` printed a traceback and no envelope at all, leaving
-    a scripted or menu-bar caller with unparseable output.
+    Claude Code rewrites `.claude.json` constantly, and the ownership lookup's
+    network round-trip leaves seconds for the text to be caught mid-rewrite.
+    The identity check runs on that text: one that does not parse is refused
+    with a `ClaudeSwitchError`, which `cli.py` reports, and the message says
+    the file could not be read rather than that the account changed.
     """
     s = _switcher(temp_home, mock_claude_config, "ax@example.com")
     cfg = s._get_claude_config_path()
+    profile = {"uuid": "u-ax", "email": "ax@example.com",
+               "organizationUuid": ""}
+    if slot is None:
+        with patch.object(s, "_read_capture_credentials", return_value=CREDS), \
+             patch("claude_swap.oauth.fetch_oauth_profile",
+                   return_value=profile):
+            s.add_account(slot=7, assume_yes=True)
+    before = s._get_sequence_data().get("accounts", {})
 
     def tears_during_lookup(token):
         # Claude Code is part-way through replacing the file.
         cfg.write_text('{"oauthAccount": {"emailAddr', encoding="utf-8")
-        return {"uuid": "u-ax", "email": "ax@example.com",
-                "organizationUuid": ""}
+        return profile
 
     with patch.object(s, "_read_capture_credentials", return_value=CREDS), \
          patch("claude_swap.oauth.fetch_oauth_profile",
                side_effect=tears_during_lookup):
-        with pytest.raises(ClaudeSwitchError):
-            s.add_account(slot=7, assume_yes=True)
+        with pytest.raises(ClaudeSwitchError, match="could not be read"):
+            s.add_account(slot=slot, assume_yes=True)
 
-    assert "7" not in s._get_sequence_data().get("accounts", {})
+    assert s._get_sequence_data().get("accounts", {}) == before
 
 
 @pytest.mark.parametrize("slot", [None, 7], ids=["refresh-in-place", "create"])

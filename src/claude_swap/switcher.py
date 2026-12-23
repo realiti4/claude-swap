@@ -1436,15 +1436,12 @@ class ClaudeAccountSwitcher:
 
             def is_slots(identity: object) -> bool:
                 # Address and organization together: one address can hold a
-                # slot in two organizations. The account uuid counts only
-                # when both sides have one.
-                if not isinstance(identity, dict):
-                    return False
-                uuid = identity.get("accountUuid")
+                # slot in two organizations. Not the account uuid: an add in
+                # place leaves the row's as it was.
                 return (
-                    identity.get("emailAddress") == slot_email
+                    isinstance(identity, dict)
+                    and identity.get("emailAddress") == slot_email
                     and (identity.get("organizationUuid") or "") == slot_org
-                    and not (uuid and row.get("uuid") and uuid != row["uuid"])
                 )
 
             # An identity that is already the slot's is kept whole: the roster
@@ -4583,7 +4580,12 @@ class ClaudeAccountSwitcher:
             data = json.loads(config)
         except ValueError:
             data = None
-        now = self._identity_triple_of(data if isinstance(data, dict) else None)
+        if not isinstance(data, dict):
+            raise ConfigError(
+                f"The Claude config could not be read while {verified[0]} was "
+                f"being verified. Nothing was changed. Run the command again."
+            )
+        now = self._identity_triple_of(data)
         if now == verified:
             return
         raise ConfigError(

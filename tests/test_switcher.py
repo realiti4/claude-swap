@@ -17957,21 +17957,44 @@ class TestStoredConfigNamesItsOwnSlot:
 
         assert self._stored_for_slot_1(switcher, elsewhere) == self.OWN
 
-    def test_same_address_under_another_account_uuid_is_not_the_slots(
+    def test_switch_after_add_in_place_keeps_the_new_account_uuid(
+        self, temp_home: Path
+    ):
+        """An add in place leaves the row's uuid as it was, so the address
+        recreated in the same organization must still count as the slot's."""
+        recreated = dict(
+            self.OWN, accountUuid="uuid-9", displayName="Person Nine"
+        )
+        switcher = self._switcher(temp_home, recreated)
+        profile = {
+            "uuid": "uuid-9",
+            "email": "one@example.com",
+            "organizationUuid": "org-1",
+        }
+        with patch(
+            "claude_swap.oauth.fetch_oauth_profile", return_value=profile
+        ):
+            switcher.add_account()
+
+        self._switch(switcher)
+
+        stored = json.loads(
+            switcher._read_account_config("1", "one@example.com")
+        )
+        assert stored["oauthAccount"] == recreated
+
+    def test_row_without_an_address_leaves_the_config_as_it_was(
         self, temp_home: Path
     ):
         switcher = self._switcher(temp_home, self.OWN)
-        reused = dict(self.OWN, accountUuid="uuid-9")
+        data = switcher._get_sequence_data()
+        del data["accounts"]["1"]["email"]
+        switcher._write_json(switcher.sequence_file, data)
+        config = json.dumps({"oauthAccount": self.OTHER})
 
-        assert self._stored_for_slot_1(switcher, reused) == self.OWN
-
-        # A stored config already holding that other account is no source.
-        switcher._write_account_config(
-            "1", "one@example.com", json.dumps({"oauthAccount": reused})
-        )
-        assert (
-            self._stored_for_slot_1(switcher, reused) == self.OWN_FROM_ROSTER
-        )
+        assert switcher._config_naming_slot(
+            config, "1", "one@example.com"
+        ) == config
 
     @pytest.mark.parametrize(
         "backup",
