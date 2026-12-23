@@ -5069,13 +5069,13 @@ class ClaudeAccountSwitcher:
     ) -> bool:
         """Whether the live config identity is (email, org_uuid) right now.
 
-        The under-lock TOCTOU identity re-check of the rotated-backup resync,
-        and of the locked refresh for a login that does not say whose it is
-        (``_live_login_is_slots``): a switch or /login landing between a
-        caller's pre-lock read and its lock acquisition changes this identity,
-        and a mismatch means the live store is no longer the caller's account
-        — nothing there is its to adopt, consume, or overwrite. Compares the
-        organization too: two managed slots may share an email across orgs.
+        The under-lock TOCTOU identity re-check for a login that neither its
+        ids nor a stored backup places (``_live_login_is_slots``): a switch or
+        /login landing between a caller's pre-lock read and its lock
+        acquisition changes this identity, and a mismatch means the live store
+        is no longer the caller's account — nothing there is its to adopt,
+        consume, or overwrite. Compares the organization too: two managed
+        slots may share an email across orgs.
         """
         identity = self._get_current_account(strict=strict)
         return identity is not None and identity == (email, org_uuid or "")
@@ -5085,8 +5085,9 @@ class ClaudeAccountSwitcher:
         ask_backups: bool = False,
     ) -> bool:
         """Whether the live store, as just read under the lock, is still slot
-        ``account_num``'s: the locked refresh's check that no switch or
-        sign-in replaced the login since its pre-lock read.
+        ``account_num``'s: the check of the locked refresh and of the
+        rotated-backup resync that no switch or sign-in replaced the login
+        since their pre-lock read.
 
         The account ids the login carries (``oauth.login_account_ids``)
         decide, as they do in ``_active_slot``: the slot they name is the
@@ -9144,18 +9145,6 @@ class ClaudeAccountSwitcher:
                 # `match` is True by construction to have reached this
                 # block, so ownership is already settled -- these are
                 # refusals of ITS OWN rotation, not of an unattributed one.
-                # Identity re-check under the lock: a switch/login landing in
-                # the gap means the live store is no longer this account's.
-                # By the config alone, also for a login that carries account
-                # ids: a skipped resync only leaves the backup stale, which
-                # the locked refresh allows for, and nothing here can tell
-                # an older live login from a newer stored one.
-                if not self._live_identity_matches(email, org_uuid):
-                    self._store._log_detected_login(
-                        creds, slot=account_num, outcome="refused: identity moved",
-                        email=email, uuid=own_uuid,
-                    )
-                    return
                 # Verdict re-check under the lock: slot mutations hold this
                 # FileLock, so rebuilding the key revalidates that the slot
                 # still IS the account the oracle affirmed.
@@ -9192,6 +9181,17 @@ class ClaudeAccountSwitcher:
                         email=email, uuid=own_uuid,
                     )
                     return
+                # Whose the live login is, asked as the locked refresh asks
+                # it: a config that names another account does not outweigh
+                # the login's own ids or the backup it rotated from.
+                if not self._live_login_is_slots(
+                    live, account_num, email, org_uuid, ask_backups=True
+                ):
+                    self._store._log_detected_login(
+                        creds, slot=account_num, outcome="refused: identity moved",
+                        email=email, uuid=own_uuid,
+                    )
+                    return
                 # Re-read the BACKUP too, under the same lock: the pre-lock
                 # read above can be stale by now (the oracle probe is a
                 # network call, and the lock itself may have waited) -- and
@@ -9200,10 +9200,9 @@ class ClaudeAccountSwitcher:
                 # mid-POST can leave live = the consumed predecessor while
                 # backup = the successor; writing live over it would destroy
                 # that successor and kill the account. Refuse on either the
-                # backup moving since the pre-lock read, or already holding a
-                # newer generation than `live` (expiresAt moves forward on
-                # every rotation, same convention as the recovery branch's
-                # own generation ordering).
+                # backup moving since the pre-lock read, or `live` being the
+                # older login: of an earlier sign-in, or an earlier generation
+                # of the same one.
                 backup_now = self._read_account_credentials(account_num, email)
                 if oauth.credential_fingerprint(
                     backup_now
@@ -9217,7 +9216,12 @@ class ClaudeAccountSwitcher:
                     oauth.extract_oauth_data(backup_now) or {}
                 ).get("expiresAt") or 0
                 live_exp = live_oauth.get("expiresAt") or 0
-                if backup_exp > live_exp:
+                live_at = _refresh_expiry(live)
+                backup_at = _refresh_expiry(backup_now)
+                # An access expiry orders only the generations of one sign-in.
+                if newer_login(backup_at, live_at) or (
+                    backup_exp > live_exp and not newer_login(live_at, backup_at)
+                ):
                     self._store._log_detected_login(
                         creds, slot=account_num,
                         outcome="refused: backup already newer",
@@ -9228,8 +9232,8 @@ class ClaudeAccountSwitcher:
                 # rotation to protect: the seed is a login. Both present, the
                 # refresh-expiry stamps are the only evidence of a login, and
                 # an undated side is none (the fingerprint differs for a
-                # rotation too, and `backup_exp` above only refuses an older
-                # credential).
+                # rotation too, and the check above only refuses an older
+                # login).
                 is_login = (
                     not backup_now
                     and not self._read_account_credentials_ex(account_num, email)[1]

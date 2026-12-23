@@ -599,6 +599,76 @@ class TestActiveSlotFromLogin:
             assert s.current_account_number() == "1"
         live_read.assert_not_called()
 
+    # -- saving the login while the config names another slot --------------
+
+    def _collect_as(
+        self, s: ClaudeAccountSwitcher, account: str, fetch: set[str] | None = None
+    ):
+        """One collect pass with the profile lookup naming account ``account``
+        (a slot's number, or one no slot has). Returns the entries and the
+        lookup."""
+        with patch(
+            "claude_swap.oauth.fetch_oauth_profile",
+            return_value={
+                "uuid": f"uuid-{account}",
+                "email": f"account{account}@example.com",
+                "organizationUuid": "",
+            },
+        ) as lookup, patch(
+            "claude_swap.oauth.try_fetch_usage_for_account",
+            return_value=oauth.UsageOutcome({"five_hour": {"pct": 1}}),
+        ):
+            entries = s._collect_usage_entries(
+                s._build_accounts_info(), fetch=fetch
+            )
+        return entries, lookup
+
+    @pytest.mark.parametrize(
+        "ids", [True, False], ids=["sign-in-with-ids", "renewal-without-ids"]
+    )
+    def test_a_login_the_config_mislabels_is_saved_to_its_slot(
+        self, temp_home, sample_sequence_data, ids
+    ):
+        stored = self._login(
+            "rt-stored-2", stamp=self._LINE_2, expires_at=9_999_999_990_000
+        )
+        live = (
+            self._login("rt-new", "uuid-2") if ids
+            else self._login("rt-renewed", stamp=self._LINE_2)
+        )
+        s = self._switcher(sample_sequence_data, live, backups={"2": stored})
+        first = self._backup(s, "1")
+
+        self._collect_as(s, "2", fetch=set())
+
+        assert self._backup(s, "2") == live
+        assert self._backup(s, "1") == first
+
+    def test_a_quarantined_slot_heals_while_the_config_names_another(
+        self, temp_home, sample_sequence_data
+    ):
+        stored = self._login("rt-stored-2")
+        live = self._login("rt-new", "uuid-2", expires_at=9_999_999_999_500)
+        s = self._switcher(sample_sequence_data, live, backups={"2": stored})
+        identity = {"2": (self._EMAILS["2"], "")}
+        now = s._usage_store.clock()
+        # Struck an hour ago, so the strike's own backoff is over.
+        s._usage_store.clock = lambda: now - 3600.0
+        s._usage_store.record(
+            {"2": FetchRecord(
+                error="invalid_grant",
+                struck_fp=oauth.credential_fingerprint(stored),
+            )},
+            identity,
+        )
+        s._usage_store.clock = lambda: now
+
+        entries, _ = self._collect_as(s, "2")
+
+        assert self._backup(s, "2") == live
+        assert s._usage_store.entries(identity)["2"].auth_dead_strikes == 0
+        assert entries["2"].sentinel is None
+
     # -- what the answer costs ---------------------------------------------
 
     def test_login_with_ids_costs_one_live_read_and_no_backup_read(
@@ -679,8 +749,7 @@ class TestActiveSlotFromLogin:
     ):
         """Slot 2 gets the reading taken with the live login and slot 1 the
         one taken with its own backup. Slot 2's backup is newer than the live
-        login here and stays, even though the lookup says the login is slot
-        2's: nothing is written while the config names another account."""
+        login here and stays, though the login is slot 2's."""
         stored = {
             "1": self._login("rt-1"),
             "2": self._login("rt-2-newer", expires_at=9_999_999_999_999),
@@ -27829,6 +27898,38 @@ class TestALoginLandsInItsOwnSlot:
         }}
         assert sw._slot_owning_resolved_identity(
             data, {"uuid": "u-1", "email": "u@x"}) is None
+
+    @pytest.mark.parametrize("live_stamp, live_expiry, adopted", [
+        (1_000_000, 2_000, False), (10_000_000, 500, True),
+    ], ids=["an-earlier-sign-in-ending-later", "a-later-sign-in-ending-earlier"])
+    def test_two_sign_ins_are_not_ordered_by_access_expiry(
+        self, temp_home: Path, mock_claude_config: Path,
+        sample_sequence_data: dict, live_stamp, live_expiry, adopted,
+    ):
+        """The slot was signed in again while Claude Code kept renewing the
+        earlier sign-in, whose access token therefore ends later."""
+        s = self._owner_slot_fixture(sample_sequence_data)
+        (temp_home / ".claude.json").write_text(json.dumps({"oauthAccount": {
+            "emailAddress": "c@example.com", "accountUuid": "u-1",
+            "organizationUuid": "o-1"}}))
+
+        def login(token, stamp, expires_at):
+            return json.dumps({"claudeAiOauth": {
+                "accessToken": f"sk-{token}", "refreshToken": token,
+                "expiresAt": expires_at, "refreshTokenExpiresAt": stamp}})
+
+        stored = login("rt-stored", 9_000_000, 1_000)
+        s._write_account_credentials("1", "c@example.com", stored)
+        live = login("rt-live", live_stamp, live_expiry)
+        s._write_credentials(live)
+
+        with patch("claude_swap.oauth.fetch_oauth_profile",
+                   return_value={"uuid": "u-1", "email": "c@example.com",
+                                 "organizationUuid": "o-1"}):
+            s._resync_rotated_backup("1", "c@example.com", "o-1", live)
+
+        assert s._read_account_credentials("1", "c@example.com") == (
+            live if adopted else stored)
 
     def test_the_slot_that_just_disowned_the_credential_is_not_written(
         self, temp_home: Path, mock_claude_config: Path,
