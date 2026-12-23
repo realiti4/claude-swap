@@ -1582,12 +1582,6 @@ class SessionManager:
         if sys.platform != "win32":
             os.chmod(session_dir, 0o700)
 
-        # Claude reads the keychain before the plaintext file — a stale hashed
-        # entry from an earlier profile at this path would shadow the seed.
-        delete_macos_keychain_entry(session_dir)
-        creds_path = session_dir / ".credentials.json"
-        atomic_write_text(creds_path, creds)
-
         # Merge the identity seed into any existing .claude.json so a
         # re-bootstrap preserves the profile's own projects/history. The
         # `theme` key is load-bearing: claude shows onboarding when
@@ -1595,22 +1589,36 @@ class SessionManager:
         config_path = session_dir / ".claude.json"
         existing: dict = {}
         if config_path.exists():
-            # A file that is not a JSON object is replaced: signing in again
-            # must get a launch past it. Its bytes are kept beside it.
+            # A file that cannot be read, or is not a JSON object, is
+            # replaced: signing in again must get a launch past it. It is
+            # kept beside its replacement.
+            kept = config_path.with_name(".claude.json.unreadable")
             try:
                 raw = config_path.read_bytes()
             except OSError:
-                raw = None
-            if raw is not None:
+                try:
+                    os.replace(config_path, kept)
+                except OSError as e:
+                    raise SessionError(
+                        f"{config_path} cannot be read, and it could not be "
+                        f"renamed to keep it: {e}. Fix its permissions, or "
+                        "move it away, then retry."
+                    ) from e
+            else:
                 try:
                     existing = json.loads(raw.decode("utf-8"))
                 except ValueError:
                     existing = None
                 if not isinstance(existing, dict):
-                    atomic_write_bytes(
-                        config_path.with_name(".claude.json.unreadable"), raw
-                    )
+                    atomic_write_bytes(kept, raw)
                     existing = {}
+
+        # Claude reads the keychain before the plaintext file — a stale hashed
+        # entry from an earlier profile at this path would shadow the seed.
+        delete_macos_keychain_entry(session_dir)
+        creds_path = session_dir / ".credentials.json"
+        atomic_write_text(creds_path, creds)
+
         existing["oauthAccount"] = oauth_account
         existing["hasCompletedOnboarding"] = True
         existing.setdefault("theme", config_data.get("theme") or "dark")

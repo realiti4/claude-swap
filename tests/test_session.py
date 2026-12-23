@@ -690,6 +690,44 @@ class TestBootstrap:
         kept = session_dir / ".claude.json.unreadable"
         assert kept.read_bytes() == broken
 
+    @pytest.mark.skipif(
+        sys.platform == "win32", reason="a mode cannot deny a read on Windows"
+    )
+    @pytest.mark.parametrize("rename", ["works", "fails"])
+    def test_a_config_that_cannot_be_read_is_kept_before_it_is_replaced(
+        self, manager, seeded_switcher, auth_status_tracks_seed, monkeypatch,
+        rename,
+    ):
+        session_dir = session_dir_for(
+            seeded_switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
+        )
+        session_dir.mkdir(parents=True)
+        config = session_dir / ".claude.json"
+        config.write_text('{"projects": {"/work": {}}}')
+        config.chmod(0)
+        kept = session_dir / ".claude.json.unreadable"
+
+        if rename == "fails":
+            real = os.replace
+
+            def replace(src, dst):
+                if Path(dst) == kept:
+                    raise OSError(30, "Read-only file system")
+                return real(src, dst)
+
+            monkeypatch.setattr(session_mod.os, "replace", replace)
+            with pytest.raises(SessionError, match="Read-only file system"):
+                manager.setup_session("2", share=False)
+            assert not (session_dir / ".credentials.json").exists()
+            untouched = config
+        else:
+            manager.setup_session("2", share=False)
+            assert read_session_identity(session_dir) == (ACCOUNT_EMAIL, ORG_UUID)
+            untouched = kept
+
+        untouched.chmod(0o600)
+        assert untouched.read_text() == '{"projects": {"/work": {}}}'
+
     def test_a_half_written_live_login_does_not_stop_a_launch(
         self, manager, seeded_switcher, auth_status_tracks_seed, token_endpoint,
     ):
