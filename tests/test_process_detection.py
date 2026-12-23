@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import sys
 import time
 from pathlib import Path
@@ -15,7 +16,9 @@ from claude_swap.process_detection import (
     PID_REUSE_SLACK_S,
     ClaudeSession,
     IdeInstance,
+    SessionHost,
     _lstart_seconds,
+    _ps,
     _stat_start_ticks,
     get_claude_dir,
     get_running_instances,
@@ -27,6 +30,7 @@ from claude_swap.process_detection import (
     process_start_ticks,
     process_started_at,
     scan_sessions,
+    session_hosts,
 )
 from claude_swap.printer import abbreviate_path, entrypoint_label, format_age
 
@@ -195,7 +199,7 @@ class TestProcessStartedAt:
                    return_value=proc) as run:
             assert process_started_at(1234) == LSTART_S
         args, kwargs = run.call_args
-        assert args[0] == ["ps", "-o", "lstart=", "-p", "1234"]
+        assert args[0] == ["ps", "-ww", "-o", "lstart=", "-p", "1234"]
         assert kwargs["env"]["LC_ALL"] == "C"
         assert kwargs["env"]["TZ"] == "UTC"
 
@@ -234,7 +238,7 @@ class TestProcessIsClaude:
              patch("claude_swap.process_detection.subprocess.run",
                    return_value=proc) as run:
             assert process_is_claude(1234) is expected
-        assert run.call_args[0][0] == ["ps", "-o", "comm=,args=", "-p", "1234"]
+        assert run.call_args[0][0] == ["ps", "-ww", "-o", "comm=,args=", "-p", "1234"]
 
 
 class TestPidMatchesRecord:
@@ -308,6 +312,122 @@ class TestPidMatchesRecord:
             assert pid_matches_record(1234, LSTART) is True
 
 
+# --- session_hosts ---
+
+
+def _record(pid: int) -> ClaudeSession:
+    return ClaudeSession(pid, "s", "/x", 0, "interactive", "cli")
+
+
+class TestSessionHosts:
+    @staticmethod
+    def _hosts(answers: dict[int, str | None], pids=(4242,), **kw) -> tuple[list, list]:
+        calls = []
+
+        def fake_ps(pid, *columns, timeout=5):
+            calls.append((pid, columns))
+            return answers.get(pid)
+
+        with patch("claude_swap.process_detection._ps", side_effect=fake_ps):
+            return session_hosts([_record(p) for p in pids], **kw), calls
+
+    @pytest.mark.parametrize("server", [
+        "/opt/bin/claude remote-control",
+        "/home/u/.local/bin/claude rc --name laptop",
+        "/home/u/.local/share/claude/versions/2.1.353 remote-control",
+        "/Users/u/.local/share/claude/versions/bundles/2.1.353@aa46 remote-control",
+        "node /usr/lib/node_modules/@anthropic-ai/claude-code/cli.js remote-control",
+        "claude --verbose remote-control",
+    ])
+    def test_a_session_under_a_remote_control_server(self, server):
+        hosts, _ = self._hosts({4242: "ttys037   4200", 4200: server})
+        assert hosts == [SessionHost("ttys037", 4200)]
+
+    @pytest.mark.parametrize("parent", [
+        "-zsh",
+        "make remote-control",
+        "python worker.py remote-control",
+        "/home/u/workspace/claude-swap/.venv/bin/python fp.py remote-control",
+        "/opt/bin/claude --resume abc",
+        "/opt/bin/claude",
+    ])
+    def test_any_other_parent_is_no_server(self, parent):
+        hosts, _ = self._hosts({4242: "pts/3 4200", 4200: parent})
+        assert hosts == [SessionHost("pts/3")]
+
+    def test_a_server_at_pid_1_counts(self):
+        """A container whose entrypoint is the server."""
+        hosts, _ = self._hosts({4242: "? 1", 1: "claude remote-control"})
+        assert hosts == [SessionHost(None, 1)]
+
+    @pytest.mark.parametrize("tty", ["?", "??", "-"])
+    def test_no_terminal(self, tty):
+        hosts, _ = self._hosts({4242: f"{tty} 1"})
+        assert hosts == [SessionHost()]
+
+    @pytest.mark.parametrize("answer", [None, "ttys037", "ttys037 x", "pts/1 \u00b2", "a b c"])
+    def test_an_unusable_answer_is_an_empty_host(self, answer):
+        hosts, _ = self._hosts({4242: answer})
+        assert hosts == [SessionHost()]
+
+    def test_siblings_ask_about_their_parent_once(self):
+        hosts, calls = self._hosts(
+            {1: "pts/1 4200", 2: "pts/1 4200", 4200: "claude remote-control"},
+            pids=(1, 2),
+        )
+        assert hosts == [SessionHost("pts/1", 4200)] * 2
+        assert [pid for pid, _ in calls] == [1, 4200, 2]
+
+    def test_sessions_past_the_budget_get_an_empty_host(self):
+        clock = iter([0.0, 0.5, 1.0, 2.5, 3.0])
+        with patch("claude_swap.process_detection.time.monotonic",
+                   side_effect=lambda: next(clock)):
+            hosts, calls = self._hosts(
+                {1: "pts/1 9", 9: "-zsh", 2: "pts/2 9"}, pids=(1, 2), budget_s=2.0
+            )
+        assert hosts == [SessionHost("pts/1"), SessionHost()]
+        assert [pid for pid, _ in calls] == [1, 9]
+
+    def test_each_call_is_capped_by_what_is_left(self):
+        seen = []
+
+        def fake_ps(pid, *columns, timeout=5):
+            seen.append(timeout)
+            return None
+
+        clock = iter([10.0, 10.5])
+        with patch("claude_swap.process_detection._ps", side_effect=fake_ps), \
+             patch("claude_swap.process_detection.time.monotonic",
+                   side_effect=lambda: next(clock)):
+            session_hosts([_record(1)], budget_s=2.0)
+        assert seen == [1.5]
+
+    @pytest.mark.skipif(os.name != "posix", reason="ps is POSIX")
+    def test_the_real_ps_answers_in_the_expected_shape(self):
+        if shutil.which("ps") is None:
+            pytest.skip("no ps on this host")
+        text = _ps(os.getpid(), "tty", "ppid")
+        assert text is not None
+        fields = text.split()
+        assert len(fields) == 2
+        assert int(fields[1]) == os.getppid()
+
+
+class TestPs:
+    def test_output_that_does_not_decode_is_unknowable(self):
+        with patch("claude_swap.process_detection.sys.platform", "linux"), \
+             patch("claude_swap.process_detection.spawn.run",
+                   side_effect=UnicodeDecodeError("utf-8", b"\xff", 0, 1, "bad")):
+            assert _ps(1234, "args") is None
+
+    def test_the_timeout_is_passed_on(self):
+        proc = subprocess_result(returncode=0, stdout="x\n")
+        with patch("claude_swap.process_detection.sys.platform", "linux"), \
+             patch("claude_swap.process_detection.spawn.run", return_value=proc) as run:
+            assert _ps(1234, "args", timeout=0.25) == "x"
+        assert run.call_args.kwargs["timeout"] == 0.25
+
+
 # --- list_sessions ---
 
 
@@ -340,6 +460,17 @@ class TestListSessions:
         assert len(result) == 2
         pids = {s.pid for s in result}
         assert pids == {1001, 1002}
+
+    def test_reads_the_name(self, tmp_path):
+        sessions_dir = tmp_path / "sessions"
+        sessions_dir.mkdir()
+        _write_session(sessions_dir, 1001, name="Fix the login page")
+        _write_session(sessions_dir, 1002)
+
+        with patch("claude_swap.process_detection.is_pid_alive", return_value=True):
+            names = {s.pid: s.name for s in list_sessions(tmp_path)}
+
+        assert names == {1001: "Fix the login page", 1002: None}
 
     def test_filters_dead_pids(self, tmp_path):
         sessions_dir = tmp_path / "sessions"
@@ -711,6 +842,14 @@ class TestAbbreviatePath:
     def test_home_root(self):
         home = str(Path.home())
         assert abbreviate_path(home) == "~"
+
+    def test_a_sibling_of_home_is_unchanged(self):
+        home = str(Path.home())
+        assert abbreviate_path(f"{home}ex{os.sep}one") == f"{home}ex{os.sep}one"
+
+    def test_native_separator(self):
+        home = str(Path.home())
+        assert abbreviate_path(f"{home}{os.sep}app") == f"~{os.sep}app"
 
 
 class TestFormatAge:

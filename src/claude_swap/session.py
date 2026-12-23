@@ -95,8 +95,8 @@ from claude_swap.fsutil import (
 from claude_swap.locking import FileLock
 from claude_swap.models import Platform
 from claude_swap.paths import get_default_global_config_path
-from claude_swap.printer import accent, dimmed, muted, warning
-from claude_swap.process_detection import ClaudeSession, scan_sessions
+from claude_swap.printer import accent, describe_session, dimmed, muted, warning
+from claude_swap.process_detection import ClaudeSession, scan_sessions, session_hosts
 from claude_swap.settings import (
     atomic_write_json,
     explicit_share_history,
@@ -611,6 +611,17 @@ def scan_live_sessions(session_dir: Path) -> tuple[list[ClaudeSession], int]:
     if not session_dir.exists():
         return [], 0
     return scan_sessions(claude_dir=session_dir)
+
+
+def session_details(sessions: list[ClaudeSession]) -> str:
+    """A line per session that says which one it is (``describe_session``),
+    each indented on a line of its own, to append to a message that says why
+    the sessions are in the way. Empty for no sessions."""
+    hosts = session_hosts(sessions)
+    return "".join(
+        f"\n  {describe_session(session, host)}"
+        for session, host in zip(sessions, hosts)
+    )
 
 
 def profile_is_quiescent(session_dir: Path) -> bool:
