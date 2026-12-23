@@ -2775,9 +2775,12 @@ class TestFreshening:
         h.seed(1, "a@example.com")
         h.seed(2, "b@example.com", expires_at=int(h.clock() * 1000) + 3_600_000)
         h.make_live("a@example.com", 1)
-        with patch.object(
-            h.switcher, "live_session_pids_for", return_value=[4242]
-        ), patch(
+        target_session_dir = h.switcher._session_dir("2", "b@example.com")
+        (target_session_dir / "sessions").mkdir(parents=True)
+        (target_session_dir / "sessions" / "s1.json").write_text(
+            json.dumps({"pid": os.getpid()}), encoding="utf-8"
+        )
+        with patch(
             "claude_swap.autoswitch.oauth.try_refresh_oauth_credentials"
         ) as mock_refresh:
             outcome = h.tick_with_usage({"1": _usage(95), "2": _usage(10)})
@@ -2790,15 +2793,49 @@ class TestFreshening:
         h.seed(1, "a@example.com")
         h.seed(2, "b@example.com", expires_at=1)  # long expired
         h.make_live("a@example.com", 1)
-        with patch.object(
-            h.switcher, "live_session_pids_for", return_value=[4242]
-        ), patch(
+        target_session_dir = h.switcher._session_dir("2", "b@example.com")
+        (target_session_dir / "sessions").mkdir(parents=True)
+        (target_session_dir / "sessions" / "s1.json").write_text(
+            json.dumps({"pid": os.getpid()}), encoding="utf-8"
+        )
+        with patch(
             "claude_swap.autoswitch.oauth.try_refresh_oauth_credentials"
         ) as mock_refresh:
             outcome = h.tick_with_usage({"1": _usage(95), "2": _usage(10)})
         assert outcome is TickOutcome.BLOCKED
         mock_refresh.assert_not_called()
         assert h.active_number() == 1
+
+    def test_at_limit_says_a_running_session_is_not_rescued(self, temp_home):
+        """A switch changes the DEFAULT login. It cannot move a session-mode
+        instance, which runs with CLAUDE_CONFIG_DIR on its own profile and its
+        own `.credentials.json`, so escaping a limit for the account a live
+        `cswap run` is using leaves that session exactly as stuck as it was.
+
+        The switch is still right (the next session gets the healthy account),
+        so it goes ahead, and a warning names the sessions it cannot reach.
+        """
+        h = EngineHarness(temp_home)
+        h.seed(1, "a@example.com")
+        h.seed(2, "b@example.com", expires_at=int(h.clock() * 1000) + 3_600_000)
+        h.make_live("a@example.com", 1)
+        # live pids for the ACTIVE slot only; the target must stay activatable
+        # or _freshen_target skips it and there is no switch to inspect.
+        with patch.object(
+            h.switcher,
+            "live_session_pids_for",
+            side_effect=lambda num, email: [4242] if num == "1" else [],
+        ):
+            outcome = h.tick_with_usage({"1": _usage(100), "2": _usage(10)})
+        assert outcome is TickOutcome.SWITCHED
+        sw = next(e for e in h.events if isinstance(e, SwitchEvent))
+        assert sw.trigger == "at-limit"
+        joined = " ".join(sw.warnings).lower()
+        assert "4242" in joined and "session" in joined, (
+            "the escape must say that the live session-mode instance on the "
+            "account it just left is NOT moved by this switch: it names the "
+            f"pid so the user can act on it. warnings were: {sw.warnings!r}"
+        )
 
 
 def _oauth_creds(tag: str) -> str:
@@ -8351,24 +8388,30 @@ class TestFreshenRoutesThroughGate:
         assert gate_calls["args"][0] == "2"
         assert "called" not in direct, "freshen must not POST outside the gate"
 
-    def test_control_readable_live_session_still_skips(self, temp_home):
-        """The control: a readable record with a genuinely live pid must
-        still stop the freshen. Drives the real predicate end to end (a
-        session record naming this test process's own pid, so
-        ``scan_live_sessions`` reads it as live) rather than patching a pid
-        helper in isolation."""
+    def test_unreadable_session_record_skip_names_the_slot_and_record(
+        self, temp_home, caplog
+    ):
+        """The fail-closed skip above is silent otherwise: nothing names the
+        slot or the stuck record, so an account can sit out of the fleet
+        forever with no lead to a human. The diagnostic must name both --
+        and must be VISIBLE on the daemon's default run, which is INFO
+        (logging_config.setup_logging with debug=False), not only under a
+        caplog level forced down to DEBUG."""
         harness = EngineHarness(temp_home)
         harness.seed(2, "b@example.com", expires_at=1)  # near-expiry
         session_dir = harness.switcher._session_dir("2", "b@example.com")
         (session_dir / "sessions").mkdir(parents=True)
         (session_dir / "sessions" / "s1.json").write_text(
-            json.dumps({"pid": os.getpid()}), encoding="utf-8"
+            "{ not json", encoding="utf-8"
         )
-        with patch.object(harness.switcher, "consume_backup_grant") as gate:
+        with caplog.at_level(logging.INFO, logger="claude-swap"):
             status = harness.engine._freshen_target("2", "b@example.com")
         assert status == "skip-live-session"
-        assert not gate.called
-
+        messages = [r.getMessage() for r in caplog.records]
+        assert any(
+            "2" in m and "b@example.com" in m and str(session_dir / "sessions") in m
+            for m in messages
+        ), f"skip left no diagnostic naming the slot and the record: {messages}"
 
 
 class TestWeeklyThreshold:

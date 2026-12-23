@@ -1132,13 +1132,43 @@ class AutoSwitchEngine:
         """
         if self.switcher.account_kind_for(number) == "api_key":
             return "ok"  # API keys don't expire/refresh
-        if self.switcher.live_session_pids_for(number, email):
+        from claude_swap.session import scan_live_sessions
+
+        session_dir = self.switcher._session_dir(number, email)
+        # One scan carries both the live pids and the unreadable count, so
+        # a record that cannot be parsed is never lost behind a pid-only
+        # check: either signal alone is enough to skip below.
+        sessions, unreadable = scan_live_sessions(session_dir)
+        if sessions or unreadable:
             # A live `cswap run` session owns this account's token in its own
-            # profile. Auto-activating it as the default login too would put
-            # one rotating refresh token in two config dirs (the stale-copy
-            # failure class) with nobody reading the warning — and its quota
-            # is already being consumed by that session anyway. Manual
-            # switch_to keeps its warn-and-proceed behavior; auto skips.
+            # profile -- or its record could not be read, which is not
+            # evidence that nothing is live, and a live claude may already
+            # have rotated past the stored backup grant this freshen would
+            # otherwise consume. Auto-activating it as the default login too
+            # would put one rotating refresh token in two config dirs (the
+            # stale-copy failure class) with nobody reading the warning, and
+            # its quota is already being consumed by that session anyway.
+            # Manual switch_to keeps its warn-and-proceed behavior; auto
+            # skips.
+            if unreadable and not sessions:
+                # No live pid was found, so this skip is the unreadable-record
+                # case, not a known-live one -- the slot leaves the fleet
+                # silently until a human happens to find the stuck record
+                # (Claude Code's own files; cswap never deletes them). Name
+                # the slot and the directory, the same shape as
+                # `_ensure_no_live_session`'s identical verdict.
+                # WARNING, not debug: the daemon runs at INFO by default
+                # (logging_config.setup_logging), and a debug-level record
+                # here never reaches the log file or console at all --
+                # silently removing a slot from the fleet earns better than
+                # a level nobody enables.
+                _logger.warning(
+                    "Account-%s (%s): %d session record(s) in %s could "
+                    "not be read, so whether a Claude instance is live "
+                    "cannot be determined; skipping as a freshen "
+                    "candidate until repaired",
+                    number, email, unreadable, session_dir / "sessions",
+                )
             return "skip-live-session"
         creds = self.switcher.read_account_credentials(number, email)
         if not creds:
@@ -3331,12 +3361,35 @@ class AutoSwitchEngine:
             state["leftTrigger"] = trigger
             atomic_write_json(self.state_path, state)
 
+        warnings = list(result.get("warnings", []))
+        # A SWITCH CHANGES THE DEFAULT LOGIN AND NOTHING ELSE. A session-mode
+        # instance runs with CLAUDE_CONFIG_DIR on its own profile, so the
+        # account it authenticates as cannot be moved from out here: escaping
+        # a limit helps the NEXT session and leaves that one as blocked as it
+        # was. `_freshen_target` asks about live sessions on the slot being
+        # switched TO; this asks about the one being LEFT, which is the
+        # session that is actually stuck. The switch is still right, and
+        # the warning names what it cannot reach.
+        departing = result.get("from") or {}
+        dep_num, dep_email = departing.get("number"), departing.get("email")
+        if dep_num and dep_email:
+            try:
+                pids = self.switcher.live_session_pids_for(str(dep_num), dep_email)
+            except Exception:  # noqa: BLE001 (a warning must never fail a switch)
+                pids = []
+            if pids:
+                warnings.append(
+                    f"session-mode instance(s) still running on account "
+                    f"{dep_num}: {', '.join(str(p) for p in pids)}; a switch "
+                    f"moves the default login only, so those keep using "
+                    f"account {dep_num} until they exit and re-run `cswap run`"
+                )
         self._emit(
             SwitchEvent(
                 trigger=trigger,
                 from_ref=result.get("from"),
                 to_ref=result.get("to"),
-                warnings=result.get("warnings", []),
+                warnings=warnings,
             )
         )
         return TickOutcome.SWITCHED

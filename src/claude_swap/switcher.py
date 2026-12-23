@@ -99,7 +99,7 @@ from claude_swap.paths import (
     get_legacy_backup_root,
     migrate_legacy_backup_dir,
 )
-from claude_swap.process_detection import get_running_instances
+from claude_swap.process_detection import get_running_instances, scan_sessions
 from claude_swap import poll_policy
 from claude_swap.settings import (
     UsageSettings,
@@ -9967,12 +9967,19 @@ class ClaudeAccountSwitcher:
         """Print the note after a successful switch, keyed to where the active
         credential write actually landed.
 
-        A restart is never required: Claude Code clears its cached OAuth token when
-        ``.credentials.json`` changes (file storage — effective on the next message)
-        or when the macOS Keychain cache TTL (~30s) expires. Both lines are dim
-        hints, not warnings; the Keychain line adds that a restart skips the wait.
-        The file line also covers macOS when the Keychain was unavailable and the
-        switch fell back to the file.
+        Claude Code usually needs no restart: it clears its cached OAuth token
+        when ``.credentials.json`` changes (file storage, effective on the next
+        message) or when the macOS Keychain cache TTL (~30s) expires. Both lines
+        are dim hints, not warnings; the Keychain line adds that a restart skips
+        the wait. The file line also covers macOS when the Keychain was
+        unavailable and the switch fell back to the file.
+
+        "Usually", not "never", which is why already-running sessions get
+        named: a rejected credential surfaces as
+        ``InvalidRequestHeaderValueError`` while BUILDING the request. With no
+        HTTP status, none of the paths that rebuild the client on 401/403/
+        socket errors fire, so nothing cswap writes afterwards is re-read and
+        only a restart clears it.
         """
         backend = self._last_active_credentials_backend
         if backend is None:
@@ -9985,6 +9992,31 @@ class ClaudeAccountSwitcher:
             ))
         else:
             print(dimmed("New account is active on your next message — no restart needed."))
+        # Every live session predates a committed switch, so no timestamp is
+        # needed, only which can SHOW the symptom below; a bg/daemon has no
+        # banner. EXCLUDE rather than match "interactive" so an unknown kind
+        # still counts: an overcount is visible, a silent zero is not.
+        # (`list_accounts`' "Running instances" counts every kind on purpose.)
+        # Best-effort: the switch has committed and must not fail on a scan.
+        try:
+            # `scan_sessions`, not `get_running_instances`: the latter's
+            # `list_sessions` says of itself that it cannot tell "no live
+            # sessions" from "no readable records", which is the silent zero
+            # this comment rejects. An unreadable record counts.
+            sessions, unreadable = scan_sessions()
+            running = unreadable + sum(
+                1 for s in sessions
+                if s.kind not in ("bg", "daemon", "daemon-worker")
+            )
+        except Exception:
+            self._logger.debug("Failed to detect running instances", exc_info=True)
+            running = 0
+        if running:
+            print(dimmed(
+                f"  {running} Claude session{'s' if running > 1 else ''} "
+                "already running; restart any still saying "
+                '"Not logged in · Please run /login".'
+            ))
 
     def _quarantined_history_files(self) -> int:
         """How many collided transcripts are parked under the backup dir.
