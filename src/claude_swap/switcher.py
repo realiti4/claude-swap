@@ -7633,9 +7633,7 @@ class ClaudeAccountSwitcher:
                             and live_oauth.get("refreshToken")
                             and (
                                 live_exp > backup_exp
-                                or self._live_is_a_newer_login(
-                                    live, backup, False
-                                )
+                                or self._live_is_a_newer_login(live, backup)
                             )
                         ):
                             # A prior pass may already have POSTed this exact
@@ -8542,7 +8540,7 @@ class ClaudeAccountSwitcher:
                 is_login = (
                     not backup_now
                     and not self._read_account_credentials_ex(account_num, email)[1]
-                ) or self._live_is_a_newer_login(live, backup_now, False)
+                ) or self._live_is_a_newer_login(live, backup_now)
                 self._write_account_credentials(account_num, email, live)
                 if is_login:
                     # A /login, not a rotation: the strike, backoff and no-plan
@@ -10183,27 +10181,18 @@ class ClaudeAccountSwitcher:
         )
 
     @staticmethod
-    def _live_is_a_newer_login(stored: str, backup: str,
-                               active_read_degraded: bool) -> bool:
+    def _live_is_a_newer_login(stored: str, backup: str) -> bool:
         """Whether the live bytes are a NEW LOGIN rather than a rotation.
 
-        The active slot POSTs its LIVE credential, not its backup, so a backup
-        still holding the struck generation should not keep the slot
-        quarantined once a re-login has replaced what will actually be sent —
-        and the only thing that resyncs that backup runs inside the fetch the
-        strike refuses, so the loop cannot open itself.
+        A refresh does not extend ``refreshTokenExpiresAt``; only a fresh
+        login mints a new one. So a live refresh lifetime that ends LATER than
+        the backup's is the signature of a login, and nothing else produces
+        it. The date says nothing about whose login it is: by itself it may
+        hold a write back, never release a strike or adopt a login.
 
-        BUT LIVE MOVING IS NOT ENOUGH: used alone it would also
-        release an ordinary rotation of a still-dead lineage. A refresh does
-        not extend ``refreshTokenExpiresAt``; only a fresh login mints a new
-        one. So a live refresh lifetime that ends LATER than the backup's is
-        the signature of a login, and nothing else produces it.
-
-        Undated on either side is no evidence, and a degraded read never
-        examined the live bytes at all — both answer False, leaving the
-        existing ambiguity rules in charge.
+        Undated on either side is no evidence and answers False.
         """
-        if active_read_degraded or not stored or not backup:
+        if not stored or not backup:
             return False
 
         live_at, backup_at = _refresh_expiry(stored), _refresh_expiry(backup)
@@ -10349,8 +10338,13 @@ class ClaudeAccountSwitcher:
         no strike at threshold there is nothing to bind, so nothing is read
         at all (the active slot's backup used to be read on every pass for
         this). ``is_active`` still selects the LIVE-bytes rules (degraded,
-        empty, newer login): an idle slot has no live source, and the
-        process-wide degraded flag says nothing about its backup.
+        empty): an idle slot has no live source, and the process-wide
+        degraded flag says nothing about its backup.
+
+        A live login of another generation does not release a strike the
+        backup still carries, whatever its dates: nothing here says whose it
+        is. The attempt that saves it first has the profile endpoint name the
+        account (:meth:`_active_login_replaced`).
         """
         if not entry.token_dead():
             return False
@@ -10400,9 +10394,7 @@ class ClaudeAccountSwitcher:
         # test_a_matching_backup_still_confirms_dead.
         if backup and entry.token_dead(
             stored_fp=oauth.credential_fingerprint(backup)
-        ) and not (is_active and self._live_is_a_newer_login(
-            stored, backup, active_read_degraded
-        )):
+        ):
             return True
         if is_active and active_read_degraded:
             # Nothing CONFIRMED the strike, and the live bytes were never

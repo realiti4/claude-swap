@@ -23561,15 +23561,16 @@ class TestActiveSlotStrikeParity:
             "the condemned generation"
         )
 
-    @pytest.mark.parametrize("jitter_ms", [427, -427])
-    def test_a_same_lineage_stamp_jitter_does_not_release_the_strike(
+    @pytest.mark.parametrize("later_ms", [427, -427, 8_000])
+    def test_a_stamp_on_the_live_login_never_releases_the_strike(
         self, temp_home: Path, mock_claude_config: Path,
-        sample_sequence_data: dict, jitter_ms: int
+        sample_sequence_data: dict, later_ms: int
     ):
-        """The backup is the struck generation; the live bytes are the SAME
-        lineage re-minted `jitter_ms` later (sign arbitrary, sub-second in
-        practice). That is a rotation, not a newer login, on either sign — the
-        strike must hold both ways."""
+        """The backup is the struck generation and the live bytes are another
+        one, stamped `later_ms` later. A date says nothing about whose login it
+        is, so the strike holds; a newer login of this account is released by
+        the attempt the profile endpoint vouches for
+        (``TestActiveReloginRecovery``)."""
         from claude_swap.usage_store import FetchRecord as FR
         sample_sequence_data["accounts"]["2"]["email"] = "b@example.com"
         s = ClaudeAccountSwitcher()
@@ -23581,7 +23582,7 @@ class TestActiveSlotStrikeParity:
             "expiresAt": 1000, "refreshTokenExpiresAt": base}})
         live = json.dumps({"claudeAiOauth": {
             "accessToken": "sk-live", "refreshToken": "rt-live",
-            "expiresAt": 2000, "refreshTokenExpiresAt": base + jitter_ms}})
+            "expiresAt": 2000, "refreshTokenExpiresAt": base + later_ms}})
         s._write_account_credentials("2", "b@example.com", dead_backup)
         identities = {"2": ("b@example.com", "")}
         s._usage_store.record(
@@ -23591,38 +23592,8 @@ class TestActiveSlotStrikeParity:
         )
         entry = s._usage_store.entries(identities, [])["2"]
         assert s._entry_token_dead(entry, "2", "b@example.com", live, True), (
-            f"a {jitter_ms}ms stamp jitter released a strike still bound to "
+            f"a stamp {later_ms}ms later released a strike still bound to "
             "the stored generation"
-        )
-
-    def test_CONTROL_a_stamp_8s_later_is_a_real_newer_login_and_heals(
-        self, temp_home: Path, mock_claude_config: Path,
-        sample_sequence_data: dict
-    ):
-        """8s is well past the lineage jitter — a real newer login must still
-        release a strike bound to the superseded backup."""
-        from claude_swap.usage_store import FetchRecord as FR
-        sample_sequence_data["accounts"]["2"]["email"] = "b@example.com"
-        s = ClaudeAccountSwitcher()
-        s._setup_directories()
-        s._write_json(s.sequence_file, sample_sequence_data)
-        base = 9_999_999_999_000
-        dead_backup = json.dumps({"claudeAiOauth": {
-            "accessToken": "sk-dead", "refreshToken": "rt-dead",
-            "expiresAt": 1000, "refreshTokenExpiresAt": base}})
-        live = json.dumps({"claudeAiOauth": {
-            "accessToken": "sk-live", "refreshToken": "rt-live",
-            "expiresAt": 2000, "refreshTokenExpiresAt": base + 8_000}})
-        s._write_account_credentials("2", "b@example.com", dead_backup)
-        identities = {"2": ("b@example.com", "")}
-        s._usage_store.record(
-            {"2": FR(error="invalid_grant",
-                     struck_fp=oauth.credential_fingerprint(dead_backup))},
-            identities,
-        )
-        entry = s._usage_store.entries(identities, [])["2"]
-        assert not s._entry_token_dead(entry, "2", "b@example.com", live, True), (
-            "a real newer login (8s later) must still release the strike"
         )
 
     def test_idle_slot_keeps_live_fp_heal_semantics(
@@ -24297,13 +24268,18 @@ class TestActiveReloginRecovery:
     USAGE = {"five_hour": {"pct": 25.0}, "seven_day": {"pct": 10.0}}
 
     @staticmethod
-    def _cred(name: str, expires_in_s: int = 3600, refresh: bool = True) -> str:
+    def _cred(
+        name: str, expires_in_s: int = 3600, refresh: bool = True,
+        login_at: int | None = None,
+    ) -> str:
         data = {
             "accessToken": f"at-{name}",
             "expiresAt": int((time.time() + expires_in_s) * 1000),
         }
         if refresh:
             data["refreshToken"] = f"rt-{name}"
+        if login_at is not None:
+            data["refreshTokenExpiresAt"] = login_at
         return json.dumps({"claudeAiOauth": data})
 
     def _quarantined(self, temp_home, monkeypatch, old, *, fingerprint=True):
@@ -24356,14 +24332,19 @@ class TestActiveReloginRecovery:
     def _row(self, s) -> UsageEntry:
         return s._usage_store.entries(self.IDENT)["1"]
 
-    def test_new_login_is_saved_then_fetched(self, temp_home: Path, monkeypatch):
+    @pytest.mark.parametrize("dates", [
+        (None, None), (9_999_999_000_000, 9_999_999_008_000),
+    ], ids=["undated", "the-live-one-later"])
+    def test_new_login_is_saved_then_fetched(
+        self, temp_home: Path, monkeypatch, dates
+    ):
         from claude_swap.json_output import USAGE_RELOGIN_REQUIRED
-        old = self._cred("old", -3600)
+        old = self._cred("old", -3600, login_at=dates[0])
         s, net = self._quarantined(temp_home, monkeypatch, old)
         assert self._collect(s).sentinel == USAGE_RELOGIN_REQUIRED
         assert net.mock_calls == []
 
-        new = self._cred("new")
+        new = self._cred("new", login_at=dates[1])
         s._write_credentials(new)  # Claude Code's /login
         entry = self._collect(s)
 
@@ -24402,6 +24383,23 @@ class TestActiveReloginRecovery:
             s._read_credentials()
         ) == oauth.credential_fingerprint(live)
         net.refresh.assert_not_called()
+
+    def test_a_later_dated_login_of_another_account_keeps_the_verdict(
+        self, temp_home: Path, monkeypatch
+    ):
+        from claude_swap.json_output import USAGE_RELOGIN_REQUIRED
+        old = self._cred("old", -3600, login_at=9_999_999_000_000)
+        s, net = self._quarantined(temp_home, monkeypatch, old)
+        s._write_credentials(self._cred("new", login_at=9_999_999_008_000))
+        net.profile.return_value = {
+            "uuid": "other-uuid", "email": "other@example.com",
+            "organizationUuid": self.ORG,
+        }
+
+        assert self._collect(s).sentinel == USAGE_RELOGIN_REQUIRED
+        assert self._row(s).token_dead()
+        assert s._read_account_credentials("1", self.EMAIL) == old
+        assert "1" not in [str(c.args[0]) for c in net.usage.call_args_list]
 
     def test_no_attempt_inside_the_backoff(self, temp_home: Path, monkeypatch):
         from claude_swap.json_output import USAGE_RELOGIN_REQUIRED

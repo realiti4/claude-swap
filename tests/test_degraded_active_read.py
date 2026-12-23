@@ -495,26 +495,13 @@ class TestTheCollectorHoldsTheStrikeOnADivergentBackup:
 
 
 class TestALoginMovedTheLiveBytesTheActiveSlotWillPOST:
-    """The ACTIVE slot POSTs its LIVE credential; the backup is not what goes
-    on the wire. So a backup still holding the struck generation must not
-    re-confirm a strike the live bytes have already moved past.
-
-    MEASURED, and it is the loop the owner spent a night inside: slot active,
-    struck on `invalid_grant`, re-login replaces the live bytes (fingerprints
-    differ, confirmed on the host). The backup still matches the struck
-    fingerprint because the only thing that resyncs it is
-    `_resync_rotated_backup`, which runs inside `_fetch_active_usage` — the
-    fetch this very strike refuses. Quarantine holds, usage reads UNKNOWN, the
-    engine fails the account over, and the TUI asks for a re-login that has
-    already happened.
-
-    The strike is not lost: if the live bytes fail too, the next strike binds
-    to THEM, so this costs one POST per generation and cannot loop.
-    """
+    """A backup still holding the struck generation keeps the ACTIVE slot
+    dead, whatever the live bytes are. Their dates cannot say whose login they
+    are, so a new login is released only by the attempt that has the profile
+    endpoint name its account (``_active_login_replaced``)."""
 
     # A REFRESH DOES NOT EXTEND `refreshTokenExpiresAt`; only a login mints a
-    # new one. So these two differ in exactly the field that separates a
-    # re-login from an ordinary rotation, and `ROTATED` below is the control.
+    # new one. So `RELOGIN` dates as a new sign-in and the others do not.
     STRUCK = json.dumps({"claudeAiOauth": {
         "accessToken": "sk-struck", "refreshToken": "rt-struck",
         "expiresAt": 1, "refreshTokenExpiresAt": 1_000}})
@@ -537,14 +524,9 @@ class TestALoginMovedTheLiveBytesTheActiveSlotWillPOST:
             s, entry, "2", "b@example.com", stored, is_active, degraded,
         )
 
-    def test_a_relogin_releases_the_slot_even_with_a_stale_backup(self):
-        v = self._verdict(self.RELOGIN, self.STRUCK, struck=self.STRUCK)
-        assert v is False, (
-            f"got {v!r}: the live bytes moved past the struck generation and "
-            "the slot is still quarantined on a backup nothing will POST — "
-            "and the fetch that would resync that backup is the one this "
-            "verdict refuses"
-        )
+    @pytest.mark.parametrize("live", [RELOGIN, ROTATED], ids=["later", "same"])
+    def test_moved_live_bytes_do_not_release_a_struck_backup(self, live):
+        assert self._verdict(live, self.STRUCK, struck=self.STRUCK) is True
 
     def test_CONTROL_an_idle_slot_still_confirms_on_its_backup(self):
         """The backup IS what an idle slot POSTs, so there the confirm stands.
@@ -562,27 +544,8 @@ class TestALoginMovedTheLiveBytesTheActiveSlotWillPOST:
         assert self._verdict(self.STRUCK, self.STRUCK,
                              struck=self.STRUCK) is True
 
-    def test_CONTROL_an_ordinary_rotation_does_not_release_it(self):
-        """THE NARROWING CONTROL. Releasing on the
-        live bytes merely DIFFERING is true of every routine rotation
-        of a still-dead lineage, which other cases exist to
-        stop. A rotation carries the SAME refresh lifetime."""
-        assert self._verdict(self.ROTATED, self.STRUCK,
-                             struck=self.STRUCK) is True
-
-    def test_CONTROL_an_OLDER_login_in_the_live_slot_does_not_release_it(self):
-        """DIRECTION IS THE WHOLE TEST. An earlier generation restored into the
-        live store — a rolled-back copy, a stale plaintext fallback — differs
-        from the struck bytes just as a re-login does, and releasing on
-        "differs" would hand the fetch a credential older than the one already
-        condemned. Only a LATER refresh lifetime is a login."""
-        older = json.dumps({"claudeAiOauth": {
-            "accessToken": "sk-older", "refreshToken": "rt-older",
-            "expiresAt": 9_999_999_999_000, "refreshTokenExpiresAt": 500}})
-        assert self._verdict(older, self.STRUCK, struck=self.STRUCK) is True
-
     def test_CONTROL_a_degraded_read_cannot_release_it(self):
-        """Degraded means the live bytes were never examined, so 'they moved'
-        is a claim nothing made — the existing ambiguity rules still own it."""
+        """Degraded means the live bytes were never examined; the backup still
+        confirms the strike on its own."""
         assert self._verdict(self.RELOGIN, self.STRUCK, degraded=True,
                              struck=self.STRUCK) is True
