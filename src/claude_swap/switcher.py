@@ -14156,9 +14156,21 @@ class ClaudeAccountSwitcher:
     ) -> bool:
         """Whether the slot's backup is a later copy of its account's login
         than ``live``: a token pair with a later access expiry, ``live`` not
-        being a later sign-in (``_live_is_a_newer_login``)."""
+        being a later sign-in (``_live_is_a_newer_login``). Never for a backup
+        its ids or a verdict give to another account: a date does not order
+        two accounts' logins."""
         backup = self._read_account_credentials(account_num, email)
         if not self._has_oauth_token_pair(backup):
+            return False
+        accounts = (self._get_sequence_data() or {}).get("accounts", {})
+        ids = oauth.login_account_ids(self._store._without_stripped_ids(backup))
+        if ids and self._login_ids_fit_slot(
+            accounts.get(str(account_num), {}), *ids
+        ) is False:
+            return False
+        if self._probe_verdicts.get(self._lineage_key(
+            account_num, email, oauth.credential_fingerprint(backup) or ""
+        )) is False:
             return False
         stored = (oauth.extract_oauth_data(backup) or {}).get("expiresAt")
         held = (oauth.extract_oauth_data(live) or {}).get("expiresAt")

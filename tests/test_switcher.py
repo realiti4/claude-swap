@@ -1438,6 +1438,32 @@ class TestActiveSlotFromLogin:
         assert self._backup(s, "1") == successor
         assert self._stash_rows(s) == [("displaced-live-login", "1", live)]
 
+    @pytest.mark.parametrize("ruled_out_by", ["its-ids", "a-verdict"])
+    def test_a_switch_away_repairs_a_backup_holding_another_accounts_login(
+        self, temp_home, sample_sequence_data, ruled_out_by
+    ):
+        """A date does not order two accounts' logins. The other login stays
+        as the slot's previous backup."""
+        live = self._login(
+            "rt-1-renewed", expires_at=8_000_000_000_000, stamp=self._LINE_1
+        )
+        other = self._login(
+            "rt-other", "uuid-2" if ruled_out_by == "its-ids" else None,
+            stamp=self._LINE_1 + 300,
+        )
+        s = self._switcher(sample_sequence_data, live, backups={"1": other})
+        if ruled_out_by == "a-verdict":
+            s._probe_verdicts[s._lineage_key(
+                "1", self._EMAILS["1"], oauth.credential_fingerprint(other)
+            )] = False
+
+        with self._lookup(True):
+            s.switch_to("2", json_output=True)
+
+        assert self._backup(s, "1") == live
+        assert s._store._read_previous_backup("1", self._EMAILS["1"]) == other
+        assert self._stash_rows(s) == []
+
     def test_switching_to_the_same_slot_restores_the_successor(
         self, temp_home, sample_sequence_data
     ):
