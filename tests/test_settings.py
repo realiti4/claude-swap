@@ -216,6 +216,32 @@ class TestSaveSettings:
         assert not prev.exists()
         assert load_settings(tmp_path).threshold == 85.0
 
+    def test_a_short_write_leaves_the_old_prev_whole(
+        self, tmp_path: Path, monkeypatch
+    ):
+        """A full disk takes part of the copy, then nothing."""
+        set_setting(tmp_path, "autoswitch.threshold", "80")
+        set_setting(tmp_path, "autoswitch.threshold", "81")
+        prev = settings_path(tmp_path).with_name("settings.json.prev")
+        older = prev.read_bytes()
+        current = settings_path(tmp_path).read_bytes()
+        half = len(current) // 2
+        real = os.write
+
+        def full_disk(fd, data):
+            if bytes(data) == current:
+                return real(fd, data[:half])
+            if bytes(data) == current[half:]:
+                raise OSError(28, "No space left on device")
+            return real(fd, data)
+
+        monkeypatch.setattr(os, "write", full_disk)
+
+        set_setting(tmp_path, "autoswitch.threshold", "82")
+
+        assert prev.read_bytes() == older
+        assert load_settings(tmp_path).threshold == 82
+
     @pytest.mark.skipif(sys.platform == "win32", reason="POSIX file modes")
     def test_prev_mode_is_0600(self, tmp_path: Path):
         save_settings(tmp_path, AutoSwitchSettings(threshold=70.0))
@@ -813,7 +839,10 @@ class TestAtomicWriteThroughSymlink:
 
         atomic_write_json(link, {"x": 1})
 
-        assert seen == [str(repo)], f"tmp must land beside the target, got {seen}"
+        # First the `.prev` copy's temp, beside the link like `.prev` itself.
+        assert seen == [str(live), str(repo)], (
+            f"tmp must land beside the target, got {seen}"
+        )
 
     @pytest.mark.skipif(sys.platform == "win32", reason="POSIX modes")
     def test_hardening_stays_on_the_directory_cswap_owns(self, tmp_path):
