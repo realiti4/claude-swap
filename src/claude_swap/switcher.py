@@ -27,6 +27,7 @@ from claude_swap.exceptions import (
     SessionError,
     SignInError,
     SwitchError,
+    TargetSlotError,
     ValidationError,
 )
 from claude_swap import oauth, subscription
@@ -10582,6 +10583,19 @@ class ClaudeAccountSwitcher:
             }
         })
 
+    def _parsed_target_config(
+        self, data: dict, account_num: str, email: str
+    ) -> tuple[dict, dict]:
+        """``_target_config`` parsed, and its ``oauthAccount``."""
+        try:
+            config = json.loads(self._target_config(data, account_num, email))
+        except ValueError as exc:
+            raise TargetSlotError(f"Invalid backup config: {exc}")
+        oauth_section = config.get("oauthAccount") if isinstance(config, dict) else None
+        if not oauth_section:
+            raise TargetSlotError("Invalid oauthAccount in backup")
+        return config, oauth_section
+
     def _keychain_blind(self) -> bool:
         """macOS cannot read the Keychain right now (locked / no GUI session).
 
@@ -10823,7 +10837,7 @@ class ClaudeAccountSwitcher:
                         if pids
                         else f"{unreadable} session record(s) that could not be read"
                     )
-                    raise SwitchError(
+                    raise TargetSlotError(
                         f"Account-{target_account} ({pre_email}) has {who}, and "
                         "its session profile's credential has rotated past the "
                         "stored backup: the backup is a consumed generation, and "
@@ -10859,7 +10873,7 @@ class ClaudeAccountSwitcher:
                     # scan above). Either way the backup is a consumed
                     # generation, and proceeding would activate it silently
                     # -- the very landmine adoption exists to defuse.
-                    raise SwitchError(
+                    raise TargetSlotError(
                         f"Account-{target_account} ({pre_email}) has a session "
                         "profile whose credential has rotated past the stored "
                         "backup, and it could not be adopted into the backup: "
@@ -11170,7 +11184,9 @@ class ClaudeAccountSwitcher:
                         target_account, target_email, from_ref, to_ref, data,
                         emit_output, warnings_out,
                     )
-                target_config = self._target_config(
+                # Parsed before the live login is written: a torn one costs no
+                # write and no rollback.
+                target_config_data, oauth_section = self._parsed_target_config(
                     data, target_account, target_email
                 )
 
@@ -11184,12 +11200,6 @@ class ClaudeAccountSwitcher:
                 self._logger.info("Wrote target credentials")
 
                 # Step 4: Update config with target oauthAccount
-                target_config_data = json.loads(target_config)
-                oauth_section = target_config_data.get("oauthAccount")
-
-                if not oauth_section:
-                    raise SwitchError("Invalid oauthAccount in backup")
-
                 # `is not None`, not truthiness — same conflation the direct-
                 # activation branch above (:6148-6165) already guards
                 # against. A torn ~/.claude.json reads as None here too;
@@ -11303,16 +11313,9 @@ class ClaudeAccountSwitcher:
                 target_account, target_email, from_ref, to_ref, data,
                 emit_output, warnings_out,
             )
-        target_config = self._target_config(
+        target_config_data, target_oauth = self._parsed_target_config(
             data, target_account, target_email
         )
-        try:
-            target_config_data = json.loads(target_config)
-        except json.JSONDecodeError as exc:
-            raise SwitchError(f"Invalid backup config: {exc}")
-        target_oauth = target_config_data.get("oauthAccount")
-        if not target_oauth:
-            raise SwitchError("Invalid oauthAccount in backup")
 
         # Snapshot live state so a mid-operation failure can be
         # undone, config identity or not: a wiped or half-written

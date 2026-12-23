@@ -44,8 +44,12 @@ from claude_swap.autoswitch import (
     proactive_switch_bar_pct,
     record_limit_switch,
 )
-from claude_swap.exceptions import ClaudeSwitchError, LockError
-from claude_swap.json_output import USAGE_FOREIGN_CREDENTIAL, USAGE_TOKEN_EXPIRED
+from claude_swap.exceptions import ClaudeSwitchError, LockError, SwitchError
+from claude_swap.json_output import (
+    USAGE_FOREIGN_CREDENTIAL,
+    USAGE_TOKEN_EXPIRED,
+    error_envelope,
+)
 from claude_swap.usage_store import BACKOFF_CAP_S, FetchRecord, UsageEntry
 from claude_swap.models import Platform
 from claude_swap.settings import AutoSwitchSettings, settings_path
@@ -19911,3 +19915,104 @@ class TestThePrimaryInAFleetWideModelBlackout:
         }
         assert _xw_tick(h, usage) is TickOutcome.SWITCHED
         assert _xw_switch(h).trigger == "alternation"
+
+
+class TestASlotFaultIsPassedOver:
+    """`switch_to` can refuse ONE target for a fact about that slot alone, before
+    anything reaches the live login: the tick takes the next candidate."""
+
+    FAULTS = {
+        "torn-config": "Invalid backup config",
+        "no-oauth-account": "Invalid oauthAccount in backup",
+        "profile-ahead": "has a session profile whose credential has rotated past",
+    }
+
+    @staticmethod
+    def _harness(temp_home, seats=(1, 2, 3)) -> EngineHarness:
+        h = EngineHarness(temp_home, strategy="dynamic")
+        for n in seats:
+            h.seed(n, f"acct{n}@example.invalid")
+        h.make_live("acct1@example.invalid", 1)
+        return h
+
+    @staticmethod
+    def _break_slot_2(h, monkeypatch, fault) -> None:
+        if fault == "profile-ahead":
+            # The profile rotated past the backup and its adoption is undecidable.
+            monkeypatch.setattr(
+                h.switcher, "_adopt_session_credential",
+                lambda num, *a: None if num == "2" else False,
+            )
+            monkeypatch.setattr(
+                h.switcher, "_session_profile_ahead",
+                lambda num, *a: "{}" if num == "2" else None,
+            )
+            return
+        config = "{torn" if fault == "torn-config" else "{}"
+        h.switcher._write_account_config("2", "acct2@example.invalid", config)
+
+    @staticmethod
+    def _live(h) -> str:
+        return (h.temp_home / ".claude" / ".credentials.json").read_text()
+
+    @pytest.mark.parametrize("reading", [99.0, 100.0])
+    @pytest.mark.parametrize("fault", list(FAULTS))
+    def test_the_next_candidate_is_landed_on(self, temp_home, monkeypatch, fault, reading):
+        h = self._harness(temp_home)
+        self._break_slot_2(h, monkeypatch, fault)
+        usage = {"1": _usage(reading), "2": _usage(10.0), "3": _usage(30.0)}
+        assert h.tick_with_usage(usage) is TickOutcome.SWITCHED
+        assert h.active_number() == 3
+        skipped = next(e for e in h.events if isinstance(e, NoSwitchEvent))
+        assert skipped.reason == "target-unusable"
+        assert skipped.detail.startswith("Account-2")
+        assert self.FAULTS[fault] in skipped.detail
+
+    @pytest.mark.parametrize("fault", list(FAULTS))
+    def test_the_only_candidate_leaves_the_live_login_alone(
+        self, temp_home, monkeypatch, fault
+    ):
+        h = self._harness(temp_home, seats=(1, 2))
+        self._break_slot_2(h, monkeypatch, fault)
+        before = self._live(h)
+        with patch.object(
+            h.switcher, "_write_credentials", wraps=h.switcher._write_credentials
+        ) as written:
+            outcome = h.tick_with_usage({"1": _usage(100.0), "2": _usage(10.0)})
+        assert outcome is TickOutcome.BLOCKED
+        assert (h.active_number(), self._live(h)) == (1, before)
+        written.assert_not_called()
+        assert not [e for e in h.events if isinstance(e, ErrorEvent)]
+        assert [e.reason for e in h.events if isinstance(e, NoSwitchEvent)] == [
+            "target-unusable", "no-viable-target",
+        ]
+
+    def test_a_rolled_back_switch_still_ends_the_tick(self, temp_home, monkeypatch):
+        h = self._harness(temp_home)
+        config_path = h.switcher._get_claude_config_path()
+        write_json = h.switcher._write_json
+
+        def fail_the_live_config(path, data):
+            if path == config_path:
+                raise OSError("disk full")
+            write_json(path, data)
+
+        monkeypatch.setattr(h.switcher, "_write_json", fail_the_live_config)
+        usage = {"1": _usage(100.0), "2": _usage(10.0), "3": _usage(30.0)}
+        assert h.tick_with_usage(usage) is TickOutcome.ERROR
+        assert h.active_number() == 1
+        error = next(e for e in h.events if isinstance(e, ErrorEvent))
+        assert "rolled back" in error.message
+        assert not [e for e in h.events if isinstance(e, NoSwitchEvent)]
+
+    @pytest.mark.parametrize("fault", list(FAULTS))
+    def test_a_hand_switch_still_raises_it_as_a_switch_error(
+        self, temp_home, monkeypatch, fault
+    ):
+        h = self._harness(temp_home)
+        self._break_slot_2(h, monkeypatch, fault)
+        before = self._live(h)
+        with pytest.raises(SwitchError, match=self.FAULTS[fault]) as raised:
+            h.switcher.switch_to("2", json_output=True, manual_source="cli")
+        assert error_envelope(raised.value)["error"]["type"] == "SwitchError"
+        assert self._live(h) == before

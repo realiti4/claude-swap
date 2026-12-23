@@ -53,7 +53,7 @@ from pathlib import Path
 from typing import ClassVar
 
 from claude_swap import oauth, poll_policy
-from claude_swap.exceptions import ClaudeSwitchError, LockError
+from claude_swap.exceptions import ClaudeSwitchError, LockError, TargetSlotError
 from claude_swap.json_output import SCHEMA_VERSION, USAGE_TOKEN_EXPIRED
 from claude_swap.lines import (
     BindingWindow,
@@ -4625,7 +4625,12 @@ class AutoSwitchEngine:
                 continue
             if status in ("skip-live-session", "skip-live-login"):
                 continue
-            return self._perform(num, email, trigger, left_snapshot, logged_trigger)
+            try:
+                return self._perform(num, email, trigger, left_snapshot, logged_trigger)
+            except TargetSlotError as e:
+                self._emit(
+                    NoSwitchEvent(reason="target-unusable", detail=f"Account-{num}: {e}")
+                )
 
         if logged_trigger:
             # A discretionary pull never blocks or fails a healthy active.
