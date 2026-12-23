@@ -1358,6 +1358,101 @@ class TestActiveSlotFromLogin:
 
     # -- switching ----------------------------------------------------------
 
+    # -- a switch never files an older login over a newer backup ----------
+
+    @contextlib.contextmanager
+    def _lookup(self, answer: bool):
+        """The server during a switch: it names slot 1's account, or says
+        nothing."""
+        named = {
+            "uuid": "uuid-1", "email": self._EMAILS["1"], "organizationUuid": "",
+        }
+        with patch(
+            "claude_swap.oauth.fetch_oauth_profile",
+            return_value=named if answer else None,
+        ), patch(
+            "claude_swap.oauth.probe_oauth_profile_live", return_value=True
+        ):
+            yield
+
+    def _renewed_in_the_backup_only(self, sample_sequence_data, *, ids):
+        """A refresh that saved the successor to slot 1's backup and did not
+        reach the live store."""
+        live = self._login(
+            "rt-spent", "uuid-1" if ids else None,
+            expires_at=8_000_000_000_000, stamp=self._LINE_1,
+        )
+        successor = self._login("rt-successor", stamp=self._LINE_1 + 300)
+        s = self._switcher(
+            sample_sequence_data, live, backups={"1": successor}
+        )
+        return s, live, successor
+
+    @pytest.mark.parametrize("answer", [True, False],
+                             ids=["the-lookup-names-it", "the-ids-name-it"])
+    def test_a_switch_away_keeps_the_successor_only_the_backup_holds(
+        self, temp_home, sample_sequence_data, answer
+    ):
+        s, live, successor = self._renewed_in_the_backup_only(
+            sample_sequence_data, ids=not answer
+        )
+        with self._lookup(answer):
+            s.switch_to("2", json_output=True)
+
+        assert self._backup(s, "1") == successor
+        assert self._stash_rows(s) == [("displaced-live-login", "1", live)]
+
+    def test_switching_to_the_same_slot_restores_the_successor(
+        self, temp_home, sample_sequence_data
+    ):
+        """The other way in: a new sign-in or an import that never reached the
+        live store, then a plain switch to that slot."""
+        s, live, successor = self._renewed_in_the_backup_only(
+            sample_sequence_data, ids=False
+        )
+        with self._lookup(True):
+            s.switch_to("1", json_output=True)
+
+        assert self._backup(s, "1") == successor
+        assert self._live_token_of(s) == "rt-successor"
+        assert self._stash_rows(s) == [("displaced-live-login", "1", live)]
+
+    def test_a_switch_away_that_cannot_keep_the_older_login_does_not_move(
+        self, temp_home, sample_sequence_data
+    ):
+        s, live, successor = self._renewed_in_the_backup_only(
+            sample_sequence_data, ids=False
+        )
+        with self._lookup(True), patch.object(
+            s._store, "_write_unclaimed_credential",
+            side_effect=OSError("disk full"),
+        ), pytest.raises(OSError):
+            s.switch_to("2", json_output=True)
+
+        assert (s._read_credentials(), self._backup(s, "1")) == (live, successor)
+
+    @pytest.mark.parametrize("expires_at, stamp_step", [
+        (9_999_999_999_500, 300), (8_000_000_000_000, 86_400_000),
+    ], ids=["claude-codes-rotation", "a-later-sign-in-that-ends-sooner"])
+    def test_a_newer_live_login_still_updates_the_backup(
+        self, temp_home, sample_sequence_data, expires_at, stamp_step
+    ):
+        live = self._login(
+            "rt-live", expires_at=expires_at, stamp=self._LINE_1 + stamp_step
+        )
+        s = self._switcher(sample_sequence_data, live, backups={
+            "1": self._login("rt-stored", stamp=self._LINE_1),
+        })
+        with self._lookup(True):
+            s.switch_to("2", json_output=True)
+
+        assert self._backup(s, "1") == live
+        assert self._stash_rows(s) == []
+
+    @staticmethod
+    def _live_token_of(s) -> str:
+        return json.loads(s._read_credentials())["claudeAiOauth"]["refreshToken"]
+
     @pytest.mark.parametrize("evidence", ["ids", "stored-copy"])
     def test_switch_to_the_labelled_slot_is_a_real_switch(
         self, temp_home, sample_sequence_data, evidence

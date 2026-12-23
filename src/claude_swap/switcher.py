@@ -13907,9 +13907,22 @@ class ClaudeAccountSwitcher:
                         "credentials unchanged)"
                     )
                 else:  # own-family / own-rotated
-                    self._write_account_credentials(
+                    if kind == "own-rotated" and self._backup_is_ahead(
                         current_account, current_email, original_creds
-                    )
+                    ):
+                        # The lookup and the ids say whose the login is, not
+                        # which copy is newer: a refresh can save its successor
+                        # to the backup and miss the live store. The older
+                        # login is kept aside, and a failure to keep it aborts
+                        # the switch.
+                        self._stash_live_credential(
+                            original_creds, "displaced-live-login",
+                            current_account, stash_identity,
+                        )
+                    else:
+                        self._write_account_credentials(
+                            current_account, current_email, original_creds
+                        )
                     self._write_account_config(
                         current_account, current_email, original_config
                     )
@@ -14030,6 +14043,21 @@ class ClaudeAccountSwitcher:
         if validated:
             result["validated"] = True
         return result
+
+    def _backup_is_ahead(
+        self, account_num: str, email: str, live: str
+    ) -> bool:
+        """Whether the slot's backup is a later copy of its account's login
+        than ``live``: a token pair with a later access expiry, ``live`` not
+        being a later sign-in (``_live_is_a_newer_login``)."""
+        backup = self._read_account_credentials(account_num, email)
+        if not self._has_oauth_token_pair(backup):
+            return False
+        stored = (oauth.extract_oauth_data(backup) or {}).get("expiresAt")
+        held = (oauth.extract_oauth_data(live) or {}).get("expiresAt")
+        if not all(isinstance(at, (int, float)) for at in (stored, held)):
+            return False
+        return stored > held and not self._live_is_a_newer_login(live, backup)
 
     def _activate_stored_login(
         self,
