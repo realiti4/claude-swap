@@ -658,6 +658,17 @@ def _same_directory(left: Path, right: Path) -> bool:
         return left == right
 
 
+def _half_written(live: str) -> bool:
+    """Whether live credential text is neither an API key nor a JSON object: a
+    write under way, or a broken file. It does not say what Claude Code holds."""
+    if not live.strip() or looks_like_api_key(live):
+        return False
+    try:
+        return not isinstance(json.loads(live), dict)
+    except ValueError:
+        return True
+
+
 def _refresh_expiry(blob: str) -> "float | None":
     """A credential's ``refreshTokenExpiresAt``, or None when it carries none.
 
@@ -1682,6 +1693,12 @@ class ClaudeAccountSwitcher:
                 f"so whether Account-{account_num} has a newer login waiting "
                 "cannot be told. Nothing was changed. Retry once they are "
                 "readable again, or see `cswap unclaimed`."
+            ) from e
+        except CredentialWriteError as e:
+            raise ConfigError(
+                f"A login set aside for Account-{account_num} by an earlier "
+                "refresh could not be saved to it. Nothing was changed. Fix "
+                "the storage failure, then retry."
             ) from e
         return adopted or creds
 
@@ -3576,6 +3593,8 @@ class ClaudeAccountSwitcher:
                         account_num,
                     )
                     return oauth.RefreshOutcome(None, "live-store-unreadable")
+                if _half_written(live_creds or ""):
+                    return oauth.RefreshOutcome(None, "live-store-unreadable")
                 if (
                     live_creds
                     and consumed_fp is not None
@@ -4012,9 +4031,10 @@ class ClaudeAccountSwitcher:
         True on an exact match. False when ``credentials`` carry no refresh
         token, or the live store was read and holds another credential or
         none. None when the live store could not be read for certain: a read
-        error, an unreadable Keychain, or a Keychain failure that a fallback
-        file covered, whose bytes may be an older generation than the one
-        Claude Code holds. Never raises.
+        error, an unreadable Keychain, text that does not parse
+        (``_half_written``), or a Keychain failure that a fallback file
+        covered, whose bytes may be an older generation than the one Claude
+        Code holds. Never raises.
         """
         if not (oauth.extract_oauth_data(credentials) or {}).get("refreshToken"):
             return False
@@ -4024,6 +4044,8 @@ class ClaudeAccountSwitcher:
             self._logger.debug("live credential read failed", exc_info=True)
             return None
         if live.value is None or live.keychain_unavailable or live.degraded:
+            return None
+        if _half_written(live.value):
             return None
         return bool(live.value) and oauth.credential_fingerprint(
             live.value
@@ -7762,33 +7784,38 @@ class ClaudeAccountSwitcher:
                         # what the collector read nor the backup's lineage —
                         # another actor is mutating the store; defer.
                         return _defer(force_refresh)
-                    input_oauth = oauth.extract_oauth_data(refresh_input)
                     # An older sign-in (an import, a set-aside login) can
                     # carry the later access expiry. It does not replace a
-                    # later sign-in that says it is this account's: that one
-                    # is Claude Code's to renew. A date does not order two
-                    # accounts' logins, so one without ids, or proven another
-                    # account's, is replaced. cswap takes the ids off a login
-                    # it observes (``_strip_stamped_ids_from_live``), so its
-                    # record of that says what the ids did.
+                    # later sign-in proven this account's: that one is
+                    # renewed. Without a verdict, a later sign-in that carries
+                    # account ids is left to Claude Code. The ids cswap took
+                    # off a login it observed count too
+                    # (``_strip_stamped_ids_from_live``), but that record says
+                    # a login carried ids, not whose, so another account's
+                    # login in it waits for a verdict or for Claude Code. A
+                    # date does not order two accounts' logins, so one without
+                    # ids, or proven another account's, is replaced.
                     if (
                         (live_oauth or {}).get("refreshToken")
                         and oauth.credential_fingerprint(refresh_input)
                         != oauth.credential_fingerprint(live)
-                        and (
-                            oauth.login_account_ids(live)
-                            or oauth.credential_fingerprint(live)
-                            in self._store._stripped_fingerprints()
-                        )
                         and self._live_is_a_newer_login(live, refresh_input)
-                        and self._probe_verdicts.get(
+                    ):
+                        verdict = self._probe_verdicts.get(
                             self._lineage_key(
                                 account_num, email,
                                 oauth.credential_fingerprint(live) or "",
                             )
-                        ) is not False
-                    ):
-                        return _defer(force_refresh)
+                        )
+                        if verdict:
+                            refresh_input = live
+                        elif verdict is None and (
+                            oauth.login_account_ids(live)
+                            or oauth.credential_fingerprint(live)
+                            in self._store._stripped_fingerprints()
+                        ):
+                            return _defer(force_refresh)
+                    input_oauth = oauth.extract_oauth_data(refresh_input)
                     if owner_unknown and refresh_input != live:
                         # The write below replaces this login. Keep it first,
                         # while no grant is spent: a stash that fails after the

@@ -685,6 +685,71 @@ class TestBootstrap:
             (session_dir / ".credentials.json").read_text()
         )
         assert read_session_identity(session_dir) == (ACCOUNT_EMAIL, ORG_UUID)
+        # The profile's projects and settings were in the file that could not
+        # be read, so it is kept.
+        kept = session_dir / ".claude.json.unreadable"
+        assert kept.read_bytes() == broken
+
+    def test_a_half_written_live_login_does_not_stop_a_launch(
+        self, manager, seeded_switcher, auth_status_tracks_seed, token_endpoint,
+    ):
+        get_global_config_path().write_text(json.dumps({"oauthAccount": {
+            "emailAddress": ACCOUNT_EMAIL, "organizationUuid": ORG_UUID,
+        }}))
+        get_credentials_path().parent.mkdir(parents=True, exist_ok=True)
+        get_credentials_path().write_text('{"claudeAiOauth": {"accessToken": "sk')
+
+        session_dir, _, _ = manager.setup_session("2", share=False)
+
+        assert token_endpoint.posted == []
+        assert (session_dir / ".credentials.json").read_text() == CREDS
+
+    @pytest.mark.parametrize("login", [True, False], ids=["signed-in", "signed-out"])
+    def test_a_running_session_is_not_signed_in_over(
+        self, manager, seeded_switcher, monkeypatch, token_endpoint, login,
+    ):
+        """A /login inside the session moved it to another account. Seeding the
+        profile again would replace that login under the running claude. A
+        profile with no login has nothing to lose, and is seeded."""
+        session_dir = session_dir_for(
+            seeded_switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
+        )
+        session_dir.mkdir(parents=True)
+        profile = session_dir / ".credentials.json"
+        other = json.dumps({"claudeAiOauth": {
+            "accessToken": "other-access", "refreshToken": "other-refresh",
+            "expiresAt": 1,
+        }})
+        if login:
+            profile.write_text(other)
+        (session_dir / ".claude.json").write_text(json.dumps({"oauthAccount": {
+            "emailAddress": "account1@example.com",
+        }}))
+        make_live(session_dir)
+
+        def auth_status(cmd, env=None, **kwargs):
+            config = Path(env["CLAUDE_CONFIG_DIR"])
+            found = read_session_identity(config)
+            payload = {"loggedIn": False}
+            if found and (config / ".credentials.json").exists():
+                payload = {
+                    "loggedIn": True, "authMethod": "claude.ai",
+                    "email": found[0], "orgId": found[1],
+                }
+            return SimpleNamespace(
+                returncode=0, stdout=json.dumps(payload), stderr=""
+            )
+
+        monkeypatch.setattr(session_mod.subprocess, "run", auth_status)
+
+        if login:
+            with pytest.raises(SessionError, match="running in this profile"):
+                manager.setup_session("2", share=False)
+            assert profile.read_text() == other
+        else:
+            manager.setup_session("2", share=False)
+            assert read_session_identity(session_dir) == (ACCOUNT_EMAIL, ORG_UUID)
+            assert profile.exists()
 
     def test_a_set_aside_login_that_cannot_be_written_back_stops_the_launch(
         self, manager, seeded_switcher, auth_status_tracks_seed,

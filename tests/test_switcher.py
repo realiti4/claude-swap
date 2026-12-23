@@ -19903,6 +19903,53 @@ class TestConsumeGate:
         assert post.called is not refused
         assert result.error == ("live-store-current" if refused else None)
 
+    @pytest.mark.parametrize("read", ["every-read", "the-gates-own-read"])
+    def test_a_half_written_live_login_is_not_read_as_signed_out(
+        self, temp_home: Path, sample_sequence_data: dict, monkeypatch, read
+    ):
+        """Claude Code may be writing the file that very moment, and what it is
+        writing can be this grant's own login."""
+        s = self._switcher(sample_sequence_data)
+        s._write_account_credentials("1", "test@example.com", self._OLD)
+        (temp_home / ".claude.json").write_text(json.dumps(
+            {"oauthAccount": {"emailAddress": "test@example.com"}}
+        ))
+        half = '{"claudeAiOauth": {"accessToken": "sk-l'
+        if read == "every-read":
+            get_credentials_path().write_text(half)
+        else:
+            monkeypatch.setattr(s, "_read_capture_credentials", lambda: half)
+
+        with patch(
+            "claude_swap.oauth.try_refresh_oauth_credentials",
+            return_value=oauth.RefreshOutcome(None, "http-500"),
+        ) as post:
+            result = s.consume_backup_grant("1", "test@example.com", self._OLD)
+
+        post.assert_not_called()
+        assert result.error == "live-store-unreadable"
+
+    def test_a_swap_that_cannot_save_a_set_aside_login_says_nothing_changed(
+        self, temp_home: Path, sample_sequence_data: dict, monkeypatch
+    ):
+        s = self._switcher(sample_sequence_data)
+        s._write_account_credentials("1", "test@example.com", self._OLD)
+        s._write_account_credentials("2", "account2@example.com", self._NEW)
+        s._store._write_unclaimed_credential(self._NEW, {
+            "reason": "consume-gate-persist-failed",
+            "configSlot": "1",
+            "consumedFp": oauth.credential_fingerprint(self._OLD),
+            "fingerprint": oauth.credential_fingerprint(self._NEW),
+        })
+
+        def full_disk(*args, **kwargs):
+            raise OSError(28, "No space left on device")
+
+        monkeypatch.setattr(s._store, "_write_account_credentials", full_disk)
+
+        with pytest.raises(ConfigError, match="Nothing was changed. Fix the storage"):
+            s.swap_accounts("1", "2")
+
     @pytest.mark.parametrize("identity", ["different-account", "absent"])
     def test_live_store_holding_a_different_account_under_a_rotated_lineage_still_consumes(
         self, temp_home: Path, sample_sequence_data: dict,
@@ -24599,6 +24646,35 @@ class TestActiveReloginRecovery:
                 for entry in s.list_unclaimed_credentials()
             ] == [live]
         net.refresh.assert_not_called()
+
+    @pytest.mark.parametrize("ids", [True, False], ids=["with-ids", "without-ids"])
+    def test_a_later_sign_in_proven_this_accounts_is_renewed(
+        self, temp_home: Path, monkeypatch, ids
+    ):
+        """The backup is an older sign-in whose access token outlasts the live
+        one's, and the profile endpoint has already named the live login's
+        account: the live login is the one to renew."""
+        s, net = self._quarantined(
+            temp_home, monkeypatch, self._cred("old", -7200)
+        )
+        s._write_account_credentials(
+            "1", self.EMAIL, self._signed_in("older", 3600, self._EARLIER)
+        )
+        live = self._signed_in("later", -60, self._LATER)
+        if not ids:
+            live = self._cred("later", -60, login_at=self._LATER)
+        s._probe_verdicts[s._lineage_key(
+            "1", self.EMAIL, oauth.credential_fingerprint(live),
+        )] = True
+        TestActiveSlotFromLogin._write_live(s, live)
+        successor = self._cred("successor", login_at=self._LATER)
+        net.refresh.return_value = oauth.RefreshOutcome(successor, None)
+
+        s._fetch_active_usage("1", self.EMAIL, live, self.ORG)
+
+        assert [c.args[0] for c in net.refresh.call_args_list] == [live]
+        assert self._live_token(s) == "at-successor"
+        assert s._read_account_credentials("1", self.EMAIL) == successor
 
     def test_a_later_dated_login_of_another_account_keeps_the_verdict(
         self, temp_home: Path, monkeypatch

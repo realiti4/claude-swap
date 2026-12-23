@@ -83,6 +83,7 @@ from claude_swap.exceptions import (
     SessionError,
 )
 from claude_swap.fsutil import (
+    atomic_write_bytes,
     atomic_write_text,
     can_junction,
     can_symlink,
@@ -1405,6 +1406,21 @@ class SessionManager:
                 self._sync_sharing(session_dir, share, share_history)
                 return session_dir, account_num, email
 
+            # A running claude keeps its login. A profile that holds none (a
+            # /logout inside the session) has nothing to lose.
+            if (
+                not profile_is_quiescent(session_dir)
+                and _may_have_credential_material(session_dir)
+                and self._has_refresh_token(
+                    read_session_credentials(session_dir) or ""
+                )
+            ):
+                raise SessionError(
+                    f"Account-{account_num}: a Claude Code session is running "
+                    "in this profile, and the profile did not check out as "
+                    "this account's, so it is not signed in again under that "
+                    "session. Exit the session, then run this again."
+                )
             self._bootstrap(session_dir, account_num, email, org_uuid)
             self._sync_sharing(session_dir, share, share_history)
 
@@ -1534,13 +1550,21 @@ class SessionManager:
         existing: dict = {}
         if config_path.exists():
             # A file that is not a JSON object is replaced: signing in again
-            # must get a launch past it.
+            # must get a launch past it. Its bytes are kept beside it.
             try:
-                existing = json.loads(config_path.read_text(encoding="utf-8"))
-            except (ValueError, OSError):
-                existing = {}
-            if not isinstance(existing, dict):
-                existing = {}
+                raw = config_path.read_bytes()
+            except OSError:
+                raw = None
+            if raw is not None:
+                try:
+                    existing = json.loads(raw.decode("utf-8"))
+                except ValueError:
+                    existing = None
+                if not isinstance(existing, dict):
+                    atomic_write_bytes(
+                        config_path.with_name(".claude.json.unreadable"), raw
+                    )
+                    existing = {}
         existing["oauthAccount"] = oauth_account
         existing["hasCompletedOnboarding"] = True
         existing.setdefault("theme", config_data.get("theme") or "dark")
