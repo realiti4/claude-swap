@@ -1129,7 +1129,7 @@ class ClaudeAccountSwitcher:
         state: unreadable is "cannot verify", which refuses like a
         mismatch, never "empty", which would permit like an absent slot.
         """
-        # ponytail: refuses the write that would CREATE a new duplicate, not
+        # Refuses the write that would CREATE a new duplicate, not
         # a backfill scan for one already on disk before this guard existed
         # -- a census finding no existing duplicate across the managed
         # accounts is what makes that ceiling acceptable today.
@@ -1430,56 +1430,51 @@ class ClaudeAccountSwitcher:
             row = (self._get_sequence_data() or {}).get(
                 "accounts", {}).get(str(account_num)) or {}
             slot_email = row.get("email")
-            here = data["oauthAccount"]
+            if not slot_email:
+                return config
+            slot_org = row.get("organizationUuid", "") or ""
+
+            def is_slots(identity: object) -> bool:
+                # Address and organization together: one address can hold a
+                # slot in two organizations. The account uuid counts only
+                # when both sides have one.
+                if not isinstance(identity, dict):
+                    return False
+                uuid = identity.get("accountUuid")
+                return (
+                    identity.get("emailAddress") == slot_email
+                    and (identity.get("organizationUuid") or "") == slot_org
+                    and not (uuid and row.get("uuid") and uuid != row["uuid"])
+                )
+
             # An identity that is already the slot's is kept whole: the roster
             # holds only part of one (no role or display name).
-            slot_org = row.get("organizationUuid", "") or ""
-            if isinstance(here, dict) and slot_email and \
-                    here.get("emailAddress") == slot_email and \
-                    (here.get("organizationUuid") or "") == slot_org:
+            if is_slots(data["oauthAccount"]):
                 return config
             own = None
-            if slot_email:
-                # The stored backup is the only place a full identity for this
-                # slot exists; the roster is the fallback.
-                stored = self._read_account_config(account_num, email)
-                if stored:
-                    # Its own guard: an unreadable backup costs the full
-                    # identity, not the correction.
-                    try:
-                        _parsed = json.loads(stored)
-                    except (ValueError, TypeError):
-                        _parsed = None
-                    kept = (_parsed.get("oauthAccount")
-                            if isinstance(_parsed, dict) else None)
-                    # Address and organization together: one address can
-                    # hold a slot in two organizations.
-                    if isinstance(kept, dict) and \
-                            kept.get("emailAddress") == slot_email and \
-                            (kept.get("organizationUuid") or "") == slot_org:
-                        own = kept
-                if own is None:
-                    # Claude Code identifies an account by `accountUuid`, so
-                    # carry it when the roster has it.
-                    own = {"emailAddress": slot_email,
-                           "organizationUuid": slot_org}
-                    if row.get("uuid"):
-                        own["accountUuid"] = row["uuid"]
-                    if row.get("organizationName"):
-                        own["organizationName"] = row["organizationName"]
-            else:
-                stored = self._read_account_config(account_num, email)
-                if stored:
-                    try:
-                        _parsed = json.loads(stored)
-                    except (ValueError, TypeError):
-                        _parsed = None
-                    own = (_parsed.get("oauthAccount")
-                           if isinstance(_parsed, dict) else None)
-            if not isinstance(own, dict) or not own:
-                return config
-            if here == own:
-                return config
+            # The stored backup is the only place a full identity for this
+            # slot exists; the roster is the fallback.
+            stored = self._read_account_config(account_num, email)
+            if stored:
+                # Its own guard: an unreadable backup costs the full identity,
+                # not the correction.
+                try:
+                    _parsed = json.loads(stored)
+                except (ValueError, TypeError):
+                    _parsed = None
+                kept = (_parsed.get("oauthAccount")
+                        if isinstance(_parsed, dict) else None)
+                if is_slots(kept):
+                    own = kept
+            if own is None:
+                # Claude Code identifies an account by `accountUuid`, so carry
+                # it when the roster has it.
+                own = {"emailAddress": slot_email,
+                       "organizationUuid": slot_org}
+                if row.get("uuid"):
+                    own["accountUuid"] = row["uuid"]
+                if row.get("organizationName"):
+                    own["organizationName"] = row["organizationName"]
             data["oauthAccount"] = own
             return json.dumps(data)
         except Exception:  # noqa: BLE001 - never block a switch
@@ -4569,9 +4564,12 @@ class ClaudeAccountSwitcher:
         return "api_key" if record.get("kind") == "api_key" else "oauth"
 
     def _reject_identity_drift_since_verify(
-        self, verified: tuple[str, str, str]
+        self, verified: tuple[str, str, str], config: str
     ) -> None:
         """Refuse when the active identity moved during the ownership check.
+
+        ``config`` is the ``.claude.json`` text about to be stored: judging
+        those bytes, not a read of its own, leaves no gap between the two.
 
         ``add_account`` verifies a credential over the network and then reads
         ``.claude.json`` again for the bytes it stores. A ``/login`` landing in
@@ -4581,7 +4579,11 @@ class ClaudeAccountSwitcher:
         door. BOTH write paths need this: ``slot=None`` on a registered account
         is the branch the menu bar, the TUI and a bare ``--add-account`` take.
         """
-        now = self._get_current_identity_triple()
+        try:
+            data = json.loads(config)
+        except ValueError:
+            data = None
+        now = self._identity_triple_of(data if isinstance(data, dict) else None)
         if now == verified:
             return
         raise ConfigError(
@@ -5060,18 +5062,13 @@ class ClaudeAccountSwitcher:
             except PermissionError:
                 raise ConfigError("Permission denied reading Claude config")
 
-            # AFTER the read, because it licenses those bytes. Ahead of it, a
-            # `/login` landing between the check and the read stores a config
-            # the check never saw. The create path below has always had this
-            # order.
-            #
             # THE TRIPLE THAT WAS READ, never a rebuild from the unpacked
             # names. A sibling change overwrites two of them with an un-spliced
             # email and org while leaving the third literal, and the mix
             # describes no real account -- so the guard would compare it against
-            # a fresh read, never match, and refuse every time instead of only
-            # on a race.
-            self._reject_identity_drift_since_verify(identity)
+            # what the file says, never match, and refuse every time instead of
+            # only on a race.
+            self._reject_identity_drift_since_verify(identity, current_config)
 
             # attributed=True: `current_creds` already passed
             # `_reject_foreign_credential_capture` (an oracle-verified uuid
@@ -5199,25 +5196,13 @@ class ClaudeAccountSwitcher:
         except PermissionError:
             raise ConfigError("Permission denied reading Claude config")
 
-        # Get account UUID and org fields. Read strictly, because the ownership
-        # probe's network round-trip sits between the identity read this add was
-        # verified against and this one: a `.claude.json` caught mid-rewrite came
-        # back as None and the `.get` below died with a raw AttributeError, which
-        # `cli.py`'s `except ClaudeSwitchError` does not catch -- so `--json`
-        # emitted no envelope at all. Falling back to `{}` is not the answer
-        # either; it would blank the uuid and org fields of a slot whose live
-        # config carries real ones. `strict` speaks for a file that is THERE but
-        # unreadable, so None now means only that it was deleted in that same
-        # window, which is the refusal the read above already makes.
-        config_data = self._read_json(config_path, strict=True)
-        if config_data is None:
-            raise ConfigError("Claude config file not found")
-        oauth_data = config_data.get("oauthAccount", {})
+        self._reject_identity_drift_since_verify(identity, current_config)
+
+        # Account UUID and org fields, from the same text.
+        oauth_data = json.loads(current_config)["oauthAccount"]
         account_uuid = oauth_data.get("accountUuid", "") or ""
         organization_uuid = oauth_data.get("organizationUuid", "") or ""
         organization_name = oauth_data.get("organizationName", "") or ""
-
-        self._reject_identity_drift_since_verify(identity)
 
         # Now safe to perform destructive cleanup (new account data is in memory)
         if displace_slot:

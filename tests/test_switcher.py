@@ -9010,7 +9010,7 @@ class TestNoPeerSlotMayShareARefreshGrant:
         self, temp_home: Path, sample_sequence_data,
     ):
         """RED: the guard exists to refuse a write that CREATES a new
-        duplicate (the ponytail note at ``_refuse_if_peer_shares_grant``'s
+        duplicate (the note at ``_refuse_if_peer_shares_grant``'s
         call site), not to backfill-scan for one already on disk. If slot 1
         and slot 2 already share a grant (a pre-existing duplicate, however
         it got there) and a switch's own-family resync writes slot 2's
@@ -17956,6 +17956,22 @@ class TestStoredConfigNamesItsOwnSlot:
         )
 
         assert self._stored_for_slot_1(switcher, elsewhere) == self.OWN
+
+    def test_same_address_under_another_account_uuid_is_not_the_slots(
+        self, temp_home: Path
+    ):
+        switcher = self._switcher(temp_home, self.OWN)
+        reused = dict(self.OWN, accountUuid="uuid-9")
+
+        assert self._stored_for_slot_1(switcher, reused) == self.OWN
+
+        # A stored config already holding that other account is no source.
+        switcher._write_account_config(
+            "1", "one@example.com", json.dumps({"oauthAccount": reused})
+        )
+        assert (
+            self._stored_for_slot_1(switcher, reused) == self.OWN_FROM_ROSTER
+        )
 
     @pytest.mark.parametrize(
         "backup",

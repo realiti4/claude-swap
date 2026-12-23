@@ -733,7 +733,7 @@ def test_the_guard_receives_the_triple_THAT_WAS_READ_not_a_rebuild(
     overwrites two of them with an un-spliced email and org while leaving the
     third literal. Rebuilding the tuple from those names then hands this guard
     a mix describing no real account -- one account's address with another's
-    uuid -- which cannot match a fresh read, so the guard refuses every time
+    uuid -- which cannot match the config, so the guard refuses every time
     rather than only on a race.
 
     A rebuilt tuple can still compare EQUAL here, so `==` would pass against
@@ -746,7 +746,7 @@ def test_the_guard_receives_the_triple_THAT_WAS_READ_not_a_rebuild(
     got: list = []
     monkeypatch.setattr(
         type(s), "_reject_identity_drift_since_verify",
-        lambda self, verified: got.append(verified),
+        lambda self, verified, config: got.append(verified),
     )
     monkeypatch.setattr(type(s), "_get_current_identity_triple", lambda self: read)
     with patch.object(s, "_read_capture_credentials", return_value=CREDS), \
@@ -830,3 +830,45 @@ def test_a_config_torn_mid_rewrite_in_that_window_is_refused_not_a_crash(
             s.add_account(slot=7, assume_yes=True)
 
     assert "7" not in s._get_sequence_data().get("accounts", {})
+
+
+@pytest.mark.parametrize("slot", [None, 7], ids=["refresh-in-place", "create"])
+def test_the_identity_is_judged_on_the_config_text_that_gets_stored(
+    temp_home: Path, mock_claude_config: Path, slot,
+):
+    """The config names another account when the stored text is read, and the
+    slot's account again on the next read. A check that reads the file for
+    itself passes, and stores the other account's identity.
+    """
+    s = _switcher(temp_home, mock_claude_config, "ax@example.com")
+    profile = {"uuid": "u-ax", "email": "ax@example.com",
+               "organizationUuid": ""}
+    with patch.object(s, "_read_capture_credentials", return_value=CREDS), \
+         patch("claude_swap.oauth.fetch_oauth_profile", return_value=profile):
+        s.add_account(slot=7, assume_yes=True)
+
+    cfg = s._get_claude_config_path()
+    own = cfg.read_text(encoding="utf-8")
+    other = json.dumps({"oauthAccount": {
+        "emailAddress": "someone-else@example.com", "organizationUuid": ""}})
+    blob = s.configs_dir / ".claude-config-7-ax@example.com.json"
+    read_text = Path.read_text
+
+    def rewrite_lands(token):
+        cfg.write_text(other, encoding="utf-8")
+        return profile
+
+    def rewritten_back_after_one_read(path, *args, **kwargs):
+        text = read_text(path, *args, **kwargs)
+        if path == cfg and text == other:
+            cfg.write_text(own, encoding="utf-8")
+        return text
+
+    with patch.object(s, "_read_capture_credentials", return_value=CREDS), \
+         patch("claude_swap.oauth.fetch_oauth_profile",
+               side_effect=rewrite_lands), \
+         patch.object(Path, "read_text", rewritten_back_after_one_read):
+        with pytest.raises(ConfigError, match="someone-else@example.com"):
+            s.add_account(slot=slot, assume_yes=True)
+
+    assert blob.read_text(encoding="utf-8") == own
