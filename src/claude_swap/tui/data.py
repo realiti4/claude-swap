@@ -315,7 +315,7 @@ def rank_switch_candidates(
         wall = _departure_wall(active_number, expiring, bars)
         # Each window against its OWN line, as `_tick_inner` judges the active: the
         # active's own bar stands in for the strategy's (`departure_pct`); `dynamic`
-        # reads the model-gated headroom against its wall.
+        # reads `walled_reading` against its wall.
         departure_pct = bars.get(active_number, settings.threshold)
         if active_headroom is None:
             short_of_line = True
@@ -358,7 +358,8 @@ def rank_switch_candidates(
         active. `last_active_at` comes from the caller (`read_engine_state`, the
         state file the engine writes `lastActiveAt` to on every switch): an unmeasured
         candidate reads cold, as in the engine. `expiring` is priced on the
-        model-gated headroom, as the tick prices it, also on the unmodeled retry
+        model-gated headroom (a hand-chosen active read widened,
+        `dynamic_expiring_walk`), as the tick prices it, also on the unmodeled retry
         (`dropped`, whose cold floor is a tick-only admission and is not applied
         here). The active's own never-widened reading, or the widened one for an
         account the user switched to, picks the healthy arm's walled
@@ -426,9 +427,10 @@ def rank_switch_candidates(
         return ordered, rank_axis
 
     model_headroom = _headroom_by_account(usage, models)
-    # The primary the engine would walk to, priced on the model-gated headroom as the
-    # tick prices it, also on the unmodeled retry (`dropped`); it is the wall of the
-    # active when it is the active (`_departure_wall`).
+    # The primary the engine would walk to, priced on the model-gated headroom (a
+    # hand-chosen active read widened, `dynamic_expiring_walk`) as the tick prices
+    # it, also on the unmodeled retry (`dropped`); it is the wall of the active when
+    # it is the active (`_departure_wall`).
     state = state or {}
     last = last_active_at or state.get("lastActiveAt")
     last = last if isinstance(last, dict) else {}

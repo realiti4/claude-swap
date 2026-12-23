@@ -20067,12 +20067,12 @@ class TestAHandSwitchStands:
         return _xw_hold(h).detail
 
     @staticmethod
-    def _full(usage, model) -> dict:
-        """``model``'s window: full everywhere but 2, which has 4 points left."""
+    def _full(usage, model, two=96.0) -> dict:
+        """``model``'s window: full everywhere but 2, which is at ``two``%."""
         if not model:
             return usage
         return {
-            n: {**v, "scoped": [{"name": model, "pct": 96.0 if n == "2" else 100.0}]}
+            n: {**v, "scoped": [{"name": model, "pct": two if n == "2" else 100.0}]}
             for n, v in usage.items()
         }
 
@@ -20147,19 +20147,33 @@ class TestAHandSwitchStands:
         later = self._fleet(h, **{"2": _xw(h, 10.0, 60.0, 5.5 * _D)})
         self._held(h, self._full(later, "Fable"))
 
-    @pytest.mark.parametrize("model", [None, "Fable"], ids=["open", "fable-full"])
+    @pytest.mark.parametrize(
+        ("model", "two"),
+        [(None, None), ("Fable", 96.0), ("Fable", 100.0)],
+        ids=["open", "fable-full", "fable-full-everywhere"],
+    )
     @pytest.mark.parametrize(
         ("five", "seven"),
-        [(99.0, 10.0), (99.0, None), (10.0, 99.0)],
-        ids=["5h", "5h-no-7d", "7d"],
+        [
+            (97.0, 10.0), (98.0, 10.0), (10.0, 97.0), (10.0, 98.0),
+            (99.0, 10.0), (99.0, None), (10.0, 99.0),
+        ],
+        ids=["5h-97", "5h-98", "7d-97", "7d-98", "5h", "5h-no-7d", "7d"],
     )
-    def test_its_wall_moves_it(self, temp_home, five, seven, model):
+    def test_it_leaves_at_its_wall_and_not_before(
+        self, temp_home, five, seven, model, two
+    ):
         h = _xw_harness(temp_home, model=model)
         self._hand(h)
         walled = {"five_hour": {"pct": five}}
         if seven:
             walled["seven_day"] = {"pct": seven, "resets_at": _iso_at(h.clock.now + 5 * _D)}
-        usage = self._full(self._fleet(h, **{"3": walled}), model)
+        usage = self._full(self._fleet(h, **{"3": walled}), model, two)
+        if two == 100.0:  # no peer has the model: 2 alone keeps 5h/7d room
+            usage["1"] = usage["4"]
+        if max(five, seven or 0.0) < 99.0:
+            self._held(h, usage)
+            return
         assert _xw_tick(h, usage) is TickOutcome.SWITCHED
         assert (h.active_number(), _xw_switch(h).trigger) == (2, "proactive")
 
