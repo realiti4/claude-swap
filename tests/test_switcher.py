@@ -7162,6 +7162,17 @@ class TestActiveAccountRefresh:
         and deferred (which would cost a pass for nothing and, worse, is a
         NO-OP on a slot the both-fail arm never reaches)."""
         switcher = self._switcher(sample_sequence_data)
+        real_identity = switcher.account_identity
+        posted: list[bool] = []
+
+        def torn_after_the_post(account_num):
+            if posted:
+                raise ConfigError("torn roster")
+            return real_identity(account_num)
+
+        def post(credentials, **kw):
+            posted.append(True)
+            return self._refresh_ok(credentials)
 
         with patch.object(switcher, "_read_credentials", return_value=self._EXPIRED), \
              patch.object(
@@ -7169,12 +7180,12 @@ class TestActiveAccountRefresh:
              ), \
              patch.object(
                  switcher, "account_identity",
-                 side_effect=ConfigError("torn roster"),
+                 side_effect=torn_after_the_post,
              ), \
              patch.object(switcher, "_write_credentials") as write_live, \
              patch.object(switcher, "_write_account_credentials") as write_backup, \
              patch("claude_swap.oauth.try_refresh_oauth_credentials",
-                   side_effect=self._refresh_ok), \
+                   side_effect=post), \
              patch("claude_swap.oauth.try_fetch_usage_for_account",
                    return_value=oauth.UsageOutcome({"five_hour": {"pct": 3}})):
             result = switcher._fetch_active_usage("1", "test@example.com", self._EXPIRED)
@@ -7537,7 +7548,7 @@ class TestActiveAccountRefresh:
         assert result.sentinel == USAGE_TOKEN_EXPIRED
         assert result.sent is True
         assert switcher.list_unclaimed_credentials() == {}  # the disk write failed too
-        assert switcher._unpersisted["1"] == (
+        assert switcher._unpersisted[("test@example.com", "")] == (
             oauth.credential_fingerprint(self._EXPIRED), self._REFRESHED
         )
 
@@ -7587,7 +7598,7 @@ class TestActiveAccountRefresh:
 
         assert result1.sentinel == USAGE_TOKEN_EXPIRED
         assert result1.sent is True
-        assert switcher._unpersisted["1"] == (
+        assert switcher._unpersisted[("test@example.com", "")] == (
             oauth.credential_fingerprint(live_newer), self._REFRESHED
         )
 
@@ -7609,7 +7620,7 @@ class TestActiveAccountRefresh:
         ) == self._REFRESHED
         write_live.assert_called_once_with(self._REFRESHED)
         assert result2.usage == {"five_hour": {"pct": 7}}
-        assert "1" not in switcher._unpersisted
+        assert switcher._unpersisted == {}
 
     def test_live_keyed_adopt_recovers_a_stash_entry_after_a_restart(
         self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict
@@ -7635,6 +7646,7 @@ class TestActiveAccountRefresh:
             {
                 "reason": "active-refresh-unpersisted",
                 "configSlot": "1",
+                "email": "test@example.com", "organizationUuid": "",
                 "consumedFp": oauth.credential_fingerprint(live_newer),
                 "fingerprint": oauth.credential_fingerprint(self._REFRESHED),
             },
@@ -7679,6 +7691,7 @@ class TestActiveAccountRefresh:
             {
                 "reason": "active-refresh-unpersisted",
                 "configSlot": "1",
+                "email": "test@example.com", "organizationUuid": "",
                 "consumedFp": oauth.credential_fingerprint(live_newer),
                 "fingerprint": oauth.credential_fingerprint(self._REFRESHED),
             },
@@ -7763,6 +7776,7 @@ class TestActiveAccountRefresh:
             {
                 "reason": "active-refresh-unpersisted",
                 "configSlot": "1",
+                "email": "test@example.com", "organizationUuid": "",
                 "consumedFp": oauth.credential_fingerprint(live_newer),
                 "fingerprint": oauth.credential_fingerprint(self._REFRESHED),
             },
@@ -7801,7 +7815,7 @@ class TestActiveAccountRefresh:
         })
         switcher = self._switcher(sample_sequence_data)
         switcher._write_account_credentials("1", "test@example.com", self._EXPIRED)
-        switcher._unpersisted["1"] = (
+        switcher._unpersisted[("test@example.com", "")] = (
             oauth.credential_fingerprint(live_newer), self._REFRESHED
         )
 
@@ -7862,7 +7876,9 @@ class TestActiveAccountRefresh:
             side_effect=KeyboardInterrupt,
         ), caplog.at_level(logging.ERROR, logger="claude-swap"):
             with pytest.raises(KeyboardInterrupt):
-                switcher._stash_pending_refresh("1", self._REFRESHED, "fp-old")
+                switcher._stash_pending_refresh(
+                    "1", self._REFRESHED, "fp-old", ("test@example.com", ""),
+                )
 
         assert any(
             "could not be stashed before an interrupt" in r.getMessage()
@@ -8019,6 +8035,159 @@ class TestActiveAccountRefresh:
             switcher._fetch_active_usage("1", "test@example.com", live)
 
         assert [c.args[0] for c in refresh.call_args_list] == [successor]
+
+    _LATER = json.dumps({"claudeAiOauth": {
+        "accessToken": "sk-later", "refreshToken": "rt-later",
+        "expiresAt": 1000, "refreshTokenExpiresAt": 9_000_000_000,
+    }})
+    _OTHERS = json.dumps({"claudeAiOauth": {
+        "accessToken": "sk-c", "refreshToken": "rt-c",
+        "expiresAt": 9999999999000, "refreshTokenExpiresAt": 1_000_000_000,
+    }})
+
+    def _set_aside_then_swapped(self, data, stashed, other):
+        """Account 1's sign-in is renewed, no store takes the successor, and
+        it is set aside, in the stash or else in memory. Then accounts 1 and 2
+        swap. A stashed row is read by a fresh process."""
+        data["accounts"]["2"].update(other)
+        switcher = self._switcher(data)
+        switcher._write_account_credentials("1", "test@example.com", json.dumps(
+            {"claudeAiOauth": {
+                "accessToken": "sk-older", "refreshToken": "rt-older",
+                "expiresAt": 5000, "refreshTokenExpiresAt": 1_000_000_000,
+            }}
+        ))
+        switcher._write_account_credentials("2", other["email"], self._OTHERS)
+        switcher._write_credentials(self._LATER)
+        switcher._probe_verdicts[switcher._lineage_key(
+            "1", "test@example.com",
+            oauth.credential_fingerprint(self._LATER),
+        )] = True
+        full = OSError("disk full")
+        with patch.object(switcher, "_write_credentials", side_effect=full), \
+             patch.object(switcher, "_write_account_credentials",
+                          side_effect=full), \
+             patch.object(
+                 switcher._store, "_write_unclaimed_credential",
+                 side_effect=None if stashed else full,
+                 wraps=switcher._store._write_unclaimed_credential,
+             ), \
+             patch("claude_swap.oauth.try_refresh_oauth_credentials",
+                   side_effect=self._refresh_ok):
+            switcher._fetch_active_usage("1", "test@example.com", self._LATER)
+        switcher.swap_accounts("1", "2")
+        return ClaudeAccountSwitcher() if stashed else switcher
+
+    @pytest.mark.parametrize("stashed, email, org", [
+        (True, "c@example.com", ""), (False, "c@example.com", ""),
+        (True, "test@example.com", "org-c"),
+    ], ids=["row", "memory", "same-address"])
+    def test_a_set_aside_successor_is_not_given_to_the_number_s_new_account(
+        self, temp_home: Path, mock_claude_config: Path,
+        sample_sequence_data: dict, stashed, email, org,
+    ):
+        """After a swap the number is another account's. With its label on the
+        live login, the successor set aside under that number stays out of its
+        backup and the live store."""
+        switcher = self._set_aside_then_swapped(
+            sample_sequence_data, stashed,
+            {"email": email, "organizationUuid": org},
+        )
+        mock_claude_config.write_text(json.dumps({"oauthAccount": {
+            "emailAddress": email, "organizationUuid": org,
+        }}))
+        previous = switcher._store._read_previous_backup("1", email)
+
+        with patch("claude_swap.oauth.try_refresh_oauth_credentials") as refresh, \
+             patch("claude_swap.oauth.try_fetch_usage_for_account",
+                   return_value=oauth.UsageOutcome({"five_hour": {"pct": 5}})):
+            switcher._fetch_active_usage("1", email, self._LATER, org)
+
+        refresh.assert_not_called()
+        assert switcher._read_account_credentials("1", email) == self._OTHERS
+        assert switcher._store._read_previous_backup("1", email) == previous
+        assert oauth.extract_access_token(switcher._read_credentials()) == "sk-c"
+
+    @pytest.mark.parametrize("stashed", [True, False], ids=["row", "memory"])
+    def test_a_set_aside_successor_follows_its_account_to_the_new_slot(
+        self, temp_home: Path, mock_claude_config: Path,
+        sample_sequence_data: dict, stashed,
+    ):
+        switcher = self._set_aside_then_swapped(
+            sample_sequence_data, stashed, {"email": "c@example.com"},
+        )
+
+        with patch("claude_swap.oauth.try_refresh_oauth_credentials") as refresh, \
+             patch("claude_swap.oauth.try_fetch_usage_for_account",
+                   return_value=oauth.UsageOutcome({"five_hour": {"pct": 5}})):
+            switcher._fetch_active_usage("2", "test@example.com", self._LATER)
+
+        refresh.assert_not_called()
+        assert switcher._read_account_credentials(
+            "2", "test@example.com") == self._REFRESHED
+        assert oauth.extract_access_token(switcher._read_credentials()) == "sk-new"
+
+    def test_a_number_that_changed_accounts_before_the_locks_is_left_alone(
+        self, temp_home: Path, mock_claude_config: Path,
+        sample_sequence_data: dict,
+    ):
+        """One address in two organizations: after a swap the backup read by
+        the number and the address is the other account's."""
+        sample_sequence_data["accounts"]["2"].update(
+            {"email": "test@example.com", "organizationUuid": "org-c"})
+        switcher = self._switcher(sample_sequence_data)
+        switcher._write_account_credentials(
+            "1", "test@example.com", self._EXPIRED)
+        switcher._write_account_credentials(
+            "2", "test@example.com", self._OTHERS)
+        switcher._write_credentials(self._LATER)
+        switcher.swap_accounts("1", "2")
+
+        with patch("claude_swap.oauth.try_refresh_oauth_credentials") as refresh:
+            result = switcher._fetch_active_usage(
+                "1", "test@example.com", self._LATER)
+
+        refresh.assert_not_called()
+        assert result.sentinel == USAGE_TOKEN_EXPIRED
+        assert switcher._read_credentials() == self._LATER
+
+    @pytest.mark.parametrize("stashed, verdict, later_sign_in", [
+        (True, None, False), (False, None, False), (True, True, False),
+        (True, None, True),
+    ], ids=["row", "memory", "row-proven", "later-sign-in"])
+    def test_a_successor_with_no_account_needs_a_true_verdict_for_the_live_login(
+        self, temp_home: Path, mock_claude_config: Path,
+        sample_sequence_data: dict, stashed, verdict, later_sign_in,
+    ):
+        """The number alone does not say whose it is, and the live login is not
+        compared with the slot's backup."""
+        live, backup = (self._LATER, self._OTHERS) if later_sign_in else (
+            self._LATER.replace('"expiresAt": 1000', '"expiresAt": 2000'),
+            self._EXPIRED,
+        )
+        switcher = self._switcher(sample_sequence_data)
+        switcher._write_account_credentials("1", "test@example.com", backup)
+        switcher._write_credentials(live)
+        consumed = oauth.credential_fingerprint(live)
+        if stashed:
+            switcher._store._write_unclaimed_credential(self._REFRESHED, {
+                "reason": "active-refresh-unpersisted", "configSlot": "1",
+                "consumedFp": consumed,
+            })
+        else:
+            switcher._unpersisted["1"] = (consumed, self._REFRESHED)
+        if verdict:
+            switcher._probe_verdicts[switcher._lineage_key(
+                "1", "test@example.com", consumed)] = True
+
+        with patch("claude_swap.oauth.try_refresh_oauth_credentials") as refresh, \
+             patch("claude_swap.oauth.try_fetch_usage_for_account",
+                   return_value=oauth.UsageOutcome({"five_hour": {"pct": 5}})):
+            switcher._fetch_active_usage("1", "test@example.com", live)
+
+        refresh.assert_not_called()
+        assert switcher._read_account_credentials("1", "test@example.com") == (
+            self._REFRESHED if verdict else backup)
 
 
 class TestPerformSwitchPostDisplay:
@@ -23599,7 +23768,8 @@ class TestGateUltraReviewFixes:
             m.setattr(s._store, "_write_unclaimed_credential", interrupted)
             with pytest.raises(KeyboardInterrupt):
                 s._stash_pending_refresh(
-                    "1", self._NEW, oauth.credential_fingerprint(self._OLD)
+                    "1", self._NEW, oauth.credential_fingerprint(self._OLD),
+                    ("test@example.com", ""),
                 )
 
         self._assert_next_pass_saves_the_successor_without_a_post(s)
@@ -23685,9 +23855,10 @@ class TestGateUltraReviewFixes:
         )
         if landing == "active-stash":
             consumed = oauth.credential_fingerprint(self._OLD)
-            assert not s._stash_pending_refresh("1", self._NEW, consumed)
-            assert "1" in s._unpersisted
-            assert s._stash_pending_refresh("1", self._NEW, consumed)
+            account = ("test@example.com", "")
+            assert not s._stash_pending_refresh("1", self._NEW, consumed, account)
+            assert account in s._unpersisted
+            assert s._stash_pending_refresh("1", self._NEW, consumed, account)
         else:
             if landing == "stash":
                 monkeypatch.setattr(s, "_write_account_credentials", full_disk)
@@ -23713,7 +23884,9 @@ class TestGateUltraReviewFixes:
         s = self._switcher(sample_sequence_data)
         s._write_account_credentials("1", "test@example.com", self._OLD)
         consumed = oauth.credential_fingerprint(self._OLD)
-        others = {"1": ("fp-other", "other-successor")} if left else {}
+        account = ("test@example.com", "")
+        key = account if site == "active-stash" else "1"
+        others = {key: ("fp-other", "other-successor")} if left else {}
         real_stash = s._store._write_unclaimed_credential
         stashes = []
 
@@ -23754,8 +23927,12 @@ class TestGateUltraReviewFixes:
                 s._store, "_write_unclaimed_credential", refuse_the_first
             )
             if site == "active-stash":
-                assert not s._stash_pending_refresh("1", self._NEW, consumed)
-                assert s._stash_pending_refresh("1", self._NEW, consumed)
+                assert not s._stash_pending_refresh(
+                    "1", self._NEW, consumed, account
+                )
+                assert s._stash_pending_refresh(
+                    "1", self._NEW, consumed, account
+                )
             else:
                 monkeypatch.setattr(
                     s, "_write_account_credentials",
@@ -26510,6 +26687,10 @@ class TestActiveReloginRecovery:
             s, self._signed_in("successor", 3600, self._LATER), live
         )
         TestActiveSlotFromLogin._write_live(s, live)
+        # The row records no account, so the live login must be proven.
+        s._probe_verdicts[s._lineage_key(
+            "1", self.EMAIL, oauth.credential_fingerprint(live)
+        )] = True
 
         self._collect(s)
 

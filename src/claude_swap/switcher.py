@@ -838,11 +838,12 @@ class ClaudeAccountSwitcher:
         ] = {}
         # A refresh successor that no store holds yet: the unclaimed-credential
         # stash refused it (disk full, a read-only mount), or an interrupt came
-        # first. The last resort of the never-discard promise. Keyed by slot,
-        # as (consumed fingerprint, successor); `_adopt_stashed_successor`
+        # first. The last resort of the never-discard promise. Keyed by slot
+        # (the consume gate) or by (address, organization) (the active
+        # refresh), as (consumed fingerprint, successor); `_adopt_stashed_successor`
         # checks it first, before any POST. An entry is dropped once a store
         # holds its successor, and otherwise lives as long as the process.
-        self._unpersisted: dict[str, tuple[str, str]] = {}
+        self._unpersisted: dict[str | tuple[str, str], tuple[str, str]] = {}
         self._unpersisted_lock = threading.Lock()
 
         # When each quarantined slot's session profile was last looked at for
@@ -4220,20 +4221,25 @@ class ClaudeAccountSwitcher:
             )
 
     def _keep_unpersisted(
-        self, account_num: str, consumed_fp: str, creds: str
+        self, key: "str | tuple[str, str]", consumed_fp: str, creds: str
     ) -> None:
+        """``key`` is the slot number (the consume gate) or the account's
+        (address, organization) (the active account's refresh)."""
         with self._unpersisted_lock:
-            self._unpersisted[account_num] = (consumed_fp, creds)
+            self._unpersisted[key] = (consumed_fp, creds)
 
-    def _drop_unpersisted(self, account_num: str, creds: str) -> None:
-        """Forget the slot's in-memory successor once a store holds ``creds``.
+    def _drop_unpersisted(
+        self, key: "str | tuple[str, str]", creds: str
+    ) -> None:
+        """Forget ``key``'s in-memory successor once a store holds ``creds``.
         Only that one: another thread may have kept its own since."""
         with self._unpersisted_lock:
-            if self._unpersisted.get(account_num, ("", ""))[1] == creds:
-                del self._unpersisted[account_num]
+            if self._unpersisted.get(key, ("", ""))[1] == creds:
+                del self._unpersisted[key]
 
     def _adopt_stashed_successor(
-        self, account_num: str, email: str, current: str
+        self, account_num: str, email: str, current: str, *,
+        by_number: bool = True,
     ) -> str | None:
         """Complete a prior pass's failed persist from the unclaimed stash.
 
@@ -4245,17 +4251,23 @@ class ClaudeAccountSwitcher:
         instead, and neither caller proves ownership before the call: the
         proof is this function's OWN match, verdict-free in both its forms
         — the in-memory CAS (``pending[0] == cur_fp``) or the on-disk scan's
-        own row (``configSlot`` names this slot, ``consumedFp`` ==
-        ``cur_fp``). (The live-keyed arm does consult ``_probe_verdicts``,
-        but only to refuse a lineage a verdict already condemned as another
-        account's — never to license the adopt.) A stash entry records
-        ``consumedFp`` — the generation its credential superseded. When
-        ``current`` fingerprints to exactly that generation, the stored rt
-        is already consumed and the stash holds its live successor: write
-        it back (the pending persist, ``attributed=True`` at both of this
-        function's writes below, since the match against ``current`` IS the
-        attribution) and drop the entry. Returns the adopted credentials, or
-        None when nothing applies. Caller holds the slot FileLock.
+        own row (``consumedFp`` == ``cur_fp``). (The live-keyed arm does
+        consult ``_probe_verdicts``, but only to refuse a lineage a verdict
+        already condemned as another account's, and to license a row that
+        records no account.) A stash entry records ``consumedFp`` — the
+        generation its credential superseded. When ``current`` fingerprints
+        to exactly that generation, the stored rt is already consumed and the
+        stash holds its live successor: write it back (the pending persist,
+        ``attributed=True`` at both of this function's writes below, since
+        the match against ``current`` IS the attribution) and drop the entry.
+        Returns the adopted credentials, or None when nothing applies. Caller
+        holds the slot FileLock.
+
+        A row or in-memory entry that records an account (the active
+        account's refresh does) is taken for the slot that holds that account
+        now, whatever number it was set aside under. One that records none
+        (the consume gate's) goes by the slot number, and is passed over
+        without ``by_number``.
         """
         cur_fp = oauth.credential_fingerprint(current)
         if not cur_fp:
@@ -4268,8 +4280,12 @@ class ClaudeAccountSwitcher:
         # write failure means the storage fault is still live -- defer
         # rather than fall through to POST the slot's already-spent
         # generation again.
-        pending = self._unpersisted.get(account_num)
-        if pending is not None and pending[0] == cur_fp:
+        own = self.account_identity(account_num)
+        account = (own["email"], own["organizationUuid"])
+        for key in (account, account_num) if by_number else (account,):
+            pending = self._unpersisted.get(key)
+            if pending is None or pending[0] != cur_fp:
+                continue
             try:
                 # attributed=True: the CAS just above (`pending[0] ==
                 # cur_fp`) matched this successor's own consumed generation
@@ -4291,7 +4307,7 @@ class ClaudeAccountSwitcher:
                     "be persisted; deferring adoption rather than "
                     "discarding its generation"
                 ) from None
-            self._drop_unpersisted(account_num, pending[1])
+            self._drop_unpersisted(key, pending[1])
             self._logger.info(
                 "Adopted account %s's in-memory successor: the stored "
                 "generation was already consumed by a gate pass that could "
@@ -4337,7 +4353,10 @@ class ClaudeAccountSwitcher:
                 "lists them, `--purge` drops one)"
             )
         for entry_id, meta in manifest.items():
-            if meta.get("configSlot") != account_num:
+            if meta.get("email"):
+                if (meta["email"], meta.get("organizationUuid")) != account:
+                    continue
+            elif not by_number or meta.get("configSlot") != account_num:
                 continue
             if meta.get("consumedFp") != cur_fp:
                 if meta.get("reason") == "consume-gate-cas-conflict":
@@ -4418,9 +4437,10 @@ class ClaudeAccountSwitcher:
             # here made this one call site safe and left the other two — the
             # resync and the post-POST persist — carrying the defect.
             #
-            # attributed=True: the manifest match just above (`configSlot`
-            # == this slot, `consumedFp` == `cur_fp`) is this call site's
-            # own independent attribution, same as the in-memory CAS above.
+            # attributed=True: the manifest match just above (this slot's
+            # account, or `configSlot` for a row that records none, and
+            # `consumedFp` == `cur_fp`) is this call site's own independent
+            # attribution, same as the in-memory CAS above.
             try:
                 self._write_account_credentials(
                     account_num, email, creds, attributed=True
@@ -7951,13 +7971,17 @@ class ClaudeAccountSwitcher:
         return accounts_info
 
     def _adopt_live_successor(
-        self, account_num: str, email: str, live: str
+        self, account_num: str, email: str, live: str, proven: bool
     ) -> "tuple[str | None, FetchRecord | None]":
         """``_adopt_stashed_successor`` for the live login, asked before that
-        login is posted. The second value is the record the pass ends with
-        when a set-aside successor cannot be had."""
+        login is posted. A successor that records no account is taken only
+        when ``proven``: a True verdict says the login is this slot's account.
+        The second value is the record the pass ends with when a set-aside
+        successor cannot be had."""
         try:
-            return self._adopt_stashed_successor(account_num, email, live), None
+            return self._adopt_stashed_successor(
+                account_num, email, live, by_number=proven
+            ), None
         except (CredentialReadError, CredentialWriteError) as exc:
             self._logger.info(
                 "Account %s's stashed active successor could not be adopted "
@@ -8241,7 +8265,10 @@ class ClaudeAccountSwitcher:
                 # Under-lock TOCTOU guards. A `cswap switch` or `/login`
                 # completing between the pre-lock attribution and lock
                 # acquisition replaces the live credential (and the config
-                # identity). Two independent checks, because rotation and
+                # identity). A swap or move gives the number to another
+                # account, and two accounts of one address would then read
+                # each other's backup, so the number must still hold this
+                # one. Two more checks, independent because rotation and
                 # switching move different markers:
                 # - identity (``_live_login_is_slots``): the account ids in
                 #   the login just re-read, else the config's oauthAccount
@@ -8258,8 +8285,12 @@ class ClaudeAccountSwitcher:
                 # - lineage (refresh-token fingerprint): decides whether the
                 #   live bytes may be CONSUMED or must be replaced from the
                 #   backup.
-                if not self._live_login_is_slots(
-                    live, account_num, email, org_uuid
+                own = self.account_identity(account_num)
+                if (
+                    (own["email"], own["organizationUuid"]) != (email, org_uuid)
+                    or not self._live_login_is_slots(
+                        live, account_num, email, org_uuid
+                    )
                 ):
                     return _defer(force_refresh)
                 if (
@@ -8475,7 +8506,7 @@ class ClaudeAccountSwitcher:
                             # .get(...) is False` is proof, independently
                             # reached elsewhere in this same process, that
                             # live belongs to ANOTHER account. Adopting
-                            # anyway (the stash entry's own `configSlot`/
+                            # anyway (the stash entry's own account and
                             # `consumedFp` match alone) would write that
                             # foreign successor into this slot and the live
                             # store -- fail-closed here, the same as the
@@ -8494,7 +8525,7 @@ class ClaudeAccountSwitcher:
                             # in this process's memory, so a restart between
                             # the both-fail pass that stashed this entry and
                             # this one leaves it empty even though the
-                            # on-disk entry (`configSlot` == this slot,
+                            # on-disk entry (this slot's account,
                             # `consumedFp` == fp(live)) is itself a record
                             # of this tool's own POST -- the same
                             # independent attribution `_probe_verdicts` would
@@ -8502,7 +8533,7 @@ class ClaudeAccountSwitcher:
                             # would leave Claude Code to POST the
                             # already-spent live grant on its next use.
                             adopted_live, failed = self._adopt_live_successor(
-                                account_num, email, live
+                                account_num, email, live, bool(live_verdict)
                             )
                             if failed is not None:
                                 return failed
@@ -8557,7 +8588,7 @@ class ClaudeAccountSwitcher:
                         )
                         if verdict is not False:
                             adopted_live, failed = self._adopt_live_successor(
-                                account_num, email, live
+                                account_num, email, live, bool(verdict)
                             )
                             if failed is not None:
                                 return failed
@@ -8934,7 +8965,8 @@ class ClaudeAccountSwitcher:
                         # — and the successor exists nowhere durable. Stash
                         # it rather than let it die with this pass.
                         if not self._stash_pending_refresh(
-                            account_num, pending, consumed_fp
+                            account_num, pending, consumed_fp,
+                            (email, org_uuid),
                         ):
                             self._logger.warning(
                                 "Account %s's rotated credential was NOT "
@@ -8978,7 +9010,9 @@ class ClaudeAccountSwitcher:
             # set only once our own POST has already spent the grant — stash
             # it rather than let this catch-all silently discard it.
             if pending is not None:
-                self._stash_pending_refresh(account_num, pending, consumed_fp)
+                self._stash_pending_refresh(
+                    account_num, pending, consumed_fp, (email, org_uuid)
+                )
             self._logger.warning(
                 "Active-token refresh for account %s failed unexpectedly; "
                 "deferring to the next pass.", account_num, exc_info=True,
@@ -8993,7 +9027,7 @@ class ClaudeAccountSwitcher:
             if pending is not None:
                 try:
                     self._stash_pending_refresh(
-                        account_num, pending, consumed_fp
+                        account_num, pending, consumed_fp, (email, org_uuid)
                     )
                 except BaseException:
                     # A SECOND interrupt landing while THIS stash write is
@@ -9025,34 +9059,42 @@ class ClaudeAccountSwitcher:
         )
 
     def _stash_pending_refresh(
-        self, account_num: str, creds: str, consumed_fp: str
+        self, account_num: str, creds: str, consumed_fp: str,
+        account: tuple[str, str],
     ) -> bool:
         """Park a POSTed-but-unpersisted `_fetch_active_usage` successor.
         Returns whether the stash reached disk; that success closes the POST
         in the log, as the "saved" line does.
 
+        ``account`` is the (address, organization) the login was got for. The
+        caller passes it, since its except arms run after the locks that keep
+        that account on this number are released.
+
         Same mechanism `_consume_backup_grant_locked` uses for its own
         never-discard-a-consumed-generation promise: the next
-        `_adopt_stashed_successor` pass on this slot writes it back once the
-        store still holds `consumed_fp`. Never raises an `Exception` — this
-        already runs from a last-resort handler — but mirrors the gate's own
-        second-interrupt arm (~2796): a `BaseException` (a second Ctrl-C
-        landing while this write is itself blocked) is logged, then
-        re-raised. That re-raise is THIS call's own exception, not
-        necessarily the one the caller was already handling — a caller
-        invoking this from its own `except BaseException` arm must catch
-        it and prefer its original exception, the way `_fetch_active_usage`
-        does, so a second interrupt here cannot silently replace the first.
+        `_adopt_stashed_successor` pass for that account, under whatever
+        number, writes it back while the store still holds `consumed_fp`.
+        Never raises an `Exception` — this already runs from a last-resort
+        handler — but mirrors the gate's own second-interrupt arm: a
+        `BaseException` (a second Ctrl-C landing while this write is itself
+        blocked) is logged, then re-raised. That re-raise is THIS call's own
+        exception, not necessarily the one the caller was already handling —
+        a caller invoking this from its own `except BaseException` arm must
+        catch it and prefer its original exception, the way
+        `_fetch_active_usage` does, so a second interrupt here cannot
+        silently replace the first.
         """
         # Held until the entry is on disk, so no exit below, an interrupt
         # included, leaves the successor stored nowhere.
-        self._keep_unpersisted(account_num, consumed_fp, creds)
+        self._keep_unpersisted(account, consumed_fp, creds)
         try:
             self._store._write_unclaimed_credential(
                 creds,
                 {
                     "reason": "active-refresh-unpersisted",
                     "configSlot": account_num,
+                    "email": account[0],
+                    "organizationUuid": account[1],
                     "consumedFp": consumed_fp,
                     "fingerprint": oauth.credential_fingerprint(creds),
                 },
@@ -9077,7 +9119,7 @@ class ClaudeAccountSwitcher:
                 account_num, account_num, exc_info=True,
             )
             raise
-        self._drop_unpersisted(account_num, creds)
+        self._drop_unpersisted(account, creds)
         self._logger.info(
             "Refresh for account %s stashed its successor (%s).",
             account_num, _fingerprint_head(oauth.credential_fingerprint(creds)),
