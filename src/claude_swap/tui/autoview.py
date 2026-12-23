@@ -41,8 +41,7 @@ from claude_swap.tui.widgets import (
     AccountsPanel,
     fit_login,
     login_segment,
-    spend_row,
-    usage_rows,
+    usage_summary_text,
 )
 
 if TYPE_CHECKING:
@@ -352,53 +351,19 @@ class AutoScreen(Screen):
                     style=palette.muted,
                 )
                 ranked.append((998.0, acc.number))
-            elif binding is None:
-                # An extra-usage (pay-as-you-go) account has no 5h/7d window,
-                # so binding_window answers None; but it is not unknown, it has
-                # a SPEND budget, and the watch screen already renders it.
-                # `relevant_windows` excludes spend on purpose (a separate
-                # axis from a rate-limit window), so this row was the only
-                # place the same account read two different ways.
-                spend = spend_row(
-                    usage_rows(acc.usage.last_good, time.time())
-                )
-                if spend is not None:
-                    _label, spend_pct, spend_suffix, _full = spend
-                    entry.append("  $$ ", style=palette.muted)
-                    entry.append(f"{spend_pct:.0f}%",
-                                 style=palette.severity(spend_pct))
-                    entry.append(f" · {spend_suffix}", style=palette.muted)
-                else:
-                    entry.append("  usage unknown", style=palette.muted)
-                ranked.append((999.0, acc.number))
             else:
-                # Per-window chips, from the same helper the dashboard uses
-                # (data.window_chip_label) so one account cannot read two ways.
-                chips = [
-                    (key, label, data.window_pct(acc.usage.last_good, key))
-                    for label, key in (("5h", "five_hour"), ("7d", "seven_day"))
-                ]
-                chips = [c for c in chips if c[2] is not None]
-                if binding.label not in ("5h", "7d"):
-                    # A per-model window binds: no top-level key (None reads
-                    # no countdown in window_chip_label), so chip it from the
-                    # binding itself, which also makes `chips` non-empty.
-                    chips.append((None, binding.label, binding.pct))
-                for i, (key, label, wpct) in enumerate(chips):
-                    entry.append("  " if i == 0 else " · ", style=palette.muted)
-                    entry.append(
-                        data.window_chip_label(acc.usage.last_good, key, label, now),
-                        style=palette.muted,
-                    )
-                    entry.append(f"{wpct:.0f}%", style=palette.severity(wpct))
-                    if (
-                        weekly is not None or acc.policy.threshold is not None
-                    ) and label == binding.label:
-                        entry.append(
-                            f" (line {pct_label(binding.line)}%)",
-                            style=palette.muted,
-                        )
-                ranked.append((-binding.line_headroom, acc.number))
+                # The line only once the lines differ, globally or for this
+                # account.
+                own = weekly is not None or acc.policy.threshold is not None
+                entry.append("  ")
+                entry.append_text(usage_summary_text(
+                    acc.usage, now, palette,
+                    binding=binding.label if binding else None,
+                    line=binding.line if binding and own else None,
+                ))
+                ranked.append((
+                    -binding.line_headroom if binding else 999.0, acc.number
+                ))
             lines[acc.number] = (acc, head, entry)
 
         text = Text()

@@ -152,16 +152,14 @@ def window_reset_text(last_good: dict | None, key: str, now: float) -> str | Non
     return reset_text(last_good.get(key), now)
 
 
-def window_chip_label(last_good: dict | None, key: str, label: str, now: float) -> str:
-    """The reading for one window, without its percentage: ``5h(⟳2h28m)``.
-
-    THE one place that decides how a window reads: the dashboard's inactive
-    rows and the auto view's Next-best rows both draw it, so one account
-    cannot read two ways on two screens. The caller appends the pct so it can
-    colour it by severity. The countdown shows whenever it is known, not only
-    at 100%: a saturated candidate's worth IS when it comes back.
+def window_chip_label(window: dict, label: str, now: float) -> str:
+    """One window's label on a compact row, ahead of its percentage:
+    ``5h(⟳2h28m):``, or ``5h:`` when its reset time is not known. The caller
+    appends the percentage so it can colour it by severity. The countdown
+    shows at any percentage: when a saturated account comes back is what it
+    is worth.
     """
-    reset = window_reset_text(last_good, key, now)
+    reset = reset_text(window, now)
     if not reset:
         return f"{label}:"
     return f"{label}(⟳{reset.removeprefix('resets ').replace(' ', '')}):"

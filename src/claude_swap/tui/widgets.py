@@ -15,12 +15,13 @@ from rich.text import Text
 from textual.widgets import ListItem, Static
 
 from claude_swap import oauth, pace, subscription
+from claude_swap.autoswitch import pct_label
 from claude_swap.json_output import USAGE_API_KEY, USAGE_RELOGIN_REQUIRED
 from claude_swap.models import AccountSnapshot
 from claude_swap.oauth import FIVE_HOUR_LABEL
 from claude_swap.printer import format_age
 from claude_swap.switcher import ERROR_NOTES
-from claude_swap.usage_store import STALE_OK_S
+from claude_swap.usage_store import STALE_OK_S, UsageEntry
 from claude_swap.tui import data
 from claude_swap.usage_bars import BAR_MAX, BAR_MIN, Palette, bar_cells, switch_line
 
@@ -112,7 +113,7 @@ def usage_rows(
         reset, reset_full = _reset_parts(spend, now)
         suffix = f"{reset}  {amounts}" if reset else amounts
         suffix_full = f"{reset_full}  {amounts}" if reset_full else amounts
-        rows.append((SPEND_LABEL, float(spend["pct"]), suffix, suffix_full))
+        rows.append(("$$", float(spend["pct"]), suffix, suffix_full))
     for key, label in (("five_hour", FIVE_HOUR_LABEL), ("seven_day", "7d")):
         window = last_good.get(key)
         if window:
@@ -324,19 +325,6 @@ def account_card_text(
     return text
 
 
-SPEND_LABEL = "$$"
-
-
-def spend_row(rows: list[tuple]) -> tuple | None:
-    """The pay-as-you-go spend row out of :func:`usage_rows`, or ``None``.
-
-    Both compact surfaces render spend, so the label lives here rather than
-    as a literal in each of them, the same reason `data.window_chip_label`
-    exists for a window.
-    """
-    return next((r for r in rows if r[0] == SPEND_LABEL), None)
-
-
 def fitted_card_text(acc: AccountSnapshot, width: int, budget: int, **kwargs) -> Text:
     """``account_card_text`` with the login-note form its header has room for in ``budget`` columns."""
     (card,) = fit_login(
@@ -354,6 +342,85 @@ def _end_mini(text: Text, acc: AccountSnapshot, form: str | None, now: float, pa
     return text
 
 
+def usage_summary_text(
+    usage: UsageEntry,
+    now: float,
+    palette: Palette,
+    *,
+    binding: str | None = None,
+    line: float | None = None,
+) -> Text:
+    """An account's usage on one line, as every compact row draws it:
+    ``5h(⟳2h28m):42% · 7d(⟳3d):63% · Fable(⟳3d) (!) · $$ 95% · …``.
+
+    A window without a current figure (none reported, or its reset has passed)
+    reads ``?``. A per-model window is drawn when it is at its limit, when its
+    name is ``binding``, or when there is nothing else to draw. ``line`` is
+    noted beside the ``binding`` window. "usage unknown" when the account has
+    neither a window nor spend.
+    """
+    last_good = usage.last_good if isinstance(usage.last_good, dict) else {}
+    stale = usage.age_s is not None and usage.age_s > STALE_OK_S
+
+    def figure(window: dict) -> float | None:
+        pct = window.get("pct")
+        if not isinstance(pct, (int, float)) or oauth.window_reset_passed(window, now):
+            return None  # unknown, not 0%
+        return float(pct)
+
+    def noted(label: str, part: Text) -> Text:
+        if line is not None and label == binding:
+            part.append(f" (line {pct_label(line)}%)", style=palette.muted)
+        return part
+
+    def percent(part: Text, pct: float) -> None:
+        color = palette.severity(pct)
+        part.append(f"{pct:.0f}%", style=f"{color} dim" if stale else color)
+
+    def chip(label: str, window: dict) -> Text:
+        part, pct = Text(), figure(window)
+        if pct is None:
+            part.append(f"{label} ?", style=palette.muted)
+        else:
+            part.append(data.window_chip_label(window, label, now), style=palette.muted)
+            percent(part, pct)
+        return noted(label, part)
+
+    parts: list[Text] = []
+    for key, label in (("five_hour", FIVE_HOUR_LABEL), ("seven_day", "7d")):
+        window = last_good.get(key)
+        if not window:
+            continue
+        part = chip(label, window)
+        if key == "seven_day" and figure(window) is not None:
+            result = pace.compute_pace(window, fetched_at=usage.fetched_at)
+            if result and result.ahead:
+                part.append(" (ahead)", style=palette.sev_warn)
+        parts.append(part)
+    scoped = last_good.get("scoped") or []
+    for window in scoped:
+        name, pct = window["name"], figure(window)
+        if pct is not None and pct >= 100:
+            label = data.window_chip_label(window, name, now).removesuffix(":")
+            parts.append(noted(name, Text(f"{label} (!)", style=palette.sev_crit)))
+        elif name == binding:
+            parts.append(chip(name, window))
+    if isinstance(last_good.get("rejected"), dict):  # a refused setup-token probe
+        parts.append(noted("rejected", Text("rejected (!)", style=palette.sev_crit)))
+    # Spend is its own axis, never ranked (oauth.relevant_windows): a budget
+    # can be nearly spent behind windows that still read healthy.
+    for label, pct, suffix, _full in usage_rows(last_good, now):
+        if label == "$$":
+            part = Text("$$ ", style=palette.muted)
+            percent(part, pct)
+            part.append(f" · {suffix}", style=palette.muted)
+            parts.append(part)
+    parts = parts or [chip(window["name"], window) for window in scoped]
+    if not parts:
+        return Text("usage unknown", style=palette.muted)
+    return Text(" · ", style=palette.track).join(parts)
+
+
 def mini_account_text(
     acc: AccountSnapshot,
     now: float,
@@ -364,11 +431,10 @@ def mini_account_text(
 ) -> Text:
     """One minimized line for an inactive account.
 
-    ``2  work@acme.dev [personal]   5h 92% · 7d 63%`` — pcts only, severity
-    colored; a window at/over 100% brings its reset countdown along, and a
-    maxed per-model window shows as ``Fable (!)``. Sentinel states show
-    their label instead. ``login`` is the form of the ``· re-login in …``
-    note that ends the row while the login is due (see ``LOGIN_FORMS``).
+    ``2  work@acme.dev  [personal]   5h(⟳2h28m):92% · 7d(⟳3d):63%``: the
+    usage as ``usage_summary_text`` draws it, or the sentinel's label.
+    ``login`` is the form of the ``· re-login in …`` note that ends the row
+    while the login is due (see ``LOGIN_FORMS``).
     """
     text = Text(no_wrap=True, overflow="ellipsis")
     text.append(f"{acc.number:>2}  ", style=f"bold {palette.muted}")
@@ -392,80 +458,7 @@ def mini_account_text(
         text.append(data.sentinel_label(sentinel, acc.number), style=style)
         return _end_mini(text, acc, login, now, palette)
 
-    last_good = acc.usage.last_good
-    fetched_at = acc.usage.fetched_at
-    stale = acc.usage.age_s is not None and acc.usage.age_s > STALE_OK_S
-    parts = 0
-    for key, label in (("five_hour", "5h"), ("seven_day", "7d")):
-        window = last_good.get(key) if isinstance(last_good, dict) else None
-        if not window:
-            continue
-        if parts:
-            text.append(" · ", style=palette.track)
-        if not isinstance(
-            window.get("pct"), (int, float)
-        ) or oauth.window_reset_passed(window, now):
-            # No figure, or one for a window that has ended: unknown, not 0%.
-            text.append(f"{label} ", style=palette.muted)
-            text.append("?", style=palette.muted)
-            parts += 1
-            continue
-        pct = float(window["pct"])
-        color = palette.severity(pct)
-        # Same chip the auto view's Next-best rows draw, from the same
-        # helper: one account must not read two ways on two screens.
-        text.append(
-            data.window_chip_label(last_good, key, label, now), style=palette.muted
-        )
-        text.append(f"{pct:.0f}%", style=f"{color} dim" if stale else color)
-        if key == "seven_day":
-            result = pace.compute_pace(window, fetched_at=fetched_at)
-            if result and result.ahead:
-                text.append(" (ahead)", style=palette.sev_warn)
-        parts += 1
-    maxed = [
-        w["name"]
-        for w in (last_good.get("scoped") or [] if isinstance(last_good, dict) else [])
-        if float(w["pct"]) >= 100 and not oauth.window_reset_passed(w, now)
-    ]
-    if isinstance(last_good, dict) and isinstance(last_good.get("rejected"), dict):
-        maxed.append("rejected")  # a refused setup-token probe
-    for name in maxed:
-        if parts:
-            text.append(" · ", style=palette.track)
-        text.append(f"{name} (!)", style=palette.sev_crit)
-        parts += 1
-    # Spend is a separate axis from a rate-limit window (never enters the
-    # ranking, see oauth.relevant_windows) so it must show whether or not a
-    # 5h/7d window already rendered above, not only as a last-resort fallback
-    # when nothing else was shown; a budget can be 95% spent behind a window
-    # that still reads perfectly healthy. From `usage_rows`, not a third
-    # spelling of the same amounts.
-    rows = usage_rows(last_good, now, fetched_at)
-    spend = spend_row(rows)
-    if spend is not None:
-        if parts:
-            text.append(" · ", style=palette.track)
-        _label, pct, suffix, _full = spend
-        color = palette.severity(pct)
-        text.append("$$ ", style=palette.muted)
-        text.append(f"{pct:.0f}%", style=f"{color} dim" if stale else color)
-        text.append(f" · {suffix}", style=palette.muted)
-        parts += 1
-    if not parts:
-        # Nothing above rendered: an account whose only window is a
-        # per-model (scoped) limit below its cap (the maxed loop only counts
-        # ones at/over 100) still has something to show via the same helper,
-        # rather than reading as no data at all. `rows` has no spend row
-        # here, or `parts` would already be nonzero.
-        if not rows:
-            text.append("usage unknown", style=palette.muted)
-        for i, (label, pct, _suffix, _full) in enumerate(rows):
-            if i:
-                text.append(" · ", style=palette.track)
-            color = palette.severity(pct)
-            text.append(f"{label} ", style=palette.muted)
-            text.append(f"{pct:.0f}%", style=f"{color} dim" if stale else color)
+    text.append_text(usage_summary_text(acc.usage, now, palette))
     return _end_mini(text, acc, login, now, palette)
 
 

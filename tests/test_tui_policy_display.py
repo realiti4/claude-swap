@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import re
 import time
 
 import pytest
@@ -203,7 +204,9 @@ class TestNextBestRanksEachAccountOnItsOwnLine:
             assert plain.index("user3@example.com") < plain.index(
                 "user2@example.com"
             )
-            assert "50% (line 60%)" in self._row(plain, "user2@example.com")
+            assert re.search(
+                r"5h\S*:50% \(line 60%\)", self._row(plain, "user2@example.com")
+            )
             assert "(line" not in self._row(plain, "user3@example.com")
 
     async def test_a_session_adjust_moves_only_the_global_line(
@@ -224,4 +227,6 @@ class TestNextBestRanksEachAccountOnItsOwnLine:
             assert plain.index("user3@example.com") < plain.index(
                 "user2@example.com"
             )
-            assert "50% (line 60%)" in self._row(plain, "user2@example.com")
+            assert re.search(
+                r"5h\S*:50% \(line 60%\)", self._row(plain, "user2@example.com")
+            )

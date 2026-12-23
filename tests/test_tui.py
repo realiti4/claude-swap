@@ -478,6 +478,21 @@ class TestSnapshotSource:
         # The reused snapshot is as of now, not of the read.
         assert polled.taken_at == 1027.0 and first.taken_at != polled.taken_at
 
+    def test_an_invalidate_during_a_take_is_not_lost(self, tmp_path):
+        fake, source, _, _ = self._stamped(tmp_path)
+        real = fake.accounts_snapshot
+
+        def invalidated_meanwhile(fetch=None):
+            snap = real(fetch=fetch)
+            if len(fake.fetch_sets) == 1:
+                source.invalidate()
+            return snap
+
+        fake.accounts_snapshot = invalidated_meanwhile
+        source.take(store_only=True)
+        source.take(store_only=True)
+        assert fake.fetch_sets == [set(), set()]
+
     def test_plans_refresh_only_after_the_store_was_read(self, tmp_path):
         """refresh_plans re-reads every slot's credential, so a poll that reused
         the snapshot owes none: the reread floor would otherwise be moot."""
@@ -879,7 +894,7 @@ class TestMiniAccountText:
         acc = make_account(
             1, entry=UsageEntry(last_good=last_good, fetched_at=now, age_s=0.0)
         )
-        chip = data.window_chip_label(last_good, "five_hour", "5h", now)
+        chip = data.window_chip_label(last_good["five_hour"], "5h", now)
         assert chip == "5h(⟳2h28m):"
         assert f"{chip}100%" in mini_account_text(acc, now).plain
 
@@ -893,43 +908,6 @@ class TestMiniAccountText:
             1, entry=UsageEntry(last_good=last_good, fetched_at=now, age_s=0.0)
         )
         assert "5h(⟳1h):42%" in mini_account_text(acc, now).plain
-
-    def test_a_spend_only_account_shows_spend_not_usage_unknown(self):
-        """An extra-usage account has no 5h or 7d window, only `spend`. An old
-        reading dims its pct like every other one."""
-        from claude_swap.tui.widgets import mini_account_text
-
-        now = time.time()
-        entry = make_entry(
-            pct5=None, pct7=None, age_s=STALE_OK_S + 100,
-            spend={"used": 10.29, "limit": 20.0, "pct": 51.45, "currency": "USD"},
-        )
-        text = mini_account_text(make_account(1, entry=entry), now)
-        out = text.plain
-        assert "usage unknown" not in out, out
-        assert "51%" in out and "$10.29" in out and "$20.00" in out, out
-        pct_span = next(s for s in text.spans if out[s.start : s.end] == "51%")
-        assert "dim" in str(pct_span.style), pct_span.style
-
-    def test_scoped_only_account_below_the_cap_is_shown_not_usage_unknown(self):
-        from claude_swap.tui.widgets import mini_account_text
-
-        now = time.time()
-        entry = make_entry(pct5=None, pct7=None, scoped=[("Fable", 99.0)])
-        out = mini_account_text(make_account(1, entry=entry), now).plain
-        assert "usage unknown" not in out, out
-        assert "Fable" in out and "99%" in out, out
-
-    def test_spend_shows_alongside_a_healthy_window_not_hidden_behind_it(self):
-        from claude_swap.tui.widgets import mini_account_text
-
-        now = time.time()
-        entry = make_entry(
-            pct5=10.0, pct7=None,
-            spend={"used": 19.0, "limit": 20.0, "pct": 95.0, "currency": "USD"},
-        )
-        out = mini_account_text(make_account(1, entry=entry), now).plain
-        assert "10% \u00b7 $$ 95%" in out, out
 
 
 class TestOrgTagSetting:
@@ -991,6 +969,52 @@ class TestRunAction:
 
 @pytest.mark.asyncio
 class TestDashboard:
+    async def test_mini_rows_show_spend_and_per_model_windows(self, tmp_path):
+        """An account with no 5h or 7d window reads by what it does have: its
+        spend, or its per-model window, also once that window's reset has
+        passed. An old reading dims its figure."""
+        spend = {"used": 19.0, "limit": 20.0, "pct": 95.0}
+        ended = make_entry(None, None, scoped=[("Fable", 40.0)])
+        ended.last_good["scoped"][0]["resets_at"] = _iso_in(-3600)
+        fake = FakeSwitcher(
+            [
+                make_account(1, active=True),
+                make_account(2, entry=make_entry(
+                    None, None, spend=spend, age_s=STALE_OK_S + 100
+                )),
+                make_account(
+                    3, entry=make_entry(None, None, scoped=[("Fable", 99.0)])
+                ),
+                make_account(4, entry=ended),
+                make_account(
+                    5, entry=make_entry(10.0, None, scoped=[("Fable", 100.0)])
+                ),
+            ],
+            tmp_path,
+        )
+        app = make_app(fake)
+        async with app.run_test(size=(120, 40)) as pilot:
+            await settle(pilot)
+            from claude_swap.tui.widgets import AccountsPanel
+
+            panel = app.screen.query_one(AccountsPanel).render()
+            rows = {
+                n: next(
+                    ln for ln in panel.plain.splitlines() if f"user{n}@" in ln
+                )
+                for n in (2, 3, 4, 5)
+            }
+            assert rows[2].endswith("$$ 95% · $19.00 / $20.00"), rows[2]
+            assert re.search(r"Fable\(⟳\S+\):99%$", rows[3]), rows[3]
+            assert rows[4].endswith("Fable ?"), rows[4]
+            assert re.search(
+                r"5h\(⟳\S+\):10% · Fable\(⟳\S+\) \(!\)$", rows[5]
+            ), rows[5]
+            pct = next(
+                s for s in panel.spans if panel.plain[s.start : s.end] == "95%"
+            )
+            assert "dim" in str(pct.style), pct.style
+
     async def test_panel_shows_active_full_and_others_mini(self, tmp_path):
         fake = FakeSwitcher(
             [
@@ -2055,6 +2079,49 @@ class TestAutoScreen:
                 "user2@example.com"
             )
 
+
+    async def test_next_best_draws_an_account_as_the_dashboard_does(
+        self, tmp_path, fake_engine
+    ):
+        """A passed 5h reset, a spent budget beside healthy windows, and a
+        per-model window with no model configured read the same on both."""
+        ended = make_entry(
+            85.0, 10.0, spend={"used": 19.0, "limit": 20.0, "pct": 95.0}
+        )
+        ended.last_good["five_hour"]["resets_at"] = _iso_in(-60)
+        fake = FakeSwitcher(
+            [
+                make_account(1, active=True),
+                make_account(2, entry=ended),
+                make_account(
+                    3, entry=make_entry(None, None, scoped=[("Fable", 99.0)])
+                ),
+            ],
+            tmp_path,
+        )
+        app = make_app(fake)
+        async with app.run_test(size=(160, 40)) as pilot:
+            await settle(pilot)
+            from textual.widgets import Static
+
+            from claude_swap.tui.widgets import AccountsPanel
+
+            def usage(text: str, n: int, after: str) -> str:
+                line = next(
+                    ln for ln in text.splitlines() if f"user{n}@" in ln
+                )
+                return line.split(after, 1)[1]
+
+            panel = app.screen.query_one(AccountsPanel).render().plain
+            await self._open(pilot)
+            best = app.screen.query_one("#candidates", Static).render().plain
+            for n, chips in (
+                (2, r"5h \? · 7d\(⟳\S+\):10% · \$\$ 95% · \$19\.00 / \$20\.00"),
+                (3, r"Fable\(⟳\S+\):99%"),
+            ):
+                shown = usage(best, n, "example.com  ")
+                assert re.fullmatch(chips, shown), shown
+                assert usage(panel, n, "example.com   ") == shown
 
     async def test_candidates_show_resets_spend_and_a_scoped_binding_window(
         self, tmp_path, fake_engine

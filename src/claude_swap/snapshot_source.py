@@ -30,7 +30,7 @@ from claude_swap.usage_store import UsageEntry
 
 _logger = logging.getLogger("claude-swap")
 
-# ponytail: the floor between two store reads of a store-only poll while no
+# The floor between two store reads of a store-only poll while no
 # tracked stamp has moved. Every read of a macOS store costs `security` execs that
 # endpoint software scans; raise this to cut them, lower it to notice a change the
 # stamps do not track (the live identity in ~/.claude.json, a badge that flips
@@ -69,6 +69,7 @@ class SnapshotSource:
         self._last: AccountsSnapshot | None = None
         self._read_stamp: tuple | None = None  # what the last read started under
         self._read_at = 0.0
+        self._invalidations = 0  # a take it moved under stores no stamp
         self._plans_owed = True  # set by a store read, cleared by a plan refresh
         self._lock = threading.Lock()
         self._plans_lock = threading.Lock()
@@ -77,6 +78,7 @@ class SnapshotSource:
         """The next ``take`` reads the store, whatever the stamps say."""
         with self._lock:
             self._read_stamp = None
+            self._invalidations += 1
 
     def _stamp(self) -> tuple | None:
         kc = macos_keychain.keychain_stamp()
@@ -102,10 +104,13 @@ class SnapshotSource:
                     replace(acc, usage=_with_current_age(acc.usage, now))
                     for acc in self._last.accounts
                 ))
+            invalidations = self._invalidations
         fetch: set[str] | None = set() if store_only else None
         snap = self.switcher.accounts_snapshot(fetch=fetch)
         with self._lock:
             snap = self._reconcile(snap)
+            if invalidations != self._invalidations:
+                stamp = None
             self._last, self._read_stamp, self._read_at = snap, stamp, now
             self._plans_owed = True
             return snap
