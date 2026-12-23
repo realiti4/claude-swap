@@ -21,7 +21,7 @@ API-key accounts cannot be run in session mode. Make one your default login with
 
 ## Profiles
 
-A profile lives in `sessions/<slot>-<email>/` under the [backup directory](../README.md#data-locations). The first `cswap run` of an account creates it from the account's stored login, refreshing the token once so the session starts with a fresh one. Later launches reuse the profile after a local check that it is still signed in to the right account.
+A profile lives in `sessions/<slot>-<email>/` under the [backup directory](../README.md#data-locations). The first `cswap run` of an account creates it from the account's stored login, refreshing the token once so the session starts with a fresh one. When the token endpoint refuses that login (`invalid_grant`), the run starts nothing, leaves the profile as it is and says to sign in again with `cswap login N`. Later launches reuse the profile after a local check that it is still signed in to the right account.
 
 On macOS, Claude Code keeps each profile's login in a Keychain item of its own, separate from the default login's.
 
