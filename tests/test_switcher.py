@@ -44,12 +44,16 @@ from claude_swap.models import Platform, normalize_alias
 from claude_swap.paths import get_backup_root, get_credentials_path
 from claude_swap.session import mark_session_stale
 from claude_swap.settings import AutoSwitchSettings, save_settings, set_setting, settings_path
-from claude_swap.credentials import ActiveCredentials
+from claude_swap.credentials import (
+    CLAUDE_CODE_MANAGED_KEYCHAIN_SERVICE,
+    ActiveCredentials,
+)
 from claude_swap.switcher import (
     CLAUDE_CODE_KEYCHAIN_SERVICE,
     LOGIN_RESTORE_SETTLE_FLOOR_S,
     ClaudeAccountSwitcher,
     LoginRestoreOutcome,
+    LoginWrites,
     SECURITY_SERVICE,
     SETUP_TOKEN_SCOPES,
     _format_usage_lines,
@@ -599,6 +603,384 @@ class TestActiveSlotFromLogin:
             assert s.current_account_number() == "1"
         live_read.assert_not_called()
 
+    # -- saving the login while the config names another slot --------------
+
+    def _collect_as(
+        self, s: ClaudeAccountSwitcher, account: str, fetch: set[str] | None = None
+    ):
+        """One collect pass with the profile lookup naming account ``account``
+        (a slot's number, or one no slot has). Returns the entries and the
+        lookup."""
+        with patch(
+            "claude_swap.oauth.fetch_oauth_profile",
+            return_value={
+                "uuid": f"uuid-{account}",
+                "email": f"account{account}@example.com",
+                "organizationUuid": "",
+            },
+        ) as lookup, patch(
+            "claude_swap.oauth.try_fetch_usage_for_account",
+            return_value=oauth.UsageOutcome({"five_hour": {"pct": 1}}),
+        ):
+            entries = s._collect_usage_entries(
+                s._build_accounts_info(), fetch=fetch
+            )
+        return entries, lookup
+
+    @pytest.mark.parametrize(
+        "ids", [True, False], ids=["sign-in-with-ids", "renewal-without-ids"]
+    )
+    def test_a_login_the_config_mislabels_is_saved_to_its_slot(
+        self, temp_home, sample_sequence_data, ids
+    ):
+        stored = self._login(
+            "rt-stored-2", stamp=self._LINE_2, expires_at=9_999_999_990_000
+        )
+        live = (
+            self._login("rt-new", "uuid-2") if ids
+            else self._login("rt-renewed", stamp=self._LINE_2)
+        )
+        s = self._switcher(sample_sequence_data, live, backups={"2": stored})
+        first = self._backup(s, "1")
+
+        self._collect_as(s, "2", fetch=set())
+
+        assert self._backup(s, "2") == live
+        assert self._backup(s, "1") == first
+
+    def test_a_quarantined_slot_heals_while_the_config_names_another(
+        self, temp_home, sample_sequence_data
+    ):
+        stored = self._login("rt-stored-2")
+        live = self._login("rt-new", "uuid-2", expires_at=9_999_999_999_500)
+        s = self._switcher(sample_sequence_data, live, backups={"2": stored})
+        identity = {"2": (self._EMAILS["2"], "")}
+        now = s._usage_store.clock()
+        # Struck an hour ago, so the strike's own backoff is over.
+        s._usage_store.clock = lambda: now - 3600.0
+        s._usage_store.record(
+            {"2": FetchRecord(
+                error="invalid_grant",
+                struck_fp=oauth.credential_fingerprint(stored),
+            )},
+            identity,
+        )
+        s._usage_store.clock = lambda: now
+
+        entries, _ = self._collect_as(s, "2")
+
+        assert self._backup(s, "2") == live
+        assert s._usage_store.entries(identity)["2"].auth_dead_strikes == 0
+        assert entries["2"].sentinel is None
+
+    # -- a login no slot owns, while the config names a slot ---------------
+
+    def test_a_sign_in_no_slot_owns_gets_a_slot(
+        self, temp_home, sample_sequence_data
+    ):
+        live = self._login("rt-new", "uuid-9")
+        s = self._switcher(sample_sequence_data, live)
+        labelled = self._backup(s, "1")
+
+        _, lookup = self._collect_as(s, "9", fetch=set())
+
+        data = s._get_sequence_data()
+        assert data["accounts"]["3"]["email"] == "account9@example.com"
+        assert s._read_account_credentials("3", "account9@example.com") == live
+        assert data["activeAccountNumber"] == 1
+        assert self._backup(s, "1") == labelled
+        assert s.current_account_number() == "3"
+        assert lookup.call_count == 1
+        _, again = self._collect_as(s, "9", fetch=set())
+        again.assert_not_called()
+
+    def test_leftover_ids_beside_a_slots_login_register_nothing(
+        self, temp_home, sample_sequence_data
+    ):
+        """The ids are of an account no slot has and the profile says the
+        tokens are slot 2's: the profile decides, so slot 2 takes the login
+        without them."""
+        live = self._login("rt-new", "uuid-9", stamp=self._LINE_2 + 10 * 86_400_000)
+        s = self._switcher(
+            sample_sequence_data, live,
+            backups={"2": self._login("rt-stored-2", stamp=self._LINE_2)},
+        )
+
+        self._collect_as(s, "2", fetch=set())
+
+        assert set(s._get_sequence_data()["accounts"]) == {"1", "2"}
+        assert self._backup(s, "2") == self._login(
+            "rt-new", stamp=self._LINE_2 + 10 * 86_400_000
+        )
+
+    def test_a_removed_account_signed_in_with_ids_gets_no_slot(
+        self, temp_home, sample_sequence_data
+    ):
+        sample_sequence_data["removedAccounts"] = [
+            {"uuid": "uuid-9", "organizationUuid": ""}
+        ]
+        s = self._switcher(sample_sequence_data, self._login("rt-new", "uuid-9"))
+
+        _, lookup = self._collect_as(s, "9", fetch=set())
+
+        assert lookup.call_count == 1
+        assert set(s._get_sequence_data()["accounts"]) == {"1", "2"}
+
+    def test_a_profile_naming_the_labelled_slot_against_the_ids_writes_nothing(
+        self, temp_home, sample_sequence_data
+    ):
+        s = self._switcher(sample_sequence_data, self._login("rt-new", "uuid-9"))
+        labelled = self._backup(s, "1")
+
+        _, lookup = self._collect_as(s, "1", fetch=set())
+
+        assert lookup.call_count == 1
+        assert self._backup(s, "1") == labelled
+        assert set(s._get_sequence_data()["accounts"]) == {"1", "2"}
+
+    @pytest.mark.parametrize("why", ["two-records", "no-answer"])
+    def test_a_login_that_stays_unplaced_costs_one_profile_request(
+        self, temp_home, sample_sequence_data, why
+    ):
+        """Two records of one account, which neither the login nor the profile
+        tells apart, and a profile request that gets no answer."""
+        slots = ("1", "2", "3") if why == "two-records" else ("1", "2")
+        s = self._switcher(
+            sample_sequence_data, self._login("rt-new", "uuid-9"), slots=slots
+        )
+        if why == "two-records":
+            data = s._get_sequence_data()
+            for num in ("2", "3"):
+                data["accounts"][num].update(
+                    uuid="uuid-9", organizationUuid=f"org-{num}"
+                )
+            s._write_json(s.sequence_file, data)
+
+        with patch(
+            "claude_swap.oauth.fetch_oauth_profile",
+            return_value=None if why == "no-answer" else {
+                "uuid": "uuid-9", "email": "account9@example.com",
+                "organizationUuid": "",
+            },
+        ) as lookup:
+            for _ in range(3):
+                s._collect_usage_entries(s._build_accounts_info(), fetch=set())
+
+        assert lookup.call_count == 1
+        assert set(s._get_sequence_data()["accounts"]) == set(slots)
+
+    @pytest.mark.parametrize(
+        "value, unavailable, degraded",
+        [("", True, True), ("older", False, True), ("", False, False)],
+        ids=["locked", "older-file", "empty"],
+    )
+    def test_a_live_read_that_fails_leaves_the_new_slot_for_the_next_pass(
+        self, temp_home, sample_sequence_data, value, unavailable, degraded
+    ):
+        s = self._switcher(sample_sequence_data, self._login("rt-new", "uuid-9"))
+        failed = ActiveCredentials(
+            value and self._login(value), unavailable, degraded
+        )
+        register = s._register_login_as_new_slot
+
+        def _with_a_failed_read(*args):
+            with patch.object(
+                s, "_read_active_credentials", return_value=failed
+            ):
+                return register(*args)
+
+        with patch.object(
+            s, "_register_login_as_new_slot", side_effect=_with_a_failed_read
+        ):
+            self._collect_as(s, "9", fetch=set())
+        assert set(s._get_sequence_data()["accounts"]) == {"1", "2"}
+
+        _, again = self._collect_as(s, "9", fetch=set())
+
+        assert "3" in s._get_sequence_data()["accounts"]
+        again.assert_not_called()
+
+    # -- an account the user removed ---------------------------------------
+
+    def test_a_removed_account_is_not_registered_again(
+        self, temp_home, sample_sequence_data
+    ):
+        """Claude Code stays signed in to the removed account while the config
+        names slot 1. ``cswap add`` still takes it back."""
+        live = self._login("rt-stored-2")
+        s = self._switcher(sample_sequence_data, live, backups={"2": live})
+        s.remove_account("2", assume_yes=True)
+        labelled = self._backup(s, "1")
+
+        looked_up = 0
+        for _ in range(3):
+            _, lookup = self._collect_as(s, "2", fetch=set())
+            looked_up += lookup.call_count
+
+        assert set(s._get_sequence_data()["accounts"]) == {"1"}
+        assert self._backup(s, "1") == labelled
+        assert looked_up == 1
+
+        self._add_live(s, "2")
+        data = s._get_sequence_data()
+        assert data["accounts"]["2"]["email"] == self._EMAILS["2"]
+        assert self._backup(s, "2") == live
+        s.remove_account("2", assume_yes=True)
+        assert s._get_sequence_data()["removedAccounts"] == [
+            {"uuid": "uuid-2", "organizationUuid": ""}
+        ]
+
+    def test_a_removed_account_stays_removed_beside_its_sibling(
+        self, temp_home, sample_sequence_data
+    ):
+        """Slot 2 records no organization, its login is of one, and slot 3 is
+        the same person's account in another: the record of the removal
+        outlives the write that makes it, until the account is added again."""
+        live = self._login("rt-stored-2")
+        s = self._switcher(
+            sample_sequence_data, live, backups={"2": live},
+            slots=("1", "2", "3"),
+        )
+        data = s._get_sequence_data()
+        data["accounts"]["3"].update(uuid="uuid-2", organizationUuid="org-x")
+        s._write_json(s.sequence_file, data)
+
+        s.remove_account("2", assume_yes=True)
+        with patch(
+            "claude_swap.oauth.fetch_oauth_profile",
+            return_value={
+                "uuid": "uuid-2", "email": self._EMAILS["2"],
+                "organizationUuid": "org-y",
+            },
+        ) as lookup:
+            s._collect_usage_entries(s._build_accounts_info(), fetch=set())
+
+        assert lookup.call_count == 1
+        assert set(s._get_sequence_data()["accounts"]) == {"1", "3"}
+
+        self._add_live(s, "2")
+        assert s._get_sequence_data()["removedAccounts"] == []
+
+    def test_a_token_slot_drops_the_removal_record_with_its_uuid(
+        self, temp_home, sample_sequence_data
+    ):
+        """``add-token`` records no uuid, so the record goes when the slot
+        learns it."""
+        live = self._login("rt-stored-2")
+        s = self._switcher(sample_sequence_data, live, backups={"2": live})
+        s.remove_account("2", assume_yes=True)
+        s.add_account_from_token(
+            "sk-ant-oat01-fake", email=self._EMAILS["2"], slot=2
+        )
+
+        s.backfill_account_uuid("2", "uuid-2")
+
+        assert s._get_sequence_data()["removedAccounts"] == []
+
+    def _sign_in_config(self, s, num: str) -> None:
+        s._write_json(s._get_claude_config_path(), self._config(num))
+
+    def _add_live(self, s, num: str, **kwargs) -> None:
+        """``cswap add`` of account ``num``, signed in to in Claude Code."""
+        self._sign_in_config(s, num)
+        with patch(
+            "claude_swap.oauth.fetch_oauth_profile",
+            return_value={
+                "uuid": f"uuid-{num}", "email": self._EMAILS[num],
+                "organizationUuid": "",
+            },
+        ):
+            s.add_account(**kwargs)
+
+    @pytest.mark.parametrize("slot", [None, 3], ids=["next-slot", "slot"])
+    def test_an_account_added_again_is_no_longer_a_removed_one(
+        self, temp_home, sample_sequence_data, slot
+    ):
+        live = self._login("rt-stored-2")
+        s = self._switcher(sample_sequence_data, live, backups={"2": live})
+        s.remove_account("2", assume_yes=True)
+        self._add_live(s, "2", slot=slot)
+        added = s.current_account_number()
+        self._write_live(s, self._login("rt-3"))
+        self._add_live(s, "3", slot=int(added), assume_yes=True)
+
+        self._write_live(s, self._login("rt-again"))
+        self._sign_in_config(s, "1")
+        self._collect_as(s, "2", fetch=set())
+
+        accounts = s._get_sequence_data()["accounts"]
+        assert self._EMAILS["2"] in [a["email"] for a in accounts.values()]
+
+    @pytest.mark.parametrize(
+        "removed_org, listed_org, kept",
+        [("", "o-9", False), ("o-9", "", False), ("o-8", "o-9", True)],
+        ids=[
+            "removed-without-organization", "added-without-organization",
+            "another-organization",
+        ],
+    )
+    def test_a_removal_record_is_dropped_by_the_rule_it_is_read_by(
+        self, temp_home, sample_sequence_data, removed_org, listed_org, kept
+    ):
+        record = {"uuid": "uuid-2", "organizationUuid": removed_org}
+        sample_sequence_data["accounts"]["2"]["organizationUuid"] = listed_org
+        sample_sequence_data["removedAccounts"] = [record]
+        s = self._switcher(sample_sequence_data, self._login("rt-new"))
+
+        s._write_json(s.sequence_file, s._get_sequence_data())
+
+        assert s._get_sequence_data()["removedAccounts"] == (
+            [record] if kept else []
+        )
+
+    @pytest.mark.parametrize("step", ["register", "remove"])
+    def test_a_null_list_of_removed_accounts_reads_as_empty(
+        self, temp_home, sample_sequence_data, step
+    ):
+        sample_sequence_data["removedAccounts"] = None
+        live = self._login("rt-new")
+        s = self._switcher(sample_sequence_data, live)
+
+        if step == "register":
+            self._collect_as(s, "9", fetch=set())
+            assert "3" in s._get_sequence_data()["accounts"]
+        else:
+            s.remove_account("2", assume_yes=True)
+            data = s._get_sequence_data()
+            assert set(data["accounts"]) == {"1"}
+            assert data["removedAccounts"] == [
+                {"uuid": "uuid-2", "organizationUuid": ""}
+            ]
+
+    @pytest.mark.parametrize(
+        "removed_org, login_org, registered",
+        [
+            ("o-9", "o-9", False),
+            ("o-9", None, False),
+            ("", "o-9", False),
+            ("o-9", "o-8", True),
+        ],
+        ids=[
+            "same-organization", "profile-without-organization",
+            "record-without-organization", "another-organization",
+        ],
+    )
+    def test_a_removed_accounts_record_refuses_on_a_blank_organization(
+        self, temp_home, sample_sequence_data, removed_org, login_org, registered
+    ):
+        sample_sequence_data["removedAccounts"] = [
+            {"uuid": "uuid-9", "organizationUuid": removed_org}
+        ]
+        live = self._login("rt-new")
+        s = self._switcher(sample_sequence_data, live)
+
+        s._adopt_login_into_owner("1", live, {
+            "uuid": "uuid-9", "email": "account9@example.com",
+            "organizationUuid": login_org,
+        })
+
+        assert ("3" in s._get_sequence_data()["accounts"]) is registered
+
     # -- what the answer costs ---------------------------------------------
 
     def test_login_with_ids_costs_one_live_read_and_no_backup_read(
@@ -679,8 +1061,7 @@ class TestActiveSlotFromLogin:
     ):
         """Slot 2 gets the reading taken with the live login and slot 1 the
         one taken with its own backup. Slot 2's backup is newer than the live
-        login here and stays, even though the lookup says the login is slot
-        2's: nothing is written while the config names another account."""
+        login here and stays, though the login is slot 2's."""
         stored = {
             "1": self._login("rt-1"),
             "2": self._login("rt-2-newer", expires_at=9_999_999_999_999),
@@ -999,12 +1380,12 @@ class TestActiveSlotFromLogin:
     def test_a_demoted_engines_raw_restamped_creds_do_not_hide_a_server_401_refresh(
         self, temp_home, sample_sequence_data,
     ):
-        """A demoted engine's collector never strips, so `creds` is Claude
+        """A demoted TUI view renews but never strips, so `creds` is Claude
         Code's raw re-stamp while another process listed the login: both
         sides of the comparison are read through the strip."""
         bare = self._login("rt-1")
         s = self._switcher(sample_sequence_data, bare, backups={"1": bare})
-        s._suppress_login_restore_write = True
+        s._login_writes = LoginWrites.RENEWALS
         stamped = self._stamped_and_listed(s, bare)
         with patch(
             "claude_swap.oauth.try_fetch_usage_for_account",
@@ -1657,9 +2038,10 @@ class TestAdoptSyncsCredentialsFile:
     def test_a_login_no_longer_live_does_not_reach_the_file(self, adopt):
         s, new, resolved = adopt
         before = get_credentials_path().read_text()
+        # Another sign-in: a renewal of this one would leave ``new`` spent.
         macos_keychain.set_password(
             CLAUDE_CODE_KEYCHAIN_SERVICE, macos_keychain.keychain_account_name(),
-            new.replace("rt-new", "rt-landed"),
+            new.replace("rt-new", "rt-landed").replace("2000000000", "3000000000"),
         )
         assert s._adopt_login_into_owner("1", new, resolved)
         assert get_credentials_path().read_text() == before
@@ -5477,6 +5859,10 @@ class TestActiveAccountRefresh:
                  switcher, "_read_account_credentials",
                  return_value=self._EXPIRED,
              ), \
+             patch.object(
+                 switcher, "_read_account_credentials_ex",
+                 return_value=(self._EXPIRED, False),
+             ), \
              patch.object(switcher, "_write_account_credentials") as write_backup, \
              patch("claude_swap.oauth.fetch_oauth_profile", **kwargs) as mock_probe, \
              patch("claude_swap.oauth.try_fetch_usage_for_account",
@@ -5627,6 +6013,9 @@ class TestActiveAccountRefresh:
         ), patch.object(
             switcher, "_read_account_credentials", return_value=self._EXPIRED
         ), patch.object(
+            switcher, "_read_account_credentials_ex",
+            return_value=(self._EXPIRED, False),
+        ), patch.object(
             switcher, "_write_account_credentials"
         ) as write_backup, patch(
             "claude_swap.oauth.fetch_oauth_profile",
@@ -5720,11 +6109,12 @@ class TestActiveAccountRefresh:
     @pytest.mark.parametrize("unreadable", [False, True], ids=["absent", "unreadable"])
     def test_a_login_seeding_an_empty_backup_clears_the_row(
         self, temp_home: Path, mock_claude_config: Path,
-        sample_sequence_data: dict, unreadable: bool,
+        sample_sequence_data: dict, caplog, unreadable: bool,
     ):
         """With no stored backup there is no rotation to protect, so the seed
         is a login and clears what described the credential it replaces. A
-        backup that merely could not be read is not an absent one."""
+        backup that merely could not be read is not an absent one: it may
+        hold a newer login, so nothing is written over it."""
         switcher = self._switcher(sample_sequence_data)
         state = self._no_plan_row_behind_a_429(switcher)
         before = state()
@@ -5732,12 +6122,19 @@ class TestActiveAccountRefresh:
 
         with patch.object(
             switcher, "_read_account_credentials_ex", return_value=("", unreadable)
-        ):
+        ), patch.object(
+            switcher, "_write_account_credentials",
+            wraps=switcher._write_account_credentials,
+        ) as write, caplog.at_level(logging.INFO, logger="claude-swap"):
             self._resync(switcher, self._login_blob("rt-new", 1_010_000))
 
-        stored = switcher._read_account_credentials("1", "test@example.com")
-        assert json.loads(stored)["claudeAiOauth"]["refreshToken"] == "rt-new"
-        assert state() == (before if unreadable else (None, None, None))
+        if unreadable:
+            write.assert_not_called()
+            assert "outcome=refused: backup unreadable" in caplog.text
+            assert state() == before
+        else:
+            write.assert_called_once()
+            assert state() == (None, None, None)
 
     @pytest.mark.parametrize(
         "backup_at,live_at", [(None, 1_010_000), (1_000_000, None)],
@@ -5974,7 +6371,8 @@ class TestActiveAccountRefresh:
         write_backup.assert_not_called()
 
     def test_resync_refuses_when_backup_already_holds_a_newer_generation(
-        self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict
+        self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict,
+        caplog,
     ):
         """The interleaving: the consume gate releases the lock during
         its POST and persists the successor to the backup ALONE. A switch
@@ -6011,15 +6409,21 @@ class TestActiveAccountRefresh:
         ), patch.object(
             switcher, "_read_account_credentials", return_value=successor
         ), patch.object(
+            switcher, "_read_account_credentials_ex",
+            return_value=(successor, False),
+        ), patch.object(
             switcher, "_write_account_credentials"
         ) as write_backup, patch(
             "claude_swap.oauth.fetch_oauth_profile",
             return_value=self._PROFILE_SELF,
-        ), patch.object(switcher, "_run_usage_fetches") as run_fetches:
+        ), patch.object(
+            switcher, "_run_usage_fetches"
+        ) as run_fetches, caplog.at_level(logging.INFO, logger="claude-swap"):
             switcher._collect_usage_entries(info)
 
         run_fetches.assert_not_called()  # premise: the backoff blocked it
         write_backup.assert_not_called()
+        assert "outcome=refused: backup already newer" in caplog.text
 
     def test_accounts_snapshot_reconcile_carries_by_fingerprint_not_local_expiry(
         self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict
@@ -6831,6 +7235,17 @@ class TestActiveAccountRefresh:
         and deferred (which would cost a pass for nothing and, worse, is a
         NO-OP on a slot the both-fail arm never reaches)."""
         switcher = self._switcher(sample_sequence_data)
+        real_identity = switcher.account_identity
+        posted: list[bool] = []
+
+        def torn_after_the_post(account_num):
+            if posted:
+                raise ConfigError("torn roster")
+            return real_identity(account_num)
+
+        def post(credentials, **kw):
+            posted.append(True)
+            return self._refresh_ok(credentials)
 
         with patch.object(switcher, "_read_credentials", return_value=self._EXPIRED), \
              patch.object(
@@ -6838,12 +7253,12 @@ class TestActiveAccountRefresh:
              ), \
              patch.object(
                  switcher, "account_identity",
-                 side_effect=ConfigError("torn roster"),
+                 side_effect=torn_after_the_post,
              ), \
              patch.object(switcher, "_write_credentials") as write_live, \
              patch.object(switcher, "_write_account_credentials") as write_backup, \
              patch("claude_swap.oauth.try_refresh_oauth_credentials",
-                   side_effect=self._refresh_ok), \
+                   side_effect=post), \
              patch("claude_swap.oauth.try_fetch_usage_for_account",
                    return_value=oauth.UsageOutcome({"five_hour": {"pct": 3}})):
             result = switcher._fetch_active_usage("1", "test@example.com", self._EXPIRED)
@@ -7206,7 +7621,7 @@ class TestActiveAccountRefresh:
         assert result.sentinel == USAGE_TOKEN_EXPIRED
         assert result.sent is True
         assert switcher.list_unclaimed_credentials() == {}  # the disk write failed too
-        assert switcher._unpersisted["1"] == (
+        assert switcher._unpersisted[("test@example.com", "")] == (
             oauth.credential_fingerprint(self._EXPIRED), self._REFRESHED
         )
 
@@ -7256,7 +7671,7 @@ class TestActiveAccountRefresh:
 
         assert result1.sentinel == USAGE_TOKEN_EXPIRED
         assert result1.sent is True
-        assert switcher._unpersisted["1"] == (
+        assert switcher._unpersisted[("test@example.com", "")] == (
             oauth.credential_fingerprint(live_newer), self._REFRESHED
         )
 
@@ -7278,7 +7693,7 @@ class TestActiveAccountRefresh:
         ) == self._REFRESHED
         write_live.assert_called_once_with(self._REFRESHED)
         assert result2.usage == {"five_hour": {"pct": 7}}
-        assert "1" not in switcher._unpersisted
+        assert switcher._unpersisted == {}
 
     def test_live_keyed_adopt_recovers_a_stash_entry_after_a_restart(
         self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict
@@ -7287,9 +7702,9 @@ class TestActiveAccountRefresh:
         the both-fail pass that stashed a live-sourced successor (see
         `test_live_sourced_stash_successor_is_adopted_without_a_repost`
         above) and the next pass leaves a FRESH switcher with no verdict for
-        live's lineage -- even though the on-disk stash entry itself
-        (`configSlot` == this slot, `consumedFp` == fp(live)) is a record of
-        this tool's own prior POST. That entry must license the adopt too,
+        live's lineage -- even though the on-disk stash entry itself (this
+        slot's account, `consumedFp` == fp(live)) is a record of this tool's
+        own prior POST. That entry must license the adopt too,
         or Claude Code POSTs the already-spent live grant on its next use."""
         live_newer = json.dumps({
             "claudeAiOauth": {
@@ -7304,6 +7719,7 @@ class TestActiveAccountRefresh:
             {
                 "reason": "active-refresh-unpersisted",
                 "configSlot": "1",
+                "email": "test@example.com", "organizationUuid": "",
                 "consumedFp": oauth.credential_fingerprint(live_newer),
                 "fingerprint": oauth.credential_fingerprint(self._REFRESHED),
             },
@@ -7330,7 +7746,7 @@ class TestActiveAccountRefresh:
     ):
         """Control for the restart-recovery adopt above: here a `_probe_
         verdicts` entry already says live's lineage belongs to ANOTHER
-        account (`False`). The on-disk stash entry's own `configSlot`/
+        account (`False`). The on-disk stash entry's account and
         `consumedFp` match is what licenses the restart case when NO
         verdict exists -- it must not override a verdict that already
         condemned the lineage. Fail-closed: nothing adopted, no POST,
@@ -7348,6 +7764,7 @@ class TestActiveAccountRefresh:
             {
                 "reason": "active-refresh-unpersisted",
                 "configSlot": "1",
+                "email": "test@example.com", "organizationUuid": "",
                 "consumedFp": oauth.credential_fingerprint(live_newer),
                 "fingerprint": oauth.credential_fingerprint(self._REFRESHED),
             },
@@ -7376,10 +7793,11 @@ class TestActiveAccountRefresh:
     def test_live_keyed_adopt_ignores_a_stash_entry_for_another_slot(
         self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict
     ):
-        """Control for the restart-recovery adopt above: a stash entry whose
-        `configSlot` names a DIFFERENT slot must not license anything, even
-        though its `consumedFp` matches live's fingerprint -- the
-        unattributed arm still defers to Claude Code, no POST either."""
+        """Control for the restart-recovery adopt above: an entry that names
+        no account goes by its `configSlot`. One set aside under a DIFFERENT
+        slot is not this slot's, although its `consumedFp` matches live's
+        fingerprint and a verdict says live is this slot's login, so live is
+        posted and the entry stays."""
         live_newer = json.dumps({
             "claudeAiOauth": {
                 "accessToken": "sk-newer", "refreshToken": "rt-newer",
@@ -7388,26 +7806,35 @@ class TestActiveAccountRefresh:
         })
         switcher = self._switcher(sample_sequence_data)
         switcher._write_account_credentials("1", "test@example.com", self._EXPIRED)
+        other = self._REFRESHED.replace("rt-new", "rt-other-slot")
         switcher._store._write_unclaimed_credential(
-            self._REFRESHED,
+            other,
             {
                 "reason": "active-refresh-unpersisted",
                 "configSlot": "2",  # another slot
                 "consumedFp": oauth.credential_fingerprint(live_newer),
-                "fingerprint": oauth.credential_fingerprint(self._REFRESHED),
+                "fingerprint": oauth.credential_fingerprint(other),
             },
         )
+        switcher._probe_verdicts[
+            switcher._lineage_key(
+                "1", "test@example.com",
+                oauth.credential_fingerprint(live_newer),
+            )
+        ] = True
 
         with patch.object(switcher, "_read_credentials", return_value=live_newer), \
-             patch("claude_swap.oauth.try_refresh_oauth_credentials") as mock_refresh:
-            result = switcher._fetch_active_usage("1", "test@example.com", live_newer)
+             patch.object(switcher, "_write_credentials"), \
+             patch("claude_swap.oauth.try_refresh_oauth_credentials",
+                   side_effect=self._refresh_ok) as mock_refresh, \
+             patch("claude_swap.oauth.try_fetch_usage_for_account",
+                   return_value=oauth.UsageOutcome({"five_hour": {"pct": 3}})):
+            switcher._fetch_active_usage("1", "test@example.com", live_newer)
 
-        mock_refresh.assert_not_called()
-        assert result.sentinel == USAGE_TOKEN_EXPIRED
-        assert result.sent is False
+        mock_refresh.assert_called_once()
         assert switcher._read_account_credentials(
             "1", "test@example.com"
-        ) == self._EXPIRED  # untouched
+        ) == self._REFRESHED
         assert len(switcher.list_unclaimed_credentials()) == 1  # survives
 
     def test_live_keyed_stash_unreadable_surfaces_stash_unreadable(
@@ -7432,6 +7859,7 @@ class TestActiveAccountRefresh:
             {
                 "reason": "active-refresh-unpersisted",
                 "configSlot": "1",
+                "email": "test@example.com", "organizationUuid": "",
                 "consumedFp": oauth.credential_fingerprint(live_newer),
                 "fingerprint": oauth.credential_fingerprint(self._REFRESHED),
             },
@@ -7470,7 +7898,7 @@ class TestActiveAccountRefresh:
         })
         switcher = self._switcher(sample_sequence_data)
         switcher._write_account_credentials("1", "test@example.com", self._EXPIRED)
-        switcher._unpersisted["1"] = (
+        switcher._unpersisted[("test@example.com", "")] = (
             oauth.credential_fingerprint(live_newer), self._REFRESHED
         )
 
@@ -7531,7 +7959,9 @@ class TestActiveAccountRefresh:
             side_effect=KeyboardInterrupt,
         ), caplog.at_level(logging.ERROR, logger="claude-swap"):
             with pytest.raises(KeyboardInterrupt):
-                switcher._stash_pending_refresh("1", self._REFRESHED, "fp-old")
+                switcher._stash_pending_refresh(
+                    "1", self._REFRESHED, "fp-old", ("test@example.com", ""),
+                )
 
         assert any(
             "could not be stashed before an interrupt" in r.getMessage()
@@ -7572,6 +8002,275 @@ class TestActiveAccountRefresh:
         assert any(
             "second interrupt" in r.getMessage() for r in caplog.records
         ), [r.getMessage() for r in caplog.records]
+
+    @pytest.mark.parametrize("ids", [True, False], ids=["with-ids", "without-ids"])
+    def test_a_later_sign_in_is_not_posted_again_once_it_has_a_successor(
+        self, temp_home: Path, mock_claude_config: Path,
+        sample_sequence_data: dict, ids,
+    ):
+        """The renewal of a later sign-in that no store took waits in the
+        stash, and a later process, which holds no verdict, writes it instead
+        of posting the spent grant or restoring the older sign-in."""
+        switcher = self._switcher(sample_sequence_data)
+        extra = {"accountUuid": "uuid-1"} if ids else {}
+        live = json.dumps({"claudeAiOauth": {
+            "accessToken": "sk-later", "refreshToken": "rt-later",
+            "expiresAt": 1000, "refreshTokenExpiresAt": 9_000_000_000, **extra,
+        }})
+        older = json.dumps({"claudeAiOauth": {
+            "accessToken": "sk-older", "refreshToken": "rt-older",
+            "expiresAt": 5000, "refreshTokenExpiresAt": 1_000_000_000,
+        }})
+        switcher._write_account_credentials("1", "test@example.com", older)
+        TestActiveSlotFromLogin._write_live(switcher, live)
+        switcher._probe_verdicts[switcher._lineage_key(
+            "1", "test@example.com", oauth.credential_fingerprint(live)
+        )] = True
+
+        with patch("claude_swap.oauth.try_refresh_oauth_credentials",
+                   side_effect=self._refresh_ok) as refresh, \
+             patch("claude_swap.oauth.try_fetch_usage_for_account",
+                   return_value=oauth.UsageOutcome({"five_hour": {"pct": 5}})):
+            with patch.object(switcher, "_write_credentials",
+                              side_effect=OSError("disk full")), \
+                 patch.object(switcher, "_write_account_credentials",
+                              side_effect=OSError("disk full")):
+                switcher._fetch_active_usage("1", "test@example.com", live)
+            assert len(switcher.list_unclaimed_credentials()) == 1
+            later = ClaudeAccountSwitcher()
+            with patch.object(later, "_write_credentials",
+                              wraps=later._write_credentials) as written:
+                later._fetch_active_usage("1", "test@example.com", live)
+
+        assert [c.args[0] for c in refresh.call_args_list] == [live]
+        assert [c.args[0] for c in written.call_args_list] == [self._REFRESHED]
+        assert later._read_account_credentials(
+            "1", "test@example.com") == self._REFRESHED
+        assert oauth.extract_access_token(later._read_credentials()) == "sk-new"
+        assert later.list_unclaimed_credentials() == {}
+
+    def test_a_login_proven_another_accounts_takes_no_set_aside_successor(
+        self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict
+    ):
+        """A False verdict asks the stash nothing: the backup is renewed and
+        the row set aside for that login stays."""
+        switcher = self._switcher(sample_sequence_data)
+        live = json.dumps({"claudeAiOauth": {
+            "accessToken": "sk-later", "refreshToken": "rt-later",
+            "expiresAt": 1000, "refreshTokenExpiresAt": 9_000_000_000,
+            "accountUuid": "uuid-1",
+        }})
+        older = json.dumps({"claudeAiOauth": {
+            "accessToken": "sk-older", "refreshToken": "rt-older",
+            "expiresAt": 5000, "refreshTokenExpiresAt": 1_000_000_000,
+        }})
+        successor = json.dumps({"claudeAiOauth": {
+            "accessToken": "sk-next", "refreshToken": "rt-next",
+            "expiresAt": 9999999999000,
+        }})
+        switcher._write_account_credentials("1", "test@example.com", older)
+        TestActiveSlotFromLogin._write_live(switcher, live)
+        switcher._store._write_unclaimed_credential(successor, {
+            "reason": "active-refresh-unpersisted", "configSlot": "1",
+            "consumedFp": oauth.credential_fingerprint(live),
+        })
+        switcher._probe_verdicts[switcher._lineage_key(
+            "1", "test@example.com", oauth.credential_fingerprint(live)
+        )] = False
+
+        with patch("claude_swap.oauth.try_refresh_oauth_credentials",
+                   side_effect=self._refresh_ok) as refresh, \
+             patch("claude_swap.oauth.try_fetch_usage_for_account",
+                   return_value=oauth.UsageOutcome({"five_hour": {"pct": 5}})):
+            switcher._fetch_active_usage("1", "test@example.com", live)
+
+        assert [c.args[0] for c in refresh.call_args_list] == [older]
+        assert len(switcher.list_unclaimed_credentials()) == 1
+
+    def test_a_later_sign_ins_successor_is_renewed_in_its_place(
+        self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict
+    ):
+        """A successor whose sign-in ends earlier than the login it replaced
+        does not give that spent login the post back."""
+        switcher = self._switcher(sample_sequence_data)
+        live = json.dumps({"claudeAiOauth": {
+            "accessToken": "sk-later", "refreshToken": "rt-later",
+            "expiresAt": 2000, "refreshTokenExpiresAt": 9_000_000_000,
+        }})
+        successor = json.dumps({"claudeAiOauth": {
+            "accessToken": "sk-next", "refreshToken": "rt-next",
+            "expiresAt": 3000, "refreshTokenExpiresAt": 8_000_000_000,
+        }})
+        switcher._write_account_credentials("1", "test@example.com", self._EXPIRED)
+        TestActiveSlotFromLogin._write_live(switcher, live)
+        switcher._store._write_unclaimed_credential(successor, {
+            "reason": "active-refresh-unpersisted", "configSlot": "1",
+            "consumedFp": oauth.credential_fingerprint(live),
+        })
+        switcher._probe_verdicts[switcher._lineage_key(
+            "1", "test@example.com", oauth.credential_fingerprint(live)
+        )] = True
+
+        with patch("claude_swap.oauth.try_refresh_oauth_credentials",
+                   side_effect=self._refresh_ok) as refresh, \
+             patch("claude_swap.oauth.try_fetch_usage_for_account",
+                   return_value=oauth.UsageOutcome({"five_hour": {"pct": 5}})):
+            switcher._fetch_active_usage("1", "test@example.com", live)
+
+        assert [c.args[0] for c in refresh.call_args_list] == [successor]
+
+    _LATER = json.dumps({"claudeAiOauth": {
+        "accessToken": "sk-later", "refreshToken": "rt-later",
+        "expiresAt": 1000, "refreshTokenExpiresAt": 9_000_000_000,
+    }})
+    _OTHERS = json.dumps({"claudeAiOauth": {
+        "accessToken": "sk-c", "refreshToken": "rt-c",
+        "expiresAt": 9999999999000, "refreshTokenExpiresAt": 1_000_000_000,
+    }})
+
+    def _set_aside_then_swapped(self, data, stashed, other):
+        """Account 1's sign-in is renewed, no store takes the successor, and
+        it is set aside, in the stash or else in memory. Then accounts 1 and 2
+        swap. A stashed row is read by a fresh process."""
+        data["accounts"]["2"].update(other)
+        switcher = self._switcher(data)
+        switcher._write_account_credentials("1", "test@example.com", json.dumps(
+            {"claudeAiOauth": {
+                "accessToken": "sk-older", "refreshToken": "rt-older",
+                "expiresAt": 5000, "refreshTokenExpiresAt": 1_000_000_000,
+            }}
+        ))
+        switcher._write_account_credentials("2", other["email"], self._OTHERS)
+        switcher._write_credentials(self._LATER)
+        switcher._probe_verdicts[switcher._lineage_key(
+            "1", "test@example.com",
+            oauth.credential_fingerprint(self._LATER),
+        )] = True
+        full = OSError("disk full")
+        with patch.object(switcher, "_write_credentials", side_effect=full), \
+             patch.object(switcher, "_write_account_credentials",
+                          side_effect=full), \
+             patch.object(
+                 switcher._store, "_write_unclaimed_credential",
+                 side_effect=None if stashed else full,
+                 wraps=switcher._store._write_unclaimed_credential,
+             ), \
+             patch("claude_swap.oauth.try_refresh_oauth_credentials",
+                   side_effect=self._refresh_ok):
+            switcher._fetch_active_usage("1", "test@example.com", self._LATER)
+        switcher.swap_accounts("1", "2")
+        return ClaudeAccountSwitcher() if stashed else switcher
+
+    @pytest.mark.parametrize("stashed, email, org", [
+        (True, "c@example.com", ""), (False, "c@example.com", ""),
+        (True, "test@example.com", "org-c"),
+    ], ids=["row", "memory", "same-address"])
+    def test_a_set_aside_successor_is_not_given_to_the_number_s_new_account(
+        self, temp_home: Path, mock_claude_config: Path,
+        sample_sequence_data: dict, stashed, email, org,
+    ):
+        """After a swap the number is another account's. With its label on the
+        live login, the successor set aside under that number stays out of its
+        backup and the live store."""
+        switcher = self._set_aside_then_swapped(
+            sample_sequence_data, stashed,
+            {"email": email, "organizationUuid": org},
+        )
+        mock_claude_config.write_text(json.dumps({"oauthAccount": {
+            "emailAddress": email, "organizationUuid": org,
+        }}))
+        previous = switcher._store._read_previous_backup("1", email)
+
+        with patch("claude_swap.oauth.try_refresh_oauth_credentials") as refresh, \
+             patch("claude_swap.oauth.try_fetch_usage_for_account",
+                   return_value=oauth.UsageOutcome({"five_hour": {"pct": 5}})):
+            switcher._fetch_active_usage("1", email, self._LATER, org)
+
+        refresh.assert_not_called()
+        assert switcher._read_account_credentials("1", email) == self._OTHERS
+        assert switcher._store._read_previous_backup("1", email) == previous
+        assert oauth.extract_access_token(switcher._read_credentials()) == "sk-c"
+
+    @pytest.mark.parametrize("stashed", [True, False], ids=["row", "memory"])
+    def test_a_set_aside_successor_follows_its_account_to_the_new_slot(
+        self, temp_home: Path, mock_claude_config: Path,
+        sample_sequence_data: dict, stashed,
+    ):
+        switcher = self._set_aside_then_swapped(
+            sample_sequence_data, stashed, {"email": "c@example.com"},
+        )
+
+        with patch("claude_swap.oauth.try_refresh_oauth_credentials") as refresh, \
+             patch("claude_swap.oauth.try_fetch_usage_for_account",
+                   return_value=oauth.UsageOutcome({"five_hour": {"pct": 5}})):
+            switcher._fetch_active_usage("2", "test@example.com", self._LATER)
+
+        refresh.assert_not_called()
+        assert switcher._read_account_credentials(
+            "2", "test@example.com") == self._REFRESHED
+        assert oauth.extract_access_token(switcher._read_credentials()) == "sk-new"
+
+    def test_a_number_that_changed_accounts_before_the_locks_is_left_alone(
+        self, temp_home: Path, mock_claude_config: Path,
+        sample_sequence_data: dict,
+    ):
+        """One address in two organizations: after a swap the backup read by
+        the number and the address is the other account's."""
+        sample_sequence_data["accounts"]["2"].update(
+            {"email": "test@example.com", "organizationUuid": "org-c"})
+        switcher = self._switcher(sample_sequence_data)
+        switcher._write_account_credentials(
+            "1", "test@example.com", self._EXPIRED)
+        switcher._write_account_credentials(
+            "2", "test@example.com", self._OTHERS)
+        switcher._write_credentials(self._LATER)
+        switcher.swap_accounts("1", "2")
+
+        with patch("claude_swap.oauth.try_refresh_oauth_credentials") as refresh:
+            result = switcher._fetch_active_usage(
+                "1", "test@example.com", self._LATER)
+
+        refresh.assert_not_called()
+        assert result.sentinel == USAGE_TOKEN_EXPIRED
+        assert switcher._read_credentials() == self._LATER
+
+    @pytest.mark.parametrize("stashed, verdict, later_sign_in", [
+        (True, None, False), (False, None, False), (True, True, False),
+        (True, None, True),
+    ], ids=["row", "memory", "row-proven", "later-sign-in"])
+    def test_a_successor_with_no_account_needs_a_true_verdict_for_the_live_login(
+        self, temp_home: Path, mock_claude_config: Path,
+        sample_sequence_data: dict, stashed, verdict, later_sign_in,
+    ):
+        """The number alone does not say whose it is, and the live login is not
+        compared with the slot's backup."""
+        live, backup = (self._LATER, self._OTHERS) if later_sign_in else (
+            self._LATER.replace('"expiresAt": 1000', '"expiresAt": 2000'),
+            self._EXPIRED,
+        )
+        switcher = self._switcher(sample_sequence_data)
+        switcher._write_account_credentials("1", "test@example.com", backup)
+        switcher._write_credentials(live)
+        consumed = oauth.credential_fingerprint(live)
+        if stashed:
+            switcher._store._write_unclaimed_credential(self._REFRESHED, {
+                "reason": "active-refresh-unpersisted", "configSlot": "1",
+                "consumedFp": consumed,
+            })
+        else:
+            switcher._unpersisted["1"] = (consumed, self._REFRESHED)
+        if verdict:
+            switcher._probe_verdicts[switcher._lineage_key(
+                "1", "test@example.com", consumed)] = True
+
+        with patch("claude_swap.oauth.try_refresh_oauth_credentials") as refresh, \
+             patch("claude_swap.oauth.try_fetch_usage_for_account",
+                   return_value=oauth.UsageOutcome({"five_hour": {"pct": 5}})):
+            switcher._fetch_active_usage("1", "test@example.com", live)
+
+        refresh.assert_not_called()
+        assert switcher._read_account_credentials("1", "test@example.com") == (
+            self._REFRESHED if verdict else backup)
 
 
 class TestPerformSwitchPostDisplay:
@@ -10991,6 +11690,73 @@ class TestSwitchSkipsBrokenSlots:
         if data["activeAccountNumber"] is None:
             data["activeAccountNumber"] = num
         s._write_json(s.sequence_file, data)
+
+    def test_a_pass_does_not_sweep_while_a_switch_holds_the_lock(
+        self, temp_home: Path,
+    ):
+        """A switch holds cswap's lock while it sets a login aside and writes
+        the slot. A pass in between leaves the stash alone and does not wait."""
+        s = self._setup(temp_home)
+        self._seed(s, 1, "a@example.com")
+        self._seed(s, 2, "b@example.com")
+        s._store._write_unclaimed_credential(
+            s._read_account_credentials("2", "b@example.com"),
+            {"reason": "displaced-live-login", "configSlot": "1"},
+        )
+
+        def pass_keeps() -> int:
+            s._collect_usage_entries(s._build_accounts_info(), fetch=set())
+            return len(s._store._list_unclaimed_credentials())
+
+        with FileLock(s.lock_file):
+            assert pass_keeps() == 1
+        assert pass_keeps() == 0
+
+    def test_a_torn_target_config_leaves_no_stash_row(self, temp_home: Path):
+        s = self._setup(temp_home)
+        self._seed(s, 1, "a@example.com")
+        self._seed(s, 2, "b@example.com")
+        s._write_account_config("2", "b@example.com", "{torn")
+        # The stored login is ahead of the live one, which a switch away keeps
+        # in the stash.
+        s._write_account_credentials("1", "a@example.com", json.dumps({
+            "claudeAiOauth": {
+                "accessToken": "sk-1-stored", "refreshToken": "rt-1-stored",
+                "expiresAt": 80_000_000_000_000,
+            },
+        }))
+        get_credentials_path().write_text(json.dumps({"claudeAiOauth": {
+            "accessToken": "sk-1-live", "refreshToken": "rt-1-live",
+            "expiresAt": 70_000_000_000_000,
+        }}))
+        get_global_config_path().write_text(json.dumps({"oauthAccount": {
+            "emailAddress": "a@example.com", "accountUuid": "uuid-1",
+        }}))
+
+        with patch(
+            "claude_swap.oauth.fetch_oauth_profile", return_value=None
+        ), pytest.raises(SwitchError) as refused:
+            s._perform_switch("2", emit_output=False)
+
+        assert s._store._list_unclaimed_credentials() == {}
+        assert "Invalid backup config" in str(refused.value)
+
+    def test_a_switch_onto_the_current_slot_rewrites_its_torn_config(
+        self, temp_home: Path,
+    ):
+        s = self._setup(temp_home)
+        self._seed(s, 1, "a@example.com")
+        get_credentials_path().write_text(
+            s._read_account_credentials("1", "a@example.com")
+        )
+        get_global_config_path().write_text(json.dumps({"oauthAccount": {
+            "emailAddress": "a@example.com", "accountUuid": "uuid-1",
+        }}))
+        s._write_account_config("1", "a@example.com", "{torn")
+
+        s._perform_switch("1", emit_output=False)
+
+        assert json.loads(s._read_account_config("1", "a@example.com"))
 
     def test_account_is_switchable_helper(self, temp_home: Path):
         """The CREDENTIAL is the axis; the config is rebuildable.
@@ -17444,49 +18210,97 @@ class TestUnclaimedStashSweep:
         self, temp_home, row_org, dropped,
     ):
         """One account uuid in two organizations is two slots, and a later
-        login of one says nothing about the other's."""
+        generation in one says nothing about the other's login."""
         switcher = self._switcher(temp_home)
+        stamp = self._ms(30)
         self._add_slot(
-            switcher, "1", "me@x.co", self._creds("one-rt", self._ms(30)),
+            switcher, "1", "me@x.co",
+            self._creds("one-rt", stamp, access_expires_at=self._ms(2)),
             uuid="uuid-me", org="org-one",
         )
         self._add_slot(
-            switcher, "2", "me@x.co", self._creds("two-rt", self._ms(5)),
+            switcher, "2", "me@x.co",
+            self._creds("two-rt", self._ms(5), access_expires_at=self._ms(2)),
             uuid="uuid-me", org="org-two",
         )
         identity = {"uuid": "uuid-me"}
         if row_org is not None:
             identity["organizationUuid"] = row_org
         entry_id = switcher._store._write_unclaimed_credential(
-            self._creds("row-rt", self._ms(10)),
+            self._creds("row-rt", stamp, access_expires_at=self._ms(1)),
             {"reason": "foreign", "resolvedIdentity": identity},
         )
         switcher._sweep_unclaimed_stash(live_slots={"1", "2"})
         assert (entry_id not in switcher.list_unclaimed_credentials()) is dropped
 
-    def test_sweep_drops_a_superseded_identity_with_a_newer_login(
-        self, temp_home, caplog,
+    @pytest.mark.parametrize("row_refresh", [
+        "slot-new-rt", "row-rt",
+    ], ids=["the-same-login", "an-earlier-generation"])
+    def test_sweep_keeps_a_row_only_the_live_login_supersedes(
+        self, temp_home, row_refresh,
     ):
-        """Arm C: the row's identity is confirmed elsewhere with a newer
-        login, and the slot was measured live this pass."""
-        import logging
-
+        """A collect pass hands the active slot the live login as its
+        credential. That is not a stored copy: the backup decides."""
         switcher = self._switcher(temp_home)
         self._add_slot(
-            switcher, "4", "id@x.co", self._creds("slot-rt", self._ms(30)),
+            switcher, "4", "id@x.co", self._creds("backup-rt", self._ms(5)),
+            uuid="uuid-4",
+        )
+        stamp = self._ms(30)
+        entry_id = switcher._store._write_unclaimed_credential(
+            self._creds(row_refresh, stamp, access_expires_at=self._ms(1)),
+            {"reason": "displaced-live-login", "resolvedIdentity": {
+                "uuid": "uuid-4", "organizationUuid": "org-1"}},
+        )
+        live = self._creds("slot-new-rt", stamp, access_expires_at=self._ms(2))
+        switcher._sweep_unclaimed_stash(
+            live_slots={"4"}, slot_creds={"4": ("id@x.co", live)}
+        )
+        assert entry_id in switcher.list_unclaimed_credentials()
+
+    def test_sweep_that_drops_nothing_reads_each_backup_once(
+        self, temp_home,
+    ):
+        """Kept rows are judged on the bytes the pass already read: on macOS a
+        read can be a Keychain call, and a kept row stays for many passes."""
+        switcher = self._switcher(temp_home)
+        stamp = self._ms(30)
+        self._add_slot(
+            switcher, "4", "id@x.co",
+            self._creds("slot-rt", stamp, access_expires_at=self._ms(1)),
+            uuid="uuid-4",
+        )
+        for refresh_token in ("row-rt", "other-row-rt"):
+            switcher._store._write_unclaimed_credential(
+                self._creds(refresh_token, stamp, access_expires_at=self._ms(2)),
+                {"reason": "foreign", "resolvedIdentity": {
+                    "uuid": "uuid-4", "organizationUuid": "org-1"}},
+            )
+        with patch.object(
+            switcher, "_read_account_credentials",
+            wraps=switcher._read_account_credentials,
+        ) as read:
+            switcher._sweep_unclaimed_stash(live_slots={"4"})
+        assert [c.args[0] for c in read.call_args_list] == ["4"]
+        assert len(switcher.list_unclaimed_credentials()) == 2
+
+    def test_sweep_keeps_an_earlier_sign_in_beside_a_later_one(
+        self, temp_home,
+    ):
+        """A slot with no dead-login verdict is not proven alive, so an
+        earlier sign-in of its account may be the only one that works."""
+        switcher = self._switcher(temp_home)
+        self._add_slot(
+            switcher, "4", "id@x.co",
+            self._creds("slot-rt", self._ms(30), access_expires_at=self._ms(2)),
             uuid="uuid-4",
         )
         entry_id = switcher._store._write_unclaimed_credential(
-            self._creds("row-rt", self._ms(10)),
+            self._creds("row-rt", self._ms(10), access_expires_at=self._ms(1)),
             {"reason": "foreign", "resolvedIdentity": {"uuid": "uuid-4", "organizationUuid": "org-1"}},
         )
-        with caplog.at_level(logging.INFO, logger="claude-swap"):
-            switcher._sweep_unclaimed_stash(live_slots={"4"})
-        assert entry_id not in switcher.list_unclaimed_credentials()
-        assert any(
-            "Account-4" in r.getMessage() and "newer login" in r.getMessage()
-            for r in caplog.records
-        ), "the drop must name the slot and the newer-login reason"
+        switcher._sweep_unclaimed_stash(live_slots={"4"})
+        assert entry_id in switcher.list_unclaimed_credentials()
 
     def test_sweep_drops_a_superseded_identity_same_generation_window(
         self, temp_home, caplog,
@@ -17554,12 +18368,14 @@ class TestUnclaimedStashSweep:
         """Arm C needs the slot MEASURED LIVE this pass; a slot not in the
         live set (dead is None or True) must not condemn the row."""
         switcher = self._switcher(temp_home)
+        stamp = self._ms(30)
         self._add_slot(
-            switcher, "4", "id@x.co", self._creds("slot-rt", self._ms(30)),
+            switcher, "4", "id@x.co",
+            self._creds("slot-rt", stamp, access_expires_at=self._ms(2)),
             uuid="uuid-4",
         )
         entry_id = switcher._store._write_unclaimed_credential(
-            self._creds("row-rt", self._ms(10)),
+            self._creds("row-rt", stamp, access_expires_at=self._ms(1)),
             {"reason": "foreign", "resolvedIdentity": {"uuid": "uuid-4", "organizationUuid": "org-1"}},
         )
         switcher._sweep_unclaimed_stash()  # no live slots passed
@@ -17576,8 +18392,10 @@ class TestUnclaimedStashSweep:
         import logging
 
         switcher = self._switcher(temp_home)
+        stamp = self._ms(30)
         self._add_slot(
-            switcher, "4", "id@x.co", self._creds("slot-rt", self._ms(30)),
+            switcher, "4", "id@x.co",
+            self._creds("slot-rt", stamp, access_expires_at=self._ms(2)),
             uuid="uuid-4",
         )
         self._add_slot(
@@ -17585,7 +18403,7 @@ class TestUnclaimedStashSweep:
             uuid="uuid-5",
         )
         entry_id = switcher._store._write_unclaimed_credential(
-            self._creds("row-rt", self._ms(10)),
+            self._creds("row-rt", stamp, access_expires_at=self._ms(1)),
             {"reason": "foreign", "resolvedIdentity": {"uuid": "uuid-4", "organizationUuid": "org-1"}},
         )
         with caplog.at_level(logging.INFO, logger="claude-swap"):
@@ -17780,7 +18598,7 @@ class TestUnclaimedStashSweep:
         self, temp_home, caplog,
     ):
         """Arm 3, the one that matters. The bytes name no owner, so a guess
-        destroys the only copy of some account's login — and keeping silently
+        destroys the only copy of some account's login, and keeping silently
         rebuilds the state this sweep exists to end."""
         import logging
 
@@ -17791,11 +18609,16 @@ class TestUnclaimedStashSweep:
         entry_id = switcher._store._write_unclaimed_credential(
             self._creds("nobody-knows-rt", self._ms(20)), {"reason": "foreign"},
         )
+        named_id = switcher._store._write_unclaimed_credential(
+            self._creds("named-rt", self._ms(20)),
+            {"reason": "foreign", "resolvedIdentity": {"uuid": "uuid-unmanaged"}},
+        )
         with caplog.at_level(logging.WARNING, logger="claude-swap"):
             switcher._sweep_unclaimed_stash()
-        assert entry_id in switcher.list_unclaimed_credentials()
+        assert {entry_id, named_id} <= set(switcher.list_unclaimed_credentials())
         assert any(
-            "1 unclaimed credential" in r.getMessage()
+            "2 unclaimed credential(s) kept: no slot stores them"
+            in r.getMessage()
             for r in caplog.records
         ), "a kept pile nobody knows about is the state we are in now"
 
@@ -17926,7 +18749,7 @@ class TestUnclaimedStashSweep:
         """The stash namespace is shared: the consume gate stores a minted
         successor here with `configSlot` and `consumedFp`, and
         `_adopt_stashed_successor` writes it back. Counting those in the
-        "nothing in them names an owner" warning is false, and the `--purge`
+        "no slot stores them" warning is false, and the `--purge`
         it recommends destroys the sole copy of a consumed generation."""
         import logging
 
@@ -17944,7 +18767,7 @@ class TestUnclaimedStashSweep:
             switcher._sweep_unclaimed_stash()
         owner_lines = [
             r.getMessage() for r in caplog.records
-            if "names an owner" in r.getMessage()
+            if "no slot stores them" in r.getMessage()
         ]
         assert len(owner_lines) == 1 and "1 unclaimed credential" in owner_lines[0], (
             f"the consume-gate row was counted as ownerless: {owner_lines}"
@@ -18220,8 +19043,10 @@ class TestUnclaimedStashSweep:
         self._add_slot(
             switcher, "1", "b@x.co", self._creds("slot-1-rt", self._ms(20)),
         )
+        stamp = self._ms(30)
         self._add_slot(
-            switcher, "4", "id@x.co", self._creds("slot-4-rt", self._ms(30)),
+            switcher, "4", "id@x.co",
+            self._creds("slot-4-rt", stamp, access_expires_at=self._ms(2)),
             uuid="uuid-4",
         )
         # Arm A: both tokens of its own expired.
@@ -18235,7 +19060,7 @@ class TestUnclaimedStashSweep:
         )
         # Arm C: resolvedIdentity names a live slot with a newer generation.
         switcher._store._write_unclaimed_credential(
-            self._creds("row-rt", self._ms(10)),
+            self._creds("row-rt", stamp, access_expires_at=self._ms(1)),
             {"reason": "foreign", "resolvedIdentity": {"uuid": "uuid-4", "organizationUuid": "org-1"}},
         )
         with patch(
@@ -18285,40 +19110,45 @@ class TestUnclaimedStashSweep:
     ):
         """The collect site already read every slot's credentials via
         `_build_accounts_info`; handing them to the sweep as `slot_creds`
-        must save `_slot_fingerprints` a second per-slot store read."""
+        must save `_slot_fingerprints` a second per-slot store read. Only a
+        drop reads a backup, once, to confirm it."""
         switcher = self._switcher(temp_home)
         self._add_slot(
             switcher, "1", "a@b.c", self._creds("shared-rt", self._ms(20)),
         )
+        stamp = self._ms(30)
         self._add_slot(
-            switcher, "4", "id@x.co", self._creds("slot-rt", self._ms(30)),
+            switcher, "4", "id@x.co",
+            self._creds("slot-rt", stamp, access_expires_at=self._ms(2)),
             uuid="uuid-4",
         )
         dup = switcher._store._write_unclaimed_credential(
             self._creds("shared-rt", self._ms(20)), {"reason": "foreign"},
         )
         identity_row = switcher._store._write_unclaimed_credential(
-            self._creds("row-rt", self._ms(10)),
+            self._creds("row-rt", stamp, access_expires_at=self._ms(1)),
             {"reason": "foreign", "resolvedIdentity": {"uuid": "uuid-4", "organizationUuid": "org-1"}},
         )
         slot_creds = {
             "1": ("a@b.c", self._creds("shared-rt", self._ms(20))),
-            "4": ("id@x.co", self._creds("slot-rt", self._ms(30))),
+            "4": (
+                "id@x.co",
+                self._creds("slot-rt", stamp, access_expires_at=self._ms(2)),
+            ),
         }
         with patch.object(
             switcher, "_read_account_credentials",
-            side_effect=AssertionError(
-                "must not re-read a slot the caller already handed in"
-            ),
-        ):
+            wraps=switcher._read_account_credentials,
+        ) as read:
             switcher._sweep_unclaimed_stash(
                 live_slots={"4"}, slot_creds=slot_creds,
             )
+        assert sorted(c.args[0] for c in read.call_args_list) == ["1", "4"]
         assert dup not in switcher.list_unclaimed_credentials(), (
             "arm B (duplicate fingerprint) must still fire off slot_creds"
         )
         assert identity_row not in switcher.list_unclaimed_credentials(), (
-            "arm C (newer login) must still fire off slot_creds"
+            "arm C (later generation) must still fire off slot_creds"
         )
 
     def test_active_account_usage_never_sweeps(self, temp_home):
@@ -23088,7 +23918,8 @@ class TestGateUltraReviewFixes:
             m.setattr(s._store, "_write_unclaimed_credential", interrupted)
             with pytest.raises(KeyboardInterrupt):
                 s._stash_pending_refresh(
-                    "1", self._NEW, oauth.credential_fingerprint(self._OLD)
+                    "1", self._NEW, oauth.credential_fingerprint(self._OLD),
+                    ("test@example.com", ""),
                 )
 
         self._assert_next_pass_saves_the_successor_without_a_post(s)
@@ -23174,9 +24005,10 @@ class TestGateUltraReviewFixes:
         )
         if landing == "active-stash":
             consumed = oauth.credential_fingerprint(self._OLD)
-            assert not s._stash_pending_refresh("1", self._NEW, consumed)
-            assert "1" in s._unpersisted
-            assert s._stash_pending_refresh("1", self._NEW, consumed)
+            account = ("test@example.com", "")
+            assert not s._stash_pending_refresh("1", self._NEW, consumed, account)
+            assert account in s._unpersisted
+            assert s._stash_pending_refresh("1", self._NEW, consumed, account)
         else:
             if landing == "stash":
                 monkeypatch.setattr(s, "_write_account_credentials", full_disk)
@@ -23202,7 +24034,9 @@ class TestGateUltraReviewFixes:
         s = self._switcher(sample_sequence_data)
         s._write_account_credentials("1", "test@example.com", self._OLD)
         consumed = oauth.credential_fingerprint(self._OLD)
-        others = {"1": ("fp-other", "other-successor")} if left else {}
+        account = ("test@example.com", "")
+        key = account if site == "active-stash" else "1"
+        others = {key: ("fp-other", "other-successor")} if left else {}
         real_stash = s._store._write_unclaimed_credential
         stashes = []
 
@@ -23243,8 +24077,12 @@ class TestGateUltraReviewFixes:
                 s._store, "_write_unclaimed_credential", refuse_the_first
             )
             if site == "active-stash":
-                assert not s._stash_pending_refresh("1", self._NEW, consumed)
-                assert s._stash_pending_refresh("1", self._NEW, consumed)
+                assert not s._stash_pending_refresh(
+                    "1", self._NEW, consumed, account
+                )
+                assert s._stash_pending_refresh(
+                    "1", self._NEW, consumed, account
+                )
             else:
                 monkeypatch.setattr(
                     s, "_write_account_credentials",
@@ -25999,6 +26837,10 @@ class TestActiveReloginRecovery:
             s, self._signed_in("successor", 3600, self._LATER), live
         )
         TestActiveSlotFromLogin._write_live(s, live)
+        # The row records no account, so the live login must be proven.
+        s._probe_verdicts[s._lineage_key(
+            "1", self.EMAIL, oauth.credential_fingerprint(live)
+        )] = True
 
         self._collect(s)
 
@@ -27830,6 +28672,254 @@ class TestALoginLandsInItsOwnSlot:
         assert sw._slot_owning_resolved_identity(
             data, {"uuid": "u-1", "email": "u@x"}) is None
 
+    @pytest.mark.parametrize("live_stamp, live_expiry, adopted", [
+        (1_000_000, 2_000, False), (10_000_000, 500, True),
+    ], ids=["an-earlier-sign-in-ending-later", "a-later-sign-in-ending-earlier"])
+    def test_two_sign_ins_are_not_ordered_by_access_expiry(
+        self, temp_home: Path, mock_claude_config: Path,
+        sample_sequence_data: dict, live_stamp, live_expiry, adopted,
+    ):
+        """The slot was signed in again while Claude Code kept renewing the
+        earlier sign-in, whose access token therefore ends later."""
+        s = self._owner_slot_fixture(sample_sequence_data)
+        (temp_home / ".claude.json").write_text(json.dumps({"oauthAccount": {
+            "emailAddress": "c@example.com", "accountUuid": "u-1",
+            "organizationUuid": "o-1"}}))
+
+        def login(token, stamp, expires_at):
+            return json.dumps({"claudeAiOauth": {
+                "accessToken": f"sk-{token}", "refreshToken": token,
+                "expiresAt": expires_at, "refreshTokenExpiresAt": stamp}})
+
+        stored = login("rt-stored", 9_000_000, 1_000)
+        s._write_account_credentials("1", "c@example.com", stored)
+        live = login("rt-live", live_stamp, live_expiry)
+        s._write_credentials(live)
+
+        with patch("claude_swap.oauth.fetch_oauth_profile",
+                   return_value={"uuid": "u-1", "email": "c@example.com",
+                                 "organizationUuid": "o-1"}):
+            s._resync_rotated_backup("1", "c@example.com", "o-1", live)
+
+        assert s._read_account_credentials("1", "c@example.com") == (
+            live if adopted else stored)
+
+    @pytest.mark.parametrize("live_stamp, written", [
+        (10_000_000, False), (50_000_000, True),
+    ], ids=["a-renewal", "another-login"])
+    def test_a_renewal_made_while_the_server_was_asked_is_not_stored_behind(
+        self, temp_home: Path, mock_claude_config: Path,
+        sample_sequence_data: dict, caplog, live_stamp, written,
+    ):
+        """The live store moved between the read and the write. A renewal of
+        the same sign-in leaves ``creds`` spent; another sign-in leaves
+        ``creds`` possibly the only copy."""
+        s = self._owner_slot_fixture(sample_sequence_data)
+        kept = self._blob("rt-kept", refresh_expires_at=1_000)
+        s._write_account_credentials("1", "c@example.com", kept)
+        creds = self._blob("rt-a", refresh_expires_at=10_000_000)
+        s._write_credentials(self._blob("rt-b", refresh_expires_at=live_stamp))
+
+        with caplog.at_level(logging.INFO, logger="claude-swap"):
+            self._resync_as_slot_2(s, creds)
+
+        assert s._read_account_credentials("1", "c@example.com") == (
+            creds if written else kept
+        )
+        assert ("outcome=refused: live moved on" in caplog.text) is not written
+
+    @pytest.mark.parametrize("profile", [
+        {"uuid": "u-1", "email": "c@example.com", "organizationUuid": "o-1"},
+        {"uuid": "u-9", "email": "z@example.com", "organizationUuid": "o-9"},
+    ], ids=["owner-slot", "new-slot"])
+    def test_the_adopt_holds_claude_codes_lock_across_its_write(
+        self, temp_home: Path, mock_claude_config: Path,
+        sample_sequence_data: dict, profile,
+    ):
+        from claude_swap.claude_locks import oauth_refresh_lock_dir
+
+        s = self._owner_slot_fixture(sample_sequence_data)
+        live = self._blob("rt-live")
+        s._write_credentials(live)
+        held = []
+
+        with patch.object(
+            s, "_write_account_credentials",
+            side_effect=lambda *a, **k: held.append(
+                oauth_refresh_lock_dir().exists()
+            ),
+        ):
+            self._resync_as_slot_2_with(s, live, profile)
+
+        assert held == [True]
+
+    def test_a_busy_claude_lock_leaves_the_adopt_for_the_next_pass(
+        self, temp_home: Path, mock_claude_config: Path,
+        sample_sequence_data: dict,
+    ):
+        from claude_swap.exceptions import ClaudeCodeLockTimeout
+
+        s = self._owner_slot_fixture(sample_sequence_data)
+        live = self._blob("rt-live")
+        s._write_credentials(live)
+
+        with patch(
+            "claude_swap.switcher.claude_credentials_lock",
+            side_effect=ClaudeCodeLockTimeout("held"),
+        ):
+            self._resync_as_slot_2(s, live)
+        assert not s._read_account_credentials("1", "c@example.com")
+
+        with patch("claude_swap.oauth.fetch_oauth_profile") as probe:
+            s._resync_rotated_backup("2", "b@example.com", "o-2", live)
+        probe.assert_not_called()
+        assert s._read_account_credentials("1", "c@example.com") == live
+
+    @pytest.mark.parametrize(
+        "value, unavailable, degraded",
+        [("", True, True), ("rt-older", False, True), ("", False, False)],
+        ids=["locked", "older-file", "empty"],
+    )
+    def test_a_live_read_that_fails_leaves_the_new_slot_for_the_next_pass(
+        self, temp_home: Path, mock_claude_config: Path,
+        sample_sequence_data: dict, value, unavailable, degraded,
+    ):
+        s = self._owner_slot_fixture(sample_sequence_data)
+        live = self._blob("rt-new")
+        s._write_credentials(live)
+        profile = {"uuid": "u-9", "email": "z@example.com",
+                   "organizationUuid": "o-9"}
+        failed = ActiveCredentials(
+            value and self._blob(value), unavailable, degraded
+        )
+        register = s._register_login_as_new_slot
+
+        def with_a_failed_read(*args):
+            with patch.object(
+                s._store, "_read_active_credentials", return_value=failed
+            ):
+                return register(*args)
+
+        with patch.object(
+            s, "_register_login_as_new_slot", side_effect=with_a_failed_read
+        ):
+            self._resync_as_slot_2_with(s, live, profile)
+        assert set(s._get_sequence_data()["accounts"]) == {"1", "2"}
+
+        with patch("claude_swap.oauth.fetch_oauth_profile") as probe:
+            s._resync_rotated_backup("2", "b@example.com", "o-2", live)
+
+        probe.assert_not_called()
+        assert "3" in s._get_sequence_data()["accounts"]
+
+    def _resync_while_waiting(self, s, live, profile, change):
+        """A resync with ``change`` landing while Claude Code's lock is waited
+        out."""
+        @contextlib.contextmanager
+        def lock():
+            change()
+            yield
+
+        with patch("claude_swap.switcher.claude_credentials_lock", lock):
+            self._resync_as_slot_2_with(s, live, profile)
+
+    def test_a_row_added_during_the_lock_wait_stays(
+        self, temp_home: Path, mock_claude_config: Path,
+        sample_sequence_data: dict, caplog,
+    ):
+        """By a writer that takes no ``lock_file``."""
+        s = self._owner_slot_fixture(sample_sequence_data)
+        live = self._blob("rt-new")
+        s._write_credentials(live)
+        other = {"email": "w@example.com", "uuid": "u-3",
+                 "organizationUuid": "o-3"}
+
+        def add_row():
+            data = s._get_sequence_data()
+            data["accounts"]["3"] = other
+            data["sequence"].append(3)
+            s._write_json(s.sequence_file, data)
+
+        with caplog.at_level(logging.INFO, logger="claude-swap"):
+            self._resync_while_waiting(s, live, {
+                "uuid": "u-9", "email": "z@example.com",
+                "organizationUuid": "o-9"}, add_row)
+
+        assert s._get_sequence_data()["accounts"]["3"] == other
+        assert "outcome=refused: account list or backup changed" in caplog.text
+
+        with patch("claude_swap.oauth.fetch_oauth_profile") as probe:
+            s._resync_rotated_backup("2", "b@example.com", "o-2", live)
+
+        probe.assert_not_called()
+        accounts = s._get_sequence_data()["accounts"]
+        assert accounts["3"] == other
+        assert accounts["4"]["email"] == "z@example.com"
+        assert s._read_account_credentials("4", "z@example.com") == live
+
+    @pytest.mark.parametrize("how", ["replaced", "unreadable"])
+    def test_an_owner_backup_changed_during_the_lock_wait_is_kept(
+        self, temp_home: Path, mock_claude_config: Path,
+        sample_sequence_data: dict, monkeypatch, how,
+    ):
+        s = self._owner_slot_fixture(sample_sequence_data)
+        live = self._blob("rt-live")
+        s._write_credentials(live)
+        added = self._blob("rt-added")
+
+        def change():
+            if how == "replaced":
+                s._write_account_credentials("1", "c@example.com", added)
+            else:
+                monkeypatch.setattr(
+                    s, "_read_account_credentials_ex",
+                    lambda *a, **k: ("", True),
+                )
+
+        with patch.object(
+            s, "_write_account_credentials",
+            wraps=s._write_account_credentials,
+        ) as write:
+            self._resync_while_waiting(s, live, {
+                "uuid": "u-1", "email": "c@example.com",
+                "organizationUuid": "o-1",
+            }, change)
+
+        assert [c.args for c in write.call_args_list] == (
+            [("1", "c@example.com", added)] if how == "replaced" else []
+        )
+
+    @pytest.mark.parametrize("twin", [
+        {"email": "c@example.com", "organizationUuid": "o-9", "uuid": "u-1"},
+        {"email": "c@example.com", "organizationUuid": "", "uuid": ""},
+    ], ids=["two-organizations", "a-slot-without-a-uuid"])
+    def test_an_account_that_has_a_slot_is_not_given_another(
+        self, temp_home: Path, mock_claude_config: Path,
+        sample_sequence_data: dict, twin,
+    ):
+        """A profile that names no organization leaves two slots of one
+        account equally likely, and a slot that records no uuid is matched by
+        no uuid. Neither means the account has no slot."""
+        sample_sequence_data["accounts"]["2"].update(twin)
+        s = ClaudeAccountSwitcher()
+        s._setup_directories()
+        sample_sequence_data["accounts"]["1"].update(
+            email="c@example.com", organizationUuid="o-1",
+            uuid="u-1" if twin["uuid"] else "")
+        s._write_json(s.sequence_file, sample_sequence_data)
+        live = self._blob("rt-new")
+        s._write_credentials(live)
+        profile = {"uuid": "u-1", "email": "c@example.com",
+                   "organizationUuid": None if twin["uuid"] else "o-9"}
+        if not twin["uuid"]:
+            sample_sequence_data["accounts"]["2"]["organizationUuid"] = "o-9"
+            s._write_json(s.sequence_file, sample_sequence_data)
+
+        assert s._adopt_login_into_owner("3", live, profile) is False
+
+        assert set(s._get_sequence_data()["accounts"]) == {"1", "2"}
+        assert not list(s.credentials_dir.glob(".creds-3-*"))
+
     def test_the_slot_that_just_disowned_the_credential_is_not_written(
         self, temp_home: Path, mock_claude_config: Path,
         sample_sequence_data: dict,
@@ -28573,7 +29663,7 @@ class TestLoginRestore:
             # right before the write, so this must read identically to
             # plain "quarantined" above.
             monkeypatch.setattr(s, "_slot_token_dead", lambda num, email: num == "2")
-            s._suppress_login_restore_write = True
+            s._login_writes = LoginWrites.NONE
         elif condition == "engine_quarantined":
             # The auto-switch engine's own ledger, not `_slot_token_dead`'s
             # (a different quarantine, e.g. an `identity-conflict` strike),
@@ -28581,6 +29671,7 @@ class TestLoginRestore:
             # must not block a restore forever.
             state_path = s.backup_dir / "autoswitch_state.json"
             state_path.write_text(json.dumps({"quarantine": {"2": {
+                "email": "b@example.com",
                 "refreshTokenFingerprint": oauth.credential_fingerprint(
                     active_backup
                 ),
@@ -28592,6 +29683,7 @@ class TestLoginRestore:
             # ahead, same as when no quarantine file exists.
             state_path = s.backup_dir / "autoswitch_state.json"
             state_path.write_text(json.dumps({"quarantine": {"2": {
+                "email": "b@example.com",
                 "refreshTokenFingerprint": "not-a-real-fingerprint",
             }}}))
         elif condition == "engine_quarantined_read_fails":
@@ -28604,6 +29696,7 @@ class TestLoginRestore:
             # never make the check answer "not quarantined".
             state_path = s.backup_dir / "autoswitch_state.json"
             state_path.write_text(json.dumps({"quarantine": {"2": {
+                "email": "b@example.com",
                 "refreshTokenFingerprint": oauth.credential_fingerprint(
                     active_backup
                 ),
@@ -28626,6 +29719,7 @@ class TestLoginRestore:
             # engine ticking at all, or manual mode stays barred forever.
             state_path = s.backup_dir / "autoswitch_state.json"
             state_path.write_text(json.dumps({"quarantine": {"2": {
+                "email": "b@example.com",
                 "fingerprintUnknown": True, "at": "2020-01-01T00:00:00Z",
             }}}))
             data = s._get_sequence_data()
@@ -28638,6 +29732,7 @@ class TestLoginRestore:
             # must still block the settle the same way it always did.
             state_path = s.backup_dir / "autoswitch_state.json"
             state_path.write_text(json.dumps({"quarantine": {"2": {
+                "email": "b@example.com",
                 "fingerprintUnknown": True, "at": "2020-01-01T00:00:00Z",
             }}}))
             data = s._get_sequence_data()
@@ -28721,7 +29816,7 @@ class TestLoginRestore:
             # perform the write, even for an otherwise fully valid
             # candidate -- it stays pending on disk for the live engine or
             # a manual collect instead.
-            s._suppress_login_restore_write = True
+            s._login_writes = LoginWrites.NONE
         elif condition == "inside_margin":
             s._write_account_credentials("2", "b@example.com", json.dumps({
                 "claudeAiOauth": {"accessToken": "sk-2", "refreshToken": "rt-2",
@@ -28769,7 +29864,7 @@ class TestLoginRestore:
             else LoginRestoreOutcome.WAITING
             if condition in (
                 "consume_locked", "d_backup_unreadable", "backup_unreadable",
-                "write_suppressed", "d_backup_unreadable_unlocked",
+                "d_backup_unreadable_unlocked",
             )
             else LoginRestoreOutcome.NONE
         )
@@ -28786,31 +29881,24 @@ class TestLoginRestore:
                 == oauth.credential_fingerprint(login)
             ), f"a refused restore ({condition}) must leave live on N's login"
 
-    def test_with_active_verdict_carries_write_suppression_across_threads(
+    def test_with_active_verdict_carries_what_it_may_write_across_threads(
         self, temp_home: Path, sample_sequence_data: dict,
     ):
         """ `_with_active_verdict` already carries THIS thread's
-        active-read verdict across a `ThreadPoolExecutor` worker boundary
-        -- a plain thread-local does not cross it on its own. The write-
-        suppression flag needs the identical carry: `_run_usage_fetches`
-        wraps every pool worker in it, and `_resync_rotated_backup`'s own
-        settle call (the collect pass's no-drift adopt) can run on one of
-        those, fetching the ACTIVE account's usage. An unwrapped thread
-        must see the correctly-scoped default (False), or this test would
-        pin the fallback rather than the carry."""
+        active-read verdict across a `ThreadPoolExecutor` worker boundary."""
         import threading
 
         s, _login, _active_backup = self._setup(sample_sequence_data, temp_home)
-        s._suppress_login_restore_write = True
-        seen: dict[str, bool] = {}
+        s._login_writes = LoginWrites.NONE
+        seen: dict[str, LoginWrites] = {}
 
         def read_it():
-            seen["value"] = s._suppress_login_restore_write
+            seen["value"] = s._login_writes
 
         wrapped = threading.Thread(target=s._with_active_verdict(read_it))
         wrapped.start()
         wrapped.join(3)
-        assert seen["value"] is True, (
+        assert seen["value"] is LoginWrites.NONE, (
             "a fetch-pool worker must inherit the calling thread's "
             "write-suppression, or a demoted engine's own collect-pass "
             "resync could write the live store from inside "
@@ -28821,7 +29909,7 @@ class TestLoginRestore:
         unwrapped = threading.Thread(target=read_it)
         unwrapped.start()
         unwrapped.join(3)
-        assert seen["value"] is False
+        assert seen["value"] is LoginWrites.ALL
 
     def test_settle_keeps_a_live_mcpOAuth_key(
         self, temp_home: Path, sample_sequence_data: dict,
@@ -30092,6 +31180,268 @@ class TestAnEmptySlotLandingAgreesWithTheReadAboutItsStores:
         assert fresh._store._read_active_credentials().value == "", (
             "the landing reported success over a store the read still finds"
         )
+
+class TestALandingThatFailsLeavesWhatWasThere:
+    """Landing on an empty slot clears the live login last, so whatever fails
+    before that leaves the login, the config and the roster as they were."""
+
+    _setup = TestSwitchSkipsBrokenSlots._setup
+    _seed = TestSwitchSkipsBrokenSlots._seed
+
+    _LIVE = json.dumps({"claudeAiOauth": {
+        "accessToken": "sk-1-live", "refreshToken": "rt-1-live",
+    }})
+    _KEY = "a-managed-key"
+
+    def _world(self, temp_home: Path, *, key: bool = False):
+        s = self._setup(temp_home)
+        self._seed(s, 1, "a@example.com")
+        self._seed(s, 2, "b@example.com", creds=False)
+        get_credentials_path().write_text(self._LIVE)
+        config = {"oauthAccount": {
+            "emailAddress": "a@example.com", "accountUuid": "uuid-1",
+        }}
+        if key:
+            config["primaryApiKey"] = self._KEY
+        get_global_config_path().write_text(json.dumps(config))
+        return s
+
+    @staticmethod
+    def _state(s) -> tuple:
+        data = s._get_sequence_data()
+        return (
+            get_credentials_path().read_text(),
+            get_global_config_path().read_text(),
+            data["activeAccountNumber"],
+        )
+
+    @staticmethod
+    def _land(s, caller: str):
+        """The two callers: after the outgoing backup, and direct activation."""
+        return s._perform_switch(
+            "2", emit_output=False, force_activate=caller == "force",
+        )
+
+    @staticmethod
+    def _stashed(s) -> dict:
+        return {
+            (row or {})["reason"]: s._store._read_unclaimed_credential(entry)[0]
+            for entry, row in s._store._list_unclaimed_credentials().items()
+        }
+
+    @pytest.mark.parametrize("caller", ["switch", "force"])
+    @pytest.mark.parametrize("failing", ["config", "roster"])
+    def test_a_failed_write_leaves_the_login_and_the_config(
+        self, temp_home: Path, caller: str, failing: str,
+    ):
+        s = self._world(temp_home, key=True)
+        before = self._state(s)
+        real = s._write_json
+
+        def full_disk(path, data):
+            landing = data.get("activeAccountNumber") == 2
+            config = path == get_global_config_path() and "oauthAccount" not in data
+            if (failing == "config" and config) or (
+                failing == "roster" and path == s.sequence_file and landing
+            ):
+                raise OSError(28, "No space left on device")
+            real(path, data)
+
+        with patch.object(s, "_write_json", full_disk), pytest.raises(
+            SwitchError, match="login was not touched"
+        ):
+            self._land(s, caller)
+
+        assert self._state(s) == before
+
+    @pytest.mark.parametrize("caller", ["switch", "force"])
+    def test_a_clear_that_clears_nothing_undoes_the_writes(
+        self, temp_home: Path, caller: str,
+    ):
+        s = self._world(temp_home)
+        before = self._state(s)
+        real_unlink = Path.unlink
+
+        def read_only(path, *args, **kwargs):
+            if path == get_credentials_path():
+                raise OSError(30, "Read-only file system")
+            return real_unlink(path, *args, **kwargs)
+
+        with patch.object(Path, "unlink", read_only), pytest.raises(
+            SwitchError, match="nothing was switched"
+        ):
+            self._land(s, caller)
+
+        assert self._state(s) == before
+
+    @pytest.mark.parametrize("key", ["empty-string", "also-in-the-keychain"])
+    def test_a_clear_that_only_edits_the_config_is_undone_too(
+        self, temp_home: Path, monkeypatch, block_real_keychain, key: str,
+    ):
+        """The managed-key clear takes ``primaryApiKey`` out of the config
+        this call wrote, which is still this call's own text."""
+        s = self._world(temp_home)
+        config = json.loads(get_global_config_path().read_text())
+        config["primaryApiKey"] = "" if key == "empty-string" else self._KEY
+        get_global_config_path().write_text(json.dumps(config))
+        if key == "also-in-the-keychain":
+            s.platform = Platform.MACOS
+            block_real_keychain.data[(
+                CLAUDE_CODE_MANAGED_KEYCHAIN_SERVICE,
+                macos_keychain.keychain_account_name(),
+            )] = self._KEY
+
+            def locked(service, account):
+                if service == CLAUDE_CODE_MANAGED_KEYCHAIN_SERVICE:
+                    raise KeychainError("locked")
+
+            monkeypatch.setattr(macos_keychain, "delete_password", locked)
+        real_unlink = Path.unlink
+
+        def read_only(path, *args, **kwargs):
+            if path == get_credentials_path():
+                raise OSError(30, "Read-only file system")
+            return real_unlink(path, *args, **kwargs)
+
+        with patch.object(Path, "unlink", read_only), pytest.raises(
+            SwitchError, match="nothing was switched"
+        ) as refused:
+            self._land(s, "switch")
+
+        assert "Could not restore" not in str(refused.value)
+        assert json.loads(get_global_config_path().read_text()) == config
+        assert get_credentials_path().read_text() == self._LIVE
+        assert s._get_sequence_data()["activeAccountNumber"] == 1
+
+    def test_a_partly_done_clear_writes_nothing_back(self, temp_home: Path):
+        s = self._world(temp_home, key=True)
+
+        with patch.object(
+            s._store, "_clear_managed_key", return_value=False
+        ), pytest.raises(SwitchError, match="partly cleared.*cswap unclaimed"):
+            self._land(s, "force")
+
+        assert not get_credentials_path().exists()
+        config = json.loads(get_global_config_path().read_text())
+        assert "oauthAccount" not in config
+        assert s._get_sequence_data()["activeAccountNumber"] == 2
+        assert self._stashed(s)["displaced-by-empty-slot"] == self._LIVE
+
+    def test_a_managed_key_beside_the_login_is_stashed_before_the_clear(
+        self, temp_home: Path,
+    ):
+        s = self._world(temp_home, key=True)
+
+        self._land(s, "switch")
+
+        assert self._stashed(s)["displaced-managed-key"] == self._KEY
+        assert "primaryApiKey" not in json.loads(
+            get_global_config_path().read_text()
+        )
+
+    def test_a_key_that_cannot_be_stashed_refuses_the_landing(
+        self, temp_home: Path,
+    ):
+        s = self._world(temp_home, key=True)
+        before = self._state(s)
+        real = s._store._write_unclaimed_credential
+
+        def full_disk(credentials, meta):
+            if credentials == self._KEY:
+                raise OSError(28, "No space left on device")
+            return real(credentials, meta)
+
+        with patch.object(
+            s._store, "_write_unclaimed_credential", full_disk
+        ), pytest.raises(OSError):
+            self._land(s, "force")
+
+        assert self._state(s) == before
+
+    def test_an_unreadable_managed_key_refuses_before_any_change(
+        self, temp_home: Path,
+    ):
+        s = self._world(temp_home)
+        s.platform = Platform.MACOS
+        before = self._state(s)
+        real = macos_keychain.get_password
+
+        def denied(service, account, *args, **kwargs):
+            if service == "Claude Code":
+                raise KeychainError("denied")
+            return real(service, account, *args, **kwargs)
+
+        with patch.object(
+            macos_keychain, "get_password", denied
+        ), pytest.raises(ClaudeSwitchError, match="managed API key"):
+            self._land(s, "force")
+
+        assert self._state(s) == before
+        assert self._stashed(s) == {}
+
+    @pytest.mark.parametrize("meanwhile, raised, message", [
+        ("another-login", SwitchError, "changed during the switch"),
+        ("unreadable", SwitchError, "could not be read again"),
+        ("interrupt", KeyboardInterrupt, None),
+    ])
+    def test_an_exit_before_the_clear_undoes_the_writes(
+        self, temp_home: Path, meanwhile: str, raised: type, message: str,
+    ):
+        s = self._world(temp_home)
+        _, config, active = self._state(s)
+        newer = json.dumps({"claudeAiOauth": {
+            "accessToken": "sk-new", "refreshToken": "rt-new",
+        }})
+        write = s._write_json
+        read = s._store._read_active_credentials
+        landed = []
+
+        def writing(path, data):
+            write(path, data)
+            if path != s.sequence_file:
+                return
+            landed.append(1)
+            if meanwhile == "another-login":
+                get_credentials_path().write_text(newer)
+            elif meanwhile == "interrupt":
+                raise KeyboardInterrupt
+
+        def reading():
+            if landed and meanwhile == "unreadable":
+                return ActiveCredentials(self._LIVE, True, True)
+            return read()
+
+        with patch.object(s, "_write_json", writing), patch.object(
+            s._store, "_read_active_credentials", reading
+        ), pytest.raises(raised, match=message):
+            self._land(s, "force")
+
+        live = newer if meanwhile == "another-login" else self._LIVE
+        assert self._state(s) == (live, config, active)
+
+    @pytest.mark.parametrize("theirs", [
+        b'{"oauthAccount": {"emailAddress": "n@example.com"}}', b"\xff\xfe",
+    ], ids=["another-login", "undecodable"])
+    def test_a_config_written_meanwhile_is_not_rolled_back(
+        self, temp_home: Path, theirs: bytes,
+    ):
+        s = self._world(temp_home)
+        write = s._write_json
+
+        def writing(path, data):
+            write(path, data)
+            if path == s.sequence_file:
+                get_credentials_path().write_text("{}")
+                get_global_config_path().write_bytes(theirs)
+
+        with patch.object(s, "_write_json", writing), pytest.raises(
+            SwitchError, match="Could not restore .claude.json"
+        ):
+            self._land(s, "force")
+
+        assert get_global_config_path().read_bytes() == theirs
+        assert s._get_sequence_data()["activeAccountNumber"] == 1
+
 
 def test_keychain_blind_probes_rather_than_reading_an_unset_cache(
     temp_home: Path, monkeypatch

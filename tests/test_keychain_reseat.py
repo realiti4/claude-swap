@@ -16,7 +16,7 @@ import pytest
 from claude_swap import credentials, macos_keychain, oauth
 from claude_swap.exceptions import ClaudeCodeLockTimeout
 from claude_swap.models import Platform
-from claude_swap.switcher import ClaudeAccountSwitcher
+from claude_swap.switcher import ClaudeAccountSwitcher, LoginWrites
 from tests.test_autoswitch import EngineHarness
 
 EMAIL = "a@example.com"
@@ -161,7 +161,8 @@ def test_a_pass_that_may_not_reseat_leaves_the_item_as_it_was(
     s, live = _mac(temp_home, block_real_keychain, **setup)
     before = dict(block_real_keychain.data)
     mtime = live.stat().st_mtime
-    s._suppress_login_restore_write = mode == "dry_run"
+    if mode == "dry_run":
+        s._login_writes = LoginWrites.NONE
     if mode == "roster_elsewhere":  # the live identity is slot 1, the roster names slot 2
         data = s._get_sequence_data()
         data["activeAccountNumber"] = 2
@@ -169,12 +170,43 @@ def test_a_pass_that_may_not_reseat_leaves_the_item_as_it_was(
     if mode == "quarantined":  # the engine barred slot 1's generation (e.g. identity-conflict)
         fp = oauth.credential_fingerprint(json.dumps(SLOTS[1][1]))
         (s.backup_dir / "autoswitch_state.json").write_text(
-            json.dumps({"quarantine": {"1": {"refreshTokenFingerprint": fp}}}), encoding="utf-8")
+            json.dumps({"quarantine": {"1": {"email": EMAIL, "refreshTokenFingerprint": fp}}}),
+            encoding="utf-8")
 
     s._build_accounts_info(read_only=mode == "read_only")
 
     assert block_real_keychain.data == before
     assert live.stat().st_mtime == mtime
+    no_refresh.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("key", "email", "recorded", "unbound", "reseated"),
+    [
+        ("2", EMAIL, {"organizationUuid": ""}, False, False),
+        ("1", "b@example.com", {"organizationUuid": ""}, True, True),
+        ("2", EMAIL, {}, False, True),
+        ("1", EMAIL, {"organizationUuid": "other-org"}, False, True),
+    ],
+    ids=[
+        "the-barred-login-moved-here", "the-bar-is-about-the-account-that-left",
+        "no-organisation-and-another-number", "the-address-in-another-organisation",
+    ],
+)
+def test_a_bar_is_about_the_account_it_records_not_its_slot_number(
+    temp_home: Path, block_real_keychain, no_refresh,
+    key, email, recorded, unbound, reseated,
+):
+    """A swap or move changes the number before the engine carries the bar."""
+    s, _live = _mac(temp_home, block_real_keychain, item=_blank())
+    fp = oauth.credential_fingerprint(json.dumps(SLOTS[1][1]))
+    (s.backup_dir / "autoswitch_state.json").write_text(json.dumps({"quarantine": {key: {
+        "email": email, **recorded, "refreshTokenFingerprint": fp,
+        "fingerprintUnknown": unbound}}}), encoding="utf-8")
+
+    s._build_accounts_info()
+
+    assert (json.loads(block_real_keychain.data[KEY]) != _blank()) is reseated
     no_refresh.assert_not_called()
 
 

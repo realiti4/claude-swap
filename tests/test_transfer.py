@@ -1830,6 +1830,21 @@ class TestImportClearsDeadTokenQuarantine:
         assert not entry.token_dead()
         assert entry.auth_dead_strikes == 0
 
+    def test_importing_a_removed_account_drops_its_removal_record(
+        self, temp_home: Path
+    ):
+        s = _linux_switcher(temp_home)
+        _seed_account(s, 1, "alice@example.com")
+        _seed_account(s, 2, "bob@example.com")
+        out = temp_home / "bob.cswap"
+        export_accounts(s, str(out), account="2")
+        s.remove_account("2", assume_yes=True)
+        assert s._get_sequence_data()["removedAccounts"]
+
+        import_accounts(s, str(out), force=False)
+
+        assert s._get_sequence_data()["removedAccounts"] == []
+
     def test_plain_import_replaces_quarantined_slot(
         self, temp_home: Path, capsys
     ):

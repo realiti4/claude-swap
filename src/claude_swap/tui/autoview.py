@@ -423,6 +423,8 @@ class AutoScreen(Screen):
             self._settings,
             self._emit_from_thread,
             dry_run=dry_run,
+            # This view reads the store only, so no other pass renews.
+            renews_in_dry_run=True,
         )
         self._engine = engine
         # A LIVE request the engine could not honor: another LIVE engine holds

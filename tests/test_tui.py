@@ -1980,6 +1980,7 @@ class _FakeEngine:
         self.settings = settings
         self.on_event = on_event
         self.dry_run = dry_run
+        self.kwargs = kwargs
         self.stopped = False
         self.applied_thresholds: list[float] = []
         self.wakes = 0
@@ -2110,6 +2111,8 @@ class TestAutoScreen:
             assert len(fake_engine.instances) == 1
             assert fake_engine.instances[0].dry_run is True
             assert app._store_only is True
+            # Store only, so nothing else renews an expired login.
+            assert fake_engine.instances[0].kwargs["renews_in_dry_run"] is True
             await settle(pilot)
             # engine event reached the log via call_from_thread
             from textual.widgets import RichLog

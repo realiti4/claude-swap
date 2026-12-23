@@ -84,6 +84,7 @@ from claude_swap.switcher import (
     LOGIN_RESTORE_SETTLE_FLOOR_S,
     ClaudeAccountSwitcher,
     LoginRestoreOutcome,
+    LoginWrites,
 )
 from claude_swap.usage_store import (
     STALE_OK_S,
@@ -1389,7 +1390,12 @@ class AutoSwitchEngine:
         dry_run: bool = False,
         state_path: Path | None = None,
         clock: Callable[[], float] = time.time,
+        renews_in_dry_run: bool = False,
     ):
+        """``renews_in_dry_run``: while dry-run or demoted, still renew expired
+        logins. For a frontend with no other pass to do it (the TUI's auto
+        view); without it such an engine writes no login at all."""
+        self.renews_in_dry_run = renews_in_dry_run
         self.switcher = switcher
         self.settings = settings
         # Model(s) whose per-model weekly limit also binds the switch decision
@@ -2064,14 +2070,10 @@ class AutoSwitchEngine:
         moving ``current_account_number()`` at all (see the second call
         site's comment) -- and by ``_next_delay``'s own recheck,
         once the ordinary cadence is computed.
-
-        A suppressed WAITING (``self.dry_run``) is never armed: the write
-        stays suppressed for as long as this engine runs, so nothing here
-        would ever clear it sooner, and arming it would spin every tick at
-        the 1s recheck margin instead of the ordinary cadence for no gain.
         """
         settle = self.switcher._settle_login_restore()
-        if settle is LoginRestoreOutcome.WAITING and not self.dry_run:
+        self._announce_restore()
+        if settle is LoginRestoreOutcome.WAITING:
             # Real wall time, not `self.clock()`: the floor is measured
             # against a real filesystem mtime (or Keychain `mdat`), which
             # only the OS's own clock can be compared against -- `self.clock`
@@ -2095,6 +2097,22 @@ class AutoSwitchEngine:
                 # actually waiting out the margin.
                 self._settle_wait_until = now + LOGIN_RESTORE_RECHECK_MARGIN_S
         return settle
+
+    def _announce_restore(self) -> None:
+        """Say once that a sign-in to another account was undone, whether the
+        engine or its collect pass ran the restore, while that account is
+        still the live one."""
+        num, self.switcher._restored_login_to = (
+            self.switcher._restored_login_to, None,
+        )
+        if num is not None and num == self.switcher.current_account_number():
+            self._emit(NoSwitchEvent(
+                reason="login-restored",
+                detail=(
+                    "a sign-in to another managed account was undone: "
+                    f"Account-{num} is the live login again"
+                ),
+            ))
 
     def _resolve_thresholds(
         self, settings: AutoSwitchSettings | None = None,
@@ -2239,13 +2257,14 @@ class AutoSwitchEngine:
         self._blocked_wait_long = False
         self._idle_hold_slow = False
         self._settle_wait_until = None
-        # A demoted engine forces
-        # `dry_run` True the same way an explicit one does, so this one
-        # flag covers both -- every settle call this tick and every one
-        # `_resync_rotated_backup`'s own collect-path call makes must
-        # refuse to write, the same way every OTHER mutation below is
-        # gated on `dry_run`.
-        self.switcher._suppress_login_restore_write = self.dry_run
+        # A demoted engine is ``dry_run`` too. Covers the whole tick on this
+        # thread, the collector's passes included.
+        if not self.dry_run:
+            self.switcher._login_writes = LoginWrites.ALL
+        elif self.renews_in_dry_run:
+            self.switcher._login_writes = LoginWrites.RENEWALS
+        else:
+            self.switcher._login_writes = LoginWrites.NONE
         if self._stop.is_set():
             # BEFORE the mutators, not among them. `stop()` releases the LIVE
             # lock synchronously and no caller joins the worker, so the
@@ -2275,6 +2294,9 @@ class AutoSwitchEngine:
         # Code's own `/login` write is non-atomic); either way this tick
         # decides nothing from a `current` that is about to change or that
         # cannot yet be acted on.
+        # Only what this tick restores is its to report, not what a refresh
+        # or a switch on the same switcher left behind.
+        self.switcher._restored_login_to = None
         self._tick_settled = self._settle_or_arm_wait() in (
             LoginRestoreOutcome.RESTORED, LoginRestoreOutcome.WAITING,
         )
@@ -2402,6 +2424,7 @@ class AutoSwitchEngine:
         # an account that is no longer live, so this tick decides nothing
         # from it.
         if self.switcher.current_account_number() != current:
+            self._announce_restore()
             return TickOutcome.NO_ACTION
         # The collect's own adopt can ALSO leave `current` unchanged
         # -- the live identity was already D's for the whole tick, and the
@@ -4918,21 +4941,10 @@ class AutoSwitchEngine:
         switch rather than on the state lock, which ``_perform`` already holds
         and which callers reach through this method.
 
-        Never touches the switcher's write suppression:
-        that flag is thread-local, set only by this
-        engine's own tick on its own thread, and a stop can land from
-        elsewhere (the TUI, a SIGTERM handler outside the tick's own frame).
-        Clearing it here on the tick's thread, ahead of ``_stop``, would let
-        a tick past the ``_stop`` gates in ``_tick_inner``/``_next_delay``
-        but not yet at ``_settle_login_restore``'s flag check, read False and
-        write. Left to clear itself: ``_tick_inner`` sets it fresh every
-        tick to ``self.dry_run``, and ``run_loop``'s own ``finally`` clears
-        it unconditionally on every exit path, this ``stop()``'d
-        one included -- the thread this engine last ticked on is not
-        retired, the TUI hands it straight to the next refresh or
-        user-initiated switch through the one shared executor pool, and a
-        stale flag left there would suppress a write for an engine that
-        never asked for it.
+        Never touches the switcher's write level: it is thread-local, set by
+        this engine's own tick on its own thread, and a stop can land from
+        elsewhere. Widening it from there would let a dry-run tick already past
+        its ``_stop`` gates write. ``run_loop``'s ``finally`` puts it back.
         """
         self._stop.set()
         self._wake.set()
@@ -5126,11 +5138,6 @@ class AutoSwitchEngine:
         # do it for an engine that no longer holds LIVE.
         if self._stop.is_set():
             return delay
-        # A suppressed WAITING leaves `_settle_wait_until` unarmed (see
-        # `_settle_or_arm_wait`'s own docstring) -- guard on it too, not
-        # just the outcome, or this falls back to the ordinary cadence
-        # already computed above instead of a `None` arithmetic error.
-        #
         # Guarded the same way `_respect_poll_plan` guards itself: this
         # runs OUTSIDE `tick()`'s own try, on `run_loop`'s thread AFTER
         # `tick()` has returned, and `_settle_or_arm_wait`'s pre-try reads
@@ -5329,17 +5336,8 @@ class AutoSwitchEngine:
                     self.dry_run = True
                     self._release_live()
                 self._emit(event)
-            # UNCONDITIONALLY, on both exit paths. This runs on the
-            # worker's own thread, after its last tick, so it never races
-            # `stop()` (which never touches this thread-local flag at all
-            # -- see `stop()`'s own docstring). The TUI's thread workers
-            # share ONE executor pool, so a thread this engine no longer
-            # ticks on is not retired, it is handed to the next refresh or
-            # user-initiated switch -- leaving the flag conditioned on
-            # `_stop` left it True there whenever `stop()` was the exit,
-            # and the next job on that thread read "waiting: write
-            # suppressed" for an engine that had already stopped.
-            self.switcher._suppress_login_restore_write = False
+            # On every exit: the TUI hands this thread to its next job.
+            self.switcher._login_writes = LoginWrites.ALL
 
 
 # A direct module-level name, not `AutoSwitchEngine._rank_candidates_pass`: a
