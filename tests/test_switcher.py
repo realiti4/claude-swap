@@ -20111,6 +20111,38 @@ class TestConsumeGate:
         with pytest.raises(ConfigError, match="Nothing was changed. Fix the storage"):
             s.swap_accounts("1", "2")
 
+    @pytest.mark.parametrize("holder, refused", [
+        ("2", False), ("1", True), (None, True),
+    ], ids=["another-slots-backup", "this-slots-backup", "no-backup"])
+    def test_the_backup_holding_the_live_login_is_asked_before_the_label(
+        self, temp_home: Path, sample_sequence_data: dict,
+        holder: str | None, refused: bool,
+    ):
+        """A login without ids under a config naming slot 1. Where another
+        slot's backup holds it, it is that slot's login and slot 1 refreshes."""
+        s = self._switcher(sample_sequence_data)
+        live = json.dumps({"claudeAiOauth": {
+            "accessToken": "sk-live", "refreshToken": "rt-live",
+            "expiresAt": 9999999999000,
+        }})
+        s._write_account_credentials("1", "test@example.com", self._OLD)
+        if holder:
+            email = "test@example.com" if holder == "1" else "account2@example.com"
+            s._write_account_credentials(holder, email, live)
+        (temp_home / ".claude.json").write_text(json.dumps(
+            {"oauthAccount": {"emailAddress": "test@example.com"}}
+        ))
+        TestActiveSlotFromLogin._write_live(s, live)
+
+        with patch(
+            "claude_swap.oauth.try_refresh_oauth_credentials",
+            return_value=oauth.RefreshOutcome(self._NEW, None),
+        ) as post:
+            result = s.consume_backup_grant("1", "test@example.com", self._OLD)
+
+        assert post.called is not refused
+        assert bool(result.error) is refused
+
     @pytest.mark.parametrize("identity", ["different-account", "absent"])
     def test_live_store_holding_a_different_account_under_a_rotated_lineage_still_consumes(
         self, temp_home: Path, sample_sequence_data: dict,

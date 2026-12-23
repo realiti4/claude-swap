@@ -3623,8 +3623,9 @@ class ClaudeAccountSwitcher:
                 # grant for the account the live store currently holds,
                 # regardless of which generation. Fail closed on this read
                 # too, same reasoning as the credential read above. The ids
-                # the live login carries say whose it is before the config's
-                # label does (``_live_login_is_slots``).
+                # the live login carries, then the backup that holds it, say
+                # whose it is before the config's label does
+                # (``_live_login_is_slots``).
                 live_oauth = oauth.extract_oauth_data(live_creds or "")
                 # No refresh token there (an empty store, emptied tokens, an
                 # API key, MCP sign-ins alone): nothing in it could be
@@ -3637,7 +3638,8 @@ class ClaudeAccountSwitcher:
                     live_is_this_account = (
                         not signed_out
                         and self._live_login_is_slots(
-                            live_creds, account_num, email, org_uuid
+                            live_creds, account_num, email, org_uuid,
+                            ask_backups=True,
                         )
                     )
                 except ConfigError:
@@ -4851,7 +4853,8 @@ class ClaudeAccountSwitcher:
         return identity is not None and identity == (email, org_uuid or "")
 
     def _live_login_is_slots(
-        self, live: str, account_num: str, email: str, org_uuid: str
+        self, live: str, account_num: str, email: str, org_uuid: str, *,
+        ask_backups: bool = False,
     ) -> bool:
         """Whether the live store, as just read under the lock, is still slot
         ``account_num``'s: the locked refresh's check that no switch or
@@ -4867,7 +4870,9 @@ class ClaudeAccountSwitcher:
 
         The config decides (``_live_identity_matches``) when the ids settle
         nothing: a login without them, an empty or non-OAuth store, a slot
-        with no recorded uuid.
+        with no recorded uuid. With ``ask_backups`` the stored backups are asked
+        before it, as ``_active_slot`` does: this slot's holding the login makes
+        it this slot's, and one other slot's alone makes it that one's.
         """
         ids = oauth.login_account_ids(self._store._without_stripped_ids(live))
         if ids:
@@ -4878,6 +4883,15 @@ class ClaudeAccountSwitcher:
             account = data.get("accounts", {}).get(str(account_num), {})
             if self._login_ids_fit_slot(account, *ids) is False:
                 return False
+        if ask_backups:
+            accounts = (self._get_sequence_data() or {}).get("accounts", {})
+            holders = [
+                num for num, account in accounts.items()
+                if not (ids and self._login_ids_fit_slot(account, *ids) is False)
+                and self._backup_holds_login(accounts, num, live, cached=False)
+            ]
+            if str(account_num) in holders or len(holders) == 1:
+                return str(account_num) in holders
         return self._live_identity_matches(email, org_uuid)
 
     def _is_default_login_from_another_profile(
