@@ -992,8 +992,8 @@ def pytest_collection_modifyitems(items):
 @pytest.hookimpl(wrapper=True, optionalhook=True)
 def pytest_xdist_auto_num_workers(config):
     """A run that names only files or tests gets 1 worker per `::` name and 8
-    per whole file, at most the auto count, and runs a single test in-process.
-    Each worker starts Python and collects again: a single test cannot repay
+    per whole file, at most the auto count; a single `::` name runs in-process.
+    Each worker starts Python and collects again: a few tests rarely repay
     that, a heavy file does. `-n auto` typed by hand follows the same rule; a
     number (`-n 8`) decides for itself."""
     workers = yield
