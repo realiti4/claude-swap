@@ -113,6 +113,6 @@ def test_the_step_on_a_mixed_fleet(temp_home, case):
     assert h.active_number() == taken, (outcome, _reasons(h))
     # The table models alternation only: a row that reaches the expiring rule has left it.
     assert not any(
-        getattr(e, "trigger", "") == "expiring-window" or "expiring account" in getattr(e, "detail", "")
+        getattr(e, "trigger", "") == "expiring-window" or "could not be landed on" in getattr(e, "detail", "")
         for e in h.events
     ), h.events
