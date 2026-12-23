@@ -12056,7 +12056,7 @@ class TestSwitchTargetLivenessGuard:
             {"2": self._identity("b@example.com")}
         )["2"]
         assert struck_entry.auth_dead_strikes == 1
-        # Doubted (fetchedAt precedes struck_at): a single strike never
+        # Doubted (the row has a reading): a single strike never
         # condemns a row with prior success, so the persisted store must
         # NOT read dead — only `struck` (call-scoped) kept it from being
         # reselected within this call.
@@ -12485,9 +12485,9 @@ class TestSwitchTargetLivenessGuard:
     def _seed_prior_success(self, s: ClaudeAccountSwitcher, num: int, email: str) -> None:
         """Record a real prior success so the row carries ``fetchedAt`` —
         every managed account in production does. A FRESH strike this call
-        records is then DOUBTED by ``_strike_is_suspected_race`` (it only
-        binds once ``struck_at >= fetched_at``, and a strike is always later
-        than any earlier success), so ``_slot_token_dead`` alone cannot
+        records is then DOUBTED by ``_strike_is_suspected_race`` (it doubts
+        any first strike on a row with a ``fetchedAt``), so
+        ``_slot_token_dead`` alone cannot
         exclude a just-struck candidate from the very next pass within the
         same ``switch()``/``switch_to()`` call — only a call-scoped
         ``struck`` set can."""
