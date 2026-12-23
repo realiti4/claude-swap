@@ -5428,6 +5428,16 @@ class ClaudeAccountSwitcher:
                 return True
         return False
 
+    @staticmethod
+    def _was_removed(data: dict, uuid: str, org: str) -> bool:
+        """Whether ``cswap remove`` recorded this account. A blank
+        organization on either side matches."""
+        return any(
+            gone.get("uuid") == uuid.strip()
+            and (not org or gone.get("organizationUuid") in ("", org))
+            for gone in data.get("removedAccounts") or []
+        )
+
     def _register_login_as_new_slot(
         self, data: dict, creds: str, resolved: dict
     ) -> bool:
@@ -5456,11 +5466,7 @@ class ClaudeAccountSwitcher:
             )
             return True
         org = (resolved.get("organizationUuid") or "").strip()
-        if any(
-            gone.get("uuid") == uuid.strip()
-            and (not org or gone.get("organizationUuid") in ("", org))
-            for gone in data.get("removedAccounts") or []
-        ):
+        if self._was_removed(data, uuid, org):
             self._store._log_detected_login(
                 creds, slot=None, outcome="refused: account was removed",
                 email=email, uuid=uuid,
@@ -10574,8 +10580,11 @@ class ClaudeAccountSwitcher:
             ident = {num: (email, record.get("organizationUuid") or "")}
             entry = self._usage_store.entries(ident).get(num)
             struck_fp = getattr(entry, "struck_fingerprint", None)
-            # This read can fail where `_slot_token_dead`'s answered.
+            # This read can fail where `_slot_token_dead`'s answered, and a
+            # backup nobody read is never written over.
             stored, unreadable_slot = self._read_account_credentials_ex(num, email)
+            if unreadable_slot:
+                return False
             stored_fp = oauth.credential_fingerprint(stored)
 
             try:
@@ -10602,6 +10611,11 @@ class ClaudeAccountSwitcher:
                 # predates uuid capture, and never against a DIFFERENT uuid.
                 r_uuid = (resolved.get("uuid") or "").strip()
                 r_email = (resolved.get("email") or "").strip().lower()
+                if r_uuid and self._was_removed(
+                    data, r_uuid,
+                    (resolved.get("organizationUuid") or "").strip(),
+                ):
+                    continue
                 via_lineage = False
                 if uuid and r_uuid:
                     if r_uuid != uuid:
@@ -10707,10 +10721,21 @@ class ClaudeAccountSwitcher:
                     # -- the attribution there is the lineage-stamp match
                     # against this slot's own stored backup, confirmed
                     # unambiguous against every sibling slot.
-                    self._write_account_credentials(
-                        num, email, creds, attributed=True
-                    )
-                except (OSError, LockError) as e:
+                    with claude_credentials_lock(timeout=_ADOPT_LOCK_WAIT_S):
+                        # The row and backup decided on above may have moved
+                        # during the wait.
+                        with macos_keychain.fresh_reads():
+                            changed = (
+                                (self._get_sequence_data() or {}) != data
+                                or self._read_account_credentials_ex(num, email)
+                                != (stored, False)
+                            )
+                        if changed:
+                            return False
+                        self._write_account_credentials(
+                            num, email, creds, attributed=True
+                        )
+                except (ClaudeSwitchError, OSError) as e:
                     self._logger.warning(
                         "Could not adopt the stashed login into Account-%s: "
                         "%s. It stays in the stash.", num, e,
@@ -10722,9 +10747,7 @@ class ClaudeAccountSwitcher:
                 # which would announce a re-login and strand the stash row
                 # against the identical-bytes guard.
                 try:
-                    if not unreadable_slot and (
-                        not stored or self._live_is_a_newer_login(creds, stored)
-                    ):
+                    if not stored or self._live_is_a_newer_login(creds, stored):
                         self._stamp_login(num)
                 except OSError as e:
                     self._logger.warning(
@@ -10907,10 +10930,12 @@ class ClaudeAccountSwitcher:
             return False
         # The incoming login is the live one, so the slot's own stored source
         # is its backup, whatever slot the live ids name.
-        # No `unreadable` branch: it reads as "", which the date check below
-        # refuses, `_slot_token_dead` answering False for such a slot.
-        stored, _ = self._read_account_credentials_ex(
+        # A backup nobody read is never written over: the dead verdict below
+        # can come from a read that answered.
+        stored, unreadable = self._read_account_credentials_ex(
             str(foreign_slot), email)
+        if unreadable:
+            return False
         if not self._slot_token_dead(str(foreign_slot), email, is_active=False):
             # A LATER LOGIN DOES NOT WAIT FOR THE SLOT TO DIE. `_refresh_expiry`
             # orders LOGINS -- its docstring carries the property and what
@@ -10919,8 +10944,7 @@ class ClaudeAccountSwitcher:
             incoming_at = _refresh_expiry(credentials)
             stored_at = _refresh_expiry(stored)
             # `newer_login` also absorbs same-lineage stamp jitter. Equal or
-            # undated orders nothing either -- absent field, or a failed read
-            # (`_ex` gives "" for both).
+            # undated orders nothing either.
             if not newer_login(incoming_at, stored_at):
                 return False
         if oauth.refresh_token_spent(credentials):

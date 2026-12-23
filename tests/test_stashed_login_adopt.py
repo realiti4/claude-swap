@@ -13,13 +13,14 @@ of a day later -- all of it time in which the remedy was already on disk.
 
 import json
 import time
+from contextlib import contextmanager
 
 import pytest
 
 from claude_swap import oauth
 from claude_swap import switcher as switcher_module
 from claude_swap.credentials import ActiveCredentials
-from claude_swap.exceptions import LockError
+from claude_swap.exceptions import ClaudeCodeLockTimeout, LockError
 from claude_swap.locking import FileLock
 from claude_swap.switcher import ClaudeAccountSwitcher
 from claude_swap.json_output import USAGE_RELOGIN_REQUIRED, USAGE_TOKEN_EXPIRED
@@ -1521,4 +1522,98 @@ class TestAnUnresolvedStashRowHealsOnLineage:
             "2", "owner@example.com")
         assert oauth.credential_fingerprint(stored) == \
             oauth.credential_fingerprint(g1)
+        assert entry_id in switcher._store._list_unclaimed_credentials()
+
+
+class TestWhatAnAdoptRefuses:
+    _STAMP = _NOW_MS + 20 * _DAY_MS
+
+    @pytest.fixture
+    def switcher(self, temp_home, mock_claude_config, sample_sequence_data):
+        sw = ClaudeAccountSwitcher()
+        sw._setup_directories()
+        sample_sequence_data["accounts"]["2"]["email"] = "owner@example.com"
+        sample_sequence_data["accounts"]["2"]["uuid"] = "uuid-owner"
+        sw._write_json(sw.sequence_file, sample_sequence_data)
+        sw._write_account_credentials(
+            "2", "owner@example.com", _dated("rt-g1", self._STAMP))
+        _strike(sw, creds=_dated("rt-g1", self._STAMP))
+        return sw
+
+    def _row(self, sw, creds, uuid="uuid-owner", org=""):
+        return sw._store._write_unclaimed_credential(creds, {
+            "reason": "foreign",
+            "configSlot": "1",
+            "resolvedIdentity": {
+                "uuid": uuid, "email": "owner@example.com",
+                "organizationUuid": org,
+            },
+        })
+
+    @pytest.mark.parametrize("door", ["stash", "switch"])
+    def test_a_backup_that_cannot_be_read_is_not_written_over(
+        self, switcher, monkeypatch, door,
+    ):
+        """The dead verdict read the backup; the adopt's own read fails."""
+        monkeypatch.setattr(switcher, "_slot_token_dead", lambda *a, **k: True)
+        monkeypatch.setattr(
+            switcher, "_read_account_credentials_ex", lambda *a, **k: ("", True))
+        written = []
+        monkeypatch.setattr(
+            switcher, "_write_account_credentials",
+            lambda *a, **k: written.append(a))
+        incoming = _dated("rt-g2", self._STAMP)
+
+        if door == "switch":
+            adopted = switcher._adopt_into_dead_slot(
+                "2", incoming, switcher._get_sequence_data())
+        else:
+            self._row(switcher, incoming)
+            adopted = switcher._adopt_stashed_login_for_slot(
+                "2", "owner@example.com")
+
+        assert adopted is False
+        assert written == []
+
+    def test_a_removed_accounts_login_is_not_taken_on_the_address(self, switcher):
+        data = switcher._get_sequence_data()
+        data["accounts"]["2"]["uuid"] = ""
+        data["removedAccounts"] = [
+            {"uuid": "uuid-gone", "organizationUuid": "org-gone"}]
+        switcher._write_json(switcher.sequence_file, data)
+        entry_id = self._row(
+            switcher, _dated("rt-gone", self._STAMP),
+            uuid="uuid-gone", org="org-gone")
+
+        assert switcher._adopt_stashed_login_for_slot(
+            "2", "owner@example.com") is False
+        assert entry_id in switcher._store._list_unclaimed_credentials()
+
+    @pytest.mark.parametrize("moved", ["roster", "backup", "lock"])
+    def test_what_changes_during_the_wait_for_claude_codes_lock_stops_the_adopt(
+        self, switcher, monkeypatch, moved,
+    ):
+        entry_id = self._row(switcher, _dated("rt-g2", self._STAMP))
+        written = _dated("rt-signed-in-meanwhile", self._STAMP)
+
+        @contextmanager
+        def during_the_wait(**_kw):
+            if moved == "lock":
+                raise ClaudeCodeLockTimeout("held")
+            if moved == "roster":  # a writer that takes no slot lock
+                data = switcher._get_sequence_data()
+                data["accounts"]["2"]["alias"] = "other"
+                switcher._write_json(switcher.sequence_file, data)
+            else:
+                switcher._write_account_credentials(
+                    "2", "owner@example.com", written)
+            yield
+
+        monkeypatch.setattr(
+            switcher_module, "claude_credentials_lock", during_the_wait)
+
+        assert switcher._adopt_stashed_login_for_slot(
+            "2", "owner@example.com") is False
+        assert switcher._read_account_credentials("2", "owner@example.com") == (
+            written if moved == "backup" else _dated("rt-g1", self._STAMP))
         assert entry_id in switcher._store._list_unclaimed_credentials()

@@ -17111,13 +17111,13 @@ class TestQuarantineRecordedBlind:
         self, harness, by
     ):
         """The check before the adopt read the backup, the read beside the
-        store does not."""
+        store does not. A session profile's login is stored undated; a
+        set-aside one is left where it is."""
         def added() -> str:
             return harness.switcher._get_sequence_data()["accounts"]["2"]["added"]
 
-        harness.switcher._write_account_credentials(
-            "2", "b@example.com", _dated_creds("old")
-        )
+        old = _dated_creds("old")
+        harness.switcher._write_account_credentials("2", "b@example.com", old)
         _bar_blind(harness)
         rotated = _dated_creds("new", issued=1)
         if by == "run":
@@ -17157,13 +17157,13 @@ class TestQuarantineRecordedBlind:
                     "2", "b@example.com", ""
                 )
             else:
-                assert harness.switcher._adopt_stashed_login_for_slot(
+                assert not harness.switcher._adopt_stashed_login_for_slot(
                     "2", "b@example.com"
                 )
 
         assert harness.switcher._read_account_credentials(
             "2", "b@example.com"
-        ) == rotated, "premise: adopted"
+        ) == (rotated if by == "run" else old)
         assert added() == before
         assert "2" in _release_pass(harness)
 
