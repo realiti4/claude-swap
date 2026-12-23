@@ -460,15 +460,11 @@ def due_candidates(
 ) -> list[str]:
     """Every due candidate, least recently attempted or measured first.
 
-    Due = past its ``nextPollAt``, and not in backoff, held
+    Due = past its ``nextPollAt``, and not sentinelled, in backoff, held
     (``UsageStore.adopt``), at its hourly attempt cap or struck: ``reserve()``
-    refuses those, so picking one wastes the pass. Sentinel accounts have
-    nothing to fetch. ``token_dead()`` is asked unbound (no ``stored_fp``): the
-    collector has already healed or sentinelled what it could decide.
-
-    The auto engine polls every due alternate once per pass, so none waits past
-    its decision trust. Poll plans (``nextPollAt``/``pollIntervalS``) are
-    written by whichever collector fetched, so every surface shares them.
+    would refuse it. ``token_dead()`` is asked unbound (no ``stored_fp``), since
+    the collector has already healed or sentinelled what it could decide. The
+    auto engine polls every due alternate once per pass.
     """
     due: list[tuple[float, str]] = []
     for num in candidates:
@@ -1469,12 +1465,10 @@ class UsageStore:
     ) -> None:
         """Persist the scheduler's per-slot ``(nextPollAt, pollIntervalS)``.
 
-        A no-plan row's day-long plan is never pulled earlier here: the
-        switch-time replan targets ``now`` for any row with a failure count,
-        which would ask a no-plan token once per switch-in. Only a later plan
-        replaces it; `clear_dead_token` is the one way to drop it. Neither
-        field touched here is ``backoffUntil``, so a live 429 wall is never
-        shortened by a replan.
+        A no-plan row's day-long plan is never pulled earlier: the switch-time
+        replan targets ``now`` for any row with a failure count, which would ask
+        a no-plan token once per switch-in. `clear_dead_token` alone drops it.
+        ``backoffUntil`` is untouched, so no replan shortens a 429 wall.
         """
         if not plans:
             return

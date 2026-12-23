@@ -150,7 +150,7 @@ def test_the_weekly_walled_capture_renders_no_5h_and_its_7d_at_100():
 
 def test_the_both_title_labels_its_numbers():
     both = menubar.MenuBarSettings(title_pct="both", show_account_name=False)
-    # A 7d figure must never sit where the 5h one used to.
+    # A 7d figure must never sit in the 5h one's place.
     assert menubar.format_title("a@x.com", _usage("idle"), both) == f"{menubar.ICON} 7d 100%"
 
 

@@ -397,7 +397,7 @@ def try_refresh_oauth_credentials(
     A redirect from the token address is not followed (:func:`open_no_redirect`)
     and comes back as ``transient``.
 
-    ``slot`` is logging only (an account number, when the caller has one) —
+    ``slot`` is logging only (an account number, when the caller has one):
     without it the "Refresh POST for account" line reads None, and the log
     cannot tell which slot's grant was posted.
     """
@@ -706,7 +706,7 @@ def fetch_oauth_profile(access_token: str) -> dict | None:
     ``GET /api/oauth/profile`` answers the one question the credential bytes
     can't: *whose* token is this. Returns ``{"uuid", "email",
     "organizationUuid"}`` (plus ``"subscriptionType"`` / ``"rateLimitTier"``
-    when the response names them) or None on any failure — callers treat None as
+    when the response names them) or None on any failure; callers treat None as
     "unresolvable", never as an error. The identity oracle is strictly
     advisory (a switch proceeds pre-fix on None), so the boundary is strict
     the other way: a response counts as resolved only when it carries a
