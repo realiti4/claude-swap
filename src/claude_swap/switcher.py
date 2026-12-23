@@ -10690,14 +10690,7 @@ class ClaudeAccountSwitcher:
                 # DROPPED ONLY AFTER THE WRITE LANDED. A stash row outliving its
                 # adoption is listed forever; one dropped before it would lose the
                 # only copy.
-                try:
-                    self._store._remove_unclaimed_credential(entry_id)
-                except OSError as e:
-                    self._logger.warning(
-                        "Adopted the stashed login into Account-%s but could not "
-                        "drop stash entry %s (%s); `cswap unclaimed --purge` "
-                        "removes it.", num, entry_id, e,
-                    )
+                self._retire_stash_entry(entry_id, num)
                 self._logger.info(
                     "Account-%s (%s): adopted a login that was set aside while "
                     "this slot was still healthy; its quarantine was lifted.",

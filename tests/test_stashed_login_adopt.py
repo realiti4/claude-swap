@@ -19,6 +19,7 @@ import pytest
 from claude_swap import oauth
 from claude_swap import switcher as switcher_module
 from claude_swap.credentials import ActiveCredentials
+from claude_swap.exceptions import LockError
 from claude_swap.locking import FileLock
 from claude_swap.switcher import ClaudeAccountSwitcher
 from claude_swap.json_output import USAGE_RELOGIN_REQUIRED, USAGE_TOKEN_EXPIRED
@@ -731,6 +732,32 @@ class TestTheCollectPassReachesTheStash:
         stored, _ = sw._read_account_credentials_ex("2", "owner@example.com")
         assert oauth.credential_fingerprint(stored) == \
             oauth.credential_fingerprint(FRESH)
+
+    def test_a_row_that_cannot_be_dropped_does_not_fail_the_pass(
+        self, temp_home, mock_claude_config, sample_sequence_data, monkeypatch
+    ):
+        sw = self._switcher(sample_sequence_data)
+        entry_id = sw._store._write_unclaimed_credential(FRESH, {
+            "reason": "foreign",
+            "configSlot": "1",
+            "resolvedIdentity": {"uuid": "uuid-owner",
+                                 "email": "owner@example.com",
+                                 "organizationUuid": None},
+        })
+
+        def locked(_entry_id):
+            raise LockError("the manifest lock is held")
+
+        monkeypatch.setattr(sw._store, "_remove_unclaimed_credential", locked)
+
+        entries = sw._collect_usage_entries(sw._build_accounts_info(),
+                                            fetch=set())
+
+        assert entries["2"].sentinel != USAGE_RELOGIN_REQUIRED
+        stored, _ = sw._read_account_credentials_ex("2", "owner@example.com")
+        assert oauth.credential_fingerprint(stored) == \
+            oauth.credential_fingerprint(FRESH)
+        assert entry_id in sw._store._list_unclaimed_credentials()
 
     def test_a_read_only_pass_leaves_the_stashed_login_where_it_is(
         self, temp_home, mock_claude_config, sample_sequence_data
