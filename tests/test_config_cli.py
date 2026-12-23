@@ -58,9 +58,20 @@ class TestConfigList:
             "usage.headerProbe",
             "usage.fableProbe",
             "usage.requestLog",
+            "autoswitch.preWarmReserves",
+            "autoswitch.preWarmActive",
+            "resume.slackSeconds",
+            "resume.onSwitch",
+            "resume.maxConsecutive",
+            "resume.notify",
+            "resume.enabled",
+            "resume.maxWaitHours",
+            "resume.switchOnStop",
+            "resume.autoCopy",
+            "resume.copyAfterSeconds",
         ):
             assert key in out
-        assert out.count("(default)") == 17
+        assert out.count("(default)") == 28
 
     def test_set_key_not_marked_default(self, temp_home, capsys):
         _run(["set", "autoswitch.cooldownSeconds", "600"], capsys)
@@ -87,7 +98,7 @@ class TestConfigList:
         assert payload["schemaVersion"] == 1
         assert payload["path"].endswith("settings.json")
         by_key = {entry["key"]: entry for entry in payload["settings"]}
-        assert len(by_key) == 17
+        assert len(by_key) == 28
         assert by_key["claude.disableAccountDialog"]["value"] is False
         assert by_key["claude.disableAccountDialog"]["isSet"] is False
         assert by_key["autoswitch.threshold"]["value"] == 90.0

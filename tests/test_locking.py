@@ -180,64 +180,70 @@ class TestFileLock:
         assert lock._lock_file is None
 
 
-def _hold_lock_process(lock_path: str, duration: float, ready_event, done_event):
-    """Helper function to hold a lock in a subprocess."""
+# Starting a child process on a loaded machine can take several seconds, so the
+# waits on it are generous; a test that passes never waits this long.
+CHILD_WAIT_S = 60.0
+
+
+def _hold_lock_process(lock_path: str, ready_event, release_event, done_event):
+    """Hold the lock in a subprocess from ``ready_event`` until ``release_event``."""
     lock = FileLock(Path(lock_path))
-    if lock.acquire(timeout=5.0):
+    if lock.acquire(timeout=CHILD_WAIT_S):
         ready_event.set()  # Signal that lock is held
-        time.sleep(duration)
+        release_event.wait(timeout=CHILD_WAIT_S)
         lock.release()
     done_event.set()
+
+
+def _start_holder(lock_path: Path):
+    """Start a process that holds ``lock_path``.
+
+    Returns ``(process, ready_event, release_event, done_event)``.
+    """
+    ready_event = multiprocessing.Event()
+    release_event = multiprocessing.Event()
+    done_event = multiprocessing.Event()
+    p = multiprocessing.Process(
+        target=_hold_lock_process,
+        args=(str(lock_path), ready_event, release_event, done_event),
+    )
+    p.start()
+    return p, ready_event, release_event, done_event
 
 
 class TestFileLockConcurrency:
     """Test concurrent access to file locks."""
 
     def test_concurrent_access_blocked(self, tmp_path: Path):
-        """Test that concurrent processes are blocked."""
+        """A lock held by another process is not acquired here while it holds it."""
         lock_path = tmp_path / ".lock"
+        p, ready_event, release_event, _ = _start_holder(lock_path)
+        try:
+            assert ready_event.wait(timeout=CHILD_WAIT_S), "the holder never took the lock"
 
-        ready_event = multiprocessing.Event()
-        done_event = multiprocessing.Event()
+            lock = FileLock(lock_path)
+            result = lock.acquire(timeout=0.5)
 
-        # Start process that holds the lock
-        p = multiprocessing.Process(
-            target=_hold_lock_process,
-            args=(str(lock_path), 2.0, ready_event, done_event),
-        )
-        p.start()
-
-        # Wait for the subprocess to acquire the lock
-        ready_event.wait(timeout=5.0)
-
-        # Now try to acquire - should fail fast
-        lock = FileLock(lock_path)
-        result = lock.acquire(timeout=0.5)
-
-        assert result is False
-
-        # Clean up
-        p.join(timeout=5.0)
-        if p.is_alive():
-            p.terminate()
+            assert result is False
+        finally:
+            release_event.set()
+            p.join(timeout=CHILD_WAIT_S)
+            if p.is_alive():
+                p.terminate()
 
     def test_lock_acquired_after_process_exits(self, tmp_path: Path):
-        """Test that lock can be acquired after holding process exits."""
+        """The lock is free again once the process that held it has let go and exited."""
         lock_path = tmp_path / ".lock"
-
-        ready_event = multiprocessing.Event()
-        done_event = multiprocessing.Event()
-
-        # Start process that holds the lock briefly
-        p = multiprocessing.Process(
-            target=_hold_lock_process,
-            args=(str(lock_path), 0.5, ready_event, done_event),
-        )
-        p.start()
-
-        # Wait for subprocess to finish
-        done_event.wait(timeout=5.0)
-        p.join(timeout=5.0)
+        p, ready_event, release_event, done_event = _start_holder(lock_path)
+        try:
+            assert ready_event.wait(timeout=CHILD_WAIT_S), "the holder never took the lock"
+        finally:
+            release_event.set()
+            p.join(timeout=CHILD_WAIT_S)
+            if p.is_alive():
+                p.terminate()
+        assert done_event.is_set()
+        assert p.exitcode == 0
 
         # Now we should be able to acquire
         lock = FileLock(lock_path)

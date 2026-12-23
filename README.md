@@ -22,10 +22,48 @@
 
 Easily switch between multiple Claude accounts without logging out, or let it switch for you before you hit a rate limit. Track usage for every account in a live dashboard, and run accounts in parallel. Works with both the Claude Code CLI and the VS Code extension.
 
+> **This is a fork of [realiti4/claude-swap](https://github.com/realiti4/claude-swap)**,
+> kept in sync with upstream, with these additions:
+> - **Auto-continue** (`cswap resume`): sessions a usage limit stopped carry
+>   on by themselves as soon as an account switch lands or the limit resets.
+>   Google Antigravity conversations too, after a model quota resets (`cswap agy`)
+> - **Pre-warming**: start idle accounts' 5-hour windows early, including the
+>   active account (`autoswitch.preWarmReserves` / `autoswitch.preWarmActive`)
+> - **Desktop notifications** on account switches and when every account is
+>   exhausted (`cswap auto --notify/--no-notify`)
+> - **Max-drain preset** (`cswap config apply-preset max-drain`) and
+>   `cswap add --count N` to register several accounts in a row
+> - **Windows autostart** for `cswap auto` and setup guides in [`docs/`](./docs/)
+>
+> Internals of the fork's features: [docs/HOW-IT-WORKS.md](./docs/HOW-IT-WORKS.md).
+
+## Quick start (Windows)
+
+```powershell
+pip install pipx
+pipx install claude-swap   # or: pip install -e .  from this repo
+cswap add                  # register account 1 (opens browser)
+cswap add                  # register account 2
+cswap config apply-preset max-drain
+cswap auto                 # start the loop — notifications on by default
+```
+
+Full guide: [docs/SETUP.md](./docs/SETUP.md) | Windows-specific: [docs/WINDOWS.md](./docs/WINDOWS.md) | Auto-continue: [docs/AUTO-CONTINUE.md](./docs/AUTO-CONTINUE.md) | Internals (how it all works): [docs/HOW-IT-WORKS.md](./docs/HOW-IT-WORKS.md)
+
+---
+
 ## Installation
 
 ```bash
 uv tool install claude-swap     # or: pipx install claude-swap
+```
+
+### From this fork (latest changes)
+
+```bash
+git clone https://github.com/dabirideji/claude-swap
+cd claude-swap
+pip install -e .
 ```
 
 ### Updating
@@ -144,6 +182,54 @@ Defaults like the threshold and cooldown are configurable with `cswap config set
 
 The exact rules (margins, landing, polling cadence, tier handling) are in [docs/auto-switch.md](https://github.com/realiti4/claude-swap/blob/main/docs/auto-switch.md).
 
+<details>
+<summary>Pre-warming: start 5-hour windows early</summary>
+
+A 5-hour window only starts on your first real message, and you can't get
+the quota back until it resets. Pinging an idle account early (one 1-token
+request to the cheapest model) starts its clock while you're not using it,
+so its reset lands sooner once you finally need it.
+
+```bash
+cswap config set autoswitch.preWarmReserves true   # every idle reserve account
+cswap config set autoswitch.preWarmActive true     # the active account too
+```
+
+`cswap auto` pings an account only when it has no window running, at most
+once per window, and backs off when a ping fails. The active account's ping
+uses the live login strictly read-only: it never refreshes it (`cswap auto`'s
+usage polling keeps that token fresh under Claude Code's own lock protocol)
+and skips the ping if the token has expired.
+
+</details>
+
+### Auto-continue after usage limits
+
+When a usage limit stops a Claude Code session mid-task, claude-swap can carry
+it on by itself the moment there's capacity again. That's usually seconds
+after `cswap auto` switches accounts, or right after the limit resets. No more
+typing "carry on" in every session:
+
+```bash
+cswap resume install     # adds a StopFailure hook to Claude Code (snapshotted first)
+cswap resume status      # what's waiting, continued, or stopped
+cswap resume now --all   # continue every waiting session right away
+```
+
+To check that it works, type `run cswap resume test, then stop` in any Claude
+Code chat. About 10 seconds after Claude's reply, the chat gets a TEST
+message and answers it by itself.
+
+Needs Claude Code 2.1.234+ on Windows (2.1.224+ elsewhere). Tested on Windows
+with Claude Code 2.1.314; the terminal UI and macOS/Linux are not tested yet.
+How it works, settings and caveats: [docs/AUTO-CONTINUE.md](./docs/AUTO-CONTINUE.md).
+
+Google Antigravity (the VS Code extension) gets the same: `cswap agy install`
+adds a small Antigravity plugin, and a conversation a model quota stopped
+carries on once that quota resets. `cswap agy usage` shows the quota. Tested on
+Windows with extension 1.14.0; see
+[docs/AUTO-CONTINUE.md](./docs/AUTO-CONTINUE.md#google-antigravity).
+
 ### Run multiple accounts at the same time (session mode)
 
 Launch Claude Code as a specific account in the current terminal only — every other terminal and the VS Code extension stay on your default account, so two accounts can work in parallel.
@@ -217,6 +303,8 @@ This replaces the stored login without creating a duplicate, whether or not it i
 cswap run 2                     # Run an account in this terminal only (session mode)
 cswap rc 2 laptop -w            # Remote Control named laptop, each new session in its own git worktree
 cswap auto                      # Auto-switch when nearing rate limits (see above)
+cswap resume install            # Auto-continue sessions a usage limit stopped (see above)
+cswap agy install               # Same for Google Antigravity conversations (see above)
 cswap config                    # Show or edit settings (see Configuration below)
 cswap list                      # Show all accounts with 5h/7d usage and reset times
 cswap list --token-status       # Add source-labelled OAuth token diagnostics
@@ -225,6 +313,7 @@ cswap status                    # Show current account
 cswap login --email me@x.com    # Sign in to another account, pre-filling its address
 cswap add --slot 3              # Add account to a specific slot (prompts before overwrite)
 cswap add --alias dev           # Add account and give it a short alias
+cswap add --count 3             # Add 3 accounts in a row, pausing between each
 cswap remove 2                  # Remove an account (--yes skips the confirmation prompt)
 cswap disable 2                 # Hold an account out of auto-rotation (keeps its login)
 cswap enable 2                  # Return a disabled account to rotation
@@ -338,6 +427,7 @@ cswap config set usage.headerProbe true   # opt in: setup-token usage via a 1-to
 cswap config set usage.fableProbe true    # opt in: also their Fable weekly limit, via a 1-token Fable request
 cswap config set usage.requestLog true    # opt in: log one line per usage request (slot, token tag, request id, cf-ray)
 cswap config unset autoswitch.threshold   # back to the default
+cswap config apply-preset max-drain       # squeeze 99.9% out of each account, in one shot
 cswap config path                         # where settings.json lives
 ```
 
