@@ -79,7 +79,7 @@ class AutoSwitchSettings:
     interval_seconds: float = 60.0
     cooldown_seconds: float = 300.0
     hysteresis_pct: float = 10.0
-    strategy: str = "best"  # Opt-in alternatives are in AUTOSWITCH_STRATEGIES.
+    strategy: str = "consume-first"  # Default; opt-in alternatives are in AUTOSWITCH_STRATEGIES.
     include_api_key_accounts: bool = False
     decision_log: bool = False
     unhealthy_ticks: int = 3
