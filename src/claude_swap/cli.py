@@ -2214,8 +2214,8 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
         "--read-only",
         action="store_true",
         help=(
-            "Refresh nothing, save nothing and ask nothing "
-            "(use with 'list' or 'status')"
+            "Refresh nothing, save nothing and ask nothing, except that a "
+            "legacy state folder still moves (use with 'list' or 'status')"
         ),
     )
     parser.add_argument(

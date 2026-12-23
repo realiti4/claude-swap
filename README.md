@@ -412,7 +412,7 @@ Every payload carries a `schemaVersion` (currently `1`); on a handled error stdo
 
 </details>
 
-Add `--read-only` to `list` or `status` to refresh nothing, save nothing and ask nothing.
+Add `--read-only` to `list` or `status` to refresh nothing, save nothing and ask nothing. The one exception: a legacy state folder still moves to its new place.
 
 `cswap auto --json` emits an event *stream* instead — one JSON object per line (`{"schemaVersion":1,"event":"switch","ts":…, …}` with kinds like `poll`, `switch`, `no-switch`, `account-quarantined`, `all-exhausted`, `error`). The contract is additive: new kinds and fields may appear, so scripts should ignore unknown ones.
 
