@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 import pytest
 
-from claude_swap import oauth, poll_policy
+from claude_swap import oauth, poll_policy, signin
 from claude_swap.autoswitch import (
     IDLE_HOLD_MAX_S,
     NO_RESET_FALLBACK_S,
@@ -34,6 +34,7 @@ from claude_swap.usage_store import BACKOFF_CAP_S, FetchRecord, UsageEntry
 from claude_swap.models import Platform
 from claude_swap.settings import AutoSwitchSettings, settings_path
 from claude_swap.switcher import ClaudeAccountSwitcher
+from claude_swap.transfer import FORMAT_VERSION, import_accounts
 import functools
 import re
 import time
@@ -2800,6 +2801,160 @@ class TestFreshening:
         assert h.active_number() == 1
 
 
+def _oauth_creds(tag: str) -> str:
+    return json.dumps({"claudeAiOauth": {
+        "accessToken": f"sk-ant-oat01-{tag}", "refreshToken": f"rt-{tag}",
+        "expiresAt": 99999999999000,
+    }})
+
+
+def _stored_config_for_b() -> dict:
+    return {"oauthAccount": {
+        "emailAddress": "b@example.com", "accountUuid": "uuid-2",
+    }}
+
+
+def _live_as_b(h: EngineHarness, creds: str) -> None:
+    h.make_live("b@example.com", 2)
+    (h.temp_home / ".claude" / ".credentials.json").write_text(creds)
+
+
+def _store_by_login(h: EngineHarness, tag: str) -> None:
+    result = signin.SignIn(
+        email="b@example.com",
+        organization_uuid="",
+        organization_name="",
+        account_uuid="uuid-2",
+        credentials=_oauth_creds(tag),
+        config=json.dumps(_stored_config_for_b()),
+    )
+    with patch("claude_swap.signin.require_code_input"), \
+            patch("claude_swap.signin.run", return_value=result):
+        h.switcher.login_account("2")
+
+
+def _store_by_add(h: EngineHarness, tag: str) -> None:
+    _live_as_b(h, _oauth_creds(tag))
+    h.switcher.add_account()
+
+
+def _store_by_add_slot(h: EngineHarness, tag: str) -> None:
+    _live_as_b(h, _oauth_creds(tag))
+    h.switcher.add_account(slot=2, assume_yes=True)
+
+
+def _store_by_token(h: EngineHarness, tag: str) -> None:
+    h.switcher.add_account_from_token(
+        f"sk-ant-oat01-{tag}", email="b@example.com"
+    )
+
+
+def _store_by_import(h: EngineHarness, tag: str, *, force: bool = False) -> None:
+    bundle = h.temp_home / "backup.cswap"
+    bundle.write_text(json.dumps({"version": FORMAT_VERSION, "accounts": [{
+        "number": 2,
+        "email": "b@example.com",
+        "uuid": "uuid-2",
+        "added": "2023-01-01T00:00:00Z",
+        "credentials": json.loads(_oauth_creds(tag)),
+        "config": _stored_config_for_b(),
+    }]}))
+    # A plain import replaces only a slot marked dead.
+    with patch.object(h.switcher, "_slot_token_dead", return_value=not force):
+        import_accounts(h.switcher, str(bundle), force=force)
+
+
+def _bar_blind(h: EngineHarness) -> None:
+    """Bar slot 2 while its backup cannot be read, before any readable tick."""
+    store = h.switcher._store
+    real_read = store._read_account_credentials
+
+    def unreadable(account_num, email, failed=None, cached=False):
+        if account_num == "2":
+            if failed is not None:
+                failed.append(True)
+            return ""
+        return real_read(account_num, email, failed, cached=cached)
+
+    with patch.object(
+        store, "_read_account_credentials", side_effect=unreadable
+    ), patch(
+        "claude_swap.autoswitch._now_iso", return_value="2024-06-01T00:00:00Z"
+    ):
+        h.engine._quarantine("2", "b@example.com", "identity-conflict")
+    assert h.state()["quarantine"]["2"]["refreshTokenFingerprint"] is None
+
+
+def _release_pass(h: EngineHarness) -> dict:
+    h.engine._release_recovered_quarantines(h.engine._read_state())
+    return h.state().get("quarantine") or {}
+
+
+class TestQuarantineRecordedBlind:
+    """A bar whose login was never read is lifted by any new login stored
+    into its slot, and by nothing else that stores."""
+
+    @pytest.mark.parametrize(
+        "store",
+        [
+            _store_by_login, _store_by_add, _store_by_add_slot,
+            _store_by_token, _store_by_import,
+        ],
+        ids=["login", "add", "add-slot", "add-token", "import"],
+    )
+    def test_a_new_login_lifts_it(self, harness, store):
+        _bar_blind(harness)
+
+        store(harness, "new")
+
+        harness.events.clear()
+        assert "2" not in _release_pass(harness)
+        assert any(isinstance(e, UnquarantineEvent) for e in harness.events)
+
+    @pytest.mark.parametrize(
+        "store",
+        [
+            _store_by_add, _store_by_token,
+            functools.partial(_store_by_import, force=True),
+        ],
+        ids=["add", "add-token", "import-force"],
+    )
+    def test_the_same_login_stored_again_keeps_the_stamp(self, harness, store):
+        def added() -> str:
+            return harness.switcher._get_sequence_data()["accounts"]["2"]["added"]
+
+        store(harness, "same")
+        before = added()
+        later = "2030-01-01T00:00:00Z"
+        with patch("claude_swap.switcher.get_timestamp", return_value=later), \
+                patch("claude_swap.transfer.get_timestamp", return_value=later):
+            store(harness, "same")
+
+        assert added() == before
+
+    def test_a_read_between_the_credential_and_the_stamp_does_not_keep_it(
+        self, harness
+    ):
+        """A tick can read the new login before the roster says it is new,
+        and binds it to the bar. The stamp that follows still lifts it."""
+        _bar_blind(harness)
+        real_write = harness.switcher._write_account_credentials
+        seen: list[dict] = []
+
+        def write_then_tick(num, email, creds):
+            real_write(num, email, creds)
+            seen.append(_release_pass(harness))
+
+        with patch.object(
+            harness.switcher, "_write_account_credentials",
+            side_effect=write_then_tick,
+        ):
+            _store_by_login(harness, "new")
+
+        assert "2" in seen[0], "premise: the tick in between kept the bar"
+        assert "2" not in _release_pass(harness)
+
+
 class TestQuarantineLifecycle:
     def test_quarantine_persists_across_engine_instances(self, harness):
         harness.engine._quarantine("2", "b@example.com", "invalid_grant")
@@ -2857,6 +3012,311 @@ class TestQuarantineLifecycle:
         state = harness.state()
         assert state["lastSwitchAt"] == 123.0
         assert "3" in state["quarantine"]
+
+    def test_a_quarantine_recorded_blind_is_not_lifted_by_a_readable_tick(
+        self, harness
+    ):
+        """Guarding the RELEASE is half of it: the RECORD can be blind too.
+
+        A read that failed when the quarantine was written fingerprints as
+        None -- the same value a genuinely ABSENT backup records -- and the
+        release then reads any later readable credential as "the user
+        replaced it". The credential here never changes.
+        """
+        store = harness.switcher._store
+        real_read = store._read_account_credentials
+
+        def unreadable(account_num, email, failed=None, cached=False):
+            if account_num == "2":
+                if failed is not None:
+                    failed.append(True)
+                return ""
+            return real_read(account_num, email, failed, cached=cached)
+
+        # Blind at RECORD time only; the read works for every later tick.
+        with patch.object(
+            store, "_read_account_credentials", side_effect=unreadable,
+        ):
+            assert harness.switcher._read_account_credentials_ex(
+                "2", "b@example.com") == ("", True), (
+                "premise: the record-time read must report the failed verdict"
+            )
+            harness.engine._quarantine("2", "b@example.com", "identity-conflict")
+
+        entry = (harness.state().get("quarantine") or {}).get("2")
+        assert entry is not None, "premise: the slot must be quarantined"
+        # PREMISE: the read failed while the record was written.
+        assert entry.get("refreshTokenFingerprint") is None, (
+            "premise: the record-time read failed, so no generation was learned"
+        )
+        harness.events.clear()
+
+        harness.tick_with_usage({
+            "1": _usage(95), "2": _usage(0), "3": _usage(50),
+        })
+
+        assert "2" in (harness.state().get("quarantine") or {}), (
+            "DEFECT: a quarantine whose generation was never learned was "
+            "released on a compare against a value nobody measured. For an "
+            "identity conflict nothing re-checks before the switch, so the "
+            "engine lands on the barred slot with every gauge normal"
+        )
+        assert not any(isinstance(e, UnquarantineEvent) for e in harness.events)
+        # ...and the readable tick BOUND it, so the slot is not stuck blind.
+        bound = (harness.state().get("quarantine") or {}).get("2")
+        assert bound.get("fingerprintUnknown") is False, (
+            "the tick that could read it must bind the generation, or the "
+            "slot can never be released by an ordinary re-login"
+        )
+        assert bound.get("refreshTokenFingerprint"), (
+            "binding must record the generation it just read"
+        )
+
+    def test_a_swap_carries_the_bar_to_the_account_s_new_slot(self, harness):
+        """The bar is on a slot; `swap` and `move` move the account.
+
+        Both exchange the roster rows AND the credentials, so the barred
+        lineage lands on another number while this one has correctly
+        stopped being about it. Released there, it is back in rotation
+        immediately -- and `_freshen_target` answers "ok" without
+        consuming a grant, so nothing re-checks the identity before the
+        engine switches into it.
+        """
+        harness.engine._quarantine("2", "b@example.com", "identity-conflict")
+        assert "2" in (harness.state().get("quarantine") or {}), "premise: slot 2 barred"
+
+        harness.switcher.swap_accounts("2", "3")
+        roster = harness.switcher._get_sequence_data()["accounts"]
+        # PREMISE: the barred ACCOUNT is now at slot 3.
+        assert roster["3"]["email"] == "b@example.com"
+
+        harness.events.clear()
+        harness.tick_with_usage({"1": _usage(95), "2": _usage(100), "3": _usage(0)})
+        q = harness.state().get("quarantine") or {}
+        assert harness.active_number() != 3, (
+            "DEFECT: the swap moved the barred lineage to slot 3 and the bar "
+            "stayed on slot 2, where it was correctly dropped as account-replaced; "
+            "one tick later the engine is logged in on the account it barred"
+        )
+
+    def test_a_bar_is_not_carried_onto_a_same_address_sibling(
+        self, harness, temp_home
+    ):
+        """An address is not an account.
+
+        The personal/org pattern puts one address in two slots, and the
+        codebase keys accounts on the `(email, organizationUuid)` composite
+        everywhere else. Carrying on the address alone moves the bar onto
+        the sibling -- and a blind record then BINDS that sibling's own
+        generation, so no later compare can ever lift it.
+        """
+        _seed_org_twin(harness, 4, "b@example.com", "org-acme")
+
+        # BLIND at record time: with a generation recorded, the next tick's
+        # ordinary compare releases the carried bar and the harm is invisible.
+        store = harness.switcher._store
+        real_read = store._read_account_credentials
+
+        def unreadable(account_num, email, failed=None, cached=False):
+            if account_num == "2":
+                if failed is not None:
+                    failed.append(True)
+                return ""
+            return real_read(account_num, email, failed, cached=cached)
+
+        with patch.object(store, "_read_account_credentials", side_effect=unreadable):
+            harness.engine._quarantine("2", "b@example.com", "identity-conflict")
+        assert (harness.state()["quarantine"]["2"]).get("fingerprintUnknown") is True, (
+            "premise: the record must be blind"
+        )
+        assert "2" in (harness.state().get("quarantine") or {}), "premise: slot 2 barred"
+        # PREMISE: two slots share the email and differ only by org.
+        r = harness.switcher._get_sequence_data()["accounts"]
+        assert r["2"]["email"] == r["4"]["email"] and r["2"]["organizationUuid"] != r["4"]["organizationUuid"]
+
+        harness.switcher.remove_account("2", assume_yes=True)
+        harness.events.clear()
+        for _ in range(4):
+            harness.tick_with_usage({"1": _usage(95), "3": _usage(50), "4": _usage(0)})
+
+        q = harness.state().get("quarantine") or {}
+        unq = [e for e in harness.events if isinstance(e, UnquarantineEvent)]
+        assert "4" not in q, (
+            "DEFECT: the bar was carried onto slot 4, a DIFFERENT account that "
+            "shares only the email; the blind-bind then wrote slot 4's own "
+            "fingerprint so no later compare can lift it"
+        )
+
+    def test_two_barred_slots_that_exchanged_keep_both_bars(
+        self, harness, temp_home
+    ):
+        """A slot that is vacating is a place a bar may move to.
+
+        Excluding every quarantined slot makes each carry blind to the
+        other exactly when both moved, so one swap drops both bars and the
+        engine is free to switch into the account it barred.
+        """
+        _seed_org_twin(harness, 4, "b@example.com", "org-acme")
+
+        harness.engine._quarantine("2", "b@example.com", "identity-conflict")
+        harness.engine._quarantine("3", "c@example.com", "identity-conflict")
+        q0 = harness.state().get("quarantine") or {}
+        assert set(q0) == {"2", "3"}, f"premise: both barred, got {list(q0)}"
+
+        harness.switcher.swap_accounts("2", "3")
+        r = harness.switcher._get_sequence_data()["accounts"]
+        harness.events.clear()
+        harness.tick_with_usage({"1": _usage(95), "2": _usage(0), "3": _usage(0), "4": _usage(100)})
+
+        q = harness.state().get("quarantine") or {}
+        unq = [(e.number, e.reason) for e in harness.events if isinstance(e, UnquarantineEvent)]
+        assert set(q) == {"2", "3"}, (
+            "DEFECT: swapping two barred slots dropped BOTH bars -- each carry "
+            f"could not see the other because it is itself quarantined: {list(q)}"
+        )
+
+    def test_a_legacy_record_never_carries_a_bar(self, harness):
+        """A record written before the composite names an ADDRESS.
+
+        On the personal/org pair it cannot say which slot now holds the
+        barred account, and carrying on the address alone puts the bar on
+        the sibling, where the blind bind writes THAT account's own
+        generation and no later compare can lift it. It is released instead.
+        """
+        _seed_org_twin(harness, 4, "b@example.com", "org-acme")
+        _blind_quarantine(harness, "2", "b@example.com")
+        # Make it LEGACY: a record with no org key.
+        def strip(state):
+            state["quarantine"]["2"].pop("organizationUuid", None)
+        harness.engine._mutate_state(strip)
+        entry = harness.state()["quarantine"]["2"]
+        assert "organizationUuid" not in entry, "premise: the record is legacy"
+        assert entry.get("fingerprintUnknown") is True, "premise: blind"
+
+        harness.switcher.remove_account("2", assume_yes=True)
+        harness.events.clear()
+        for _ in range(4):
+            harness.tick_with_usage({"1": _usage(95), "3": _usage(50), "4": _usage(0)})
+
+        q = harness.state().get("quarantine") or {}
+        unq = [e for e in harness.events if isinstance(e, UnquarantineEvent)]
+        assert "4" not in q, (
+            "DEFECT: a LEGACY record matched on the address alone and carried the "
+            "bar onto the org sibling; the blind bind then wrote slot 4's own "
+            "generation so no later compare can lift it"
+        )
+
+    def test_a_release_does_not_eat_a_bar_carried_onto_the_same_slot(
+        self, harness
+    ):
+        """A slot whose own record has nowhere to go is released, and the
+        same slot is a legal carry TARGET -- so popping after writing drops
+        the bar that just arrived, with no event naming its account."""
+        _seed_org_twin(harness, 4, "b@example.com", "org-acme")
+        _blind_quarantine(harness, "2", "b@example.com")
+        _blind_quarantine(harness, "3", "c@example.com")
+        assert set(harness.state()["quarantine"]) == {"2", "3"}, "premise"
+
+        harness.switcher.swap_accounts("2", "3")
+        harness.switcher.remove_account("2", assume_yes=True)   # c@ leaves
+        r = harness.switcher._get_sequence_data()["accounts"]
+        assert "3" in r and r["3"]["email"] == "b@example.com", "premise: b@ is at slot 3"
+        harness.events.clear()
+        harness.tick_with_usage({"1": _usage(95), "3": _usage(0), "4": _usage(100)})
+
+        q = harness.state().get("quarantine") or {}
+        unq = [(e.number, e.email, e.reason) for e in harness.events
+               if isinstance(e, UnquarantineEvent)]
+        sw = [e for e in harness.events if isinstance(e, SwitchEvent)]
+        assert "3" in q, (
+            "DEFECT: the bar on b@ was carried to slot 3 and then popped by slot "
+            f"3's OWN release, with no event naming b@; unq={unq}"
+        )
+        assert harness.active_number() != 3, (
+            "DEFECT: the engine switched into the account it barred"
+        )
+
+    def test_an_org_backfill_is_not_the_account_moving(self, harness, temp_home):
+        """`_migrate_org_fields` backfills `organizationUuid` on a pre-org
+        row, and every other caller reads the migrated roster. Reading the
+        plain one at either end makes that backfill look like a move."""
+
+        d = harness.switcher._get_sequence_data()
+        d["accounts"]["3"].pop("organizationUuid", None)      # a pre-org roster row
+        harness.switcher._write_json(harness.switcher.sequence_file, d)
+        harness.switcher._write_account_config("3", "c@example.com", json.dumps(
+            {"oauthAccount": {"emailAddress": "c@example.com", "accountUuid": "uuid-3",
+                              "organizationUuid": "org-backfilled",
+                              "organizationName": "Backfilled"}}))
+        # PREMISE, true in BOTH worlds: the roster row carries no org yet.
+        assert "organizationUuid" not in harness.switcher._get_sequence_data()[
+            "accounts"]["3"]
+        harness.engine._quarantine("3", "c@example.com", "invalid_grant")
+        rec = harness.state()["quarantine"]["3"]
+
+        harness.switcher._get_sequence_data_migrated()        # the backfill any command runs
+        row = harness.switcher._get_sequence_data()["accounts"]["3"]
+        assert row.get("organizationUuid") == "org-backfilled", "premise: the backfill ran"
+        harness.events.clear()
+        harness.tick_with_usage({"1": _usage(95), "2": _usage(50), "3": _usage(0), "4": _usage(50)})
+
+        q = harness.state().get("quarantine") or {}
+        unq = [(e.number, e.reason) for e in harness.events if isinstance(e, UnquarantineEvent)]
+        assert "3" in q, (
+            f"DEFECT: an org BACKFILL read as the account moving and released a "
+            f"standing bar with the false reason account-replaced; unq={unq}"
+        )
+
+    def test_an_unreadable_backup_does_not_lift_a_quarantine(self, harness):
+        """"Could not read it" is not "the user replaced it".
+
+        The plain reader answers "" for a failed read and for an absent one
+        alike, so one locked Keychain or one EACCES fingerprints as None,
+        differs from the recorded value, and drops the quarantine for good.
+        An identity-conflict quarantine dropped that way does not re-arm.
+        """
+        harness.engine._quarantine("2", "b@example.com", "identity-conflict")
+        assert "2" in (harness.state().get("quarantine") or {}), (
+            "premise: the slot must start quarantined"
+        )
+        harness.events.clear()
+
+        # Patched at the STORE, the one reader BOTH paths go through, so the
+        # case exercises the same failure whichever reader the code uses --
+        # a patch on the `_ex` variant alone would leave the plain reader
+        # answering the real credential and the case would pass for the
+        # wrong reason.
+        store = harness.switcher._store
+        real_read = store._read_account_credentials
+
+        def unreadable(account_num, email, failed=None, cached=False):
+            if account_num == "2":
+                if failed is not None:
+                    failed.append(True)
+                return ""
+            return real_read(account_num, email, failed, cached=cached)
+
+        with patch.object(
+            store, "_read_account_credentials", side_effect=unreadable,
+        ):
+            # PREMISE: both readers now report the canonical failed-read
+            # verdicts, or this case is not about an unreadable backup.
+            assert harness.switcher.read_account_credentials(
+                "2", "b@example.com") == ""
+            assert harness.switcher._read_account_credentials_ex(
+                "2", "b@example.com") == ("", True)
+            harness.tick_with_usage({
+                "1": _usage(95), "2": _usage(0), "3": _usage(50),
+            })
+
+        assert "2" in (harness.state().get("quarantine") or {}), (
+            "DEFECT: a transient read failure released the quarantine. The "
+            "reason recorded is `credentials-replaced`, which is false, and "
+            "for an identity conflict nothing re-checks before the switch: "
+            "the engine then switches onto the barred slot with every gauge "
+            "reading normal"
+        )
+        assert not any(isinstance(e, UnquarantineEvent) for e in harness.events)
 
 
 class TestDryRunAndNoOp:

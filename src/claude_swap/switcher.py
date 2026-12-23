@@ -1098,6 +1098,18 @@ class ClaudeAccountSwitcher:
     ) -> str:
         return self._store._read_account_credentials(account_num, email, cached=cached)
 
+    def _is_new_login(
+        self, account_num: str, email: str, credentials: str
+    ) -> bool:
+        """Whether ``credentials`` is another login than the slot stores.
+        Asked before the write, so the roster's ``added`` can follow it.
+        An unreadable stored login counts as new, so a login the user stores
+        is never left barred."""
+        stored = self._read_account_credentials(account_num, email)
+        return oauth.credential_fingerprint(stored) != oauth.credential_fingerprint(
+            credentials
+        )
+
     def _write_account_credentials(
         self, account_num: str, email: str, credentials: str
     ) -> None:
@@ -1404,10 +1416,10 @@ class ClaudeAccountSwitcher:
         (email, org) and are unaffected. Usage-cache rows key on the slot
         number but carry the account identity, so a swapped row fails the
         identity check and self-heals on the next poll. Auto-switch
-        quarantine entries also key on the slot number and are not moved,
-        but self-heal on the next pass: the stale entry fails its
-        email/fingerprint check and is released, and a dead account under
-        its new number is re-caught by freshen-before-activate.
+        quarantine entries also key on the slot number and are not moved here:
+        the engine's next pass carries each bar to the slot its account moved
+        to, and releases one only when it cannot tell which slot that is (a
+        dead account is then caught again by freshen-before-activate).
 
         The whole resolve-validate-mutate span runs under the account lock
         (like switch and the usage-refresh persist). The ``sequence.json``
@@ -4789,12 +4801,15 @@ class ClaudeAccountSwitcher:
             # on a race.
             self._reject_identity_drift_since_verify(identity)
 
+            new_login = self._is_new_login(account_num, current_email, current_creds)
             self._write_account_credentials(account_num, current_email, current_creds)
             self._write_account_config(account_num, current_email, current_config)
             self._usage_store.clear_dead_token(
                 [account_num], {account_num: (current_email, current_org_uuid)}
             )
 
+            if new_login:
+                seq["accounts"][account_num]["added"] = get_timestamp()
             if alias is not None:
                 seq["accounts"][account_num]["alias"] = alias
 
@@ -5085,6 +5100,7 @@ class ClaudeAccountSwitcher:
                 raise ConfigError(
                     f"Existing account metadata for {email} is inconsistent"
                 )
+            new_login = self._is_new_login(account_num, email, credentials)
             self._write_account_credentials(account_num, email, credentials)
             self._write_account_config(account_num, email, config)
             # A refreshed credential invalidates any dead-token quarantine on this
@@ -5094,6 +5110,8 @@ class ClaudeAccountSwitcher:
             self._usage_store.clear_dead_token(
                 [account_num], {account_num: (email, "")}
             )
+            if new_login:
+                seq["accounts"][account_num]["added"] = get_timestamp()
             seq["lastUpdated"] = get_timestamp()
             self._write_json(self.sequence_file, seq)
             kind_label = "API key" if is_api_key else "token"
@@ -5381,6 +5399,12 @@ class ClaudeAccountSwitcher:
                     # A failed write included: the slot holds the new login
                     # either way, and the message below says how to finish.
                     activation_error = e
+            if outcome == "updated":
+                # A sign-in is always a new login. Stamped after the
+                # credential, so a failed write never claims one.
+                data = self._get_sequence_data()
+                data["accounts"][account_num]["added"] = get_timestamp()
+                self._write_json(self.sequence_file, data)
 
         if outcome == "unmanaged":
             print(
@@ -6634,6 +6658,21 @@ class ClaudeAccountSwitcher:
                 "newer-generation check still guards the next expiry.",
                 account_num, exc_info=True,
             )
+
+    def _fingerprint_unknown_recovered(self, num: str, quarantined_at: str) -> bool:
+        """Whether a new login was stored into slot ``num`` after a
+        quarantine recorded blind, at ``quarantined_at``.
+
+        Such a bar never saw the login it was put on, so the roster's own
+        ``added`` stamp is the signal: the commands that store a login write
+        it when the login is new. Strictly after, so an add in the same second
+        as the quarantine (a slot that conflicted the moment it was added) is
+        not read as a recovery. Both stamps are fixed-width UTC ISO strings.
+        """
+        added = (
+            (self._get_sequence_data() or {}).get("accounts", {}).get(num) or {}
+        ).get("added", "")
+        return bool(added) and bool(quarantined_at) and added > quarantined_at
 
     def _static_usage_sentinel(
         self, account_info: tuple[int, str, str, str, bool, str, str]
