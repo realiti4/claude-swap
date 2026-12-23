@@ -5503,7 +5503,7 @@ class TestLoopObeysThePollPlan:
                 quarantined: {
                     "email": f"{'b' if quarantined == '2' else 'c'}@example.com",
                     "organizationUuid": "",
-                    "authDeadStrikes": 1,
+                    "authDeadStrikes": 2,  # one is doubted: the row has a reading
                     "consecutiveFailures": 5,
                     "lastError": "invalid_grant",
                     "backoffUntil": 0.0,

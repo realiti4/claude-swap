@@ -222,75 +222,26 @@ RETRY_AFTER_MARGIN_S = 900.0
 # the cap silently shorten the margin.
 RETRY_AFTER_FLOOR_CAP_S = 4500.0
 
-# A dead refresh-token lineage (the token endpoint answered ``invalid_grant``,
-# e.g. "Refresh token not found or invalid") can never recover on its own —
-# though the ACCOUNT can, without a human, once the live client rotates to a
-# generation the strike did not condemn. One such answer is already
-# definitive: the server explicitly rejected the grant, which no transient
-# 429/timeout/network blip does, so there is nothing to gain by retrying (and
-# each retry with a dead token just draws a fresh 401/429). At this many
-# strikes the account is quarantined: no more fetches, and the collector
-# surfaces "re-login needed". (``reserve``'s ``struck_ok`` is how a
-# replacement login gets its attempt.) A single success, a credential refresh
-# via login/add, or a rotation that moves the stored fingerprint off the
-# condemned generation resets the count and lifts the quarantine. Raise to 2 if a
-# buffer against a one-off misclassification is ever wanted; the trade-off
-# is a ~10-min-slower verdict
-# (the failure backoff between the two strikes).
+# A refused grant (``invalid_grant``) never recovers on its own: only a new
+# login, or the live client rotating past the struck generation, replaces it.
+# No timeout or 429 produces it, and each retry with a dead token draws another
+# 401/429. At this many strikes the slot is quarantined until a success, a new
+# credential or a rotation off the struck generation; ``reserve``'s
+# ``struck_ok`` gives a replacement login its attempt. A row with a reading
+# needs a second refusal (``_strike_is_suspected_race``).
 AUTH_DEAD_STRIKES = 1
 
 
-def _strike_time(row: dict) -> float | None:
-    """When this row's strike landed.
+def _strike_is_suspected_race(strikes: int, fetched_at: float | None) -> bool:
+    """Whether to doubt this row's first strike because the row has a reading.
 
-    Falls back to `lastAttemptAt` for a struck row written before `struckAt`
-    existed: that is the field the previous release measured, so this
-    reproduces its reading rather than re-condemning every row it was
-    doubting — which no later fetch could undo, the strike being what blocks
-    the fetch that would clear it.
-
-    The fallback only ever has to answer once. `reserve` migrates such a row
-    before it overwrites `lastAttemptAt`, so the value read here has not been
-    moved by an attempt.
+    A concurrent client can rotate a token between cswap's read and its POST,
+    so one retry settles it: a success clears the count, a second strike
+    condemns, a transient failure changes nothing. The reading's age does not
+    matter, and an adopted reading newer than the strike says nothing about
+    this machine's login. A row with no ``fetchedAt`` gets no doubt.
     """
-    at = _num_or_none(row.get("struckAt"))
-    return at if at is not None else _num_or_none(row.get("lastAttemptAt"))
-
-
-def _strike_is_suspected_race(
-    strikes: int, fetched_at: float | None, struck_at: float | None
-) -> bool:
-    """Whether to doubt this row's FIRST strike because a success preceded it.
-
-    Only a row at or below the threshold is doubted, so this permits one POST
-    THAT RETURNS A VERDICT: the retry either succeeds (`record` zeroes the
-    count) or lands a second strike no window can excuse. That keeps the
-    endless-401 loop away and makes the width non-critical -- erring either
-    way costs one fetch.
-
-    A TRANSIENT failure returns no verdict, and since it advances neither
-    `struckAt` nor the strike count the doubt survives it. That is deliberate:
-    a timeout is no evidence about the token, so a possibly-live one should
-    keep being retried -- paced by `backoffUntil`, which every RECORDED
-    failure sets (an outcome fenced out by a stale claim records nothing at
-    all, so it neither strikes nor paces).
-
-    THE STRIKE'S OWN TIME, not `lastAttemptAt`. That field advances on every
-    attempt -- `reserve` stamps it before the fetch and `record` stamps it for
-    any outcome -- so a timeout, or a collector killed mid-fetch, would widen
-    a doubted strike out of its window having learned nothing about the token.
-    One `invalid_grant` plus one network blip then quarantines a healthy
-    account permanently, which is the state this guard exists to prevent.
-
-    Missing either timestamp is "no evidence", not "a race", so rows struck
-    before `struckAt` existed read as they did. A negative gap is not one
-    either: there the success is the LATER event and already zeroed the strike.
-    """
-    if strikes > AUTH_DEAD_STRIKES:
-        return False
-    if fetched_at is None or struck_at is None:
-        return False
-    return struck_at >= fetched_at
+    return strikes <= AUTH_DEAD_STRIKES and fetched_at is not None
 
 
 # Fetch errors that prove the stored credential is permanently unusable (vs.
@@ -369,10 +320,6 @@ class UsageEntry:
     # Fingerprint of the generation the strikes condemned (absent on legacy
     # rows → strikes bind unconditionally). See ``token_dead``.
     struck_fingerprint: str | None = None
-    # When the most recent strike landed (at AUTH_DEAD_STRIKES = 1, the only
-    # one). Populated by `entries`, which falls back to `lastAttemptAt` for
-    # rows written before this field existed — see `_strike_time`.
-    struck_at: float | None = None
     # The refused access token a live session's fetch stamped (see
     # ``FetchRecord.rejected_fp``); None once a fetch succeeds.
     rejected_fingerprint: str | None = None
@@ -474,8 +421,10 @@ class UsageEntry:
         """Whether the stored credential's refresh-token lineage is provably dead.
 
         True once ``invalid_grant`` has recurred ``threshold`` times without an
-        intervening success. Such an account is quarantined: not fetched (see
-        ``due_candidate`` and the collector) and surfaced as "re-login needed".
+        intervening success; a row with a reading needs a second refusal (see
+        ``_strike_is_suspected_race``). Such an account is quarantined: not
+        fetched (see ``due_candidate`` and the collector) and surfaced as
+        "re-login needed".
 
         Strikes condemn the GENERATION that was POSTed, not the slot: when
         the caller passes the currently-stored credential's fingerprint and
@@ -486,9 +435,7 @@ class UsageEntry:
         """
         if self.auth_dead_strikes < threshold:
             return False
-        if _strike_is_suspected_race(
-            self.auth_dead_strikes, self.fetched_at, self.struck_at
-        ):
+        if _strike_is_suspected_race(self.auth_dead_strikes, self.fetched_at):
             return False
         if (
             stored_fp is not None
@@ -1358,7 +1305,6 @@ class UsageStore:
                 last_429_at=_num_or_none(row.get("last429At")),
                 auth_dead_strikes=int(row.get("authDeadStrikes") or 0),
                 struck_fingerprint=row.get("struckFingerprint"),
-                struck_at=_strike_time(row),
                 rejected_fingerprint=row.get("rejectedFingerprint"),
                 trust_extended=trust_extended,
                 claim_until=claim_until,
@@ -1492,15 +1438,6 @@ class UsageStore:
                     ):
                         continue
                 claim_id = uuid.uuid4().hex
-                # A row struck before `struckAt` existed carries its strike
-                # time in `lastAttemptAt`, and the stamp below is about to
-                # overwrite it. Migrate here, once, or the doubt such a row is
-                # owed survives exactly one retry and a timeout then condemns
-                # it forever.
-                if row.get("struckAt") is None and int(
-                    row.get("authDeadStrikes") or 0
-                ):
-                    row["struckAt"] = row.get("lastAttemptAt")
                 row["lastAttemptAt"] = now
                 row["attempts"] = _pruned_attempts(row, now) + [now]
                 row["claimId"] = claim_id
@@ -1621,7 +1558,6 @@ class UsageStore:
                 row["backoffUntil"] = _rejection_backoff_until(rec.usage, now)
                 row["rejectedFingerprint"] = None
                 row["authDeadStrikes"] = 0  # a success proves the token is alive
-                row["struckAt"] = None
             else:
                 failures = int(row.get("consecutiveFailures") or 0) + 1
                 row["consecutiveFailures"] = failures
@@ -1647,9 +1583,9 @@ class UsageStore:
                 # evidence either way and must not reset a real dead-token tally.
                 if rec.error in PERMANENT_AUTH_ERRORS:
                     row["authDeadStrikes"] = int(row.get("authDeadStrikes") or 0) + 1
-                    # The strike's own time. `lastAttemptAt` moves on every
-                    # attempt, so only this can bound the race doubt.
-                    row["struckAt"] = now
+                    # An older build reads a ``struckAt`` on the row as this
+                    # strike's time, and a stale one condemns at once there.
+                    row.pop("struckAt", None)
                     # SAY SO. This is the only place that knows the slot, the
                     # identity and the verdict at the moment it binds, and at
                     # AUTH_DEAD_STRIKES=1 one line here is the whole
@@ -1687,7 +1623,6 @@ class UsageStore:
                         _doubted = _strike_is_suspected_race(
                             int(row["authDeadStrikes"]),
                             _num_or_none(row.get("fetchedAt")),
-                            now,
                         )
                         if _doubted:
                             _logger.info(
@@ -1910,11 +1845,11 @@ class UsageStore:
         a row whose last endpoint fetch either succeeded or hit the usage
         endpoint's own budget. Bumping ``fetchedAt`` on a struck or
         non-429-failed row would otherwise reach past the endpoint's own
-        failure/strike machinery — erasing ``_strike_is_suspected_race``'s
-        doubt (it compares the strike time against ``fetchedAt``) and
-        letting ``entries()`` trust the row again at age 0 through the whole
-        backoff — so the strike and non-429 failure state stays keyed on the
-        endpoint alone.
+        failure/strike machinery: it would give a row with no reading the
+        first strike's doubt (``_strike_is_suspected_race``) and let
+        ``entries()`` trust the row again at age 0 through the whole backoff,
+        so the strike and non-429 failure state stays keyed on the endpoint
+        alone.
 
         A row failed with ``http-429`` is the one exception: a reply
         header is a genuine current reading of the ACCOUNT, and a 429 on the
@@ -2177,7 +2112,6 @@ class UsageStore:
                 row["claimUntil"] = 0.0
             row["authDeadStrikes"] = 0
             row["struckFingerprint"] = None
-            row["struckAt"] = None
             if not strike_only:
                 # A strike heal is evidence the FINGERPRINT no longer matches,
                 # not evidence the server's own 429 throttle lifted:
@@ -2236,7 +2170,6 @@ def _row_eligible(
         and not _strike_is_suspected_race(
             int(row.get("authDeadStrikes") or 0),
             _num_or_none(row.get("fetchedAt")),
-            _strike_time(row),
         )
     ):
         return False

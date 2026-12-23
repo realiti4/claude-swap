@@ -2859,6 +2859,21 @@ class TestHealPreservesTrustExtended:
 class TestAdopt:
     """Readings another machine took for the same account (``import-usage``)."""
 
+    def test_an_adopted_reading_keeps_a_first_strikes_doubt(self, store, clock):
+        refused = FetchRecord(error="invalid_grant", struck_fp="sha256:a")
+        store.record({"1": FetchRecord(usage=USAGE)}, IDENT)
+        clock.advance(10)
+        store.record({"1": refused}, IDENT)
+        clock.advance(BACKOFF_CAP_S + 1)
+        assert store.adopt({"1": (USAGE, 1.0)}, IDENT) == {"1"}
+        assert not store.entries(IDENT)["1"].token_dead()
+        clock.advance(SERVE_TTL_S)  # the adopted reading is stale again
+        claims = store.reserve(["1"], IDENT, respect_plans=False)
+        assert claims
+        # The second strike condemns.
+        store.record({"1": refused}, IDENT, claims)
+        assert store.entries(IDENT)["1"].token_dead()
+
     def test_reading_is_backdated_by_its_age(self, store, clock):
         assert store.adopt({"1": (USAGE, 40.0)}, IDENT) == {"1"}
         entry = store.entries(IDENT)["1"]
