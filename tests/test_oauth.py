@@ -2964,7 +2964,9 @@ class TestConsumeBusyIsDeterministic:
     each has its own note, and the usage endpoint is not asked again.
     """
 
-    @pytest.mark.parametrize("kind", ["consume-busy", "live-login"])
+    @pytest.mark.parametrize(
+        "kind", ["consume-busy", "live-login", "identity-unreadable"]
+    )
     def test_a_gate_refusal_keeps_its_kind_and_asks_once(self, kind):
         with patch("claude_swap.oauth.request_usage_data",
                    side_effect=_usage_refused()) as usage:

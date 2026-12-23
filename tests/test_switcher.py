@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import json
 import os
 import socket
@@ -17,6 +18,7 @@ import pytest
 
 from claude_swap import macos_keychain
 from claude_swap import oauth
+from claude_swap import switcher as switcher_module
 from claude_swap.json_output import USAGE_FOREIGN_CREDENTIAL, USAGE_TOKEN_EXPIRED
 from claude_swap.exceptions import (
     AccountNotFoundError,
@@ -2307,7 +2309,11 @@ class TestFetchAccountUsageFromAnotherProfile:
             )
 
         assert record.usage == {"five_hour": {"pct": 5}}
-        assert mock_fetch.call_args.kwargs["refresh_via"] == switcher.consume_backup_grant
+        refresh_via = mock_fetch.call_args.kwargs["refresh_via"]
+        assert refresh_via.func == switcher.consume_backup_grant
+        assert refresh_via.keywords == {
+            "timeout_s": switcher_module._COLLECTOR_REFRESH_TIMEOUT_S
+        }
 
 
 class TestAdoptSessionCredential:
@@ -2690,7 +2696,7 @@ class TestListAccountsUsage:
                 refresh_via(account_num, email, credentials)
             return oauth.UsageOutcome(None)
 
-        def mock_gate(account_num, email, snapshot):
+        def mock_gate(account_num, email, snapshot, **kw):
             switcher._write_account_credentials(
                 account_num, email, refreshed_creds
             )
@@ -4951,6 +4957,28 @@ class TestActiveAccountRefresh:
         write_live.assert_not_called()
         write_backup.assert_not_called()
         mock_fetch.assert_not_called()
+
+    def test_in_memory_successor_with_a_foreign_consumed_fp_is_not_adopted(
+        self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict
+    ):
+        """The in-memory CAS twin of
+        `test_stashed_successor_matching_only_the_stale_prelock_backup_is_not_adopted`:
+        an `_unpersisted` entry keyed to a consumedFp this slot's current
+        generation does not hold must not be adopted, must not write
+        anything, and must stay in `_unpersisted` for whichever generation
+        it actually matches."""
+        switcher = self._switcher(sample_sequence_data)
+        switcher._write_account_credentials("1", "test@example.com", self._EXPIRED)
+        switcher._unpersisted["1"] = ("fp-foreign", self._REFRESHED)
+
+        with patch.object(switcher, "_write_account_credentials") as write_backup:
+            result = switcher._adopt_stashed_successor(
+                "1", "test@example.com", self._EXPIRED
+            )
+
+        assert result is None
+        write_backup.assert_not_called()
+        assert switcher._unpersisted["1"] == ("fp-foreign", self._REFRESHED)
 
 
 class TestPerformSwitchPostDisplay:
@@ -12894,7 +12922,9 @@ class TestConsumeGate:
             result = s.consume_backup_grant("1", "test@example.com", self._OLD)
 
         post.assert_not_called()
-        assert result.error == "transient"
+        # Not `transient`: that is not a deterministic kind, so the collector
+        # would spend a 401 on it and autoswitch would say "(network?)".
+        assert result.error == "live-store-unreadable"
         assert result.credentials is None
         assert s._read_account_credentials("1", "test@example.com") == self._OLD
 
@@ -13336,6 +13366,304 @@ class TestConsumeGate:
             "resurrected the slot's stored credential from the profile"
         )
 
+    # The profile's own login, a newer generation than `_OLD` (the resync arm).
+    _AHEAD = json.dumps({
+        "claudeAiOauth": {
+            "accessToken": "sk-prof", "refreshToken": "rt-prof",
+            "expiresAt": 5000,
+        }
+    })
+
+    def _profile_holding(self, s, creds: str):
+        from claude_swap.session import session_dir_for
+        sdir = session_dir_for(s.backup_dir, "1", "test@example.com")
+        sdir.mkdir(parents=True, exist_ok=True)
+        (sdir / ".credentials.json").write_text(creds)
+        return sdir, sdir / ".credentials.json"
+
+    @pytest.mark.parametrize("persist_fails", [True, False],
+                             ids=["persist-fails", "persist-lands"])
+    @pytest.mark.parametrize("profile", [_AHEAD, _OLD], ids=["resynced", "level"])
+    def test_a_profile_holding_the_spent_grant_is_not_left_reusable(
+        self, temp_home: Path, sample_sequence_data: dict, monkeypatch,
+        profile: str, persist_fails: bool,
+    ):
+        """The gate POSTs the grant a quiescent profile holds when the profile
+        is ahead of the backup (the resync copies it in first) AND when it is
+        level with it already (a plain bootstrap, or an adopt). #638 keeps a
+        profile that a write leaves level with the backup, so only the gate
+        can say that grant is about to be spent: when the persist after the
+        POST fails, a profile left unmarked passes `setup_session`'s reuse
+        check (checked before the gate that would adopt the stash) and
+        launches claude on the spent refresh token."""
+        from claude_swap.session import is_session_stale
+        s = self._switcher(sample_sequence_data)
+        s._write_account_credentials("1", "test@example.com", self._OLD)
+        sdir, profile_file = self._profile_holding(s, profile)
+        real_write = ClaudeAccountSwitcher._write_account_credentials
+        posted = []
+
+        def write(self_s, num, email, creds, **kw):
+            if persist_fails and posted:
+                raise OSError(28, "No space left on device")
+            return real_write(self_s, num, email, creds, **kw)
+
+        def mock_refresh(credentials, **kw):
+            posted.append(credentials)
+            return oauth.RefreshOutcome(self._NEW, None)
+
+        monkeypatch.setattr(
+            ClaudeAccountSwitcher, "_write_account_credentials", write
+        )
+        with patch("claude_swap.oauth.try_refresh_oauth_credentials",
+                   side_effect=mock_refresh), \
+             patch.object(s, "_live_session_pids", return_value=[]):
+            out = s.consume_backup_grant("1", "test@example.com", self._OLD)
+
+        assert posted == [profile]
+        if persist_fails:
+            assert out.error == "transient" and out.credentials == self._NEW
+            assert s.list_unclaimed_credentials(), "successor must be stashed"
+            assert is_session_stale(sdir), (
+                "the profile's refresh token was spent by the POST, and "
+                "nothing keeps `cswap run` from reusing it"
+            )
+        else:
+            assert out.error is None and not profile_file.exists()
+            assert not is_session_stale(sdir), "the persist clears the marker"
+
+    @pytest.mark.parametrize("profile", [_AHEAD, _OLD], ids=["resynced", "level"])
+    def test_a_grant_the_gate_never_posts_leaves_the_profile_unmarked(
+        self, temp_home: Path, sample_sequence_data: dict, profile: str
+    ):
+        """The mark belongs at the POST, not at the read: a marked profile
+        makes the next `cswap run` re-bootstrap and POST through the gate
+        instead of reusing, so marking on a deferral would add a POST."""
+        from claude_swap.session import is_session_stale
+        s = self._switcher(sample_sequence_data)
+        s._write_account_credentials("1", "test@example.com", self._OLD)
+        sdir, _ = self._profile_holding(s, profile)
+
+        with patch("claude_swap.oauth.try_refresh_oauth_credentials") as post, \
+             patch.object(s, "_live_session_pids", return_value=[]), \
+             patch.object(s, "_read_active_credentials",
+                          return_value=ActiveCredentials(profile, False, False)):
+            out = s.consume_backup_grant("1", "test@example.com", self._OLD)
+
+        post.assert_not_called()
+        assert out.error == "live-login"
+        assert not is_session_stale(sdir)
+
+    @staticmethod
+    def _lock_the_profile_keychain(monkeypatch, sdir: Path, seed: str):
+        """macOS with the profile's Keychain item unreadable: the plain profile
+        read answers the plaintext seed, the strict one raises. Every other
+        item (the backup's) still goes to the suite's in-memory Keychain, so
+        on a Mac the gate reaches the arms under test."""
+        from claude_swap import session
+        profile_item = session.keychain_service_name(sdir)
+        store_read = macos_keychain.get_password
+
+        def locked(service: str, *args, **kwargs):
+            if service == profile_item:
+                raise macos_keychain.KeychainError("locked")
+            return store_read(service, *args, **kwargs)
+
+        monkeypatch.setattr(macos_keychain, "get_password", locked)
+        monkeypatch.setattr(session, "_STRICT_KEYCHAIN_RETRY_DELAY", 0)
+        monkeypatch.setattr(
+            session, "Platform", MagicMock(detect=lambda: Platform.MACOS,
+                                           MACOS=Platform.MACOS),
+        )
+        assert session.read_session_credentials(sdir) == seed
+
+    def test_an_unreadable_profile_keychain_never_marks_an_unreadable_identity_profile(
+        self, temp_home: Path, sample_sequence_data: dict, monkeypatch
+    ):
+        """The identity-unreadable arm marks the profile stale when its login
+        is provably not ahead of the backup (prof_exp <= cur_exp). With the
+        profile's Keychain item unreadable that figure is the plaintext seed's,
+        and the item may hold a newer generation: marking would make the next
+        `cswap run` drop it. Same strict read, same rule: unknown is no mark."""
+        from claude_swap.session import is_session_stale
+        s = self._switcher(sample_sequence_data)
+        s.platform = Platform.MACOS  # the backup goes to the Keychain fake, as on a Mac
+        s._write_account_credentials("1", "test@example.com", self._NEW)
+        sdir, _ = self._profile_holding(s, self._OLD)
+        (sdir / ".claude.json").write_text("not json")
+        self._lock_the_profile_keychain(monkeypatch, sdir, self._OLD)
+
+        with patch("claude_swap.oauth.try_refresh_oauth_credentials") as post, \
+             patch.object(s, "_live_session_pids", return_value=[]):
+            out = s.consume_backup_grant("1", "test@example.com", self._NEW)
+
+        post.assert_not_called()
+        assert out.error == "identity-unreadable"
+        assert not is_session_stale(sdir)
+
+    def test_a_lineage_already_condemned_as_foreign_is_never_consumed(
+        self, temp_home: Path, sample_sequence_data: dict
+    ):
+        """`current` is read straight from the backup store with nothing to
+        attribute it to this slot — unlike every sibling POST site (the
+        active path's `refresh_via`, `_classify_outgoing_credential`'s
+        known-foreign check), this gate never consulted `_probe_verdicts` at
+        all. So a lineage some OTHER code path already proved foreign under
+        this slot's identity (an oracle probe from the active-path drift
+        resync, say) could still be POSTed here and its one-time grant
+        burned. This is the shape behind a past forced-relogin
+        incident: a different writer bug landed account 6's live bytes in
+        slot 1's backup, and the consume gate had no bytes gate to catch a
+        lineage already known not to be this slot's."""
+        s = self._switcher(sample_sequence_data)
+        s._write_account_credentials("1", "test@example.com", self._OLD)
+        s._probe_verdicts[
+            s._lineage_key(
+                "1", "test@example.com",
+                oauth.credential_fingerprint(self._OLD),
+            )
+        ] = False
+
+        with patch(
+            "claude_swap.oauth.try_refresh_oauth_credentials",
+            return_value=oauth.RefreshOutcome(self._NEW, None),
+        ) as mock_refresh:
+            result = s.consume_backup_grant("1", "test@example.com", self._OLD)
+
+        mock_refresh.assert_not_called()
+        assert result.credentials is None
+        # Own kind, not "transient": a condemned lineage is deterministic
+        # and local, and must not render as "(network?)" (autoswitch.py's
+        # TestFreshenRoutesThroughGate::test_a_condemned_lineage_is_not_reported_as_network_trouble).
+        assert result.error == "lineage-condemned"
+        # nothing consumed; the backup is exactly as it was
+        assert s._read_account_credentials("1", "test@example.com") == self._OLD
+
+    def test_live_store_holding_this_account_under_a_rotated_lineage_is_never_consumed(
+        self, temp_home: Path, sample_sequence_data: dict,
+        mock_claude_config: Path,
+    ):
+        """A Claude Code self-rotation never dates as a newer
+        login (`_refresh_expiry`'s own docstring), so `_adopt_login_into_slot`
+        refuses to update this INACTIVE slot's backup for it -- the backup
+        stays on the pre-rotation grant while the live store moves to the
+        rotated one. The fingerprint guard above no longer matches (two
+        different generations), but the live store is still THIS slot's own
+        account (``mock_claude_config``'s identity == this slot's email) --
+        POSTing the stale grant risks the token endpoint's refresh-token-reuse
+        detection revoking the whole family, including the live copy Claude
+        Code is using. Defer on account ownership, not just lineage."""
+        s = self._switcher(sample_sequence_data)
+        s._write_account_credentials("1", "test@example.com", self._OLD)
+
+        with patch.object(s, "_read_capture_credentials",
+                           return_value=self._NEW), \
+             patch(
+                 "claude_swap.oauth.try_refresh_oauth_credentials",
+                 return_value=oauth.RefreshOutcome(self._NEW, None),
+             ) as mock_refresh:
+            result = s.consume_backup_grant("1", "test@example.com", self._OLD)
+
+        mock_refresh.assert_not_called()
+        assert result.credentials is None
+        assert result.error == "live-store-current"
+        assert s._read_account_credentials("1", "test@example.com") == self._OLD
+
+    def test_an_unreadable_live_identity_refuses_rather_than_posts(
+        self, temp_home: Path, sample_sequence_data: dict,
+        mock_claude_config: Path,
+    ):
+        """Fail closed on the identity read too: an unreadable
+        ``.claude.json`` is not proof the live account differs from this
+        slot's -- refuse the POST rather than treat unreadable as logged
+        out."""
+        s = self._switcher(sample_sequence_data)
+        s._write_account_credentials("1", "test@example.com", self._OLD)
+        mock_claude_config.write_text("not json")
+
+        with patch.object(s, "_read_capture_credentials",
+                           return_value=self._NEW), \
+             patch(
+                 "claude_swap.oauth.try_refresh_oauth_credentials",
+                 return_value=oauth.RefreshOutcome(self._NEW, None),
+             ) as mock_refresh:
+            result = s.consume_backup_grant("1", "test@example.com", self._OLD)
+
+        mock_refresh.assert_not_called()
+        assert result.credentials is None
+        assert result.error == "live-store-unreadable"
+
+    def test_gate_survives_a_roster_read_that_raises_after_the_lock_releases(
+        self, temp_home: Path, sample_sequence_data: dict
+    ):
+        """`_lineage_key` -> `account_identity` -> `_get_sequence_data()` is a
+        STRICT read (raises `ConfigError` on a torn `sequence.json`). The
+        probe-verdict gate calls it AFTER the slot `FileLock` has released
+        and outside the enclosing `try/except` -- so a roster renumber (an
+        account moving slots) tearing the file in exactly that window must
+        not escape `consume_backup_grant`: the collect pass thread-pools
+        every slot's gate call and never expects one to raise."""
+        s = self._switcher(sample_sequence_data)
+        s._write_account_credentials("1", "test@example.com", self._OLD)
+
+        real_read = s._get_sequence_data
+        calls = {"n": 0}
+
+        def flaky_read():
+            calls["n"] += 1
+            if calls["n"] > 1:
+                raise ConfigError("sequence.json torn by a concurrent renumber")
+            return real_read()
+
+        with patch.object(s, "_get_sequence_data", side_effect=flaky_read), \
+             patch(
+                 "claude_swap.oauth.try_refresh_oauth_credentials",
+                 return_value=oauth.RefreshOutcome(self._NEW, None),
+             ) as mock_refresh:
+            result = s.consume_backup_grant("1", "test@example.com", self._OLD)
+
+        mock_refresh.assert_not_called()
+        assert result.credentials is None
+        assert result.error == "transient"
+        # nothing consumed; the backup is exactly as it was
+        assert s._read_account_credentials("1", "test@example.com") == self._OLD
+
+
+@contextlib.contextmanager
+def _slow_token_endpoint(delay_s: float, successor: dict):
+    """A loopback token endpoint that answers 200 with ``successor`` only
+    after ``delay_s``. Yields its URL and the request bodies it received."""
+    import http.server
+    import threading
+
+    hits: list[dict] = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            length = int(self.headers["Content-Length"])
+            hits.append(json.loads(self.rfile.read(length)))
+            time.sleep(delay_s)
+            body = json.dumps(successor).encode()
+            try:
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            except OSError:
+                pass  # the client gave up before the answer
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        yield f"http://127.0.0.1:{server.server_port}/v1/oauth/token", hits
+    finally:
+        server.shutdown()
+        server.server_close()
+
 
 class TestInactiveRefreshRoutesThroughGate:
     """M2: the collector's inactive-account refresh consumes via the gate,
@@ -13366,8 +13694,9 @@ class TestInactiveRefreshRoutesThroughGate:
         })
         gate = {}
 
-        def mock_gate(num, email, snapshot):
+        def mock_gate(num, email, snapshot, **kw):
             gate["args"] = (num, email)
+            gate["kw"] = kw
             s._store._write_account_credentials(num, email, fresh)
             return oauth.RefreshOutcome(fresh, None)
 
@@ -13394,6 +13723,7 @@ class TestInactiveRefreshRoutesThroughGate:
             record = s._fetch_account_usage(info)
 
         assert gate["args"] == ("2", "b@example.com")
+        assert gate["kw"] == {"timeout_s": switcher_module._COLLECTOR_REFRESH_TIMEOUT_S}
         assert "called" not in direct
         assert record.error is None
         # Asked with the stored token first; the gate ran after its 401.
@@ -13434,6 +13764,61 @@ class TestInactiveRefreshRoutesThroughGate:
         assert record.error == "live-login"
         assert record.struck_fp is None
         assert s._read_account_credentials("2", "b@example.com") == expired
+
+    def test_a_slow_token_response_still_lands_its_successor(
+        self, temp_home: Path, sample_sequence_data: dict, monkeypatch
+    ):
+        """The server rotates the grant and answers after the gate's default
+        bound. Read as transient, the successor is lost and the slot keeps
+        the spent token; the collector's own bound lands it. The gate's bound
+        is scaled down from 30 s; the endpoint is a real loopback server, so
+        the timeout is the stdlib's own."""
+        import urllib.request
+
+        sample_sequence_data["accounts"]["2"] = {
+            "email": "b@example.com", "uuid": "u2",
+            "organizationUuid": "", "organizationName": "",
+        }
+        s = ClaudeAccountSwitcher()
+        s._setup_directories()
+        s._write_json(s.sequence_file, sample_sequence_data)
+        expired = json.dumps({
+            "claudeAiOauth": {
+                "accessToken": "sk-old", "refreshToken": "rt-old",
+                "expiresAt": 1000,
+            }
+        })
+        s._write_account_credentials("2", "b@example.com", expired)
+        monkeypatch.setattr(oauth, "GATE_REFRESH_TIMEOUT_S", 0.2)
+        monkeypatch.setattr(
+            "claude_swap.switcher._COLLECTOR_REFRESH_TIMEOUT_S", 5.0,
+            raising=False,
+        )
+        direct = urllib.request.build_opener(urllib.request.ProxyHandler({})).open
+        rotated = {
+            "access_token": "sk-rotated", "refresh_token": "rt-rotated",
+            "expires_in": 3600,
+        }
+        with _slow_token_endpoint(0.5, rotated) as (url, hits):
+            def urlopen(req, *a, **kw):
+                if req.full_url != url:
+                    raise urllib.error.URLError("network blocked under test")
+                return direct(req, *a, **kw)
+
+            monkeypatch.setattr(oauth, "OAUTH_TOKEN_URL", url)
+            monkeypatch.setattr(urllib.request, "urlopen", urlopen)
+            def usage(access_token, **_kw):
+                if access_token == "sk-old":
+                    raise _usage_refused()
+                return {"five_hour": {"utilization": 5}}
+
+            with patch.object(s, "_live_session_pids", return_value=[]), \
+                 patch("claude_swap.oauth.request_usage_data", side_effect=usage):
+                s._fetch_account_usage((2, "b@example.com", "", "", False, expired, ""))
+
+        assert len(hits) == 1
+        stored = json.loads(s._read_account_credentials("2", "b@example.com"))
+        assert stored["claudeAiOauth"]["refreshToken"] == "rt-rotated"
 
 
 class TestStrikeUnbindsInCollector:
@@ -13877,6 +14262,32 @@ class TestPermanentlyUnreadableStashRow:
         assert "cswap unclaimed" in ERROR_NOTES["stash-unreadable"]
         assert "stash-unreadable" in _DETERMINISTIC_REFRESH_ERRORS
 
+    def test_in_memory_successor_write_failure_reports_its_own_reason(
+        self, temp_home: Path, sample_sequence_data: dict
+    ):
+        """A write-back failure for an IN-MEMORY stashed successor (see
+        `_adopt_stashed_successor`'s `self._unpersisted` branch) is a
+        storage WRITE fault, not a read one — the bytes are sitting right
+        there in memory. It must report its own kind, not `stash-unreadable`
+        (whose remedy, "unlock the keychain or fix the file", is the wrong
+        advice for a write failure)."""
+        s = self._switcher(sample_sequence_data)
+        s._write_account_credentials("1", "test@example.com", self._OLD)
+        s._unpersisted["1"] = (
+            oauth.credential_fingerprint(self._OLD), self._NEW
+        )
+
+        with patch.object(
+            s, "_write_account_credentials", side_effect=OSError("disk full")
+        ), patch("claude_swap.oauth.try_refresh_oauth_credentials") as post:
+            out = s.consume_backup_grant("1", "test@example.com", self._OLD)
+
+        assert not post.called, "the spent generation must never be re-POSTed"
+        assert out.error == "stash-write-failed", out.error
+        assert "1" in s._unpersisted, (
+            "the write failed -- the in-memory successor must stay parked"
+        )
+
 
 class TestHealedStrikeUnblocksFetching:
     """Review finding 5: a fingerprint-healed strike must also unblock
@@ -14170,19 +14581,21 @@ class TestGateUltraReviewFixes:
         """
         s = self._switcher(sample_sequence_data)
         s._write_account_credentials("1", "test@example.com", self._OLD)
-        state = {"post_done": False}
+        state = {"post_done": False, "post_count": 0}
         real_write = ClaudeAccountSwitcher._write_account_credentials
+        real_stash = s._store._write_unclaimed_credential
 
-        def failing_write(self_s, num, email, creds):
+        def failing_write(self_s, num, email, creds, **kw):
             if state["post_done"]:
                 raise OSError(28, "No space left on device")
-            return real_write(self_s, num, email, creds)
+            return real_write(self_s, num, email, creds, **kw)
 
         def failing_stash(creds, ctx):
             raise OSError(28, "No space left on device")
 
         def mock_refresh(credentials, **kw):
             state["post_done"] = True
+            state["post_count"] += 1
             return oauth.RefreshOutcome(self._NEW, None)
 
         monkeypatch.setattr(
@@ -14198,6 +14611,24 @@ class TestGateUltraReviewFixes:
             "reported success on a spent grant with nothing stashed"
         )
         assert out.credentials == self._NEW
+
+        # Lift the patches: on-disk persistence works again. The successor
+        # survived only in `self._unpersisted` — the next consume must
+        # adopt it from THERE, write it back, and never re-POST the grant
+        # this pass already spent.
+        monkeypatch.setattr(
+            ClaudeAccountSwitcher, "_write_account_credentials", real_write
+        )
+        monkeypatch.setattr(
+            s._store, "_write_unclaimed_credential", real_stash
+        )
+        with patch("claude_swap.oauth.try_refresh_oauth_credentials",
+                   side_effect=mock_refresh):
+            out2 = s.consume_backup_grant("1", "test@example.com", self._OLD)
+
+        assert state["post_count"] == 1, "re-POSTed a grant already consumed"
+        assert out2.credentials == self._NEW
+        assert s._read_account_credentials("1", "test@example.com") == self._NEW
 
     # -- consumed_fp on failure outcomes ---------------------------------
 
@@ -14999,6 +15430,455 @@ class TestGateUltraReviewFixes:
         assert row_a in s._store._read_stash_manifest(), (
             "a row whose bytes are merely unreadable still holds a real "
             "credential; only a byte-less one is free to retire"
+        )
+
+    def test_the_post_window_is_stashed_before_the_slot_write(
+        self, temp_home: Path, sample_sequence_data: dict, monkeypatch
+    ):
+        """The kill window: between the POST returning and the slot lock, no
+        successor exists anywhere durable — a SIGKILL there would lose it
+        outright, and nothing in this function's own except/BaseException
+        arms can reach it (nothing has raised yet). Bound it: by the time
+        the normal persist write itself runs, a placeholder must already be
+        on disk; once that write succeeds, the placeholder is redundant and
+        must not linger as a duplicate."""
+        s = self._switcher(sample_sequence_data)
+        s._write_account_credentials("1", "test@example.com", self._OLD)
+        seen = {}
+        real_write = ClaudeAccountSwitcher._write_account_credentials
+
+        def recording_write(self_s, num, email, creds, **kw):
+            seen["entries"] = self_s.list_unclaimed_credentials()
+            return real_write(self_s, num, email, creds, **kw)
+
+        monkeypatch.setattr(
+            ClaudeAccountSwitcher, "_write_account_credentials", recording_write
+        )
+        with patch("claude_swap.oauth.try_refresh_oauth_credentials",
+                   return_value=oauth.RefreshOutcome(self._NEW, None)):
+            out = s.consume_backup_grant("1", "test@example.com", self._OLD)
+
+        assert out.error is None
+        assert out.credentials == self._NEW
+        assert seen["entries"], (
+            "the successor must already be stashed before the slot write "
+            "runs -- a kill in between would otherwise lose it"
+        )
+        (meta,) = seen["entries"].values()
+        assert meta["reason"] == "consume-gate-post-window"
+        assert meta["consumedFp"] == oauth.credential_fingerprint(self._OLD)
+        # The write succeeded normally -- the placeholder is redundant now
+        # and must be retired, not left as a duplicate of the durable copy.
+        assert not s.list_unclaimed_credentials()
+
+    def test_placeholder_survives_when_the_reasoned_stash_also_fails(
+        self, temp_home: Path, sample_sequence_data: dict, monkeypatch, caplog
+    ):
+        """The reasoned stash write (after a normal-persist failure) can
+        itself fail — but the placeholder written right after the POST,
+        before the slot lock, already holds the successor durably. Report
+        `stashed=True` (not the unrecoverable `consume-gate-unpersisted`
+        shape session.py reads as "the successor is gone") and do not log
+        "it is lost"."""
+        import logging
+        s = self._switcher(sample_sequence_data)
+        s._write_account_credentials("1", "test@example.com", self._OLD)
+
+        real_write = ClaudeAccountSwitcher._write_account_credentials
+        real_stash = s._store._write_unclaimed_credential
+        state = {"post_done": False, "stash_calls": 0}
+
+        def failing_write(self_s, num, email, creds, **kw):
+            if state["post_done"]:
+                raise OSError(28, "No space left on device")
+            return real_write(self_s, num, email, creds, **kw)
+
+        def flaky_stash(creds, ctx):
+            state["stash_calls"] += 1
+            if state["stash_calls"] == 1:
+                # The placeholder, written right after the POST — let it land.
+                return real_stash(creds, ctx)
+            raise OSError(28, "No space left on device")
+
+        def mock_refresh(credentials, **kw):
+            state["post_done"] = True
+            return oauth.RefreshOutcome(self._NEW, None)
+
+        monkeypatch.setattr(
+            ClaudeAccountSwitcher, "_write_account_credentials", failing_write
+        )
+        monkeypatch.setattr(s._store, "_write_unclaimed_credential", flaky_stash)
+        with caplog.at_level(logging.ERROR, logger="claude-swap"):
+            with patch("claude_swap.oauth.try_refresh_oauth_credentials",
+                       side_effect=mock_refresh):
+                out = s.consume_backup_grant("1", "test@example.com", self._OLD)
+
+        assert out.error == "transient"
+        assert out.stashed is True, (
+            "the placeholder already holds the successor -- must not "
+            "report stashed=False"
+        )
+        entries = s.list_unclaimed_credentials()
+        assert entries, "the placeholder must survive on disk"
+        (entry,) = entries.values()
+        assert entry["reason"] == "consume-gate-post-window"
+        assert "1" not in s._unpersisted, (
+            "no need for the in-memory fallback -- the placeholder already "
+            "covers it"
+        )
+        assert not any("it is lost" in r.message for r in caplog.records)
+
+    def test_interrupt_during_persist_stashes_before_propagating(
+        self, temp_home: Path, sample_sequence_data: dict, monkeypatch
+    ):
+        """A KeyboardInterrupt (or SystemExit) racing the persist is a
+        BaseException, invisible to `except Exception` — the same window as
+        the OSError test above, but nothing there catches THIS. The grant IS
+        consumed (the POST already happened), so the successor must reach
+        the stash before the interrupt is allowed to propagate, or it is
+        lost for good."""
+        s = self._switcher(sample_sequence_data)
+        s._write_account_credentials("1", "test@example.com", self._OLD)
+
+        real_write = ClaudeAccountSwitcher._write_account_credentials
+        state = {"post_done": False}
+
+        def failing_write(self_s, num, email, creds, **kw):
+            if state["post_done"]:
+                raise KeyboardInterrupt()
+            return real_write(self_s, num, email, creds, **kw)
+
+        def mock_refresh(credentials, **kw):
+            state["post_done"] = True
+            return oauth.RefreshOutcome(self._NEW, None)
+
+        monkeypatch.setattr(
+            ClaudeAccountSwitcher, "_write_account_credentials", failing_write
+        )
+        with patch("claude_swap.oauth.try_refresh_oauth_credentials",
+                   side_effect=mock_refresh):
+            with pytest.raises(KeyboardInterrupt):
+                s.consume_backup_grant("1", "test@example.com", self._OLD)
+
+        entries = s.list_unclaimed_credentials()
+        assert entries, "the interrupt must not swallow the successor"
+        (entry,) = entries.values()
+        assert entry["reason"] == "consume-gate-interrupted"
+        assert entry["consumedFp"] == oauth.credential_fingerprint(self._OLD)
+        # the backup still holds the OLD (spent) generation — nothing
+        # resurrected it, only the stash carries the successor
+        assert s._read_account_credentials("1", "test@example.com") == self._OLD
+
+    def test_interrupt_during_the_placeholder_write_still_stashes(
+        self, temp_home: Path, sample_sequence_data: dict, monkeypatch
+    ):
+        """The placeholder write (`consume-gate-post-window`) taken right
+        after the POST, before the slot lock, is INSIDE the outer try:
+        a KeyboardInterrupt racing that write itself must be caught by the
+        `except BaseException` arm below it and stashed via the reasoned
+        `stash_successor` call, not escape uncaught (which would lose the
+        successor outright, since nothing else has stashed anything yet)."""
+        s = self._switcher(sample_sequence_data)
+        s._write_account_credentials("1", "test@example.com", self._OLD)
+
+        real_stash = s._store._write_unclaimed_credential
+        state = {"calls": 0}
+
+        def flaky_stash(creds, ctx):
+            state["calls"] += 1
+            if state["calls"] == 1:
+                raise KeyboardInterrupt("during the placeholder write")
+            return real_stash(creds, ctx)
+
+        def mock_refresh(credentials, **kw):
+            return oauth.RefreshOutcome(self._NEW, None)
+
+        monkeypatch.setattr(s._store, "_write_unclaimed_credential", flaky_stash)
+        with patch("claude_swap.oauth.try_refresh_oauth_credentials",
+                   side_effect=mock_refresh):
+            with pytest.raises(KeyboardInterrupt):
+                s.consume_backup_grant("1", "test@example.com", self._OLD)
+
+        entries = s.list_unclaimed_credentials()
+        assert entries, (
+            "an interrupt during the placeholder write itself must not "
+            "lose the successor"
+        )
+        (entry,) = entries.values()
+        assert entry["reason"] == "consume-gate-interrupted"
+        assert entry["consumedFp"] == oauth.credential_fingerprint(self._OLD)
+
+    def test_second_interrupt_during_the_stash_attempt_still_reraises_the_first(
+        self, temp_home: Path, sample_sequence_data: dict, monkeypatch, caplog
+    ):
+        """A SECOND Ctrl-C landing while `stash_successor` itself is blocked
+        (e.g. a contended stash-manifest lock) is ALSO a BaseException,
+        invisible to a plain `except Exception` guarding the stash attempt —
+        a hole in the very arm meant to close this window.
+        Without `except BaseException` there, the second
+        interrupt escapes straight past its own log AND past the outer
+        `raise`, so the ORIGINAL interrupt is replaced by the second one —
+        losing which interrupt reached the caller and losing the log both.
+        The placeholder written right after the POST DID land here (the
+        test's own setup lets that first stash call through), so the log
+        must say the successor is safe, not "it is lost"."""
+        import logging
+        s = self._switcher(sample_sequence_data)
+        s._write_account_credentials("1", "test@example.com", self._OLD)
+
+        real_write = ClaudeAccountSwitcher._write_account_credentials
+        real_stash = s._store._write_unclaimed_credential
+        state = {"post_done": False, "stash_calls": 0}
+        first_interrupt = KeyboardInterrupt("first")
+
+        def failing_write(self_s, num, email, creds, **kw):
+            if state["post_done"]:
+                raise first_interrupt
+            return real_write(self_s, num, email, creds, **kw)
+
+        def failing_stash(creds, ctx):
+            # The FIRST call is the placeholder the gate writes immediately
+            # after the POST, before either interrupt fires — let it
+            # through, or this test cannot reach its own premise (a second
+            # interrupt racing the LATER, reasoned stash attempt).
+            if state["stash_calls"] == 0:
+                state["stash_calls"] += 1
+                return real_stash(creds, ctx)
+            raise KeyboardInterrupt("second")
+
+        def mock_refresh(credentials, **kw):
+            state["post_done"] = True
+            return oauth.RefreshOutcome(self._NEW, None)
+
+        monkeypatch.setattr(
+            ClaudeAccountSwitcher, "_write_account_credentials", failing_write
+        )
+        monkeypatch.setattr(
+            s._store, "_write_unclaimed_credential", failing_stash
+        )
+        with patch("claude_swap.oauth.try_refresh_oauth_credentials",
+                   side_effect=mock_refresh), \
+             caplog.at_level(logging.WARNING, logger="claude-swap"):
+            with pytest.raises(KeyboardInterrupt) as exc_info:
+                s.consume_backup_grant("1", "test@example.com", self._OLD)
+
+        assert exc_info.value is first_interrupt, (
+            f"got {exc_info.value!r}: the second interrupt (from the stash "
+            "attempt) replaced the original one that was propagating"
+        )
+        assert any(
+            "the placeholder" in r.getMessage() and "before the slot lock"
+            in r.getMessage()
+            for r in caplog.records
+        ), "a stash failure during an interrupt must still be logged"
+        assert not any(
+            "it is lost" in r.getMessage() for r in caplog.records
+        ), "the placeholder landed -- the successor is not lost"
+        entries = s.list_unclaimed_credentials()
+        assert entries, (
+            "the placeholder stashed right after the POST must survive "
+            "when every later write is also interrupted — the successor "
+            "must not be lost"
+        )
+        (entry,) = entries.values()
+        assert entry["reason"] == "consume-gate-post-window"
+        assert entry["consumedFp"] == oauth.credential_fingerprint(self._OLD)
+
+    def test_an_unreadable_identity_with_a_possible_self_rotation_never_posts_the_backup(
+        self, temp_home: Path, sample_sequence_data: dict
+    ):
+        """When the corrupt-identity profile's OWN credential generation is
+        AHEAD of the backup (prof_exp > cur_exp), it may be this slot's own
+        self-rotation and the backup on file is its already-spent
+        predecessor. The gate must never mark the profile stale in this
+        case: both this branch and the drift-check branch right below it
+        share the `not is_session_stale` guard, so marking stale here drops
+        BOTH on the next pass and falls through to POST the backup --
+        exactly the invalid_grant strike the comment above exists to avoid.
+
+        Deferring forever is the residual left for this one case (queued
+        separately) -- correct-and-incomplete. This
+        test only proves the backup is never POSTed.
+        """
+        from claude_swap.session import is_session_stale, session_dir_for
+        s = self._switcher(sample_sequence_data)
+        backup = json.dumps({"claudeAiOauth": {
+            "accessToken": "sk-bk", "refreshToken": "rt-bk",
+            "expiresAt": 1000}})
+        s._write_account_credentials("1", "test@example.com", backup)
+        # Ahead of the backup: possibly this slot's own self-rotation.
+        successor = json.dumps({"claudeAiOauth": {
+            "accessToken": "sk-successor", "refreshToken": "rt-successor",
+            "expiresAt": 999999}})
+        sdir = session_dir_for(s.backup_dir, "1", "test@example.com")
+        sdir.mkdir(parents=True, exist_ok=True)
+        (sdir / ".credentials.json").write_text(successor)
+        (sdir / ".claude.json").write_text("not json")
+
+        def mock_refresh(credentials, **kw):
+            return oauth.RefreshOutcome(self._NEW, None)
+
+        with patch("claude_swap.oauth.try_refresh_oauth_credentials",
+                   side_effect=mock_refresh) as posted, \
+             patch.object(s, "_live_session_pids", return_value=[]):
+            first = s.consume_backup_grant("1", "test@example.com", backup)
+            assert not is_session_stale(sdir), (
+                "a profile that may be ahead of the backup was marked "
+                "stale; that drops the guard on the next pass too"
+            )
+            second = s.consume_backup_grant("1", "test@example.com", backup)
+
+        assert first.error == "identity-unreadable", (
+            f"got {first.error!r} on the first pass"
+        )
+        assert second.error == "identity-unreadable", (
+            f"got {second.error!r}: an unverifiable, possibly-ahead "
+            "profile must keep deferring, not fall through to POST"
+        )
+        assert not posted.called, (
+            f"the backup was POSTed {posted.call_count} time(s) while the "
+            "profile's own generation could not be ruled out as ahead"
+        )
+
+    def test_an_unreadable_identity_not_ahead_self_clears_and_consumes_the_backup(
+        self, temp_home: Path, sample_sequence_data: dict
+    ):
+        """The profile's own generation is NOT ahead of the backup (prof_exp
+        <= cur_exp): the backup is at least as fresh, so marking the
+        profile stale here is safe -- none of the gate's own four clears
+        (identity becomes readable, the profile goes stale, a live pid
+        appears, the profile is removed) is reachable from a running tick,
+        so the gate itself must self-clear here. The next pass's
+        fall-through POST is then the ordinary correct consume, not the
+        spent-predecessor case above.
+        """
+        from claude_swap.session import is_session_stale, session_dir_for
+        s = self._switcher(sample_sequence_data)
+        backup = json.dumps({"claudeAiOauth": {
+            "accessToken": "sk-bk", "refreshToken": "rt-bk",
+            "expiresAt": 1000}})
+        s._write_account_credentials("1", "test@example.com", backup)
+        # Behind the backup: not this slot's own newer rotation.
+        older = json.dumps({"claudeAiOauth": {
+            "accessToken": "sk-older", "refreshToken": "rt-older",
+            "expiresAt": 500}})
+        sdir = session_dir_for(s.backup_dir, "1", "test@example.com")
+        sdir.mkdir(parents=True, exist_ok=True)
+        (sdir / ".credentials.json").write_text(older)
+        (sdir / ".claude.json").write_text("not json")
+
+        def mock_refresh(credentials, **kw):
+            return oauth.RefreshOutcome(self._NEW, None)
+
+        with patch("claude_swap.oauth.try_refresh_oauth_credentials",
+                   side_effect=mock_refresh) as posted, \
+             patch.object(s, "_live_session_pids", return_value=[]):
+            first = s.consume_backup_grant("1", "test@example.com", backup)
+            assert is_session_stale(sdir), (
+                "a profile provably not ahead of the backup must be "
+                "marked stale so the next pass stops treating it as "
+                "unconfirmed"
+            )
+            second = s.consume_backup_grant("1", "test@example.com", backup)
+
+        assert first.error == "identity-unreadable", (
+            f"got {first.error!r} on the first pass"
+        )
+        assert second.error != "identity-unreadable", (
+            f"got {second.error!r}: the second pass should consume the "
+            "backup normally, not re-defer"
+        )
+        assert posted.call_count == 1, (
+            "expected exactly one POST (the second pass's ordinary "
+            f"consume), got {posted.call_count}"
+        )
+
+    def test_an_unreadable_identity_reports_when_the_stale_mark_fails(
+        self, temp_home: Path, sample_sequence_data: dict, caplog
+    ):
+        """`mark_session_stale` can itself fail (a read-only session dir),
+        exactly like the two sibling call sites at `_post_backup_write`,
+        which both check its return and log rather than swallow it. Silence
+        here would leave the deferral unbounded with no record of why.
+        """
+        import logging
+        from claude_swap.session import session_dir_for
+        s = self._switcher(sample_sequence_data)
+        backup = json.dumps({"claudeAiOauth": {
+            "accessToken": "sk-bk", "refreshToken": "rt-bk",
+            "expiresAt": 1000}})
+        s._write_account_credentials("1", "test@example.com", backup)
+        # Not ahead of the backup, so the guard would mark it stale.
+        older = json.dumps({"claudeAiOauth": {
+            "accessToken": "sk-older", "refreshToken": "rt-older",
+            "expiresAt": 500}})
+        sdir = session_dir_for(s.backup_dir, "1", "test@example.com")
+        sdir.mkdir(parents=True, exist_ok=True)
+        (sdir / ".credentials.json").write_text(older)
+        (sdir / ".claude.json").write_text("not json")
+
+        with patch(
+            "claude_swap.session.mark_session_stale", return_value=False,
+        ), patch.object(s, "_live_session_pids", return_value=[]), \
+             caplog.at_level(logging.ERROR, logger="claude-swap"):
+            outcome = s.consume_backup_grant("1", "test@example.com", backup)
+
+        assert outcome.error == "identity-unreadable"
+        assert any(
+            "could not be marked stale" in r.getMessage()
+            for r in caplog.records
+        ), f"a failed stale-mark was not reported: {caplog.text}"
+
+    @pytest.mark.parametrize(
+        "profile",
+        [
+            # valid JSON without "claudeAiOauth": extract_oauth_data returns None
+            {"accessToken": "sk-unwrapped", "refreshToken": "rt-unwrapped",
+             "expiresAt": 999999},
+            # a well-formed dict missing the key: not falsy, so a `prof_oauth or {}`
+            # guard alone does not catch it
+            {"claudeAiOauth": {"accessToken": "sk-ne", "refreshToken": "rt-ne"}},
+            # `bool` subclasses `int`: `True <= cur_exp` compares as `1 <= cur_exp`
+            {"claudeAiOauth": {"accessToken": "sk-be", "refreshToken": "rt-be",
+                               "expiresAt": True}},
+        ],
+        ids=["unparseable-profile", "no-expiry", "bool-expiry"],
+    )
+    def test_an_unreadable_identity_with_an_unknown_profile_generation_still_defers(
+        self, temp_home: Path, sample_sequence_data: dict, profile
+    ):
+        """`prof_exp = (prof_oauth or {}).get("expiresAt") or 0` reads an
+        UNKNOWN generation as 0, and `0 <= cur_exp` is always true: an
+        unknown expiry would mark the profile stale on a comparison that never
+        happened. "Unknown" must fall to the SAME defer side as "possibly
+        ahead", never read as "provably not ahead"."""
+        from claude_swap.session import is_session_stale, session_dir_for
+        s = self._switcher(sample_sequence_data)
+        backup = json.dumps({"claudeAiOauth": {
+            "accessToken": "sk-bk", "refreshToken": "rt-bk",
+            "expiresAt": 1000}})
+        s._write_account_credentials("1", "test@example.com", backup)
+        sdir = session_dir_for(s.backup_dir, "1", "test@example.com")
+        sdir.mkdir(parents=True, exist_ok=True)
+        (sdir / ".credentials.json").write_text(json.dumps(profile))
+        (sdir / ".claude.json").write_text("not json")
+
+        def mock_refresh(credentials, **kw):
+            return oauth.RefreshOutcome(self._NEW, None)
+
+        with patch("claude_swap.oauth.try_refresh_oauth_credentials",
+                   side_effect=mock_refresh) as posted, \
+             patch.object(s, "_live_session_pids", return_value=[]):
+            outcome = s.consume_backup_grant("1", "test@example.com", backup)
+            assert not is_session_stale(sdir), (
+                "an unknown profile generation was treated as provably not "
+                "ahead and marked stale"
+            )
+
+        assert outcome.error == "identity-unreadable"
+        assert not posted.called, (
+            f"the backup was POSTed {posted.call_count} time(s) for an "
+            "unknown profile generation"
         )
 
 class TestActiveSlotStrikeParity:

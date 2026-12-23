@@ -1604,7 +1604,8 @@ def fetch_usage(access_token: str) -> dict | None:
 # `live-login` is the gate declining a grant the live login also holds.
 _DETERMINISTIC_REFRESH_ERRORS = (
     "store-unmirrored", "invalid_client", "consume-busy", "stash-unreadable",
-    "live-login",
+    "stash-write-failed", "identity-unreadable", "lineage-condemned",
+    "live-store-unreadable", "live-store-current", "live-login",
 )
 
 

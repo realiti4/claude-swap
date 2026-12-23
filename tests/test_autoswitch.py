@@ -7699,6 +7699,42 @@ class TestFreshenRoutesThroughGate:
             f"got {msg!r}: the self-clearing cause hid the one needing a human"
         )
 
+        # lineage-condemned and identity-unreadable are likewise NOT
+        # self-clearing (both need `cswap add` or a login) — asserting only
+        # the STATUS elsewhere (test_a_condemned_lineage_is_not_reported_as_
+        # network_trouble) does not pin the RANKING, so a status could exist
+        # and still lose to consume-busy exactly like store-unmirrored did.
+        for actionable, needle in (
+            ("lineage-condemned", "condemned as"),
+            ("identity-unreadable", "could not be read"),
+        ):
+            h2 = EngineHarness(temp_home / actionable)
+            (temp_home / actionable / ".claude").mkdir(parents=True)
+            h2.seed(1, "a@example.com")
+            h2.seed(2, "b@example.com", expires_at=1)
+            h2.seed(3, "c@example.com", expires_at=1)
+            h2.make_live("a@example.com", 1)
+
+            def by_slot2(num, email, *a, **kw):
+                return actionable if num == "2" else "consume-busy"
+
+            with patch.object(
+                h2.engine, "_freshen_target", side_effect=by_slot2
+            ):
+                h2.tick_with_usage({
+                    "1": _usage7(95, 95, _R_LATER),
+                    "2": _usage7(10, 10, _R_SOON),
+                    "3": _usage7(10, 10, _R_LATEST),
+                })
+
+            errors2 = [e for e in h2.events if getattr(e, "message", None)]
+            assert errors2, f"no error event for {actionable}; got {h2.kinds()}"
+            msg2 = errors2[-1].message
+            assert needle in msg2, (
+                f"got {msg2!r}: consume-busy hid {actionable!r}, the "
+                "misattribution this ranking exists to prevent"
+            )
+
     def test_a_real_transient_still_reads_transient(self, temp_home):
         from claude_swap import oauth as oauth_mod
 
@@ -7741,6 +7777,36 @@ class TestFreshenRoutesThroughGate:
         assert verdict == "ok"
         assert gate_calls["args"][0] == "2"
         assert "called" not in direct, "freshen must not POST outside the gate"
+
+    def test_a_condemned_lineage_is_not_reported_as_network_trouble(
+        self, temp_home
+    ):
+        """A slot whose stored backup grant was already condemned as another
+        account's (`_probe_verdicts[...] is False`, set by the active path's
+        own oracle probe) must not fall into "transient": that renders as
+        "could not freshen any candidate (network?)" and the slot silently
+        stops refreshing until the daemon restarts, pointing the operator at
+        the network when the real condition is a foreign credential in the
+        slot's backup. Drives the real gate (no mock on
+        ``consume_backup_grant``) so the deferral this pins is the one
+        `switcher.py`'s condemned-lineage check actually takes.
+        """
+        harness = EngineHarness(temp_home)
+        harness.seed(2, "b@example.com", expires_at=1)
+        stored = harness.switcher._read_account_credentials("2", "b@example.com")
+        harness.switcher._probe_verdicts[
+            harness.switcher._lineage_key(
+                "2", "b@example.com",
+                oauth.credential_fingerprint(stored) or "",
+            )
+        ] = False
+
+        status = harness.engine._freshen_target("2", "b@example.com")
+
+        assert status != "transient", (
+            f"got {status!r}: a condemned lineage read as network trouble"
+        )
+        assert status == "lineage-condemned"
 
 
 
