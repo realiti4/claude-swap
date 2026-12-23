@@ -1271,7 +1271,7 @@ class TestAdaptiveScheduler:
         self._tick(h, counts, usage)
         self._refuse(h, "1", 600.0)
         h.clock.advance(gap)
-        # This branch polls every due peer, and by now both are due. Push their
+        # Every due peer is polled, and by now both are due. Push their
         # plans out so a fetch of either can only be an escalation.
         h.switcher._usage_store.set_poll_plan(
             {n: (h.clock.now + 600.0, 600.0) for n in ("2", "3")},
@@ -2280,8 +2280,7 @@ class TestAdaptiveScheduler:
         assert counts.get("3", 0) >= 1
         # An idle tick still re-derives the stamped slot at zero request cost,
         # so a rotated credential is noticed on the next tick, not minutes later.
-        # This engine polls every due alternate in one pass, so t0 fetches #3
-        # alongside the rest instead of waiting its turn at t60.
+        # Every due alternate is polled in one pass, so t0 fetches #3 too.
         assert fetch_sets[:3] == [{"1", "2", "3"}, {"2"}, {"2"}]  # t0, t60, t120
 
     def test_baseline_fetches_active_plus_every_due_candidate(
@@ -2290,8 +2289,8 @@ class TestAdaptiveScheduler:
         h = self._harness(temp_home, monkeypatch)
         usage = {"1": _usage(50), "2": _usage(10), "3": _usage(20)}
         counts: dict[str, int] = {}
-        # t0: active (never fetched) + EVERY due candidate. One per tick left
-        # the rest "usage unreadable" in the ranking while they queued.
+        # t0: active (never fetched) + EVERY due candidate, so none reads
+        # "usage unreadable" in the ranking while it queues.
         self._tick(h, counts, usage)
         assert counts == {"1": 1, "2": 1, "3": 1}
         # t60, t120: nobody due: everyone served from the store.
@@ -2337,9 +2336,8 @@ class TestAdaptiveScheduler:
     def test_an_enabled_no_plan_slot_is_re_asked_once_a_day(
         self, temp_home, monkeypatch
     ):
-        # An enabled slot drew 429 Retry-After 3600 after three 403s 900 s
-        # apart: no sub-day cadence is safe, and each 403 plans the next ask
-        # a day out again.
+        # A sub-day re-ask draws an hour-long 429, so each 403 plans the next
+        # ask a day out again.
         h = self._harness(temp_home, monkeypatch, accounts=2)
         h.switcher._usage_store.record(
             {"2": FetchRecord(error=poll_policy.NO_PLAN_ERROR)},
@@ -2362,7 +2360,7 @@ class TestAdaptiveScheduler:
         """A target reading adopted from another machine (`cswap
         import-usage`) stays decision-trusted while its hold lasts, but its
         own freshness (``SERVE_TTL_S``, 180s) ages out well before the hold
-        does — and ``_row_eligible`` also refuses to refetch a held row, so
+        does, and ``_row_eligible`` also refuses to refetch a held row, so
         the phase-2 refetch can never freshen it either. The freshness gate
         must accept a held reading too, or a held target past 180s old is
         refused as stale-usage for as long as the hold lasts."""
@@ -2391,7 +2389,7 @@ class TestAdaptiveScheduler:
         h.clock.advance(181)                   # active's plan is due again
         h.events.clear()
         # The active refetch now reports the LATEST reset, so stored #2
-        # (adopted, held, stale by TTL) is the provisional pick — phase 2
+        # (adopted, held, stale by TTL) is the provisional pick. Phase 2
         # cannot freshen it (`_row_eligible` refuses a held row), so it must
         # be usable on the hold alone.
         view_b = {
@@ -3177,7 +3175,7 @@ class TestLoopObeysThePollPlan:
 
     def test_a_candidates_sooner_plan_shortens_the_sleep(self, harness):
         """A reset-driven wake is written to a CANDIDATE's own row
-        (`plan_after_fetch`), not only the active account's — the loop must
+        (`plan_after_fetch`), not only the active account's: the loop must
         wake for it instead of oversleeping to the active row's cadence."""
         harness.engine.settings = replace(
             harness.engine.settings, interval_seconds=360.0
@@ -3192,7 +3190,7 @@ class TestLoopObeysThePollPlan:
     ):
         """A row already at its hourly ATTEMPTS_PER_HOUR_MAX cap is the same
         "cannot be fetched this pass" shape `due_candidate` already refuses
-        (`reserve()` would refuse it too) — it must not vote here either, or
+        (`reserve()` would refuse it too), so it must not vote here either, or
         an overdue-but-capped row pins the sleep at the floor for as long as
         its attempt window stays full."""
         harness.engine.settings = replace(

@@ -2047,7 +2047,7 @@ class TestImportClearsDeadTokenQuarantine:
     def _spent_env(self, out: Path, refresh_expiry_ms: int) -> None:
         """Rewrite the exported credential to a WRAPPED payload dated
         ``refresh_expiry_ms``. `SAMPLE_CREDS` is unwrapped, which
-        `extract_oauth_data` reads as None — no expiry, so never spent."""
+        `extract_oauth_data` reads as None: no expiry, so never spent."""
         env = json.loads(out.read_text())
         env["accounts"][0]["credentials"] = {
             "claudeAiOauth": {
@@ -2073,8 +2073,7 @@ class TestImportClearsDeadTokenQuarantine:
     ):
         """A bundle whose own refresh token expired before the import mints
         nothing, so writing it replaces spent bytes with spent bytes and
-        clears an accurate quarantine. The slot re-strikes next pass, and the
-        user was told the import fixed it."""
+        clears an accurate quarantine."""
         s = _linux_switcher(temp_home)
         out = self._quarantined_export(s, temp_home)
         self._spent_env(out, int(time.time() * 1000) - 86_400_000)

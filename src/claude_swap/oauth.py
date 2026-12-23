@@ -439,13 +439,9 @@ def try_refresh_oauth_credentials(
         now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
         if not isinstance(resp_data, dict):
             resp_data = {}
-        # The grant is consumed the instant the server answers 200, whatever
-        # the body's shape — read `refresh_token` FIRST and apply it
-        # unconditionally, so a malformed `access_token`/`expires_in` below
-        # can never discard a rotation the server already committed. A
-        # caller that got "transient" here would retry with the refresh
-        # token the server just spent, and the very next response
-        # invalid_grants a live account.
+        # A 200 has consumed the grant whatever the body's shape, so a new
+        # refresh token is kept even beside bad fields: "transient" would
+        # re-POST the spent one and invalid_grant a live account.
         new_rt = resp_data.get("refresh_token")
         access_token = resp_data.get("access_token")
         got_rt = isinstance(new_rt, str) and bool(new_rt)
@@ -476,14 +472,9 @@ def try_refresh_oauth_credentials(
         ):
             oauth["expiresAt"] = now_ms + int(expires_in) * 1000
         else:
-            # Missing, mistyped, or non-finite (Infinity/NaN, which would
-            # otherwise raise out of ``int()`` and into the generic
-            # ``except Exception`` below, reporting a spent grant as
-            # "transient" and making the caller re-POST it) — either way
-            # the grant is spent, so force this generation to read as
-            # already-expired: the next use refreshes again, this time
-            # with whatever refresh token was captured above rather than
-            # the one just consumed.
+            # No usable access token or lifetime (Infinity/NaN would raise
+            # out of ``int()``): the grant is spent, so store it as expired
+            # and the next use refreshes with the token captured above.
             oauth["expiresAt"] = 0
         scope = resp_data.get("scope")
         if isinstance(scope, str) and scope:
@@ -679,13 +670,11 @@ def equal_but_tier(a: str, b: str) -> bool:
 def fill_missing_tier(credentials: str) -> str:
     """Fill a blob's tier from the slot's own profile and stamp it ``sign_in``.
 
-    Claude Code fills the tier only from ``GET /api/oauth/profile`` inside its
-    own token refresh, which cswap's refreshes pre-empt; without it it shows
-    "Claude API" and can hide /remote-control. A blob with a source and a
-    ``rateLimitTier`` is returned as is, with no request, and so is any failure
-    or an organization type with no ``subscriptionType`` mapping. One network
-    request: never call it between a grant POST and the successor's persist,
-    or under a lock.
+    Claude Code fills the tier only inside its own token refresh, which cswap's
+    refreshes pre-empt; without it it shows "Claude API" and can hide
+    /remote-control. A blob with a source and a ``rateLimitTier``, or any
+    failure, returns as is. It makes one request: never call it between a grant
+    POST and the successor's persist, or under a lock.
     """
     try:
         data = json.loads(credentials)
@@ -746,8 +735,8 @@ def fetch_oauth_profile(access_token: str) -> dict | None:
             # expired on an idle machine). Log-file only — the caller falls
             # back to pre-fix behavior and the user sees nothing.
             _logger.warning(
-                "OAuth profile returned 401; the caller proceeds without it "
-                "(pre-fix behavior)."
+                "OAuth profile returned 401 while resolving credential "
+                "ownership; proceeding without identity (pre-fix behavior)."
             )
         else:
             _logger.debug("OAuth profile fetch failed: %r", e)
@@ -1564,11 +1553,8 @@ FIVE_HOUR_LABEL = "5h"
 def five_hour_live(usage: dict | str | None) -> bool:
     """Whether the reading carries a RUNNING 5-hour window: a utilization above 0.
 
-    An absent or null ``five_hour`` and the idle ``{0, resets_at: null}`` are
-    "no running 5h window", and so is a ``{0, rolling resets_at}``. A reset
-    time is not required: a running window whose reset the API withholds is
-    still running. The plan name never decides this: the 5h window is being
-    removed account by account.
+    Absent, null and ``{0, ...}`` are not running; a reset time is not
+    required, since the API may withhold it. The plan name never decides this.
 
     shortcut: a window that rounds to 0% on its first poll draws no 5h chip for
     one poll, upgrade when the API names a removed window.
@@ -1884,9 +1870,8 @@ def try_fetch_usage_for_account(
             _log_usage_failure(context, e, kind)
             _logger.info(
                 "Account %s: refresh-token grant already past its own "
-                "expiry — decided locally from the stored expiry, no "
-                "retry request made. Reporting invalid_grant without a "
-                "POST.",
+                "expiry, read from the stored credential: reporting "
+                "invalid_grant without a POST.",
                 account_num,
             )
             return UsageOutcome(

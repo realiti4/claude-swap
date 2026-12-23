@@ -78,7 +78,7 @@ def test_a_suspected_race_is_fetched_again():
 def test_the_retry_that_fails_again_makes_the_strike_stick(store, clock):
     """The guard must not loop. Nothing about the SECOND strike's gap excuses
     it: what ends the doubt is that a strike already stands, so the count
-    reaches two — end to end through the store, not by hand."""
+    reaches two, end to end through the store, not by hand."""
     store.record({"1": FetchRecord(usage={"five_hour": {"utilization": 1}})},
                  IDENT)
     clock.advance(310)
@@ -98,12 +98,9 @@ def test_the_retry_that_fails_again_makes_the_strike_stick(store, clock):
 # --- the doubt must survive an attempt that carries no new evidence ---
 
 def test_a_transient_retry_does_not_erase_the_doubt(store, clock):
-    """The bound that makes the guard worth having. `lastAttemptAt` advances
-    on EVERY attempt while `fetchedAt` moves only on a success, so measuring
-    the gap between them lets a timeout — which is no evidence about the
-    token — widen a doubted strike out of its own window. One invalid_grant
-    plus one network blip would then quarantine a healthy account for good,
-    which is the state this guard exists to prevent."""
+    """A transient failure is no evidence about the token, so the doubt
+    survives it: one invalid_grant plus one network blip must not quarantine a
+    healthy account for good."""
     store.record({"1": FetchRecord(usage={"five_hour": {"utilization": 1}})}, IDENT)
     clock.advance(310)
     store.record({"1": FetchRecord(error="invalid_grant", struck_fp="sha256:a")},
@@ -133,7 +130,7 @@ def test_a_transient_retry_does_not_erase_the_doubt(store, clock):
         "the doubt survived the transient AND the pacing that bounds it"
     )
     # DISPLAY IS THE LESSER HALF. Only a fetch can land the success that
-    # clears the strike, so the row must stay ELIGIBLE — `now` is past the
+    # clears the strike, so the row must stay ELIGIBLE: `now` is past the
     # failure backoff so the strike guard is the only thing that can veto.
     assert _row_eligible(store._read_rows()["1"], now=clock.now + 100_000,
                          respect_plans=False), (

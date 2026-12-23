@@ -1053,16 +1053,9 @@ class TestDeadTokenQuarantine:
     def test_a_quarantine_says_who_it_quarantined_and_why(self, store, caplog):
         """A permanent verdict that leaves no trace cannot be diagnosed.
 
-        One `invalid_grant` is enough to quarantine a slot (the threshold is
-        1), the account then reads "re-login needed" until a human logs in
-        again, and nothing anywhere records that it happened. Measured in a
-        live incident: four accounts across two machines were quarantined and
-        the log held not one line about any of them, so the cause took hours
-        to find and could only be reconstructed from the store's own row.
-
-        The strike is the ONE place that knows the slot, the identity and the
-        verdict at the moment it binds.
-        """
+        One `invalid_grant` quarantines a slot (the threshold is 1), and the strike
+    is the one place that knows the slot, the identity and the verdict.
+    """
         with caplog.at_level(logging.WARNING, logger="claude-swap"):
             store.record({"1": FetchRecord(error="invalid_grant")}, IDENT)
         said = " ".join(r.getMessage() for r in caplog.records)
@@ -1865,9 +1858,8 @@ class TestNoPlanSlot:
     def test_a_no_plan_row_is_asked_once_a_day(
         self, store, clock, commit
     ):
-        # Measured: an enabled slot re-asked every 900 s drew
-        # 403, 403, 403 and then 429 Retry-After 3600, in 12 of 12 cycles. No
-        # sub-day rate is in evidence as safe, so one ask per day is the plan.
+        # A 900 s re-ask draws 403s and then 429 Retry-After 3600, so one ask
+        # per day is the plan.
         commit(NO_PLAN_ERROR)
         clock.advance(BACKOFF_CAP_S + 1)
         commit(NO_PLAN_ERROR)
@@ -1973,7 +1965,7 @@ class TestNoPlanSlot:
 class TestAttemptLedger:
     """The hourly attempt cap: refuses reserve() outright, in every caller
     mode, once a row already holds ATTEMPTS_PER_HOUR_MAX attempts inside
-    the trailing ATTEMPT_WINDOW_S — independent of backoff/plan state."""
+    the trailing ATTEMPT_WINDOW_S, independent of backoff/plan state."""
 
     def _seed(self, store, num, **fields):
         store.path.parent.mkdir(parents=True, exist_ok=True)
@@ -2002,9 +1994,8 @@ class TestAttemptLedger:
         assert store.reserve(["1"], IDENT, respect_plans=False) == {}
 
     def test_due_candidate_skips_a_row_at_the_attempt_cap(self, store, clock):
-        # due_candidate must not spend the auto engine's one alternate poll on
-        # a row reserve() would then refuse outright — the same waste the
-        # strike check's own docstring calls out for a struck row.
+        # due_candidate must not spend a poll on a row reserve() would then
+        # refuse outright.
         now = clock.now
         self._seed(
             store,
@@ -2017,7 +2008,7 @@ class TestAttemptLedger:
         assert usage_store.due_candidate(["1"], entries, now) is None
 
         # Control: the refusal tracks the trailing window, not something
-        # permanent — once the OLDEST attempt ages past ATTEMPT_WINDOW_S,
+        # permanent: once the OLDEST attempt ages past ATTEMPT_WINDOW_S,
         # exactly one slot frees and the row is picked again.
         window = usage_store.ATTEMPT_WINDOW_S
         oldest = now - (usage_store.ATTEMPTS_PER_HOUR_MAX - 1) * 10

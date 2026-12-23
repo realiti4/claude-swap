@@ -191,8 +191,8 @@ def _all_above_margin_met(candidate_headroom: float, active_headroom: float) -> 
     return candidate_headroom >= required
 
 
-# Adaptive scheduling: the baseline request volume is O(1) per tick — the
-# active account plus every DUE candidate (stalest data first) — instead of
+# Adaptive scheduling: the baseline request volume is the active account plus
+# every DUE candidate (stalest data first), not
 # every account in parallel, and the per-account cadence itself (movement,
 # threshold distance, urgent mode, 429 recovery) lives in poll_policy, is
 # persisted in the usage store by whichever collector fetched, and is shared
@@ -2627,11 +2627,11 @@ class AutoSwitchEngine:
         threshold: float | None = None,
         weekly_threshold: float | None = None,
     ) -> tuple[dict, dict[str, dict | str | None], dict[str, float | None]]:
-        """Two-phase usage collection with an O(1) baseline.
+        """Two-phase usage collection with a due-only baseline.
 
         Phase A fetches the active account (when its persisted poll plan says
         it is due — poll_policy's urgent mode is what tightens that cadence
-        near the band) plus every due candidate (stalest data first —
+        near the band) plus every due candidate (stalest data first:
         never-fetched, then oldest fetch; a due row has no decision value, so
         one left queued would drop out of the ranking); everyone else is
         served from the usage store. Phase B refetches ALL candidates and recomputes
@@ -3050,37 +3050,12 @@ class AutoSwitchEngine:
     def _respect_poll_plan(self, delay: float) -> float:
         """Shorten a normal-cadence sleep to the store's own next-poll time.
 
-        Takes the min over every row the planner could fetch, plus the
-        active account unconditionally: a candidate's reset-driven wake
-        (``plan_after_fetch`` pins its ``next_poll_at`` to its own reset)
-        must cut the sleep too, or a reset that makes a candidate
-        immediately due waits for the active row's cadence instead.
-
-        Fetchable is a STRUCTURAL test and a STORE-level test, and a row
-        excluded by either must not vote — ``record()`` writes
-        ``nextPollAt`` only on its success branch, so an unfetchable row's
-        plan is frozen wherever it was left and would otherwise pin every
-        sleep at ``URGENT_INTERVAL_S`` forever:
-
-        - structurally: ``{current} | switchable_account_numbers() -
-          quarantined`` mirrors the candidate list ``_collect_scheduled_usage``
-          builds — a disabled slot or one in the engine's own quarantine
-          ledger is never planned or fetched regardless of its stored state;
-        - at the store: ``due_candidates`` additionally skips a row that is
-          ``sentinel``, in backoff, a dead token (e.g. quarantined by
-          ``authDeadStrikes``), or already at its hourly attempt cap
-          (``ATTEMPTS_PER_HOUR_MAX`` — ``reserve()`` would refuse it too)
-          even though it passed the structural test — same reason, a
-          different mechanism recording it.
-
-        The active row is exempt from the store-level test (it always votes
-        when eligible at all), matching every other call site that reads its
-        usage unconditionally; a sentinelled OR backed-off active (e.g. an
-        hour-scale post-429 backoff, where ``last_good`` stays decision-
-        trusted so the tick reads healthy) can still pin a sleep at a past
-        deadline for as long as that state lasts — bounded only by the
-        backoff's own expiry, not by anything in this function or in
-        ``tick()``.
+        The soonest plan wins: the active account's, or that of a candidate
+        ``due_candidates`` could still pick, since a candidate's reset wake
+        sits on its own row. A row that cannot be fetched keeps a frozen, past
+        plan that would pin every sleep at the floor, so it casts no vote. The
+        active row always votes; with no current account ``tick()`` fetches
+        nothing, so nothing does.
 
         The planner tightens the active row to URGENT_INTERVAL_S while it
         burns toward the threshold, but the loop always slept
@@ -3090,12 +3065,6 @@ class AutoSwitchEngine:
         Only ever shortens, never below the planner's floor: the 429 budget
         lives in the plan, and this makes the loop obey it rather than
         override it. Best-effort — the unshortened delay is always safe.
-
-        ``current is None`` (an unmanaged or absent login) is a TICK-class
-        exemption, not a row-class one: ``tick()`` returns ``NO_ACTION``
-        before ever calling ``_collect_scheduled_usage`` in that state, so no
-        candidate can be fetched this tick regardless of its plan — a due
-        candidate's vote could never be honoured, so it must not be counted.
         """
         try:
             current = self.switcher.current_account_number()

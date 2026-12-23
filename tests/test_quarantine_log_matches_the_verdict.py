@@ -1,10 +1,9 @@
-"""The quarantine WARNING is what a person reads when diagnosing, and it fired
-on the RAW strike count while the product's own verdict doubted that strike.
+"""The quarantine warning is what a person reads when diagnosing, so it says
+what the verdict says.
 
-`_strike_is_suspected_race` excuses a FIRST strike that any success preceded:
-the slot keeps being fetched and `token_dead` answers False. The log said "is quarantined ... re-login may be needed" anyway, so the
-line named a remedy for a slot that was never quarantined -- the consume-gate
-race reads exactly like an expired token in the one place a person looks.
+A first strike on a row with a reading is doubted
+(`_strike_is_suspected_race`): the slot keeps being fetched and `token_dead`
+answers False, so the log must not announce a quarantine or name a re-login.
 """
 
 import json

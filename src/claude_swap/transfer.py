@@ -564,12 +564,11 @@ def import_accounts(
                 # to the skip; --force overrides.
                 outcome = "replaced"
             else:
-                # `--force` is the documented escape, but for a SPENT bundle
-                # it stores bytes that mint nothing and lifts an accurate
-                # quarantine. Say which half is stale, or the skip sends the
-                # user straight back into the defect the guard above refused.
+                # `--force` is the documented escape, but for a spent bundle it
+                # stores bytes that mint nothing and lifts an accurate
+                # quarantine, so the skip says which half is stale.
                 expired_note = (
-                    " — its own refresh token has expired, so --force would "
+                    "; its own refresh token has expired, so --force would "
                     "store a credential that mints nothing; re-export where "
                     "that account is still logged in"
                     if refresh_token_spent(entry["creds_text"]) else ""

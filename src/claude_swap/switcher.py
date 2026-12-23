@@ -280,7 +280,7 @@ SENTINEL_NOTES = {
     # route on the fingerprint the way `UsageStore.record` routes its log.
     # Ends in `cswap login`: `sentinel_note` appends the slot number, and
     # `login` signs the slot in without switching to it first.
-    USAGE_RELOGIN_REQUIRED: "re-login may be needed — a stored credential's refresh failed; if it persists, run: cswap login",
+    USAGE_RELOGIN_REQUIRED: "re-login may be needed: a stored credential's refresh failed; if it persists, run: cswap login",
 }
 
 

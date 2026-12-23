@@ -320,14 +320,14 @@ def health_label(
 def menu_note(note: str, limit: int = MENU_NOTE_LIMIT) -> str:
     """The state half of a sentinel note, sized for a menu row.
 
-    ``SENTINEL_NOTES`` carry a remedy after an em dash ("re-login needed —
-    refresh token dead; run: cswap login"), which
+    ``SENTINEL_NOTES`` carry a remedy after a dash or a colon, which
     ``cswap list`` has the width for. A menu is as wide as its widest row, so
     one expired account otherwise doubles the menu and pushes every other
     row's numbers to the far edge. The row keeps the state; the full note
     travels as the row's tooltip (see ``rebuild_menu``).
     """
     state = note.split(" — ", 1)[0].strip()
+    state = state.split(": ", 1)[0]
     if len(state) > limit:
         state = state[: limit - 1].rstrip() + "…"
     return state
@@ -487,8 +487,8 @@ def format_title(
         segments.append("rejected (!)")
     active_usage = oauth.display_usage(active_usage)  # no running 5h window shows no 5h
     windows = active_usage if isinstance(active_usage, dict) else {}
-    # Both numbers are labelled: with the 5h window gone the one left would
-    # otherwise be a 7d figure sitting where the 5h one used to be.
+    # Both numbers are labelled: with no 5h window, the 7d figure would
+    # otherwise read as the 5h one by its place.
     for key, label in (("five_hour", "5h"), ("seven_day", "7d")):
         if settings.title_pct in (label, "both"):
             figure = _title_figure(windows.get(key), now)

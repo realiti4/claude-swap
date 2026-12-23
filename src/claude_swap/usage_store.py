@@ -210,21 +210,12 @@ RETRY_AFTER_MARGIN_S = 900.0
 # the cap silently shorten the margin.
 RETRY_AFTER_FLOOR_CAP_S = 4500.0
 
-# A dead refresh-token lineage (the token endpoint answered ``invalid_grant``,
-# e.g. "Refresh token not found or invalid") can never recover on its own —
-# though the ACCOUNT can, without a human, once the live client rotates to a
-# generation the strike did not condemn. One such answer is already
-# definitive: the server explicitly rejected the grant, which no transient
-# 429/timeout/network blip does, so there is nothing to gain by retrying (and
-# each retry with a dead token just draws a fresh 401/429). At this many
-# strikes the account is quarantined: no more fetches, and the collector
-# surfaces "re-login needed". (``reserve``'s ``struck_ok`` is how a
-# replacement login gets its attempt.) A single success, a credential refresh
-# via login/add, or a rotation that moves the stored fingerprint off the
-# condemned generation resets the count and lifts the quarantine. Raise to 2 if a
-# buffer against a one-off misclassification is ever wanted; the trade-off
-# is a ~10-min-slower verdict
-# (the failure backoff between the two strikes).
+# A refused grant (``invalid_grant``) never recovers on its own: only a new
+# login, or the live client rotating past the struck generation, replaces it.
+# One refusal is enough, since no timeout or 429 produces it and each retry
+# with a dead token draws another 401/429. At this many strikes the slot is
+# quarantined until a success, a new credential or a rotation off the struck
+# generation; ``reserve``'s ``struck_ok`` gives a replacement login its attempt.
 AUTH_DEAD_STRIKES = 1
 
 
@@ -232,14 +223,10 @@ def _strike_is_suspected_race(strikes: int, fetched_at: float | None) -> bool:
     """Whether to doubt this row's first strike because the row has a reading.
 
     A concurrent client can rotate a token between cswap's read and its POST,
-    so one retry settles it: a success zeroes the count, and a second strike
-    condemns. The reading's age does not matter. A local success clears the
-    strike, so a reading newer than the strike is an adopted one, which says
-    nothing about this machine's login.
-
-    A transient failure is no evidence about the token, so the doubt survives
-    it, paced by ``backoffUntil``. A row with no ``fetchedAt`` is dead at its
-    first strike.
+    so one retry settles it: a success clears the count, a second strike
+    condemns, a transient failure changes nothing. The reading's age does not
+    matter, and an adopted reading newer than the strike says nothing about
+    this machine's login. A row with no ``fetchedAt`` gets no doubt.
     """
     return strikes <= AUTH_DEAD_STRIKES and fetched_at is not None
 
@@ -473,36 +460,15 @@ def due_candidates(
 ) -> list[str]:
     """Every due candidate, least recently attempted or measured first.
 
-    Due = past its ``nextPollAt``, not in failure backoff, not held for
-    another machine's reading (``UsageStore.adopt``), and not already at its
-    hourly attempt cap (``ATTEMPTS_PER_HOUR_MAX``, the same count
-    ``_row_eligible`` refuses ``reserve()`` on — picking a capped row here
-    would waste the pass, since ``reserve()`` would then refuse it too).
-    Sentinel accounts (api-key / no credentials) have nothing to fetch. A
-    perpetually failing account can't monopolize the slot: its backoff
-    removes it from the due set between attempts.
+    Due = past its ``nextPollAt``, and not in backoff, held
+    (``UsageStore.adopt``), at its hourly attempt cap or struck: ``reserve()``
+    refuses those, so picking one wastes the pass. Sentinel accounts have
+    nothing to fetch. ``token_dead()`` is asked unbound (no ``stored_fp``): the
+    collector has already healed or sentinelled what it could decide.
 
-    Used by the auto engine to poll each due alternate once per pass: a due
-    row stays decision-trusted for one poll interval past ``nextPollAt``
-    (``UsageStore.entries``), so the pass fetches it before that runs out;
-    one left waiting longer reads no decision value and is dropped from the
-    ranking as unreadable.
-    Poll plans
-    (``nextPollAt``/``pollIntervalS``) are written by whichever collector
-    fetched (see the plan persistence in ``_collect_usage_entries``), so
-    every surface inherits the same adaptive cadence.
-
-    THE STRIKE CHECK IS DELIBERATELY UNBOUND — it asks ``token_dead()`` with no
-    ``stored_fp``, so a strike condemning a generation the slot no longer holds
-    still refuses it. The bound verdict ranges over BOTH stored sources (see
-    ``switcher._entry_token_dead``) and this function can read neither. The
-    entries come from ``_collect_usage_entries``, which has already healed
-    every case it could decide and sentinelled every confirmed-dead one; what
-    reaches here is "could not determine", where that scan relies on this
-    refusal to keep the row out of a fetch. Binding it would not merely drop a
-    guard, it would WASTE the pass: ``_row_eligible`` refuses a struck row
-    under the write lock regardless, so ``reserve`` returns nothing and an
-    alternate poll is spent on a row that cannot be fetched.
+    The auto engine polls every due alternate once per pass, so none waits past
+    its decision trust. Poll plans (``nextPollAt``/``pollIntervalS``) are
+    written by whichever collector fetched, so every surface shares them.
     """
     due: list[tuple[float, str]] = []
     for num in candidates:
@@ -515,7 +481,7 @@ def due_candidates(
         if entry.attempts_in_window >= ATTEMPTS_PER_HOUR_MAX:
             continue  # reserve() would refuse it too; don't waste the pass
         if entry.token_dead():
-            continue  # quarantined; what lifts it is the docstring's business
+            continue  # quarantined
         if entry.in_backoff(now):
             continue
         if entry.held(now):
@@ -585,12 +551,10 @@ def _hold_suspect_drops(
     """``new`` with each window that contradicts ``prior`` replaced by its prior
     entry, and the ``(label, prior_entry, new_entry)`` replaced.
 
-    A drop (a window now absent or non-numeric reads as 0%) with the prior window's
-    reset still ahead cannot be a reset, so it is held once as a bad answer
-    (one numeric 0% from the endpoint read as an idle account for two minutes);
-    once the reset has passed it is a genuine one and never held.
-    A scoped drop beside a 7d that fell unheld is a real reset: not held,
-    but only for a scoped window the reading carries (an omitted one is held).
+    A drop while the prior window's reset is still ahead cannot be a reset, so
+    it is held once; a window now absent or non-numeric counts as 0%. A scoped
+    drop beside a 7d that fell unheld is a real reset, so a scoped window the
+    reading carries is then taken (an omitted one is still held).
     """
     if not isinstance(prior, dict) or not isinstance(new, dict):
         return new, []
@@ -1181,9 +1145,9 @@ class UsageStore:
         another machine's reading (:meth:`adopt`), not claimed within
         ``CLAIM_TTL_S``, not already holding ``ATTEMPTS_PER_HOUR_MAX``
         attempts inside the trailing ``ATTEMPT_WINDOW_S`` (the row's own
-        ``attempts`` ledger, pruned and stamped with ``now`` here on a win —
+        ``attempts`` ledger, pruned and stamped with ``now`` here on a win;
         binds in every caller mode below, forced or scheduled), and then by
-        caller mode —
+        caller mode:
 
         - ``respect_plans=True`` (on-demand callers: list/status/switch,
           dashboards): the entry must be stale (older than ``SERVE_TTL_S``)
@@ -1341,35 +1305,23 @@ class UsageStore:
                 # evidence either way and must not reset a real dead-token tally.
                 if rec.error in PERMANENT_AUTH_ERRORS:
                     row["authDeadStrikes"] = int(row.get("authDeadStrikes") or 0) + 1
-                    # SAY SO. This is the only place that knows the slot, the
-                    # identity and the verdict at the moment it binds, and at
-                    # AUTH_DEAD_STRIKES=1 one line here is the whole
-                    # difference between a diagnosable quarantine and an
-                    # account that silently starts demanding a re-login.
+                    # Say so: this is the one place that knows the slot, the
+                    # identity and the verdict as it binds.
                     if int(row["authDeadStrikes"]) >= AUTH_DEAD_STRIKES:
                         _ident = identities.get(num) if identities else None
-                        # WHAT LIFTS IT IS WHETHER THESE BYTES CAN ROTATE.
-                        # `sha256:` is minted only when a refresh token existed
-                        # (oauth.credential_fingerprint), and on the ACTIVE slot
-                        # the live client rotates it with no human — which is
-                        # why the line hedges rather than promises: an IDLE slot
-                        # needs an explicit write too, as do a `sha256-full:`
-                        # content hash (no_refresh_token) and an unbound strike.
-                        # Routing on the fingerprint rather than on `rec.error`
-                        # keeps a future PERMANENT_AUTH_ERRORS member correct
-                        # with no edit here.
+                        # What lifts it depends on whether the bytes can rotate,
+                        # which the fingerprint tells (`sha256:` means there is
+                        # a refresh token) and `rec.error` does not.
                         _lifted_by = (
-                            "a credential rotation clears it — automatic "
-                            "only on the active slot — so this may already be "
+                            "a credential rotation clears it (automatic only "
+                            "on the active slot), so this may already be "
                             "stale; a re-login is needed only if it persists"
                             if (rec.struck_fp or "").startswith("sha256:")
                             else "only a re-login replacing the stored "
                                  "credential clears it"
                         )
-                        # THE LINE MUST SAY WHAT THE VERDICT SAYS: on the raw
-                        # count, a slot `token_dead` still doubts and keeps
-                        # fetching would be announced as quarantined, and the
-                        # remedy would name a re-login nobody needs.
+                        # The line must match the verdict: a doubted slot is
+                        # still fetched.
                         _doubted = _strike_is_suspected_race(
                             int(row["authDeadStrikes"]),
                             _num_or_none(row.get("fetchedAt")),
@@ -1377,10 +1329,10 @@ class UsageStore:
                         if _doubted:
                             _logger.info(
                                 "Account %s (%s): a refresh answered %s, but "
-                                "this lineage has succeeded before, so this "
-                                "first strike is DOUBTED as a race — the slot "
-                                "keeps being fetched and one retry settles it. "
-                                "No re-login is implied. Strike %s of %s.",
+                                "the slot has a reading, so this first strike "
+                                "is DOUBTED as a race: the slot keeps being "
+                                "fetched and one retry settles it. No re-login "
+                                "is implied. Strike %s of %s.",
                                 num,
                                 (_ident[0] if _ident else "unknown"),
                                 rec.error,
@@ -1388,14 +1340,13 @@ class UsageStore:
                                 AUTH_DEAD_STRIKES,
                             )
                         else:
-                            # NOT "the token endpoint answered":
-                            # no_refresh_token is decided before any request
-                            # is built.
+                            # no_refresh_token is decided before any request,
+                            # so the line does not say the endpoint answered.
                             _logger.warning(
                                 "Account %s (%s) is quarantined: its stored "
                                 "credential's refresh failed with %s, so it is "
                                 "not fetched and reads "
-                                "\"re-login may be needed\" — %s. Strike %s of "
+                                "\"re-login may be needed\"; %s. Strike %s of "
                                 "%s.",
                                 num,
                                 (_ident[0] if _ident else "unknown"),
@@ -1643,9 +1594,8 @@ def _row_eligible(
     # due or stale it looks.
     if len(_pruned_attempts(row, now)) >= ATTEMPTS_PER_HOUR_MAX:
         return False
-    # A suspected race stays eligible ON PURPOSE: the strike blocks the fetch,
-    # and only a fetch can succeed, so vetoing here is what made one
-    # `invalid_grant` permanent. Backoff below still paces the single retry.
+    # A suspected race stays eligible: only a fetch can clear the strike.
+    # Backoff below paces the retry.
     if (
         not struck_ok
         and int(row.get("authDeadStrikes") or 0) >= AUTH_DEAD_STRIKES
