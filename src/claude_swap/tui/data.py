@@ -27,7 +27,6 @@ from claude_swap.autoswitch import (
     STATE_FILENAME,
     ThresholdMap,
     _about_to_wall,
-    _active_reading,
     _active_reading_blind,
     _binding_at,
     _burn_rate,
@@ -36,8 +35,6 @@ from claude_swap.autoswitch import (
     _dynamic_active_headroom,
     _headroom_by_account,
     _healthy_peers,
-    _in_play,
-    _model_blackout,
     _model_window_binds_everywhere,
     _newest_switch,
     _read_state_file,
@@ -323,7 +320,7 @@ def rank_switch_candidates(
         if active_headroom is None:
             short_of_line = True
         elif dynamic:
-            short_of_line = not _about_to_wall(active_reading, wall)
+            short_of_line = not _about_to_wall(walled_reading, wall)
         else:
             active_binding = _binding_at(
                 usage.get(active_number), settings, models, departure_pct
@@ -360,13 +357,15 @@ def rank_switch_candidates(
         with less headroom than a cold one can never clear against an about-to-wall
         active. `last_active_at` comes from the caller (`read_engine_state`, the
         state file the engine writes `lastActiveAt` to on every switch): an unmeasured
-        candidate reads cold, as in the engine. `expiring` is the walk's primary, the
-        same on both passes; the cold floor of the unmodeled retry (`dropped`) is a
-        tick-only admission and is not applied here. `dynamic_candidate_order` picks
-        the healthy arm's walled escape from the active's reading, over the candidates
-        the tick's escape admits; where it admits nobody the list is the rotation's.
-        Whether a rotation happens now (the step, the dwell, the landing floor) is a
-        tick-only decision: the list is the order it would take them in.
+        candidate reads cold, as in the engine. `expiring` is priced on the
+        model-gated headroom, as the tick prices it, also on the unmodeled retry
+        (`dropped`, whose cold floor is a tick-only admission and is not applied
+        here). The active's own never-widened reading, or the widened one for an
+        account the user switched to, picks the healthy arm's walled
+        escape, over the candidates the tick's escape admits; where it admits nobody
+        the list is the rotation's. Whether a rotation happens now (the step, the
+        dwell, the landing floor) is a tick-only decision: the list is the order it
+        would take them in.
         """
         headroom = _headroom_by_account(usage, axis)
         ordered, rank_axis = dynamic_candidate_order(
@@ -375,7 +374,7 @@ def rank_switch_candidates(
             current=active_number,
             expiring=expiring,
             trigger=trigger, model_window_dropped=dropped, reasons=reasons,
-            active_reading=active_reading, models=models,
+            raw_active_headroom=walled_reading, models=models,
         )
         return ordered, (rank_axis if ordered else None)
 
@@ -427,22 +426,17 @@ def rank_switch_candidates(
         return ordered, rank_axis
 
     model_headroom = _headroom_by_account(usage, models)
-    # The tick's own axis (`_model_blackout`) and the primary it would walk to
-    # (`dynamic_expiring_walk`), which is the wall of the active when it is the
-    # active (`_departure_wall`).
+    # The primary the engine would walk to, priced on the model-gated headroom as the
+    # tick prices it, also on the unmodeled retry (`dropped`); it is the wall of the
+    # active when it is the active (`_departure_wall`).
     state = state or {}
     last = last_active_at or state.get("lastActiveAt")
     last = last if isinstance(last, dict) else {}
     healthy_peers = _healthy_peers(settings, state, entries, active_number, oauth_candidates)
-    blackout = _model_blackout(
-        _in_play(usage, active_number, healthy_peers), active_number, settings, models,
-        bars,
-    )
     by_hand = _newest_switch(state) == (active_number, "manual")
     walk = (
         dynamic_expiring_walk(
-            active_number, healthy_peers, usage,
-            _headroom_by_account(usage, () if blackout else models), bars, policies,
+            active_number, healthy_peers, usage, model_headroom, bars, policies,
             entries, last, settings, now, _burn_rate(state.get("burn"), now), by_hand,
         )
         if settings.strategy == "dynamic"
@@ -452,33 +446,26 @@ def rank_switch_candidates(
     active_disabled = next(
         (acc.disabled for acc in snap.accounts if acc.number == active_number), False
     )
-    active_headroom = model_headroom.get(active_number)
-    for peers in (healthy_peers, oauth_candidates):  # as the tick asks it
-        active_headroom = _dynamic_active_headroom(
-            settings, models, _in_play(usage, active_number, peers), active_number,
-            active_headroom, bars, blackout=blackout,
-        )
-    active_reading = _active_reading(
-        blackout, expiring, by_hand, model_headroom.get(active_number), active_headroom
+    active_headroom = _dynamic_active_headroom(
+        settings, models, usage, active_number, model_headroom.get(active_number),
+        bars,
     )
+    # The reading the active is held to its wall by, as the tick takes it (`walled`).
+    walled_reading = active_headroom if by_hand else model_headroom.get(active_number)
     trigger = _trigger_for(active_headroom, active_disabled)
     unmodeled = trigger in _UNMODELED_TRIGGERS
-    # `dynamic`'s own two orders rank on 5h/7d in a blackout; every other pass
-    # ranks on `models` first and retries, as `_rank_candidates` does.
-    direct = blackout and trigger in ("proactive", "dynamic-healthy")
-    ordered, rank_axis = _rank_on(() if direct else models, trigger, dropped=direct)
-    retry_peers = healthy_peers if trigger == "dynamic-healthy" else oauth_candidates
+    axis = models
+    ordered, rank_axis = _rank_on(axis, trigger)
     if (
-        not direct
-        and not ordered
+        not ordered
         and models
         and settings.strategy == "dynamic"
         and _model_window_binds_everywhere(
-            _in_play(usage, active_number, retry_peers), models, settings.threshold,
-            settings.weekly_threshold, bars,
+            usage, models, settings.threshold, settings.weekly_threshold, bars
         )
     ):
-        ordered, rank_axis = _rank_on((), trigger, dropped=True)
+        axis = ()
+        ordered, rank_axis = _rank_on(axis, trigger, dropped=True)
     if (
         not ordered
         and api_key_candidates

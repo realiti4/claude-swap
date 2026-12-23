@@ -2925,14 +2925,14 @@ class TestPanelOrderIsTheEnginesOrder:
 
     def test_a_walled_active_lists_the_accounts_in_the_order_it_escapes_by(self, temp_home):
         """Active 1 is walled on Fable (100%) while its 5h/7d read healthy, and
-        every peer is Fable-walled too. With no 7d reset reported there is no
-        primary, so the walled escape takes whichever recovers soonest (3, back
-        in 1h) over the roomier 2 (back in 5h), which the step's most-room key
-        would list first."""
+        every peer is Fable-walled too. The walled escape takes whichever
+        recovers soonest (3, back in 1h) over the roomier 2 (back in 5h), which
+        the step's most-room key would list first; and an expiring window does
+        not pull the list, as it does not pull the tick."""
         def u(seven, fable_secs):
             return {
                 "five_hour": {"pct": 0.0},
-                "seven_day": {"pct": seven},
+                "seven_day": {"pct": seven, "resets_at": _iso_in(3 * 86400)},
                 "scoped": [{"name": "Fable", "pct": 100.0, "resets_at": _iso_in(fable_secs)}],
             }
 
@@ -2950,12 +2950,11 @@ class TestPanelOrderIsTheEnginesOrder:
         cold cost, so there is no blackout to escape: the escape admits nobody
         and the tick rotates by the step, most room first. 3 (80 room, back in
         5h) goes ahead of 2 (60, back in 1h), which the escape would list first;
-        the header is the rotation's. No 7d reset is reported, so there is no
-        primary."""
+        the header is the rotation's."""
         def u(seven, fable_secs):
             return {
                 "five_hour": {"pct": 20.0},
-                "seven_day": {"pct": seven},
+                "seven_day": {"pct": seven, "resets_at": _iso_in(3 * 86400)},
                 "scoped": [{"name": "Fable", "pct": 100.0, "resets_at": _iso_in(fable_secs)}],
             }
 
@@ -6182,87 +6181,51 @@ def _entries(h, fleet) -> dict:
     }
 
 
-@pytest.mark.parametrize("case", [
-    "full", "a-peer-at-98", "the-active-at-98", "a-peer-at-96", "a-peer-at-93",
-    "disabled", "capped", "quarantined",
-])
-def test_dynamic_panel_names_the_ticks_primary_in_a_fleet_wide_model_blackout(
-    temp_home, case
-):
-    """The panel prices the primary as the tick does, and still lists the rest
-    behind it. A peer ends a blackout with over six points of room on the model; an
-    account no switch may land on ends none, however open its model window."""
-    from claude_swap.autoswitch import TickOutcome
-    from tests.test_autoswitch import _xw_fable, _xw_harness
+def test_dynamic_panel_reads_a_blind_active_in_a_blackout_as_the_tick_does(temp_home):
+    """3, chosen by hand, is judged on its frozen 95% on 7d, not the full model window."""
+    from tests.test_autoswitch import TestActiveStaleLanding, _xw_fable, _xw_harness
 
     h = _xw_harness(temp_home, model="Fable")
     h.clock.now = time.time()
-    lands, over = 2, {}
-    if case == "a-peer-at-98":
-        over = {"3": _xw_fable(h, 10.0, 10.0, 6.5 * 86400, fable=98.0)}
-    elif case == "the-active-at-98":
-        over = {"1": _xw_fable(h, 10.0, 32.0, 6 * 86400, fable=98.0)}
-    elif case == "a-peer-at-96":
-        over = {"3": _xw_fable(h, 10.0, 10.0, 6.5 * 86400, fable=96.0)}
-    elif case == "a-peer-at-93":
-        lands, over = 3, {"3": _xw_fable(h, 10.0, 10.0, 6.5 * 86400, fable=93.0)}
-    elif case != "full":
-        over = {"4": _xw_fable(h, 10.0, 60.0, 4 * 86400, fable=5.0)}
-    if case == "disabled":
-        h.switcher.set_account_disabled("4", True)
-    elif case == "capped":
-        h.switcher.set_account_weekly_cap("4", 50)
-    elif case == "quarantined":
-        h.engine._quarantine("4", "acct4@example.invalid", "invalid_grant")
-    fleet = _blackout_fleet(h, **over)
-    ordered, key, *_ = _panel_of(h, _entries(h, fleet))
-    assert h.tick_with_usage(fleet) is TickOutcome.SWITCHED
-    assert h.active_number() == lands
-    assert ordered[0] == str(lands)
-    assert key.startswith("expiring window, then ") is (lands == 2)
-
-
-def test_dynamic_panel_reads_the_active_on_5h_and_7d_through_a_dip(temp_home):
-    """2, full on the model, is active and 1 reads 96 under a line of 97: still a
-    blackout, so the panel's trigger is the tick's healthy one, not `at-limit`."""
-    from claude_swap.autoswitch import TickOutcome
-    from tests.test_autoswitch import _xw_fable, _xw_harness
-
-    h = _xw_harness(temp_home, model="Fable", threshold=97.0)
-    h.clock.now = time.time()
-    h.make_live("acct2@example.invalid", 2)
-    fleet = _blackout_fleet(h, **{"1": _xw_fable(h, 10.0, 32.0, 6 * 86400, fable=96.0)})
-    fleet["3"] = fleet["4"]
-    _ordered, _key, trigger, unmodeled = _panel_of(h, _entries(h, fleet), active="2")
-    assert h.tick_with_usage(fleet) is TickOutcome.NO_ACTION
-    assert (trigger, unmodeled) == ("dynamic-healthy", False)
-
-
-def test_dynamic_panel_asks_the_account_left_blind_nothing_of_a_blackout(temp_home):
-    from tests.test_autoswitch import (
-        TestActiveStaleLanding, _left_blind_state, _xw_fable, _xw_harness,
-    )
-
-    h = _xw_harness(temp_home, model="Fable")
-    h.clock.now = time.time()
-    _left_blind_state(h, left=2, landed_on=1)
-    fleet = _blackout_fleet(h, **{
-        "2": _xw_fable(h, 10.0, 60.0, 40 * 3600, fable=50.0),
-        "3": _xw_fable(h, 10.0, 10.0, 3 * 86400),
-    })
+    h.switcher.switch_to("3", json_output=True, manual_source="cli")
+    fleet = _blackout_fleet(h, **{"3": _xw_fable(h, 10.0, 95.0, 4 * 86400)})
     entries = _entries(h, fleet)
-    entries["2"] = TestActiveStaleLanding._blind(fleet["2"], h.clock.now)
-    ordered, key, *_ = _panel_of(h, entries)
+    entries["3"] = TestActiveStaleLanding._blind(fleet["3"], h.clock.now)
+    ordered, _key, trigger, unmodeled = _panel_of(h, entries, active="3")
     h.tick_with_entries(entries)
-    assert (h.active_number(), ordered[0]) == (3, "3")
-    assert key.startswith("expiring window, then ")
+    assert [e.reason for e in h.events if e.kind == "no-switch"] == ["active-usage-stale"]
+    assert (ordered, trigger, unmodeled) == ([], "active-stale", True)
+
+
+def test_dynamic_panel_lists_no_escape_for_an_active_the_tick_holds_in_a_blackout(
+    temp_home,
+):
+    """3 stands by the user's choice: the list is the rotation's order, not the
+    walled escape's, though 2 has a few points left on the model."""
+    from claude_swap.autoswitch import TickOutcome
+    from tests.test_autoswitch import _xw_fable, _xw_harness
+
+    h = _xw_harness(temp_home, model="Fable")
+    h.clock.now = time.time()
+    h.switcher.switch_to("3", json_output=True, manual_source="cli")
+    fleet = _blackout_fleet(h, **{"2": _xw_fable(h, 10.0, 60.0, 40 * 3600, fable=93.0)})
+    del fleet["2"]["seven_day"]["resets_at"]  # no reset, so no primary
+    del fleet["3"]["seven_day"]["resets_at"]
+    entries = _entries(h, fleet)
+    ordered, key, trigger, _unmodeled = _panel_of(h, entries, active="3")
+    assert h.tick_with_entries(entries) is TickOutcome.NO_ACTION
+    assert trigger == "dynamic-healthy"
+    assert ordered
+    assert key == "7d reset within 24h, then most room"
 
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("quick_pilot")
-async def test_next_best_shows_the_primary_of_a_model_blackout(tmp_path, fake_engine):
-    """Fable is full or nearly so everywhere (3 has 4 points): the screen lists the
-    account resetting first, 2, under the expiring-window header."""
+async def test_next_best_keeps_a_hand_chosen_active_with_the_model_window_full(
+    tmp_path, fake_engine
+):
+    """Fable is full or nearly so everywhere (2 has 7 points) and the user is on
+    3, full: the screen lists the rotation's order, not the walled escape's."""
     import json
     from types import SimpleNamespace
 
@@ -6271,60 +6234,24 @@ async def test_next_best_shows_the_primary_of_a_model_blackout(tmp_path, fake_en
     from tests.test_autoswitch import _xw_fable
 
     h = SimpleNamespace(clock=SimpleNamespace(now=time.time()))
-    fleet = _blackout_fleet(h, **{"3": _xw_fable(h, 10.0, 10.0, 6.5 * 86400, fable=96.0)})
+    fleet = _blackout_fleet(h, **{"2": _xw_fable(h, 10.0, 60.0, 40 * 3600, fable=93.0)})
+    del fleet["2"]["seven_day"]["resets_at"]  # no reset, so no primary
     (tmp_path / "settings.json").write_text(json.dumps({
         "schemaVersion": 1, "autoswitch": {"model": "Fable", "strategy": "dynamic"},
     }))
+    (tmp_path / "autoswitch_state.json").write_text(json.dumps({
+        "lastManualSwitchAt": h.clock.now, "lastManualSwitchTo": "3",
+    }))
     accounts = [
-        make_account(int(n), active=n == "1", entry=e)
+        make_account(int(n), active=n == "3", entry=e)
         for n, e in _entries(h, fleet).items()
     ]
     app = make_app(FakeSwitcher(accounts, tmp_path))
     async with app.run_test(size=(200, 40)) as pilot:
         await push_auto(app)
         await settle(pilot)
-        header, first, *_ = app.screen.query_one("#candidates", Static).render().plain.split("\n")
-    assert header.startswith("Next best (expiring window, then "), header
-    assert "user2@example.com" in first, first
-
-
-def test_dynamic_panel_reads_a_blind_active_in_a_blackout_as_the_tick_does(temp_home):
-    from tests.test_autoswitch import TestActiveStaleLanding, _xw_fable, _xw_harness
-
-    h = _xw_harness(temp_home, model="Fable")
-    h.clock.now = time.time()
-    fleet = _blackout_fleet(h, **{"1": _xw_fable(h, 10.0, 95.0, 4 * 86400)})
-    entries = _entries(h, fleet)
-    entries["1"] = TestActiveStaleLanding._blind(fleet["1"], h.clock.now)
-    ordered, _key, trigger, unmodeled = _panel_of(h, entries)
-    h.tick_with_entries(entries)
-    assert [e.reason for e in h.events if e.kind == "no-switch"] == ["active-usage-stale"]
-    assert (ordered, trigger, unmodeled) == ([], "active-stale", True)
-
-
-@pytest.mark.parametrize("by_hand", [True, False], ids=["hand-stand", "held-primary"])
-def test_dynamic_panel_lists_no_escape_for_an_active_the_tick_holds_in_a_blackout(
-    temp_home, by_hand
-):
-    """The active stands (the user's choice, or it is the primary): the list is the
-    rotation's order, not the walled escape's."""
-    from claude_swap.autoswitch import TickOutcome
-    from tests.test_autoswitch import _xw_fable, _xw_harness
-
-    h = _xw_harness(temp_home, model="Fable")
-    h.clock.now = time.time()
-    active = "1"
-    fleet = _blackout_fleet(h, **{"1": _xw_fable(h, 10.0, 32.0, 20 * 3600)})
-    if by_hand:
-        h.switcher.switch_to("3", json_output=True, manual_source="cli")
-        active = "3"
-        del fleet["3"]["seven_day"]["resets_at"]
-    entries = _entries(h, fleet)
-    ordered, key, trigger, _unmodeled = _panel_of(h, entries, active=active)
-    assert h.tick_with_entries(entries) is TickOutcome.NO_ACTION
-    assert trigger == "dynamic-healthy"
-    assert ordered
-    assert key == "7d reset within 24h, then most room"
+        header = app.screen.query_one("#candidates", Static).render().plain.split("\n")[0]
+    assert header == "Next best (7d reset within 24h, then most room)", header
 
 
 def _hand_held_fleet(temp_home):
