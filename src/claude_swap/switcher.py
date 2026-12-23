@@ -5064,18 +5064,24 @@ class ClaudeAccountSwitcher:
         if same_login and (not all(uuids) or uuids[0] == uuids[1]):
             return
 
+        # Two organizations under one email can share a name.
+        one_name = was.get("email") == holds.get("email") and (
+            was.get("organizationName") or "personal"
+        ) == (holds.get("organizationName") or "personal")
+
         def named(row: dict) -> str:
             if not row:
                 return "no account"
             email = row.get("email", "")
-            tag = self._get_display_tag(
-                email,
-                row.get("organizationName", ""),
-                row.get("organizationUuid", ""),
-            )
-            # The uuid is named when nothing else tells the two apart.
-            uuid = f" (account id {row['uuid']})" if same_login else ""
-            return f"{email} [{tag}]{uuid}"
+            org = row.get("organizationUuid", "")
+            tag = self._get_display_tag(email, row.get("organizationName", ""), org)
+            # An id is named when nothing else tells the two apart.
+            which = ""
+            if same_login:
+                which = f" (account id {row['uuid']})"
+            elif one_name and org:
+                which = f" (organization id {org})"
+            return f"{email} [{tag}]{which}"
 
         raise ClaudeSwitchError(
             f"Slot {num} now holds {named(holds)}; it held {named(was)} when "

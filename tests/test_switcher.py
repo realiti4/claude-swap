@@ -9537,6 +9537,26 @@ class TestAccountListUnderTheLock:
         }
         assert _tokens(switcher) == {"1": "at-b", "2": "at-a"}
 
+    def test_a_refusal_tells_two_organizations_of_one_name_apart(self, temp_home):
+        switcher = _managing(_TWO_ORGS)
+        data = switcher._get_sequence_data()
+        for row in data["accounts"].values():
+            row["organizationName"] = "Acme"
+        switcher._write_json(switcher.sequence_file, data)
+
+        def swap_then_yes(_prompt):
+            ClaudeAccountSwitcher().swap_accounts("1", "2")
+            return "y"
+
+        with patch("builtins.input", swap_then_yes), \
+             pytest.raises(ClaudeSwitchError) as refused:
+            switcher.remove_account("1")
+
+        assert (
+            "Slot 1 now holds me@x.com [Acme] (organization id org-two); "
+            "it held me@x.com [Acme] (organization id org-one)"
+        ) in str(refused.value)
+
     def test_remove_refuses_a_slot_emptied_during_the_question(self, temp_home):
         switcher = _managing(_TWO)
 
