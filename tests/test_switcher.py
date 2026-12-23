@@ -9942,6 +9942,26 @@ class TestAddSlotDeletesNothingEarly:
 
         assert _state(switcher) == before
 
+    def test_a_same_email_occupant_with_a_locked_session_item_is_not_overwritten(
+        self, temp_home, monkeypatch
+    ):
+        """The item may hold a newer login than any copy that can be read."""
+        from tests.test_session import TestBootstrap
+
+        monkeypatch.setattr(
+            Platform, "detect", classmethod(lambda cls: Platform.MACOS)
+        )
+        switcher = _move_onto(temp_home, "same-email")
+        profile = switcher._session_dir("2", "a@x.com")
+        profile.mkdir(parents=True)
+        TestBootstrap._lock_the_profile_item(monkeypatch, profile)
+        before = _state(switcher), switcher._read_credentials()
+
+        with pytest.raises(SessionError, match="cannot be read"):
+            switcher.add_account(slot=2, assume_yes=True)
+
+        assert (_state(switcher), switcher._read_credentials()) == before
+
     def test_a_same_email_occupant_keeps_the_login_its_session_rotated(
         self, temp_home
     ):

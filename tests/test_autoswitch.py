@@ -16927,20 +16927,22 @@ class TestQuarantineRecordedBlind:
         "path, new_login",
         [
             ("outgoing", True), ("outgoing", False),
-            ("unresolved", True), ("unresolved", False),
+            ("unresolved", True),
             ("foreign", True), ("foreign", False),
             ("foreign-empty", True),
         ],
         ids=[
             "outgoing-login", "outgoing-rotation",
-            "unresolved-login", "unresolved-rotation",
+            "unresolved-later-date",
             "foreign-login", "foreign-rotation", "foreign-empty-slot",
         ],
     )
     def test_a_switch_stamps_a_login_it_stores_and_not_a_rotation(
         self, harness, path, new_login
     ):
-        """A switch can store the `/login` before the `add` the notice names."""
+        """A switch can store the `/login` before the `add` the notice names.
+        A login whose owner nothing names is stored too, and a later date on
+        it lifts no bar: it may be another account's."""
         if path == "foreign-empty":
             harness.switcher._delete_account_credentials("2", "b@example.com")
         else:
@@ -16966,7 +16968,69 @@ class TestQuarantineRecordedBlind:
         assert harness.switcher._read_account_credentials(
             "2", "b@example.com"
         ) == live, "premise: stored"
-        assert ("2" not in _release_pass(harness)) is new_login
+        lifted = new_login and path != "unresolved"
+        assert ("2" not in _release_pass(harness)) is lifted
+
+    def test_a_switch_keeps_the_stamp_when_its_first_roster_write_fails(
+        self, harness
+    ):
+        """The switch writes that list again, with the stamp in it."""
+        harness.switcher._write_account_credentials(
+            "2", "b@example.com", _dated_creds("old")
+        )
+        _bar_blind(harness)
+        _live_as_b(harness, _dated_creds("new", sign_in=1))
+        harness.set_active(2)
+        write_json = harness.switcher._write_json
+        failed: list[bool] = []
+
+        def full_disk_once(path, data):
+            if path == harness.switcher.sequence_file and not failed:
+                failed.append(True)
+                raise OSError(28, "No space left on device")
+            write_json(path, data)
+
+        with patch(
+            "claude_swap.oauth.fetch_oauth_profile", return_value=_PROFILE_B
+        ), patch.object(harness.switcher, "_write_json", full_disk_once):
+            harness.switcher.switch_to("3", json_output=True)
+
+        assert failed and harness.active_number() == 3, "premise: switched"
+        assert "2" not in _release_pass(harness)
+
+    def test_a_switch_does_not_date_a_login_over_a_backup_it_cannot_read(
+        self, harness
+    ):
+        """Nothing shows it is another login than the one stored there."""
+        def added() -> str:
+            return harness.switcher._get_sequence_data()["accounts"]["2"]["added"]
+
+        harness.switcher._write_account_credentials(
+            "2", "b@example.com", _dated_creds("old")
+        )
+        live = _dated_creds("new", sign_in=1, issued=1)
+        _live_as_b(harness, live)
+        harness.set_active(2)
+        before = added()
+        read = harness.switcher._read_account_credentials_ex
+
+        def unreadable(num, email, **kwargs):
+            return ("", True) if num == "2" else read(num, email, **kwargs)
+
+        with patch(
+            "claude_swap.oauth.fetch_oauth_profile", return_value=_PROFILE_B
+        ), patch.object(
+            harness.switcher, "_read_account_credentials_ex", unreadable
+        ), patch(
+            "claude_swap.switcher.get_timestamp",
+            return_value="2030-01-01T00:00:00Z",
+        ):
+            harness.switcher.switch_to("3", json_output=True)
+
+        assert harness.switcher._read_account_credentials(
+            "2", "b@example.com"
+        ) == live, "premise: stored"
+        assert added() == before
 
     @pytest.mark.parametrize("path", ["outgoing", "foreign"])
     def test_a_switch_that_fails_after_storing_a_login_keeps_its_stamp(
@@ -17015,14 +17079,41 @@ class TestQuarantineRecordedBlind:
 
         assert ("2" not in _release_pass(harness)) is new_login
 
+    def test_a_stash_adopt_whose_stamp_fails_still_clears_the_strike(
+        self, harness
+    ):
+        harness.switcher._write_account_credentials(
+            "2", "b@example.com", _dated_creds("old")
+        )
+        parked = _dated_creds("new", sign_in=1)
+        harness.switcher._store._write_unclaimed_credential(parked, {
+            "reason": "foreign",
+            "configSlot": "1",
+            "fingerprint": oauth.credential_fingerprint(parked),
+            "resolvedIdentity": _PROFILE_B,
+        })
+
+        with patch.object(
+            harness.switcher, "_slot_token_dead", return_value=True
+        ), patch.object(
+            harness.switcher, "_write_json", side_effect=OSError("full")
+        ), patch.object(
+            harness.switcher._usage_store, "clear_dead_token"
+        ) as cleared:
+            assert harness.switcher._adopt_stashed_login_for_slot(
+                "2", "b@example.com"
+            )
+
+        cleared.assert_called_once()
+
     @pytest.mark.parametrize("new_login", [True, False], ids=["login", "rotation"])
-    @pytest.mark.parametrize("by", ["run", "move", "swap"])
+    @pytest.mark.parametrize("by", ["run", "move", "swap", "refresh"])
     def test_a_session_profile_adopt_stamps_a_login_and_not_a_rotation(
         self, harness, by, new_login
     ):
         """A `/login` inside `cswap run` reaches the slot through the profile.
         Move and swap adopt it first, and then write the account list they
-        read before."""
+        read before. A refresh copies it into the backup on its own."""
         harness.switcher._write_account_credentials(
             "2", "b@example.com", _dated_creds("old")
         )
@@ -17035,11 +17126,19 @@ class TestQuarantineRecordedBlind:
             json.dumps(_stored_config_for_b())
         )
 
-        slot = {"run": "2", "move": "5", "swap": "3"}[by]
+        slot = {"move": "5", "swap": "3"}.get(by, "2")
         if by == "run":
             assert harness.switcher._adopt_session_credential(
                 "2", "b@example.com", ""
             )
+        elif by == "refresh":
+            with patch(
+                "claude_swap.oauth.try_refresh_oauth_credentials",
+                return_value=oauth.RefreshOutcome(None, "transient"),
+            ):
+                harness.switcher.consume_backup_grant(
+                    "2", "b@example.com", _dated_creds("old")
+                )
         elif by == "move":
             harness.switcher.move_account("2", "5")
         else:
@@ -17048,7 +17147,7 @@ class TestQuarantineRecordedBlind:
             slot, "b@example.com"
         ) == fresh, "premise: adopted"
 
-        if by != "run":
+        if by in ("move", "swap"):
             assert slot in _release_pass(harness), "premise: the bar follows"
         assert (slot not in _release_pass(harness)) is new_login
 

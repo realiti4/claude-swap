@@ -1347,12 +1347,22 @@ class ClaudeAccountSwitcher:
     def _stamp_login(self, account_num: str, record: dict | None = None) -> None:
         """Move the slot's ``added`` stamp: it stores another login now. The
         caller holds ``self.lock_file``. ``record`` is the slot's row in a list
-        the caller read before and writes back, so it takes the stamp too."""
-        data = self._get_sequence_data()
-        added = data["accounts"][account_num]["added"] = get_timestamp()
-        self._write_json(self.sequence_file, data)
+        the caller read before and writes back, so it takes the stamp too, and
+        a failed write here is then only logged."""
+        added = get_timestamp()
         if record is not None:
             record["added"] = added
+        try:
+            data = self._get_sequence_data()
+            data["accounts"][account_num]["added"] = added
+            self._write_json(self.sequence_file, data)
+        except OSError as e:
+            if record is None:
+                raise
+            self._logger.warning(
+                "Could not date Account-%s's new login yet (%s); the next "
+                "write of the account list carries it.", account_num, e,
+            )
 
     def _write_account_credentials(
         self, account_num: str, email: str, credentials: str,
@@ -3572,6 +3582,11 @@ class ClaudeAccountSwitcher:
                             self._write_account_credentials(
                                 account_num, email, profile
                             )
+                            # A /login in the profile, not a rotation.
+                            if self._live_is_a_newer_login(
+                                profile, refresh_input
+                            ):
+                                self._stamp_login(account_num)
                             refresh_input = profile
                             input_oauth = prof_oauth
                     # The profile holds the grant about to be POSTed, whether
@@ -4785,12 +4800,12 @@ class ClaudeAccountSwitcher:
                 return False
         if read_session_identity(session_dir) is None:
             return None
-        stored, unreadable = self._read_account_credentials_ex(account_num, email)
+        # No `unreadable` branch: `_session_profile_ahead` above answers None
+        # for an unreadable backup.
+        stored, _ = self._read_account_credentials_ex(account_num, email)
         self._store._write_account_credentials(account_num, email, profile)
         # A /login inside the profile is a new login, not a rotation.
-        if not unreadable and (
-            not stored or self._live_is_a_newer_login(profile, stored)
-        ):
+        if not stored or self._live_is_a_newer_login(profile, stored):
             self._stamp_login(account_num, record)
         self._logger.info(
             f"Adopted account {account_num}'s session profile credential "
@@ -10312,9 +10327,9 @@ class ClaudeAccountSwitcher:
             ident = {num: (email, record.get("organizationUuid") or "")}
             entry = self._usage_store.entries(ident).get(num)
             struck_fp = getattr(entry, "struck_fingerprint", None)
-            # `_slot_token_dead` above already refuses an unreadable slot, idle
-            # and active alike. The flag is kept for the stamp below.
-            stored, unreadable_slot = self._read_account_credentials_ex(num, email)
+            # No `unreadable` branch: `_slot_token_dead` above already
+            # refuses on it, idle slot and active slot alike.
+            stored, _ = self._read_account_credentials_ex(num, email)
             stored_fp = oauth.credential_fingerprint(stored)
 
             try:
@@ -10453,10 +10468,15 @@ class ClaudeAccountSwitcher:
                 # which would announce a re-login and strand the stash row
                 # against the identical-bytes guard.
                 try:
-                    if not unreadable_slot and (
-                        not stored or self._live_is_a_newer_login(creds, stored)
-                    ):
+                    if not stored or self._live_is_a_newer_login(creds, stored):
                         self._stamp_login(num)
+                except OSError as e:
+                    self._logger.warning(
+                        "Adopted a stashed login into Account-%s but could "
+                        "not date it (%s); a bar recorded blind on it stays.",
+                        num, e,
+                    )
+                try:
                     self._usage_store.clear_dead_token(
                         [num],
                         {num: (email, record.get("organizationUuid") or "")},
@@ -10638,7 +10658,9 @@ class ClaudeAccountSwitcher:
             return False
         # The incoming login is the live one, so the slot's own stored source
         # is its backup, whatever slot the live ids name.
-        stored, unreadable = self._read_account_credentials_ex(
+        # No `unreadable` branch: it reads as "", which the date check below
+        # refuses, `_slot_token_dead` answering False for such a slot.
+        stored, _ = self._read_account_credentials_ex(
             str(foreign_slot), email)
         if not self._slot_token_dead(str(foreign_slot), email, is_active=False):
             # A LATER LOGIN DOES NOT WAIT FOR THE SLOT TO DIE. `_refresh_expiry`
@@ -10678,9 +10700,7 @@ class ClaudeAccountSwitcher:
             # ids (`_verdict_without_lookup`), not an external claim.
             self._write_account_credentials(
                 str(foreign_slot), email, credentials, attributed=True)
-            if not unreadable and (
-                not stored or self._live_is_a_newer_login(credentials, stored)
-            ):
+            if not stored or self._live_is_a_newer_login(credentials, stored):
                 self._stamp_login(str(foreign_slot), record)
             self._usage_store.clear_dead_token(
                 [str(foreign_slot)],
@@ -14519,6 +14539,27 @@ class ClaudeAccountSwitcher:
                         f"Backed up account {current_account} (config only; "
                         "its stored login is newer than the live one)"
                     )
+                elif kind == "unresolved":
+                    # Ownership could not be established (offline, endpoint
+                    # failure, malformed response, non-OAuth blob). Fail
+                    # open: exact pre-fix backup. Most such divergences are
+                    # the account's own rotation — skipping the backup would
+                    # leave the slot holding a consumed token — and the
+                    # .prev retention inside the write gives even a wrong
+                    # call a best-effort recovery cushion. Log only:
+                    # indistinguishable from a legitimate rotation, so a
+                    # warning would cry wolf.
+                    self._write_account_credentials(
+                        current_account, current_email, original_creds
+                    )
+                    self._write_account_config(
+                        current_account, current_email, original_config
+                    )
+                    self._logger.info(
+                        f"Backed up account {current_account} (lineage "
+                        "differs from the stored backup and ownership could "
+                        "not be verified — pre-fix backup)"
+                    )
                 elif kind == "own-bytes":
                     # Untouched since cswap wrote it — the slot already holds
                     # these bytes. Refresh only the config backup. (Rare since
@@ -14532,15 +14573,7 @@ class ClaudeAccountSwitcher:
                         f"Backed up account {current_account} (config only; "
                         "credentials unchanged)"
                     )
-                else:  # own-family / own-rotated / unresolved
-                    # Unresolved: ownership could not be established (offline,
-                    # endpoint failure, malformed response, non-OAuth blob).
-                    # Fail open: exact pre-fix backup. Most such divergences are
-                    # the account's own rotation (skipping the backup would
-                    # leave the slot holding a consumed token), and the .prev
-                    # retention inside the write gives even a wrong call a
-                    # best-effort recovery cushion. Log only: indistinguishable
-                    # from a legitimate rotation, so a warning would cry wolf.
+                else:  # own-family / own-rotated
                     stored, unreadable = self._read_account_credentials_ex(
                         current_account, current_email
                     )
@@ -14565,14 +14598,7 @@ class ClaudeAccountSwitcher:
                         acct = data.get("accounts", {}).get(current_account, {})
                         if not acct.get("uuid") and resolved.get("uuid"):
                             acct["uuid"] = resolved["uuid"]
-                    self._logger.info(
-                        f"Backed up account {current_account}"
-                        + (
-                            " (lineage differs from the stored backup and "
-                            "ownership could not be verified, pre-fix backup)"
-                            if kind == "unresolved" else ""
-                        )
-                    )
+                    self._logger.info(f"Backed up account {current_account}")
 
                 # Step 2: Retrieve target account
                 target_creds = self._read_target_credentials(
