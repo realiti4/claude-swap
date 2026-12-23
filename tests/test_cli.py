@@ -2130,6 +2130,66 @@ class TestAutoCommand:
             "interrupted at all"
         )
 
+    def test_one_ctrl_c_says_the_loop_stopped(self, temp_home, capsys):
+        import signal as signal_mod
+
+        installed = {}
+
+        class _Engine:
+            dry_run = False
+
+            def stop(self, reason="stopped"):
+                pass
+
+            def run_loop(self):
+                installed[signal_mod.SIGINT]()
+                return 0
+
+        with patch.object(signal_mod, "signal", installed.__setitem__), \
+                patch("claude_swap.autoswitch.AutoSwitchEngine",
+                      return_value=_Engine()), \
+                patch.object(sys, "argv", ["claude-swap", "auto"]):
+            with pytest.raises(SystemExit) as excinfo:
+                cli.main()
+
+        assert excinfo.value.code == 0
+        assert "Auto-switch stopped" in capsys.readouterr().out
+
+    def test_one_ctrl_c_under_json_keeps_stdout_json_lines(
+        self, temp_home, capsys
+    ):
+        import signal as signal_mod
+
+        from claude_swap.autoswitch import ConfigWarningEvent
+
+        installed = {}
+
+        class _Engine:
+            dry_run = False
+
+            def __init__(self, switcher, settings, on_event, **kwargs):
+                self.on_event = on_event
+
+            def stop(self, reason="stopped"):
+                pass
+
+            def run_loop(self):
+                self.on_event(ConfigWarningEvent(message="x"))
+                installed[signal_mod.SIGINT]()
+                return 0
+
+        with patch.object(signal_mod, "signal", installed.__setitem__), \
+                patch("claude_swap.autoswitch.AutoSwitchEngine", _Engine), \
+                patch.object(sys, "argv", ["claude-swap", "auto", "--json"]):
+            with pytest.raises(SystemExit) as excinfo:
+                cli.main()
+
+        assert excinfo.value.code == 0
+        out, err = capsys.readouterr()
+        kinds = [json.loads(line)["event"] for line in out.splitlines()]
+        assert kinds == ["config-warning"]
+        assert "Auto-switch stopped" in err
+
     def test_the_banner_says_dry_run_for_a_demoted_engine(
         self, temp_home, capsys
     ):
