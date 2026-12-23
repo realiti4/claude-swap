@@ -9855,6 +9855,17 @@ class ClaudeAccountSwitcher:
                 # erase an accurate verdict and spend a stash entry.
                 if stored_fp is not None and creds_fp == stored_fp:
                     continue
+                # A switch also sets a login aside for being older than the
+                # backup, so such a row has to end later than what is stored.
+                if meta.get("reason") == "displaced-live-login":
+                    held = (oauth.extract_oauth_data(stored) or {}).get(
+                        "expiresAt")
+                    ends = (oauth.extract_oauth_data(creds) or {}).get(
+                        "expiresAt")
+                    if isinstance(held, (int, float)) and not (
+                        isinstance(ends, (int, float)) and ends > held
+                    ):
+                        continue
                 if via_lineage and not self._unresolved_row_is_slots_own_rotation(
                     num, stored, creds, data
                 ):

@@ -95,14 +95,53 @@ class TestAdoptStashedLoginForSlot:
 
 
     def _stash(self, sw, creds=FRESH, email="owner@example.com",
-               uuid="uuid-owner"):
+               uuid="uuid-owner", reason="foreign"):
         return sw._store._write_unclaimed_credential(creds, {
-            "reason": "foreign",
+            "reason": reason,
             "configSlot": "1",
             "fingerprint": oauth.credential_fingerprint(creds),
             "resolvedIdentity": {"uuid": uuid, "email": email,
                                  "organizationUuid": None},
         })
+
+    def _stash_displaced(self, sw, access_expiry_ms, uuid):
+        """A login a switch set aside, its owner named by the lookup."""
+        blob = json.loads(FRESH)
+        blob["claudeAiOauth"]["expiresAt"] = access_expiry_ms
+        return self._stash(
+            sw, creds=json.dumps(blob), uuid=uuid, reason="displaced-live-login")
+
+    @pytest.mark.parametrize("uuid", ["uuid-owner", ""],
+                             ids=["by-uuid", "by-address"])
+    def test_a_displaced_login_does_not_come_back_over_a_newer_backup(
+            self, switcher, uuid):
+        entry_id = self._stash_displaced(switcher, 8_000_000_000_000, uuid)
+        _strike(switcher)
+
+        assert switcher._adopt_stashed_login_for_slot(
+            "2", "owner@example.com") is False
+
+        stored, _ = switcher._read_account_credentials_ex(
+            "2", "owner@example.com")
+        assert stored == DEAD
+        ident = {"2": ("owner@example.com", "")}
+        assert switcher._usage_store.entries(ident)["2"].token_dead() is True
+        assert entry_id in switcher._store._list_unclaimed_credentials()
+
+    @pytest.mark.parametrize("backup, row_expiry", [
+        (DEAD, 9_999_999_999_999),
+        (json.dumps({"claudeAiOauth": {"refreshToken": "rt-dead"}}),
+         8_000_000_000_000),
+    ], ids=["the-row-ends-later", "the-backup-has-no-expiry"])
+    def test_a_displaced_login_is_still_adopted(
+            self, switcher, backup, row_expiry):
+        switcher._write_account_credentials("2", "owner@example.com", backup)
+        entry_id = self._stash_displaced(switcher, row_expiry, "uuid-owner")
+        _strike(switcher, creds=backup)
+
+        assert switcher._adopt_stashed_login_for_slot(
+            "2", "owner@example.com") is True
+        assert entry_id not in switcher._store._list_unclaimed_credentials()
 
     def test_a_dead_slot_adopts_the_login_stashed_for_it(self, switcher):
         """The whole point: the slot holds the stashed login afterwards."""
