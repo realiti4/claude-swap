@@ -3724,31 +3724,9 @@ class ClaudeAccountSwitcher:
                 "spent grant if the persist fails.", account_num,
             )
 
-        # Every POST is bracketed in the log: this line, then one line for how
-        # it ended (saved, stashed, or no successor). A start with no line
-        # after it means the process stopped in between, which is the one
-        # case where the grant may be spent with nothing to show for it.
-        self._logger.info(
-            "Refresh starting for account %s (%s).",
-            account_num, _fingerprint_head(consumed_fp),
-        )
-        result = oauth.try_refresh_oauth_credentials(
-            refresh_input, slot=account_num,
-            timeout_s=(
-                oauth.GATE_REFRESH_TIMEOUT_S if timeout_s is None else timeout_s
-            ),
-        )
-        if result.error is not None or not result.credentials:
-            self._logger.info(
-                "Refresh for account %s ended without a successor (%s).",
-                account_num, result.error or "empty reply",
-            )
-            # Strike binding must follow the POSTed bytes: the gate may have
-            # substituted a locked re-read or the session profile for the
-            # caller's snapshot, and failures are the only outcomes that
-            # strike.
-            return dataclasses.replace(result, consumed_fp=consumed_fp)
-
+        # Bound before the POST, so that only the check of its answer stands
+        # between the spent grant and the try that protects the successor.
+        early_entry_id: str | None = None
         stashed_reason = ""
 
         def _retire_early_entry() -> None:
@@ -3779,9 +3757,33 @@ class ClaudeAccountSwitcher:
             self._logger.warning(note, account_num)
             _retire_early_entry()
 
-        outcome_creds = result.credentials
-        early_entry_id: str | None = None
+        # Every POST is bracketed in the log: this line, then one line for how
+        # it ended (saved, stashed, or no successor). A start with no line
+        # after it means the process stopped in between, which is the one
+        # case where the grant may be spent with nothing to show for it.
+        self._logger.info(
+            "Refresh starting for account %s (%s).",
+            account_num, _fingerprint_head(consumed_fp),
+        )
+        result = oauth.try_refresh_oauth_credentials(
+            refresh_input, slot=account_num,
+            timeout_s=(
+                oauth.GATE_REFRESH_TIMEOUT_S if timeout_s is None else timeout_s
+            ),
+        )
+        if result.error is not None or not result.credentials:
+            self._logger.info(
+                "Refresh for account %s ended without a successor (%s).",
+                account_num, result.error or "empty reply",
+            )
+            # Strike binding must follow the POSTed bytes: the gate may have
+            # substituted a locked re-read or the session profile for the
+            # caller's snapshot, and failures are the only outcomes that
+            # strike.
+            return dataclasses.replace(result, consumed_fp=consumed_fp)
+
         try:
+            outcome_creds = result.credentials
             # The kill window: the grant is already spent (the POST above
             # returned), but no successor exists ANYWHERE on disk until one
             # of the writes below lands. Stash a placeholder right here,
@@ -7887,6 +7889,11 @@ class ClaudeAccountSwitcher:
                                 oauth.credential_fingerprint(refresh_input)
                             ),
                         )
+                        # Before the POST, so that only the check of its
+                        # answer comes before ``pending`` holds the successor.
+                        consumed_fp = oauth.credential_fingerprint(
+                            refresh_input
+                        )
                         result = oauth.try_refresh_oauth_credentials(
                             refresh_input, timeout_s=6.0, slot=account_num
                         )
@@ -7965,9 +7972,6 @@ class ClaudeAccountSwitcher:
                                 )
                             )
                         working = result.credentials
-                        consumed_fp = oauth.credential_fingerprint(
-                            refresh_input
-                        )
                         pending = working
                         posted = True
                         # Our own POST produced this lineage — self-attributed,

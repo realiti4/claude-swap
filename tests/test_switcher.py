@@ -21918,6 +21918,64 @@ class TestGateUltraReviewFixes:
 
         self._assert_next_pass_saves_the_successor_without_a_post(s)
 
+    def test_an_interrupt_right_after_the_reply_keeps_the_successor(
+        self, temp_home: Path, sample_sequence_data: dict
+    ):
+        """Ctrl-C at the first thing the gate does with an accepted reply,
+        past the check of the answer."""
+        s = self._switcher(sample_sequence_data)
+        s._write_account_credentials("1", "test@example.com", self._OLD)
+        successor = self._NEW
+
+        class Reply:
+            error = token_account = None
+            reads = 0
+
+            @property
+            def credentials(self):
+                self.reads += 1
+                if self.reads == 2:  # the first read is the check
+                    raise KeyboardInterrupt
+                return successor
+
+        with patch(
+            "claude_swap.oauth.try_refresh_oauth_credentials",
+            return_value=Reply(),
+        ), pytest.raises(KeyboardInterrupt):
+            s.consume_backup_grant("1", "test@example.com", self._OLD)
+
+        self._assert_next_pass_saves_the_successor_without_a_post(s)
+
+    def test_an_interrupt_right_after_the_active_reply_keeps_the_successor(
+        self, temp_home: Path, sample_sequence_data: dict, monkeypatch
+    ):
+        s = self._switcher(sample_sequence_data)
+        s._write_account_credentials("1", "test@example.com", self._OLD)
+        s._write_credentials(self._OLD)
+        (temp_home / ".claude.json").write_text(json.dumps(
+            {"oauthAccount": {"emailAddress": "test@example.com"}}
+        ))
+        real = oauth.credential_fingerprint
+        armed = []
+
+        def fingerprint(credentials):
+            if armed:
+                armed.clear()
+                raise KeyboardInterrupt
+            return real(credentials)
+
+        def post(*args, **kwargs):
+            armed.append(True)
+            return oauth.RefreshOutcome(self._NEW, None)
+
+        with monkeypatch.context() as m:
+            m.setattr(oauth, "credential_fingerprint", fingerprint)
+            m.setattr(oauth, "try_refresh_oauth_credentials", post)
+            with pytest.raises(KeyboardInterrupt):
+                s._fetch_active_usage("1", "test@example.com", self._OLD)
+
+        self._assert_next_pass_saves_the_successor_without_a_post(s)
+
     @pytest.mark.parametrize("landing", ["slot", "stash", "active-stash"])
     def test_a_durable_write_drops_the_in_memory_successor(
         self, temp_home: Path, sample_sequence_data: dict, monkeypatch, landing
