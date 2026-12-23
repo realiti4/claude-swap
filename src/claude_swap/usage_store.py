@@ -305,8 +305,8 @@ class UsageEntry:
     rejected_fingerprint: str | None = None
     # Staleness past STALE_OK_S is still decision-trusted when it is
     # *deliberate*: a scheduled cadence, a live fetch lease or a hold, capped at
-    # TRUST_MAX_AGE_S. A failed, unheld row never sets this: entries() caps it
-    # at the poll period. Computed by UsageStore.entries().
+    # TRUST_MAX_AGE_S. A failed, unheld row sets this only up to the poll period
+    # (POST_429_MIN_INTERVAL_S). Computed by UsageStore.entries().
     trust_extended: bool = False
     # Appended to preserve positional compatibility for the older read-model
     # fields while exposing whether a fetch lease is currently live.

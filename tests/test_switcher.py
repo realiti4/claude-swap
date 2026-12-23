@@ -8784,8 +8784,8 @@ class TestUsageEntryLinesAge:
         assert "in 0m" not in five and not any("ago" in row for row in (five, seven, fable))
 
     def test_failed_fetch_heads_a_reading_the_engine_still_trusts(self):
-        # A 429-frozen reading stays decision-trusted until its window resets;
-        # a person reading the list is told at once.
+        # A person reading the list is told of the failure at once, while the
+        # engine trusts the reading up to the poll period after its last success.
         entry = self._entry(
             90 * 60, last_error="http-429", consecutive_failures=3, trust_extended=True
         )
