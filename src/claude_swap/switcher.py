@@ -13177,70 +13177,74 @@ class ClaudeAccountSwitcher:
         """Whether ``current``, the live store after a landing's clear, holds
         a login other than ``live`` and the managed ``key``. An older copy of
         ``live``'s own sign-in is not another one."""
-        if not current:
-            return False
-        if looks_like_api_key(current):
-            return current != key
+        if not current or looks_like_api_key(current):
+            return bool(current) and current != key
         found = oauth.extract_oauth_data(current) or {}
         old = oauth.extract_oauth_data(live) or {}
         name = "refreshToken" if found.get("refreshToken") else "accessToken"
         if not found.get(name) or found[name] == old.get(name):
             return False
-        times = (_refresh_expiry(current), _refresh_expiry(live),
-                 found.get("expiresAt"), old.get("expiresAt"))
-        if not all(isinstance(t, (int, float)) for t in times):
-            return True
-        at, old_at, ends, old_ends = times
-        return newer_login(at, old_at) or newer_login(old_at, at) or ends >= old_ends
+        at, old_at = _refresh_expiry(current), _refresh_expiry(live)
+        ends, old_ends = found.get("expiresAt"), old.get("expiresAt")
+        return not (
+            None not in (at, old_at)
+            and not newer_login(at, old_at) and not newer_login(old_at, at)
+            and all(isinstance(t, (int, float)) for t in (ends, old_ends))
+            and ends < old_ends
+        )
 
     def _write_login_back(self, live: str, key: str, before: dict) -> list[str]:
         """Put back what a landing that failed took away, each part by itself:
-        the managed ``key``, the login ``live``, the ``oauthAccount`` of the
-        config ``before``. Claude Code saves a sign-in under a lock this path
-        does not take, so a login or key saved since the clear stays. Returns
-        what could not be put back."""
+        the managed ``key``, the login ``live``, ``before``'s ``oauthAccount``.
+        Claude Code saves a sign-in under a lock this path does not take, so
+        what it saved since the clear stays. Returns what failed."""
+
+        def put(field: str) -> None:
+            """``before``'s ``field``, where the config as it is now has none."""
+            now_config = self._store._read_global_config() or {}
+            if before.get(field) and not now_config.get(field):
+                self._store._update_global_config(
+                    lambda c: c.update({field: before[field]}))
+
         lost = []
-        # Both read before the key is written.
+        # Both read before anything is written.
         current = self._seen_live_login()
         now = self._store._read_managed_key()
         # Whether the old login is the live one when this returns.
         old_live = current is not None and now in ("", key) and not (
-            self._is_another_login(current, live, key)
-        )
-        if key and not now:
-            step = "read"
+            self._is_another_login(current, live, key))
+        # A key that is itself the login stays out of another login's way.
+        if key and now in ("", key) and (key != live or old_live):
+            step = "written back"
             try:
-                item = (CLAUDE_CODE_MANAGED_KEYCHAIN_SERVICE,
-                        macos_keychain.keychain_account_name())
-                if before.get("primaryApiKey") == key:
-                    step = "written back"
-                    self._store._update_global_config(
-                        lambda c: c.update(primaryApiKey=key))
-                elif not macos_keychain.get_password(*item):  # raises if locked
-                    step = "written back"
-                    macos_keychain.set_password(*item, key)
-            except Exception as e:
-                lost.append(f"API key could not be {step} ({e})")
+                put("primaryApiKey")
+                if not now and key != before.get("primaryApiKey"):
+                    item = (CLAUDE_CODE_MANAGED_KEYCHAIN_SERVICE,
+                            macos_keychain.keychain_account_name())
+                    step = "read"
+                    if not macos_keychain.get_password(*item):  # raises if locked
+                        step = "written back"
+                        macos_keychain.set_password(*item, key)
+            except Exception:  # its text can repeat the command, key and all
+                lost.append(f"API key could not be {step}")
                 old_live = old_live and key != live
-        if live and not looks_like_api_key(live):
-            if current is None:
-                lost.append("login could not be read")
-            elif old_live and (oauth.credential_fingerprint(current)
-                               != oauth.credential_fingerprint(live)):
-                # No login there, or an older copy. `_write_credentials` also
-                # clears a managed key, so it is not used beside one.
-                write = (self._store._write_oauth_credentials if key
-                         else self._write_credentials)
-                try:
-                    write(self._prepare_credentials_for_activation(live, current))
-                except Exception as e:
-                    lost.append(f"login could not be written back ({e})")
-                    old_live = False
-        account = before.get("oauthAccount")
-        if account and old_live:
+        if live and current is None:
+            lost.append("login could not be read")
+        elif (old_live and live and not looks_like_api_key(live)
+              and oauth.credential_fingerprint(current)
+              != oauth.credential_fingerprint(live)):
+            # No login there, or an older copy. `_write_credentials` also
+            # clears a managed key, so it is not used beside one.
+            write = (self._store._write_oauth_credentials if key
+                     else self._write_credentials)
+            try:
+                write(self._prepare_credentials_for_activation(live, current))
+            except Exception as e:
+                lost.append(f"login could not be written back ({e})")
+                old_live = False
+        if old_live:
             try:  # That field alone: what was written since the clear stays.
-                self._store._update_global_config(
-                    lambda c: c.update(oauthAccount=account))
+                put("oauthAccount")
             except Exception as e:
                 lost.append(f"oauthAccount could not be written back ({e})")
         return lost

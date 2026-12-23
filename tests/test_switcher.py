@@ -29408,6 +29408,52 @@ class TestAnEmptySlotLandingThatFailsPutsTheLoginBack:
             assert "API key could not be written back" in str(raised.value)
             assert "oauthAccount" not in self._config()
 
+    def test_a_key_in_each_store_comes_back_to_each(
+        self, temp_home: Path, monkeypatch, block_real_keychain
+    ):
+        shadowed = "sk-ant-api03-" + "s" * 40
+        s = self._setup(temp_home, self.LOGIN, platform=Platform.MACOS)
+        block_real_keychain.set_password(*self.ITEM, self.BESIDE)
+        self._edit_config(primaryApiKey=shadowed)
+        self._full_disk_at(s, monkeypatch, s.sequence_file)
+
+        with pytest.raises(OSError, match="No space"):
+            s.switch_to("2", json_output=True)
+
+        in_keychain = block_real_keychain.get_password(*self.ITEM) == self.BESIDE
+        in_config = self._config().get("primaryApiKey") == shadowed
+        assert in_keychain
+        assert in_config
+
+    def test_a_key_login_is_not_put_back_beside_a_new_sign_in(
+        self, temp_home: Path, monkeypatch, block_real_keychain
+    ):
+        """The key was the login, and Claude Code bills a key it finds."""
+        s = self._setup(temp_home, self.BESIDE, platform=Platform.MACOS)
+        self._after_the_clear(s, monkeypatch, self._sign_in)
+
+        with pytest.raises(SwitchError, match="Another login appeared"):
+            s.switch_to("2", json_output=True)
+
+        assert block_real_keychain.get_password(*self.ITEM) is None
+        assert "primaryApiKey" not in self._config()
+
+    def test_an_account_that_never_left_the_config_is_not_reported(
+        self, temp_home: Path, monkeypatch
+    ):
+        s = self._setup(temp_home, self.LOGIN)
+        monkeypatch.setattr(s._store, "_clear_oauth_credential", lambda: True)
+
+        def read_only(mutator):
+            raise OSError(30, "Read-only file system")
+
+        monkeypatch.setattr(s._store, "_update_global_config", read_only)
+
+        with pytest.raises(SwitchError, match="could not be cleared") as raised:
+            s.switch_to("2", json_output=True)
+
+        assert "written back" not in str(raised.value)
+
     def test_what_the_config_gained_since_the_clear_stays(
         self, temp_home: Path, monkeypatch
     ):
