@@ -25,7 +25,7 @@ import shlex
 import sys
 import threading
 import time
-from dataclasses import asdict, dataclass, fields
+from dataclasses import asdict, dataclass, fields, replace
 from datetime import datetime
 from pathlib import Path
 from typing import ClassVar
@@ -439,6 +439,27 @@ def _local_part(email: str, limit: int = 12) -> str:
     return local
 
 
+def _scoped_weekly_stand_in(usage: dict, now: float) -> str | None:
+    """The 7d slot's figure for an account with no overall weekly window.
+
+    Team and Enterprise seats report ``seven_day`` as null; their only weekly
+    limit is a per-model ``scoped`` window (#476). The fullest one whose reset
+    lies ahead stands in, named so it is not read as an overall weekly cap:
+    ``"Fable 12%"``. Only when the usage has no ``seven_day`` window at all.
+    """
+    if isinstance(usage.get("seven_day"), dict):
+        return None
+    scoped = [
+        w for w in usage.get("scoped") or []
+        if isinstance(w, dict) and w.get("name") and isinstance(w.get("pct"), (int, float))
+    ]
+    if not scoped:
+        return None
+    window = max(scoped, key=lambda w: (not oauth.window_reset_passed(w, now), w["pct"]))
+    figure = _title_figure(window, now)
+    return f"{window['name']} {figure}" if figure is not None else None
+
+
 def format_title(
     active_email: str | None,
     active_usage: dict | str | None,
@@ -469,6 +490,10 @@ def format_title(
             figure = _title_figure(windows.get(key), now)
             if figure is not None:
                 segments.append(figure)
+            elif key == "seven_day" and not settings.title_scoped:
+                fallback = _scoped_weekly_stand_in(windows, now)
+                if fallback is not None:
+                    segments.append(fallback)
     if settings.title_scoped:
         # Per-model weekly limits (e.g. Fable), same shape as the dropdown
         # rows; named so multiple scoped models stay distinguishable.
@@ -528,9 +553,11 @@ def should_surface_engine_error(event, surfaced: dict, now: float) -> bool:
     message = getattr(event, "message", None)
     if not message:
         return False
-    # Digits stripped so a message carrying a changing id, count or time is
-    # still one error, and stale entries pruned so the table stays bounded.
-    key = re.sub(r"\d+", "#", message)
+    # Only the first line, because the lines after it can describe running
+    # sessions, whose status and age change from one tick to the next. Digits
+    # stripped so a message carrying a changing id, count or time is still one
+    # error, and stale entries pruned so the table stays bounded.
+    key = re.sub(r"\d+", "#", message.split("\n", 1)[0])
     for k in [k for k, t in surfaced.items() if now - t >= ENGINE_ERROR_REPEAT_S]:
         del surfaced[k]
     if key in surfaced:
@@ -1005,7 +1032,13 @@ def run(switcher) -> int:
                     if should_surface_engine_error(
                         ev, self._engine_errors_surfaced, time.monotonic()
                     ):
-                        self.switcher._logger.warning("auto-switch %s", ev.human())
+                        # The first line: the lines after it can describe
+                        # running sessions, titles included, which the log
+                        # file keeps.
+                        headline = ev.message.split("\n", 1)[0]
+                        self.switcher._logger.warning(
+                            "auto-switch %s", replace(ev, message=headline).human()
+                        )
                         rumps.notification("claude-swap", "Auto-switch error", ev.human())
                 elif ev.kind == "engine-stopped":
                     # The thread behind the hosted engine ended without us

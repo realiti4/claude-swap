@@ -179,6 +179,36 @@ class TestCLI:
         switcher_cls.return_value.list_accounts.assert_called_once_with(
             show_token_status=True,
             json_output=False,
+            usable_first=False,
+        )
+
+    def test_usable_first_flag_requires_list(self, capsys):
+        with patch.object(sys, "argv", ["claude-swap", "status", "--usable-first"]):
+            with pytest.raises(SystemExit) as excinfo:
+                cli.main()
+
+        assert excinfo.value.code == 2
+        assert "--usable-first can only be used with 'list'" in capsys.readouterr().err
+
+    @pytest.mark.parametrize(
+        "argv,json_output",
+        [
+            (["list", "--usable-first"], False),
+            (["ls", "--usable-first", "--json"], True),
+        ],
+    )
+    def test_usable_first_flag_is_forwarded_to_list(self, argv, json_output):
+        with patch("claude_swap.cli.ClaudeAccountSwitcher") as switcher_cls, \
+             patch.object(sys, "argv", ["claude-swap", *argv]), \
+             patch("os.geteuid", return_value=1000, create=True), \
+             patch("claude_swap.update_check.check_for_update", return_value=None):
+            switcher_cls.return_value.list_accounts.return_value = {"accounts": []}
+            cli.main()
+
+        switcher_cls.return_value.list_accounts.assert_called_once_with(
+            show_token_status=False,
+            json_output=json_output,
+            usable_first=True,
         )
 
     def test_strategy_best_requires_switch(self, capsys):
@@ -1645,7 +1675,7 @@ class TestSubcommandAliases:
             switcher_cls.return_value.list_accounts.return_value = payload
             cli.main()
         switcher_cls.return_value.list_accounts.assert_called_once_with(
-            show_token_status=False, json_output=True,
+            show_token_status=False, json_output=True, usable_first=False,
         )
 
     def test_run_subcommand_still_dispatches(self, tmp_path):
@@ -1716,7 +1746,7 @@ class TestJsonOutputCli:
             cli.main()
 
         switcher_cls.return_value.list_accounts.assert_called_once_with(
-            show_token_status=False, json_output=True,
+            show_token_status=False, json_output=True, usable_first=False,
         )
         out = capsys.readouterr().out
         assert json.loads(out) == payload  # exactly one JSON object, no extra text
@@ -1832,6 +1862,54 @@ class TestAutoCommand:
     def test_loop_mode_returns_loop_exit(self, temp_home):
         assert self._run([], temp_home) == 0
         assert self.FakeEngine.instances  # loop path constructed the engine
+
+    DIALOG_VAR = "CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG"
+
+    def test_loop_mode_mentions_the_account_dialog_setting(
+        self, temp_home, capsys, monkeypatch
+    ):
+        monkeypatch.delenv(self.DIALOG_VAR, raising=False)
+        assert self._run([], temp_home) == 0
+        out, err = capsys.readouterr()
+        assert "cswap config set claude.disableAccountDialog true" in err
+        assert "before starting Claude Code" in err
+        assert "disableAccountDialog" not in out
+
+    @pytest.mark.parametrize(
+        "argv",
+        [["--json"], ["--once"], ["--once", "--json"], ["--dry-run"]],
+        ids=["json", "once", "once-json", "dry-run"],
+    )
+    def test_scripts_and_dry_runs_get_no_account_dialog_note(
+        self, temp_home, capsys, monkeypatch, argv
+    ):
+        monkeypatch.delenv(self.DIALOG_VAR, raising=False)
+        self._run(argv, temp_home)
+        out, err = capsys.readouterr()
+        assert "disableAccountDialog" not in out + err
+
+    def test_no_account_dialog_note_once_the_variable_is_set(
+        self, temp_home, capsys, monkeypatch
+    ):
+        monkeypatch.delenv(self.DIALOG_VAR, raising=False)
+        (temp_home / ".claude" / "settings.json").write_text(
+            json.dumps({"env": {self.DIALOG_VAR: "1"}})
+        )
+        assert self._run([], temp_home) == 0
+        assert "disableAccountDialog" not in capsys.readouterr().err
+
+    def test_no_account_dialog_note_after_an_explicit_false(
+        self, temp_home, capsys, monkeypatch
+    ):
+        from claude_swap.paths import get_backup_root
+        from claude_swap.settings import set_setting
+
+        monkeypatch.delenv(self.DIALOG_VAR, raising=False)
+        backup = get_backup_root()
+        backup.mkdir(parents=True, exist_ok=True)
+        set_setting(backup, "claude.disableAccountDialog", "false")
+        assert self._run([], temp_home) == 0
+        assert "disableAccountDialog" not in capsys.readouterr().err
 
     def test_flags_override_settings_json(self, temp_home):
         from claude_swap.paths import get_backup_root
@@ -3057,7 +3135,8 @@ class TestRcLaunchesClaude:
 
 class TestDisableEnableDispatch:
     """`cswap disable`/`cswap enable` (and the legacy --disable-account /
-    --enable-account flags) forward to switcher.set_account_disabled."""
+    --enable-account flags) forward to switcher.set_account_disabled, and
+    `cswap remove [--yes]` to switcher.remove_account."""
 
     def _run(self, argv):
         with patch("claude_swap.cli.ClaudeAccountSwitcher") as switcher_cls, \
@@ -3082,6 +3161,21 @@ class TestDisableEnableDispatch:
     def test_legacy_enable_flag_forwards(self):
         switcher = self._run(["--enable-account", "3"])
         switcher.set_account_disabled.assert_called_once_with("3", False)
+
+    def test_remove_asks_unless_yes(self):
+        switcher = self._run(["remove", "2"])
+        switcher.remove_account.assert_called_once_with("2", assume_yes=False)
+
+    def test_remove_yes_forwards_assume_yes(self):
+        switcher = self._run(["remove", "2", "--yes"])
+        switcher.remove_account.assert_called_once_with("2", assume_yes=True)
+
+    def test_yes_requires_remove(self, capsys):
+        with patch.object(sys, "argv", ["claude-swap", "disable", "2", "--yes"]):
+            with pytest.raises(SystemExit) as excinfo:
+                cli.main()
+        assert excinfo.value.code == 2
+        assert "--yes can only be used with 'remove'" in capsys.readouterr().err
 
     def test_disable_without_target_errors(self, capsys):
         with patch.object(sys, "argv", ["claude-swap", "disable"]):
