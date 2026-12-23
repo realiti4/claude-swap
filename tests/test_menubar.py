@@ -914,7 +914,7 @@ def test_a_logged_out_landing_is_not_reported_as_a_working_switch():
     ("login-restored", "A /login of a different managed account was restored "
                        "back to Account-1 (a@x.com); nothing else was switched."),
 ])
-def test_a_request_that_landed_on_no_other_account_has_a_neutral_title(
+def test_a_switched_false_request_has_a_neutral_title(
     reason, message
 ):
     """``switched: False`` also covers a login put back, so the title claims
