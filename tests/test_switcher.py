@@ -29150,6 +29150,28 @@ class TestAnEmptySlotLandingThatFailsPutsTheLoginBack:
         assert block_real_keychain.get_password(*item) == expected
         assert beside not in str(raised.value)
 
+    def test_a_key_the_config_holds_is_not_copied_into_the_keychain(
+        self, temp_home: Path, monkeypatch, block_real_keychain
+    ):
+        """A custom profile keeps its key in its own config, and the Keychain
+        item belongs to the default profile."""
+        beside = "managed-key-beside-the-login"
+        s = self._setup(temp_home, self.LOGIN, platform=Platform.MACOS)
+        config = json.loads(get_global_config_path().read_text())
+        config["primaryApiKey"] = beside
+        get_global_config_path().write_text(json.dumps(config))
+        self._full_disk_at(s, monkeypatch, s.sequence_file)
+
+        with pytest.raises(OSError, match="No space"):
+            s.switch_to("2", json_output=True)
+
+        assert s._read_credentials() == self.LOGIN
+        config = json.loads(get_global_config_path().read_text())
+        assert config["primaryApiKey"] == beside
+        assert block_real_keychain.get_password(
+            "Claude Code", _kc.keychain_account_name()
+        ) is None
+
     def test_a_key_that_outlives_the_clear_is_not_taken_for_a_sign_in(
         self, temp_home: Path, monkeypatch, block_real_keychain
     ):

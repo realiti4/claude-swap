@@ -13075,12 +13075,14 @@ class ClaudeAccountSwitcher:
         config_before = (
             cfg_path.read_text(encoding="utf-8") if cfg_path.exists() else None
         )
-        # A managed key beside an OAuth login is cleared with it, and the stash
-        # holds the login only.
-        beside = (
-            self._store._read_managed_key()
-            if live and not looks_like_api_key(live) else ""
-        )
+        # A key held in the Keychain beside an OAuth login is cleared with it,
+        # and the stash holds the login only. A key the config holds comes back
+        # with the config.
+        beside = ""
+        if live and not looks_like_api_key(live):
+            key = self._store._read_managed_key()
+            held = (self._store._read_global_config() or {}).get("primaryApiKey")
+            beside = key if key != held else ""
         try:
             # BOTH axes. `_read_active_credentials` answers for OAuth *and* a
             # managed API key, so the stash above runs for either — but clearing
