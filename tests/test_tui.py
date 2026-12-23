@@ -6183,15 +6183,15 @@ def _entries(h, fleet) -> dict:
 
 
 @pytest.mark.parametrize("case", [
-    "full", "a-peer-at-98", "the-active-at-98", "a-peer-at-96",
+    "full", "a-peer-at-98", "the-active-at-98", "a-peer-at-96", "a-peer-at-93",
     "disabled", "capped", "quarantined",
 ])
 def test_dynamic_panel_names_the_ticks_primary_in_a_fleet_wide_model_blackout(
     temp_home, case
 ):
     """The panel prices the primary as the tick does, and still lists the rest
-    behind it. Four points of room on the model end a blackout; an account no
-    switch may land on ends none, however open its model window."""
+    behind it. A peer ends a blackout with over six points of room on the model; an
+    account no switch may land on ends none, however open its model window."""
     from claude_swap.autoswitch import TickOutcome
     from tests.test_autoswitch import _xw_fable, _xw_harness
 
@@ -6203,7 +6203,9 @@ def test_dynamic_panel_names_the_ticks_primary_in_a_fleet_wide_model_blackout(
     elif case == "the-active-at-98":
         over = {"1": _xw_fable(h, 10.0, 32.0, 6 * 86400, fable=98.0)}
     elif case == "a-peer-at-96":
-        lands, over = 3, {"3": _xw_fable(h, 10.0, 10.0, 6.5 * 86400, fable=96.0)}
+        over = {"3": _xw_fable(h, 10.0, 10.0, 6.5 * 86400, fable=96.0)}
+    elif case == "a-peer-at-93":
+        lands, over = 3, {"3": _xw_fable(h, 10.0, 10.0, 6.5 * 86400, fable=93.0)}
     elif case != "full":
         over = {"4": _xw_fable(h, 10.0, 60.0, 4 * 86400, fable=5.0)}
     if case == "disabled":
@@ -6218,6 +6220,56 @@ def test_dynamic_panel_names_the_ticks_primary_in_a_fleet_wide_model_blackout(
     assert h.active_number() == lands
     assert ordered[0] == str(lands)
     assert key.startswith("expiring window, then ") is (lands == 2)
+
+
+def test_dynamic_panel_asks_the_account_left_blind_nothing_of_a_blackout(temp_home):
+    from tests.test_autoswitch import (
+        TestActiveStaleLanding, _left_blind_state, _xw_fable, _xw_harness,
+    )
+
+    h = _xw_harness(temp_home, model="Fable")
+    h.clock.now = time.time()
+    _left_blind_state(h, left=2, landed_on=1)
+    fleet = _blackout_fleet(h, **{
+        "2": _xw_fable(h, 10.0, 60.0, 40 * 3600, fable=50.0),
+        "3": _xw_fable(h, 10.0, 10.0, 3 * 86400),
+    })
+    entries = _entries(h, fleet)
+    entries["2"] = TestActiveStaleLanding._blind(fleet["2"], h.clock.now)
+    ordered, key, *_ = _panel_of(h, entries)
+    h.tick_with_entries(entries)
+    assert (h.active_number(), ordered[0]) == (3, "3")
+    assert key.startswith("expiring window, then ")
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("quick_pilot")
+async def test_next_best_shows_the_primary_of_a_model_blackout(tmp_path, fake_engine):
+    """Fable is full or nearly so everywhere (3 has 4 points): the screen lists the
+    account resetting first, 2, under the expiring-window header."""
+    import json
+    from types import SimpleNamespace
+
+    from textual.widgets import Static
+
+    from tests.test_autoswitch import _xw_fable
+
+    h = SimpleNamespace(clock=SimpleNamespace(now=time.time()))
+    fleet = _blackout_fleet(h, **{"3": _xw_fable(h, 10.0, 10.0, 6.5 * 86400, fable=96.0)})
+    (tmp_path / "settings.json").write_text(json.dumps({
+        "schemaVersion": 1, "autoswitch": {"model": "Fable", "strategy": "dynamic"},
+    }))
+    accounts = [
+        make_account(int(n), active=n == "1", entry=e)
+        for n, e in _entries(h, fleet).items()
+    ]
+    app = make_app(FakeSwitcher(accounts, tmp_path))
+    async with app.run_test(size=(200, 40)) as pilot:
+        await push_auto(app)
+        await settle(pilot)
+        header, first, *_ = app.screen.query_one("#candidates", Static).render().plain.split("\n")
+    assert header.startswith("Next best (expiring window, then "), header
+    assert "user2@example.com" in first, first
 
 
 def test_dynamic_panel_reads_a_blind_active_in_a_blackout_as_the_tick_does(temp_home):

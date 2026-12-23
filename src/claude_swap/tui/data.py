@@ -434,8 +434,10 @@ def rank_switch_candidates(
     last = last_active_at or state.get("lastActiveAt")
     last = last if isinstance(last, dict) else {}
     healthy_peers = _healthy_peers(settings, state, entries, active_number, oauth_candidates)
-    in_play = _in_play(usage, active_number, oauth_candidates)
-    blackout = _model_blackout(in_play, settings, models, bars)
+    blackout = _model_blackout(
+        _in_play(usage, active_number, healthy_peers), active_number, settings, models,
+        bars,
+    )
     by_hand = _newest_switch(state) == (active_number, "manual")
     walk = (
         dynamic_expiring_walk(
@@ -450,10 +452,12 @@ def rank_switch_candidates(
     active_disabled = next(
         (acc.disabled for acc in snap.accounts if acc.number == active_number), False
     )
-    active_headroom = _dynamic_active_headroom(
-        settings, models, in_play, active_number, model_headroom.get(active_number),
-        bars,
-    )
+    active_headroom = model_headroom.get(active_number)
+    for peers in (healthy_peers, oauth_candidates):  # as the tick asks it
+        active_headroom = _dynamic_active_headroom(
+            settings, models, _in_play(usage, active_number, peers), active_number,
+            active_headroom, bars,
+        )
     active_reading = _active_reading(
         blackout, expiring, by_hand, model_headroom.get(active_number), active_headroom
     )
@@ -463,13 +467,15 @@ def rank_switch_candidates(
     # ranks on `models` first and retries, as `_rank_candidates` does.
     direct = blackout and trigger in ("proactive", "dynamic-healthy")
     ordered, rank_axis = _rank_on(() if direct else models, trigger, dropped=direct)
+    retry_peers = healthy_peers if trigger == "dynamic-healthy" else oauth_candidates
     if (
         not direct
         and not ordered
         and models
         and settings.strategy == "dynamic"
         and _model_window_binds_everywhere(
-            in_play, models, settings.threshold, settings.weekly_threshold, bars
+            _in_play(usage, active_number, retry_peers), models, settings.threshold,
+            settings.weekly_threshold, bars,
         )
     ):
         ordered, rank_axis = _rank_on((), trigger, dropped=True)
