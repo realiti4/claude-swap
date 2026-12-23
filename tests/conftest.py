@@ -993,11 +993,13 @@ def pytest_collection_modifyitems(items):
 def pytest_xdist_auto_num_workers(config):
     """A run that names only files or tests gets 1 worker per `::` name and 8
     per whole file, at most the auto count; a single `::` name runs in-process.
-    Each worker starts Python and collects again: a few tests rarely repay
-    that, a heavy file does. `-n auto` typed by hand follows the same rule; a
-    number (`-n 8`) decides for itself."""
+    A directory filtered with -k or -m gets at most 8. Each worker starts Python
+    and collects again: a heavy file repays it, one test does not. `-n auto`
+    typed by hand follows the same rule; a number (`-n 8`) decides for itself."""
     workers = yield
     if not all(arg.split("::")[0].endswith(".py") for arg in config.args):
+        if config.option.keyword or config.option.markexpr:
+            return min(workers, 8)
         return workers
     wanted = sum(1 if "::" in arg else 8 for arg in config.args)
     return min(workers, wanted if wanted > 1 else 0)
