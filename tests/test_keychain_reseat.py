@@ -169,12 +169,43 @@ def test_a_pass_that_may_not_reseat_leaves_the_item_as_it_was(
     if mode == "quarantined":  # the engine barred slot 1's generation (e.g. identity-conflict)
         fp = oauth.credential_fingerprint(json.dumps(SLOTS[1][1]))
         (s.backup_dir / "autoswitch_state.json").write_text(
-            json.dumps({"quarantine": {"1": {"refreshTokenFingerprint": fp}}}), encoding="utf-8")
+            json.dumps({"quarantine": {"1": {"email": EMAIL, "refreshTokenFingerprint": fp}}}),
+            encoding="utf-8")
 
     s._build_accounts_info(read_only=mode == "read_only")
 
     assert block_real_keychain.data == before
     assert live.stat().st_mtime == mtime
+    no_refresh.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("key", "email", "recorded", "unbound", "reseated"),
+    [
+        ("2", EMAIL, {"organizationUuid": ""}, False, False),
+        ("1", "b@example.com", {"organizationUuid": ""}, True, True),
+        ("2", EMAIL, {}, False, True),
+        ("1", EMAIL, {"organizationUuid": "other-org"}, False, True),
+    ],
+    ids=[
+        "the-barred-login-moved-here", "the-bar-is-about-the-account-that-left",
+        "no-organisation-and-another-number", "the-address-in-another-organisation",
+    ],
+)
+def test_a_bar_is_about_the_account_it_records_not_its_slot_number(
+    temp_home: Path, block_real_keychain, no_refresh,
+    key, email, recorded, unbound, reseated,
+):
+    """A swap or move changes the number before the engine carries the bar."""
+    s, _live = _mac(temp_home, block_real_keychain, item=_blank())
+    fp = oauth.credential_fingerprint(json.dumps(SLOTS[1][1]))
+    (s.backup_dir / "autoswitch_state.json").write_text(json.dumps({"quarantine": {key: {
+        "email": email, **recorded, "refreshTokenFingerprint": fp,
+        "fingerprintUnknown": unbound}}}), encoding="utf-8")
+
+    s._build_accounts_info()
+
+    assert (json.loads(block_real_keychain.data[KEY]) != _blank()) is reseated
     no_refresh.assert_not_called()
 
 

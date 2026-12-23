@@ -29521,6 +29521,7 @@ class TestLoginRestore:
             # must not block a restore forever.
             state_path = s.backup_dir / "autoswitch_state.json"
             state_path.write_text(json.dumps({"quarantine": {"2": {
+                "email": "b@example.com",
                 "refreshTokenFingerprint": oauth.credential_fingerprint(
                     active_backup
                 ),
@@ -29532,6 +29533,7 @@ class TestLoginRestore:
             # ahead, same as when no quarantine file exists.
             state_path = s.backup_dir / "autoswitch_state.json"
             state_path.write_text(json.dumps({"quarantine": {"2": {
+                "email": "b@example.com",
                 "refreshTokenFingerprint": "not-a-real-fingerprint",
             }}}))
         elif condition == "engine_quarantined_read_fails":
@@ -29544,6 +29546,7 @@ class TestLoginRestore:
             # never make the check answer "not quarantined".
             state_path = s.backup_dir / "autoswitch_state.json"
             state_path.write_text(json.dumps({"quarantine": {"2": {
+                "email": "b@example.com",
                 "refreshTokenFingerprint": oauth.credential_fingerprint(
                     active_backup
                 ),
@@ -29566,6 +29569,7 @@ class TestLoginRestore:
             # engine ticking at all, or manual mode stays barred forever.
             state_path = s.backup_dir / "autoswitch_state.json"
             state_path.write_text(json.dumps({"quarantine": {"2": {
+                "email": "b@example.com",
                 "fingerprintUnknown": True, "at": "2020-01-01T00:00:00Z",
             }}}))
             data = s._get_sequence_data()
@@ -29578,6 +29582,7 @@ class TestLoginRestore:
             # must still block the settle the same way it always did.
             state_path = s.backup_dir / "autoswitch_state.json"
             state_path.write_text(json.dumps({"quarantine": {"2": {
+                "email": "b@example.com",
                 "fingerprintUnknown": True, "at": "2020-01-01T00:00:00Z",
             }}}))
             data = s._get_sequence_data()

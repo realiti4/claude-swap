@@ -9558,32 +9558,22 @@ class ClaudeAccountSwitcher:
         return bool(added) and bool(quarantined_at) and added > quarantined_at
 
     def _engine_quarantined(self, num: str, fingerprint: str | None) -> bool:
-        """Is slot ``num`` in the auto-switch engine's own quarantine ledger
-        right now (its ``autoswitch_state.json``, e.g. an
-        ``identity-conflict`` entry -- see ``AutoSwitchEngine._quarantine``)?
+        """Whether the auto-switch engine's ledger (``autoswitch_state.json``)
+        bars the login ``fingerprint`` of slot ``num``.
 
-        Read directly off disk, best-effort like every other settle
-        precondition: this file is the engine's own (``.autoswitch_state.lock``
-        guards its writes), and the settle never opens that lock, only reads
-        past it.
+        Read without the engine's lock, and without an engine running. A bar
+        is about the account it records, as in
+        ``AutoSwitchEngine._release_recovered_quarantines``: it follows that
+        account to another number before the engine has carried it there,
+        unless it recorded no organisation. Of the account's bars, one
+        recorded blind is lifted by a later login
+        (:meth:`_fingerprint_unknown_recovered`), one still unbound bars the
+        slot, and else the fingerprints decide.
 
         ``fingerprint`` is the caller's OWN fingerprint of ``num``'s backup,
-        from a read already done under :attr:`lock_file` -- never re-read
-        here. A second, unlocked read of that same backup can FAIL and
-        return ``""``, whose fingerprint is ``None`` and mismatches every
-        real entry, so the caller's genuinely quarantined backup would read
-        as "not quarantined" on nothing but that read's bad luck.
-        An unreadable backup never reaches this call at all: the locked
-        read that produced ``fingerprint`` already turned that case into a
-        transient refusal before this is checked.
-
-        Counted only while the entry's own ``refreshTokenFingerprint`` still
-        matches ``num``'s current backup -- the same comparison
-        ``AutoSwitchEngine._release_recovered_quarantines`` uses to decide a
-        quarantine is stale. ``fingerprintUnknown`` (the generation was
-        never learned) always counts. It, and an entry bound after being
-        recorded that way (``recordedBlind``), stop counting once
-        :meth:`_fingerprint_unknown_recovered` says a new login was stored.
+        from a read already done under :attr:`lock_file`: a second, unlocked
+        read that failed would match no entry, and a quarantined backup would
+        read as not quarantined. An unreadable backup never reaches this call.
         """
         try:
             raw = json.loads(
@@ -9594,15 +9584,32 @@ class ClaudeAccountSwitcher:
         except (OSError, json.JSONDecodeError, UnicodeDecodeError):
             return False
         quarantine = raw.get("quarantine") if isinstance(raw, dict) else None
-        entry = quarantine.get(num) if isinstance(quarantine, dict) else None
-        if not isinstance(entry, dict):
+        if not isinstance(quarantine, dict):
             return False
-        blind = entry.get("fingerprintUnknown")
-        if (blind or entry.get("recordedBlind")) and (
-            self._fingerprint_unknown_recovered(num, entry.get("at", ""))
-        ):
-            return False
-        return bool(blind) or fingerprint == entry.get("refreshTokenFingerprint")
+        row = (
+            (self._get_sequence_data() or {}).get("accounts", {}).get(num) or {}
+        )
+        email = row.get("email") or ""
+        org = row.get("organizationUuid") or ""
+        for number, entry in quarantine.items():
+            if not email or not isinstance(entry, dict):
+                continue
+            recorded_org = entry.get("organizationUuid")
+            if not isinstance(recorded_org, str):
+                # An address alone does not say which account moved.
+                if number != num:
+                    continue
+                recorded_org = org
+            if (entry.get("email"), recorded_org) != (email, org):
+                continue
+            blind = entry.get("fingerprintUnknown")
+            if (blind or entry.get("recordedBlind")) and (
+                self._fingerprint_unknown_recovered(num, entry.get("at", ""))
+            ):
+                continue
+            if blind or fingerprint == entry.get("refreshTokenFingerprint"):
+                return True
+        return False
 
     def _settle_login_restore(self) -> LoginRestoreOutcome:
         """Put the live store back on the roster's active account A after a
