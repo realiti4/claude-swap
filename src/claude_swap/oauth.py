@@ -1914,6 +1914,7 @@ _DETERMINISTIC_REFRESH_ERRORS = (
     "store-unmirrored", "invalid_client", "consume-busy", "stash-unreadable",
     "stash-write-failed", "identity-unreadable", "lineage-condemned",
     "live-store-unreadable", "live-store-current", "live-login",
+    "profile-unreadable",
 )
 
 
