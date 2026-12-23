@@ -5371,7 +5371,10 @@ class ClaudeAccountSwitcher:
         while the server was asked has moved the live store on, and a slot
         holding bytes nothing serves is a phantom. A partial profile names
         no account, so it registers nothing either; both answer True, since
-        a later pass with the same profile would decide the same.
+        a later pass with the same profile would decide the same. A live
+        store that cannot be read does not say which login is live, and a
+        roster that changed during the wait for Claude Code's lock is not the
+        one decided on, so both answer False and the caller keeps the profile.
         """
         email = (resolved.get("email") or "").strip()
         uuid = resolved.get("uuid") or ""
@@ -5381,25 +5384,42 @@ class ClaudeAccountSwitcher:
                 email=email or None, uuid=uuid or None,
             )
             return True
-        live = self._read_credentials()
-        if not live or (
-            oauth.credential_fingerprint(live)
-            != oauth.credential_fingerprint(creds)
-        ):
-            self._store._log_detected_login(
-                creds, slot=None, outcome="ignored: live moved on",
-                email=email, uuid=uuid,
+        with claude_credentials_lock():
+            # ``data`` is written back below, so it is compared again after
+            # the wait.
+            if (self._get_sequence_data() or {}) != data:
+                self._store._log_detected_login(
+                    creds, slot=None,
+                    outcome="refused: account list or backup changed",
+                    email=email, uuid=uuid,
+                )
+                return False
+            with macos_keychain.fresh_reads():
+                live = self._read_active_credentials()
+            if not live.value or live.degraded or live.keychain_unavailable:
+                self._store._log_detected_login(
+                    creds, slot=None, outcome="refused: live unreadable",
+                    email=email, uuid=uuid,
+                )
+                return False
+            if (
+                oauth.credential_fingerprint(live.value)
+                != oauth.credential_fingerprint(creds)
+            ):
+                self._store._log_detected_login(
+                    creds, slot=None, outcome="ignored: live moved on",
+                    email=email, uuid=uuid,
+                )
+                return True
+            num = str(self._get_next_account_number())
+            # attributed=True: `creds` was just matched against `live` (the
+            # active session's own credential) by fingerprint above, and
+            # `email`/`uuid` come from `resolved` -- the same identity
+            # resolution the sibling adopt methods verify against.
+            self._write_account_credentials(num, email, creds, attributed=True)
+            self._store._sync_active_credentials_file_to_adopted_login(
+                creds, slot=num, email=email
             )
-            return True
-        num = str(self._get_next_account_number())
-        # attributed=True: `creds` was just matched against `live` (the
-        # active session's own credential) by fingerprint above, and `email`/
-        # `uuid` come from `resolved` -- the same identity resolution the
-        # sibling adopt methods verify against.
-        self._write_account_credentials(num, email, creds, attributed=True)
-        self._store._sync_active_credentials_file_to_adopted_login(
-            creds, slot=num, email=email
-        )
         data.setdefault("accounts", {})[num] = {
             "email": email,
             "uuid": uuid,
@@ -5520,18 +5540,21 @@ class ClaudeAccountSwitcher:
         """Store a credential in the slot the server says owns it.
 
         Returns whether the question is SETTLED for this lineage. False means
-        "could not decide" — an unreadable backup, or an owner whose own
-        credential is still good — and the caller keeps the resolved profile
-        so a later pass retries without a second network probe. Lock
-        contention does not return: it raises, and the caller's handler leaves
-        the profile in place for the same reason.
+        "could not decide": an unreadable backup, an owner whose own
+        credential is still good, a live login renewed past ``creds``, a
+        roster or owner backup that changed during the wait for Claude Code's
+        lock, or a live store a new slot cannot be checked against. The
+        caller keeps the resolved profile, so a later pass retries without a
+        second network probe. Lock contention does not return: it raises, and
+        the caller's handler leaves the profile in place for the same reason.
         """
 
         # Slot mutations hold this lock, so identity, verdict and write are one
         # transaction: a switch persisting a rotated refresh token in the gap
         # would otherwise be overwritten by a guard that had already passed.
-        # A LockError from the acquire propagates to `_resync_rotated_backup`,
-        # which returns without popping the memo — so contention retries.
+        # Claude Code's lock, taken only to write, keeps its renewal out too. A
+        # LockError from either acquire propagates to `_resync_rotated_backup`,
+        # which returns without popping the memo, so contention retries.
         with FileLock(self.lock_file):
             # RE-DERIVED HERE, not trusted from the caller's pre-lock scan.
             # Another holder can change the list while this one waits for the
@@ -5621,23 +5644,56 @@ class ClaudeAccountSwitcher:
                     email=owner_email, uuid=resolved.get("uuid"),
                 )
                 return False
-            # attributed=True: `owner` came from `_slot_owning_resolved_identity`
-            # (a uuid-verified oracle resolution) above, and the newer-login
-            # ordering check just above this line already refused an older
-            # or equal-dated login for a healthy slot.
-            self._write_account_credentials(
-                owner, owner_email, creds, attributed=True
-            )
-            # The plaintext file follows only the login that is still live: a
-            # switch may have landed since ``creds`` was read.
-            with macos_keychain.fresh_reads():
-                live = self._read_credentials()
-            if oauth.credential_fingerprint(live or "") == (
-                oauth.credential_fingerprint(creds)
-            ):
-                self._store._sync_active_credentials_file_to_adopted_login(
-                    creds, slot=owner, email=owner_email
+            with claude_credentials_lock():
+                # The row and backup decided on above may have moved during
+                # the wait.
+                with macos_keychain.fresh_reads():
+                    changed = (self._get_sequence_data() or {}) != data or (
+                        self._read_account_credentials_ex(owner, owner_email)
+                        != (stored, False)
+                    )
+                if changed:
+                    self._store._log_detected_login(
+                        creds, slot=owner,
+                        outcome="refused: account list or backup changed",
+                        email=owner_email, uuid=resolved.get("uuid"),
+                    )
+                    return False
+                # The live store as it is now: the profile request and the lock
+                # wait sit between the read of ``creds`` and this write.
+                with macos_keychain.fresh_reads():
+                    live = self._read_credentials() or ""
+                still_live = oauth.credential_fingerprint(live) == (
+                    oauth.credential_fingerprint(creds)
                 )
+                # A renewal of the same sign-in since then left ``creds``
+                # spent. Another login, or a store that cannot be read, leaves
+                # it possibly the only copy, so it is written.
+                renewed_at = _refresh_expiry(live)
+                creds_at = _refresh_expiry(creds)
+                if not still_live and None not in (renewed_at, creds_at) and not (
+                    newer_login(renewed_at, creds_at)
+                    or newer_login(creds_at, renewed_at)
+                ):
+                    self._store._log_detected_login(
+                        creds, slot=owner, outcome="refused: live moved on",
+                        email=owner_email, uuid=resolved.get("uuid"),
+                    )
+                    return False
+                # attributed=True: `owner` came from
+                # `_slot_owning_resolved_identity` (a uuid-verified oracle
+                # resolution) above, and the newer-login ordering check above
+                # already refused an older or equal-dated login for a healthy
+                # slot.
+                self._write_account_credentials(
+                    owner, owner_email, creds, attributed=True
+                )
+                # The plaintext file follows only the login that is still
+                # live: a switch may have landed since ``creds`` was read.
+                if still_live:
+                    self._store._sync_active_credentials_file_to_adopted_login(
+                        creds, slot=owner, email=owner_email
+                    )
             # The strike condemned the generation this write just replaced.
             # `_row_eligible` gates the fetch on the RAW count, so a strike
             # left standing keeps a slot that now holds a working login out of

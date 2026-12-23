@@ -1726,9 +1726,10 @@ class TestAdoptSyncsCredentialsFile:
     def test_a_login_no_longer_live_does_not_reach_the_file(self, adopt):
         s, new, resolved = adopt
         before = get_credentials_path().read_text()
+        # Another sign-in: a renewal of this one would leave ``new`` spent.
         macos_keychain.set_password(
             CLAUDE_CODE_KEYCHAIN_SERVICE, macos_keychain.keychain_account_name(),
-            new.replace("rt-new", "rt-landed"),
+            new.replace("rt-new", "rt-landed").replace("2000000000", "3000000000"),
         )
         assert s._adopt_login_into_owner("1", new, resolved)
         assert get_credentials_path().read_text() == before
@@ -27952,6 +27953,191 @@ class TestALoginLandsInItsOwnSlot:
 
         assert s._read_account_credentials("1", "c@example.com") == (
             live if adopted else stored)
+
+    @pytest.mark.parametrize("live_stamp, written", [
+        (10_000_000, False), (50_000_000, True),
+    ], ids=["a-renewal", "another-login"])
+    def test_a_renewal_made_while_the_server_was_asked_is_not_stored_behind(
+        self, temp_home: Path, mock_claude_config: Path,
+        sample_sequence_data: dict, caplog, live_stamp, written,
+    ):
+        """The live store moved between the read and the write. A renewal of
+        the same sign-in leaves ``creds`` spent; another sign-in leaves
+        ``creds`` possibly the only copy."""
+        s = self._owner_slot_fixture(sample_sequence_data)
+        kept = self._blob("rt-kept", refresh_expires_at=1_000)
+        s._write_account_credentials("1", "c@example.com", kept)
+        creds = self._blob("rt-a", refresh_expires_at=10_000_000)
+        s._write_credentials(self._blob("rt-b", refresh_expires_at=live_stamp))
+
+        with caplog.at_level(logging.INFO, logger="claude-swap"):
+            self._resync_as_slot_2(s, creds)
+
+        assert s._read_account_credentials("1", "c@example.com") == (
+            creds if written else kept
+        )
+        assert ("outcome=refused: live moved on" in caplog.text) is not written
+
+    @pytest.mark.parametrize("profile", [
+        {"uuid": "u-1", "email": "c@example.com", "organizationUuid": "o-1"},
+        {"uuid": "u-9", "email": "z@example.com", "organizationUuid": "o-9"},
+    ], ids=["owner-slot", "new-slot"])
+    def test_the_adopt_holds_claude_codes_lock_across_its_write(
+        self, temp_home: Path, mock_claude_config: Path,
+        sample_sequence_data: dict, profile,
+    ):
+        from claude_swap.claude_locks import oauth_refresh_lock_dir
+
+        s = self._owner_slot_fixture(sample_sequence_data)
+        live = self._blob("rt-live")
+        s._write_credentials(live)
+        held = []
+
+        with patch.object(
+            s, "_write_account_credentials",
+            side_effect=lambda *a, **k: held.append(
+                oauth_refresh_lock_dir().exists()
+            ),
+        ):
+            self._resync_as_slot_2_with(s, live, profile)
+
+        assert held == [True]
+
+    def test_a_busy_claude_lock_leaves_the_adopt_for_the_next_pass(
+        self, temp_home: Path, mock_claude_config: Path,
+        sample_sequence_data: dict,
+    ):
+        from claude_swap.exceptions import ClaudeCodeLockTimeout
+
+        s = self._owner_slot_fixture(sample_sequence_data)
+        live = self._blob("rt-live")
+        s._write_credentials(live)
+
+        with patch(
+            "claude_swap.switcher.claude_credentials_lock",
+            side_effect=ClaudeCodeLockTimeout("held"),
+        ):
+            self._resync_as_slot_2(s, live)
+        assert not s._read_account_credentials("1", "c@example.com")
+
+        with patch("claude_swap.oauth.fetch_oauth_profile") as probe:
+            s._resync_rotated_backup("2", "b@example.com", "o-2", live)
+        probe.assert_not_called()
+        assert s._read_account_credentials("1", "c@example.com") == live
+
+    @pytest.mark.parametrize(
+        "value, unavailable, degraded",
+        [("", True, True), ("rt-older", False, True), ("", False, False)],
+        ids=["locked", "older-file", "empty"],
+    )
+    def test_a_live_read_that_fails_leaves_the_new_slot_for_the_next_pass(
+        self, temp_home: Path, mock_claude_config: Path,
+        sample_sequence_data: dict, value, unavailable, degraded,
+    ):
+        s = self._owner_slot_fixture(sample_sequence_data)
+        live = self._blob("rt-new")
+        s._write_credentials(live)
+        profile = {"uuid": "u-9", "email": "z@example.com",
+                   "organizationUuid": "o-9"}
+        failed = ActiveCredentials(
+            value and self._blob(value), unavailable, degraded
+        )
+        register = s._register_login_as_new_slot
+
+        def with_a_failed_read(*args):
+            with patch.object(
+                s._store, "_read_active_credentials", return_value=failed
+            ):
+                return register(*args)
+
+        with patch.object(
+            s, "_register_login_as_new_slot", side_effect=with_a_failed_read
+        ):
+            self._resync_as_slot_2_with(s, live, profile)
+        assert set(s._get_sequence_data()["accounts"]) == {"1", "2"}
+
+        with patch("claude_swap.oauth.fetch_oauth_profile") as probe:
+            s._resync_rotated_backup("2", "b@example.com", "o-2", live)
+
+        probe.assert_not_called()
+        assert "3" in s._get_sequence_data()["accounts"]
+
+    def _resync_while_waiting(self, s, live, profile, change):
+        """A resync with ``change`` landing while Claude Code's lock is waited
+        out."""
+        @contextlib.contextmanager
+        def lock():
+            change()
+            yield
+
+        with patch("claude_swap.switcher.claude_credentials_lock", lock):
+            self._resync_as_slot_2_with(s, live, profile)
+
+    def test_a_row_added_during_the_lock_wait_stays(
+        self, temp_home: Path, mock_claude_config: Path,
+        sample_sequence_data: dict, caplog,
+    ):
+        """By a writer that takes no ``lock_file``."""
+        s = self._owner_slot_fixture(sample_sequence_data)
+        live = self._blob("rt-new")
+        s._write_credentials(live)
+        other = {"email": "w@example.com", "uuid": "u-3",
+                 "organizationUuid": "o-3"}
+
+        def add_row():
+            data = s._get_sequence_data()
+            data["accounts"]["3"] = other
+            data["sequence"].append(3)
+            s._write_json(s.sequence_file, data)
+
+        with caplog.at_level(logging.INFO, logger="claude-swap"):
+            self._resync_while_waiting(s, live, {
+                "uuid": "u-9", "email": "z@example.com",
+                "organizationUuid": "o-9"}, add_row)
+
+        assert s._get_sequence_data()["accounts"]["3"] == other
+        assert "outcome=refused: account list or backup changed" in caplog.text
+
+        with patch("claude_swap.oauth.fetch_oauth_profile") as probe:
+            s._resync_rotated_backup("2", "b@example.com", "o-2", live)
+
+        probe.assert_not_called()
+        accounts = s._get_sequence_data()["accounts"]
+        assert accounts["3"] == other
+        assert accounts["4"]["email"] == "z@example.com"
+        assert s._read_account_credentials("4", "z@example.com") == live
+
+    @pytest.mark.parametrize("how", ["replaced", "unreadable"])
+    def test_an_owner_backup_changed_during_the_lock_wait_is_kept(
+        self, temp_home: Path, mock_claude_config: Path,
+        sample_sequence_data: dict, monkeypatch, how,
+    ):
+        s = self._owner_slot_fixture(sample_sequence_data)
+        live = self._blob("rt-live")
+        s._write_credentials(live)
+        added = self._blob("rt-added")
+
+        def change():
+            if how == "replaced":
+                s._write_account_credentials("1", "c@example.com", added)
+            else:
+                monkeypatch.setattr(
+                    s, "_read_account_credentials_ex",
+                    lambda *a, **k: ("", True),
+                )
+
+        with patch.object(
+            s, "_write_account_credentials",
+            wraps=s._write_account_credentials,
+        ) as write:
+            self._resync_while_waiting(s, live, {
+                "uuid": "u-1", "email": "c@example.com",
+                "organizationUuid": "o-1",
+            }, change)
+
+        assert [c.args for c in write.call_args_list] == (
+            [("1", "c@example.com", added)] if how == "replaced" else []
+        )
 
     def test_the_slot_that_just_disowned_the_credential_is_not_written(
         self, temp_home: Path, mock_claude_config: Path,
