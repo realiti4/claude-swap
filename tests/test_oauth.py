@@ -1096,6 +1096,17 @@ class TestTryRefreshOAuthCredentials:
                     and rotated["accessToken"] == "new-access"
                 ),
             ),
+            # An int too large for a float must not raise past the save.
+            (
+                {
+                    "access_token": "new-access", "expires_in": 10**400,
+                    "refresh_token": "new-refresh",
+                },
+                lambda rotated: (
+                    oauth.is_oauth_token_expired(rotated["expiresAt"])
+                    and rotated["accessToken"] == "new-access"
+                ),
+            ),
             (
                 {
                     "access_token": "new-access", "expires_in": 3600,
@@ -1111,7 +1122,8 @@ class TestTryRefreshOAuthCredentials:
         ids=[
             "missing-access-token", "lifetime-without-access-token",
             "non-numeric-expires-in",
-            "infinite-expires-in", "nan-expires-in", "non-string-scope",
+            "infinite-expires-in", "nan-expires-in", "huge-int-expires-in",
+            "non-string-scope",
         ],
     )
     def test_malformed_200_body_still_keeps_the_new_refresh_token(
