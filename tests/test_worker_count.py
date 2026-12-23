@@ -18,6 +18,8 @@ import pytest
     ],
 )
 def test_auto_worker_count(request, monkeypatch, args, workers):
+    if not request.config.pluginmanager.hasplugin("xdist"):
+        pytest.skip("xdist is off")
     monkeypatch.setenv("PYTEST_XDIST_AUTO_NUM_WORKERS", "4")
     config = SimpleNamespace(args=args, option=SimpleNamespace(numprocesses="auto"))
     hook = request.config.hook.pytest_xdist_auto_num_workers
