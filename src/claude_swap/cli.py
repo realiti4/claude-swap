@@ -2179,7 +2179,7 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
         "--read-only",
         action="store_true",
         help=(
-            "Read the store as-is: no usage fetch, no login adopt "
+            "Refresh nothing, save nothing and ask nothing "
             "(use with 'list' or 'status')"
         ),
     )
@@ -2577,7 +2577,9 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
     payload: dict | None = None
     try:
         switcher = ClaudeAccountSwitcher(
-            debug=args.debug, interactive=_person_at_terminal(args)
+            debug=args.debug,
+            interactive=_person_at_terminal(args),
+            read_only=args.read_only,
         )
 
         # Check for root (unless in container) - POSIX only
@@ -2719,11 +2721,13 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
     # don't immediately recreate <backup_root>/cache/update_check.json inside
     # the directory we just deleted. Skipped after --upgrade as a safety guard
     # in case the dispatch is later refactored to fall through. Skipped when
-    # `updates.check` is false, so no request goes to PyPI at all.
+    # `updates.check` is false, so no request goes to PyPI at all, and with
+    # --read-only, since the lookup is saved in the store.
     if (
         not args.purge
         and not args.upgrade
         and not args.json
+        and not args.read_only
         and load_update_settings(paths.get_backup_root()).check
     ):
         from claude_swap.update_check import check_for_update

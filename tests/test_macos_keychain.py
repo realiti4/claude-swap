@@ -12,19 +12,22 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import sys
 import traceback
 from contextlib import ExitStack
 from unittest.mock import MagicMock, patch
 
 import pytest
 
-from claude_swap import macos_keychain
+from claude_swap import cli, macos_keychain, update_check
 from claude_swap.autoswitch import AutoSwitchEngine, TickOutcome
+from claude_swap.credentials import _active_oauth_keychain_services
 from claude_swap.exceptions import SwitchError
+from claude_swap.json_output import USAGE_KEYCHAIN_UNAVAILABLE
 from claude_swap.models import Platform
 from claude_swap.settings import AutoSwitchSettings
 from claude_swap.switcher import ClaudeAccountSwitcher
-from claude_swap.usage_store import UsageEntry
+from claude_swap.usage_store import FetchRecord, UsageEntry
 
 # Every test here drives the *real* wrapper bodies (mocking subprocess) or runs
 # against a temp keychain on CI, so opt the whole module out of the in-memory
@@ -529,7 +532,7 @@ def test_a_stamp_from_before_a_failure_never_becomes_the_memo_stamp(kc_file):
     with macos_keychain.memo_reads():
         old = macos_keychain._stamp()
         macos_keychain._invalidate()
-        assert macos_keychain._recall(("pw", *_KEY), old) is None
+        assert macos_keychain._recall(_KEY, old) is None
     assert macos_keychain._memo_stamp is None
 
 
@@ -669,3 +672,84 @@ def test_the_auto_ticks_switch_reads_live(mac_switcher, fake_security, temp_home
     ), patch.object(mac_switcher, "switch_to", side_effect=switch_to):
         assert engine.tick() is TickOutcome.SWITCHED
     assert execs_per_switch_read == [2]
+
+
+@pytest.mark.parametrize("collect", ["accounts_snapshot", "usage_entries_by_account"])
+def test_a_collect_reads_a_struck_slots_item_live(
+    mac_switcher, fake_security, temp_home, collect
+):
+    """A strike is lifted only on the item as it is now: one that stopped
+    answering after the memo was filled keeps the slot quarantined."""
+    _seed_roster(mac_switcher, temp_home, fake_security)
+    backup = ("claude-swap", "account-2-u2@example.com")
+    identity = {"2": ("u2@example.com", "")}
+    getattr(mac_switcher, collect)(fetch=set())  # warms the memo
+    mac_switcher._usage_store.record(
+        {"2": FetchRecord(error="invalid_grant", struck_fp="another-generation")},
+        identity,
+    )
+    fake_security.denied.add(backup)  # the keychain file is untouched
+    fake_security.reads.clear()
+    getattr(mac_switcher, collect)(fetch=set())
+    assert backup in fake_security.reads
+    assert mac_switcher._usage_store.entries(identity)["2"].token_dead()
+
+
+def test_the_snapshot_reads_the_live_item_live_when_slot_detection_read_none(
+    mac_switcher, fake_security, temp_home, monkeypatch
+):
+    """With a separate secure store the label names the active slot without a
+    read, so the account list's own read of the live item is the only one."""
+    monkeypatch.setenv("CLAUDE_SECURESTORAGE_CONFIG_DIR", str(temp_home / "secure"))
+    _seed_roster(mac_switcher, temp_home, fake_security)
+    live = (_active_oauth_keychain_services()[0], "alice")
+    fake_security.items[live] = _creds("rt1")
+    mac_switcher.accounts_snapshot(fetch=set())  # warms the memo
+    fake_security.denied.add(live)
+    active = mac_switcher.accounts_snapshot(fetch=set()).accounts[0]
+    assert active.usage.sentinel == USAGE_KEYCHAIN_UNAVAILABLE
+
+
+def _tree(root):
+    """Every path under ``root``, files with their bytes and mtime. The log is
+    left out: any command may write it."""
+    return {
+        str(path.relative_to(root)): (
+            (path.read_bytes(), path.stat().st_mtime_ns) if path.is_file() else None
+        )
+        for path in root.rglob("*")
+        if not path.name.startswith("claude-swap.log")
+    }
+
+
+def test_read_only_commands_leave_the_store_as_it_is(
+    temp_home, fake_security, kc_file, monkeypatch
+):
+    """An ordinary run owes this store a write at every turn: the keyring
+    migration's state file, the organization fields, a strike no stored login
+    matches, a usage fetch and the update check's cache."""
+    monkeypatch.setenv("USER", "alice")
+    monkeypatch.setattr(Platform, "detect", classmethod(lambda cls: Platform.MACOS))
+    seed = ClaudeAccountSwitcher()
+    seed._setup_directories()
+    _seed_roster(seed, temp_home, fake_security)
+    data = seed._get_sequence_data()
+    for account in data["accounts"].values():
+        del account["organizationUuid"], account["organizationName"]
+    seed._write_json(seed.sequence_file, data)
+    seed._usage_store.record(
+        {"2": FetchRecord(error="invalid_grant", struck_fp="another-generation")},
+        {"2": ("u2@example.com", "")},
+    )
+    monkeypatch.setattr(
+        update_check, "CACHE_PATH", seed.backup_dir / "cache" / "update_check.json"
+    )
+    before = _tree(seed.backup_dir)
+    looked_up = update_check._Lookup("999.0.0", cache=True)
+    with patch.object(update_check, "_latest_version", return_value=looked_up), \
+         patch("claude_swap.oauth.try_fetch_usage_for_account") as fetch:
+        for argv in (["list"], ["list", "--json"], ["status"], ["status", "--json"]):
+            with patch.object(sys, "argv", ["cswap", *argv, "--read-only"]):
+                cli.main()
+    fetch.assert_not_called()
+    assert _tree(seed.backup_dir) == before

@@ -138,11 +138,11 @@ def keychain_account_name() -> str:
 # exists for an answer read after the last failure.
 #
 # No stat-able keychain file, no memo.
-# ponytail: the data-protection keychain (~/Library/Keychains/<uuid>/) is not
+# The data-protection keychain (~/Library/Keychains/<uuid>/) is not
 # stamped: ``security`` reaches it only for items stored with that flag, which this
 # tool never does. Stamp it too if that changes.
 _KEYCHAIN_DIR = "~/Library/Keychains"
-_memo: dict[tuple[str, str, str], object] = {}
+_memo: dict[tuple[str, str], object] = {}
 _memo_stamp: tuple | None = None  # what every entry in _memo was read under
 _epoch = 0  # bumped by every failed exec, so a straggler's answer cannot land
 _lock = threading.Lock()
@@ -198,7 +198,7 @@ def _remember(key, stamp, value) -> None:
 
 def _forget(service: str, account: str) -> None:
     with _lock:
-        _memo.pop(("pw", service, account), None)
+        _memo.pop((service, account), None)
 
 
 def _invalidate() -> None:
@@ -262,7 +262,7 @@ def get_password(
     (see :func:`claude_swap.migrations.migrate_macos_keyring_to_security`).
     """
     stamp = _read_stamp()  # before the exec, see the memo note above
-    key = ("pw", service, account)
+    key = (service, account)
     if stamp and (hit := _recall(key, stamp)):
         return hit[0]
     limit = _TIMEOUT if timeout is None else timeout
