@@ -989,6 +989,18 @@ def pytest_collection_modifyitems(items):
             item.add_marker(pytest.mark.xdist_group("real-keychain"))
 
 
+@pytest.hookimpl(wrapper=True, optionalhook=True)
+def pytest_xdist_auto_num_workers(config):
+    """A run that names only files or tests gets at most one worker per name,
+    and none for a single name: each worker starts Python and collects again,
+    which costs more than a few tests take."""
+    workers = yield
+    if not all(arg.split("::")[0].endswith(".py") for arg in config.args):
+        return workers
+    names = len(config.args)
+    return min(workers, names if names > 1 else 0)
+
+
 def pytest_configure():
     # A disposable xdist worker skips the exit-time collection of the heap the
     # session built. atexit runs after pytest's whole cleanup stack, the final
