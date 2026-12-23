@@ -7025,8 +7025,10 @@ class ClaudeAccountSwitcher:
                 else:
                     self._delete_account_files(old_num, old_email)
             except Exception as e:
+                # A refusal lists live sessions, titles included, on later lines.
+                why = str(e).partition("\n")[0]
                 self._logger.error(
-                    f"Stale backup left under old key {old_num} ({old_email}): {e}"
+                    f"Stale backup left under old key {old_num} ({old_email}): {why}"
                 )
         # After the roster write: it rewrites the live file, which a restore
         # of the slot does not put back. And after the cleanup: a copy it

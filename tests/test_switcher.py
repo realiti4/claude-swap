@@ -9852,11 +9852,13 @@ def _state(switcher) -> tuple:
     )
 
 
-def _start_session(profile: Path) -> None:
+def _start_session(profile: Path, **record) -> None:
     """Record this process as a claude running on the session profile."""
     records = profile / "sessions"
     records.mkdir(parents=True, exist_ok=True)
-    (records / f"{os.getpid()}.json").write_text(json.dumps({"pid": os.getpid()}))
+    (records / f"{os.getpid()}.json").write_text(
+        json.dumps({"pid": os.getpid(), **record})
+    )
 
 
 class TestAddSlotDeletesNothingEarly:
@@ -9871,6 +9873,27 @@ class TestAddSlotDeletesNothingEarly:
             switcher.add_account(slot=2, assume_yes=True)
 
         assert _state(switcher) == before
+
+    def test_a_session_that_starts_before_the_cleanup_keeps_its_title_off_the_log(
+        self, temp_home, caplog
+    ):
+        switcher = _move_onto(temp_home, "same-email")
+        profile = switcher._session_dir("2", "a@x.com")
+        write_json = switcher._write_json
+
+        def write_then_start(path, data):
+            write_json(path, data)
+            _start_session(profile, name="a private title")
+
+        with patch.object(switcher, "_write_json", write_then_start):
+            switcher.add_account(slot=2, assume_yes=True)
+
+        (line,) = [
+            r.getMessage() for r in caplog.records
+            if r.getMessage().startswith("Stale backup left")
+        ]
+        assert "live session-mode Claude instance" in line
+        assert "a private title" not in line
 
     @pytest.mark.parametrize("failing", ["_write_account_config", "_write_json"])
     @pytest.mark.parametrize("occupant", list(_OCCUPANTS))
