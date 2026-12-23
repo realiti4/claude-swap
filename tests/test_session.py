@@ -107,6 +107,12 @@ def _host_can_symlink(where: Path) -> bool:
     return True
 
 
+def _item_dir(profile: Path) -> Path | str:
+    r"""What a profile's Keychain item is named from. For a link that is the
+    target as ``os.readlink`` spells it, which on Windows adds ``\\?\``."""
+    return os.readlink(profile) if profile.is_symlink() else profile
+
+
 @pytest.fixture(autouse=True)
 def _windows_without_symlinks(monkeypatch):
     """A test that puts the platform on Windows gets the common Windows
@@ -628,7 +634,7 @@ class TestBootstrap:
 
     @staticmethod
     def _lock_the_profile_item(
-        monkeypatch, session_dir: Path, readable_reads: int = 0,
+        monkeypatch, session_dir: Path | str, readable_reads: int = 0,
         gone: bool = False,
     ):
         """The profile's Keychain item answers ``readable_reads`` reads, then
@@ -768,7 +774,7 @@ class TestBootstrap:
             session_dir.mkdir(parents=True)
         (session_dir / ".claude.json").write_text(CONFIG)
         (session_dir / ".credentials.json").write_text(CREDS)
-        self._lock_the_profile_item(monkeypatch, link_target or session_dir)
+        self._lock_the_profile_item(monkeypatch, _item_dir(session_dir))
         monkeypatch.setattr(
             ClaudeAccountSwitcher, "consume_backup_grant",
             lambda *a: oauth.RefreshOutcome(None, "consume-busy"),
@@ -1586,7 +1592,7 @@ class TestRelocationReadsTheProfile:
         (session_dir / ".claude.json").write_text(CONFIG)
         (session_dir / ".credentials.json").write_text(CREDS)
         macos_keychain.set_password(
-            keychain_service_name(link_target or session_dir),
+            keychain_service_name(_item_dir(session_dir)),
             session_mod._keychain_account_name(), login,
         )
         return session_dir
@@ -1614,9 +1620,8 @@ class TestRelocationReadsTheProfile:
             seeded_switcher, ACCOUNT_NUM, ACCOUNT_EMAIL, ROTATED_CREDS, target
         )
         before = self._slots(seeded_switcher)
-        read = TestBootstrap._lock_the_profile_item(
-            monkeypatch, target or session_dir
-        )
+        item_dir = _item_dir(session_dir)
+        read = TestBootstrap._lock_the_profile_item(monkeypatch, item_dir)
 
         with pytest.raises(SessionError, match="nothing was moved"):
             getattr(seeded_switcher, command)(
@@ -1625,7 +1630,7 @@ class TestRelocationReadsTheProfile:
 
         assert self._slots(seeded_switcher) == before
         assert read(
-            keychain_service_name(target or session_dir),
+            keychain_service_name(item_dir),
             session_mod._keychain_account_name(),
         ) == ROTATED_CREDS
         assert (session_dir / ".credentials.json").read_text() == CREDS
