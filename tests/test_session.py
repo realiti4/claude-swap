@@ -725,6 +725,85 @@ class TestBootstrap:
         )
         assert not session_mod.is_session_stale(session_dir)
 
+    def _profile_with_a_locked_item(self, switcher, monkeypatch) -> Path:
+        """A seeded profile whose Keychain item refuses reads and deletes,
+        with the refresh ahead of the launch deferring."""
+        session_dir = session_dir_for(
+            switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
+        )
+        session_dir.mkdir(parents=True)
+        (session_dir / ".claude.json").write_text(CONFIG)
+        (session_dir / ".credentials.json").write_text(CREDS)
+        self._lock_the_profile_item(monkeypatch, session_dir)
+        monkeypatch.setattr(
+            ClaudeAccountSwitcher, "consume_backup_grant",
+            lambda *a: oauth.RefreshOutcome(None, "consume-busy"),
+        )
+        return session_dir
+
+    @pytest.mark.parametrize("retired_by", ["new-login", "own-refresh"])
+    def test_a_retired_profile_whose_item_stays_is_seeded_once(
+        self, manager, seeded_switcher, auth_status_tracks_seed, monkeypatch,
+        request, retired_by,
+    ):
+        session_dir = self._profile_with_a_locked_item(
+            seeded_switcher, monkeypatch
+        )
+        seed = session_dir / ".credentials.json"
+        if retired_by == "new-login":
+            seeded_switcher._write_account_credentials(
+                ACCOUNT_NUM, ACCOUNT_EMAIL, ROTATED_CREDS
+            )
+        else:
+            seed.unlink()
+            request.getfixturevalue("refresh_rotates")
+
+        manager.setup_session("2", share=False)
+
+        assert seed.read_text() == ROTATED_CREDS
+        in_session = ROTATED_CREDS.replace("rotated", "in-session")
+        seed.write_text(in_session)
+
+        manager.setup_session("2", share=False)
+
+        assert seed.read_text() == in_session
+
+    def test_a_stale_launch_that_stopped_is_not_refused_when_run_again(
+        self, manager, seeded_switcher, auth_status_tracks_seed, monkeypatch
+    ):
+        session_dir = self._profile_with_a_locked_item(
+            seeded_switcher, monkeypatch
+        )
+        _mark_stale(session_dir)
+        seeded_switcher._write_account_config(ACCOUNT_NUM, ACCOUNT_EMAIL, "{}")
+        with pytest.raises(SessionError, match="no stored config"):
+            manager.setup_session("2", share=False)
+        seeded_switcher._write_account_config(
+            ACCOUNT_NUM, ACCOUNT_EMAIL, CONFIG
+        )
+
+        manager.setup_session("2", share=False)
+
+        assert (session_dir / ".credentials.json").read_text() == CREDS
+        assert not session_mod.is_session_stale(session_dir)
+
+    def test_a_stale_profile_that_still_passes_as_valid_is_seeded(
+        self, manager, seeded_switcher, monkeypatch
+    ):
+        """The probe can pass a profile whose seed is gone: its item stayed."""
+        session_dir = self._profile_with_a_locked_item(
+            seeded_switcher, monkeypatch
+        )
+        _mark_stale(session_dir)
+        monkeypatch.setattr(
+            SessionManager, "_session_validity", lambda *a: "valid"
+        )
+
+        manager.setup_session("2", share=False)
+
+        assert (session_dir / ".credentials.json").read_text() == CREDS
+        assert not session_mod.is_session_stale(session_dir)
+
     def test_a_token_slot_holding_a_newer_login_is_told_to_add_a_token(
         self, manager, seeded_switcher, monkeypatch
     ):
@@ -866,6 +945,21 @@ class TestBootstrap:
             macos_keychain, "get_password",
             MagicMock(side_effect=macos_keychain.KeychainError("locked")),
         )
+
+        with pytest.raises(SessionError, match="do not re-add"):
+            manager.setup_session("2", share=False)
+
+        assert (session_dir / ".credentials.json").read_text() == ROTATED_CREDS
+
+    def test_an_unreadable_profile_item_and_identity_are_not_answered_with_a_sign_in(
+        self, manager, seeded_switcher, monkeypatch
+    ):
+        """The backup reads; the profile's own login was never read."""
+        session_dir = self._profile_with_unreadable_identity(
+            seeded_switcher, ROTATED_CREDS
+        )
+        self._reuse_needs_an_identity(monkeypatch)
+        self._lock_the_profile_item(monkeypatch, session_dir)
 
         with pytest.raises(SessionError, match="do not re-add"):
             manager.setup_session("2", share=False)
@@ -3518,9 +3612,11 @@ class TestGuards:
         service = keychain_service_name(session_dir)
         account = session_mod._keychain_account_name()
         block_real_keychain.set_password(service, account, "creds")
+        _mark_stale(session_dir)
 
         seeded_switcher._invalidate_session_credentials(ACCOUNT_NUM, ACCOUNT_EMAIL)
 
+        assert not session_mod.is_session_stale(session_dir)
         assert not (session_dir / ".credentials.json").exists()
         assert (session_dir / ".claude.json").exists()
         assert block_real_keychain.get_password(service, account) is None

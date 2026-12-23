@@ -4064,18 +4064,29 @@ class ClaudeAccountSwitcher:
         backup; the bootstrap merges .claude.json, so the profile's own
         projects/history survive. Used when backup credentials change under
         an existing profile (e.g. --import --force).
+
+        A Keychain item that cannot be deleted leaves the profile marked
+        stale: it still holds the dropped login, and the mark keeps the next
+        run from reading it as a newer one.
         """
         from claude_swap.session import (
             clear_session_stale,
             delete_macos_keychain_entry,
+            mark_session_stale,
         )
 
         session_dir = self._session_dir(account_num, email)
         if not session_dir.exists():
             return
-        delete_macos_keychain_entry(session_dir)
+        item_gone = delete_macos_keychain_entry(session_dir)
         (session_dir / ".credentials.json").unlink(missing_ok=True)
-        clear_session_stale(session_dir)
+        if item_gone:
+            clear_session_stale(session_dir)
+        elif not mark_session_stale(session_dir):
+            self._logger.error(
+                "Account %s's session profile kept its Keychain item and "
+                "could not be marked stale.", account_num,
+            )
         self._logger.info(
             f"Invalidated session credentials for account {account_num}"
         )
