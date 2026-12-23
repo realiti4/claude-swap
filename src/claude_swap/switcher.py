@@ -4238,12 +4238,12 @@ class ClaudeAccountSwitcher:
         Called by both the consume gate and ``_fetch_active_usage``: either
         one can POST a grant and fail to persist its successor. ``current``
         is the caller's read of the slot backup, or the live login. The proof
-        is this function's own match, verdict-free in both its forms: the
-        in-memory CAS (``pending[0] == cur_fp``) or the on-disk row's
-        ``consumedFp`` == ``cur_fp``. (The live-keyed arm does consult
-        ``_probe_verdicts``, but only to refuse a lineage a verdict already
-        condemned as another account's, and to license a row that records no
-        account.) A stash entry records ``consumedFp``, the generation its
+        is this function's own match: the in-memory CAS (``pending[0] ==
+        cur_fp``) or the on-disk row's ``consumedFp`` == ``cur_fp``. It needs
+        no verdict, except that a row or entry naming no account is used for
+        the live login only with a True one. (The live-keyed caller also
+        refuses a lineage a verdict condemned as another account's.) A stash
+        entry records ``consumedFp``, the generation its
         credential superseded. When ``current`` fingerprints to exactly that
         generation, the stored rt is already consumed and the stash holds its
         live successor: write it back (the pending persist,
@@ -8531,7 +8531,8 @@ class ClaudeAccountSwitcher:
                             # independent attribution `_probe_verdicts` would
                             # have supplied. Falling through to defer there
                             # would leave Claude Code to POST the
-                            # already-spent live grant on its next use.
+                            # already-spent live grant on its next use. A row
+                            # that names no account needs a True verdict.
                             adopted_live, failed = self._adopt_live_successor(
                                 account_num, email, live, bool(live_verdict)
                             )
