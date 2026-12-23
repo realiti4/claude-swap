@@ -21,6 +21,7 @@ from claude_swap import oauth
 from claude_swap.json_output import USAGE_FOREIGN_CREDENTIAL, USAGE_TOKEN_EXPIRED
 from claude_swap.exceptions import (
     AccountNotFoundError,
+    ClaudeSwitchError,
     ConfigError,
     CredentialReadError,
     CredentialWriteError,
@@ -17822,3 +17823,160 @@ class TestSessionProfileQuarantineRecovery:
         assert s._usage_store.entries(self._ident())["2"].token_dead()
         net.usage.assert_not_called()
         net.refresh.assert_not_called()
+
+
+class TestStoredConfigNamesItsOwnSlot:
+    """A slot's stored config names the slot's own account.
+
+    The live ``~/.claude.json`` is stored as a slot's config, and a program
+    other than cswap can rewrite its ``oauthAccount`` to another account.
+    Nothing rewrites a stored config afterwards.
+    """
+
+    OWN = {
+        "emailAddress": "one@example.com",
+        "accountUuid": "uuid-1",
+        "organizationUuid": "org-1",
+        "organizationName": "Org One",
+        "organizationRole": "admin",
+        "displayName": "Person One",
+    }
+    OTHER = {
+        "emailAddress": "two@example.com",
+        "accountUuid": "uuid-2",
+        "organizationUuid": "org-2",
+    }
+    # What the roster row alone says about slot 1.
+    OWN_FROM_ROSTER = {
+        "emailAddress": "one@example.com",
+        "accountUuid": "uuid-1",
+        "organizationUuid": "org-1",
+        "organizationName": "Org One",
+    }
+
+    def _switcher(self, temp_home: Path, live_identity: dict):
+        """Slot 1's login is live; ``~/.claude.json`` names ``live_identity``."""
+        switcher = ClaudeAccountSwitcher()
+        switcher.platform = Platform.LINUX
+        switcher._setup_directories()
+        accounts = {}
+        for num, identity in (("1", self.OWN), ("2", self.OTHER)):
+            email = identity["emailAddress"]
+            accounts[num] = {
+                "email": email,
+                "uuid": identity["accountUuid"],
+                "organizationUuid": identity["organizationUuid"],
+                "organizationName": identity.get("organizationName", ""),
+                "added": "2024-01-01T00:00:00Z",
+            }
+            creds = json.dumps({"claudeAiOauth": {
+                "accessToken": f"sk-{num}", "refreshToken": f"rt-{num}",
+            }})
+            switcher._write_account_credentials(num, email, creds)
+            switcher._write_account_config(
+                num, email, json.dumps({"oauthAccount": identity})
+            )
+            if num == "1":
+                get_credentials_path().write_text(creds)
+        switcher._write_json(switcher.sequence_file, {
+            "activeAccountNumber": 1,
+            "lastUpdated": "",
+            "sequence": [1, 2],
+            "accounts": accounts,
+        })
+        switcher._get_claude_config_path().write_text(json.dumps(
+            {"oauthAccount": live_identity, "projects": {"kept": 1}}
+        ))
+        return switcher
+
+    @staticmethod
+    def _switch(switcher):
+        with patch.object(switcher, "list_accounts"), patch(
+            "claude_swap.oauth.fetch_oauth_profile", return_value=None
+        ):
+            switcher.switch_to("2")
+
+    def _stored_for_slot_1(self, switcher, live_identity: dict) -> dict:
+        config = json.dumps({"oauthAccount": live_identity})
+        return json.loads(switcher._config_naming_slot(
+            config, "1", "one@example.com"
+        ))["oauthAccount"]
+
+    def test_switch_stores_the_outgoing_config_under_its_own_account(
+        self, temp_home: Path
+    ):
+        switcher = self._switcher(temp_home, self.OTHER)
+
+        self._switch(switcher)
+
+        stored = json.loads(
+            switcher._read_account_config("1", "one@example.com")
+        )
+        assert stored["oauthAccount"] == self.OWN
+        assert stored["projects"] == {"kept": 1}
+        assert switcher._get_sequence_data()["activeAccountNumber"] == 2
+
+    def test_failed_switch_restores_the_live_config_as_it_was(
+        self, temp_home: Path
+    ):
+        """Only the stored copy is corrected: a rollback puts back the bytes
+        that were live."""
+        switcher = self._switcher(temp_home, self.OTHER)
+        config_path = switcher._get_claude_config_path()
+        before = config_path.read_text()
+        write_json = switcher._write_json
+
+        def fail_the_roster_commit(path, data):
+            if data.get("activeAccountNumber") == 2:
+                raise OSError("disk full")
+            write_json(path, data)
+
+        with patch.object(
+            switcher, "_write_json", side_effect=fail_the_roster_commit
+        ), pytest.raises(ClaudeSwitchError):
+            self._switch(switcher)
+
+        assert config_path.read_text() == before
+
+    def test_identity_already_the_slots_is_left_whole(self, temp_home: Path):
+        switcher = self._switcher(temp_home, self.OWN)
+        switcher._write_account_config(
+            "1", "one@example.com",
+            json.dumps({"oauthAccount": self.OWN_FROM_ROSTER}),
+        )
+
+        assert self._stored_for_slot_1(switcher, self.OWN) == self.OWN
+
+    def test_same_address_in_another_organization_is_not_the_slots(
+        self, temp_home: Path
+    ):
+        switcher = self._switcher(temp_home, self.OWN)
+        elsewhere = dict(
+            self.OWN, organizationUuid="org-9", accountUuid="uuid-9"
+        )
+
+        assert self._stored_for_slot_1(switcher, elsewhere) == self.OWN
+
+    @pytest.mark.parametrize(
+        "backup",
+        ["{torn", "null", "[]", json.dumps({"oauthAccount": OTHER})],
+    )
+    def test_unusable_stored_config_falls_back_to_the_roster(
+        self, temp_home: Path, backup: str
+    ):
+        switcher = self._switcher(temp_home, self.OTHER)
+        switcher._write_account_config("1", "one@example.com", backup)
+
+        assert (
+            self._stored_for_slot_1(switcher, self.OTHER)
+            == self.OWN_FROM_ROSTER
+        )
+
+    def test_live_config_that_does_not_parse_is_stored_as_it_is(
+        self, temp_home: Path
+    ):
+        switcher = self._switcher(temp_home, self.OWN)
+
+        assert switcher._config_naming_slot(
+            "{torn", "1", "one@example.com"
+        ) == "{torn"

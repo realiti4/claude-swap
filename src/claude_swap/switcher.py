@@ -1410,6 +1410,81 @@ class ClaudeAccountSwitcher:
             return False
         return True
 
+    def _config_naming_slot(
+        self, config: str, account_num: str, email: str
+    ) -> str:
+        """`config` with its `oauthAccount` set to the slot's own identity.
+
+        For storing a live config as a slot's backup: a program that rewrote
+        the live config can leave another account's identity in it, and
+        nothing rewrites a backup afterwards. Returns the input unchanged on
+        any doubt: a backup that is merely stale beats one this could not
+        parse.
+        """
+        try:
+            data = json.loads(config)
+            if not isinstance(data, dict) or "oauthAccount" not in data:
+                return config
+            # The roster says which slot is whose. The stored config may
+            # itself name another account, so it cannot answer that.
+            row = (self._get_sequence_data() or {}).get(
+                "accounts", {}).get(str(account_num)) or {}
+            slot_email = row.get("email")
+            here = data["oauthAccount"]
+            # An identity that is already the slot's is kept whole: the roster
+            # holds only part of one (no role or display name).
+            slot_org = row.get("organizationUuid", "") or ""
+            if isinstance(here, dict) and slot_email and \
+                    here.get("emailAddress") == slot_email and \
+                    (here.get("organizationUuid") or "") == slot_org:
+                return config
+            own = None
+            if slot_email:
+                # The stored backup is the only place a full identity for this
+                # slot exists; the roster is the fallback.
+                stored = self._read_account_config(account_num, email)
+                if stored:
+                    # Its own guard: an unreadable backup costs the full
+                    # identity, not the correction.
+                    try:
+                        _parsed = json.loads(stored)
+                    except (ValueError, TypeError):
+                        _parsed = None
+                    kept = (_parsed.get("oauthAccount")
+                            if isinstance(_parsed, dict) else None)
+                    # Address and organization together: one address can
+                    # hold a slot in two organizations.
+                    if isinstance(kept, dict) and \
+                            kept.get("emailAddress") == slot_email and \
+                            (kept.get("organizationUuid") or "") == slot_org:
+                        own = kept
+                if own is None:
+                    # Claude Code identifies an account by `accountUuid`, so
+                    # carry it when the roster has it.
+                    own = {"emailAddress": slot_email,
+                           "organizationUuid": slot_org}
+                    if row.get("uuid"):
+                        own["accountUuid"] = row["uuid"]
+                    if row.get("organizationName"):
+                        own["organizationName"] = row["organizationName"]
+            else:
+                stored = self._read_account_config(account_num, email)
+                if stored:
+                    try:
+                        _parsed = json.loads(stored)
+                    except (ValueError, TypeError):
+                        _parsed = None
+                    own = (_parsed.get("oauthAccount")
+                           if isinstance(_parsed, dict) else None)
+            if not isinstance(own, dict) or not own:
+                return config
+            if here == own:
+                return config
+            data["oauthAccount"] = own
+            return json.dumps(data)
+        except Exception:  # noqa: BLE001 - never block a switch
+            return config
+
     def _write_account_config(
         self, account_num: str, email: str, config: str
     ) -> None:
@@ -9947,6 +10022,15 @@ class ClaudeAccountSwitcher:
                 original_email=current_email,
                 config_path=config_path,
             )
+
+            # The backup writes below store this as the outgoing slot's
+            # config, and a program that rewrote the live config can have left
+            # another account's identity in it. After the transaction, so a
+            # rollback still restores the live bytes as they were.
+            if current_account and current_email:
+                original_config = self._config_naming_slot(
+                    original_config, current_account, current_email
+                )
 
             try:
                 # Step 1: Backup current account. ~/.claude.json names the
