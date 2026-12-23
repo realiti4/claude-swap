@@ -1787,14 +1787,13 @@ def fetch_policy_limits(access_token: str,
     (`Ms()` returns false for a gated capability when no document is present),
     so writing nothing is never the safe default.
     """
-    req = urllib.request.Request(_POLICY_LIMITS_URL, headers={
-        "Authorization": f"Bearer {access_token}",
+    req = bearer_request(_POLICY_LIMITS_URL, access_token, {
         "Content-Type": "application/json",
         "anthropic-version": "2023-06-01",
         "anthropic-client-platform": "cli",
     })
     try:
-        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+        with open_no_redirect(req, timeout=timeout_s) as resp:
             data = json.loads(resp.read().decode())
     except Exception as e:  # noqa: BLE001 — a switch must not fail on this
         _logger.debug("policy_limits fetch failed: %r", e)
