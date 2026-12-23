@@ -54,7 +54,6 @@ from claude_swap.json_output import (
 )
 from claude_swap.credentials import (  # noqa: F401  (constants re-exported for migrations/tests)
     CLAUDE_CODE_KEYCHAIN_SERVICE,
-    CLAUDE_CODE_MANAGED_KEYCHAIN_SERVICE,
     SECURITY_SERVICE,
     ActiveCredentials,
     CredentialStore,
@@ -4035,24 +4034,14 @@ class ClaudeAccountSwitcher:
 
         True on an exact match. False when ``credentials`` carry no refresh
         token, or the live store was read and holds another credential or
-        none. None when the live store could not be read for certain
-        (``_seen_live_login``). Never raises.
+        none. None when the live store could not be read for certain: a read
+        error, an unreadable Keychain, text that does not parse
+        (``_half_written``), or a Keychain failure that a fallback file
+        covered, whose bytes may be an older generation than the one Claude
+        Code holds. Never raises.
         """
         if not (oauth.extract_oauth_data(credentials) or {}).get("refreshToken"):
             return False
-        live = self._seen_live_login()
-        if live is None:
-            return None
-        return bool(live) and oauth.credential_fingerprint(
-            live
-        ) == oauth.credential_fingerprint(credentials)
-
-    def _seen_live_login(self) -> str | None:
-        """What the live store holds, "" for nothing. None when it could not
-        be read for certain: a read error, an unreadable Keychain, text that
-        does not parse (``_half_written``), or a Keychain failure that a
-        fallback file covered, whose bytes may be an older generation than
-        the one Claude Code holds. Never raises."""
         try:
             live = self._read_active_credentials()
         except Exception:
@@ -4060,7 +4049,11 @@ class ClaudeAccountSwitcher:
             return None
         if live.value is None or live.keychain_unavailable or live.degraded:
             return None
-        return None if _half_written(live.value) else live.value
+        if _half_written(live.value):
+            return None
+        return bool(live.value) and oauth.credential_fingerprint(
+            live.value
+        ) == oauth.credential_fingerprint(credentials)
 
     def _retire_stash_entry(self, entry_id: str, account_num: str) -> None:
         """Drop one stash entry as housekeeping. Never fatal.
@@ -13077,69 +13070,45 @@ class ClaudeAccountSwitcher:
                 str((from_ref or {}).get("number") or "unmanaged"),
                 None,
             )
-        config_before = self._store._read_global_config() or {}
-        # The clear removes a managed key too, wherever it is held.
-        key = self._store._read_managed_key()
-        # The stash drops its row when a slot already stores the same login.
-        stash_note = (
-            " The previous login is kept in the stash (`cswap unclaimed`) or "
-            "in the slot that already stores it. Neither holds a key beside "
-            "it." if live else ""
-        )
-        try:
-            # BOTH axes. `_read_active_credentials` answers for OAuth *and* a
-            # managed API key, so the stash above runs for either — but clearing
-            # only the OAuth one leaves a `primaryApiKey` live, and Claude Code
-            # keeps authenticating (and billing) as the account it belongs to,
-            # right after this announced "logged out".
-            residual_gone = self._store._clear_oauth_credential()
-            # BOTH axes report. The managed item shadows `primaryApiKey` the way
-            # the OAuth item shadows the file, and Claude Code reads it first.
-            residual_gone = self._store._clear_managed_key() and residual_gone
-            # RE-READ: both clears are best-effort, so neither says whether the
-            # live store is actually empty — and the `oauthAccount` pop below
-            # produces exactly the state the landed-empty fallback TRUSTS, so a
-            # failed clear leaves slot N serving the departed account's token.
-            #
-            # Three witnesses, none sufficient alone:
-            #   `!= ""`  — `None` is PRESENT-and-unreadable, and it is falsy.
-            #   `keychain_unavailable` — a failed delete does not flip the routing
-            #              cache, so the re-read falls through to the cleared FILE
-            #              over a Keychain that still holds the token.
-            #   `residual_gone` — under a pinned file mode nothing asks the
-            #              Keychain, so a survivor is invisible to any read; the
-            #              delete's own return is the only observation.
-            post = self._store._read_active_credentials()
-            if post.value != "" or post.keychain_unavailable or not residual_gone:
-                if self._is_another_login(self._seen_live_login(), live, key):
-                    raise SwitchError(
-                        "Another login appeared during the switch and was left "
-                        f"in place, so this slot was not switched to.{stash_note}"
-                    )
-                raise SwitchError(
-                    "The live credential could not be cleared, so landing on an "
-                    "empty slot would leave the previous account's login active "
-                    "under this slot's name. The credential is preserved in the "
-                    "stash; resolve what is holding it (a locked Keychain, a "
-                    "read-only home) and retry."
-                )
-            config_path = get_global_config_path()
-            if config_path.exists():
-                existing = self._read_json(config_path)
-                if isinstance(existing, dict) and existing.pop("oauthAccount", None):
-                    self._write_json(config_path, existing)
-            data["activeAccountNumber"] = int(target_account)
-            data["lastUpdated"] = get_timestamp()
-            self._write_json(self.sequence_file, data)
-        except BaseException as e:
-            # Past the clear, a failure leaves every running Claude signed out.
-            lost = self._write_login_back(live, key, config_before)
-            if lost:
-                raise SwitchError(
-                    f"Landing on Account-{target_account} failed ({e}). Of the "
-                    f"previous account, the {'; the '.join(lost)}.{stash_note}"
-                ) from e
-            raise
+        # BOTH axes. `_read_active_credentials` answers for OAuth *and* a
+        # managed API key, so the stash above runs for either — but clearing
+        # only the OAuth one leaves a `primaryApiKey` live, and Claude Code
+        # keeps authenticating (and billing) as the account it belongs to,
+        # right after this announced "logged out".
+        residual_gone = self._store._clear_oauth_credential()
+        # BOTH axes report. The managed item shadows `primaryApiKey` the way
+        # the OAuth item shadows the file, and Claude Code reads it first.
+        residual_gone = self._store._clear_managed_key() and residual_gone
+        # RE-READ: both clears are best-effort, so neither says whether the
+        # live store is actually empty — and the `oauthAccount` pop below
+        # produces exactly the state the landed-empty fallback TRUSTS, so a
+        # failed clear leaves slot N serving the departed account's token.
+        #
+        # Three witnesses, none sufficient alone:
+        #   `!= ""`  — `None` is PRESENT-and-unreadable, and it is falsy.
+        #   `keychain_unavailable` — a failed delete does not flip the routing
+        #              cache, so the re-read falls through to the cleared FILE
+        #              over a Keychain that still holds the token.
+        #   `residual_gone` — under a pinned file mode nothing asks the
+        #              Keychain, so a survivor is invisible to any read; the
+        #              delete's own return is the only observation.
+        post = self._store._read_active_credentials()
+        if post.value != "" or post.keychain_unavailable or not residual_gone:
+            raise SwitchError(
+                "The live credential could not be cleared, so landing on an "
+                "empty slot would leave the previous account's login active "
+                "under this slot's name. The credential is preserved in the "
+                "stash; resolve what is holding it (a locked Keychain, a "
+                "read-only home) and retry."
+            )
+        config_path = get_global_config_path()
+        if config_path.exists():
+            existing = self._read_json(config_path)
+            if isinstance(existing, dict) and existing.pop("oauthAccount", None):
+                self._write_json(config_path, existing)
+        data["activeAccountNumber"] = int(target_account)
+        data["lastUpdated"] = get_timestamp()
+        self._write_json(self.sequence_file, data)
         self._logger.info(
             f"Switched to empty account {target_account} ({target_email}) — "
             f"logged out, awaiting login"
@@ -13171,83 +13140,6 @@ class ClaudeAccountSwitcher:
             # human. The TUI and the menu bar are JSON callers.
             "warnings": [*(warnings_out or []), note],
         }
-
-    @staticmethod
-    def _is_another_login(current: str | None, live: str, key: str) -> bool:
-        """Whether ``current``, the live store after a landing's clear, holds
-        a login other than ``live`` and the managed ``key``. An older copy of
-        ``live``'s own sign-in is not another one."""
-        if not current or looks_like_api_key(current):
-            return bool(current) and current != key
-        found = oauth.extract_oauth_data(current) or {}
-        old = oauth.extract_oauth_data(live) or {}
-        name = "refreshToken" if found.get("refreshToken") else "accessToken"
-        if not found.get(name) or found[name] == old.get(name):
-            return False
-        at, old_at = _refresh_expiry(current), _refresh_expiry(live)
-        ends, old_ends = found.get("expiresAt"), old.get("expiresAt")
-        return not (
-            None not in (at, old_at)
-            and not newer_login(at, old_at) and not newer_login(old_at, at)
-            and all(isinstance(t, (int, float)) for t in (ends, old_ends))
-            and ends < old_ends
-        )
-
-    def _write_login_back(self, live: str, key: str, before: dict) -> list[str]:
-        """Put back what a landing that failed took away, each part by itself:
-        the managed ``key``, the login ``live``, ``before``'s ``oauthAccount``.
-        Claude Code saves a sign-in under a lock this path does not take, so
-        what it saved since the clear stays. Returns what failed."""
-
-        def put(field: str) -> None:
-            """``before``'s ``field``, where the config as it is now has none."""
-            now_config = self._store._read_global_config() or {}
-            if before.get(field) and not now_config.get(field):
-                self._store._update_global_config(
-                    lambda c: c.update({field: before[field]}))
-
-        lost = []
-        # Both read before anything is written.
-        current = self._seen_live_login()
-        now = self._store._read_managed_key()
-        # Whether the old login is the live one when this returns.
-        old_live = current is not None and now in ("", key) and not (
-            self._is_another_login(current, live, key))
-        # A key that is itself the login stays out of another login's way.
-        if key and now in ("", key) and (key != live or old_live):
-            step = "written back"
-            try:
-                put("primaryApiKey")
-                if not now and key != before.get("primaryApiKey"):
-                    item = (CLAUDE_CODE_MANAGED_KEYCHAIN_SERVICE,
-                            macos_keychain.keychain_account_name())
-                    step = "read"
-                    if not macos_keychain.get_password(*item):  # raises if locked
-                        step = "written back"
-                        macos_keychain.set_password(*item, key)
-            except Exception:  # its text can repeat the command, key and all
-                lost.append(f"API key could not be {step}")
-                old_live = old_live and key != live
-        if live and current is None:
-            lost.append("login could not be read")
-        elif (old_live and live and not looks_like_api_key(live)
-              and oauth.credential_fingerprint(current)
-              != oauth.credential_fingerprint(live)):
-            # No login there, or an older copy. `_write_credentials` also
-            # clears a managed key, so it is not used beside one.
-            write = (self._store._write_oauth_credentials if key
-                     else self._write_credentials)
-            try:
-                write(self._prepare_credentials_for_activation(live, current))
-            except Exception as e:
-                lost.append(f"login could not be written back ({e})")
-                old_live = False
-        if old_live:
-            try:  # That field alone: what was written since the clear stays.
-                put("oauthAccount")
-            except Exception as e:
-                lost.append(f"oauthAccount could not be written back ({e})")
-        return lost
 
     def _target_config(self, data: dict, account_num: str, email: str) -> str:
         """The switch target's config backup, rebuilt from the roster if absent.
