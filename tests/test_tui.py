@@ -6221,11 +6221,15 @@ def test_dynamic_panel_lists_no_escape_for_an_active_the_tick_holds_in_a_blackou
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("quick_pilot")
+@pytest.mark.parametrize(
+    ("left_on_2", "known_reset"), [(7.0, False), (4.0, True)], ids=["no-primary", "sooner-2"]
+)
 async def test_next_best_keeps_a_hand_chosen_active_with_the_model_window_full(
-    tmp_path, fake_engine
+    tmp_path, fake_engine, left_on_2, known_reset
 ):
-    """Fable is full or nearly so everywhere (2 has 7 points) and the user is on
-    3, full: the screen lists the rotation's order, not the walled escape's."""
+    """Fable is full or nearly so everywhere and the user is on 3, full: the
+    screen lists the rotation's order, not the walled escape's, nor a switch to 2
+    for its sooner reset."""
     import json
     from types import SimpleNamespace
 
@@ -6234,8 +6238,11 @@ async def test_next_best_keeps_a_hand_chosen_active_with_the_model_window_full(
     from tests.test_autoswitch import _xw_fable
 
     h = SimpleNamespace(clock=SimpleNamespace(now=time.time()))
-    fleet = _blackout_fleet(h, **{"2": _xw_fable(h, 10.0, 60.0, 40 * 3600, fable=93.0)})
-    del fleet["2"]["seven_day"]["resets_at"]  # no reset, so no primary
+    fleet = _blackout_fleet(
+        h, **{"2": _xw_fable(h, 10.0, 60.0, 40 * 3600, fable=100.0 - left_on_2)}
+    )
+    if not known_reset:
+        del fleet["2"]["seven_day"]["resets_at"]  # no reset, so no primary
     (tmp_path / "settings.json").write_text(json.dumps({
         "schemaVersion": 1, "autoswitch": {"model": "Fable", "strategy": "dynamic"},
     }))
@@ -6254,26 +6261,27 @@ async def test_next_best_keeps_a_hand_chosen_active_with_the_model_window_full(
     assert header == "Next best (7d reset within 24h, then most room)", header
 
 
-def _hand_held_fleet(temp_home):
+def _hand_held_fleet(temp_home, model=None):
     """A dynamic fleet whose user switched to 3; 2 resets in 3 h with 39 points."""
-    from tests.test_autoswitch import _xw, _xw_harness
+    from tests.test_autoswitch import TestAHandSwitchStands, _xw, _xw_harness
 
-    h = _xw_harness(temp_home)
+    h = _xw_harness(temp_home, model=model)
     h.clock.now = time.time()
     h.switcher.switch_to("3", json_output=True, manual_source="tui")
-    return h, {
+    return h, TestAHandSwitchStands._full({
         "1": _xw(h, 10.0, 32.0, 6 * 86400),
         "2": _xw(h, 10.0, 60.0, 3 * 3600),
         "3": _xw(h, 10.0, 10.0, 5 * 86400),
         "4": _xw(h, 100.0, 100.0, 6.9 * 86400),
-    }
+    }, model)
 
 
-@pytest.mark.parametrize(("burn", "moves"), [(30.0, False), (20.0, True)])
-def test_dynamic_panel_agrees_with_the_tick_on_a_hand_switch(temp_home, burn, moves):
+@pytest.mark.parametrize(("burn", "moves"), [(30.0, False), (20.0, True), (0.0, False)])
+@pytest.mark.parametrize("model", [None, "Fable"], ids=["open", "fable-full"])
+def test_dynamic_panel_agrees_with_the_tick_on_a_hand_switch(temp_home, model, burn, moves):
     from tests.test_autoswitch import _xw_burn
 
-    h, fleet = _hand_held_fleet(temp_home)
+    h, fleet = _hand_held_fleet(temp_home, model)
     _xw_burn(h, burn)
     snap = AccountsSnapshot(
         accounts=[

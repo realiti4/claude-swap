@@ -20066,6 +20066,16 @@ class TestAHandSwitchStands:
         assert "you switched here by hand" in _xw_hold(h).detail
         return _xw_hold(h).detail
 
+    @staticmethod
+    def _full(usage, model) -> dict:
+        """``model``'s window: full everywhere but 2, which has 4 points left."""
+        if not model:
+            return usage
+        return {
+            n: {**v, "scoped": [{"name": model, "pct": 96.0 if n == "2" else 100.0}]}
+            for n, v in usage.items()
+        }
+
     def test_a_sooner_reset_does_not_undo_it_after_a_restart_or_hours(self, temp_home):
         h = _xw_harness(temp_home)
         self._hand(h)
@@ -20107,16 +20117,18 @@ class TestAHandSwitchStands:
         self._held(h, usage)
 
     @pytest.mark.parametrize("three_reset", [True, False], ids=["reset", "no-reset"])
-    @pytest.mark.parametrize(("burn", "moves"), [(30.0, False), (20.0, True)])
+    @pytest.mark.parametrize(("burn", "moves"), [(30.0, False), (20.0, True), (0.0, False)])
+    @pytest.mark.parametrize("model", [None, "Fable"], ids=["open", "fable-full"])
     def test_only_the_sooner_accounts_room_moves_it(
-        self, temp_home, burn, moves, three_reset
+        self, temp_home, model, burn, moves, three_reset
     ):
         """2's 39 points in 3 h lapse at 20 points an hour (half of it spends 30) and
-        not at 30; 3's own 89 points count for nothing."""
-        h = _xw_harness(temp_home)
+        not at 30; 3's own 89 points count for nothing, and no burn measured moves
+        nobody. A model window full on 3 changes none of it."""
+        h = _xw_harness(temp_home, model=model)
         self._hand(h)
         _xw_burn(h, burn)
-        usage = self._fleet(h)
+        usage = self._full(self._fleet(h), model)
         if not three_reset:
             del usage["3"]["seven_day"]["resets_at"]
         if not moves:
@@ -20125,14 +20137,30 @@ class TestAHandSwitchStands:
         assert _xw_tick(h, usage) is TickOutcome.SWITCHED
         assert (h.active_number(), _xw_switch(h).trigger) == (2, "expiring-window")
 
-    @pytest.mark.parametrize("seven", [{"pct": 10.0}, None], ids=["reading", "none"])
-    def test_its_wall_moves_it(self, temp_home, seven):
-        h = _xw_harness(temp_home)
+    @pytest.mark.parametrize("burn", [0.0, 20.0])
+    def test_a_later_reset_never_moves_it_with_the_model_window_full(
+        self, temp_home, burn
+    ):
+        h = _xw_harness(temp_home, model="Fable")
         self._hand(h)
-        walled = {"five_hour": {"pct": 99.0}}
+        _xw_burn(h, burn)
+        later = self._fleet(h, **{"2": _xw(h, 10.0, 60.0, 5.5 * _D)})
+        self._held(h, self._full(later, "Fable"))
+
+    @pytest.mark.parametrize("model", [None, "Fable"], ids=["open", "fable-full"])
+    @pytest.mark.parametrize(
+        ("five", "seven"),
+        [(99.0, 10.0), (99.0, None), (10.0, 99.0)],
+        ids=["5h", "5h-no-7d", "7d"],
+    )
+    def test_its_wall_moves_it(self, temp_home, five, seven, model):
+        h = _xw_harness(temp_home, model=model)
+        self._hand(h)
+        walled = {"five_hour": {"pct": five}}
         if seven:
-            walled["seven_day"] = {**seven, "resets_at": _iso_at(h.clock.now + 5 * _D)}
-        assert _xw_tick(h, self._fleet(h, **{"3": walled})) is TickOutcome.SWITCHED
+            walled["seven_day"] = {"pct": seven, "resets_at": _iso_at(h.clock.now + 5 * _D)}
+        usage = self._full(self._fleet(h, **{"3": walled}), model)
+        assert _xw_tick(h, usage) is TickOutcome.SWITCHED
         assert (h.active_number(), _xw_switch(h).trigger) == (2, "proactive")
 
     @pytest.mark.parametrize("later", ["engine", "pin"])

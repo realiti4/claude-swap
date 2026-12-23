@@ -890,7 +890,15 @@ def dynamic_expiring_walk(
     by_hand: bool,
 ) -> _WalkRows:
     """`_expiring_walk` on the inputs the tick reads: the tick and the "Next best"
-    panel both call it, so one fleet names one primary."""
+    panel both call it, so one fleet names one primary. An active the user switched
+    to is read as `walled` reads it (`_dynamic_active_headroom`)."""
+    if by_hand:
+        widened = _dynamic_active_headroom(
+            settings, parse_model_names(settings.model), usage, current,
+            headroom.get(current), bars,
+        )
+        headroom = {**headroom, current: widened}
+
     def landing_cost(n: str) -> float:
         """A cold landing's cost in 5h points, scaled by plan."""
         if n == current or _is_warm(n, last_active_at, now, settings.cache_ttl_seconds):
@@ -3696,9 +3704,9 @@ class AutoSwitchEngine:
         # while every gate downstream keeps reading `alternation`.
         logged_trigger: str | None = None
 
-        # A healthy active that is not the primary yields to it. An active walled on
-        # its own model-gated axis leaves by the walled escape below, which prices
-        # the landing and breaks ties by warmth.
+        # A healthy active that is not the primary yields to it. A `walled` one leaves
+        # by the walled escape below, which prices the landing and breaks ties by
+        # warmth; a hand-chosen one is not walled by a model window full everywhere.
         healthy = trigger == "dynamic-healthy"
         ahead = _expiring_ahead(expiring, current, walled) if healthy else []
         # The active is itself the primary: it is spent to its wall.
