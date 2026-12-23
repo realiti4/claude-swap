@@ -20125,10 +20125,11 @@ class TestConsumeGate:
             "accessToken": "sk-live", "refreshToken": "rt-live",
             "expiresAt": 9999999999000,
         }})
-        s._write_account_credentials("1", "test@example.com", self._OLD)
-        if holder:
-            email = "test@example.com" if holder == "1" else "account2@example.com"
-            s._write_account_credentials(holder, email, live)
+        s._write_account_credentials(
+            "1", "test@example.com", live if holder == "1" else self._OLD
+        )
+        if holder == "2":
+            s._write_account_credentials("2", "account2@example.com", live)
         (temp_home / ".claude.json").write_text(json.dumps(
             {"oauthAccount": {"emailAddress": "test@example.com"}}
         ))
