@@ -4944,15 +4944,19 @@ class ClaudeAccountSwitcher:
 
         self._reject_identity_drift_since_verify(identity)
 
-        # A move of the same login keeps its date: only a new one lifts a
-        # quarantine recorded while the login could not be read. Asked before
-        # the old slot is emptied.
-        if migrate_from:
-            added = data["accounts"][migrate_from].get("added")
-            if added and not self._is_new_login(
-                migrate_from, current_email, current_creds
+        # The same login keeps its date, in its slot or moved: only a new one
+        # lifts a quarantine recorded while the login could not be read. Asked
+        # before the old slot is emptied.
+        if slot is not None:
+            holder = migrate_from or account_num
+            prior = data["accounts"].get(holder) or {}
+            if (
+                prior.get("email") == current_email
+                and prior.get("organizationUuid", "") == current_org_uuid
+                and prior.get("added")
+                and not self._is_new_login(holder, current_email, current_creds)
             ):
-                carried["added"] = added
+                carried["added"] = prior["added"]
 
         # Now safe to perform destructive cleanup (new account data is in memory)
         if displace_slot:
@@ -5192,10 +5196,16 @@ class ClaudeAccountSwitcher:
                 carried = self._carried_settings(prior)
             if migrate_from:
                 carried.update(self._carried_settings(data["accounts"][migrate_from]))
-                # The same login keeps its date, as in ``add_account``.
-                added = data["accounts"][migrate_from].get("added")
-                if added and not self._is_new_login(migrate_from, email, credentials):
-                    carried["added"] = added
+            # The same login keeps its date, as in ``add_account``.
+            holder = migrate_from or account_num
+            prior = data.get("accounts", {}).get(holder) or {}
+            if (
+                prior.get("email") == email
+                and prior.get("organizationUuid", "") == ""
+                and prior.get("added")
+                and not self._is_new_login(holder, email, credentials)
+            ):
+                carried["added"] = prior["added"]
 
         if displace_slot:
             d_num, d_email, d_org = displace_slot

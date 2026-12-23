@@ -2957,10 +2957,11 @@ class TestQuarantineRecordedBlind:
     @pytest.mark.parametrize(
         "store",
         [
-            _store_by_add, _store_by_token,
+            _store_by_add, _store_by_add_slot, _store_by_token,
+            functools.partial(_store_by_token, slot=2),
             functools.partial(_store_by_import, force=True),
         ],
-        ids=["add", "add-token", "import-force"],
+        ids=["add", "add-slot", "add-token", "add-token-slot", "import-force"],
     )
     def test_the_same_login_stored_again_keeps_the_stamp(self, harness, store):
         def added() -> str:
