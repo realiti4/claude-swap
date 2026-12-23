@@ -13080,9 +13080,11 @@ class ClaudeAccountSwitcher:
         config_before = self._store._read_global_config() or {}
         # The clear removes a managed key too, wherever it is held.
         key = self._store._read_managed_key()
+        # The stash drops its row when a slot already stores the same login.
         stash_note = (
-            " The stash (`cswap unclaimed`) holds the previous login, not a "
-            "key beside it." if live else ""
+            " The previous login is kept in the stash (`cswap unclaimed`) or "
+            "in the slot that already stores it. Neither holds a key beside "
+            "it." if live else ""
         )
         try:
             # BOTH axes. `_read_active_credentials` answers for OAuth *and* a
