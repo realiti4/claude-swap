@@ -36,7 +36,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from claude_swap.exceptions import ConfigError
-from claude_swap.fsutil import atomic_write_text, publish_target
+from claude_swap.fsutil import atomic_write_bytes, atomic_write_text, publish_target
 
 SETTINGS_SCHEMA_VERSION = 1
 SETTINGS_FILENAME = "settings.json"
@@ -969,15 +969,10 @@ def _backup_prev(path: Path, data: dict) -> None:
     if current == json.dumps(data, indent=2).encode("utf-8"):
         return
     prev_path = path.with_name(path.name + ".prev")
-    tmp_path = prev_path.with_name(prev_path.name + f".{os.getpid()}.tmp")
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
     try:
-        with os.fdopen(os.open(str(tmp_path), flags, 0o600), "wb") as out:
-            out.write(current)
-        os.replace(str(tmp_path), str(prev_path))
+        atomic_write_bytes(prev_path, current, follow_symlinks=False)
     except OSError as e:
         _logger.warning("Could not back up %s (%s)", path, e)
-        tmp_path.unlink(missing_ok=True)
 
 
 def atomic_write_json(path: Path, data: dict) -> None:
