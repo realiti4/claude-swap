@@ -2925,14 +2925,14 @@ class TestPanelOrderIsTheEnginesOrder:
 
     def test_a_walled_active_lists_the_accounts_in_the_order_it_escapes_by(self, temp_home):
         """Active 1 is walled on Fable (100%) while its 5h/7d read healthy, and
-        every peer is Fable-walled too. The walled escape takes whichever
-        recovers soonest (3, back in 1h) over the roomier 2 (back in 5h), which
-        the step's most-room key would list first; and an expiring window does
-        not pull the list, as it does not pull the tick."""
+        every peer is Fable-walled too. With no 7d reset reported there is no
+        primary, so the walled escape takes whichever recovers soonest (3, back
+        in 1h) over the roomier 2 (back in 5h), which the step's most-room key
+        would list first."""
         def u(seven, fable_secs):
             return {
                 "five_hour": {"pct": 0.0},
-                "seven_day": {"pct": seven, "resets_at": _iso_in(3 * 86400)},
+                "seven_day": {"pct": seven},
                 "scoped": [{"name": "Fable", "pct": 100.0, "resets_at": _iso_in(fable_secs)}],
             }
 
@@ -2950,11 +2950,12 @@ class TestPanelOrderIsTheEnginesOrder:
         cold cost, so there is no blackout to escape: the escape admits nobody
         and the tick rotates by the step, most room first. 3 (80 room, back in
         5h) goes ahead of 2 (60, back in 1h), which the escape would list first;
-        the header is the rotation's."""
+        the header is the rotation's. No 7d reset is reported, so there is no
+        primary."""
         def u(seven, fable_secs):
             return {
                 "five_hour": {"pct": 20.0},
-                "seven_day": {"pct": seven, "resets_at": _iso_in(3 * 86400)},
+                "seven_day": {"pct": seven},
                 "scoped": [{"name": "Fable", "pct": 100.0, "resets_at": _iso_in(fable_secs)}],
             }
 
@@ -6140,3 +6141,36 @@ class TestWeeklyTick:
         assert with_weekly["Fable"] == with_weekly["7d"]
         without = ticks(threshold=85.0)
         assert without["5h"] == without["7d"] == without["Fable"] == with_weekly["5h"]
+
+
+def test_dynamic_panel_names_the_ticks_primary_in_a_fleet_wide_model_blackout(temp_home):
+    """Fable is full on every account: the panel prices the primary as the tick does,
+    and still lists the rest behind it."""
+    from claude_swap.autoswitch import TickOutcome
+    from tests.test_autoswitch import _xw_fable, _xw_harness
+
+    h = _xw_harness(temp_home, model="Fable")
+    h.clock.now = time.time()
+    fleet = {
+        "1": _xw_fable(h, 10.0, 32.0, 6 * 86400),
+        "2": _xw_fable(h, 10.0, 60.0, 40 * 3600),
+        "3": _xw_fable(h, 10.0, 10.0, 6.5 * 86400),
+        "4": _xw_fable(h, 100.0, 100.0, 6.9 * 86400),
+    }
+    snap = AccountsSnapshot(
+        accounts=[
+            make_account(
+                int(num), active=num == "1",
+                entry=UsageEntry(last_good=value, fetched_at=h.clock.now, age_s=0.0),
+            )
+            for num, value in fleet.items()
+        ],
+        active_number="1", taken_at=0.0,
+    )
+    ordered, key, *_ = tui_data.rank_switch_candidates(
+        snap, h.settings, h.clock.now, "1", state={}
+    )
+    assert h.tick_with_usage(fleet) is TickOutcome.SWITCHED
+    assert h.active_number() == 2
+    assert ordered == ["2", "3"]
+    assert key.startswith("expiring window, then ")

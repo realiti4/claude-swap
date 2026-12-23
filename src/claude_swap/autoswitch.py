@@ -878,7 +878,9 @@ def dynamic_expiring_walk(
     burn: float,
 ) -> _WalkRows:
     """`_expiring_walk` on the inputs the tick reads: the tick and the "Next best"
-    panel both call it, so one fleet names one primary."""
+    panel both call it, so one fleet names one primary. ``headroom`` is read on
+    ``settings.model``; where that names nobody and the model window binds every
+    account (`_model_window_binds_everywhere`), the walk reads 5h/7d alone."""
     def landing_cost(n: str) -> float:
         """A cold landing's cost in 5h points, scaled by plan."""
         if n == current or _is_warm(n, last_active_at, now, settings.cache_ttl_seconds):
@@ -887,12 +889,36 @@ def dynamic_expiring_walk(
             None, settings.cold_switch_cost_pct, getattr(entries.get(n), "plan", None)
         )
 
-    return _expiring_walk(
-        [current, *oauth_candidates], usage, headroom, bars,
-        {n: p.weekly_cap for n, p in policies.items()},
-        {n: getattr(e, "plan", None) for n, e in entries.items()},
-        landing_cost, now, burn, settings.switch_cost_pct,
+    def walk(room: Mapping[str, float | None]) -> _WalkRows:
+        return _expiring_walk(
+            [current, *oauth_candidates], usage, room, bars,
+            {n: p.weekly_cap for n, p in policies.items()},
+            {n: getattr(e, "plan", None) for n, e in entries.items()},
+            landing_cost, now, burn, settings.switch_cost_pct,
+        )
+
+    return walk(headroom) or (
+        walk(_headroom_by_account(usage, ()))
+        if _model_window_binds_everywhere(
+            usage, parse_model_names(settings.model), settings.threshold,
+            settings.weekly_threshold, bars,
+        )
+        else []
     )
+
+
+def _walk_dropped_models(
+    expiring: Sequence[str],
+    usage: Mapping[str, dict | str | None],
+    models: Sequence[str],
+    bars: Mapping[str, float],
+) -> bool:
+    """Whether the primary named has no room on ``models`` itself, so
+    `dynamic_expiring_walk` read 5h/7d: a fleet-wide model blackout."""
+    if not expiring:
+        return False
+    room = _headroom_by_account(usage, tuple(models)).get(expiring[0])
+    return (room or 0.0) <= _wall_headroom(bars.get(expiring[0]), PRIMARY_WALL_PCT)
 
 
 def _expiring_ahead(
@@ -1054,8 +1080,9 @@ def dynamic_candidate_order(
     the unmodeled retry, ``model_window_dropped``, whose floor the tick applies itself).
     The primary (``expiring``) goes in front when the pass admitted it.
 
-    `dynamic-healthy`: an active whose own model-gated reading (``raw_active_headroom``)
-    is at its wall leaves by `_escape_order` over `_walled_escape_candidates`, the
+    `dynamic-healthy`: an active whose own model-gated reading (``raw_active_headroom``;
+    widened by `_dynamic_active_headroom` where `_walk_dropped_models`) is at its
+    wall leaves by `_escape_order` over `_walled_escape_candidates`, the
     tick's own selection; where that admits nobody, and for any other active, the order
     is `_rotation_order` and the primary (``expiring``), unless the active is it
     (`_expiring_ahead`), goes in front, admitted or not. Admission (the landing floor,
@@ -1081,7 +1108,12 @@ def dynamic_candidate_order(
             )
         ordered, front = warm + cold, expiring
     else:
-        walled = _about_to_wall(raw_active_headroom, _departure_wall(current, expiring, bars))
+        active_headroom = raw_active_headroom
+        if _walk_dropped_models(expiring, usage, models, bars):
+            active_headroom = _dynamic_active_headroom(
+                settings, tuple(models), usage, current, active_headroom, bars
+            )
+        walled = _about_to_wall(active_headroom, _departure_wall(current, expiring, bars))
         front = _expiring_ahead(expiring, current, walled)
         escape: list[str] = []
         if walled:
@@ -1101,8 +1133,15 @@ def dynamic_candidate_order(
                 axis = _ROOM_AXIS
     # The tick lands on the primary a healthy active yields to whatever the rotation's
     # floor says. On `proactive` the walk's own 1-point wall admits it, not the 3-point cut
-    # above (a headroom in (1, 3] is healthy for a primary); one barred from `pool` stays out.
-    front = front if not proactive else [n for n in front if n in pool]
+    # above (a headroom in (1, 3] is healthy for a primary), read on this pass's windows:
+    # one with no room there would suppress the unmodeled retry. One barred from `pool`
+    # stays out.
+    if proactive:
+        front = [
+            n for n in front
+            if n in pool
+            and (headroom.get(n) or 0.0) > _wall_headroom(bars.get(n), PRIMARY_WALL_PCT)
+        ]
     ordered = [*front, *(n for n in ordered if n not in front)]
     return ordered, (f"expiring window, then {axis}" if front else axis)
 
@@ -3671,8 +3710,15 @@ class AutoSwitchEngine:
 
         # A healthy active that is not the primary yields to it. An active walled on
         # its own model-gated axis leaves by the walled escape below, which prices
-        # the landing and breaks ties by warmth.
-        walled = _about_to_wall(raw_active_headroom, self._active_wall)
+        # the landing and breaks ties by warmth. Where the walk read 5h/7d the active
+        # is judged on the widened reading its trigger came from: the model window is
+        # no wall there.
+        walled = _about_to_wall(
+            active_headroom
+            if _walk_dropped_models(expiring, usage, self._models, self._bars)
+            else raw_active_headroom,
+            self._active_wall,
+        )
         healthy = trigger == "dynamic-healthy"
         ahead = _expiring_ahead(expiring, current, walled) if healthy else []
         # The active is itself the primary: it is spent to its wall.

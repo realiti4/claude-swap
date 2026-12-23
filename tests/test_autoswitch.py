@@ -16855,9 +16855,13 @@ class TestBoundedWalledEscapeUnderDynamicHealthy:
         now = 1_000_000.0
         d = {
             "five_hour": {"pct": five_h},
-            "seven_day": {"pct": seven_d, "resets_at": _iso_at(now + days_out * 86400)},
+            "seven_day": {"pct": seven_d},
             "scoped": [{"name": "Fable", "pct": fable}],
         }
+        # No 7d reset reported: no account is a primary, so a blackout is left to
+        # the walled escape alone.
+        if days_out is not None:
+            d["seven_day"]["resets_at"] = _iso_at(now + days_out * 86400)
         if five_h_resets is not None:
             d["five_hour"]["resets_at"] = _iso_at(now + five_h_resets)
         if fable_resets is not None:
@@ -17095,8 +17099,8 @@ class TestBoundedWalledEscapeUnderDynamicHealthy:
             h.seed(num, email)
         h.make_live("a1@example.invalid", 1)
         fleet = {
-            "1": self._u(0, 82, 100, days_out=4),    # active: unmodeled headroom 18
-            "3": self._u(0, 79.5, 100, days_out=3),  # cold: unmodeled headroom 20.5
+            "1": self._u(0, 82, 100, days_out=None),    # active: unmodeled headroom 18
+            "3": self._u(0, 79.5, 100, days_out=None),  # cold: unmodeled headroom 20.5
         }
         outcome = h.tick_with_usage(fleet)
         assert outcome is not TickOutcome.SWITCHED, (
@@ -17124,8 +17128,8 @@ class TestBoundedWalledEscapeUnderDynamicHealthy:
             h.seed(num, email)
         h.make_live("a1@example.invalid", 1)
         fleet = {
-            "1": self._u(0, 82, 100, days_out=4),  # active: unmodeled headroom 18
-            "3": self._u(0, 80, 100, days_out=3),  # unmodeled headroom 20 -- barely above
+            "1": self._u(0, 82, 100, days_out=None),  # active: unmodeled headroom 18
+            "3": self._u(0, 80, 100, days_out=None),  # unmodeled headroom 20 -- barely above
         }
         outcome = h.tick_with_usage(fleet)
         assert outcome is not TickOutcome.SWITCHED, (
@@ -17190,8 +17194,8 @@ class TestBoundedWalledEscapeUnderDynamicHealthy:
         )
         h.clock.advance(60.0)
         fleet = {
-            "1": self._u(0, 95, 100, days_out=4),  # B, active: unmodeled headroom 5
-            "2": self._u(0, 40, 100, days_out=4),  # A, warm: unmodeled headroom 60
+            "1": self._u(0, 95, 100, days_out=None),  # B, active: unmodeled headroom 5
+            "2": self._u(0, 40, 100, days_out=None),  # A, warm: unmodeled headroom 60
         }
         outcome = h.tick_with_usage(fleet)
         assert outcome is TickOutcome.SWITCHED, (
@@ -17213,8 +17217,8 @@ class TestBoundedWalledEscapeUnderDynamicHealthy:
         h.engine._mutate_state(lambda s: s.update(lastActiveAt={"1": t0, "2": t0}))
         h.clock.advance(60.0)
         fleet = {
-            "1": self._u(0, 95, 100, days_out=4),
-            "2": self._u(0, 40, 100, days_out=4),
+            "1": self._u(0, 95, 100, days_out=None),
+            "2": self._u(0, 40, 100, days_out=None),
         }
         now = h.clock.now
         outcome = h.tick_with_entries({
@@ -17239,8 +17243,8 @@ class TestBoundedWalledEscapeUnderDynamicHealthy:
         _left_blind_state(h, left=2, landed_on=1)
         h.clock.advance(60.0)
         fleet = {
-            "1": self._u(0, 95, 100, days_out=4),
-            "2": self._u(0, 40, 100, days_out=4),
+            "1": self._u(0, 95, 100, days_out=None),
+            "2": self._u(0, 40, 100, days_out=None),
         }
         now = h.clock.now
         entries = {n: _entry_for(v, now) for n, v in fleet.items()}
@@ -17270,8 +17274,8 @@ class TestBoundedWalledEscapeUnderDynamicHealthy:
             h.seed(num, email)
         h.make_live("a1@example.invalid", 1)
         fleet = {
-            "1": self._u(0, 95, 100, days_out=4),  # active: unmodeled headroom 5
-            "3": self._u(0, 85, 100, days_out=3),  # cold: unmodeled headroom 15
+            "1": self._u(0, 95, 100, days_out=None),  # active: unmodeled headroom 5
+            "3": self._u(0, 85, 100, days_out=None),  # cold: unmodeled headroom 15
         }
         outcome = h.tick_with_usage(fleet)
         assert outcome is not TickOutcome.SWITCHED, (
@@ -19826,3 +19830,84 @@ class TestDynamicCandidateOrder:
         # 2 and 3 by the reset of their binding 7d window; 4's binding window is the
         # 5h one, which has no reset to schedule around.
         assert order == ["2", "3", "4"], order
+
+
+def _xw_fable(h, five: float, seven: float, left_s: float, fable: float = 100.0) -> dict:
+    """`_xw` with the per-model window ``autoswitch.model`` names."""
+    return {**_xw(h, five, seven, left_s), "scoped": [{"name": "Fable", "pct": fable}]}
+
+
+class TestThePrimaryInAFleetWideModelBlackout:
+    """The model window is full on every account: the engine works on 5h/7d alone,
+    and the primary's walk with it."""
+
+    @staticmethod
+    def _fleet(h, **over) -> dict:
+        usage = {
+            "1": _xw_fable(h, 10.0, 32.0, 6 * _D),
+            "2": _xw_fable(h, 10.0, 60.0, 40 * _H),
+            "3": _xw_fable(h, 10.0, 10.0, 6.5 * _D),
+            "4": _xw_fable(h, 100.0, 100.0, 6.9 * _D),
+        }
+        usage.update(over)
+        return usage
+
+    def test_a_sooner_reset_that_would_lapse_is_taken(self, temp_home):
+        h = _xw_harness(temp_home, model="Fable")
+        _xw_burn(h, 2.0)
+        assert _xw_tick(h, self._fleet(h)) is TickOutcome.SWITCHED
+        assert (h.active_number(), _xw_switch(h).trigger) == (2, "expiring-window")
+
+    def test_the_active_primary_is_held_through_a_due_step_and_left_at_99(self, temp_home):
+        h = _xw_harness(temp_home, model="Fable")
+
+        def fleet(seven, gone=0.0):
+            return self._fleet(h, **{"1": _xw_fable(h, 10.0, seven, 20 * _H - gone)})
+
+        assert _xw_tick(h, fleet(40.0)) is TickOutcome.NO_ACTION
+        for seven, gone in ((65.0, 400.0), (98.0, 800.0)):  # a step due, then past 97%
+            h.events.clear()
+            h.clock.advance(400.0)
+            assert _xw_tick(h, fleet(seven, gone)) is TickOutcome.NO_ACTION
+            assert h.active_number() == 1
+            assert _xw_hold(h).reason == "below-threshold"
+            assert "#1: " in _xw_hold(h).detail
+        h.events.clear()
+        h.clock.advance(400.0)
+        assert _xw_tick(h, fleet(99.0, 1200.0)) is TickOutcome.SWITCHED
+        assert (h.active_number(), _xw_switch(h).trigger) == (2, "proactive")
+
+    def test_a_next_primary_that_cannot_be_entered_leaves_the_others_to_the_wall(
+        self, temp_home
+    ):
+        h = _xw_harness(temp_home, model="Fable")
+        usage = self._fleet(h, **{"1": _xw_fable(h, 10.0, 99.0, 20 * _H)})
+        with patch.object(
+            h.switcher, "live_session_pids_for",
+            side_effect=lambda num, email: [4242] if num == "2" else [],
+        ):
+            assert _xw_tick(h, usage) is TickOutcome.SWITCHED
+        assert (h.active_number(), _xw_switch(h).trigger) == (3, "proactive")
+
+    def test_one_account_with_the_model_open_keeps_the_walk_on_the_model(self, temp_home):
+        h = _xw_harness(temp_home, model="Fable")
+        _xw_burn(h, 2.0)
+        usage = self._fleet(h, **{"3": _xw_fable(h, 10.0, 10.0, 6.5 * _D, fable=50.0)})
+        assert _xw_tick(h, usage) is TickOutcome.SWITCHED
+        assert (h.active_number(), _xw_switch(h).trigger) == (3, "at-limit")
+
+    def test_with_no_primary_a_stranded_active_still_takes_the_walled_escape(self, temp_home):
+        h = _xw_harness(temp_home, model="Fable")
+
+        def unknown_reset(five):
+            return {
+                "five_hour": {"pct": five}, "seven_day": {"pct": 32.0},
+                "scoped": [{"name": "Fable", "pct": 100.0}],
+            }
+
+        usage = {
+            "1": unknown_reset(90.0), "2": unknown_reset(10.0), "3": unknown_reset(20.0),
+            "4": self._fleet(h)["4"],
+        }
+        assert _xw_tick(h, usage) is TickOutcome.SWITCHED
+        assert _xw_switch(h).trigger == "alternation"

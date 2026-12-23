@@ -38,6 +38,7 @@ from claude_swap.autoswitch import (
     _model_window_binds_everywhere,
     _read_state_file,
     _seven_day_reset_ts,
+    _walk_dropped_models,
     dynamic_candidate_order,
     dynamic_expiring_walk,
     over_own_threshold,
@@ -356,12 +357,11 @@ def rank_switch_candidates(
         with less headroom than a cold one can never clear against an about-to-wall
         active. `last_active_at` comes from the caller (`read_engine_state`, the
         state file the engine writes `lastActiveAt` to on every switch): an unmeasured
-        candidate reads cold, as in the engine. `expiring` is priced on the
-        model-gated headroom, as the tick prices it, also on the unmodeled retry
-        (`dropped`, whose cold floor is a tick-only admission and is not applied
-        here). The active's own never-widened reading picks the healthy arm's walled
-        escape, over the candidates the tick's escape admits; where it admits nobody
-        the list is the rotation's. Whether a rotation happens now (the step, the
+        candidate reads cold, as in the engine. `expiring` is the walk's primary, the
+        same on both passes; the cold floor of the unmodeled retry (`dropped`) is a
+        tick-only admission and is not applied here. `dynamic_candidate_order` picks
+        the healthy arm's walled escape from the active's reading, over the candidates
+        the tick's escape admits; where it admits nobody the list is the rotation's. Whether a rotation happens now (the step, the
         dwell, the landing floor) is a tick-only decision: the list is the order it
         would take them in.
         """
@@ -424,9 +424,9 @@ def rank_switch_candidates(
         return ordered, rank_axis
 
     model_headroom = _headroom_by_account(usage, models)
-    # The primary the engine would walk to, priced on the model-gated headroom as the
-    # tick prices it, also on the unmodeled retry (`dropped`); it is the wall of the
-    # active when it is the active (`_departure_wall`).
+    # The primary the engine would walk to (`dynamic_expiring_walk`, on 5h/7d where a
+    # fleet-wide model blackout leaves it nobody); it is the wall of the active when
+    # it is the active (`_departure_wall`).
     state = state or {}
     last = last_active_at or state.get("lastActiveAt")
     last = last if isinstance(last, dict) else {}
@@ -451,8 +451,10 @@ def rank_switch_candidates(
     unmodeled = trigger in _UNMODELED_TRIGGERS
     axis = models
     ordered, rank_axis = _rank_on(axis, trigger)
+    # A primary with no room on `models` is no ranking on them: the retry ranks.
+    dropped = _walk_dropped_models(expiring, usage, models, bars)
     if (
-        not ordered
+        set(ordered) <= set(expiring if dropped else ())
         and models
         and settings.strategy == "dynamic"
         and _model_window_binds_everywhere(
