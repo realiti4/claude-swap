@@ -95,8 +95,8 @@ from claude_swap.fsutil import (
 from claude_swap.locking import FileLock
 from claude_swap.models import Platform
 from claude_swap.paths import get_default_global_config_path
-from claude_swap.printer import accent, dimmed, muted, warning
-from claude_swap.process_detection import ClaudeSession, scan_sessions
+from claude_swap.printer import accent, describe_session, dimmed, muted, warning
+from claude_swap.process_detection import ClaudeSession, scan_sessions, session_hosts
 from claude_swap.settings import (
     atomic_write_json,
     explicit_share_history,
@@ -611,6 +611,17 @@ def scan_live_sessions(session_dir: Path) -> tuple[list[ClaudeSession], int]:
     if not session_dir.exists():
         return [], 0
     return scan_sessions(claude_dir=session_dir)
+
+
+def session_details(sessions: list[ClaudeSession]) -> str:
+    """A line per session that says which one it is (``describe_session``),
+    each indented on a line of its own, to append to a message that says why
+    the sessions are in the way. Empty for no sessions."""
+    hosts = session_hosts(sessions)
+    return "".join(
+        f"\n  {describe_session(session, host)}"
+        for session, host in zip(sessions, hosts)
+    )
 
 
 def profile_is_quiescent(session_dir: Path) -> bool:
@@ -1270,6 +1281,18 @@ class SessionManager:
                     f"failure first; retrying before that spends nothing but "
                     f"earns a strike. If the slot strikes, log in again and "
                     f"re-add it: cswap --add-account --slot {account_num}"
+                )
+            if outcome.error == "invalid_grant":
+                # The token endpoint refused the stored login, and the gate
+                # found nothing newer in the profile to post instead. Seeding
+                # the profile with that login would replace whatever it holds
+                # with one claude cannot use either, so the run stops here
+                # and leaves the profile as it is.
+                raise SessionError(
+                    f"Account-{account_num} ({email}): the token endpoint "
+                    "refused the stored login (invalid_grant), so no session "
+                    "can start from it. The session profile was left as it "
+                    f"is. Sign in again with: cswap login {account_num}"
                 )
             if outcome.error == "live-login":
                 # The gate declined because the live login holds this same
