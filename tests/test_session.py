@@ -1091,6 +1091,9 @@ class TestBootstrap:
             "DEFECT: the launch names a remedy that routes through the same "
             "liveness chokepoint and refuses"
         )
+        # After a /login to another account, the next run replaces that login.
+        assert f"signs the profile in as Account-{ACCOUNT_NUM} over" in message
+        assert "cswap login" in message
 
     def test_a_marker_that_cannot_be_honoured_is_announced(
         self, manager, seeded_switcher, monkeypatch, refresh_rotates,
