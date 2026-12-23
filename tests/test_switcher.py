@@ -16295,9 +16295,9 @@ class TestUnclaimedStashSweep:
             payload["expiresAt"] = access_expires_at
         return json.dumps({"claudeAiOauth": payload})
 
-    def _add_slot(self, switcher, num, email, creds, uuid=None):
+    def _add_slot(self, switcher, num, email, creds, uuid=None, org="org-1"):
         data = switcher._get_sequence_data()
-        row = {"email": email, "organizationUuid": ""}
+        row = {"email": email, "organizationUuid": org}
         if uuid is not None:
             row["uuid"] = uuid
         data.setdefault("accounts", {})[num] = row
@@ -16335,6 +16335,37 @@ class TestUnclaimedStashSweep:
             "an unexpired access token can still mint requests"
         )
 
+    @pytest.mark.parametrize("row_org, dropped", [
+        ("org-two", False), ("org-three", False), (None, False),
+        ("org-one", True),
+    ], ids=[
+        "the-other-organizations", "an-organization-with-no-slot",
+        "no-organization", "the-same-organization",
+    ])
+    def test_sweep_supersedes_within_one_organization_only(
+        self, temp_home, row_org, dropped,
+    ):
+        """One account uuid in two organizations is two slots, and a later
+        login of one says nothing about the other's."""
+        switcher = self._switcher(temp_home)
+        self._add_slot(
+            switcher, "1", "me@x.co", self._creds("one-rt", self._ms(30)),
+            uuid="uuid-me", org="org-one",
+        )
+        self._add_slot(
+            switcher, "2", "me@x.co", self._creds("two-rt", self._ms(5)),
+            uuid="uuid-me", org="org-two",
+        )
+        identity = {"uuid": "uuid-me"}
+        if row_org is not None:
+            identity["organizationUuid"] = row_org
+        entry_id = switcher._store._write_unclaimed_credential(
+            self._creds("row-rt", self._ms(10)),
+            {"reason": "foreign", "resolvedIdentity": identity},
+        )
+        switcher._sweep_unclaimed_stash(live_slots={"1", "2"})
+        assert (entry_id not in switcher.list_unclaimed_credentials()) is dropped
+
     def test_sweep_drops_a_superseded_identity_with_a_newer_login(
         self, temp_home, caplog,
     ):
@@ -16349,7 +16380,7 @@ class TestUnclaimedStashSweep:
         )
         entry_id = switcher._store._write_unclaimed_credential(
             self._creds("row-rt", self._ms(10)),
-            {"reason": "foreign", "resolvedIdentity": {"uuid": "uuid-4"}},
+            {"reason": "foreign", "resolvedIdentity": {"uuid": "uuid-4", "organizationUuid": "org-1"}},
         )
         with caplog.at_level(logging.INFO, logger="claude-swap"):
             switcher._sweep_unclaimed_stash(live_slots={"4"})
@@ -16378,7 +16409,7 @@ class TestUnclaimedStashSweep:
         )
         entry_id = switcher._store._write_unclaimed_credential(
             self._creds("row-rt", base, access_expires_at=self._ms(1)),
-            {"reason": "foreign", "resolvedIdentity": {"uuid": "uuid-4"}},
+            {"reason": "foreign", "resolvedIdentity": {"uuid": "uuid-4", "organizationUuid": "org-1"}},
         )
         with caplog.at_level(logging.INFO, logger="claude-swap"):
             switcher._sweep_unclaimed_stash(live_slots={"4"})
@@ -16407,7 +16438,7 @@ class TestUnclaimedStashSweep:
         )
         entry_id = switcher._store._write_unclaimed_credential(
             self._creds("row-rt", base, access_expires_at=self._ms(2)),
-            {"reason": "foreign", "resolvedIdentity": {"uuid": "uuid-4"}},
+            {"reason": "foreign", "resolvedIdentity": {"uuid": "uuid-4", "organizationUuid": "org-1"}},
         )
         with caplog.at_level(logging.WARNING, logger="claude-swap"):
             switcher._sweep_unclaimed_stash(live_slots={"4"})
@@ -16431,7 +16462,7 @@ class TestUnclaimedStashSweep:
         )
         entry_id = switcher._store._write_unclaimed_credential(
             self._creds("row-rt", self._ms(10)),
-            {"reason": "foreign", "resolvedIdentity": {"uuid": "uuid-4"}},
+            {"reason": "foreign", "resolvedIdentity": {"uuid": "uuid-4", "organizationUuid": "org-1"}},
         )
         switcher._sweep_unclaimed_stash()  # no live slots passed
         assert entry_id in switcher.list_unclaimed_credentials(), (
@@ -16457,7 +16488,7 @@ class TestUnclaimedStashSweep:
         )
         entry_id = switcher._store._write_unclaimed_credential(
             self._creds("row-rt", self._ms(10)),
-            {"reason": "foreign", "resolvedIdentity": {"uuid": "uuid-4"}},
+            {"reason": "foreign", "resolvedIdentity": {"uuid": "uuid-4", "organizationUuid": "org-1"}},
         )
         with caplog.at_level(logging.INFO, logger="claude-swap"):
             switcher._sweep_unclaimed_stash(live_slots={"5"})
@@ -16484,7 +16515,7 @@ class TestUnclaimedStashSweep:
         )
         switcher._store._write_unclaimed_credential(
             self._creds("row-rt", self._ms(30)),
-            {"reason": "foreign", "resolvedIdentity": {"uuid": "uuid-4"}},
+            {"reason": "foreign", "resolvedIdentity": {"uuid": "uuid-4", "organizationUuid": "org-1"}},
         )
         with caplog.at_level(logging.WARNING, logger="claude-swap"):
             switcher._sweep_unclaimed_stash(live_slots={"4"})
@@ -16556,7 +16587,7 @@ class TestUnclaimedStashSweep:
                 "reason": "consume-gate-cas-conflict",
                 "configSlot": "4",
                 "consumedFp": "some-prior-generation-fp",
-                "resolvedIdentity": {"uuid": "uuid-4"},
+                "resolvedIdentity": {"uuid": "uuid-4", "organizationUuid": "org-1"},
             },
         )
         switcher._sweep_unclaimed_stash(live_slots={"4"})
@@ -16582,7 +16613,7 @@ class TestUnclaimedStashSweep:
         )
         entry_id = switcher._store._write_unclaimed_credential(
             self._creds("row-rt", base, access_expires_at=tie),
-            {"reason": "foreign", "resolvedIdentity": {"uuid": "uuid-4"}},
+            {"reason": "foreign", "resolvedIdentity": {"uuid": "uuid-4", "organizationUuid": "org-1"}},
         )
         switcher._sweep_unclaimed_stash(live_slots={"4"})
         assert entry_id in switcher.list_unclaimed_credentials(), (
@@ -16608,7 +16639,7 @@ class TestUnclaimedStashSweep:
                 "accessToken": "sk-a", "refreshToken": "row-rt",
                 "refreshTokenExpiresAt": base, "expiresAt": "not-a-number",
             }}),
-            {"reason": "foreign", "resolvedIdentity": {"uuid": "uuid-4"}},
+            {"reason": "foreign", "resolvedIdentity": {"uuid": "uuid-4", "organizationUuid": "org-1"}},
         )
         doomed = switcher._store._write_unclaimed_credential(
             self._creds("dead-rt", self._ms(-1), access_expires_at=self._ms(-1)),
@@ -17107,7 +17138,7 @@ class TestUnclaimedStashSweep:
         # Arm C: resolvedIdentity names a live slot with a newer generation.
         switcher._store._write_unclaimed_credential(
             self._creds("row-rt", self._ms(10)),
-            {"reason": "foreign", "resolvedIdentity": {"uuid": "uuid-4"}},
+            {"reason": "foreign", "resolvedIdentity": {"uuid": "uuid-4", "organizationUuid": "org-1"}},
         )
         with patch(
             "urllib.request.urlopen",
@@ -17170,7 +17201,7 @@ class TestUnclaimedStashSweep:
         )
         identity_row = switcher._store._write_unclaimed_credential(
             self._creds("row-rt", self._ms(10)),
-            {"reason": "foreign", "resolvedIdentity": {"uuid": "uuid-4"}},
+            {"reason": "foreign", "resolvedIdentity": {"uuid": "uuid-4", "organizationUuid": "org-1"}},
         )
         slot_creds = {
             "1": ("a@b.c", self._creds("shared-rt", self._ms(20))),

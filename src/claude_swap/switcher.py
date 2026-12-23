@@ -12743,11 +12743,13 @@ class ClaudeAccountSwitcher:
             return
         live_slots = live_slots or set()
         stored: dict[str, str] | None = None
-        by_uuid: dict[str, tuple[str, str, str]] | None = None
+        # (account uuid, organization): one account in two organizations is two
+        # slots, and neither's login supersedes the other's.
+        by_identity: dict[tuple[str, str], tuple[str, str, str]] | None = None
         accounts = (self._get_sequence_data() or {}).get("accounts")
         accounts = accounts if isinstance(accounts, dict) else {}
 
-        def _slot_fingerprints() -> "tuple[dict[str, str], dict[str, tuple[str, str, str]]]":
+        def _slot_fingerprints() -> "tuple[dict[str, str], dict[tuple[str, str], tuple[str, str, str]]]":
             # BUILT ON FIRST NEED. This runs inside `_perform_switch`'s three
             # lock block, and on macOS each backup read is a `security`
             # subprocess — a cost no sweep should pay when the expiry arm
@@ -12759,7 +12761,7 @@ class ClaudeAccountSwitcher:
             # `_build_accounts_info`), so this only reads the store itself
             # for the stash-time call, which has no such pass to borrow from.
             fps: dict[str, str] = {}
-            by_uuid: dict[str, tuple[str, str, str]] = {}
+            by_identity: dict[tuple[str, str], tuple[str, str, str]] = {}
             accounts = (self._get_sequence_data() or {}).get("accounts")
             # THE MAP'S TYPE TOO, not just each row's: `or {}` covers null
             # and empty but hands a truthy non-mapping (`{"accounts": "x"}`)
@@ -12778,9 +12780,10 @@ class ClaudeAccountSwitcher:
                 if fp:
                     fps.setdefault(fp, num)
                 uuid = (account.get("uuid") or "").strip()
-                if uuid:
-                    by_uuid.setdefault(uuid, (num, email, creds))
-            return fps, by_uuid
+                org = account.get("organizationUuid") or ""
+                if uuid and org:
+                    by_identity.setdefault((uuid, org), (num, email, creds))
+            return fps, by_identity
 
         kept_ids: set[str] = set()
         for entry_id in sorted(entries):
@@ -12802,7 +12805,7 @@ class ClaudeAccountSwitcher:
                 why = "its refresh token has expired"
             else:
                 if stored is None:
-                    stored, by_uuid = _slot_fingerprints()
+                    stored, by_identity = _slot_fingerprints()
                 if fp is not None and fp in stored and not (
                     # A collect pass hands the active slot the LIVE login as
                     # its credential, so that slot always "stores" the login
@@ -12828,9 +12831,12 @@ class ClaudeAccountSwitcher:
                     # kept-warning exemption below: that exemption fires
                     # AFTER a drop verdict already formed, which is too late.
                     if row_uuid and live_slots and not row.get("consumedFp"):
-                        # `stored` above always builds `by_uuid` alongside
-                        # it, so by this point it is already populated.
-                        match = (by_uuid or {}).get(row_uuid)
+                        # `stored` above always builds `by_identity` alongside
+                        # it, so by this point it is already populated. A row
+                        # without an organization matches no slot.
+                        match = (by_identity or {}).get(
+                            (row_uuid, str(identity.get("organizationUuid") or ""))
+                        )
                         if match and match[0] in live_slots:
                             slot_num, slot_email, slot_creds = match
                             row_at = _refresh_expiry(creds)
