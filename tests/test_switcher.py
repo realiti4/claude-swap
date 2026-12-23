@@ -29211,6 +29211,218 @@ class TestAnEmptySlotLandingThatFailsPutsTheLoginBack:
         with pytest.raises(SwitchError, match="could not be written back"):
             s.switch_to("2", json_output=True)
 
+    DATED = json.dumps({"claudeAiOauth": {
+        "accessToken": "sk-1", "refreshToken": "rt-1",
+        "expiresAt": 9_000_000_000_000,
+        "refreshTokenExpiresAt": 9_900_000_000_000,
+    }})
+    MCP = {"srv": {"accessToken": "mcp-token"}}
+    # Key-shaped, as the store reads it back: its asserts are booleans.
+    BESIDE = "sk-ant-api03-" + "b" * 40
+    ITEM = ("Claude Code", _kc.keychain_account_name())
+
+    @staticmethod
+    def _config() -> dict:
+        return json.loads(get_global_config_path().read_text())
+
+    def _edit_config(self, **fields) -> None:
+        get_global_config_path().write_text(
+            json.dumps({**self._config(), **fields})
+        )
+
+    @staticmethod
+    def _keychain_stops_answering(monkeypatch) -> None:
+        def locked(*args, **kwargs):
+            raise KeychainError("locked")
+
+        monkeypatch.setattr(_kc, "get_password", locked)
+
+    @pytest.mark.parametrize("left", [
+        {"mcpOAuth": MCP},
+        {"claudeAiOauth": {"accessToken": "", "refreshToken": ""},
+         "mcpOAuth": MCP},
+    ], ids=["mcp-sign-ins-only", "emptied-tokens"])
+    def test_a_store_with_no_login_after_the_clear_gets_it_back(
+        self, temp_home: Path, monkeypatch, left
+    ):
+        s = self._setup(temp_home, self.DATED)
+        self._after_the_clear(s, monkeypatch, lambda: (
+            get_credentials_path().write_text(json.dumps(left))
+        ))
+
+        with pytest.raises(SwitchError):
+            s.switch_to("2", json_output=True)
+
+        stored = json.loads(s._read_credentials())
+        assert stored.get("claudeAiOauth") == (
+            json.loads(self.DATED)["claudeAiOauth"]
+        )
+        assert stored["mcpOAuth"] == self.MCP
+        assert self._config()["oauthAccount"]["emailAddress"] == "a@example.com"
+
+    @pytest.mark.parametrize("ends, replaced", [
+        (8_000_000_000_000, True), (9_500_000_000_000, False),
+    ], ids=["an-older-copy", "a-later-one"])
+    def test_only_an_older_copy_of_the_login_is_replaced(
+        self, temp_home: Path, monkeypatch, ends, replaced
+    ):
+        s = self._setup(temp_home, self.DATED)
+        other = json.dumps({"claudeAiOauth": {
+            "accessToken": "sk-0", "refreshToken": "rt-0", "expiresAt": ends,
+            "refreshTokenExpiresAt": 9_900_000_001_000,
+        }})
+        self._after_the_clear(s, monkeypatch, lambda: (
+            get_credentials_path().write_text(other)
+        ))
+
+        with pytest.raises(SwitchError):
+            s.switch_to("2", json_output=True)
+
+        assert s._read_credentials() == (self.DATED if replaced else other)
+
+    def test_a_new_api_key_behind_mcp_sign_ins_stays(
+        self, temp_home: Path, monkeypatch
+    ):
+        s = self._setup(temp_home, self.LOGIN)
+        left = json.dumps({"mcpOAuth": self.MCP})
+
+        def signed_in_with_a_key():
+            get_credentials_path().write_text(left)
+            self._edit_config(primaryApiKey=self.BESIDE)
+
+        self._after_the_clear(s, monkeypatch, signed_in_with_a_key)
+
+        with pytest.raises(SwitchError):
+            s.switch_to("2", json_output=True)
+
+        assert get_credentials_path().read_text() == left
+        key_stayed = self._config().get("primaryApiKey") == self.BESIDE
+        assert key_stayed
+
+    def test_a_deleted_key_comes_back_when_the_login_delete_failed(
+        self, temp_home: Path, monkeypatch, block_real_keychain
+    ):
+        s = self._setup(temp_home, self.LOGIN, platform=Platform.MACOS)
+        block_real_keychain.set_password(*self.ITEM, self.BESIDE)
+
+        def denied(service, account):
+            if service != self.ITEM[0]:
+                raise KeychainError("delete denied")
+            block_real_keychain.data.pop((service, account), None)
+
+        monkeypatch.setattr(_kc, "delete_password", denied)
+
+        with pytest.raises(SwitchError, match="could not be cleared") as raised:
+            s.switch_to("2", json_output=True)
+
+        login_stayed = s._read_credentials() == self.LOGIN
+        key_back = block_real_keychain.get_password(*self.ITEM) == self.BESIDE
+        assert login_stayed
+        assert key_back
+        assert "API key" not in str(raised.value)
+
+    @pytest.mark.parametrize("held", ["config", "keychain"])
+    def test_a_keychain_that_stops_answering_after_the_clear(
+        self, temp_home: Path, monkeypatch, block_real_keychain, held
+    ):
+        """A key the config held goes back into it. One the Keychain held
+        cannot be looked up, so it is named."""
+        s = self._setup(temp_home, self.LOGIN, platform=Platform.MACOS)
+        if held == "config":
+            self._edit_config(primaryApiKey=self.BESIDE)
+        else:
+            block_real_keychain.set_password(*self.ITEM, self.BESIDE)
+        self._after_the_clear(
+            s, monkeypatch,
+            lambda: self._keychain_stops_answering(monkeypatch),
+        )
+
+        with pytest.raises(SwitchError) as raised:
+            s.switch_to("2", json_output=True)
+
+        said = str(raised.value)
+        if held == "config":
+            key_back = self._config().get("primaryApiKey") == self.BESIDE
+            assert key_back
+            assert "API key" not in said
+        else:
+            assert "API key could not be read" in said
+        assert "login could not be read" in said
+        assert self.BESIDE not in said
+
+    @pytest.mark.parametrize("keychain", ["takes-it", "refuses-it"])
+    def test_a_deleted_key_comes_back_beside_a_new_sign_in(
+        self, temp_home: Path, monkeypatch, block_real_keychain, keychain
+    ):
+        s = self._setup(temp_home, self.LOGIN, platform=Platform.MACOS)
+        block_real_keychain.set_password(*self.ITEM, self.BESIDE)
+        if keychain == "refuses-it":
+            def refused(service, account, value):
+                raise KeychainError("write denied")
+
+            monkeypatch.setattr(_kc, "set_password", refused)
+        self._after_the_clear(s, monkeypatch, self._sign_in)
+
+        with pytest.raises(SwitchError) as raised:
+            s.switch_to("2", json_output=True)
+
+        said = str(raised.value)
+        assert s._read_credentials() == self.NEW_LOGIN
+        assert self._config()["oauthAccount"] == self.NEW_IDENTITY
+        key = block_real_keychain.get_password(*self.ITEM)
+        if keychain == "takes-it":
+            key_back = key == self.BESIDE
+            assert key_back
+            assert "API key" not in said
+        else:
+            assert key is None
+            assert "API key could not be written back" in said
+        assert "Another login appeared" in said
+        assert "retry" not in said
+        assert self.BESIDE not in said
+
+    @pytest.mark.parametrize("keychain", ["takes-it", "refuses-it"])
+    def test_a_key_login_the_keychain_held_goes_back_into_it(
+        self, temp_home: Path, monkeypatch, block_real_keychain, keychain
+    ):
+        s = self._setup(temp_home, self.BESIDE, platform=Platform.MACOS)
+        self._full_disk_at(s, monkeypatch, s.sequence_file)
+        if keychain == "refuses-it":
+            def refused(service, account, value):
+                raise KeychainError("write denied")
+
+            monkeypatch.setattr(_kc, "set_password", refused)
+
+        with pytest.raises((OSError, SwitchError)) as raised:
+            s.switch_to("2", json_output=True)
+
+        key = block_real_keychain.get_password(*self.ITEM)
+        if keychain == "takes-it":
+            key_back = key == self.BESIDE
+            assert key_back
+            assert self._config()["oauthAccount"]["emailAddress"] == (
+                "a@example.com"
+            )
+        else:
+            assert key is None
+            assert "API key could not be written back" in str(raised.value)
+            assert "oauthAccount" not in self._config()
+
+    def test_what_the_config_gained_since_the_clear_stays(
+        self, temp_home: Path, monkeypatch
+    ):
+        s = self._setup(temp_home, self.LOGIN)
+        self._full_disk_at(s, monkeypatch, s.sequence_file)
+        self._after_the_clear(
+            s, monkeypatch, lambda: self._edit_config(numStartups=7)
+        )
+
+        with pytest.raises(OSError, match="No space"):
+            s.switch_to("2", json_output=True)
+
+        assert self._config()["numStartups"] == 7
+        assert self._config()["oauthAccount"]["emailAddress"] == "a@example.com"
+
 
 class TestAnEmptySlotLandingAgreesWithTheReadAboutItsStores:
     """The landing may only clear stores the read will not find again.

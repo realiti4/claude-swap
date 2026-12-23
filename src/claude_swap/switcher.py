@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import contextlib
 import dataclasses
 import enum
 import functools
@@ -55,6 +54,7 @@ from claude_swap.json_output import (
 )
 from claude_swap.credentials import (  # noqa: F401  (constants re-exported for migrations/tests)
     CLAUDE_CODE_KEYCHAIN_SERVICE,
+    CLAUDE_CODE_MANAGED_KEYCHAIN_SERVICE,
     SECURITY_SERVICE,
     ActiveCredentials,
     CredentialStore,
@@ -13072,17 +13072,13 @@ class ClaudeAccountSwitcher:
                 str((from_ref or {}).get("number") or "unmanaged"),
                 None,
             )
-        config_before = (
-            cfg_path.read_text(encoding="utf-8") if cfg_path.exists() else None
+        config_before = self._store._read_global_config() or {}
+        # The clear removes a managed key too, wherever it is held.
+        key = self._store._read_managed_key()
+        stash_note = (
+            " The stash (`cswap unclaimed`) holds the previous login, not a "
+            "key beside it." if live else ""
         )
-        # A key held in the Keychain beside an OAuth login is cleared with it,
-        # and the stash holds the login only. A key the config holds comes back
-        # with the config.
-        beside = ""
-        if live and not looks_like_api_key(live):
-            key = self._store._read_managed_key()
-            held = (self._store._read_global_config() or {}).get("primaryApiKey")
-            beside = key if key != held else ""
         try:
             # BOTH axes. `_read_active_credentials` answers for OAuth *and* a
             # managed API key, so the stash above runs for either — but clearing
@@ -13108,6 +13104,11 @@ class ClaudeAccountSwitcher:
             #              delete's own return is the only observation.
             post = self._store._read_active_credentials()
             if post.value != "" or post.keychain_unavailable or not residual_gone:
+                if self._is_another_login(self._seen_live_login(), live, key):
+                    raise SwitchError(
+                        "Another login appeared during the switch and was left "
+                        f"in place, so this slot was not switched to.{stash_note}"
+                    )
                 raise SwitchError(
                     "The live credential could not be cleared, so landing on an "
                     "empty slot would leave the previous account's login active "
@@ -13125,12 +13126,11 @@ class ClaudeAccountSwitcher:
             self._write_json(self.sequence_file, data)
         except BaseException as e:
             # Past the clear, a failure leaves every running Claude signed out.
-            lost = self._write_login_back(live, beside, cfg_path, config_before)
+            lost = self._write_login_back(live, key, config_before)
             if lost:
                 raise SwitchError(
-                    f"Landing on Account-{target_account} failed ({e}), and "
-                    f"the previous {' and '.join(lost)} could not be written "
-                    "back. The login is kept in the stash (`cswap unclaimed`)."
+                    f"Landing on Account-{target_account} failed ({e}). Of the "
+                    f"previous account, the {'; the '.join(lost)}.{stash_note}"
                 ) from e
             raise
         self._logger.info(
@@ -13165,48 +13165,77 @@ class ClaudeAccountSwitcher:
             "warnings": [*(warnings_out or []), note],
         }
 
-    def _write_login_back(
-        self, live: str, beside: str, config_path: Path, config_text: str | None
-    ) -> list[str]:
-        """Put back what a landing that failed took away: the login ``live``,
-        the managed key ``beside`` it, and ``~/.claude.json`` as read. Claude
-        Code saves a sign-in under a lock this path does not take, so another
-        login in the store stays, with the config that came with it, and
-        nothing is written over a store that cannot be read. Returns what could
-        not be put back."""
-        current = self._seen_live_login()
-        if current == beside:
-            current = ""  # only the old key is left: no login is there
-        if current and oauth.credential_fingerprint(
-            current
-        ) != oauth.credential_fingerprint(live):
-            return []
+    @staticmethod
+    def _is_another_login(current: str | None, live: str, key: str) -> bool:
+        """Whether ``current``, the live store after a landing's clear, holds
+        a login other than ``live`` and the managed ``key``. An older copy of
+        ``live``'s own sign-in is not another one."""
+        if not current:
+            return False
+        if looks_like_api_key(current):
+            return current != key
+        found = oauth.extract_oauth_data(current) or {}
+        old = oauth.extract_oauth_data(live) or {}
+        name = "refreshToken" if found.get("refreshToken") else "accessToken"
+        if not found.get(name) or found[name] == old.get(name):
+            return False
+        times = (_refresh_expiry(current), _refresh_expiry(live),
+                 found.get("expiresAt"), old.get("expiresAt"))
+        if not all(isinstance(t, (int, float)) for t in times):
+            return True
+        at, old_at, ends, old_ends = times
+        return newer_login(at, old_at) or newer_login(old_at, at) or ends >= old_ends
+
+    def _write_login_back(self, live: str, key: str, before: dict) -> list[str]:
+        """Put back what a landing that failed took away, each part by itself:
+        the managed ``key``, the login ``live``, the ``oauthAccount`` of the
+        config ``before``. Claude Code saves a sign-in under a lock this path
+        does not take, so a login or key saved since the clear stays. Returns
+        what could not be put back."""
         lost = []
-        if current is None:
-            if live:
-                lost.append("login (the live store could not be read)")
-        else:
-            if live and not current:
-                write = self._write_credentials
-                if beside:
-                    # The key first, since its writer clears the login, then the
-                    # login by the writer that leaves the key.
-                    write = self._store._write_oauth_credentials
-                    with contextlib.suppress(Exception):  # reported below
-                        self._store._write_managed_credentials(beside)
+        # Both read before the key is written.
+        current = self._seen_live_login()
+        now = self._store._read_managed_key()
+        # Whether the old login is the live one when this returns.
+        old_live = current is not None and now in ("", key) and not (
+            self._is_another_login(current, live, key)
+        )
+        if key and not now:
+            step = "read"
+            try:
+                item = (CLAUDE_CODE_MANAGED_KEYCHAIN_SERVICE,
+                        macos_keychain.keychain_account_name())
+                if before.get("primaryApiKey") == key:
+                    step = "written back"
+                    self._store._update_global_config(
+                        lambda c: c.update(primaryApiKey=key))
+                elif not macos_keychain.get_password(*item):  # raises if locked
+                    step = "written back"
+                    macos_keychain.set_password(*item, key)
+            except Exception as e:
+                lost.append(f"API key could not be {step} ({e})")
+                old_live = old_live and key != live
+        if live and not looks_like_api_key(live):
+            if current is None:
+                lost.append("login could not be read")
+            elif old_live and (oauth.credential_fingerprint(current)
+                               != oauth.credential_fingerprint(live)):
+                # No login there, or an older copy. `_write_credentials` also
+                # clears a managed key, so it is not used beside one.
+                write = (self._store._write_oauth_credentials if key
+                         else self._write_credentials)
                 try:
-                    write(live)
+                    write(self._prepare_credentials_for_activation(live, current))
                 except Exception as e:
-                    lost.append(f"login ({e})")
-            if config_text is not None:
-                try:
-                    # After the login, whose write edits this file too.
-                    if config_path.read_text(encoding="utf-8") != config_text:
-                        atomic_write_text(config_path, config_text)
-                except Exception as e:
-                    lost.append(f"config ({e})")
-        if beside and self._store._read_managed_key() != beside:
-            lost.append("API key (the stash does not hold it)")
+                    lost.append(f"login could not be written back ({e})")
+                    old_live = False
+        account = before.get("oauthAccount")
+        if account and old_live:
+            try:  # That field alone: what was written since the clear stays.
+                self._store._update_global_config(
+                    lambda c: c.update(oauthAccount=account))
+            except Exception as e:
+                lost.append(f"oauthAccount could not be written back ({e})")
         return lost
 
     def _target_config(self, data: dict, account_num: str, email: str) -> str:
