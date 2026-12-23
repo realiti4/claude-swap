@@ -13788,38 +13788,19 @@ class ClaudeAccountSwitcher:
     ) -> dict:
         """Land on a slot that has no stored login, logged out.
 
-        An empty slot is a destination, not an error: it is what a roster
-        import leaves behind (the account LIST syncs across machines,
-        credentials deliberately do not), and the only way to fill one is to
-        be ON it and log in, because Claude Code writes a new login to
-        whichever account is active. Refusing made the one slot you needed to
-        reach the one slot you could not.
+        A roster import leaves such slots, and `/login` writes to the active
+        account, so filling one means being on it first. The live login is
+        cleared, or the slot would serve the previous account's token.
 
-        The live credential is cleared rather than left in place: an active
-        slot that keeps serving the PREVIOUS account's token lies about whose
-        quota is burning.
-
-        It is STASHED here rather than in the caller: one of the two call sites
-        returns before its rollback snapshot, so trusting the caller destroyed
-        the only copy of a live refresh token. ``_stash_live_credential``
-        raises on failure, and that raise is the license to clear.
-
-        ``oauthAccount`` goes too. Left behind, sequence.json and
-        ``~/.claude.json`` name different slots, and every later switch fails
-        the "empty read must not overwrite the departing backup" guard.
-
-        Refuses a SELF-landing: clearing the live login to reach the slot it
-        is already on costs a working credential and reaches nothing.
+        In this order: everything that can refuse, the stash of every login the
+        clear removes (the caller may have no rollback), the config and roster
+        writes, and the clear last. So a failure leaves the login, the config
+        and the roster as they were, except a clear that is only partly done:
+        nothing writes a login back, and the error says where it is kept.
         """
         if from_ref == to_ref:
-            # `--force` skips the already-active short-circuit deliberately —
-            # its job is to rewrite the live login from the stored backup —
-            # so it arrives here when that backup is absent. Being on the slot
-            # is the whole state this landing exists to produce, so there is
-            # nothing left to do but log in. Refuse before the clear: `from ==
-            # to` also makes `switched` False, and `switch_to`'s forced
-            # self-activation block then relabels the payload "Activated
-            # Account-N from stored backup" over a backup that does not exist.
+            # `--force` on a slot with no stored login. Clearing the live one
+            # would cost a login and reach nothing.
             raise SwitchError(
                 f"Already on Account-{target_account} ({target_email}), and "
                 f"it has no stored login to restore from. Run /login in "
@@ -13827,54 +13808,34 @@ class ClaudeAccountSwitcher:
             )
         active = self._store._read_active_credentials()
         live = active.value
-        # PRESENT BUT UNREADABLE is not ABSENT, and both are falsy. `""` means
-        # nothing is there and clearing costs nothing; `None` means a
-        # credential exists and could not be read, so the stash cannot run
-        # while the clear still can — `unlink` needs a writable DIRECTORY, not
-        # a readable file — and this method is reached from the
-        # direct-activation path BEFORE its rollback snapshot.
-        #
-        # `degraded` is the same refusal one step further out: the Keychain
-        # read failed and the file covered it, and Claude Code writes
-        # rotations Keychain-only on macOS, so those bytes can be a superseded
-        # generation while the current one sits in the item we could not read.
-        # Deleting the original on their word is the strongest possible way to
-        # trust bytes flagged as untrustworthy.
-        #
-        # A successful stash is the license to clear, and there is none.
+        # `""` is nothing there; `None` is a login that cannot be read; a
+        # degraded read may be an older generation than the one the clear
+        # deletes. Neither of the last two can be stashed.
         if live is None or active.degraded:
             raise CredentialReadError(
                 "The live credential may exist but cannot be read, so it "
                 "cannot be preserved before this slot's logged-out landing "
-                "clears it — and it may be the only copy. Fix what is blocking "
-                f"the read (a locked Keychain, permissions on "
-                f"{get_credentials_path()}) and retry."
+                "clears it, and it may be the only copy. Nothing was changed. "
+                "Fix what is blocking the read (a locked Keychain, permissions "
+                f"on {get_credentials_path()}) and retry."
             )
-        # VETO BEFORE ANYTHING, not merely before the unlink. `_clear_managed_key` refuses on a config
-        # that is present-and-unreadable, and that is a pure READ -- nothing
-        # about it becomes knowable by destroying the credential first. Left
-        # below the clears it fired with `.credentials.json` already gone: the
-        # command reported failure AND logged the user out, and this call site
-        # returns before the first `record_step`, so no rollback runs.
-        #
-        # Above the STASH for the same reason one step further back: the
-        # message says "Nothing was changed" and the stash writes a
-        # consume-gate entry plus its manifest, one per attempt, each
-        # holding the live credential and none of them claimed by anything.
         cfg_path = get_global_config_path()
         if cfg_path.exists() and self._store._read_global_config() is None:
             raise SwitchError(
                 f"{cfg_path.name} is unreadable, so landing on an empty slot "
-                "cannot confirm the previous account's managed key was "
-                "cleared — and a survivor keeps authenticating under this "
-                "slot's name. Nothing was changed. Repair the file and retry."
+                "cannot clear the previous account from it. Nothing was "
+                "changed. Repair the file and retry."
             )
-        # Same rule, for the read's last step. The clear below removes the item
-        # claude reads for this environment and never the fallback one, which
-        # belongs to a claude started without CLAUDE_CONFIG_DIR; the re-read
-        # then finds it and refuses, after the live item is already gone. A
-        # process pinned to file mode never asks that item and would re-read
-        # "empty"; the helper answers "unreadable" there instead.
+        keys, unreadable = self._store._read_managed_keys()
+        if unreadable:
+            raise CredentialReadError(
+                "A managed API key may be stored that cannot be read, so it "
+                "cannot be preserved before this slot's logged-out landing "
+                "clears it. Nothing was changed. Unlock the Keychain and retry."
+            )
+        # The clear removes this environment's item, never the fallback one (a
+        # claude started without CLAUDE_CONFIG_DIR): with a login there, or
+        # unasked, the slot would not read as logged out.
         other, unreadable = self._store._read_fallback_oauth_keychain()
         if other or unreadable:
             raise SwitchError(
@@ -13888,81 +13849,146 @@ class ClaudeAccountSwitcher:
                 "Keychain, or restart cswap if a failed Keychain write pinned "
                 "it to file mode. Then retry."
             )
+        previous = str((from_ref or {}).get("number") or "unmanaged")
         if live:
             self._stash_live_credential(
-                live,
-                "displaced-by-empty-slot",
-                str((from_ref or {}).get("number") or "unmanaged"),
-                None,
+                live, "displaced-by-empty-slot", previous, None
             )
-        # BOTH axes. `_read_active_credentials` answers for OAuth *and* a
-        # managed API key, so the stash above runs for either — but clearing
-        # only the OAuth one leaves a `primaryApiKey` live, and Claude Code
-        # keeps authenticating (and billing) as the account it belongs to,
-        # right after this announced "logged out".
-        residual_gone = self._store._clear_oauth_credential()
-        # BOTH axes report. The managed item shadows `primaryApiKey` the way
-        # the OAuth item shadows the file, and Claude Code reads it first.
-        residual_gone = self._store._clear_managed_key() and residual_gone
-        # RE-READ: both clears are best-effort, so neither says whether the
-        # live store is actually empty — and the `oauthAccount` pop below
-        # produces exactly the state the landed-empty fallback TRUSTS, so a
-        # failed clear leaves slot N serving the departed account's token.
-        #
-        # Three witnesses, none sufficient alone:
-        #   `!= ""`  — `None` is PRESENT-and-unreadable, and it is falsy.
-        #   `keychain_unavailable` — a failed delete does not flip the routing
-        #              cache, so the re-read falls through to the cleared FILE
-        #              over a Keychain that still holds the token.
-        #   `residual_gone` — under a pinned file mode nothing asks the
-        #              Keychain, so a survivor is invisible to any read; the
-        #              delete's own return is the only observation.
+        for key in keys:
+            if key != live:  # a managed key beside the login
+                self._stash_live_credential(
+                    key, "displaced-managed-key", previous, None
+                )
+
+        old_config = (
+            cfg_path.read_text(encoding="utf-8") if cfg_path.exists() else None
+        )
+        old_roster = self.sequence_file.read_text(encoding="utf-8")
+
+        def _undo() -> str:
+            """Restore by rename; names what could not be restored.
+
+            ``written`` holds, per file, the text before and the texts this
+            call can leave over it (None: restore whatever is there now,
+            which cswap's lock makes safe for the roster). A config another
+            writer changed since is left to it.
+            """
+            failed = []
+            for path, old, ours in written:
+                try:
+                    if ours is not None:
+                        now = path.read_text(encoding="utf-8")
+                        if now == old:
+                            continue
+                        if now not in ours:
+                            failed.append(f"{path.name} (changed since)")
+                            continue
+                    atomic_write_text(path, old)
+                except (OSError, ValueError) as e:  # ValueError: undecodable
+                    failed.append(f"{path.name} ({e})")
+            return ", ".join(failed)
+
+        kept = (
+            "The previous login is kept: in its account's stored backup, or "
+            "else in the stash (`cswap unclaimed`)."
+        )
+        # Each file is listed before its write, so an interrupt inside the
+        # write is undone too.
+        written: list[tuple[Path, str, tuple[str, ...] | None]] = []
+        try:
+            try:
+                if old_config is not None:
+                    existing = self._read_json(cfg_path)
+                    if isinstance(existing, dict) and existing.pop(
+                        "oauthAccount", None
+                    ):
+                        # As written, and as the managed-key clear rewrites it.
+                        keyless = {
+                            k: v for k, v in existing.items()
+                            if k != "primaryApiKey"
+                        }
+                        written.append((cfg_path, old_config, (
+                            json.dumps(existing, indent=2),
+                            json.dumps(keyless, indent=2),
+                        )))
+                        self._write_json(cfg_path, existing)
+                data["activeAccountNumber"] = int(target_account)
+                data["lastUpdated"] = get_timestamp()
+                written.append((self.sequence_file, old_roster, None))
+                self._write_json(self.sequence_file, data)
+            except (ClaudeSwitchError, OSError) as e:
+                raise SwitchError(
+                    f"Could not switch to Account-{target_account}: {e}. The "
+                    "live login was not touched."
+                ) from e
+
+            before = self._store._read_active_credentials()
+            if before.value is None or before.degraded:
+                raise SwitchError(
+                    "The live login could not be read again before clearing "
+                    "it, so it was left in place and nothing was switched. "
+                    "Unlock the Keychain or fix the credentials file and retry."
+                )
+            if before.value != live:
+                # A `/login` landed meanwhile. Clearing would delete it.
+                raise SwitchError(
+                    "The live login changed during the switch and was left in "
+                    f"place; nothing was switched. {kept}"
+                )
+        except BaseException as e:
+            failed = _undo()
+            if failed and isinstance(e, SwitchError):
+                raise SwitchError(f"{e} Could not restore {failed}.") from e
+            if failed:
+                self._logger.error("Could not restore %s", failed)
+            raise
+        gone = self._store._clear_oauth_credential()
+        # Both, and both verdicts: a managed key left live keeps billing.
+        gone = self._store._clear_managed_key() and gone
+        # A read alone misses a survivor under a pinned file mode, where the
+        # Keychain is not asked; the deletes' verdicts cover that.
         post = self._store._read_active_credentials()
-        if post.value != "" or post.keychain_unavailable or not residual_gone:
+        if post.value != "" or post.keychain_unavailable or not gone:
+            keys_left, unread = self._store._read_managed_keys()
+            if (
+                post.value == live
+                and not post.degraded
+                and not unread
+                and set(keys) <= set(keys_left)
+            ):
+                failed = _undo()
+                raise SwitchError(
+                    "The live login could not be cleared, so nothing was "
+                    "switched; it is still live. Resolve what is holding it (a "
+                    "locked Keychain, a read-only home) and retry."
+                    + (f" Could not restore {failed}. {kept}" if failed else "")
+                )
             raise SwitchError(
-                "The live credential could not be cleared, so landing on an "
-                "empty slot would leave the previous account's login active "
-                "under this slot's name. The credential is preserved in the "
-                "stash; resolve what is holding it (a locked Keychain, a "
-                "read-only home) and retry."
+                "The live login could only be partly cleared, and is not "
+                f"written back. {kept} Account-{target_account} is now the "
+                "active slot. Resolve what is holding the rest (a locked "
+                "Keychain, a read-only home), or switch to another account."
             )
-        config_path = get_global_config_path()
-        if config_path.exists():
-            existing = self._read_json(config_path)
-            if isinstance(existing, dict) and existing.pop("oauthAccount", None):
-                self._write_json(config_path, existing)
-        data["activeAccountNumber"] = int(target_account)
-        data["lastUpdated"] = get_timestamp()
-        self._write_json(self.sequence_file, data)
         self._logger.info(
-            f"Switched to empty account {target_account} ({target_email}) — "
-            f"logged out, awaiting login"
+            f"Switched to empty account {target_account} ({target_email}): "
+            "logged out, awaiting login"
         )
         note = (
-            f"Account-{target_account} has no stored credentials — you "
-            f"are now logged out. Run /login in Claude Code; the backup "
-            f"seeds itself on the next usage poll. (`cswap add` if it "
-            f"doesn't — seeding needs a reachable network and a "
-            f"non-degraded read.)"
+            f"Account-{target_account} has no stored credentials: you are now "
+            "logged out. Run /login in Claude Code; the backup seeds itself on "
+            "the next usage poll. (`cswap add` if it doesn't: seeding needs a "
+            "reachable network and a non-degraded read.)"
         )
-        # This return skips `_perform_switch`'s own emit block, so the one
-        # switch that clears the live login is the one that would otherwise
-        # say nothing; JSON callers read `needsLogin` instead.
+        # This return skips `_perform_switch`'s own output.
         if emit_output:
             print(f"{accent('Switched to')} Account-{target_account} ({target_email})")
             warning(note)
         return {
-            # No "switched": `_switch_result_from_op` derives it from
-            # `from != to` and ignores whatever an op says.
             "from": from_ref,
             "to": to_ref,
             "needsLogin": True,
-            # APPENDED, never substituted. Step 1 classifies the OUTGOING
-            # credential and may already have appended the ownership-mismatch
-            # warning -- the one naming the slot whose credential was stashed
-            # and the command that puts it back. Returning `[note]` dropped it,
-            # and only for JSON callers: `_warn` had already printed it for a
-            # human. The TUI and the menu bar are JSON callers.
+            # Appended: the classifier's warnings about the login left behind
+            # must reach the JSON callers too.
             "warnings": [*(warnings_out or []), note],
         }
 

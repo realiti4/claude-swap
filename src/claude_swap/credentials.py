@@ -1147,6 +1147,34 @@ class CredentialStore:
                 return key
         return ""
 
+    def _read_managed_keys(self) -> tuple[list[str], bool]:
+        """Every managed API key :meth:`_clear_managed_key` would remove, and
+        whether one of its places could not be read.
+
+        The Keychain item is asked whatever the profile and the routing state,
+        as the clear deletes it whatever they are.
+        """
+        keys: list[str] = []
+        unreadable = False
+        if self._host.platform == Platform.MACOS:
+            try:
+                value = macos_keychain.get_password(
+                    CLAUDE_CODE_MANAGED_KEYCHAIN_SERVICE,
+                    macos_keychain.keychain_account_name(),
+                )
+            except macos_keychain.KEYCHAIN_ERRORS as e:
+                self._host._logger.warning(f"Managed-key Keychain read failed: {e}")
+                unreadable = True
+            else:
+                if value:
+                    keys.append(value)
+        cfg = self._read_global_config()
+        if cfg is None:
+            unreadable = unreadable or get_global_config_path().exists()
+        elif isinstance(cfg.get("primaryApiKey"), str) and cfg["primaryApiKey"]:
+            keys.append(cfg["primaryApiKey"])
+        return keys, unreadable
+
     def _read_global_config(self) -> dict | None:
         """Read and parse ``~/.claude.json``, or None when absent/unreadable."""
         path = get_global_config_path()

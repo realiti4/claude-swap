@@ -44,7 +44,10 @@ from claude_swap.models import Platform, normalize_alias
 from claude_swap.paths import get_backup_root, get_credentials_path
 from claude_swap.session import mark_session_stale
 from claude_swap.settings import AutoSwitchSettings, save_settings, set_setting, settings_path
-from claude_swap.credentials import ActiveCredentials
+from claude_swap.credentials import (
+    CLAUDE_CODE_MANAGED_KEYCHAIN_SERVICE,
+    ActiveCredentials,
+)
 from claude_swap.switcher import (
     CLAUDE_CODE_KEYCHAIN_SERVICE,
     LOGIN_RESTORE_SETTLE_FLOOR_S,
@@ -31037,6 +31040,268 @@ class TestAnEmptySlotLandingAgreesWithTheReadAboutItsStores:
         assert fresh._store._read_active_credentials().value == "", (
             "the landing reported success over a store the read still finds"
         )
+
+class TestALandingThatFailsLeavesWhatWasThere:
+    """Landing on an empty slot clears the live login last, so whatever fails
+    before that leaves the login, the config and the roster as they were."""
+
+    _setup = TestSwitchSkipsBrokenSlots._setup
+    _seed = TestSwitchSkipsBrokenSlots._seed
+
+    _LIVE = json.dumps({"claudeAiOauth": {
+        "accessToken": "sk-1-live", "refreshToken": "rt-1-live",
+    }})
+    _KEY = "a-managed-key"
+
+    def _world(self, temp_home: Path, *, key: bool = False):
+        s = self._setup(temp_home)
+        self._seed(s, 1, "a@example.com")
+        self._seed(s, 2, "b@example.com", creds=False)
+        get_credentials_path().write_text(self._LIVE)
+        config = {"oauthAccount": {
+            "emailAddress": "a@example.com", "accountUuid": "uuid-1",
+        }}
+        if key:
+            config["primaryApiKey"] = self._KEY
+        get_global_config_path().write_text(json.dumps(config))
+        return s
+
+    @staticmethod
+    def _state(s) -> tuple:
+        data = s._get_sequence_data()
+        return (
+            get_credentials_path().read_text(),
+            get_global_config_path().read_text(),
+            data["activeAccountNumber"],
+        )
+
+    @staticmethod
+    def _land(s, caller: str):
+        """The two callers: after the outgoing backup, and direct activation."""
+        return s._perform_switch(
+            "2", emit_output=False, force_activate=caller == "force",
+        )
+
+    @staticmethod
+    def _stashed(s) -> dict:
+        return {
+            (row or {})["reason"]: s._store._read_unclaimed_credential(entry)[0]
+            for entry, row in s._store._list_unclaimed_credentials().items()
+        }
+
+    @pytest.mark.parametrize("caller", ["switch", "force"])
+    @pytest.mark.parametrize("failing", ["config", "roster"])
+    def test_a_failed_write_leaves_the_login_and_the_config(
+        self, temp_home: Path, caller: str, failing: str,
+    ):
+        s = self._world(temp_home, key=True)
+        before = self._state(s)
+        real = s._write_json
+
+        def full_disk(path, data):
+            landing = data.get("activeAccountNumber") == 2
+            config = path == get_global_config_path() and "oauthAccount" not in data
+            if (failing == "config" and config) or (
+                failing == "roster" and path == s.sequence_file and landing
+            ):
+                raise OSError(28, "No space left on device")
+            real(path, data)
+
+        with patch.object(s, "_write_json", full_disk), pytest.raises(
+            SwitchError, match="login was not touched"
+        ):
+            self._land(s, caller)
+
+        assert self._state(s) == before
+
+    @pytest.mark.parametrize("caller", ["switch", "force"])
+    def test_a_clear_that_clears_nothing_undoes_the_writes(
+        self, temp_home: Path, caller: str,
+    ):
+        s = self._world(temp_home)
+        before = self._state(s)
+        real_unlink = Path.unlink
+
+        def read_only(path, *args, **kwargs):
+            if path == get_credentials_path():
+                raise OSError(30, "Read-only file system")
+            return real_unlink(path, *args, **kwargs)
+
+        with patch.object(Path, "unlink", read_only), pytest.raises(
+            SwitchError, match="nothing was switched"
+        ):
+            self._land(s, caller)
+
+        assert self._state(s) == before
+
+    @pytest.mark.parametrize("key", ["empty-string", "also-in-the-keychain"])
+    def test_a_clear_that_only_edits_the_config_is_undone_too(
+        self, temp_home: Path, monkeypatch, block_real_keychain, key: str,
+    ):
+        """The managed-key clear takes ``primaryApiKey`` out of the config
+        this call wrote, which is still this call's own text."""
+        s = self._world(temp_home)
+        config = json.loads(get_global_config_path().read_text())
+        config["primaryApiKey"] = "" if key == "empty-string" else self._KEY
+        get_global_config_path().write_text(json.dumps(config))
+        if key == "also-in-the-keychain":
+            s.platform = Platform.MACOS
+            block_real_keychain.data[(
+                CLAUDE_CODE_MANAGED_KEYCHAIN_SERVICE,
+                macos_keychain.keychain_account_name(),
+            )] = self._KEY
+
+            def locked(service, account):
+                if service == CLAUDE_CODE_MANAGED_KEYCHAIN_SERVICE:
+                    raise KeychainError("locked")
+
+            monkeypatch.setattr(macos_keychain, "delete_password", locked)
+        real_unlink = Path.unlink
+
+        def read_only(path, *args, **kwargs):
+            if path == get_credentials_path():
+                raise OSError(30, "Read-only file system")
+            return real_unlink(path, *args, **kwargs)
+
+        with patch.object(Path, "unlink", read_only), pytest.raises(
+            SwitchError, match="nothing was switched"
+        ) as refused:
+            self._land(s, "switch")
+
+        assert "Could not restore" not in str(refused.value)
+        assert json.loads(get_global_config_path().read_text()) == config
+        assert get_credentials_path().read_text() == self._LIVE
+        assert s._get_sequence_data()["activeAccountNumber"] == 1
+
+    def test_a_partly_done_clear_writes_nothing_back(self, temp_home: Path):
+        s = self._world(temp_home, key=True)
+
+        with patch.object(
+            s._store, "_clear_managed_key", return_value=False
+        ), pytest.raises(SwitchError, match="partly cleared.*cswap unclaimed"):
+            self._land(s, "force")
+
+        assert not get_credentials_path().exists()
+        config = json.loads(get_global_config_path().read_text())
+        assert "oauthAccount" not in config
+        assert s._get_sequence_data()["activeAccountNumber"] == 2
+        assert self._stashed(s)["displaced-by-empty-slot"] == self._LIVE
+
+    def test_a_managed_key_beside_the_login_is_stashed_before_the_clear(
+        self, temp_home: Path,
+    ):
+        s = self._world(temp_home, key=True)
+
+        self._land(s, "switch")
+
+        assert self._stashed(s)["displaced-managed-key"] == self._KEY
+        assert "primaryApiKey" not in json.loads(
+            get_global_config_path().read_text()
+        )
+
+    def test_a_key_that_cannot_be_stashed_refuses_the_landing(
+        self, temp_home: Path,
+    ):
+        s = self._world(temp_home, key=True)
+        before = self._state(s)
+        real = s._store._write_unclaimed_credential
+
+        def full_disk(credentials, meta):
+            if credentials == self._KEY:
+                raise OSError(28, "No space left on device")
+            return real(credentials, meta)
+
+        with patch.object(
+            s._store, "_write_unclaimed_credential", full_disk
+        ), pytest.raises(OSError):
+            self._land(s, "force")
+
+        assert self._state(s) == before
+
+    def test_an_unreadable_managed_key_refuses_before_any_change(
+        self, temp_home: Path,
+    ):
+        s = self._world(temp_home)
+        s.platform = Platform.MACOS
+        before = self._state(s)
+        real = macos_keychain.get_password
+
+        def denied(service, account, *args, **kwargs):
+            if service == "Claude Code":
+                raise KeychainError("denied")
+            return real(service, account, *args, **kwargs)
+
+        with patch.object(
+            macos_keychain, "get_password", denied
+        ), pytest.raises(ClaudeSwitchError, match="managed API key"):
+            self._land(s, "force")
+
+        assert self._state(s) == before
+        assert self._stashed(s) == {}
+
+    @pytest.mark.parametrize("meanwhile, raised, message", [
+        ("another-login", SwitchError, "changed during the switch"),
+        ("unreadable", SwitchError, "could not be read again"),
+        ("interrupt", KeyboardInterrupt, None),
+    ])
+    def test_an_exit_before_the_clear_undoes_the_writes(
+        self, temp_home: Path, meanwhile: str, raised: type, message: str,
+    ):
+        s = self._world(temp_home)
+        _, config, active = self._state(s)
+        newer = json.dumps({"claudeAiOauth": {
+            "accessToken": "sk-new", "refreshToken": "rt-new",
+        }})
+        write = s._write_json
+        read = s._store._read_active_credentials
+        landed = []
+
+        def writing(path, data):
+            write(path, data)
+            if path != s.sequence_file:
+                return
+            landed.append(1)
+            if meanwhile == "another-login":
+                get_credentials_path().write_text(newer)
+            elif meanwhile == "interrupt":
+                raise KeyboardInterrupt
+
+        def reading():
+            if landed and meanwhile == "unreadable":
+                return ActiveCredentials(self._LIVE, True, True)
+            return read()
+
+        with patch.object(s, "_write_json", writing), patch.object(
+            s._store, "_read_active_credentials", reading
+        ), pytest.raises(raised, match=message):
+            self._land(s, "force")
+
+        live = newer if meanwhile == "another-login" else self._LIVE
+        assert self._state(s) == (live, config, active)
+
+    @pytest.mark.parametrize("theirs", [
+        b'{"oauthAccount": {"emailAddress": "n@example.com"}}', b"\xff\xfe",
+    ], ids=["another-login", "undecodable"])
+    def test_a_config_written_meanwhile_is_not_rolled_back(
+        self, temp_home: Path, theirs: bytes,
+    ):
+        s = self._world(temp_home)
+        write = s._write_json
+
+        def writing(path, data):
+            write(path, data)
+            if path == s.sequence_file:
+                get_credentials_path().write_text("{}")
+                get_global_config_path().write_bytes(theirs)
+
+        with patch.object(s, "_write_json", writing), pytest.raises(
+            SwitchError, match="Could not restore .claude.json"
+        ):
+            self._land(s, "force")
+
+        assert get_global_config_path().read_bytes() == theirs
+        assert s._get_sequence_data()["activeAccountNumber"] == 1
+
 
 def test_keychain_blind_probes_rather_than_reading_an_unset_cache(
     temp_home: Path, monkeypatch
