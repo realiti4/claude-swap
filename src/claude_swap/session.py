@@ -1506,7 +1506,7 @@ class SessionManager:
         """
         switcher = self.switcher
         # The seed replaces the profile's login, so a newer one is saved to the
-        # slot first and seeded from there. The read is strict: the lenient one
+        # slot first and seeded from there. Both reads are strict: a lenient one
         # answers the older seed file for a Keychain item it cannot read. A
         # profile marked stale is due to be replaced, readable or not.
         profile = None
@@ -1518,9 +1518,12 @@ class SessionManager:
             except CredentialReadError as e:
                 raise self._unreadable_profile_error(account_num) from e
         if switcher._session_profile_ahead(account_num, email, org_uuid, profile):
-            adopted = switcher._adopt_session_credential_locked(
-                account_num, email, org_uuid
-            )
+            try:
+                adopted = switcher._adopt_session_credential_locked(
+                    account_num, email, org_uuid, strict=True
+                )
+            except CredentialReadError as e:
+                raise self._unreadable_profile_error(account_num) from e
             if adopted:
                 return
             if adopted is not None:
