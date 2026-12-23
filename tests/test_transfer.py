@@ -7,6 +7,7 @@ import json
 import os
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 from unittest.mock import patch
@@ -15,6 +16,7 @@ import pytest
 
 from claude_swap import macos_keychain, oauth
 from claude_swap.exceptions import TransferError
+from claude_swap.locking import FileLock
 from claude_swap.macos_keychain import KeychainError
 from claude_swap.models import Platform
 from claude_swap.paths import get_credentials_path
@@ -284,6 +286,86 @@ class TestAliasTransfer:
 # ---------------------------------------------------------------------------
 # Selective export
 # ---------------------------------------------------------------------------
+
+
+class TestImportUnderTheLock:
+    """import reads, decides and writes each account in one locked step."""
+
+    def test_an_account_added_while_an_entry_is_written_is_kept(
+        self, temp_home: Path
+    ):
+        s = _linux_switcher(temp_home)
+        _seed_account(s, 1, "alice@example.com")
+        _seed_account(s, 2, "bob@example.com")
+        out = temp_home / "both.cswap"
+        export_accounts(s, str(out))
+        for num in ("1", "2"):
+            s.remove_account(num, assume_yes=True)
+
+        write_creds, write_json = s._write_account_credentials, s._write_json
+        held = []
+        other = threading.Thread(
+            target=lambda: _linux_switcher(temp_home).add_account_from_token(
+                "tok-c", "carol@example.com"
+            )
+        )
+
+        def is_held() -> bool:
+            lock = FileLock(s.lock_file)
+            free = lock.acquire(timeout=0)
+            if free:
+                lock.release()
+            return not free
+
+        def creds(*args):
+            held.append(is_held())
+            if other.ident is None:
+                other.start()
+                other.join(1)  # done by then, unless it waits for the lock
+            write_creds(*args)
+
+        def roster(path, data):
+            if path == s.sequence_file:
+                held.append(is_held())
+            write_json(path, data)
+
+        with patch.object(s, "_write_account_credentials", creds), \
+             patch.object(s, "_write_json", roster):
+            import_accounts(s, str(out))
+        other.join()
+
+        emails = [a["email"] for a in s._get_sequence_data()["accounts"].values()]
+        assert sorted(emails) == [
+            "alice@example.com", "bob@example.com", "carol@example.com",
+        ]
+        assert held and all(held)
+
+    def test_an_alias_taken_after_the_file_was_checked_is_dropped(
+        self, temp_home: Path, capsys
+    ):
+        s = _linux_switcher(temp_home)
+        _seed_account(s, 1, "alice@example.com", alias="work")
+        out = temp_home / "alice.cswap"
+        export_accounts(s, str(out))
+        s.remove_account("1", assume_yes=True)
+        _seed_account(s, 2, "bob@example.com")
+        setup = s._setup_directories
+
+        def take_the_alias():
+            setup()
+            _linux_switcher(temp_home).set_alias("2", "work")
+
+        with patch.object(s, "_setup_directories", take_the_alias):
+            import_accounts(s, str(out))
+
+        aliases = [
+            (a["email"], a.get("alias"))
+            for a in s._get_sequence_data()["accounts"].values()
+        ]
+        assert sorted(aliases) == [
+            ("alice@example.com", None), ("bob@example.com", "work"),
+        ]
+        assert "dropping the imported alias" in capsys.readouterr().err
 
 
 class TestSelectiveExport:
