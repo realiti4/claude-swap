@@ -1452,6 +1452,151 @@ class TestBootstrap:
 # ---------------------------------------------------------------------------
 
 
+class TestRelocationReadsTheProfile:
+    """Swap and move carry the backup to another slot key. They read the
+    profile's login strictly first: the older seed file must not stand in for
+    a Keychain item that cannot be read."""
+
+    @staticmethod
+    def _profile(
+        switcher, num: str, email: str, login: str, link_target: Path | None = None
+    ) -> Path:
+        """A profile that has run: ``login`` in its Keychain item (the target's
+        with ``link_target``) over the older seed file."""
+        session_dir = session_dir_for(switcher.backup_dir, num, email)
+        if link_target:
+            session_dir.parent.mkdir(parents=True, exist_ok=True)
+            link_target.mkdir()
+            session_dir.symlink_to(link_target)
+        else:
+            session_dir.mkdir(parents=True)
+        (session_dir / ".claude.json").write_text(CONFIG)
+        (session_dir / ".credentials.json").write_text(CREDS)
+        macos_keychain.set_password(
+            keychain_service_name(link_target or session_dir),
+            session_mod._keychain_account_name(), login,
+        )
+        return session_dir
+
+    @staticmethod
+    def _slots(switcher) -> tuple:
+        return (
+            switcher.sequence_file.read_text(),
+            switcher.read_account_credentials("1", "account1@example.com"),
+            switcher.read_account_credentials(ACCOUNT_NUM, ACCOUNT_EMAIL),
+            switcher.read_account_credentials("5", ACCOUNT_EMAIL),
+        )
+
+    @pytest.mark.parametrize("command, linked", [
+        ("move_account", True), ("move_account", False),
+        ("swap_accounts", True),
+    ], ids=["move-linked-target", "move-own-item", "swap-linked-target"])
+    def test_an_unreadable_profile_item_refuses_the_relocation(
+        self, seeded_switcher, monkeypatch, tmp_path, command, linked
+    ):
+        if linked and not _host_can_symlink(tmp_path):
+            pytest.skip("this host cannot create symlinks")
+        target = tmp_path / "leased" if linked else None
+        session_dir = self._profile(
+            seeded_switcher, ACCOUNT_NUM, ACCOUNT_EMAIL, ROTATED_CREDS, target
+        )
+        before = self._slots(seeded_switcher)
+        read = TestBootstrap._lock_the_profile_item(
+            monkeypatch, target or session_dir
+        )
+
+        with pytest.raises(SessionError, match="nothing was moved"):
+            getattr(seeded_switcher, command)(
+                ACCOUNT_NUM, "5" if command == "move_account" else "1"
+            )
+
+        assert self._slots(seeded_switcher) == before
+        assert read(
+            keychain_service_name(target or session_dir),
+            session_mod._keychain_account_name(),
+        ) == ROTATED_CREDS
+        assert (session_dir / ".credentials.json").read_text() == CREDS
+        assert not session_mod.is_session_stale(session_dir)
+
+    def test_a_swap_reads_both_profiles_before_its_first_write(
+        self, seeded_switcher, monkeypatch
+    ):
+        """The first slot's newer login is not adopted into its backup when
+        the second slot then refuses the swap."""
+        self._profile(seeded_switcher, ACCOUNT_NUM, ACCOUNT_EMAIL, ROTATED_CREDS)
+        second = self._profile(
+            seeded_switcher, "1", "account1@example.com", CREDS
+        )
+        before = self._slots(seeded_switcher)
+        TestBootstrap._lock_the_profile_item(monkeypatch, second)
+
+        with pytest.raises(SessionError, match="nothing was moved"):
+            seeded_switcher.swap_accounts(ACCOUNT_NUM, "1")
+
+        assert self._slots(seeded_switcher) == before
+
+    def test_the_login_read_strictly_is_the_one_adopted(
+        self, seeded_switcher, monkeypatch
+    ):
+        """An item that locks after that read is not read a second time."""
+        session_dir = self._profile(
+            seeded_switcher, ACCOUNT_NUM, ACCOUNT_EMAIL, ROTATED_CREDS
+        )
+        TestBootstrap._lock_the_profile_item(
+            monkeypatch, session_dir, readable_reads=1
+        )
+
+        seeded_switcher.move_account(ACCOUNT_NUM, "5")
+
+        assert seeded_switcher.read_account_credentials(
+            "5", ACCOUNT_EMAIL
+        ) == ROTATED_CREDS
+
+    @pytest.mark.parametrize("profile", ["marked-stale", "no-directory"])
+    def test_a_profile_with_no_login_to_keep_does_not_stop_a_move(
+        self, seeded_switcher, monkeypatch, profile
+    ):
+        session_dir = session_dir_for(
+            seeded_switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
+        )
+        if profile == "marked-stale":
+            self._profile(
+                seeded_switcher, ACCOUNT_NUM, ACCOUNT_EMAIL, ROTATED_CREDS
+            )
+            _mark_stale(session_dir)
+        TestBootstrap._lock_the_profile_item(monkeypatch, session_dir)
+
+        seeded_switcher.move_account(ACCOUNT_NUM, "5")
+
+        assert seeded_switcher.read_account_credentials(
+            "5", ACCOUNT_EMAIL
+        ) == CREDS
+
+    def test_a_delete_that_fails_marks_the_profile_without_reading_its_item(
+        self, seeded_switcher, monkeypatch
+    ):
+        """A read that changes nothing can hang for seconds under the lock."""
+        session_dir = self._profile(
+            seeded_switcher, ACCOUNT_NUM, ACCOUNT_EMAIL, ROTATED_CREDS
+        )
+        TestBootstrap._lock_the_profile_item(monkeypatch, session_dir)
+        reads = []
+        read = macos_keychain.get_password
+        monkeypatch.setattr(
+            macos_keychain, "get_password",
+            lambda service, account: (
+                reads.append(service), read(service, account)
+            )[1],
+        )
+
+        seeded_switcher._invalidate_session_credentials(
+            ACCOUNT_NUM, ACCOUNT_EMAIL
+        )
+
+        assert keychain_service_name(session_dir) not in reads
+        assert session_mod.is_session_stale(session_dir)
+
+
 class TestIsSessionValid:
     @pytest.fixture
     def valid_payload(self):
