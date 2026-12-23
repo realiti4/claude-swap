@@ -1377,6 +1377,14 @@ class SessionManager:
                     "in as this account and re-add it: cswap --add-account "
                     f"--slot {account_num}"
                 ),
+                "stash-unreadable": (
+                    "the stored login may be spent: a login set aside by an "
+                    "earlier refresh may be waiting, and it cannot be read. "
+                    "Unlock the Keychain or make the file readable, then "
+                    "retry. `cswap unclaimed` lists the entries. `cswap "
+                    "unclaimed --purge ID` removes one that stays unreadable, "
+                    "and drops the login saved in it."
+                ),
                 "stash-write-failed": (
                     "the stored login is spent, and the refreshed one could "
                     "not be written back. Fix the storage failure, then retry."

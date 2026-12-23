@@ -1145,7 +1145,7 @@ class TestBootstrap:
         ("live-store-current", "second Claude Code"),
         ("lineage-condemned", "another account"),
         ("stash-write-failed", "spent"),
-        ("stash-unreadable", None),
+        ("stash-unreadable", "cswap unclaimed --purge ID"),
         ("live-store-unreadable", None),
     ])
     def test_a_deferred_refresh_refuses_or_carries_on_by_its_kind(
