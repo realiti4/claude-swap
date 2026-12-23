@@ -5349,11 +5349,10 @@ class ClaudeAccountSwitcher:
         # which returns without popping the memo — so contention retries.
         with FileLock(self.lock_file):
             # RE-DERIVED HERE, not trusted from the caller's pre-lock scan.
-            # `swap_accounts` and `move_account` hold this lock and
-            # `remove_account` holds none, so the roster can move while the
-            # lock is waited out: a stale (slot, address) pair writes a live
-            # refresh token back for a slot the user deleted, or an orphan
-            # .enc under an address no reader of the slot recomputes.
+            # Another holder can change the list while this one waits for the
+            # lock: a stale (slot, address) pair writes a live refresh token
+            # back for a slot the user deleted, or an orphan .enc under an
+            # address no reader of the slot recomputes.
             data = self._get_sequence_data() or {}
             owner = self._slot_owning_resolved_identity(data, resolved)
             if not owner:
@@ -6804,16 +6803,6 @@ class ClaudeAccountSwitcher:
                 )
             raise
 
-        # After the roster write: it rewrites the live file, which a restore
-        # of the slot does not put back.
-        if adopted_live:
-            try:
-                self._store._sync_active_credentials_file_to_adopted_login(
-                    credentials, slot=num, email=email,
-                )
-            except Exception as e:
-                self._logger.error(f"Live credentials file not updated: {e}")
-
         # The roster no longer names what left, so a file that stays behind is
         # a stale one, never a wrong read.
         for old_num, old_email in leaving:
@@ -6830,6 +6819,16 @@ class ClaudeAccountSwitcher:
                 self._logger.error(
                     f"Stale backup left under old key {old_num} ({old_email}): {e}"
                 )
+        # After the roster write: it rewrites the live file, which a restore
+        # of the slot does not put back. And after the cleanup: a copy it
+        # deletes is no reason to skip stashing the file's login.
+        if adopted_live:
+            try:
+                self._store._sync_active_credentials_file_to_adopted_login(
+                    credentials, slot=num, email=email,
+                )
+            except Exception as e:
+                self._logger.error(f"Live credentials file not updated: {e}")
         if displaced:
             try:
                 self._prune_mappings(displaced[1], displaced[2])

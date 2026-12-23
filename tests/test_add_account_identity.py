@@ -814,6 +814,66 @@ def test_adopting_a_keychain_login_syncs_the_stale_plaintext_file(
     )
 
 
+def _login(tag: str) -> str:
+    return json.dumps({"claudeAiOauth": {
+        "accessToken": f"sk-ant-oat01-{tag}", "refreshToken": f"rt-{tag}",
+        "expiresAt": 99999999999000}})
+
+
+def _add_over_a_file_login(s, temp_home, **add):
+    """``add_account`` on macOS while ``.credentials.json`` holds login-a."""
+    s.platform = Platform.MACOS
+    cred_file = temp_home / ".claude" / ".credentials.json"
+    cred_file.write_text(_login("login-a"), encoding="utf-8")
+    with patch.object(s, "_read_capture_credentials", return_value=_login("login-b")), \
+         patch("claude_swap.oauth.fetch_oauth_profile",
+               return_value={"uuid": "u-ax", "email": "ax@example.com",
+                             "organizationUuid": ""}):
+        s.add_account(**add)
+    return cred_file
+
+
+def test_an_add_over_the_same_address_stashes_the_occupants_file_login(
+    temp_home: Path, mock_claude_config: Path,
+):
+    """The occupant has the new login's backup key, so its ``.prev`` is not a
+    copy that stays."""
+    s = _switcher(temp_home, mock_claude_config, "ax@example.com")
+    data = s._get_sequence_data()
+    data["accounts"]["3"] = {
+        "email": "ax@example.com", "uuid": "u-old",
+        "organizationUuid": "org-old", "organizationName": "Old",
+    }
+    data["sequence"] = [3]
+    s._write_json(s.sequence_file, data)
+    s._write_account_credentials("3", "ax@example.com", _login("login-a"))
+
+    cred_file = _add_over_a_file_login(s, temp_home, slot=3, assume_yes=True)
+
+    assert cred_file.read_text(encoding="utf-8") == _login("login-b")
+    assert any(
+        "rt-login-a" in s._store._read_unclaimed_credential(eid)[0]
+        for eid in s._store._list_unclaimed_credentials()
+    )
+
+
+def test_an_add_in_place_brings_the_plaintext_file_along(
+    temp_home: Path, mock_claude_config: Path,
+):
+    s = _switcher(temp_home, mock_claude_config, "ax@example.com")
+    data = s._get_sequence_data()
+    data["accounts"]["1"] = {
+        "email": "ax@example.com", "uuid": "u-ax",
+        "organizationUuid": "", "organizationName": "",
+    }
+    data["sequence"] = [1]
+    s._write_json(s.sequence_file, data)
+
+    cred_file = _add_over_a_file_login(s, temp_home)
+
+    assert cred_file.read_text(encoding="utf-8") == _login("login-b")
+
+
 def test_sync_stamps_the_mirror_file_to_the_keychains_own_mdat(
     temp_home: Path, mock_claude_config: Path, monkeypatch,
 ):
