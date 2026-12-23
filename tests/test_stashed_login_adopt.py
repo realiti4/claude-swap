@@ -1206,6 +1206,28 @@ class TestAnUnresolvedStashRowHealsOnLineage:
             oauth.credential_fingerprint(g2)
         assert entry_id not in switcher._store._list_unclaimed_credentials()
 
+    @pytest.mark.parametrize("stripped_already", [False, True],
+                             ids=["its-own-ids", "ids-cswap-removed"])
+    def test_ids_of_another_account_in_the_login_refuse_it(
+            self, switcher, stripped_already):
+        """The stamp fits this slot, but the login names slot 1's account.
+        Ids the strip removed from this login before are not its own."""
+        g1 = self._g1()
+        switcher._write_account_credentials("2", "owner@example.com", g1)
+        _strike(switcher, creds=g1)
+        blob = json.loads(self._g2())
+        blob["claudeAiOauth"]["accountUuid"] = "uuid-1"
+        g2 = json.dumps(blob)
+        entry_id = self._stash_unresolved(switcher, g2)
+        if stripped_already:
+            switcher._store._stripped_ids_marker().write_text(
+                oauth.credential_fingerprint(g2), encoding="utf-8")
+
+        assert switcher._adopt_stashed_login_for_slot(
+            "2", "owner@example.com") is stripped_already
+        assert (entry_id in switcher._store._list_unclaimed_credentials()) \
+            is not stripped_already
+
     def test_a_different_lineage_stamp_is_refused(self, switcher):
         """CONTROL (a): 8s past the 5s jitter is a DIFFERENT login, not a
         rotation of G1 -- the stash row is not proven to be this slot's."""

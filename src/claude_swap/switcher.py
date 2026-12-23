@@ -10685,10 +10685,18 @@ class ClaudeAccountSwitcher:
                         isinstance(ends, (int, float)) and ends > held
                     ):
                         continue
-                if via_lineage and not self._unresolved_row_is_slots_own_rotation(
-                    num, stored, creds, data
-                ):
-                    continue
+                if via_lineage:
+                    # Ids inside the login outrank a stamp that fits. Ids the
+                    # strip removed from it before are not its own.
+                    ids = oauth.login_account_ids(
+                        self._store._without_stripped_ids(creds)
+                    )
+                    if ids and self._login_ids_fit_slot(record, *ids) is False:
+                        continue
+                    if not self._unresolved_row_is_slots_own_rotation(
+                        num, stored, creds, data
+                    ):
+                        continue
                 try:
                     # attributed=True: on the uuid/email arms, `r_uuid`/
                     # `r_email` were just matched above against this slot's
