@@ -33,6 +33,8 @@ ROTATED = _creds("rt-rotated", 99_999_999_999_999)
 def gate(temp_home, mock_claude_config, sample_sequence_data, monkeypatch):
     s = ClaudeAccountSwitcher()
     s._setup_directories()
+    # The refresh defers unless slot 1 holds the account it is called for.
+    sample_sequence_data["accounts"]["1"]["email"] = "a@example.com"
     s._write_json(s.sequence_file, sample_sequence_data)
     s._write_account_credentials("1", "a@example.com", SPENT)
     # WITHOUT THIS THE GATE DEFERS BEFORE THE POST and the whole file is
