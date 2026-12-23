@@ -6765,46 +6765,71 @@ class TestAddAccountSlot:
             switcher.add_account(slot=slot)
         return switcher
 
-    @pytest.mark.parametrize("taken", [False, True], ids=["free-slot", "taken-slot"])
+    @pytest.mark.parametrize(
+        "slot, taken, named",
+        [(5, False, True), (5, True, False), (99, False, True), (100, False, False)],
+        ids=["free-slot", "taken-slot", "last-movable-slot", "beyond-move"],
+    )
     def test_a_move_nobody_can_answer_fails_and_writes_nothing(
-        self, temp_home, taken
+        self, temp_home, slot, taken, named
     ):
         if taken:
-            self._add(temp_home, "b@example.com", 5)
+            self._add(temp_home, "b@example.com", slot)
         switcher = self._add(temp_home, "a@example.com", 2)
         before = switcher._get_sequence_data()
 
-        with pytest.raises(ClaudeSwitchError, match="no terminal") as refused:
-            self._add(temp_home, "a@example.com", 5, side_effect=EOFError)
+        with pytest.raises(ClaudeSwitchError, match="no answer could be read") as refused:
+            self._add(temp_home, "a@example.com", slot, side_effect=EOFError)
 
         assert switcher._get_sequence_data() == before
-        assert ("cswap move 2 5" in str(refused.value)) is not taken
-        if not taken:  # the route the message names asks nothing
-            switcher.move_account("2", "5")
-            self._add(temp_home, "a@example.com", 5, side_effect=AssertionError)
-            assert list(switcher._get_sequence_data()["accounts"]) == ["5"]
+        assert (f"cswap move 2 {slot}" in str(refused.value)) is named
+        if named:  # the route the message names asks nothing
+            switcher.move_account("2", str(slot))
+            self._add(temp_home, "a@example.com", slot, side_effect=AssertionError)
+            assert list(switcher._get_sequence_data()["accounts"]) == [str(slot)]
 
-    @pytest.mark.parametrize("changed", ["1", "3"], ids=["emptied-slot", "target-slot"])
+    @pytest.mark.parametrize(
+        "target, changed, field, value",
+        [
+            (3, "1", "email", "c@example.com"),
+            (3, "3", "email", "c@example.com"),
+            (3, "3", "organizationUuid", "org-other"),
+            (5, "5", "email", "c@example.com"),
+        ],
+        ids=["emptied-slot", "target-slot", "other-org", "free-slot-filled"],
+    )
     def test_a_slot_reassigned_while_the_question_is_open_deletes_nothing(
-        self, temp_home, changed
+        self, temp_home, target, changed, field, value
     ):
         self._add(temp_home, "b@example.com", 3)
         switcher = self._add(temp_home, "a@example.com", 1)
+        edited = {}
 
         def reassign_then_yes(_prompt):
             data = switcher._get_sequence_data()
-            data["accounts"][changed]["email"] = "c@example.com"
+            data["accounts"].setdefault(changed, {})[field] = value
             switcher._write_json(switcher.sequence_file, data)
+            edited.update(data)
             return "y"
 
         with patch.object(ClaudeAccountSwitcher, "_delete_account_files") as delete, \
-             pytest.raises(ClaudeSwitchError, match=f"Slot {changed} changed"):
-            self._add(temp_home, "a@example.com", 3, side_effect=reassign_then_yes)
+             pytest.raises(ClaudeSwitchError, match=f"Slot {changed} now holds"):
+            self._add(temp_home, "a@example.com", target, side_effect=reassign_then_yes)
 
         delete.assert_not_called()
-        accounts = switcher._get_sequence_data()["accounts"]
-        assert accounts[changed]["email"] == "c@example.com"
-        assert sorted(accounts) == ["1", "3"]
+        assert switcher._get_sequence_data() == edited
+
+    def test_a_disable_made_while_the_question_is_open_is_kept(self, temp_home):
+        switcher = self._add(temp_home, "a@example.com", 1)
+
+        def disable_then_yes(_prompt):
+            switcher.set_account_disabled("1", True)
+            return "y"
+
+        with patch.object(ClaudeAccountSwitcher, "_delete_account_files"):
+            self._add(temp_home, "a@example.com", 5, side_effect=disable_then_yes)
+
+        assert switcher._get_sequence_data()["accounts"]["5"]["disabled"] is True
 
     def test_slot_must_be_positive(self, temp_home):
         """Slot number must be >= 1."""

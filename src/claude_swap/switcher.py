@@ -1946,10 +1946,7 @@ class ClaudeAccountSwitcher:
 
             # `add` numbers new accounts from the highest slot, so a stray huge
             # target would inflate every future account number.
-            max_slot = max(
-                (int(n) for n in data.get("accounts", {}) if n.isdigit()), default=0
-            )
-            cap = max(99, max_slot)
+            cap = self._move_target_cap(data)
             if int(target) > cap:
                 raise ValidationError(
                     f"Target slot {target} is out of range (1-{cap}): new accounts "
@@ -1967,6 +1964,14 @@ class ClaudeAccountSwitcher:
 
             self._relocate_locked(num_src, target)
             return num_src, target, False
+
+    @staticmethod
+    def _move_target_cap(data: dict) -> int:
+        """Highest slot number :meth:`move_account` accepts."""
+        max_slot = max(
+            (int(n) for n in data.get("accounts", {}) if n.isdigit()), default=0
+        )
+        return max(99, max_slot)
 
     def _relocate_locked(self, num_src: str, target: str) -> None:
         """Move one account from ``num_src`` to the empty slot ``target``.
@@ -4888,37 +4893,20 @@ class ClaudeAccountSwitcher:
                     way = (
                         f" Run `cswap move {migrate_from} {slot}` first, "
                         "then the add again."
-                        if migrate_from and not occupant
+                        if migrate_from
+                        and not occupant
+                        and slot <= self._move_target_cap(data)
                         else ""
                     )
                     raise ClaudeSwitchError(
-                        "Nothing was changed: this add needs a yes, and there "
-                        f"is no terminal to ask on.{way}"
+                        "Nothing was changed: this add needs a yes, and no "
+                        f"answer could be read.{way}"
                     ) from None
                 if answer not in ("y", "yes"):
                     print(dimmed("Cancelled"))
                     return
         else:
             account_num = str(self._get_next_account_number())
-
-        # Capture the settings the user put on the slot before the destructive
-        # cleanup below deletes the old record (same account moving slots, or
-        # refreshing in place). The alias, the disabled flag and the per-account
-        # threshold and priority belong to the account, not to the login being
-        # refreshed, so losing them here would silently return a parked account
-        # to automatic rotation or drop it back onto the global policy. Only a
-        # record belonging to the SAME account is read: a displaced occupant's
-        # lineage ends with it, and the newcomer must not inherit its state.
-        carried: dict = {}
-        if slot is not None:
-            prior = data.get("accounts", {}).get(account_num) or {}
-            if (
-                prior.get("email") == current_email
-                and prior.get("organizationUuid", "") == current_org_uuid
-            ):
-                carried = self._carried_settings(prior)
-            if migrate_from:
-                carried.update(self._carried_settings(data["accounts"][migrate_from]))
 
         if alias is not None:
             conflict = self._alias_in_use(alias, exclude_num=account_num)
@@ -4967,7 +4955,9 @@ class ClaudeAccountSwitcher:
 
         self._reject_identity_drift_since_verify(identity)
 
-        # Another terminal can reassign a slot while the question is open.
+        # Another terminal can reassign a slot, or change its settings, while
+        # the question is open.
+        carried: dict = {}
         if slot is not None:
             fresh = self._get_sequence_data()["accounts"]
             for num in (account_num, migrate_from):
@@ -4976,9 +4966,27 @@ class ClaudeAccountSwitcher:
                     now.get("email"), now.get("organizationUuid")
                 ):
                     raise ClaudeSwitchError(
-                        f"Slot {num} changed while this add was running. "
-                        "Nothing was changed; run it again."
+                        f"Slot {num} now holds a different account than when this "
+                        "add started. This add changed nothing; run it again."
                     )
+
+            # Capture the settings the user put on the slot before the
+            # destructive cleanup below deletes the old record (same account
+            # moving slots, or refreshing in place). The alias, the disabled
+            # flag and the per-account threshold and priority belong to the
+            # account, not to the login being refreshed, so losing them here
+            # would silently return a parked account to automatic rotation or
+            # drop it back onto the global policy. Only a record belonging to
+            # the SAME account is read: a displaced occupant's lineage ends with
+            # it, and the newcomer must not inherit its state.
+            prior = fresh.get(account_num) or {}
+            if (
+                prior.get("email") == current_email
+                and prior.get("organizationUuid", "") == current_org_uuid
+            ):
+                carried = self._carried_settings(prior)
+            if migrate_from:
+                carried.update(self._carried_settings(fresh[migrate_from]))
 
         # Now safe to perform destructive cleanup (new account data is in memory)
         if displace_slot:
