@@ -1980,6 +1980,8 @@ def _dynamic_active_headroom(
     current: str,
     active_headroom: float | None,
     thresholds: Mapping[str, float] | None = None,
+    *,
+    blackout: bool = False,
 ) -> float | None:
     """Widen ``active_headroom`` to the unmodeled 5h/7d value under
     ``dynamic``, so the trigger classification and every re-rank this tick
@@ -1992,8 +1994,9 @@ def _dynamic_active_headroom(
     either site is how the trigger and the re-rank end up deciding on
     different bases within one tick.
 
-    Only when :func:`_model_window_binds_everywhere` says the model window
-    is a fleet-wide blackout: a real candidate still open on the model
+    Only in the tick's ``blackout`` (`_model_blackout`) or when
+    :func:`_model_window_binds_everywhere` says the model window is a
+    fleet-wide blackout: else a real candidate still open on the model
     axis (this account's own window bites nobody else) must read the
     active as genuinely walled, or the engine calls a fully-blocked active
     HEALTHY and never leaves it (an active with Fable at 100% stays
@@ -2002,7 +2005,7 @@ def _dynamic_active_headroom(
     """
     if settings.strategy != "dynamic" or not models or active_headroom is None:
         return active_headroom
-    if not _model_window_binds_everywhere(
+    if not blackout and not _model_window_binds_everywhere(
         usage, models, settings.threshold, settings.weekly_threshold, thresholds
     ):
         return active_headroom
@@ -2077,6 +2080,7 @@ def _model_window_binds_everywhere(
     threshold: float,
     weekly_threshold: float | None = None,
     lines: Mapping[str, float] | None = None,
+    caps: Mapping[str, float] | None = None,
 ) -> bool:
     """True only when the model window blocks every account in ``usage``
     (model-gated) and at least one of them is blocked ONLY by that window
@@ -2105,7 +2109,8 @@ def _model_window_binds_everywhere(
 
     ``lines`` holds per-account overrides (the tick's ``ThresholdMap``): an
     account is judged on its own line, the one the ranking lands it on, any
-    other on ``threshold``.
+    other on ``threshold``. ``caps`` holds the highest line an account is judged
+    on, the weekly one too (`_model_blackout`).
     """
     if not models:
         return False
@@ -2119,8 +2124,10 @@ def _model_window_binds_everywhere(
         ]
         if not windows:
             continue
+        cap = (caps or {}).get(num, 100.0)
         outcome, _ = classify_candidate_block(
-            windows, (lines or {}).get(num, threshold), weekly_threshold
+            windows, min((lines or {}).get(num, threshold), cap),
+            None if weekly_threshold is None else min(weekly_threshold, cap),
         )
         if outcome == "open":
             return False
@@ -2154,15 +2161,20 @@ def _model_blackout(
     its landing wall (`_wall_headroom`) of room with it and every peer at most
     ``SPENT_HEADROOM_PCT`` over its own: a reading dips by a point, so a peer just
     over its wall would end a blackout and pull the fleet back. No reading is no
-    room."""
+    room. No line, the weekly one included, is read higher than 100 less that room:
+    under a higher one an account inside it would count as open."""
+    walls = {
+        num: _wall_headroom(bars.get(num)) + (0.0 if num == current else SPENT_HEADROOM_PCT)
+        for num in in_play
+    }
     return (
         settings.strategy == "dynamic"
         and _model_window_binds_everywhere(
-            in_play, models, settings.threshold, settings.weekly_threshold, bars
+            in_play, models, settings.threshold, settings.weekly_threshold, bars,
+            caps={num: 100.0 - wall for num, wall in walls.items()},
         )
         and all(
-            (room or 0.0)
-            <= _wall_headroom(bars.get(num)) + (0.0 if num == current else SPENT_HEADROOM_PCT)
+            (room or 0.0) <= walls[num]
             for num, room in _headroom_by_account(in_play, models).items()
         )
     )
@@ -3436,7 +3448,7 @@ class AutoSwitchEngine:
         for peers in (healthy_peers, oauth_candidates):
             active_headroom = _dynamic_active_headroom(
                 settings, self._models, _in_play(usage, current, peers),
-                current, active_headroom, thresholds,
+                current, active_headroom, thresholds, blackout=blackout,
             )
         # Whether the active is at its wall, for a healthy tick's own moves and for
         # a blind active alike.
@@ -3788,7 +3800,7 @@ class AutoSwitchEngine:
                 oauth_candidates, floor_headroom, now, active_headroom, dropped=blackout,
             )
             if not dynamic_ordered and not blackout and _bound_everywhere(oauth_candidates):
-                # No candidate on the model (the room is barred, or the active's own):
+                # No candidate on the model (the room is barred):
                 # 5h/7d room serves a walled active before it reaches its limit.
                 model_window_dropped = True
                 floor_headroom = _headroom_by_account(usage, ())
@@ -4349,7 +4361,7 @@ class AutoSwitchEngine:
             headroom = _headroom_by_account(usage, self._models)
             active_headroom = _dynamic_active_headroom(
                 settings, self._models, _in_play(usage, current, oauth_candidates),
-                current, headroom.get(current), thresholds,
+                current, headroom.get(current), thresholds, blackout=blackout,
             )
             decided_now = self.clock()
             oauth_candidates = _after_refetch(oauth_candidates, usage)

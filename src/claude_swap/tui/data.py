@@ -456,7 +456,7 @@ def rank_switch_candidates(
     for peers in (healthy_peers, oauth_candidates):  # as the tick asks it
         active_headroom = _dynamic_active_headroom(
             settings, models, _in_play(usage, active_number, peers), active_number,
-            active_headroom, bars,
+            active_headroom, bars, blackout=blackout,
         )
     active_reading = _active_reading(
         blackout, expiring, by_hand, model_headroom.get(active_number), active_headroom

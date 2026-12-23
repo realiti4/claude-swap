@@ -6222,6 +6222,22 @@ def test_dynamic_panel_names_the_ticks_primary_in_a_fleet_wide_model_blackout(
     assert key.startswith("expiring window, then ") is (lands == 2)
 
 
+def test_dynamic_panel_reads_the_active_on_5h_and_7d_through_a_dip(temp_home):
+    """2, full on the model, is active and 1 reads 96 under a line of 97: still a
+    blackout, so the panel's trigger is the tick's healthy one, not `at-limit`."""
+    from claude_swap.autoswitch import TickOutcome
+    from tests.test_autoswitch import _xw_fable, _xw_harness
+
+    h = _xw_harness(temp_home, model="Fable", threshold=97.0)
+    h.clock.now = time.time()
+    h.make_live("acct2@example.invalid", 2)
+    fleet = _blackout_fleet(h, **{"1": _xw_fable(h, 10.0, 32.0, 6 * 86400, fable=96.0)})
+    fleet["3"] = fleet["4"]
+    _ordered, _key, trigger, unmodeled = _panel_of(h, _entries(h, fleet), active="2")
+    assert h.tick_with_usage(fleet) is TickOutcome.NO_ACTION
+    assert (trigger, unmodeled) == ("dynamic-healthy", False)
+
+
 def test_dynamic_panel_asks_the_account_left_blind_nothing_of_a_blackout(temp_home):
     from tests.test_autoswitch import (
         TestActiveStaleLanding, _left_blind_state, _xw_fable, _xw_harness,

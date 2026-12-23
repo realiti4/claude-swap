@@ -19949,6 +19949,33 @@ class TestThePrimaryInAFleetWideModelBlackout:
         assert _xw_tick(h, fleet(96.0)) is TickOutcome.NO_ACTION
         assert h.active_number() == 2
 
+    @pytest.mark.parametrize(("settings", "own"), [
+        ({}, 97.0),
+        ({"threshold": 97.0}, None),
+        ({"threshold": 99.0}, None),
+        ({"weekly_threshold": 97.0}, None),
+    ], ids=["own-97", "global-97", "global-99", "weekly-97"])
+    def test_a_dip_under_a_line_over_the_wall_moves_nothing_back(
+        self, temp_home, settings, own
+    ):
+        """1's reading flips between 97 and 96, under a line that calls 96 open: it is
+        left once, and 2, full on the model, is worked on its 5h and 7d."""
+        h = _xw_harness(temp_home, model="Fable", **settings)
+        if own:
+            h.switcher.set_account_threshold("1", own)
+
+        def fleet(one):
+            return self._fleet(h, **{
+                "1": _xw_fable(h, 10.0, 32.0, 6 * _D, fable=one),
+                "3": self._fleet(h)["4"],
+            })
+
+        assert _xw_tick(h, fleet(97.0)) is TickOutcome.SWITCHED
+        for one in (96.0, 97.0, 96.0):
+            h.clock.advance(360.0)
+            assert _xw_tick(h, fleet(one)) is TickOutcome.NO_ACTION
+        assert h.active_number() == 2
+
     def test_a_peer_with_a_few_model_points_does_not_take_the_walled_escape(
         self, temp_home
     ):
@@ -19969,31 +19996,24 @@ class TestThePrimaryInAFleetWideModelBlackout:
         assert _xw_tick(h, usage) is TickOutcome.SWITCHED
         assert h.active_number() == 3
 
-    @pytest.mark.parametrize("third", [True, False], ids=["with-a-third", "two-accounts"])
-    def test_a_walled_active_leaves_before_its_limit_when_the_model_room_is_barred(
-        self, temp_home, third
+    def test_a_walled_active_whose_only_model_room_is_barred_takes_5h_and_7d_room(
+        self, temp_home
     ):
-        """2 was entered from 1, which the no-return bar holds on the model; 3 has 5h
-        and 7d room only."""
+        """2 is at its wall. 1, just left, holds the only model room and is barred on
+        it, so this is no blackout and the model pass is empty. The retry on 5h and 7d
+        takes 1, which there is far ahead of 2 and resets before 3."""
         h = _xw_harness(temp_home, model="Fable")
-
-        def fleet(two_five, two_fable):
-            usage = self._fleet(h, **{
-                "1": _xw_fable(h, 10.0, 32.0, 6 * _D, fable=96.0),
-                "2": _xw_fable(h, two_five, 60.0, 40 * _H, fable=two_fable),
-                "3": _xw_fable(h, 10.0, 10.0, 6.5 * _D),
-            })
-            if not third:
-                usage["3"] = usage["4"]
-            return usage
-
-        assert _xw_tick(h, fleet(10.0, 50.0)) is TickOutcome.SWITCHED
-        assert (h.active_number(), _xw_switch(h).trigger) == (2, "expiring-window")
-        h.clock.advance(1 * _H)
-        h.events.clear()
-        assert _xw_tick(h, fleet(99.0, 95.0)) is TickOutcome.SWITCHED  # its wall
-        assert h.active_number() in ((1, 3) if third else (1,))
-        assert _xw_switch(h).trigger == "proactive"
+        h.make_live("acct2@example.invalid", 2)
+        usage = self._fleet(h, **{
+            "1": _xw_fable(h, 10.0, 32.0, 10 * _H, fable=93.0),
+            "2": _xw_fable(h, 97.0, 60.0, 40 * _H, fable=95.0),
+        })
+        _xw_state(
+            h, lastSwitchFrom=1, lastSwitchTo="2", leftTrigger="proactive",
+            leftHeadroom=7.0,
+        )
+        assert _xw_tick(h, usage) is TickOutcome.SWITCHED
+        assert (h.active_number(), _xw_switch(h).trigger) == (1, "proactive")
 
     @pytest.mark.parametrize("two", ["left-blind", "spent"])
     def test_an_account_left_blind_and_unread_ends_no_blackout(self, temp_home, two):
