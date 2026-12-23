@@ -13935,6 +13935,26 @@ class ClaudeAccountSwitcher:
                         warning(msg)
                     else:
                         warnings_out.append(msg)
+                elif kind in ("own-rotated", "unresolved") and (
+                    self._backup_is_ahead(
+                        current_account, current_email, original_creds
+                    )
+                ):
+                    # Neither the lookup nor the ids say which copy is newer: a
+                    # refresh can save its successor to the backup and miss the
+                    # live store. The older login is kept aside, and a failure
+                    # to keep it aborts the switch.
+                    self._stash_live_credential(
+                        original_creds, "displaced-live-login",
+                        current_account, stash_identity,
+                    )
+                    self._write_account_config(
+                        current_account, current_email, original_config
+                    )
+                    self._logger.info(
+                        f"Backed up account {current_account} (config only; "
+                        "its stored login is newer than the live one)"
+                    )
                 elif kind == "unresolved":
                     # Ownership could not be established (offline, endpoint
                     # failure, malformed response, non-OAuth blob). Fail
@@ -13970,22 +13990,9 @@ class ClaudeAccountSwitcher:
                         "credentials unchanged)"
                     )
                 else:  # own-family / own-rotated
-                    if kind == "own-rotated" and self._backup_is_ahead(
+                    self._write_account_credentials(
                         current_account, current_email, original_creds
-                    ):
-                        # The lookup and the ids say whose the login is, not
-                        # which copy is newer: a refresh can save its successor
-                        # to the backup and miss the live store. The older
-                        # login is kept aside, and a failure to keep it aborts
-                        # the switch.
-                        self._stash_live_credential(
-                            original_creds, "displaced-live-login",
-                            current_account, stash_identity,
-                        )
-                    else:
-                        self._write_account_credentials(
-                            current_account, current_email, original_creds
-                        )
+                    )
                     self._write_account_config(
                         current_account, current_email, original_config
                     )

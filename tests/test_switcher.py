@@ -1423,13 +1423,14 @@ class TestActiveSlotFromLogin:
         )
         return s, live, successor
 
-    @pytest.mark.parametrize("answer", [True, False],
-                             ids=["the-lookup-names-it", "the-ids-name-it"])
+    @pytest.mark.parametrize("answer, ids", [
+        (True, False), (False, True), (False, False),
+    ], ids=["the-lookup-names-it", "the-ids-name-it", "nothing-names-it"])
     def test_a_switch_away_keeps_the_successor_only_the_backup_holds(
-        self, temp_home, sample_sequence_data, answer
+        self, temp_home, sample_sequence_data, answer, ids
     ):
         s, live, successor = self._renewed_in_the_backup_only(
-            sample_sequence_data, ids=not answer
+            sample_sequence_data, ids=ids
         )
         with self._lookup(answer):
             s.switch_to("2", json_output=True)
