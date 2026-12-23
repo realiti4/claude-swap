@@ -4966,8 +4966,8 @@ class ClaudeAccountSwitcher:
                     now.get("email"), now.get("organizationUuid")
                 ):
                     raise ClaudeSwitchError(
-                        f"Slot {num} now holds a different account than when this "
-                        "add started. This add changed nothing; run it again."
+                        f"Slot {num} no longer holds what it did when this add "
+                        "started. This add changed nothing; run it again."
                     )
 
             # Capture the settings the user put on the slot before the

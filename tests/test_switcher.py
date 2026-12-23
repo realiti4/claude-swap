@@ -6813,7 +6813,7 @@ class TestAddAccountSlot:
             return "y"
 
         with patch.object(ClaudeAccountSwitcher, "_delete_account_files") as delete, \
-             pytest.raises(ClaudeSwitchError, match=f"Slot {changed} now holds"):
+             pytest.raises(ClaudeSwitchError, match=f"Slot {changed} no longer holds"):
             self._add(temp_home, "a@example.com", target, side_effect=reassign_then_yes)
 
         delete.assert_not_called()
