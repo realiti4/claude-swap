@@ -20,6 +20,7 @@ from claude_swap import oauth
 from claude_swap.json_output import USAGE_FOREIGN_CREDENTIAL, USAGE_TOKEN_EXPIRED
 from claude_swap.exceptions import (
     AccountNotFoundError,
+    ClaudeSwitchError,
     ConfigError,
     CredentialReadError,
     LockError,
@@ -6729,7 +6730,7 @@ class TestAddAccountSlot:
         assert "a@example.com [personal]" in prompt and "b@example.com" in prompt
         assert "slot 1" in prompt and "slot 3" in prompt
 
-    @pytest.mark.parametrize("answer", ["n", EOFError()], ids=["no", "no-terminal"])
+    @pytest.mark.parametrize("answer", ["n", KeyboardInterrupt()], ids=["no", "ctrl-c"])
     def test_a_no_to_moving_an_account_into_an_empty_slot_writes_nothing(
         self, temp_home, capsys, answer
     ):
@@ -6753,6 +6754,57 @@ class TestAddAccountSlot:
         prompt = ask.call_args.args[0]
         assert "a@example.com [Acme]" in prompt
         assert "slot 2" in prompt and "slot 5" in prompt and "emptied" in prompt
+
+    def _add(self, temp_home, email, slot, **input_kwargs):
+        """One ``add --slot`` of ``email`` as the live login."""
+        fake_creds = json.dumps({"claudeAiOauth": {"accessToken": "tok"}})
+        switcher = self._make_switcher(temp_home, email=email)
+        with patch.object(switcher, "_read_active_credentials", return_value=ActiveCredentials(fake_creds, False)), \
+             patch.object(switcher, "_write_account_credentials"), \
+             patch("builtins.input", **input_kwargs):
+            switcher.add_account(slot=slot)
+        return switcher
+
+    @pytest.mark.parametrize("taken", [False, True], ids=["free-slot", "taken-slot"])
+    def test_a_move_nobody_can_answer_fails_and_writes_nothing(
+        self, temp_home, taken
+    ):
+        if taken:
+            self._add(temp_home, "b@example.com", 5)
+        switcher = self._add(temp_home, "a@example.com", 2)
+        before = switcher._get_sequence_data()
+
+        with pytest.raises(ClaudeSwitchError, match="no terminal") as refused:
+            self._add(temp_home, "a@example.com", 5, side_effect=EOFError)
+
+        assert switcher._get_sequence_data() == before
+        assert ("cswap move 2 5" in str(refused.value)) is not taken
+        if not taken:  # the route the message names asks nothing
+            switcher.move_account("2", "5")
+            self._add(temp_home, "a@example.com", 5, side_effect=AssertionError)
+            assert list(switcher._get_sequence_data()["accounts"]) == ["5"]
+
+    @pytest.mark.parametrize("changed", ["1", "3"], ids=["emptied-slot", "target-slot"])
+    def test_a_slot_reassigned_while_the_question_is_open_deletes_nothing(
+        self, temp_home, changed
+    ):
+        self._add(temp_home, "b@example.com", 3)
+        switcher = self._add(temp_home, "a@example.com", 1)
+
+        def reassign_then_yes(_prompt):
+            data = switcher._get_sequence_data()
+            data["accounts"][changed]["email"] = "c@example.com"
+            switcher._write_json(switcher.sequence_file, data)
+            return "y"
+
+        with patch.object(ClaudeAccountSwitcher, "_delete_account_files") as delete, \
+             pytest.raises(ClaudeSwitchError, match=f"Slot {changed} changed"):
+            self._add(temp_home, "a@example.com", 3, side_effect=reassign_then_yes)
+
+        delete.assert_not_called()
+        accounts = switcher._get_sequence_data()["accounts"]
+        assert accounts[changed]["email"] == "c@example.com"
+        assert sorted(accounts) == ["1", "3"]
 
     def test_slot_must_be_positive(self, temp_home):
         """Slot number must be >= 1."""

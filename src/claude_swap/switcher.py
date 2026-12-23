@@ -4717,10 +4717,14 @@ class ClaudeAccountSwitcher:
                   moving it there from another) refreshes the login and
                   keeps the settings the user put on it: alias, disabled
                   flag, threshold and priority.
-            assume_yes: Skip that overwrite prompt (callers with their own
+            assume_yes: Skip that confirmation (callers with their own
                   confirmation UI, e.g. the TUI, confirm before calling).
             alias: Optional short display alias to set on this account.
                   When omitted, an existing alias on the slot is preserved.
+
+        Raises:
+            ClaudeSwitchError: the confirmation is needed and stdin is at its
+                  end, or a slot changed while the add was running.
         """
         self._refuse_session_shell()
         self._setup_directories()
@@ -4875,9 +4879,22 @@ class ClaudeAccountSwitcher:
                         f"Add {current_email} [{incoming_tag}] to slot {slot}? "
                         f"{' '.join(notes)} [y/N] "
                     ).strip().lower()
-                except (EOFError, KeyboardInterrupt):
+                except KeyboardInterrupt:
                     print(f"\n{dimmed('Cancelled')}")
                     return
+                except EOFError:
+                    print()
+                    # Into a free slot, `move` then this add asks nothing.
+                    way = (
+                        f" Run `cswap move {migrate_from} {slot}` first, "
+                        "then the add again."
+                        if migrate_from and not occupant
+                        else ""
+                    )
+                    raise ClaudeSwitchError(
+                        "Nothing was changed: this add needs a yes, and there "
+                        f"is no terminal to ask on.{way}"
+                    ) from None
                 if answer not in ("y", "yes"):
                     print(dimmed("Cancelled"))
                     return
@@ -4949,6 +4966,19 @@ class ClaudeAccountSwitcher:
         organization_name = oauth_data.get("organizationName", "") or ""
 
         self._reject_identity_drift_since_verify(identity)
+
+        # Another terminal can reassign a slot while the question is open.
+        if slot is not None:
+            fresh = self._get_sequence_data()["accounts"]
+            for num in (account_num, migrate_from):
+                was, now = data["accounts"].get(num) or {}, fresh.get(num) or {}
+                if (was.get("email"), was.get("organizationUuid")) != (
+                    now.get("email"), now.get("organizationUuid")
+                ):
+                    raise ClaudeSwitchError(
+                        f"Slot {num} changed while this add was running. "
+                        "Nothing was changed; run it again."
+                    )
 
         # Now safe to perform destructive cleanup (new account data is in memory)
         if displace_slot:
