@@ -524,6 +524,21 @@ class TestSnapshotSource:
         # The reused snapshot is as of now, not of the read.
         assert polled.taken_at == 1027.0 and first.taken_at != polled.taken_at
 
+    def test_an_invalidate_during_a_take_is_not_lost(self, tmp_path):
+        fake, source, _, _ = self._stamped(tmp_path)
+        real = fake.accounts_snapshot
+
+        def invalidated_meanwhile(fetch=None):
+            snap = real(fetch=fetch)
+            if len(fake.fetch_sets) == 1:
+                source.invalidate()
+            return snap
+
+        fake.accounts_snapshot = invalidated_meanwhile
+        source.take(store_only=True)
+        source.take(store_only=True)
+        assert fake.fetch_sets == [set(), set()]
+
     def test_plans_refresh_only_after_the_store_was_read(self, tmp_path):
         """refresh_plans re-reads every slot's credential, so a poll that reused
         the snapshot owes none: the reread floor would otherwise be moot."""
