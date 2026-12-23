@@ -5370,6 +5370,26 @@ class ClaudeAccountSwitcher:
                 return num
         return None
 
+    @staticmethod
+    def _account_may_have_a_slot(data: dict, resolved: dict) -> bool:
+        """Whether some slot may stand for a resolved account that no single
+        slot owns: two records of one account that the profile does not tell
+        apart, or a slot that records no uuid under the same address."""
+        uuid = (resolved.get("uuid") or "").strip()
+        email = (resolved.get("email") or "").strip()
+        org = (resolved.get("organizationUuid") or "").strip()
+        for acc in (data.get("accounts") or {}).values():
+            own_uuid = (acc.get("uuid") or "").strip()
+            own_org = (acc.get("organizationUuid") or "").strip()
+            if own_uuid:
+                if own_uuid == uuid and (not org or not own_org or org == own_org):
+                    return True
+            elif email and (acc.get("email") or "").strip() == email and (
+                not org or org == own_org
+            ):
+                return True
+        return False
+
     def _register_login_as_new_slot(
         self, data: dict, creds: str, resolved: dict
     ) -> bool:
@@ -5587,7 +5607,14 @@ class ClaudeAccountSwitcher:
             data = self._get_sequence_data() or {}
             owner = self._slot_owning_resolved_identity(data, resolved)
             if not owner:
-                return self._register_login_as_new_slot(data, creds, resolved)
+                if not self._account_may_have_a_slot(data, resolved):
+                    return self._register_login_as_new_slot(data, creds, resolved)
+                self._store._log_detected_login(
+                    creds, slot=None,
+                    outcome="refused: no single slot owns it",
+                    email=resolved.get("email"), uuid=resolved.get("uuid"),
+                )
+                return False  # removing the duplicate record settles it
             if owner == account_num:
                 self._store._log_detected_login(
                     creds, slot=owner,

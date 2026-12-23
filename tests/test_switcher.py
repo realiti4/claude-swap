@@ -28251,6 +28251,37 @@ class TestALoginLandsInItsOwnSlot:
             [("1", "c@example.com", added)] if how == "replaced" else []
         )
 
+    @pytest.mark.parametrize("twin", [
+        {"email": "c@example.com", "organizationUuid": "o-9", "uuid": "u-1"},
+        {"email": "c@example.com", "organizationUuid": "", "uuid": ""},
+    ], ids=["two-organizations", "a-slot-without-a-uuid"])
+    def test_an_account_that_has_a_slot_is_not_given_another(
+        self, temp_home: Path, mock_claude_config: Path,
+        sample_sequence_data: dict, twin,
+    ):
+        """A profile that names no organization leaves two slots of one
+        account equally likely, and a slot that records no uuid is matched by
+        no uuid. Neither means the account has no slot."""
+        sample_sequence_data["accounts"]["2"].update(twin)
+        s = ClaudeAccountSwitcher()
+        s._setup_directories()
+        sample_sequence_data["accounts"]["1"].update(
+            email="c@example.com", organizationUuid="o-1",
+            uuid="u-1" if twin["uuid"] else "")
+        s._write_json(s.sequence_file, sample_sequence_data)
+        live = self._blob("rt-new")
+        s._write_credentials(live)
+        profile = {"uuid": "u-1", "email": "c@example.com",
+                   "organizationUuid": None if twin["uuid"] else "o-9"}
+        if not twin["uuid"]:
+            sample_sequence_data["accounts"]["2"]["organizationUuid"] = "o-9"
+            s._write_json(s.sequence_file, sample_sequence_data)
+
+        assert s._adopt_login_into_owner("3", live, profile) is False
+
+        assert set(s._get_sequence_data()["accounts"]) == {"1", "2"}
+        assert not list(s.credentials_dir.glob(".creds-3-*"))
+
     def test_the_slot_that_just_disowned_the_credential_is_not_written(
         self, temp_home: Path, mock_claude_config: Path,
         sample_sequence_data: dict,
