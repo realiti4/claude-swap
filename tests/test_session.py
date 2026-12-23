@@ -1678,10 +1678,15 @@ class TestAnUnreadableProfileItemStopsTheRefreshAndTheSwitch:
             switcher.sequence_file.read_text(),
         )
 
+    @pytest.mark.parametrize(
+        "live", [False, True], ids=["no-session", "live-session"]
+    )
     def test_the_refresh_gate_sends_nothing(
-        self, seeded_switcher, monkeypatch
+        self, seeded_switcher, monkeypatch, live
     ):
         session_dir, read = self._locked(seeded_switcher, monkeypatch)
+        if live:
+            make_live(session_dir)
         post = self._post(monkeypatch)
 
         outcome = seeded_switcher.consume_backup_grant(
@@ -1808,7 +1813,7 @@ class TestAnUnreadableProfileItemStopsTheRefreshAndTheSwitch:
     @pytest.mark.parametrize("arm, refusal", [
         ("adopted", None),
         ("live-session", "rotated past the stored backup"),
-        ("identity-unreadable", "could not be adopted"),
+        ("identity-unreadable", "Nothing was changed"),
     ], ids=["adopted", "live-session", "identity-unreadable"])
     def test_the_login_a_switch_read_is_the_one_it_acts_on(
         self, seeded_switcher, monkeypatch, arm, refusal
@@ -1823,12 +1828,93 @@ class TestAnUnreadableProfileItemStopsTheRefreshAndTheSwitch:
         elif arm == "identity-unreadable":
             (session_dir / ".claude.json").write_text("not json")
 
+        before = self._login_state(seeded_switcher)
+
         if refusal:
             with pytest.raises(SwitchError, match=refusal):
                 seeded_switcher._perform_switch(ACCOUNT_NUM, emit_output=False)
+            assert self._login_state(seeded_switcher) == before
         else:
             seeded_switcher._perform_switch(ACCOUNT_NUM, emit_output=False)
             assert seeded_switcher._read_credentials() == ROTATED_CREDS
+
+    @staticmethod
+    def _rotate_at_the_scan(monkeypatch, session_dir: Path, when: str) -> None:
+        """A session refreshes the profile's login to ``ROTATED_CREDS`` and
+        exits, just ``when`` the switch scans for live sessions."""
+        scan = session_mod.scan_live_sessions
+
+        def rotate() -> None:
+            macos_keychain.set_password(
+                keychain_service_name(session_dir),
+                session_mod._keychain_account_name(), ROTATED_CREDS,
+            )
+
+        def scanning(directory: Path):
+            monkeypatch.setattr(session_mod, "scan_live_sessions", scan)
+            if when == "before":
+                rotate()
+            found = scan(directory)
+            if when == "after":
+                rotate()
+            return found
+
+        monkeypatch.setattr(session_mod, "scan_live_sessions", scanning)
+
+    def test_the_gate_sees_a_refresh_that_came_before_its_session_scan(
+        self, seeded_switcher, monkeypatch
+    ):
+        session_dir = TestRelocationReadsTheProfile._profile(
+            seeded_switcher, ACCOUNT_NUM, ACCOUNT_EMAIL, CREDS
+        )
+        self._rotate_at_the_scan(monkeypatch, session_dir, "before")
+        post = self._post(monkeypatch)
+
+        seeded_switcher.consume_backup_grant(ACCOUNT_NUM, ACCOUNT_EMAIL, CREDS)
+
+        post.assert_not_called()
+        assert seeded_switcher.read_account_credentials(
+            ACCOUNT_NUM, ACCOUNT_EMAIL
+        ) == ROTATED_CREDS
+
+    @pytest.mark.parametrize("login", [
+        json.dumps({"claudeAiOauth": {
+            "accessToken": "newer-access", "refreshToken": "newer-refresh",
+            "expiresAt": 2,
+        }}),
+        CREDS,
+    ], ids=["ahead", "level"])
+    def test_a_switch_adopts_a_login_rotated_after_its_session_scan(
+        self, seeded_switcher, monkeypatch, login
+    ):
+        self._sign_in_account_1(seeded_switcher)
+        session_dir = TestRelocationReadsTheProfile._profile(
+            seeded_switcher, ACCOUNT_NUM, ACCOUNT_EMAIL, login
+        )
+        self._rotate_at_the_scan(monkeypatch, session_dir, "after")
+
+        seeded_switcher._perform_switch(ACCOUNT_NUM, emit_output=False)
+
+        assert seeded_switcher._read_credentials() == ROTATED_CREDS
+        assert seeded_switcher.read_account_credentials(
+            ACCOUNT_NUM, ACCOUNT_EMAIL
+        ) == ROTATED_CREDS
+
+    def test_a_switch_sees_a_refresh_that_came_before_its_session_scan(
+        self, seeded_switcher, monkeypatch
+    ):
+        self._sign_in_account_1(seeded_switcher)
+        session_dir = TestRelocationReadsTheProfile._profile(
+            seeded_switcher, ACCOUNT_NUM, ACCOUNT_EMAIL, CREDS
+        )
+        make_live(session_dir)
+        self._rotate_at_the_scan(monkeypatch, session_dir, "before")
+        before = self._login_state(seeded_switcher)
+
+        with pytest.raises(SwitchError, match="rotated past the stored backup"):
+            seeded_switcher._perform_switch(ACCOUNT_NUM, emit_output=False)
+
+        assert self._login_state(seeded_switcher) == before
 
 
 class TestIsSessionValid:
