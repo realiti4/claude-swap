@@ -2028,6 +2028,24 @@ class TestFetchAccountUsageSessionProfile:
         assert args[2] == session
         assert kwargs.get("is_active") is True
 
+    def test_a_sentinel_after_saving_a_new_login_still_counts(
+        self, temp_home: Path
+    ):
+        """Saving a new active login asks the profile endpoint, so the pass
+        sent a request even when the fetch behind it sends none."""
+        switcher = ClaudeAccountSwitcher()
+        info = self._info(json.dumps({"claudeAiOauth": {"accessToken": "sk"}}))
+        with patch.object(switcher, "_save_active_login", return_value=True), \
+             patch.object(
+                 switcher, "_fetch_account_usage",
+                 return_value=FetchRecord(sentinel=USAGE_TOKEN_EXPIRED),
+             ):
+            saved = switcher._run_usage_fetches([info], relogged={"2": "claim"})
+            plain = switcher._run_usage_fetches([info])
+
+        assert saved["2"].sent is True
+        assert plain["2"].sent is False
+
 
 class TestSetupTokenHeaderProbeWiring:
     """``usage.headerProbe`` reaches every fetch, and a probed setup-token

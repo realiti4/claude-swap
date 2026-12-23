@@ -6940,10 +6940,14 @@ class ClaudeAccountSwitcher:
                     )
                     return num, FetchRecord(error="login-unverified")
                 info = saved_info
-            return num, self._fetch_account_usage(
+            record = self._fetch_account_usage(
                 info,
                 entry.rejected_fingerprint if entry else None,
                 entry.last_good if entry else None,
+            )
+            # Saving a new active login asks the profile endpoint first.
+            return num, dataclasses.replace(
+                record, sent=record.sent or num in relogged
             )
 
         with ThreadPoolExecutor() as executor:
