@@ -689,8 +689,8 @@ def switch_notification(payload: dict | None = None) -> tuple[str, str]:
 
     A ``needsLogin`` landing is a switch onto a slot with no stored login, so
     the machine is now logged out: the propagation note below would tell the
-    user to wait for an account that never arrives. ``switched: False`` moved
-    nothing, and its message says why.
+    user to wait for an account that never arrives. ``switched: False`` did not
+    land on another account, and its message says what happened.
     """
     if (payload or {}).get("needsLogin"):
         return (
@@ -699,7 +699,7 @@ def switch_notification(payload: dict | None = None) -> tuple[str, str]:
             or "That slot has no stored login — run /login in Claude Code.",
         )
     if (payload or {}).get("switched") is False:
-        return "Account not switched", payload["message"]
+        return "Account switch", payload["message"]
     return (
         "Account switched",
         "Switch takes effect within ~30s — restart Claude Code to apply "

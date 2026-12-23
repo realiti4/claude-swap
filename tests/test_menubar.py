@@ -909,12 +909,34 @@ def test_a_logged_out_landing_is_not_reported_as_a_working_switch():
     assert "/login" in body, f"the recovery step was dropped: {body!r}"
 
 
-def test_a_switch_that_did_not_happen_is_not_reported_as_one():
-    message = "Active account is not managed; run cswap --add-account"
+@pytest.mark.parametrize("reason, message", [
+    ("unmanaged-account", "Active account is not managed; run cswap --add-account"),
+    ("login-restored", "A /login of a different managed account was restored "
+                       "back to Account-1 (a@x.com); nothing else was switched."),
+])
+def test_a_request_that_landed_on_no_other_account_has_a_neutral_title(
+    reason, message
+):
+    """``switched: False`` also covers a login put back, so the title claims
+    neither a switch nor that nothing changed."""
     title, body = menubar.switch_notification(
-        {"switched": False, "message": message}
+        {"switched": False, "reason": reason, "message": message}
     )
-    assert (title, body) == ("Account not switched", message)
+    assert (title, body) == ("Account switch", message)
+
+
+def _menubar_over_two_accounts(temp_home, tmp_path, monkeypatch, tag, email):
+    """The menu bar app over a real switcher managing two accounts, with
+    ``tag``'s login the live one."""
+    switcher = _managing(_TWO)
+    _sign_in(temp_home, tag, email)
+    thread = threading.Thread
+    app = _menubar_app(tmp_path, monkeypatch, MagicMock())
+    # The helper's stub is process-wide, and a real switch needs its threads.
+    monkeypatch.setattr(threading, "Thread", thread)
+    app.switcher = switcher
+    app.refresh_async = MagicMock()
+    return app, switcher
 
 
 def test_a_strategy_switch_keeps_session_titles_out_of_the_log(
@@ -922,8 +944,9 @@ def test_a_strategy_switch_keeps_session_titles_out_of_the_log(
 ):
     """Under the LaunchAgent stdout is a log file, and a switch onto an account
     with a live session prints that session's title and directory."""
-    switcher = _managing(_TWO)
-    _sign_in(temp_home, "a", "a@x.com")
+    app, switcher = _menubar_over_two_accounts(
+        temp_home, tmp_path, monkeypatch, "a", "a@x.com"
+    )
     make_live(
         session_dir_for(switcher.backup_dir, "2", "b@x.com"),
         name="Fix the login page",
@@ -934,12 +957,6 @@ def test_a_strategy_switch_keeps_session_titles_out_of_the_log(
         "_usage_by_account",
         lambda: {"1": {"five_hour": {"pct": 90.0}}, "2": {"five_hour": {"pct": 10.0}}},
     )
-    thread = threading.Thread
-    app = _menubar_app(tmp_path, monkeypatch, MagicMock())
-    # The helper's stub is process-wide, and a real switch needs its threads.
-    monkeypatch.setattr(threading, "Thread", thread)
-    app.switcher = switcher
-    app.refresh_async = MagicMock()
     capsys.readouterr()
 
     app._switch("best")(None)
@@ -948,6 +965,25 @@ def test_a_strategy_switch_keeps_session_titles_out_of_the_log(
     for private in ("Fix the login page", "/srv/app"):
         assert private not in out + err
     assert switcher._get_sequence_data()["activeAccountNumber"] == 2
+
+
+def test_a_strategy_switch_says_an_unmanaged_login_was_not_added(
+    temp_home, tmp_path, monkeypatch
+):
+    """The notification is all that tells the user the click added nothing."""
+    app, switcher = _menubar_over_two_accounts(
+        temp_home, tmp_path, monkeypatch, "c", "c@x.com"
+    )
+    before = _rows(switcher)
+
+    app._switch("best")(None)
+
+    sys.modules["rumps"].notification.assert_called_once_with(
+        "claude-swap",
+        "Account switch",
+        "Active account is not managed; run cswap --add-account",
+    )
+    assert _rows(switcher) == before
 
 
 def test_a_deliberate_wait_is_not_titled_an_exhausted_fleet():
