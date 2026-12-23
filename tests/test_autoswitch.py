@@ -10478,6 +10478,34 @@ class TestLiveLock:
         finally:
             successor.stop()
 
+    def test_a_signal_stop_during_the_publish_leaves_no_live_engine(
+        self, harness
+    ):
+        """A signal handler runs on the tick's own thread, so the re-entrant
+        `_stop_lock` does not hold its `stop()` off the promotion."""
+        demoted = harness._make_engine(dry_run=False)
+        assert demoted.demoted_from_live, "premise: the harness holds LIVE"
+        harness.engine.stop()
+        said: list = []
+        demoted.on_event = said.append
+
+        class _SignalAtTheFlip(AutoSwitchEngine):
+            def __setattr__(self, name, value):
+                if name == "dry_run" and value is False:
+                    self.stop()
+                super().__setattr__(name, value)
+
+        demoted.__class__ = _SignalAtTheFlip
+        demoted._retry_live_promotion()
+
+        assert demoted.dry_run, "a stopped engine reads LIVE"
+        assert not said, [e.message for e in said]
+        successor = harness._make_engine(dry_run=False)
+        try:
+            assert not successor.demoted_from_live
+        finally:
+            successor.stop()
+
     def test_a_lock_error_that_changes_is_said_once_more(self, harness):
         """A cause that CHANGES has to be announced again.
 

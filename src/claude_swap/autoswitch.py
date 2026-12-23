@@ -1979,30 +1979,30 @@ class AutoSwitchEngine:
                 self._live_lock_error = exc
                 self._demotion_announced = False
             return
-        # PUBLISH FIRST, THEN ASK, under `stop()`'s own lock. A re-check before
-        # the assignment cannot close the window: a `stop()` landing between
-        # them finds `_live_lock is None`, takes its idempotent early return,
-        # and the assignment then hands a live cross-process flock to an engine
-        # that will never tick again — and nothing else reclaims it. Asking
-        # after the publish is total, because by then there is something to
-        # find. The emit stays outside the block: `stop()` is reachable from
-        # the consumer's callback.
+        # PUBLISH FIRST, THEN ASK, under `stop()`'s own lock. A check ahead of
+        # the publish cannot close the window: a `stop()` landing between them
+        # finds `_live_lock is None`, takes its idempotent early return, and
+        # this engine keeps a cross-process flock it will never release. The
+        # lock holds off another thread's `stop()`, not a signal's on this one,
+        # which may run between any two of these statements, so the flags are
+        # published before the question too. The emit stays outside the block:
+        # `stop()` is reachable from the consumer's callback.
         with self._stop_lock:
             self._live_lock = lock
-            if self._stop.is_set():
-                # A `stop()` ran and found nothing to release, so the release
-                # is ours. The display flags below stay at their demoted
-                # values, which is what a stopped engine must show.
-                self._release_live()
-                return
             self.dry_run = False
             self.demoted_from_live = False
             # THE FLAG, NOT THE ERRNO. `tick()` retries BEFORE it announces,
             # so leaving this False lets `_announce_demotion` run on the very
             # tick that promoted and emit the CONTENTION sentence right after
-            # "now LIVE". Clearing `_live_lock_error` too was dead: both its
-            # readers are unreachable once the two assignments above land.
+            # "now LIVE". `_live_lock_error` can stay: both its readers are
+            # unreachable once the assignments above land.
             self._demotion_announced = True
+            if self._stop.is_set():
+                # A stopped engine shows as demoted and holds nothing.
+                self._release_live()
+                self.dry_run = True
+                self.demoted_from_live = True
+                return
         self._emit(
             ConfigWarningEvent(
                 message="the LIVE holder released the lock — this engine is "
