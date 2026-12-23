@@ -10937,6 +10937,14 @@ class ClaudeAccountSwitcher:
             current_email, _ = current_identity
             from_ref = account_ref(int(current_account), current_email)
 
+            # A torn stored config refuses here, before Step 1 backs anything up.
+            # An empty slot needs no config and stays reachable.
+            try:
+                self._parsed_target_config(data, target_account, target_email)
+            except SwitchError:
+                if self._read_target_credentials(target_account, target_email):
+                    raise
+
             # Create transaction for rollback capability
             try:
                 original_creds = self._read_credentials()

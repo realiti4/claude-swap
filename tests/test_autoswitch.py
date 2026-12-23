@@ -8648,7 +8648,7 @@ class TestWarmthAndAlternation:
             "a hand switch must not write the no-return family"
         )
         assert state["lastActiveAt"] == {"1": h.clock.now, "2": h.clock.now}
-        log =(h.switcher.backup_dir / "autoswitch-decisions.log").read_text()
+        log = (h.switcher.backup_dir / "autoswitch-decisions.log").read_text()
         assert (
             "Switched Account-2 -> Account-1 (acct1@example.invalid) (manual: tui)"
             in log
@@ -19748,11 +19748,11 @@ class TestTheSwitchCostIsPricedInTheWalk:
 
 def _dco(
     pool, *, expiring=(), plans=None, trigger="proactive", dropped=False,
-    raw_active_headroom=60.0, **settings,
+    active_reading=60.0, **settings,
 ):
     """`dynamic_candidate_order` on three cold peers: 2 resets within a day with 60
     points of room, 3 holds 90 and resets later, 4 resets within the day with 95.
-    A healthy active reads ``raw_active_headroom`` (60 is clear of its wall)."""
+    A healthy active reads ``active_reading`` (60 is clear of its wall)."""
     from types import SimpleNamespace
 
     from claude_swap.autoswitch import dynamic_candidate_order
@@ -19770,7 +19770,7 @@ def _dco(
     return dynamic_candidate_order(
         pool, headroom, usage, entries, {}, {}, AutoSwitchSettings(strategy="dynamic", **settings),
         now, current="1", expiring=expiring,
-        trigger=trigger, model_window_dropped=dropped, raw_active_headroom=raw_active_headroom,
+        trigger=trigger, model_window_dropped=dropped, active_reading=active_reading,
     )
 
 
@@ -19813,7 +19813,7 @@ class TestDynamicCandidateOrder:
         there, so an expiring account is not put in front of it."""
         order, axis = _dco(
             ["3", "2", "4"], expiring=["3", "1", "2"], trigger="dynamic-healthy",
-            raw_active_headroom=0.0,
+            active_reading=0.0,
         )
         assert axis == self.ESCAPE
         # 2 and 3 by the reset of their binding 7d window; 4's binding window is the
@@ -19901,6 +19901,116 @@ class TestThePrimaryInAFleetWideModelBlackout:
         assert _xw_tick(h, usage) is TickOutcome.SWITCHED
         assert _xw_switch(h).trigger == "alternation"
 
+    @pytest.mark.parametrize(
+        ("one", "three"), [(100.0, 98.0), (98.0, 100.0)],
+        ids=["a-peer-at-98", "the-active-at-98"],
+    )
+    def test_room_inside_the_landing_wall_is_no_room(self, temp_home, one, three):
+        h = _xw_harness(temp_home, model="Fable")
+        _xw_burn(h, 2.0)
+        usage = self._fleet(h, **{
+            "1": _xw_fable(h, 10.0, 32.0, 6 * _D, fable=one),
+            "3": _xw_fable(h, 10.0, 60.0, 5 * _D, fable=three),
+        })
+        assert _xw_tick(h, usage) is TickOutcome.SWITCHED
+        assert (h.active_number(), _xw_switch(h).trigger) == (2, "expiring-window")
+
+    def test_four_points_on_the_model_keep_the_walk_there_and_are_entered(self, temp_home):
+        h = _xw_harness(temp_home, model="Fable")
+        _xw_burn(h, 2.0)
+        usage = self._fleet(h, **{"3": _xw_fable(h, 10.0, 10.0, 6.5 * _D, fable=96.0)})
+        assert _xw_tick(h, usage) is TickOutcome.SWITCHED
+        assert h.active_number() == 3
+
+    @pytest.mark.parametrize("how", ["disabled", "capped", "quarantined"])
+    def test_a_peer_no_switch_may_use_does_not_end_the_blackout(self, temp_home, how):
+        h = _xw_harness(temp_home, model="Fable")
+        _xw_burn(h, 2.0)
+        if how == "disabled":
+            h.switcher.set_account_disabled("4", True)
+        elif how == "capped":
+            h.switcher.set_account_weekly_cap("4", 50)
+        else:
+            h.engine._quarantine("4", "acct4@example.invalid", "invalid_grant")
+        usage = self._fleet(h, **{"4": _xw_fable(h, 10.0, 60.0, 4 * _D, fable=5.0)})
+        assert _xw_tick(h, usage) is TickOutcome.SWITCHED
+        assert (h.active_number(), _xw_switch(h).trigger) == (2, "expiring-window")
+
+    def test_a_blind_active_counts_and_leaves_as_active_stale(self, temp_home):
+        """Its frozen 95% on 7d is what it is judged on, not the full model window."""
+        h = _xw_harness(temp_home, model="Fable")
+        usage = self._fleet(h, **{
+            "1": _xw_fable(h, 10.0, 95.0, 4 * _D),
+            "2": _xw_fable(h, 10.0, 40.0, 4 * _D),
+        })
+        entries = {n: _entry_for(v, h.clock.now) for n, v in usage.items()}
+        entries["1"] = TestActiveStaleLanding._blind(usage["1"], h.clock.now)
+        for _ in range(h.settings.unhealthy_ticks - 1):
+            h.events.clear()
+            assert h.tick_with_entries(entries) is TickOutcome.NO_ACTION
+            assert _xw_hold(h).reason == "active-usage-stale"
+        assert h.tick_with_entries(entries) is TickOutcome.SWITCHED
+        assert (h.active_number(), _xw_switch(h).trigger) == (2, "active-stale")
+
+    @pytest.mark.parametrize("read_since", [False, True])
+    def test_the_account_left_blind_is_no_primary_until_it_is_read(
+        self, temp_home, read_since
+    ):
+        h = _xw_harness(temp_home, model="Fable")
+        _left_blind_state(h, left=2, landed_on=1)
+        usage = self._fleet(h)
+        entries = {n: _entry_for(v, h.clock.now) for n, v in usage.items()}
+        if not read_since:
+            entries["2"] = TestActiveStaleLanding._blind(usage["2"], h.clock.now)
+        h.tick_with_entries(entries)
+        assert h.active_number() == (2 if read_since else 1)
+
+    def test_a_nearly_spent_active_yields_to_a_sooner_reset_with_little_room(
+        self, temp_home
+    ):
+        """Room under the cold switch cost is no test of a primary."""
+        h = _xw_harness(temp_home, model="Fable")
+        usage = self._fleet(h, **{
+            "1": _xw_fable(h, 0.0, 95.0, 4 * _D),
+            "2": _xw_fable(h, 0.0, 85.0, 3 * _D),
+            "3": _xw_fable(h, 100.0, 100.0, 6.9 * _D),
+        })
+        assert _xw_tick(h, usage) is TickOutcome.SWITCHED
+        assert (h.active_number(), _xw_switch(h).trigger) == (2, "expiring-window")
+
+
+class TestATickDoesNotUndoASwitchMadeWhileItRan:
+    """1 is active and 2 is the tick's choice; the user switches to 3 while the tick
+    reads usage."""
+
+    @pytest.mark.parametrize("five", [10.0, 100.0], ids=["healthy", "at-limit"])
+    @pytest.mark.parametrize("hand", [True, False], ids=["hand", "no-hand"])
+    def test_the_switch_made_in_between_stands(self, temp_home, five, hand):
+        h = _xw_harness(temp_home)
+        usage = {
+            "1": _xw(h, five, 32.0, 6 * _D),
+            "2": _xw(h, 10.0, 60.0, 3 * _H),
+            "3": _xw(h, 10.0, 10.0, 5 * _D),
+            "4": _xw_spent(h),
+        }
+        entries = {n: _entry_for(v, h.clock.now) for n, v in usage.items()}
+
+        def read_usage(*args, **kwargs):
+            if hand and h.active_number() == 1:
+                h.switcher.switch_to("3", json_output=True, manual_source="cli")
+            return entries
+
+        with patch.object(
+            h.switcher, "usage_entries_by_account", side_effect=read_usage
+        ):
+            outcome = h.engine.tick()
+        if not hand:
+            assert (outcome, h.active_number()) == (TickOutcome.SWITCHED, 2)
+            return
+        assert (outcome, h.active_number()) == (TickOutcome.NO_ACTION, 3)
+        assert _xw_hold(h).reason == "active-changed"
+        assert "lastSwitchTo" not in h.state()
+
 
 class TestASlotFaultIsPassedOver:
     """`switch_to` can refuse ONE target for a fact about that slot alone, before
@@ -19971,6 +20081,29 @@ class TestASlotFaultIsPassedOver:
         assert [e.reason for e in h.events if isinstance(e, NoSwitchEvent)] == [
             "target-unusable", "no-viable-target",
         ]
+
+    @pytest.mark.parametrize("fault", ["torn-config", "no-oauth-account"])
+    def test_a_torn_config_costs_the_outgoing_account_no_backup(
+        self, temp_home, monkeypatch, caplog, fault
+    ):
+        h = self._harness(temp_home, seats=(1, 2))
+        self._break_slot_2(h, monkeypatch, fault)
+        with patch.object(h.switcher, "_write_account_config") as config, patch.object(
+            h.switcher, "_write_account_credentials"
+        ) as credentials:
+            h.tick_with_usage({"1": _usage(100.0), "2": _usage(10.0)})
+        config.assert_not_called()
+        credentials.assert_not_called()
+        assert "attempting rollback" not in caplog.text
+
+    def test_an_empty_slot_with_a_torn_config_is_still_reached(
+        self, temp_home, monkeypatch
+    ):
+        h = self._harness(temp_home, seats=(1, 2))
+        self._break_slot_2(h, monkeypatch, "torn-config")
+        h.switcher._delete_account_credentials("2", "acct2@example.invalid")
+        result = h.switcher.switch_to("2", json_output=True)
+        assert (result["switched"], result["to"]["number"]) == (True, 2)
 
     def test_a_rolled_back_switch_still_ends_the_tick(self, temp_home, monkeypatch):
         h = self._harness(temp_home)
@@ -20093,9 +20226,13 @@ class TestAHandSwitchStands:
         self._hand(h)
         self._held(h, self._fleet(h, **{"3": three}))
 
+    @pytest.mark.parametrize("others_reset", [False, True], ids=["unknown", "known"])
+    @pytest.mark.parametrize("model", [None, "Fable"], ids=["open", "blackout"])
     @pytest.mark.parametrize("chunk", [20.0, 0.0], ids=["step", "dwell"])
-    def test_neither_the_step_nor_the_dwell_moves_it(self, temp_home, chunk):
-        h = _xw_harness(temp_home, alternation_chunk_pct=chunk)
+    def test_neither_the_step_nor_the_dwell_moves_it(
+        self, temp_home, chunk, model, others_reset
+    ):
+        h = _xw_harness(temp_home, alternation_chunk_pct=chunk, model=model)
         self._hand(h)
         h.clock.advance(1 * _H)
         since = h.state()["lastActiveAt"]["3"]
@@ -20104,7 +20241,13 @@ class TestAHandSwitchStands:
             "ran": True, "levels": {"5h": 10.0, "7d": 10.0},
         })
         unknown = {"five_hour": {"pct": 10.0}, "seven_day": {"pct": 10.0}}
-        self._held(h, {"1": unknown, "2": unknown, "3": unknown, "4": _xw_spent(h)})
+        usage = {"1": unknown, "2": unknown, "3": unknown, "4": _xw_spent(h)}
+        if others_reset:
+            usage = self._fleet(h, **{"3": unknown})
+        if model:
+            full = [{"name": model, "pct": 100.0}]
+            usage = {n: {**v, "scoped": full} for n, v in usage.items()}
+        self._held(h, usage)
 
     @pytest.mark.parametrize("three_reset", [True, False], ids=["reset", "no-reset"])
     @pytest.mark.parametrize(("burn", "moves"), [(30.0, False), (20.0, True)])

@@ -27,6 +27,7 @@ from claude_swap.autoswitch import (
     STATE_FILENAME,
     ThresholdMap,
     _about_to_wall,
+    _active_reading,
     _active_reading_blind,
     _binding_at,
     _burn_rate,
@@ -35,11 +36,12 @@ from claude_swap.autoswitch import (
     _dynamic_active_headroom,
     _headroom_by_account,
     _healthy_peers,
+    _in_play,
+    _model_blackout,
     _model_window_binds_everywhere,
     _newest_switch,
     _read_state_file,
     _seven_day_reset_ts,
-    _walk_dropped_models,
     dynamic_candidate_order,
     dynamic_expiring_walk,
     over_own_threshold,
@@ -321,7 +323,7 @@ def rank_switch_candidates(
         if active_headroom is None:
             short_of_line = True
         elif dynamic:
-            short_of_line = not _about_to_wall(model_headroom.get(active_number), wall)
+            short_of_line = not _about_to_wall(active_reading, wall)
         else:
             active_binding = _binding_at(
                 usage.get(active_number), settings, models, departure_pct
@@ -373,7 +375,7 @@ def rank_switch_candidates(
             current=active_number,
             expiring=expiring,
             trigger=trigger, model_window_dropped=dropped, reasons=reasons,
-            raw_active_headroom=model_headroom.get(active_number), models=models,
+            active_reading=active_reading, models=models,
         )
         return ordered, (rank_axis if ordered else None)
 
@@ -425,18 +427,21 @@ def rank_switch_candidates(
         return ordered, rank_axis
 
     model_headroom = _headroom_by_account(usage, models)
-    # The primary the engine would walk to (`dynamic_expiring_walk`, on 5h/7d where a
-    # fleet-wide model blackout leaves it nobody); it is the wall of the active when
-    # it is the active (`_departure_wall`).
+    # The tick's own axis (`_model_blackout`) and the primary it would walk to
+    # (`dynamic_expiring_walk`), which is the wall of the active when it is the
+    # active (`_departure_wall`).
     state = state or {}
     last = last_active_at or state.get("lastActiveAt")
     last = last if isinstance(last, dict) else {}
     healthy_peers = _healthy_peers(settings, state, entries, active_number, oauth_candidates)
+    in_play = _in_play(usage, active_number, oauth_candidates)
+    blackout = _model_blackout(in_play, settings, models, bars)
+    by_hand = _newest_switch(state) == (active_number, "manual")
     walk = (
         dynamic_expiring_walk(
-            active_number, healthy_peers, usage, model_headroom, bars, policies,
-            entries, last, settings, now, _burn_rate(state.get("burn"), now),
-            _newest_switch(state) == (active_number, "manual"),
+            active_number, healthy_peers, usage,
+            _headroom_by_account(usage, () if blackout else models), bars, policies,
+            entries, last, settings, now, _burn_rate(state.get("burn"), now), by_hand,
         )
         if settings.strategy == "dynamic"
         else []
@@ -446,25 +451,28 @@ def rank_switch_candidates(
         (acc.disabled for acc in snap.accounts if acc.number == active_number), False
     )
     active_headroom = _dynamic_active_headroom(
-        settings, models, usage, active_number, model_headroom.get(active_number),
+        settings, models, in_play, active_number, model_headroom.get(active_number),
         bars,
+    )
+    active_reading = _active_reading(
+        blackout, expiring, by_hand, model_headroom.get(active_number), active_headroom
     )
     trigger = _trigger_for(active_headroom, active_disabled)
     unmodeled = trigger in _UNMODELED_TRIGGERS
-    axis = models
-    ordered, rank_axis = _rank_on(axis, trigger)
-    # A primary with no room on `models` is no ranking on them: the retry ranks.
-    dropped = _walk_dropped_models(expiring, usage, models, bars)
+    # `dynamic`'s own two orders rank on 5h/7d in a blackout; every other pass
+    # ranks on `models` first and retries, as `_rank_candidates` does.
+    direct = blackout and trigger in ("proactive", "dynamic-healthy")
+    ordered, rank_axis = _rank_on(() if direct else models, trigger, dropped=direct)
     if (
-        set(ordered) <= set(expiring if dropped else ())
+        not direct
+        and not ordered
         and models
         and settings.strategy == "dynamic"
         and _model_window_binds_everywhere(
-            usage, models, settings.threshold, settings.weekly_threshold, bars
+            in_play, models, settings.threshold, settings.weekly_threshold, bars
         )
     ):
-        axis = ()
-        ordered, rank_axis = _rank_on(axis, trigger, dropped=True)
+        ordered, rank_axis = _rank_on((), trigger, dropped=True)
     if (
         not ordered
         and api_key_candidates

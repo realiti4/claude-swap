@@ -891,8 +891,7 @@ def dynamic_expiring_walk(
 ) -> _WalkRows:
     """`_expiring_walk` on the inputs the tick reads: the tick and the "Next best"
     panel both call it, so one fleet names one primary. ``headroom`` is read on
-    ``settings.model``; where that names nobody and the model window binds every
-    account (`_model_window_binds_everywhere`), the walk reads 5h/7d alone."""
+    ``settings.model``, on 5h/7d alone in a blackout (`_model_blackout`)."""
     def landing_cost(n: str) -> float:
         """A cold landing's cost in 5h points, scaled by plan."""
         if n == current or _is_warm(n, last_active_at, now, settings.cache_ttl_seconds):
@@ -901,36 +900,12 @@ def dynamic_expiring_walk(
             None, settings.cold_switch_cost_pct, getattr(entries.get(n), "plan", None)
         )
 
-    def walk(room: Mapping[str, float | None]) -> _WalkRows:
-        return _expiring_walk(
-            [current, *oauth_candidates], usage, room, bars,
-            {n: p.weekly_cap for n, p in policies.items()},
-            {n: getattr(e, "plan", None) for n, e in entries.items()},
-            landing_cost, now, burn, settings.switch_cost_pct, by_hand,
-        )
-
-    return walk(headroom) or (
-        walk(_headroom_by_account(usage, ()))
-        if _model_window_binds_everywhere(
-            usage, parse_model_names(settings.model), settings.threshold,
-            settings.weekly_threshold, bars,
-        )
-        else []
+    return _expiring_walk(
+        [current, *oauth_candidates], usage, headroom, bars,
+        {n: p.weekly_cap for n, p in policies.items()},
+        {n: getattr(e, "plan", None) for n, e in entries.items()},
+        landing_cost, now, burn, settings.switch_cost_pct, by_hand,
     )
-
-
-def _walk_dropped_models(
-    expiring: Sequence[str],
-    usage: Mapping[str, dict | str | None],
-    models: Sequence[str],
-    bars: Mapping[str, float],
-) -> bool:
-    """Whether the primary named has no room on ``models`` itself, so
-    `dynamic_expiring_walk` read 5h/7d: a fleet-wide model blackout."""
-    if not expiring:
-        return False
-    room = _headroom_by_account(usage, tuple(models)).get(expiring[0])
-    return (room or 0.0) <= _wall_headroom(bars.get(expiring[0]), PRIMARY_WALL_PCT)
 
 
 def _expiring_ahead(
@@ -1080,7 +1055,7 @@ def dynamic_candidate_order(
     trigger: str = "proactive",
     model_window_dropped: bool = False,
     reasons: dict[str, str] | None = None,
-    raw_active_headroom: float | None = None,
+    active_reading: float | None = None,
     models: Sequence[str] = (),
 ) -> tuple[list[str], str]:
     """The order `dynamic` takes its candidates in, and what it sorted on: the "Next
@@ -1092,8 +1067,7 @@ def dynamic_candidate_order(
     the unmodeled retry, ``model_window_dropped``, whose floor the tick applies itself).
     The primary (``expiring``) goes in front when the pass admitted it.
 
-    `dynamic-healthy`: an active whose own model-gated reading (``raw_active_headroom``;
-    widened by `_dynamic_active_headroom` where `_walk_dropped_models`) is at its
+    `dynamic-healthy`: an active whose ``active_reading`` (`_active_reading`) is at its
     wall leaves by `_escape_order` over `_walled_escape_candidates`, the
     tick's own selection; where that admits nobody, and for any other active, the order
     is `_rotation_order` and the primary (``expiring``), unless the active is it
@@ -1120,12 +1094,7 @@ def dynamic_candidate_order(
             )
         ordered, front = warm + cold, expiring
     else:
-        active_headroom = raw_active_headroom
-        if _walk_dropped_models(expiring, usage, models, bars):
-            active_headroom = _dynamic_active_headroom(
-                settings, tuple(models), usage, current, active_headroom, bars
-            )
-        walled = _about_to_wall(active_headroom, _departure_wall(current, expiring, bars))
+        walled = _about_to_wall(active_reading, _departure_wall(current, expiring, bars))
         front = _expiring_ahead(expiring, current, walled)
         escape: list[str] = []
         if walled:
@@ -1145,15 +1114,8 @@ def dynamic_candidate_order(
                 axis = _ROOM_AXIS
     # The tick lands on the primary a healthy active yields to whatever the rotation's
     # floor says. On `proactive` the walk's own 1-point wall admits it, not the 3-point cut
-    # above (a headroom in (1, 3] is healthy for a primary), read on this pass's windows:
-    # one with no room there would suppress the unmodeled retry. One barred from `pool`
-    # stays out.
-    if proactive:
-        front = [
-            n for n in front
-            if n in pool
-            and (headroom.get(n) or 0.0) > _wall_headroom(bars.get(n), PRIMARY_WALL_PCT)
-        ]
+    # above (a headroom in (1, 3] is healthy for a primary); one barred from `pool` stays out.
+    front = front if not proactive else [n for n in front if n in pool]
     ordered = [*front, *(n for n in ordered if n not in front)]
     return ordered, (f"expiring window, then {axis}" if front else axis)
 
@@ -2036,7 +1998,7 @@ def _dynamic_active_headroom(
     active as genuinely walled, or the engine calls a fully-blocked active
     HEALTHY and never leaves it (an active with Fable at 100% stays
     pinned while a candidate with Fable at 82% has room and sits
-    idle).
+    idle). ``usage`` is that of the accounts in play (`_in_play`).
     """
     if settings.strategy != "dynamic" or not models or active_headroom is None:
         return active_headroom
@@ -2125,7 +2087,7 @@ def _model_window_binds_everywhere(
     every alternative; the moment ANY account (the active included, since
     it is always a key of ``usage``) is still OPEN with the model folded
     in, the window does not bind everywhere. `_rank_candidates`'s retry,
-    the proactive/alternation ranker's copy of it, and
+    the healthy arm's copy of it, `_model_blackout` and
     `_dynamic_active_headroom`'s widening all consume this ONE predicate
     rather than re-deriving their own — the duplicated retry (measured
     as a fleet stuck switching onto, and then pinned on, a
@@ -2165,6 +2127,50 @@ def _model_window_binds_everywhere(
         if outcome == "model":
             saw_model_only_wall = True
     return saw_model_only_wall
+
+
+def _in_play(
+    usage: Mapping[str, dict | str | None], current: str | None, peers: Sequence[str]
+) -> dict[str, dict | str | None]:
+    """``usage`` of the accounts in play, all a fleet-wide verdict reads: the active
+    and the ones a switch may land on."""
+    return {num: usage.get(num) for num in (current, *peers)}
+
+
+def _model_blackout(
+    in_play: dict[str, dict | str | None],
+    settings: AutoSwitchSettings,
+    models: tuple[str, ...],
+    bars: Mapping[str, float],
+) -> bool:
+    """The axis of a `dynamic` tick and its "Next best" list, decided once: whether
+    the primary is walked on 5h/7d alone. The ``models`` window binds every account
+    in play and none has more than its landing wall (`_wall_headroom`) of room with
+    it; no reading is no room."""
+    return (
+        settings.strategy == "dynamic"
+        and _model_window_binds_everywhere(
+            in_play, models, settings.threshold, settings.weekly_threshold, bars
+        )
+        and all(
+            (room or 0.0) <= _wall_headroom(bars.get(num))
+            for num, room in _headroom_by_account(in_play, models).items()
+        )
+    )
+
+
+def _active_reading(
+    blackout: bool,
+    expiring: Sequence[str],
+    by_hand: bool,
+    raw: float | None,
+    widened: float | None,
+) -> float | None:
+    """The headroom the active is held to its wall by. In a blackout with a primary
+    named, or with the active standing by hand, the model window is no wall, so it is
+    the widened reading the trigger came from. Else the raw model-gated one, by which
+    a stranded active with no primary takes the walled escape."""
+    return widened if blackout and (expiring or by_hand) else raw
 
 
 def record_manual_switch(
@@ -3273,30 +3279,35 @@ class AutoSwitchEngine:
         burn_record = state.get("burn")
         by_hand = _newest_switch(state) == (current, "manual")
 
-        def _walk_on(entries, usage, peers, now):
+        def _walk_on(entries, usage, peers, now, blackout):
             """The primary's walk (`dynamic_expiring_walk`) over ``peers``."""
             return dynamic_expiring_walk(
-                current, peers, usage, _headroom_by_account(usage, self._models),
+                current, peers, usage,
+                _headroom_by_account(usage, () if blackout else self._models),
                 self._bars, policies, entries, last_active_at, settings, now,
                 _burn_rate(burn_record, now), by_hand,
             )
 
         def _plan_on(entries, usage, oauth_candidates, now):
-            """(healthy_peers, walk, wall): the peers a healthy active's own moves
-            may name (`_healthy_peers`: a rotation, an expiring window or the
+            """(healthy_peers, blackout, walk, wall): the peers a healthy active's own
+            moves may name (`_healthy_peers`: a rotation, an expiring window or the
             walled escape does not return to the account left under `active-stale`
             until it is read; at the wall `_dynamic_rank` and the at-limit escape
-            rule), the primary's walk over them, and the wall the active leaves at.
+            rule), the tick's axis (`_model_blackout`), the primary's walk over those
+            peers on it, and the wall the active leaves at.
             The primary (`_expiring_walk`) is spent to `PRIMARY_WALL_PCT` and the
             wall is that while it is the active, so the classification below
             leaves it at a 99% reading. `_bars` stays the owner's thresholds (it
             also feeds the poll cadence)."""
             healthy_peers = _healthy_peers(settings, state, entries, current, oauth_candidates)
+            blackout = _model_blackout(
+                _in_play(usage, current, oauth_candidates), settings, self._models, self._bars
+            )
             walk: _WalkRows = []
             if settings.strategy == "dynamic":
-                walk = _walk_on(entries, usage, healthy_peers, now)
+                walk = _walk_on(entries, usage, healthy_peers, now, blackout)
             wall = _departure_wall(current, [n for n, _, _ in walk], self._bars)
-            return healthy_peers, walk, wall
+            return healthy_peers, blackout, walk, wall
 
         entries, usage, headroom = self._collect_scheduled_usage(
             current,
@@ -3313,7 +3324,7 @@ class AutoSwitchEngine:
             weekly_cap=active_cap,
             departure_wall=lambda entries, usage, now: _plan_on(
                 entries, usage, _peers_on(usage)[3], now
-            )[2],
+            )[3],
         )
         eligible, vetoed, candidates, oauth_candidates = _peers_on(usage)
         self._veto_note = _vetoed_clause(vetoed, thresholds)
@@ -3322,7 +3333,7 @@ class AutoSwitchEngine:
         now = self.clock() if settings.strategy == "dynamic" else None
         if now is not None and not self.dry_run:
             burn_record = self._track_burn(burn_record, usage, entries, now)
-        healthy_peers, walk, self._active_wall = _plan_on(
+        healthy_peers, blackout, walk, self._active_wall = _plan_on(
             entries, usage, oauth_candidates, now
         )
         expiring = [n for n, _, _ in walk]
@@ -3411,7 +3422,16 @@ class AutoSwitchEngine:
         # below re-derives `active_headroom` from a fresh `headroom` too —
         # calling the same helper there is what keeps them on one axis.
         active_headroom = _dynamic_active_headroom(
-            settings, self._models, usage, current, active_headroom, thresholds
+            settings, self._models, _in_play(usage, current, oauth_candidates),
+            current, active_headroom, thresholds,
+        )
+        # Whether the active is at its wall, for a healthy tick's own moves and for
+        # a blind active alike.
+        walled = _about_to_wall(
+            _active_reading(
+                blackout, expiring, by_hand, raw_active_headroom, active_headroom
+            ),
+            self._active_wall,
         )
         # The danger band: two margins of the bar, on the SAME widened reading
         # the trigger is classified from. `dynamic` only, so `best` and
@@ -3442,7 +3462,7 @@ class AutoSwitchEngine:
             if settings.strategy == "dynamic":
                 # `dynamic` leaves at its wall, not at its line: a blind
                 # active short of the wall is still unmeasured.
-                below = not _about_to_wall(raw_active_headroom, self._active_wall)
+                below = not walled
             elif active_binding is not None:
                 below = not active_binding.over
             else:
@@ -3728,17 +3748,9 @@ class AutoSwitchEngine:
         # while every gate downstream keeps reading `alternation`.
         logged_trigger: str | None = None
 
-        # A healthy active that is not the primary yields to it. An active walled on
-        # its own model-gated axis leaves by the walled escape below, which prices
-        # the landing and breaks ties by warmth. Where the walk read 5h/7d the active
-        # is judged on the widened reading its trigger came from: the model window is
-        # no wall there.
-        walled = _about_to_wall(
-            active_headroom
-            if _walk_dropped_models(expiring, usage, self._models, self._bars)
-            else raw_active_headroom,
-            self._active_wall,
-        )
+        # A healthy active that is not the primary yields to it. A walled one leaves
+        # by the walled escape below, which prices the landing and breaks ties by
+        # warmth.
         healthy = trigger == "dynamic-healthy"
         ahead = _expiring_ahead(expiring, current, walled) if healthy else []
         # The active is itself the primary: it is spent to its wall.
@@ -3748,34 +3760,13 @@ class AutoSwitchEngine:
         dynamic_any_known = True
         if settings.strategy == "dynamic" and trigger == "proactive":
             now = self.clock()
+            # In a blackout the 5h/7d pass ranks (`_model_blackout`); the active's
+            # widened reading is its 5h/7d one there.
+            model_window_dropped = blackout
+            floor_headroom = _headroom_by_account(usage, ()) if blackout else headroom
             dynamic_ordered, bar_active = _dynamic_rank(
-                oauth_candidates, headroom, now, active_headroom,
+                oauth_candidates, floor_headroom, now, active_headroom, dropped=blackout,
             )
-            floor_headroom = headroom
-            model_window_dropped = False
-            if (
-                not dynamic_ordered
-                and self._models
-                and _model_window_binds_everywhere(
-                    usage, self._models, settings.threshold,
-                    settings.weekly_threshold, thresholds,
-                )
-            ):
-                # A MODEL WINDOW IS NOT A BLACKOUT — ONLY where it
-                # binds everywhere (`_model_window_binds_everywhere`, the
-                # one predicate `_rank_candidates`'s own model retry also
-                # consumes): every candidate blocked only by the model set
-                # folds to headroom 0 above and is dropped before ever
-                # being ranked, but only a fleet-wide model wall (the
-                # active included) makes dropping the model set the right
-                # call — retry once on the unmodeled (5h/7d only) axis.
-                unmodeled = _headroom_by_account(usage, ())
-                dynamic_ordered, bar_active = _dynamic_rank(
-                    oauth_candidates, unmodeled, now, unmodeled.get(current),
-                    dropped=True,
-                )
-                floor_headroom = unmodeled
-                model_window_dropped = True
             # On
             # THIS arm the `cold_switch_cost_pct` floor is a PREFERENCE,
             # never a veto: never walling beats keeping a warm cache, so the
@@ -3849,7 +3840,8 @@ class AutoSwitchEngine:
                 dynamic_ordered += ahead
                 peers = [n for n in healthy_peers if n not in dynamic_ordered]
                 ahead = _expiring_ahead(
-                    [n for n, _, _ in _walk_on(entries, usage, peers, now)], current, walled
+                    [n for n, _, _ in _walk_on(entries, usage, peers, now, blackout)],
+                    current, walled,
                 )
         elif by_hand and healthy and not walled:
             # The user chose this account: no step, dwell or sooner reset moves it.
@@ -3879,17 +3871,17 @@ class AutoSwitchEngine:
                 and not cold_ordered
                 and self._models
                 and _model_window_binds_everywhere(
-                    usage, self._models, settings.threshold,
-                    settings.weekly_threshold, thresholds,
+                    _in_play(usage, current, oauth_candidates), self._models,
+                    settings.threshold, settings.weekly_threshold, thresholds,
                 )
             ):
-                # A MODEL WINDOW IS NOT A BLACKOUT, same retry as the
-                # `proactive` arm above: `_dynamic_active_headroom` widens a
-                # fleet-wide-walled active's own headroom to its unmodeled
-                # value, which reads HEALTHY here rather than `at-limit` —
-                # so this arm, not `_rank_candidates`'s own retry, is what
-                # ranks the candidates, and it must drop the model set the
-                # same way once every candidate folds to headroom 0 on it.
+                # A MODEL WINDOW IS NOT A BLACKOUT, ONLY where it binds
+                # everywhere: `_dynamic_active_headroom` widens a fleet-wide-walled
+                # active's own headroom to its unmodeled value, which reads HEALTHY
+                # here rather than `at-limit`, so this arm, not
+                # `_rank_candidates`'s own retry, is what ranks the candidates, and
+                # it must drop the model set the same way once every candidate folds
+                # to headroom 0 on it.
                 unmodeled = _headroom_by_account(usage, ())
                 warm_ordered, cold_ordered = _rank_dynamic_candidates(
                     healthy_peers, unmodeled, usage, now, last_active_at,
@@ -4283,7 +4275,7 @@ class AutoSwitchEngine:
                 )
                 return TickOutcome.NO_ACTION
             usage = {num: entry.decision_value() for num, entry in entries.items()}
-            headroom = _headroom_by_account(usage, self._models)
+            headroom = _headroom_by_account(usage, () if blackout else self._models)
             active_headroom = headroom.get(current)
             oauth_candidates = _after_refetch(oauth_candidates, usage)
 
@@ -4335,8 +4327,8 @@ class AutoSwitchEngine:
             usage = {num: entry.decision_value() for num, entry in entries.items()}
             headroom = _headroom_by_account(usage, self._models)
             active_headroom = _dynamic_active_headroom(
-                settings, self._models, usage, current, headroom.get(current),
-                thresholds,
+                settings, self._models, _in_play(usage, current, oauth_candidates),
+                current, headroom.get(current), thresholds,
             )
             decided_now = self.clock()
             oauth_candidates = _after_refetch(oauth_candidates, usage)
@@ -4625,7 +4617,9 @@ class AutoSwitchEngine:
             if self.dry_run:
                 # Dry-run stops at the decision: no token refresh, no
                 # quarantine writes — freshening is a mutation.
-                return self._perform(num, email, trigger, left_snapshot, logged_trigger)
+                return self._perform(
+                    num, email, trigger, left_snapshot, logged_trigger, decided_on=current
+                )
             status = self._freshen_target(num, email)
             if self._stop.is_set():
                 # `_freshen_target` POSTs the consume-gate refresh, the one
@@ -4666,7 +4660,9 @@ class AutoSwitchEngine:
             if status in ("skip-live-session", "skip-live-login"):
                 continue
             try:
-                return self._perform(num, email, trigger, left_snapshot, logged_trigger)
+                return self._perform(
+                    num, email, trigger, left_snapshot, logged_trigger, decided_on=current
+                )
             except TargetSlotError as e:
                 self._emit(
                     NoSwitchEvent(reason="target-unusable", detail=f"Account-{num}: {e}")
@@ -5389,8 +5385,8 @@ class AutoSwitchEngine:
             not ordered
             and self._models
             and _model_window_binds_everywhere(
-                usage, self._models, settings.threshold,
-                settings.weekly_threshold, thresholds,
+                _in_play(usage, current, oauth_candidates), self._models,
+                settings.threshold, settings.weekly_threshold, thresholds,
             )
         ):
             fallback_headroom = _headroom_by_account(usage, ())
@@ -6344,7 +6340,10 @@ class AutoSwitchEngine:
         trigger: str,
         left: tuple[float | None, float],
         logged_trigger: str | None = None,
+        *,
+        decided_on: str,
     ) -> TickOutcome:
+        # `decided_on` is the active account this tick judged.
         # `trigger` keys every gate here and the recorded `leftTrigger`;
         # `logged_trigger`, when given, is only what the SwitchEvent names.
         # ASK `_stop`, NOT `dry_run`. `stop()` sets `dry_run = True` so the
@@ -6399,6 +6398,17 @@ class AutoSwitchEngine:
                 and self._in_cooldown(state)
             ):
                 self._emit(NoSwitchEvent(reason="cooldown"))
+                return TickOutcome.NO_ACTION
+
+            # A switch made while this tick read usage (by hand, the pin's, a
+            # login) stands: the decision was about another account.
+            if self.switcher.current_account_number() != decided_on:
+                self._emit(
+                    NoSwitchEvent(
+                        reason="active-changed",
+                        detail="the active account changed while this check ran",
+                    )
+                )
                 return TickOutcome.NO_ACTION
 
             # A stopped engine must not act: `stop()` only asks the loop to
