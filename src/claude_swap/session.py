@@ -1631,7 +1631,14 @@ class SessionManager:
                 except ValueError:  # also undecodable bytes
                     existing = None
                 if not isinstance(existing, dict):
-                    atomic_write_bytes(kept, raw)
+                    try:
+                        atomic_write_bytes(kept, raw)
+                    except OSError as e:
+                        raise SessionError(
+                            f"{config_path} is not a JSON object, and it could "
+                            f"not be copied to keep it: {e}. Fix its "
+                            "permissions, or move it away, then retry."
+                        ) from e
                     self._logger.warning(keeping)
                     existing = {}
 

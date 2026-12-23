@@ -1472,11 +1472,6 @@ class TestBootstrap:
         assert merged["projects"] == {"/some/project": {"history": ["x"]}}
         assert merged["oauthAccount"]["emailAddress"] == ACCOUNT_EMAIL
 
-
-# ---------------------------------------------------------------------------
-# validation strictness
-# ---------------------------------------------------------------------------
-
     @pytest.mark.skipif(
         sys.platform == "win32", reason="a mode cannot deny a read on Windows"
     )
@@ -1543,6 +1538,31 @@ class TestBootstrap:
         kept.chmod(0o600)
         assert kept.read_text() == "{broken"
         assert str(kept) in caplog.text
+
+    def test_a_broken_config_that_cannot_be_copied_is_not_replaced(
+        self, manager, seeded_switcher, auth_status_tracks_seed, monkeypatch
+    ):
+        session_dir = session_dir_for(
+            seeded_switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
+        )
+        session_dir.mkdir(parents=True)
+        config = session_dir / ".claude.json"
+        config.write_text("{broken")
+
+        def refuse(path, data):
+            raise OSError(28, "No space left on device")
+
+        monkeypatch.setattr(session_mod, "atomic_write_bytes", refuse)
+        with pytest.raises(SessionError, match="move it away, then retry"):
+            manager.setup_session("2", share=False)
+
+        assert config.read_text() == "{broken"
+        assert not (session_dir / ".credentials.json").exists()
+
+
+# ---------------------------------------------------------------------------
+# validation strictness
+# ---------------------------------------------------------------------------
 
 
 class TestRelocationReadsTheProfile:
