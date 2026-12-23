@@ -143,6 +143,22 @@ class TestAdoptStashedLoginForSlot:
             "2", "owner@example.com") is True
         assert entry_id not in switcher._store._list_unclaimed_credentials()
 
+    @pytest.mark.parametrize("row_days, adopted", [
+        (40, True), (5, True), (20, False),
+    ], ids=["a-later-sign-in", "an-earlier-sign-in", "one-sign-in"])
+    def test_an_access_expiry_orders_only_one_sign_ins_logins(
+            self, switcher, row_days, adopted):
+        stored = _dated("rt-dead", _NOW_MS + 20 * _DAY_MS)
+        switcher._write_account_credentials("2", "owner@example.com", stored)
+        blob = json.loads(_dated("rt-row", _NOW_MS + row_days * _DAY_MS))
+        blob["claudeAiOauth"]["expiresAt"] = 8_000_000_000_000
+        self._stash(switcher, creds=json.dumps(blob),
+                    reason="displaced-live-login")
+        _strike(switcher, creds=stored)
+
+        assert switcher._adopt_stashed_login_for_slot(
+            "2", "owner@example.com") is adopted
+
     def test_a_dead_slot_adopts_the_login_stashed_for_it(self, switcher):
         """The whole point: the slot holds the stashed login afterwards."""
         entry_id = self._stash(switcher)

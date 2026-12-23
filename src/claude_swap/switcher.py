@@ -9862,8 +9862,13 @@ class ClaudeAccountSwitcher:
                 if stored_fp is not None and creds_fp == stored_fp:
                     continue
                 # A switch also sets a login aside for being older than the
-                # backup, so such a row has to end later than what is stored.
-                if meta.get("reason") == "displaced-live-login":
+                # backup, so such a row of the same sign-in has to end later
+                # than what is stored. An access expiry does not order two
+                # sign-ins.
+                at, held_at = _refresh_expiry(creds), _refresh_expiry(stored)
+                if meta.get("reason") == "displaced-live-login" and not (
+                    newer_login(at, held_at) or newer_login(held_at, at)
+                ):
                     held = (oauth.extract_oauth_data(stored) or {}).get(
                         "expiresAt")
                     ends = (oauth.extract_oauth_data(creds) or {}).get(
