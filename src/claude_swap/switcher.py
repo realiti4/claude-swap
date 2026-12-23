@@ -4234,23 +4234,20 @@ class ClaudeAccountSwitcher:
     ) -> str | None:
         """Complete a prior pass's failed persist from the unclaimed stash.
 
-        Called by both the consume gate and ``_fetch_active_usage`` — either
+        Called by both the consume gate and ``_fetch_active_usage``: either
         one can POST a grant and fail to persist its successor. ``current``
-        is the caller's own candidate for what generation this slot's grant
-        was last consumed against — usually the slot backup, but
-        ``_fetch_active_usage``'s live-keyed arm passes the LIVE credential
-        instead, and neither caller proves ownership before the call: the
-        proof is this function's OWN match, verdict-free in both its forms
-        — the in-memory CAS (``pending[0] == cur_fp``) or the on-disk scan's
-        own row (``consumedFp`` == ``cur_fp``). (The live-keyed arm does
-        consult ``_probe_verdicts``, but only to refuse a lineage a verdict
-        already condemned as another account's, and to license a row that
-        records no account.) A stash entry records ``consumedFp`` — the
-        generation its credential superseded. When ``current`` fingerprints
-        to exactly that generation, the stored rt is already consumed and the
-        stash holds its live successor: write it back (the pending persist,
+        is the caller's read of the slot backup, or the live login. The proof
+        is this function's own match, verdict-free in both its forms: the
+        in-memory CAS (``pending[0] == cur_fp``) or the on-disk row's
+        ``consumedFp`` == ``cur_fp``. (The live-keyed arm does consult
+        ``_probe_verdicts``, but only to refuse a lineage a verdict already
+        condemned as another account's, and to license a row that records no
+        account.) A stash entry records ``consumedFp``, the generation its
+        credential superseded. When ``current`` fingerprints to exactly that
+        generation, the stored rt is already consumed and the stash holds its
+        live successor: write it back (the pending persist,
         ``attributed=True`` at both of this function's writes below, since
-        the match against ``current`` IS the attribution) and drop the entry.
+        the match against ``current`` is the attribution) and drop the entry.
         Returns the adopted credentials, or None when nothing applies. Caller
         holds the slot FileLock.
 
@@ -9067,19 +9064,13 @@ class ClaudeAccountSwitcher:
         caller passes it, since its except arms run after the locks that keep
         that account on this number are released.
 
-        Same mechanism `_consume_backup_grant_locked` uses for its own
-        never-discard-a-consumed-generation promise: the next
-        `_adopt_stashed_successor` pass for that account, under whatever
-        number, writes it back while the store still holds `consumed_fp`.
-        Never raises an `Exception` — this already runs from a last-resort
-        handler — but mirrors the gate's own second-interrupt arm: a
-        `BaseException` (a second Ctrl-C landing while this write is itself
-        blocked) is logged, then re-raised. That re-raise is THIS call's own
-        exception, not necessarily the one the caller was already handling —
-        a caller invoking this from its own `except BaseException` arm must
-        catch it and prefer its original exception, the way
-        `_fetch_active_usage` does, so a second interrupt here cannot
-        silently replace the first.
+        The next `_adopt_stashed_successor` pass for that account, under
+        whatever number, writes it back while the store still holds
+        `consumed_fp`. Never raises an `Exception`, since this already runs
+        from a last-resort handler. A `BaseException` (a second Ctrl-C while
+        this write is blocked) is logged, then re-raised: a caller already
+        handling one must catch it and keep its own, as
+        `_fetch_active_usage` does.
         """
         # Held until the entry is on disk, so no exit below, an interrupt
         # included, leaves the successor stored nowhere.
