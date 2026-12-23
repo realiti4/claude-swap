@@ -14021,6 +14021,19 @@ class ClaudeAccountSwitcher:
             "warnings": [*(warnings_out or []), note],
         }
 
+    def _parsed_target_config(
+        self, data: dict, account_num: str, email: str
+    ) -> tuple[dict, dict]:
+        """``_target_config`` parsed, and its ``oauthAccount``."""
+        try:
+            config = json.loads(self._target_config(data, account_num, email))
+        except ValueError as exc:
+            raise SwitchError(f"Invalid backup config: {exc}")
+        oauth_section = config.get("oauthAccount") if isinstance(config, dict) else None
+        if not oauth_section:
+            raise SwitchError("Invalid oauthAccount in backup")
+        return config, oauth_section
+
     def _target_config(self, data: dict, account_num: str, email: str) -> str:
         """The switch target's config backup, rebuilt from the roster if absent.
 
@@ -14654,6 +14667,15 @@ class ClaudeAccountSwitcher:
             )
 
             try:
+                # A torn target config is refused before the outgoing login is
+                # handled, or that login's stash row stays behind. Not on a
+                # switch to the current slot: step 1 rewrites its config.
+                if (
+                    target_account != current_account
+                    and self._read_account_credentials(target_account, target_email)
+                ):
+                    self._parsed_target_config(data, target_account, target_email)
+
                 # Step 1: Backup current account. ~/.claude.json names the
                 # outgoing slot; only the classification says who
                 # owns the live bytes (issue #117: an external write here
@@ -14910,7 +14932,9 @@ class ClaudeAccountSwitcher:
                         target_account, target_email, from_ref, to_ref, data,
                         emit_output, warnings_out,
                     )
-                target_config = self._target_config(
+                # Parsed before the live login is written: a torn one costs
+                # no write and no rollback.
+                target_config_data, oauth_section = self._parsed_target_config(
                     data, target_account, target_email
                 )
 
@@ -14924,12 +14948,6 @@ class ClaudeAccountSwitcher:
                 self._logger.info("Wrote target credentials")
 
                 # Step 4: Update config with target oauthAccount
-                target_config_data = json.loads(target_config)
-                oauth_section = target_config_data.get("oauthAccount")
-
-                if not oauth_section:
-                    raise SwitchError("Invalid oauthAccount in backup")
-
                 # `is not None`, not truthiness — same conflation the direct-
                 # activation branch above (:6148-6165) already guards
                 # against. A torn ~/.claude.json reads as None here too;
@@ -15087,16 +15105,9 @@ class ClaudeAccountSwitcher:
                 target_account, target_email, from_ref, to_ref, data,
                 emit_output, warnings_out,
             )
-        target_config = self._target_config(
+        target_config_data, target_oauth = self._parsed_target_config(
             data, target_account, target_email
         )
-        try:
-            target_config_data = json.loads(target_config)
-        except json.JSONDecodeError as exc:
-            raise SwitchError(f"Invalid backup config: {exc}")
-        target_oauth = target_config_data.get("oauthAccount")
-        if not target_oauth:
-            raise SwitchError("Invalid oauthAccount in backup")
 
         # Snapshot live state so a mid-operation failure can be
         # undone, config identity or not: a wiped or half-written

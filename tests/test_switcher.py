@@ -11633,6 +11633,52 @@ class TestSwitchSkipsBrokenSlots:
             assert pass_keeps() == 1
         assert pass_keeps() == 0
 
+    def test_a_torn_target_config_leaves_no_stash_row(self, temp_home: Path):
+        s = self._setup(temp_home)
+        self._seed(s, 1, "a@example.com")
+        self._seed(s, 2, "b@example.com")
+        s._write_account_config("2", "b@example.com", "{torn")
+        # The stored login is ahead of the live one, which a switch away keeps
+        # in the stash.
+        s._write_account_credentials("1", "a@example.com", json.dumps({
+            "claudeAiOauth": {
+                "accessToken": "sk-1-stored", "refreshToken": "rt-1-stored",
+                "expiresAt": 80_000_000_000_000,
+            },
+        }))
+        get_credentials_path().write_text(json.dumps({"claudeAiOauth": {
+            "accessToken": "sk-1-live", "refreshToken": "rt-1-live",
+            "expiresAt": 70_000_000_000_000,
+        }}))
+        get_global_config_path().write_text(json.dumps({"oauthAccount": {
+            "emailAddress": "a@example.com", "accountUuid": "uuid-1",
+        }}))
+
+        with patch(
+            "claude_swap.oauth.fetch_oauth_profile", return_value=None
+        ), pytest.raises(SwitchError) as refused:
+            s._perform_switch("2", emit_output=False)
+
+        assert s._store._list_unclaimed_credentials() == {}
+        assert "Invalid backup config" in str(refused.value)
+
+    def test_a_switch_onto_the_current_slot_rewrites_its_torn_config(
+        self, temp_home: Path,
+    ):
+        s = self._setup(temp_home)
+        self._seed(s, 1, "a@example.com")
+        get_credentials_path().write_text(
+            s._read_account_credentials("1", "a@example.com")
+        )
+        get_global_config_path().write_text(json.dumps({"oauthAccount": {
+            "emailAddress": "a@example.com", "accountUuid": "uuid-1",
+        }}))
+        s._write_account_config("1", "a@example.com", "{torn")
+
+        s._perform_switch("1", emit_output=False)
+
+        assert json.loads(s._read_account_config("1", "a@example.com"))
+
     def test_account_is_switchable_helper(self, temp_home: Path):
         """The CREDENTIAL is the axis; the config is rebuildable.
 

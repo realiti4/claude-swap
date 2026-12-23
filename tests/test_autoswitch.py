@@ -17052,7 +17052,8 @@ class TestQuarantineRecordedBlind:
         with patch(
             "claude_swap.oauth.fetch_oauth_profile", return_value=_PROFILE_B
         ), patch.object(
-            harness.switcher, "_target_config", side_effect=OSError("gone")
+            harness.switcher, "_prepare_credentials_for_activation",
+            side_effect=OSError("gone"),
         ), pytest.raises(OSError):
             harness.switcher.switch_to("3", json_output=True)
 
