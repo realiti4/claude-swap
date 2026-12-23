@@ -1084,17 +1084,23 @@ class ClaudeAccountSwitcher:
         a corrupted config, so it is refused here, before anything is written.
         """
         if path == self.sequence_file and data.get("removedAccounts"):
-            # An account with a row, however it got one, is not a removed one.
-            listed = [
-                (acc.get("uuid") or "",
-                 (acc.get("organizationUuid") or "").strip())
-                for acc in (data.get("accounts") or {}).values()
-            ]
+            # An account this write adds, however it adds it, is not a removed
+            # one. A row listed before says nothing: it may be the same
+            # person's account in another organization. A list on disk that
+            # cannot be read counts as empty.
+            def accounts(roster: dict) -> set[tuple[str, str]]:
+                return {
+                    (acc.get("uuid") or "",
+                     (acc.get("organizationUuid") or "").strip())
+                    for acc in (roster.get("accounts") or {}).values()
+                }
+
+            added = accounts(data) - accounts(self._read_json(path) or {})
             data["removedAccounts"] = [
                 gone for gone in data["removedAccounts"]
                 if not any(
                     self._was_removed({"removedAccounts": [gone]}, uuid, org)
-                    for uuid, org in listed
+                    for uuid, org in added
                 )
             ]
         try:
@@ -10717,18 +10723,18 @@ class ClaudeAccountSwitcher:
                         isinstance(ends, (int, float)) and ends > held
                     ):
                         continue
-                if via_lineage:
-                    # Ids inside the login outrank a stamp that fits. Ids the
-                    # strip removed from it before are not its own.
-                    ids = oauth.login_account_ids(
-                        self._store._without_stripped_ids(creds)
-                    )
-                    if ids and self._login_ids_fit_slot(record, *ids) is False:
-                        continue
-                    if not self._unresolved_row_is_slots_own_rotation(
-                        num, stored, creds, data
-                    ):
-                        continue
+                # Ids inside the login outrank a stamp that fits, and a uuid
+                # match that names no organization. Ids the strip removed from
+                # it before, or that the row's lookup disproves, are not its own.
+                ids = oauth.login_account_ids(self._bare_when_contradicted(
+                    self._store._without_stripped_ids(creds), resolved
+                ))
+                if ids and self._login_ids_fit_slot(record, *ids) is False:
+                    continue
+                if via_lineage and not self._unresolved_row_is_slots_own_rotation(
+                    num, stored, creds, data
+                ):
+                    continue
                 try:
                     # attributed=True: on the uuid/email arms, `r_uuid`/
                     # `r_email` were just matched above against this slot's

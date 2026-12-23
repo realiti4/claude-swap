@@ -830,6 +830,53 @@ class TestActiveSlotFromLogin:
             {"uuid": "uuid-2", "organizationUuid": ""}
         ]
 
+    def test_a_removed_account_stays_removed_beside_its_sibling(
+        self, temp_home, sample_sequence_data
+    ):
+        """Slot 2 records no organization, its login is of one, and slot 3 is
+        the same person's account in another: the record of the removal
+        outlives the write that makes it, until the account is added again."""
+        live = self._login("rt-stored-2")
+        s = self._switcher(
+            sample_sequence_data, live, backups={"2": live},
+            slots=("1", "2", "3"),
+        )
+        data = s._get_sequence_data()
+        data["accounts"]["3"].update(uuid="uuid-2", organizationUuid="org-x")
+        s._write_json(s.sequence_file, data)
+
+        s.remove_account("2", assume_yes=True)
+        with patch(
+            "claude_swap.oauth.fetch_oauth_profile",
+            return_value={
+                "uuid": "uuid-2", "email": self._EMAILS["2"],
+                "organizationUuid": "org-y",
+            },
+        ) as lookup:
+            s._collect_usage_entries(s._build_accounts_info(), fetch=set())
+
+        assert lookup.call_count == 1
+        assert set(s._get_sequence_data()["accounts"]) == {"1", "3"}
+
+        self._add_live(s, "2")
+        assert s._get_sequence_data()["removedAccounts"] == []
+
+    def test_a_token_slot_drops_the_removal_record_with_its_uuid(
+        self, temp_home, sample_sequence_data
+    ):
+        """``add-token`` records no uuid, so the record goes when the slot
+        learns it."""
+        live = self._login("rt-stored-2")
+        s = self._switcher(sample_sequence_data, live, backups={"2": live})
+        s.remove_account("2", assume_yes=True)
+        s.add_account_from_token(
+            "sk-ant-oat01-fake", email=self._EMAILS["2"], slot=2
+        )
+
+        s.backfill_account_uuid("2", "uuid-2")
+
+        assert s._get_sequence_data()["removedAccounts"] == []
+
     def _sign_in_config(self, s, num: str) -> None:
         s._write_json(s._get_claude_config_path(), self._config(num))
 

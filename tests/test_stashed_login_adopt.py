@@ -1606,6 +1606,29 @@ class TestWhatAnAdoptRefuses:
             "2", "owner@example.com") is False
         assert entry_id in switcher._store._list_unclaimed_credentials()
 
+    @pytest.mark.parametrize(
+        "looked_up_org, adopted", [("", False), ("org-x", True)],
+        ids=["lookup-without-organization", "lookup-against-the-ids"],
+    )
+    def test_the_logins_own_ids_bound_a_match_on_the_uuid(
+        self, switcher, looked_up_org, adopted,
+    ):
+        """The login's ids name the other organization. A lookup that names
+        none leaves them standing; one that names the slot's disproves them."""
+        data = switcher._get_sequence_data()
+        data["accounts"]["2"]["organizationUuid"] = "org-x"
+        switcher._write_json(switcher.sequence_file, data)
+        _strike(switcher, creds=_dated("rt-g1", self._STAMP), org="org-x")
+        blob = json.loads(_dated("rt-g2", self._STAMP))
+        blob["claudeAiOauth"].update(
+            accountUuid="uuid-owner", organizationUuid="org-y")
+        entry_id = self._row(switcher, json.dumps(blob), org=looked_up_org)
+
+        assert switcher._adopt_stashed_login_for_slot(
+            "2", "owner@example.com") is adopted
+        assert (entry_id in switcher._store._list_unclaimed_credentials()) \
+            is not adopted
+
     @pytest.mark.parametrize("moved", ["roster", "backup", "lock"])
     def test_what_changes_during_the_wait_for_claude_codes_lock_stops_the_adopt(
         self, switcher, monkeypatch, moved,
