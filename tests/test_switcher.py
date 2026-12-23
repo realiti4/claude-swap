@@ -21098,6 +21098,7 @@ class TestConsumeGate:
         half = '{"claudeAiOauth": {"accessToken": "sk-l'
         if read == "every-read":
             get_credentials_path().write_text(half)
+            assert s._live_login_holds(self._OLD) is None
         else:
             monkeypatch.setattr(s, "_read_capture_credentials", lambda: half)
 
