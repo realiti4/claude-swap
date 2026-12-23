@@ -4879,7 +4879,9 @@ class ClaudeAccountSwitcher:
         nothing: a login without them, an empty or non-OAuth store, a slot
         with no recorded uuid. With ``ask_backups`` the stored backups are asked
         before it, as ``_active_slot`` does: this slot's holding the login makes
-        it this slot's, and one other slot's alone makes it that one's.
+        it this slot's, and one other slot's alone makes it that one's. A login
+        without ids that no backup holds is that of the slot it is the own
+        rotation of (``_slot_of_rotated_login``).
         """
         ids = oauth.login_account_ids(self._store._without_stripped_ids(live))
         if ids:
@@ -4899,6 +4901,10 @@ class ClaudeAccountSwitcher:
             ]
             if str(account_num) in holders or len(holders) == 1:
                 return str(account_num) in holders
+            if not ids and not holders:
+                owner = self._slot_of_rotated_login(accounts, live, cached=False)
+                if owner is not None:
+                    return owner == str(account_num)
         return self._live_identity_matches(email, org_uuid)
 
     def _is_default_login_from_another_profile(

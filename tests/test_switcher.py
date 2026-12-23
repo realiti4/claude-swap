@@ -20171,6 +20171,44 @@ class TestConsumeGate:
         assert post.called is not refused
         assert bool(result.error) is refused
 
+    @pytest.mark.parametrize("asked, refused", [("2", True), ("1", False)],
+                             ids=["the-rotations-slot", "the-labelled-slot"])
+    def test_another_slots_own_rotation_is_that_slots_login(
+        self, temp_home: Path, sample_sequence_data: dict, asked, refused,
+    ):
+        """A login without ids that no backup holds, renewed from slot 2's
+        stored one, under a config naming slot 1: slot 2's grant is spent and
+        slot 1 is not held back."""
+        s = self._switcher(sample_sequence_data)
+
+        def login(token, expires_at):
+            return json.dumps({"claudeAiOauth": {
+                "accessToken": f"sk-{token}", "refreshToken": f"rt-{token}",
+                "expiresAt": expires_at,
+                "refreshTokenExpiresAt": 9_000_000_000_000,
+            }})
+
+        stored = {"1": self._OLD, "2": login("stored", 1000)}
+        s._write_account_credentials("1", "test@example.com", stored["1"])
+        s._write_account_credentials("2", "account2@example.com", stored["2"])
+        (temp_home / ".claude.json").write_text(json.dumps(
+            {"oauthAccount": {"emailAddress": "test@example.com"}}
+        ))
+        TestActiveSlotFromLogin._write_live(s, login("live", 9999999999000))
+
+        with patch(
+            "claude_swap.oauth.try_refresh_oauth_credentials",
+            return_value=oauth.RefreshOutcome(self._NEW, None),
+        ) as post:
+            result = s.consume_backup_grant(
+                asked,
+                {"1": "test@example.com", "2": "account2@example.com"}[asked],
+                stored[asked],
+            )
+
+        assert post.called is not refused
+        assert bool(result.error) is refused
+
     @pytest.mark.parametrize("identity", ["different-account", "absent"])
     def test_live_store_holding_a_different_account_under_a_rotated_lineage_still_consumes(
         self, temp_home: Path, sample_sequence_data: dict,
