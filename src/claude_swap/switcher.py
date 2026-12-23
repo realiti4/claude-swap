@@ -4800,12 +4800,13 @@ class ClaudeAccountSwitcher:
                 return False
         if read_session_identity(session_dir) is None:
             return None
-        # No `unreadable` branch: `_session_profile_ahead` above answers None
-        # for an unreadable backup.
-        stored, _ = self._read_account_credentials_ex(account_num, email)
+        # This read can fail where the one in `_session_profile_ahead` answered.
+        stored, unreadable = self._read_account_credentials_ex(account_num, email)
         self._store._write_account_credentials(account_num, email, profile)
         # A /login inside the profile is a new login, not a rotation.
-        if not stored or self._live_is_a_newer_login(profile, stored):
+        if not unreadable and (
+            not stored or self._live_is_a_newer_login(profile, stored)
+        ):
             self._stamp_login(account_num, record)
         self._logger.info(
             f"Adopted account {account_num}'s session profile credential "
@@ -10327,9 +10328,8 @@ class ClaudeAccountSwitcher:
             ident = {num: (email, record.get("organizationUuid") or "")}
             entry = self._usage_store.entries(ident).get(num)
             struck_fp = getattr(entry, "struck_fingerprint", None)
-            # No `unreadable` branch: `_slot_token_dead` above already
-            # refuses on it, idle slot and active slot alike.
-            stored, _ = self._read_account_credentials_ex(num, email)
+            # This read can fail where `_slot_token_dead`'s answered.
+            stored, unreadable_slot = self._read_account_credentials_ex(num, email)
             stored_fp = oauth.credential_fingerprint(stored)
 
             try:
@@ -10468,7 +10468,9 @@ class ClaudeAccountSwitcher:
                 # which would announce a re-login and strand the stash row
                 # against the identical-bytes guard.
                 try:
-                    if not stored or self._live_is_a_newer_login(creds, stored):
+                    if not unreadable_slot and (
+                        not stored or self._live_is_a_newer_login(creds, stored)
+                    ):
                         self._stamp_login(num)
                 except OSError as e:
                     self._logger.warning(

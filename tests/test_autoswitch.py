@@ -17106,6 +17106,67 @@ class TestQuarantineRecordedBlind:
 
         cleared.assert_called_once()
 
+    @pytest.mark.parametrize("by", ["run", "stash"])
+    def test_an_adopt_does_not_date_a_rotation_when_its_own_read_fails(
+        self, harness, by
+    ):
+        """The check before the adopt read the backup, the read beside the
+        store does not."""
+        def added() -> str:
+            return harness.switcher._get_sequence_data()["accounts"]["2"]["added"]
+
+        harness.switcher._write_account_credentials(
+            "2", "b@example.com", _dated_creds("old")
+        )
+        _bar_blind(harness)
+        rotated = _dated_creds("new", issued=1)
+        if by == "run":
+            profile_dir = harness.switcher._session_dir("2", "b@example.com")
+            profile_dir.mkdir(parents=True)
+            (profile_dir / ".credentials.json").write_text(rotated)
+            (profile_dir / ".claude.json").write_text(
+                json.dumps(_stored_config_for_b())
+            )
+        else:
+            harness.switcher._store._write_unclaimed_credential(rotated, {
+                "reason": "foreign",
+                "configSlot": "1",
+                "fingerprint": oauth.credential_fingerprint(rotated),
+                "resolvedIdentity": _PROFILE_B,
+            })
+        before = added()
+        read = harness.switcher._read_account_credentials_ex
+        # For the stash, the mocked `_slot_token_dead` is the read that answers.
+        answers = [True] if by == "run" else []
+
+        def later_reads_fail(num, email, **kwargs):
+            if num != "2" or (answers and answers.pop()):
+                return read(num, email, **kwargs)
+            return ("", True)
+
+        with patch.object(
+            harness.switcher, "_read_account_credentials_ex", later_reads_fail
+        ), patch.object(
+            harness.switcher, "_slot_token_dead", return_value=True
+        ), patch(
+            "claude_swap.switcher.get_timestamp",
+            return_value="2030-01-01T00:00:00Z",
+        ):
+            if by == "run":
+                assert harness.switcher._adopt_session_credential(
+                    "2", "b@example.com", ""
+                )
+            else:
+                assert harness.switcher._adopt_stashed_login_for_slot(
+                    "2", "b@example.com"
+                )
+
+        assert harness.switcher._read_account_credentials(
+            "2", "b@example.com"
+        ) == rotated, "premise: adopted"
+        assert added() == before
+        assert "2" in _release_pass(harness)
+
     @pytest.mark.parametrize("new_login", [True, False], ids=["login", "rotation"])
     @pytest.mark.parametrize("by", ["run", "move", "swap", "refresh"])
     def test_a_session_profile_adopt_stamps_a_login_and_not_a_rotation(
