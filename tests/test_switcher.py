@@ -28757,6 +28757,88 @@ class TestAnEmptySlotLandingKeepsTheWarningsAlreadyEarned:
         assert len(out.get("warnings", [])) == 1, out
 
 
+class TestAnEmptySlotLandingThatFailsPutsTheLoginBack:
+    """The live login is cleared before the config and the roster are written.
+    A failure in between would leave every running Claude Code signed out."""
+
+    LOGIN = json.dumps({"claudeAiOauth": {
+        "accessToken": "sk-1", "refreshToken": "rt-1",
+        "expiresAt": 9_999_999_999_000,
+    }})
+    KEY = "sk-ant-api03-" + "k" * 40
+
+    def _setup(self, temp_home: Path, live: str) -> ClaudeAccountSwitcher:
+        """Slot 1 is active with ``live`` in the live store; slot 2 is empty."""
+        s = ClaudeAccountSwitcher()
+        s.platform = Platform.LINUX
+        s._setup_directories()
+        s._init_sequence_file()
+        identity = {"emailAddress": "a@example.com", "accountUuid": "uuid-1"}
+        s._write_account_credentials("1", "a@example.com", self.LOGIN)
+        s._write_account_config(
+            "1", "a@example.com", json.dumps({"oauthAccount": identity})
+        )
+        data = s._get_sequence_data()
+        for num, email in ((1, "a@example.com"), (2, "b@example.com")):
+            data["accounts"][str(num)] = {
+                "email": email, "uuid": f"uuid-{num}", "organizationUuid": "",
+                "organizationName": "", "added": "2024-01-01T00:00:00Z",
+            }
+        data["sequence"] = [1, 2]
+        data["activeAccountNumber"] = 1
+        s._write_json(s.sequence_file, data)
+        get_global_config_path().write_text(json.dumps({"oauthAccount": identity}))
+        s._write_credentials(live)
+        return s
+
+    @staticmethod
+    def _full_disk_at(s, monkeypatch, path) -> None:
+        real = s._write_json
+
+        def write(target, data):
+            if target == path:
+                raise OSError(28, "No space left on device")
+            return real(target, data)
+
+        monkeypatch.setattr(s, "_write_json", write)
+
+    @pytest.mark.parametrize("live", ["oauth", "managed-key"])
+    @pytest.mark.parametrize("fails", ["the-config-write", "the-roster-write"])
+    @pytest.mark.parametrize("force", [False, True],
+                             ids=["switch", "forced-activation"])
+    def test_a_failure_after_the_clear_writes_the_login_back(
+        self, temp_home: Path, monkeypatch, live, fails, force
+    ):
+        login = self.LOGIN if live == "oauth" else self.KEY
+        s = self._setup(temp_home, login)
+        self._full_disk_at(s, monkeypatch, (
+            get_global_config_path() if fails == "the-config-write"
+            else s.sequence_file
+        ))
+
+        with pytest.raises(OSError, match="No space"):
+            s.switch_to("2", json_output=True, force=force)
+
+        assert s._read_credentials() == login
+        config = json.loads(get_global_config_path().read_text())
+        assert config["oauthAccount"]["emailAddress"] == "a@example.com"
+        assert s._get_sequence_data()["activeAccountNumber"] == 1
+
+    def test_a_login_that_cannot_be_written_back_is_said(
+        self, temp_home: Path, monkeypatch
+    ):
+        s = self._setup(temp_home, self.LOGIN)
+        self._full_disk_at(s, monkeypatch, get_global_config_path())
+
+        def denied(credentials):
+            raise OSError(13, "Permission denied")
+
+        monkeypatch.setattr(s, "_write_credentials", denied)
+
+        with pytest.raises(SwitchError, match="could not be written back"):
+            s.switch_to("2", json_output=True)
+
+
 class TestAnEmptySlotLandingAgreesWithTheReadAboutItsStores:
     """The landing may only clear stores the read will not find again.
 

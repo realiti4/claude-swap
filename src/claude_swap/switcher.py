@@ -13025,45 +13025,59 @@ class ClaudeAccountSwitcher:
                 str((from_ref or {}).get("number") or "unmanaged"),
                 None,
             )
-        # BOTH axes. `_read_active_credentials` answers for OAuth *and* a
-        # managed API key, so the stash above runs for either — but clearing
-        # only the OAuth one leaves a `primaryApiKey` live, and Claude Code
-        # keeps authenticating (and billing) as the account it belongs to,
-        # right after this announced "logged out".
-        residual_gone = self._store._clear_oauth_credential()
-        # BOTH axes report. The managed item shadows `primaryApiKey` the way
-        # the OAuth item shadows the file, and Claude Code reads it first.
-        residual_gone = self._store._clear_managed_key() and residual_gone
-        # RE-READ: both clears are best-effort, so neither says whether the
-        # live store is actually empty — and the `oauthAccount` pop below
-        # produces exactly the state the landed-empty fallback TRUSTS, so a
-        # failed clear leaves slot N serving the departed account's token.
-        #
-        # Three witnesses, none sufficient alone:
-        #   `!= ""`  — `None` is PRESENT-and-unreadable, and it is falsy.
-        #   `keychain_unavailable` — a failed delete does not flip the routing
-        #              cache, so the re-read falls through to the cleared FILE
-        #              over a Keychain that still holds the token.
-        #   `residual_gone` — under a pinned file mode nothing asks the
-        #              Keychain, so a survivor is invisible to any read; the
-        #              delete's own return is the only observation.
-        post = self._store._read_active_credentials()
-        if post.value != "" or post.keychain_unavailable or not residual_gone:
-            raise SwitchError(
-                "The live credential could not be cleared, so landing on an "
-                "empty slot would leave the previous account's login active "
-                "under this slot's name. The credential is preserved in the "
-                "stash; resolve what is holding it (a locked Keychain, a "
-                "read-only home) and retry."
-            )
-        config_path = get_global_config_path()
-        if config_path.exists():
-            existing = self._read_json(config_path)
-            if isinstance(existing, dict) and existing.pop("oauthAccount", None):
-                self._write_json(config_path, existing)
-        data["activeAccountNumber"] = int(target_account)
-        data["lastUpdated"] = get_timestamp()
-        self._write_json(self.sequence_file, data)
+        config_before = (
+            cfg_path.read_text(encoding="utf-8") if cfg_path.exists() else None
+        )
+        try:
+            # BOTH axes. `_read_active_credentials` answers for OAuth *and* a
+            # managed API key, so the stash above runs for either — but clearing
+            # only the OAuth one leaves a `primaryApiKey` live, and Claude Code
+            # keeps authenticating (and billing) as the account it belongs to,
+            # right after this announced "logged out".
+            residual_gone = self._store._clear_oauth_credential()
+            # BOTH axes report. The managed item shadows `primaryApiKey` the way
+            # the OAuth item shadows the file, and Claude Code reads it first.
+            residual_gone = self._store._clear_managed_key() and residual_gone
+            # RE-READ: both clears are best-effort, so neither says whether the
+            # live store is actually empty — and the `oauthAccount` pop below
+            # produces exactly the state the landed-empty fallback TRUSTS, so a
+            # failed clear leaves slot N serving the departed account's token.
+            #
+            # Three witnesses, none sufficient alone:
+            #   `!= ""`  — `None` is PRESENT-and-unreadable, and it is falsy.
+            #   `keychain_unavailable` — a failed delete does not flip the routing
+            #              cache, so the re-read falls through to the cleared FILE
+            #              over a Keychain that still holds the token.
+            #   `residual_gone` — under a pinned file mode nothing asks the
+            #              Keychain, so a survivor is invisible to any read; the
+            #              delete's own return is the only observation.
+            post = self._store._read_active_credentials()
+            if post.value != "" or post.keychain_unavailable or not residual_gone:
+                raise SwitchError(
+                    "The live credential could not be cleared, so landing on an "
+                    "empty slot would leave the previous account's login active "
+                    "under this slot's name. The credential is preserved in the "
+                    "stash; resolve what is holding it (a locked Keychain, a "
+                    "read-only home) and retry."
+                )
+            config_path = get_global_config_path()
+            if config_path.exists():
+                existing = self._read_json(config_path)
+                if isinstance(existing, dict) and existing.pop("oauthAccount", None):
+                    self._write_json(config_path, existing)
+            data["activeAccountNumber"] = int(target_account)
+            data["lastUpdated"] = get_timestamp()
+            self._write_json(self.sequence_file, data)
+        except BaseException as e:
+            # Past the clear, a failure leaves every running Claude signed out.
+            lost = self._write_login_back(live, cfg_path, config_before)
+            if lost:
+                raise SwitchError(
+                    f"Landing on Account-{target_account} failed ({e}), and "
+                    f"the previous {' and '.join(lost)} could not be written "
+                    "back. The login is kept in the stash (`cswap unclaimed`)."
+                ) from e
+            raise
         self._logger.info(
             f"Switched to empty account {target_account} ({target_email}) — "
             f"logged out, awaiting login"
@@ -13095,6 +13109,26 @@ class ClaudeAccountSwitcher:
             # human. The TUI and the menu bar are JSON callers.
             "warnings": [*(warnings_out or []), note],
         }
+
+    def _write_login_back(
+        self, live: str, config_path: Path, config_text: str | None
+    ) -> list[str]:
+        """Put back the live login and ``~/.claude.json`` as they were read.
+        Returns what could not be written."""
+        lost = []
+        if live:
+            try:
+                self._write_credentials(live)
+            except Exception as e:
+                lost.append(f"login ({e})")
+        if config_text is not None:
+            try:
+                # After the login, whose write edits this file too.
+                if config_path.read_text(encoding="utf-8") != config_text:
+                    atomic_write_text(config_path, config_text)
+            except Exception as e:
+                lost.append(f"config ({e})")
+        return lost
 
     def _target_config(self, data: dict, account_num: str, email: str) -> str:
         """The switch target's config backup, rebuilt from the roster if absent.
