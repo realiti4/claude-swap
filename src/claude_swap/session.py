@@ -1332,8 +1332,8 @@ class SessionManager:
                 "identity-unreadable": (
                     "session profile may hold a newer login than the stored "
                     f"one, and {session_dir / '.claude.json'} cannot be read "
-                    "to tell. Run this again. If it repeats, repair that file "
-                    "or move it aside."
+                    "to tell. Run this again. If it repeats, sign in again: "
+                    f"cswap login {account_num}"
                 ),
                 "live-store-current": (
                     "login is the one Claude Code is using now, and the stored "
@@ -1345,9 +1345,12 @@ class SessionManager:
                     f"cswap login {account_num}"
                 ),
                 "stash-unreadable": (
-                    "stored login may be spent, and its saved successor cannot "
-                    "be read. Unlock the Keychain or fix the file, then retry. "
-                    "`cswap unclaimed` lists it."
+                    "stored login may be spent: a login set aside by an "
+                    "earlier refresh may be waiting, and it cannot be read. "
+                    "Unlock the Keychain or make the file readable, then "
+                    "retry. `cswap unclaimed` lists the entries. `cswap "
+                    "unclaimed --purge ID` removes one that stays unreadable, "
+                    "and drops the login saved in it."
                 ),
                 "stash-write-failed": (
                     "stored login is spent, and its successor could not be "
@@ -1530,9 +1533,13 @@ class SessionManager:
         config_path = session_dir / ".claude.json"
         existing: dict = {}
         if config_path.exists():
+            # A file that is not a JSON object is replaced: signing in again
+            # must get a launch past it.
             try:
-                existing = json.loads(config_path.read_text(encoding="utf-8")) or {}
-            except (json.JSONDecodeError, OSError):
+                existing = json.loads(config_path.read_text(encoding="utf-8"))
+            except (ValueError, OSError):
+                existing = {}
+            if not isinstance(existing, dict):
                 existing = {}
         existing["oauthAccount"] = oauth_account
         existing["hasCompletedOnboarding"] = True

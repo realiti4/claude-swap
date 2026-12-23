@@ -20,6 +20,7 @@ from claude_swap import fsutil
 from claude_swap import macos_keychain
 from claude_swap import oauth
 from claude_swap import session as session_mod
+from claude_swap import signin
 from claude_swap.credentials import CLAUDE_CODE_MANAGED_KEYCHAIN_SERVICE
 from claude_swap.exceptions import (
     AccountNotFoundError,
@@ -627,22 +628,112 @@ class TestBootstrap:
 
         assert profile.read_bytes() == before
 
-    @pytest.mark.parametrize("kind", [
-        "live-store-current", "lineage-condemned", "stash-unreadable",
-        "stash-write-failed",
+    @pytest.mark.parametrize("broken", [
+        b"{not json", b'{"projects": "\xc3', b"[1]",
+    ], ids=["truncated", "undecodable", "not-an-object"])
+    def test_signing_in_again_gets_past_an_unreadable_identity(
+        self, manager, seeded_switcher, token_endpoint, monkeypatch, broken
+    ):
+        """The way out the refusal names: the stored login is new, so the
+        profile's is dropped and the profile is seeded again."""
+        session_dir = session_dir_for(
+            seeded_switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
+        )
+        session_dir.mkdir(parents=True)
+        (session_dir / ".credentials.json").write_text(ROTATED_CREDS)
+        (session_dir / ".claude.json").write_bytes(broken)
+
+        def auth_status(cmd, env=None, **kwargs):
+            profile = Path(env["CLAUDE_CONFIG_DIR"])
+            found = read_session_identity(profile)
+            payload = {"loggedIn": False}
+            if found and (profile / ".credentials.json").exists():
+                payload = {
+                    "loggedIn": True, "authMethod": "claude.ai",
+                    "email": found[0], "orgId": found[1],
+                }
+            return SimpleNamespace(
+                returncode=0, stdout=json.dumps(payload), stderr=""
+            )
+
+        monkeypatch.setattr(session_mod.subprocess, "run", auth_status)
+
+        with pytest.raises(SessionError, match=f"cswap login {ACCOUNT_NUM}"):
+            manager.setup_session("2", share=False)
+
+        signed_in = json.dumps({"claudeAiOauth": {
+            "accessToken": "signed-in-access",
+            "refreshToken": "signed-in-refresh",
+            "expiresAt": 1,
+        }})
+        monkeypatch.setattr(signin, "require_code_input", lambda: None)
+        monkeypatch.setattr(
+            signin, "run",
+            lambda *args, **kwargs: signin.SignIn(
+                email=ACCOUNT_EMAIL, organization_uuid=ORG_UUID,
+                organization_name="Org Two", account_uuid="uuid-2",
+                credentials=signed_in, config=CONFIG,
+            ),
+        )
+        seeded_switcher.login_account(ACCOUNT_NUM)
+        token_endpoint.valid.add("signed-in-refresh")
+
+        manager.setup_session("2", share=False)
+
+        assert token_endpoint.posted == ["signed-in-refresh"]
+        assert token_endpoint.accepts(
+            (session_dir / ".credentials.json").read_text()
+        )
+        assert read_session_identity(session_dir) == (ACCOUNT_EMAIL, ORG_UUID)
+
+    def test_a_set_aside_login_that_cannot_be_written_back_stops_the_launch(
+        self, manager, seeded_switcher, auth_status_tracks_seed,
+        token_endpoint, monkeypatch,
+    ):
+        """The stored login is spent and the set-aside one is its successor,
+        so a failed write of it must not seed the profile from the stored."""
+        seeded_switcher._store._write_unclaimed_credential(ROTATED_CREDS, {
+            "reason": "consume-gate-persist-failed",
+            "configSlot": ACCOUNT_NUM,
+            "consumedFp": oauth.credential_fingerprint(CREDS),
+            "fingerprint": oauth.credential_fingerprint(ROTATED_CREDS),
+        })
+
+        def full_disk(*args, **kwargs):
+            raise OSError(28, "No space left on device")
+
+        monkeypatch.setattr(
+            seeded_switcher._store, "_write_account_credentials", full_disk
+        )
+
+        with pytest.raises(SessionError, match="could not be written back"):
+            manager.setup_session("2", share=False)
+
+        session_dir = session_dir_for(
+            seeded_switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
+        )
+        assert not (session_dir / ".credentials.json").exists()
+        assert token_endpoint.posted == []
+
+    @pytest.mark.parametrize("kind,says", [
+        ("live-store-current", f"cswap --switch-to {ACCOUNT_NUM}"),
+        ("lineage-condemned", f"cswap login {ACCOUNT_NUM}"),
+        ("stash-unreadable", "cswap unclaimed --purge ID"),
+        ("stash-write-failed", "storage failure"),
     ])
     def test_a_stored_login_the_gate_says_is_unusable_is_not_seeded(
         self, manager, seeded_switcher, auth_status_tracks_seed, monkeypatch,
-        kind,
+        kind, says,
     ):
         monkeypatch.setattr(
             ClaudeAccountSwitcher, "consume_backup_grant",
             lambda self, num, email, snap: oauth.RefreshOutcome(None, kind),
         )
 
-        with pytest.raises(SessionError, match=f"Account-{ACCOUNT_NUM}"):
+        with pytest.raises(SessionError, match=f"Account-{ACCOUNT_NUM}") as raised:
             manager.setup_session("2", share=False)
 
+        assert says in str(raised.value)
         session_dir = session_dir_for(
             seeded_switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
         )
