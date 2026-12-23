@@ -696,8 +696,8 @@ class TestBootstrap:
         self, manager, seeded_switcher, auth_status_tracks_seed, monkeypatch,
         request, gate,
     ):
-        """It is due to be replaced, and each way of dropping its login clears
-        the marker before the seed."""
+        """It is due to be replaced: dropping its login keeps the marker while
+        the item stays, and the seed clears it."""
         session_dir = session_dir_for(
             seeded_switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
         )
@@ -725,29 +725,42 @@ class TestBootstrap:
         )
         assert not session_mod.is_session_stale(session_dir)
 
-    def _profile_with_a_locked_item(self, switcher, monkeypatch) -> Path:
+    def _profile_with_a_locked_item(
+        self, switcher, monkeypatch, link_target: Path | None = None
+    ) -> Path:
         """A seeded profile whose Keychain item refuses reads and deletes,
-        with the refresh ahead of the launch deferring."""
+        with the refresh ahead of the launch deferring. With ``link_target``
+        the profile is a symlink to it and the locked item is the target's."""
         session_dir = session_dir_for(
             switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
         )
-        session_dir.mkdir(parents=True)
+        if link_target:
+            session_dir.parent.mkdir(parents=True, exist_ok=True)
+            link_target.mkdir()
+            session_dir.symlink_to(link_target)
+        else:
+            session_dir.mkdir(parents=True)
         (session_dir / ".claude.json").write_text(CONFIG)
         (session_dir / ".credentials.json").write_text(CREDS)
-        self._lock_the_profile_item(monkeypatch, session_dir)
+        self._lock_the_profile_item(monkeypatch, link_target or session_dir)
         monkeypatch.setattr(
             ClaudeAccountSwitcher, "consume_backup_grant",
             lambda *a: oauth.RefreshOutcome(None, "consume-busy"),
         )
         return session_dir
 
-    @pytest.mark.parametrize("retired_by", ["new-login", "own-refresh"])
+    @pytest.mark.parametrize("retired_by, linked", [
+        ("new-login", False), ("own-refresh", False), ("new-login", True),
+    ], ids=["new-login", "own-refresh", "linked-target"])
     def test_a_retired_profile_whose_item_stays_is_seeded_once(
         self, manager, seeded_switcher, auth_status_tracks_seed, monkeypatch,
-        request, retired_by,
+        request, tmp_path, retired_by, linked,
     ):
+        if linked and not _host_can_symlink(tmp_path):
+            pytest.skip("this host cannot create symlinks")
         session_dir = self._profile_with_a_locked_item(
-            seeded_switcher, monkeypatch
+            seeded_switcher, monkeypatch,
+            link_target=tmp_path / "leased" if linked else None,
         )
         seed = session_dir / ".credentials.json"
         if retired_by == "new-login":

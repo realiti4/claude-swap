@@ -149,9 +149,9 @@ QUARANTINE_DIRNAME = "history-conflicts"
 
 # Deferred-invalidation marker: the backup moved to a login the profile does
 # not hold while a session was live (we never pull credentials out from under
-# a running claude), or the profile's Keychain item could not be deleted when
-# its login was dropped. Either way the profile must be re-bootstrapped on the
-# next non-live `cswap run` even if it still passes the local reuse check.
+# a running claude), or a Keychain item the profile is read through was left
+# behind when its login was dropped. Either way it must be re-bootstrapped on
+# the next non-live `cswap run` even if it still passes the local reuse check.
 STALE_MARKER = ".cswap-stale-credentials"
 
 # The user-scope MCP key mirrored from the default profile's .claude.json.
@@ -248,7 +248,8 @@ def clear_session_stale(session_dir: Path) -> bool:
 
 
 def mark_session_stale(session_dir: Path) -> bool:
-    """Flag a live session profile for re-bootstrap once it exits.
+    """Flag a session profile for re-bootstrap: a live one once it exits, or
+    one whose login could not be dropped.
 
     Returns whether the marker landed. It can still fail — a read-only mount
     denies the sibling as surely as the child — and the caller that reaches
