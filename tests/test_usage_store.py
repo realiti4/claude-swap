@@ -1043,9 +1043,10 @@ class TestDeadTokenQuarantine:
     def test_a_quarantine_says_who_it_quarantined_and_why(self, store, caplog):
         """A permanent verdict that leaves no trace cannot be diagnosed.
 
-        One `invalid_grant` quarantines a slot (the threshold is 1), and the strike
-    is the one place that knows the slot, the identity and the verdict.
-    """
+        One `invalid_grant` quarantines a slot with no reading (one with a
+        reading needs a second), and the strike is the one place that knows the
+        slot, the identity and the verdict.
+        """
         with caplog.at_level(logging.WARNING, logger="claude-swap"):
             store.record({"1": FetchRecord(error="invalid_grant")}, IDENT)
         said = " ".join(r.getMessage() for r in caplog.records)

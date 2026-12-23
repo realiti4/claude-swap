@@ -204,10 +204,11 @@ RETRY_AFTER_FLOOR_CAP_S = 4500.0
 
 # A refused grant (``invalid_grant``) never recovers on its own: only a new
 # login, or the live client rotating past the struck generation, replaces it.
-# One refusal is enough, since no timeout or 429 produces it and each retry
-# with a dead token draws another 401/429. At this many strikes the slot is
-# quarantined until a success, a new credential or a rotation off the struck
-# generation; ``reserve``'s ``struck_ok`` gives a replacement login its attempt.
+# No timeout or 429 produces it, and each retry with a dead token draws another
+# 401/429. At this many strikes the slot is quarantined until a success, a new
+# credential or a rotation off the struck generation; ``reserve``'s
+# ``struck_ok`` gives a replacement login its attempt. A row with a reading
+# needs a second refusal (``_strike_is_suspected_race``).
 AUTH_DEAD_STRIKES = 1
 
 
@@ -374,8 +375,10 @@ class UsageEntry:
         """Whether the stored credential's refresh-token lineage is provably dead.
 
         True once ``invalid_grant`` has recurred ``threshold`` times without an
-        intervening success. Such an account is quarantined: not fetched (see
-        ``due_candidate`` and the collector) and surfaced as "re-login needed".
+        intervening success; a row with a reading needs a second refusal (see
+        ``_strike_is_suspected_race``). Such an account is quarantined: not
+        fetched (see ``due_candidate`` and the collector) and surfaced as
+        "re-login needed".
 
         Strikes condemn the GENERATION that was POSTed, not the slot: when
         the caller passes the currently-stored credential's fingerprint and

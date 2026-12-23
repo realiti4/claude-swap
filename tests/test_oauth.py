@@ -1059,12 +1059,12 @@ class TestTryRefreshOAuthCredentials:
         [
             (
                 {"refresh_token": "new-refresh"},
-                lambda rotated: rotated["expiresAt"] == 0,
+                lambda rotated: oauth.is_oauth_token_expired(rotated["expiresAt"]),
             ),
             # No access token: the old one must not get the new lifetime.
             (
                 {"refresh_token": "new-refresh", "expires_in": 3600},
-                lambda rotated: rotated["expiresAt"] == 0,
+                lambda rotated: oauth.is_oauth_token_expired(rotated["expiresAt"]),
             ),
             (
                 {
@@ -1072,7 +1072,7 @@ class TestTryRefreshOAuthCredentials:
                     "refresh_token": "new-refresh",
                 },
                 lambda rotated: (
-                    rotated["expiresAt"] == 0
+                    oauth.is_oauth_token_expired(rotated["expiresAt"])
                     and rotated["accessToken"] == "new-access"
                 ),
             ),
@@ -1082,7 +1082,7 @@ class TestTryRefreshOAuthCredentials:
                     "refresh_token": "new-refresh",
                 },
                 lambda rotated: (
-                    rotated["expiresAt"] == 0
+                    oauth.is_oauth_token_expired(rotated["expiresAt"])
                     and rotated["accessToken"] == "new-access"
                 ),
             ),
@@ -1092,7 +1092,7 @@ class TestTryRefreshOAuthCredentials:
                     "refresh_token": "new-refresh",
                 },
                 lambda rotated: (
-                    rotated["expiresAt"] == 0
+                    oauth.is_oauth_token_expired(rotated["expiresAt"])
                     and rotated["accessToken"] == "new-access"
                 ),
             ),
@@ -1122,8 +1122,8 @@ class TestTryRefreshOAuthCredentials:
         `expires_in` must not raise into the generic `except Exception`
         (which reports `transient` and makes the caller re-POST the very
         refresh token the server just spent); it must still capture a new
-        `refresh_token` when the body carries one, forcing `expiresAt` to 0
-        so the next reader refreshes again instead."""
+        `refresh_token` when the body carries one, stored as expired so the
+        next reader refreshes again instead."""
         mock_response = MagicMock()
         mock_response.read.return_value = json.dumps(bad_body).encode()
         mock_response.__enter__ = lambda s: s
@@ -1138,6 +1138,28 @@ class TestTryRefreshOAuthCredentials:
         rotated = json.loads(outcome.credentials)["claudeAiOauth"]
         assert rotated["refreshToken"] == "new-refresh"
         assert check(rotated)
+
+    def test_a_kept_refresh_token_is_stored_expired_but_newer(self):
+        """The higher ``expiresAt`` marks the newer login, so the stored value
+        must sort after the one it replaces."""
+        old_ms = int(datetime.now(timezone.utc).timestamp() * 1000) - 60_000
+        creds = json.loads(self._make_credentials())
+        creds["claudeAiOauth"]["expiresAt"] = old_ms
+        mock_response = MagicMock()
+        mock_response.read.return_value = json.dumps(
+            {"refresh_token": "new-refresh"}
+        ).encode()
+        mock_response.__enter__ = lambda s: s
+        mock_response.__exit__ = MagicMock(return_value=False)
+
+        with patch(
+            "claude_swap.oauth.urllib.request.urlopen", return_value=mock_response
+        ):
+            outcome = oauth.try_refresh_oauth_credentials(json.dumps(creds))
+
+        rotated = json.loads(outcome.credentials)["claudeAiOauth"]
+        assert rotated["expiresAt"] > old_ms
+        assert oauth.is_oauth_token_expired(rotated["expiresAt"])
 
     @pytest.mark.parametrize(
         "body",

@@ -475,7 +475,8 @@ def try_refresh_oauth_credentials(
             # No usable access token or lifetime (Infinity/NaN would raise
             # out of ``int()``): the grant is spent, so store it as expired
             # and the next use refreshes with the token captured above.
-            oauth["expiresAt"] = 0
+            # ``now``, not 0: the higher ``expiresAt`` marks the newer login.
+            oauth["expiresAt"] = now_ms
         scope = resp_data.get("scope")
         if isinstance(scope, str) and scope:
             oauth["scopes"] = scope.split()
