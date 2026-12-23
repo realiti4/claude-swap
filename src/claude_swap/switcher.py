@@ -2693,6 +2693,13 @@ class ClaudeAccountSwitcher:
         byte-identical ``sequence.json``. A value is validated before any write.
         """
         normalized = None if cap is None else normalize_account_weekly_cap(cap)
+        with FileLock(self.lock_file):
+            self._set_weekly_cap_locked(identifier, normalized)
+
+    def _set_weekly_cap_locked(self, identifier: str, normalized: float | None) -> None:
+        """Rest of :meth:`set_account_weekly_cap`; the caller holds
+        ``self.lock_file``.
+        """
         account_num, email, data, record = self._resolve_for_policy_write(identifier)
         if normalized is None:
             changed = record.pop("weeklyCap", None) is not None

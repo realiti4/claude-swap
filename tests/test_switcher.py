@@ -9405,6 +9405,31 @@ class TestUsageAwareSwitch:
             assert ("past its weekly cap (7d 92% >= 90%)" in err) is (strategy is None)
             assert ("Skipping Account-2 (at weekly cap)" in out) is (strategy is not None)
 
+    def test_a_weekly_cap_is_read_and_written_with_the_lock_held(self, temp_home: Path):
+        from claude_swap.locking import FileLock
+
+        s = self._setup(temp_home)
+        self._seed(s, 1, "a@example.com")
+        held = []
+
+        def probed(call):
+            def run(*args):
+                lock = FileLock(s.lock_file)
+                free = lock.acquire(timeout=0)
+                if free:
+                    lock.release()
+                held.append(not free)
+                return call(*args)
+
+            return run
+
+        with patch.object(
+            s, "_resolve_for_policy_write", probed(s._resolve_for_policy_write)
+        ), patch.object(s, "_write_json", probed(s._write_json)):
+            s.set_account_weekly_cap("1", 90)
+
+        assert held == [True, True]
+
     @staticmethod
     def _model_usage(five_h: float, fable: float) -> dict:
         return {
