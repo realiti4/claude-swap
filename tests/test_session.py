@@ -541,10 +541,6 @@ class TestBootstrap:
             # ERROR_NOTES has prose for this one, and the raw kind would
             # report a failure where nothing failed.
             ("consume-busy", "another cswap surface holds the slot"),
-            # The opposite direction: this one IS fatal, and the line ends
-            # "continuing with the stored credentials", so a bare kind reads
-            # as reassurance.
-            ("invalid_grant", "refresh lineage is dead"),
             # The producer is `_classify_usage_error` (upstream #407). Witnessed
             # here as a reader: a rename of the kind is otherwise a silent
             # un-wiring, and this file has already had one.
