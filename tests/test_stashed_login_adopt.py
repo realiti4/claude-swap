@@ -1147,8 +1147,10 @@ class TestAnUnresolvedStashRowHealsOnLineage:
         g1 = self._g1()
         switcher._write_account_credentials("2", "owner@example.com", g1)
         _strike(switcher, creds=g1)
+        # A reason whose row still takes the label test.
         entry_id = self._stash_unresolved(
-            switcher, self._g2(), email="someone@else.example")
+            switcher, self._g2(), email="someone@else.example",
+            reason="api-key-mismatch")
 
         assert switcher._adopt_stashed_login_for_slot(
             "2", "owner@example.com") is False
@@ -1392,7 +1394,7 @@ class TestAnUnresolvedStashRowHealsOnLineage:
         # Slot 1's own uuid ("uuid-1", from the base fixture) is what the
         # row names -- it belongs to account 1, not this one.
         entry_id = self._stash_unresolved(
-            switcher, self._g2(), uuid="uuid-1")
+            switcher, self._g2(), uuid="uuid-1", reason="api-key-mismatch")
 
         assert switcher._adopt_stashed_login_for_slot(
             "2", "owner@example.com") is False
