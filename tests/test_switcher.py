@@ -19856,6 +19856,47 @@ class TestConsumeGate:
         assert result.error == "live-store-current"
         assert s._read_account_credentials("1", "test@example.com") == self._OLD
 
+    @pytest.mark.parametrize("label,ids,token,refused", [
+        ("account2@example.com", "uuid-1", "rt-rotated", True),
+        ("test@example.com", "uuid-2", "rt-rotated", False),
+        ("test@example.com", "uuid-1", "", False),
+        ("test@example.com", None, "rt-rotated", True),
+    ], ids=[
+        "relabelled-config", "another-accounts-login", "signed-out", "no-ids",
+    ])
+    def test_the_live_account_check_asks_the_login_before_the_label(
+        self, temp_home: Path, sample_sequence_data: dict,
+        label: str, ids: str | None, token: str, refused: bool,
+    ):
+        """Slot 1's stored grant is not POSTed while the live store holds a
+        login of its account under another refresh token. The ids the login
+        carries say whose it is; the config's label decides only without them,
+        and a login whose tokens are emptied holds nothing to protect."""
+        s = self._switcher(sample_sequence_data)
+        s._write_account_credentials("1", "test@example.com", self._OLD)
+        (temp_home / ".claude.json").write_text(
+            json.dumps({"oauthAccount": {"emailAddress": label}})
+        )
+        login = {
+            "accessToken": "sk-live" if token else "",
+            "refreshToken": token,
+            "expiresAt": 9999999999000,
+        }
+        if ids:
+            login["accountUuid"] = ids
+        TestActiveSlotFromLogin._write_live(
+            s, json.dumps({"claudeAiOauth": login})
+        )
+
+        with patch(
+            "claude_swap.oauth.try_refresh_oauth_credentials",
+            return_value=oauth.RefreshOutcome(self._NEW, None),
+        ) as post:
+            result = s.consume_backup_grant("1", "test@example.com", self._OLD)
+
+        assert post.called is not refused
+        assert result.error == ("live-store-current" if refused else None)
+
     @pytest.mark.parametrize("identity", ["different-account", "absent"])
     def test_live_store_holding_a_different_account_under_a_rotated_lineage_still_consumes(
         self, temp_home: Path, sample_sequence_data: dict,

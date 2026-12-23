@@ -3603,10 +3603,22 @@ class ClaudeAccountSwitcher:
                 # rule from lineage to account ownership: never POST a
                 # grant for the account the live store currently holds,
                 # regardless of which generation. Fail closed on this read
-                # too, same reasoning as the credential read above.
+                # too, same reasoning as the credential read above. The ids
+                # the live login carries say whose it is before the config's
+                # label does (``_live_login_is_slots``).
+                live_oauth = oauth.extract_oauth_data(live_creds or "")
+                # An empty store, or tokens Claude Code emptied: nothing there
+                # could be renewing this account's login.
+                signed_out = not live_creds or (
+                    live_oauth is not None and not live_oauth.get("refreshToken")
+                )
                 try:
-                    live_is_this_account = self._live_identity_matches(
-                        email, org_uuid, strict=True
+                    self._get_current_account(strict=True)
+                    live_is_this_account = (
+                        not signed_out
+                        and self._live_login_is_slots(
+                            live_creds, account_num, email, org_uuid
+                        )
                     )
                 except ConfigError:
                     self._logger.info(
