@@ -364,7 +364,7 @@ class PollEvent(AutoSwitchEvent):
 class SwitchEvent(AutoSwitchEvent):
     kind: ClassVar[str] = "switch"
     # "proactive" | "at-limit" | "failover" | "consume-first" | "priority"
-    # | "active-stale"
+    # | "active-stale" | "disabled-active"
     trigger: str
     from_ref: dict | None
     to_ref: dict | None
@@ -1479,9 +1479,14 @@ class AutoSwitchEngine:
         if not self._model_check_done:
             self._check_model_names(quarantined, usage)
 
+        # `include_api_key_accounts` decides whether an API-key account may be a
+        # switch TARGET. It must not decide whether the engine may LEAVE one:
+        # this gate returns before the disabled branch below, and `cswap disable`
+        # tells the user that a running auto-switch leaves a disabled account.
         if (
             self.switcher.account_kind_for(current) == "api_key"
             and not settings.include_api_key_accounts
+            and not self.switcher.is_account_disabled(current)
         ):
             self._emit(
                 NoSwitchEvent(
@@ -1507,7 +1512,28 @@ class AutoSwitchEngine:
                 else (100.0 - active_headroom) < thresholds[current]
             )
         active_entry = entries.get(current)
-        if (active_headroom is None or below) and _active_reading_blind(
+        # A DISABLED ACTIVE IS NOT A LANDING SPOT. `disable` withdraws a slot
+        # from automatic selection; `switchable_account_numbers()` honours that
+        # for CANDIDATES, and this does for the slot the engine is sitting ON,
+        # which may be a metered account the user asked it to leave alone.
+        #
+        # Decided BEFORE headroom, because neither branch below can reach it: a
+        # readable low row parks on `below-threshold`, and an unreadable one
+        # spends `unhealthy_ticks`, which is a gate for TRANSIENT failure.
+        # `disabled` is read from our own sequence.json, so no retry can change
+        # it.
+        #
+        # Its own trigger name rather than "at-limit", which would also lie in
+        # `state["leftTrigger"]`. It is an escape: no cooldown, no no-return bar
+        # and no landing gate, and `_rank_candidates` ranks it as it ranks
+        # "at-limit" and "failover".
+        if self.switcher.is_account_disabled(current):
+            self._unhealthy_ticks = 0
+            self._idle_hold_since = None
+            if active_headroom is not None:
+                self._network_outage_logged = False
+            trigger = "disabled-active"
+        elif (active_headroom is None or below) and _active_reading_blind(
             active_entry, self.clock()
         ):
             # A reading at or over its line never comes here: a crossing the
@@ -2343,6 +2369,14 @@ class AutoSwitchEngine:
         barred = str(came_from)
         if "leftHeadroom" not in state:
             return True          # pre-upgrade record: genuinely no evidence
+        if state.get("leftTrigger") == "disabled-active":
+            # Re-enabling the slot is what makes it a candidate again, so the
+            # departure reason is already gone and the bar has nothing to
+            # protect against. It also cannot answer honestly below: such a
+            # departure off an unreadable active writes (None, None), and
+            # `is_failover_snapshot` keys on "failover", so the record would
+            # run the ordinary legs against a baseline that does not exist.
+            return True
         h = headroom.get(barred)
         left_headroom = state.get("leftHeadroom")
         left_recovery = state.get("leftRecoveryAt")
@@ -2715,7 +2749,7 @@ class AutoSwitchEngine:
         over_by_account = {
             num: (b.over if b is not None else None) for num, b in bindings.items()
         }
-        if trigger in ("at-limit", "failover"):
+        if trigger in ("at-limit", "failover", "disabled-active"):
             all_above = _every_candidate_above_threshold(
                 oauth_candidates, over_by_account
             )
@@ -2834,7 +2868,7 @@ class AutoSwitchEngine:
                 key = (tight, reset_ts if reset_ts is not None else float("inf"), -lh)
             else:
                 key = (-lh,)
-            if trigger in ("at-limit", "failover") and not all_above:
+            if trigger in ("at-limit", "failover", "disabled-active") and not all_above:
                 # Escapes skip the landing gate on purpose (any account with
                 # real headroom beats a dead one) but must still prefer a target
                 # that can keep working, and one below its lines first: ranking
@@ -3011,9 +3045,19 @@ class AutoSwitchEngine:
             pct >= window_line(label, threshold, weekly_threshold)
             for label, pct, _ in active_windows
         )
-        escalate = bool(candidates) and not waiting_blind and (
-            (active_headroom is None and active_value != USAGE_TOKEN_EXPIRED)
-            or (active_headroom is not None and near_a_line)
+        escalate = bool(candidates) and (
+            # A disabled active switches on ANY headroom, including one well
+            # below the band, which satisfies neither leg below: without this
+            # the choice runs on candidate rows up to CANDIDATE_MAX_INTERVAL_S
+            # old, i.e. onto an account it never fetched that tick.
+            self.switcher.is_account_disabled(current)
+            or (
+                not waiting_blind
+                and (
+                    (active_headroom is None and active_value != USAGE_TOKEN_EXPIRED)
+                    or (active_headroom is not None and near_a_line)
+                )
+            )
         )
         if escalate:
             escalation_fetch = {current, *candidates}
