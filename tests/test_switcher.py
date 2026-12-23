@@ -24,6 +24,7 @@ from claude_swap.exceptions import (
     AccountNotFoundError,
     ConfigError,
     CredentialReadError,
+    CredentialWriteError,
     LockError,
     SessionError,
     SwitchError,
@@ -13575,6 +13576,22 @@ class TestConsumeGate:
         assert result.error == "live-store-current"
         assert s._read_account_credentials("1", "test@example.com") == self._OLD
 
+    def test_a_login_another_slots_backup_holds_is_not_the_labelled_slots(
+        self, temp_home: Path, sample_sequence_data: dict
+    ):
+        """A live login without ids is the account whose stored backup holds
+        it, whatever the config names."""
+        s = self._switcher(sample_sequence_data)
+        s._write_account_credentials("1", "test@example.com", self._OLD)
+        s._write_account_credentials("2", "account2@example.com", self._live())
+        s._write_credentials(self._live())
+        self._label(temp_home, "test@example.com")
+
+        post, result = self._gate_one(s)
+
+        post.assert_called_once()
+        assert result.error is None
+
     def test_another_accounts_login_under_this_label_holds_nothing_back(
         self, temp_home: Path, sample_sequence_data: dict
     ):
@@ -13650,7 +13667,7 @@ class TestConsumeGate:
         assert result.stashed is stash_takes_it
         assert refused and s._unpersisted == {}
 
-    def test_gate_survives_a_roster_read_that_raises_after_the_lock_releases(
+    def test_gate_survives_a_roster_read_that_raises_under_the_lock(
         self, temp_home: Path, sample_sequence_data: dict
     ):
         """`_lineage_key` -> `account_identity` -> `_get_sequence_data()` is a
@@ -15221,7 +15238,7 @@ class TestGateUltraReviewFixes:
             )
         else:
             assert stored == self._OLD, "premise: the store rejected the write"
-            assert isinstance(raised, OSError), (
+            assert isinstance(raised, CredentialWriteError), (
                 "the store never advanced; claiming an adoption would "
                 "return credentials the slot does not hold"
             )

@@ -257,8 +257,8 @@ ERROR_NOTES = {
         "or fix the file, then retry; `cswap unclaimed` inspects it"
     ),
     "stash-write-failed": (
-        "this slot's in-memory successor could not be written back — fix "
-        "the storage failure, then retry"
+        "a refreshed login set aside for this slot could not be written "
+        "back; fix the storage failure, then retry"
     ),
     "identity-unreadable": (
         "the session's identity file could not be read — the slot is not "
@@ -3057,13 +3057,13 @@ class ClaudeAccountSwitcher:
                     )
                     return oauth.RefreshOutcome(None, "stash-unreadable")
                 except CredentialWriteError:
-                    # Distinct from the read failure above: the in-memory
-                    # successor IS readable, it just could not be written
+                    # Distinct from the read failure above: the successor
+                    # IS readable, it just could not be written
                     # back to the store. A keychain-unlock remedy would be
                     # the wrong advice here — the fault is the write, not
                     # the read.
                     self._logger.info(
-                        "Account %s's in-memory successor could not be "
+                        "Account %s's set-aside successor could not be "
                         "written back; deferring the refresh.",
                         account_num, exc_info=True,
                     )
@@ -3106,21 +3106,9 @@ class ClaudeAccountSwitcher:
                 if not self._live_session_pids(account_num, email):
                     sdir = session_dir_for(self.backup_dir, account_num, email)
                     profile = read_session_credentials(sdir)
-                    # A JSON scalar body (torn write mid-login) parses clean
-                    # but is not a dict, and `.get("claudeAiOauth")` inside
-                    # extract_oauth_data then raises AttributeError instead
-                    # of returning None -- this call sits above both branches
-                    # below, so it runs for every profile and must not
-                    # crash on a stale or drifted one.
-                    # Same defensive shape
-                    # as `_session_profile_ahead`'s own extraction: an
-                    # unreadable shape is "unknown", not a raise.
-                    try:
-                        prof_oauth = (
-                            oauth.extract_oauth_data(profile) if profile else None
-                        )
-                    except AttributeError:
-                        prof_oauth = None
+                    prof_oauth = (
+                        oauth.extract_oauth_data(profile) if profile else None
+                    )
                     cur_exp = (input_oauth or {}).get("expiresAt") or 0
                     prof_exp = (prof_oauth or {}).get("expiresAt")
                     if (
@@ -3274,7 +3262,7 @@ class ClaudeAccountSwitcher:
                         )
                     try:
                         same_account = self._live_login_is_slots(
-                            live, account_num, email, org_uuid, strict=True
+                            live, account_num, email, org_uuid, gate=True
                         )
                     except ConfigError:
                         self._logger.info(
@@ -3883,7 +3871,13 @@ class ClaudeAccountSwitcher:
             # cannot raise past its own store write. Open-coding the split
             # here made this one call site safe and left the other two — the
             # resync and the post-POST persist — carrying the defect.
-            self._write_account_credentials(account_num, email, creds)
+            try:
+                self._write_account_credentials(account_num, email, creds)
+            except Exception as e:
+                raise CredentialWriteError(
+                    f"account {account_num}'s stashed successor could not be "
+                    "written back; it stays stashed"
+                ) from e
             # Housekeeping, and non-fatal for the same reason: the slot is
             # advanced, so a raise would report a failed refresh for a
             # credential the store holds. A stale row is retried next pass or
@@ -4398,9 +4392,7 @@ class ClaudeAccountSwitcher:
             oauth_account.get("accountUuid", "") or "",
         )
 
-    def _live_identity_matches(
-        self, email: str, org_uuid: str, *, strict: bool = False
-    ) -> bool:
+    def _live_identity_matches(self, email: str, org_uuid: str) -> bool:
         """Whether the live config identity is (email, org_uuid) right now.
 
         The under-lock TOCTOU identity re-check of the rotated-backup resync,
@@ -4411,19 +4403,19 @@ class ClaudeAccountSwitcher:
         — nothing there is its to adopt, consume, or overwrite. Compares the
         organization too: two managed slots may share an email across orgs.
         """
-        identity = self._get_current_account(strict=strict)
+        identity = self._get_current_account()
         return identity is not None and identity == (email, org_uuid or "")
 
     def _live_login_is_slots(
         self, live: str, account_num: str, email: str, org_uuid: str, *,
-        strict: bool = False,
+        gate: bool = False,
     ) -> bool:
         """Whether the live store, as just read under the lock, is slot
         ``account_num``'s: the locked refresh's check that no switch or
         sign-in replaced the login since its pre-lock read, and the consume
-        gate's check that a stored grant is not the live account's. The gate
-        passes ``strict`` so that an unreadable config raises ``ConfigError``
-        rather than reading as another account.
+        gate's check that a stored grant is not the live account's. For the
+        ``gate`` an unreadable config raises ``ConfigError`` rather than
+        reading as another account.
 
         The account ids the login carries (``oauth.login_account_ids``)
         decide, as they do in ``_active_slot``: the slot they name is the
@@ -4433,9 +4425,11 @@ class ClaudeAccountSwitcher:
         would leave an expired login that never moved unrefreshed for as long
         as the label is wrong.
 
-        The config decides (``_live_identity_matches``) when the ids settle
-        nothing: a login without them, an empty or non-OAuth store, a slot
-        with no recorded uuid.
+        When the ids settle nothing (a login without them, an empty or
+        non-OAuth store, a slot with no recorded uuid), the gate asks the
+        stored backups first, as ``_active_slot`` does: a slot whose backup
+        holds the login is the live account. Otherwise the config decides
+        (``_live_identity_matches``).
         """
         ids = oauth.login_account_ids(live)
         if ids:
@@ -4446,7 +4440,20 @@ class ClaudeAccountSwitcher:
             account = data.get("accounts", {}).get(str(account_num), {})
             if self._login_ids_fit_slot(account, *ids) is False:
                 return False
-        return self._live_identity_matches(email, org_uuid, strict=strict)
+        if not gate:
+            return self._live_identity_matches(email, org_uuid)
+        identity = self._get_current_account(strict=True)
+        data = self._get_sequence_data() or {}
+        holder = self._slot_holding_login(
+            data.get("accounts", {}),
+            live,
+            self._find_account_slot(data, *identity) if identity else None,
+            ids,
+            cached=False,
+        )
+        if holder is not None:
+            return holder == str(account_num)
+        return identity == (email, org_uuid or "")
 
     def _is_default_login_from_another_profile(
         self, email: str, org_uuid: str
@@ -4656,16 +4663,42 @@ class ClaudeAccountSwitcher:
         live = active.value
         if not live or active.keychain_unavailable or active.degraded:
             return label_slot, active
-        ruled_out: set[str] = set()
         ids = oauth.login_account_ids(live)
         if ids:
             owner = self._slot_for_login_ids(data, *ids)
             if owner is not None:
                 return owner, active
-            ruled_out = {
-                num for num, account in accounts.items()
-                if self._login_ids_fit_slot(account, *ids) is False
-            }
+        holder = self._slot_holding_login(
+            accounts, live, label_slot, ids, cached=cached
+        )
+        if holder is not None:
+            return holder, active
+        if (
+            label_slot is not None
+            and ids
+            and self._login_ids_fit_slot(accounts[label_slot], *ids) is False
+        ):
+            return None, active
+        return label_slot, active
+
+    def _slot_holding_login(
+        self,
+        accounts: dict,
+        live: str,
+        label_slot: str | None,
+        ids: tuple[str, str] | None,
+        *,
+        cached: bool,
+    ) -> str | None:
+        """The slot whose stored backup holds the live login's lineage: the
+        labelled slot if its backup does, else another one if exactly one
+        does. None when the backups do not say. A slot the login's ``ids`` rule
+        out is never the answer, and a backup that is absent or unreadable
+        holds nothing."""
+        ruled_out = {
+            num for num, account in accounts.items()
+            if ids and self._login_ids_fit_slot(account, *ids) is False
+        }
         fingerprint = oauth.credential_fingerprint(live)
 
         def holds(num: str) -> bool:
@@ -4682,14 +4715,12 @@ class ClaudeAccountSwitcher:
             and label_slot not in ruled_out
             and holds(label_slot)
         ):
-            return label_slot, active
+            return label_slot
         holders = [
             num for num in accounts
             if num != label_slot and num not in ruled_out and holds(num)
         ]
-        if len(holders) == 1:
-            return holders[0], active
-        return (None if label_slot in ruled_out else label_slot), active
+        return holders[0] if len(holders) == 1 else None
 
     def _account_exists(self, email: str, organization_uuid: str) -> bool:
         """Check if account exists by (email, organizationUuid) composite key."""

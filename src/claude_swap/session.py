@@ -1267,6 +1267,35 @@ class SessionManager:
         # accounts (--add-token) have no refresh token by design — skip
         # silently instead of warning about a flow that can't happen.
         pre_creds = self.switcher.read_account_credentials(account_num, email)
+
+        # Seeding replaces the profile's login. With its identity file
+        # unreadable nothing says which of the two is newer, so a profile
+        # holding another login than the stored one is left as it is. A
+        # profile marked stale is already due to be seeded again. Checked
+        # ahead of the refresh, which can answer without looking here.
+        if (
+            not is_session_stale(session_dir)
+            and session_identity_unreadable(session_dir)
+            and _may_have_credential_material(session_dir)
+            and not self.switcher._profile_strictly_holds(
+                session_dir, pre_creds or ""
+            )
+        ):
+            # Storing a new login retires the profile. `login` cannot do
+            # that for a slot added from a token.
+            remedy = f"'cswap login {account_num}'"
+            if pre_creds and not self._has_refresh_token(pre_creds):
+                remedy = (
+                    f"'cswap add-token --slot {account_num} --email {email}' "
+                    "with a new token"
+                )
+            raise SessionError(
+                f"Account-{account_num}: the session profile's "
+                f"{session_dir / '.claude.json'} cannot be read, and its login "
+                "is not the stored one, so it may be newer and is not written "
+                f"over. Run this again; if it stops here again, run {remedy}."
+            )
+
         if pre_creds and self._has_refresh_token(pre_creds):
             outcome = self.switcher.consume_backup_grant(
                 account_num, email, pre_creds
@@ -1326,15 +1355,8 @@ class SessionManager:
                 # below from preceding it.
                 raise self._live_login_error(account_num)
             # These say the stored login may be spent, older than the live
-            # one or another account's, or that the profile may hold the only
-            # copy of a newer one, which seeding it would overwrite.
+            # one or another account's.
             refusal = {
-                "identity-unreadable": (
-                    f"the session profile's {session_dir / '.claude.json'} "
-                    "cannot be read, so the profile may hold a newer login "
-                    "than the stored one and is not written over. Run this "
-                    "again; if it stops here again, repair or remove that file."
-                ),
                 "live-store-current": (
                     "the live login is this account's on another refresh "
                     "token, so a session would be a second Claude Code holding "

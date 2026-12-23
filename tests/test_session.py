@@ -13,6 +13,7 @@ import unicodedata
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -20,6 +21,7 @@ from claude_swap import fsutil
 from claude_swap import macos_keychain
 from claude_swap import oauth
 from claude_swap import session as session_mod
+from claude_swap import signin
 from claude_swap.credentials import CLAUDE_CODE_MANAGED_KEYCHAIN_SERVICE
 from claude_swap.exceptions import (
     AccountNotFoundError,
@@ -556,6 +558,166 @@ class TestBootstrap:
             manager.setup_session("2", share=False)
 
         assert (session_dir / ".credentials.json").read_bytes() == newer
+
+    def _profile_with_unreadable_identity(self, switcher, creds: str) -> Path:
+        session_dir = session_dir_for(
+            switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
+        )
+        session_dir.mkdir(parents=True)
+        (session_dir / ".credentials.json").write_text(creds)
+        (session_dir / ".claude.json").write_text("not json")
+        return session_dir
+
+    @staticmethod
+    def _reuse_needs_an_identity(monkeypatch) -> None:
+        """The reuse probe says no to a profile that names no account, so the
+        launch goes on to seed it."""
+        monkeypatch.setattr(
+            SessionManager, "_is_session_valid",
+            lambda self, d, *a: session_mod.read_session_identity(d) is not None,
+        )
+
+    @pytest.mark.parametrize("way_in", ["consume-busy", "no-refresh-token"])
+    def test_no_way_past_the_gate_seeds_over_an_unreadable_profiles_login(
+        self, manager, seeded_switcher, auth_status_tracks_seed, monkeypatch,
+        way_in,
+    ):
+        """The gate answers before it looks at the profile, or is not asked."""
+        if way_in == "no-refresh-token":
+            seeded_switcher._write_account_credentials(
+                ACCOUNT_NUM, ACCOUNT_EMAIL,
+                json.dumps({"claudeAiOauth": {"accessToken": "setup-token"}}),
+            )
+        monkeypatch.setattr(
+            ClaudeAccountSwitcher, "consume_backup_grant",
+            lambda self, num, email, snap: oauth.RefreshOutcome(None, way_in),
+        )
+        session_dir = self._profile_with_unreadable_identity(
+            seeded_switcher, ROTATED_CREDS
+        )
+        self._reuse_needs_an_identity(monkeypatch)
+        remedy = (
+            "cswap add-token --slot 2" if way_in == "no-refresh-token"
+            else "cswap login 2"
+        )
+
+        with pytest.raises(SessionError, match=remedy):
+            manager.setup_session("2", share=False)
+
+        assert (session_dir / ".credentials.json").read_text() == ROTATED_CREDS
+
+    @pytest.mark.parametrize("profile, marked", [
+        (CREDS, False), (ROTATED_CREDS, True),
+    ], ids=["on-the-stored-login", "marked-stale"])
+    def test_an_unreadable_profile_holding_nothing_to_keep_is_seeded(
+        self, manager, seeded_switcher, auth_status_tracks_seed,
+        token_endpoint, monkeypatch, profile, marked,
+    ):
+        """It holds the stored login, or one already due to be replaced."""
+        session_dir = self._profile_with_unreadable_identity(
+            seeded_switcher, profile
+        )
+        if marked:
+            _mark_stale(session_dir)
+        self._reuse_needs_an_identity(monkeypatch)
+
+        manager.setup_session("2", share=False)
+
+        assert session_mod.read_session_identity(session_dir) == (
+            ACCOUNT_EMAIL, ORG_UUID,
+        )
+
+    def test_cswap_login_gets_past_an_unreadable_profile_identity(
+        self, manager, seeded_switcher, auth_status_tracks_seed,
+        token_endpoint, monkeypatch,
+    ):
+        """The remedy the refusal names, with the file left as corrupt as it
+        was."""
+        session_dir = self._profile_with_unreadable_identity(
+            seeded_switcher, ROTATED_CREDS
+        )
+        self._reuse_needs_an_identity(monkeypatch)
+        with pytest.raises(SessionError, match=r"cswap login 2"):
+            manager.setup_session("2", share=False)
+
+        signed_in = json.dumps({"claudeAiOauth": {
+            "accessToken": "login-access", "refreshToken": "login-refresh",
+            "expiresAt": 9999999999999,
+        }})
+        token_endpoint.valid.add("login-refresh")
+        monkeypatch.setattr(signin, "require_code_input", lambda: None)
+        monkeypatch.setattr(
+            signin, "run",
+            lambda *a, **k: signin.SignIn(
+                email=ACCOUNT_EMAIL, organization_uuid=ORG_UUID,
+                organization_name="Org Two", account_uuid="uuid-2",
+                credentials=signed_in, config=CONFIG,
+            ),
+        )
+        seeded_switcher.login_account("2")
+        assert (session_dir / ".claude.json").read_text() == "not json"
+
+        manager.setup_session("2", share=False)
+
+        stored = seeded_switcher.read_account_credentials(
+            ACCOUNT_NUM, ACCOUNT_EMAIL
+        )
+        assert (session_dir / ".credentials.json").read_text() == stored
+        assert token_endpoint.posted == ["login-refresh"]
+
+    def test_a_new_token_gets_a_token_slot_past_an_unreadable_identity(
+        self, manager, seeded_switcher, monkeypatch
+    ):
+        """The remedy for a slot `cswap login` refuses."""
+        seeded_switcher.add_account_from_token("sk-ant-oat01-first", slot=3)
+        session_dir = session_dir_for(
+            seeded_switcher.backup_dir, "3", "setup-token-3@token.local"
+        )
+        session_dir.mkdir(parents=True)
+        (session_dir / ".credentials.json").write_text(ROTATED_CREDS)
+        (session_dir / ".claude.json").write_text("not json")
+        self._reuse_needs_an_identity(monkeypatch)
+        monkeypatch.setattr(
+            SessionManager, "_session_validity", lambda *a: "valid"
+        )
+        with pytest.raises(SessionError, match=(
+            r"cswap add-token --slot 3 --email setup-token-3@token\.local"
+        )):
+            manager.setup_session("3", share=False)
+
+        seeded_switcher.add_account_from_token(
+            "sk-ant-oat01-second", email="setup-token-3@token.local", slot=3
+        )
+        manager.setup_session("3", share=False)
+
+        assert "sk-ant-oat01-second" in (
+            session_dir / ".credentials.json"
+        ).read_text()
+
+    def test_a_stashed_login_that_cannot_be_written_back_stops_the_launch(
+        self, manager, seeded_switcher, auth_status_tracks_seed,
+        token_endpoint, monkeypatch,
+    ):
+        """The stored login is spent: its successor is waiting in the stash."""
+        seeded_switcher._store._write_unclaimed_credential(ROTATED_CREDS, {
+            "reason": "consume-gate-persist-failed",
+            "configSlot": ACCOUNT_NUM,
+            "consumedFp": oauth.credential_fingerprint(CREDS),
+            "fingerprint": oauth.credential_fingerprint(ROTATED_CREDS),
+        })
+        monkeypatch.setattr(
+            ClaudeAccountSwitcher, "_write_account_credentials",
+            MagicMock(side_effect=OSError("disk full")),
+        )
+
+        with pytest.raises(SessionError, match="spent"):
+            manager.setup_session("2", share=False)
+
+        assert token_endpoint.posted == []
+        session_dir = session_dir_for(
+            seeded_switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
+        )
+        assert not (session_dir / ".credentials.json").exists()
 
     @pytest.mark.parametrize("kind, refusal", [
         ("live-store-current", "second Claude Code"),
