@@ -9908,12 +9908,16 @@ class ClaudeAccountSwitcher:
         a DIFFERENT slot, the same check the r_email branch above runs via
         `_slot_owning_resolved_identity` -- needed here too because this
         slot's OWN record can carry no uuid to contradict it with directly.
-        An ``unowned-live-login`` row passes without reading it: its
-        ``liveOauthAccount`` is the config's label, so the lineage checks decide.
+        A row set aside because its owner was not settled (unowned, unresolved
+        or displaced) passes without reading it: its ``liveOauthAccount`` is the
+        config's label, so the lineage checks decide.
         """
         if meta.get("reason") in ("foreign", "alien", "known-foreign"):
             return False
-        if meta.get("reason") == "unowned-live-login":
+        if meta.get("reason") in (
+            "unowned-live-login", "unresolved", "displaced-live-login",
+            "displaced-by-empty-slot",
+        ):
             # Its liveOauthAccount is the config's label, not evidence of whose
             # login this is; (b) and (d) decide.
             return True

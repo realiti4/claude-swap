@@ -1271,6 +1271,41 @@ class TestActiveSlotFromLogin:
         assert self._backup(s, "2") == (live if adopted else slot_2)
         assert bool(self._stash_rows(s)) is not adopted
 
+    @pytest.mark.parametrize("reason", [
+        "unresolved", "displaced-live-login", "displaced-by-empty-slot",
+    ])
+    @pytest.mark.parametrize("stamp, adopted", [
+        (_LINE_2 + 300, True),
+        (_LINE_1 + 300, False),
+        (_LINE_2 - 86_400_000, False),
+    ], ids=["slots-own-rotation", "another-slots-login", "no-slots-login"])
+    def test_a_login_set_aside_under_another_label_returns_to_its_own_slot(
+        self, temp_home, sample_sequence_data, reason, stamp, adopted
+    ):
+        """The config named slot 1 when slot 2's rotated login was set aside.
+        The label is no evidence: the row's lineage against slot 2's own
+        backup is, and another account's login fails that."""
+        row = self._login("rt-row", stamp=stamp)
+        slot_2 = self._login("rt-2-older", expires_at=500, stamp=self._LINE_2)
+        s = self._switcher(
+            sample_sequence_data, self._login("rt-live"), backups={
+                "1": self._login("rt-1", stamp=self._LINE_1), "2": slot_2,
+            },
+        )
+        s._store._write_unclaimed_credential(row, {
+            "reason": reason, "configSlot": "1",
+            "fingerprint": oauth.credential_fingerprint(row),
+            "liveOauthAccount": self._config("1")["oauthAccount"],
+        })
+        for _ in range(2):
+            s._usage_store.record(
+                {"2": FetchRecord(error="invalid_grant")},
+                {"2": (self._EMAILS["2"], "")},
+            )
+
+        assert s._adopt_stashed_login_for_slot("2", self._EMAILS["2"]) is adopted
+        assert self._backup(s, "2") == (row if adopted else slot_2)
+
     @pytest.mark.parametrize("holder", ["2", "3"])
     def test_renewed_idless_login_follows_its_predecessors_slot_not_the_label(
         self, temp_home, sample_sequence_data, holder
