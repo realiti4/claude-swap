@@ -12929,6 +12929,52 @@ class TestConsumeGate:
         assert result.credentials is None
         assert s._read_account_credentials("1", "test@example.com") == self._OLD
 
+    def test_gate_defers_on_a_half_written_live_login(
+        self, temp_home: Path, sample_sequence_data: dict
+    ):
+        """A credentials file caught mid-write shows no refresh token, and the
+        one it is about to hold can be the stored grant itself."""
+        from claude_swap.paths import get_credentials_path, get_global_config_path
+
+        s = self._switcher(sample_sequence_data)
+        s._write_account_credentials("1", "test@example.com", self._OLD)
+        get_global_config_path().write_text(json.dumps({
+            "oauthAccount": {"emailAddress": "test@example.com"},
+        }))
+        get_credentials_path().parent.mkdir(parents=True, exist_ok=True)
+        get_credentials_path().write_text(self._OLD[:40])
+
+        with patch(
+            "claude_swap.oauth.try_refresh_oauth_credentials",
+            return_value=oauth.RefreshOutcome(self._NEW, None),
+        ) as post:
+            result = s.consume_backup_grant("1", "test@example.com", self._OLD)
+
+        post.assert_not_called()
+        assert result.error == "live-store-unreadable"
+        assert s._read_account_credentials("1", "test@example.com") == self._OLD
+
+    def test_gate_refreshes_when_the_live_login_is_an_api_key(
+        self, temp_home: Path, sample_sequence_data: dict
+    ):
+        """An API key is not JSON and holds nobody's grant."""
+        from claude_swap.credentials import ActiveCredentials
+
+        s = self._switcher(sample_sequence_data)
+        s._write_account_credentials("1", "test@example.com", self._OLD)
+
+        with patch.object(
+            s, "_read_active_credentials",
+            return_value=ActiveCredentials("sk-ant-api03-key", False),
+        ), patch(
+            "claude_swap.oauth.try_refresh_oauth_credentials",
+            return_value=oauth.RefreshOutcome(self._NEW, None),
+        ) as post:
+            result = s.consume_backup_grant("1", "test@example.com", self._OLD)
+
+        post.assert_called_once()
+        assert result.error is None
+
     def test_gate_prefers_newer_session_profile_lineage(
         self, temp_home: Path, sample_sequence_data: dict
     ):

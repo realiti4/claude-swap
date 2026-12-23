@@ -53,6 +53,7 @@ from claude_swap.credentials import (  # noqa: F401  (constants re-exported for 
     SECURITY_SERVICE,
     ActiveCredentials,
     CredentialStore,
+    _credential_object,
     looks_like_api_key,
     looks_like_session_key,
     merge_shared_credential_fields,
@@ -3647,9 +3648,10 @@ class ClaudeAccountSwitcher:
         """What the live store holds, ``""`` when it holds nothing.
 
         None when it could not be read for certain: a read error, an
-        unreadable Keychain, or a Keychain failure that a fallback file
-        covered, whose bytes may be an older generation than the one Claude
-        Code holds. Never raises.
+        unreadable Keychain, a Keychain failure that a fallback file covered,
+        whose bytes may be an older generation than the one Claude Code holds,
+        or text that is neither an API key nor a JSON object (a file caught
+        half written). Never raises.
         """
         try:
             live = self._read_active_credentials()
@@ -3658,7 +3660,14 @@ class ClaudeAccountSwitcher:
             return None
         if live.keychain_unavailable or live.degraded:
             return None
-        return live.value
+        value = live.value
+        if (
+            value
+            and not looks_like_api_key(value)
+            and _credential_object(value) is None
+        ):
+            return None
+        return value
 
     def _live_login_holds(self, credentials: str) -> bool | None:
         """Whether the live store holds the refresh token in ``credentials``.
