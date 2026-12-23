@@ -18,7 +18,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from claude_swap import app_bundle, menubar, oauth
-from claude_swap.autoswitch import ErrorEvent
+from claude_swap.autoswitch import ConfigWarningEvent, ErrorEvent
 from claude_swap.exceptions import ClaudeSwitchError
 from claude_swap.menubar import ENGINE_ERROR_REPEAT_S, should_surface_engine_error
 from claude_swap.switcher import (
@@ -725,6 +725,16 @@ def test_a_newly_named_account_invalidates_the_snapshot_before_the_refresh(
     app._refreshing = False
     app._detect_active_change()
     assert [c[0] for c in order.mock_calls] == ["invalidate", "refresh"]
+
+
+def test_a_promotion_marks_the_menu_for_a_rebuild(tmp_path, monkeypatch):
+    """The auto-switch item says "(dry run)" until the menu is rebuilt, and a
+    promotion reaches the menu bar as a config warning."""
+    app = _menubar_app(tmp_path, monkeypatch, MagicMock())
+    app._dirty = False
+    app._on_engine_event(ConfigWarningEvent(message="this engine is now LIVE"))
+    app._drain_engine_events()
+    assert app._dirty
 
 
 def test_take_worker_snapshot_bypasses_store_only_on_explicit_refresh():
