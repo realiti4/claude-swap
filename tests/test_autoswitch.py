@@ -19013,7 +19013,7 @@ class TestAnExpiringWindowPullsTheSwitch:
         # A systemic cause is named: the hold would otherwise read as nothing worth doing.
         assert _xw_hold(h).detail == (
             "active account is healthy (68% headroom, not about to wall); "
-            "1 expiring account(s) could not be landed on"
+            "2 expiring account(s) could not be landed on"
             + (f"; {_SYSTEMIC_MESSAGES[systemic]}" if systemic else "")
         )
         assert not [e for e in h.events if isinstance(e, ErrorEvent)]
@@ -20016,3 +20016,49 @@ class TestASlotFaultIsPassedOver:
             h.switcher.switch_to("2", json_output=True, manual_source="cli")
         assert error_envelope(raised.value)["error"]["type"] == "SwitchError"
         assert self._live(h) == before
+
+
+class TestAPrimaryThatCannotBeEnteredDoesNotHideTheNext:
+    """1 is healthy and resets in 6 days; 3 resets first and is the primary. Skipped,
+    the next one is whatever the walk names without it."""
+
+    @staticmethod
+    def _fleet(h, two_left: float) -> dict:
+        return {
+            "1": _xw(h, 10.0, 32.0, 6 * _D),
+            "2": _xw(h, 10.0, 60.0, two_left),
+            "3": _xw(h, 10.0, 85.0, 2 * _H),
+            "4": _xw_spent(h),
+        }
+
+    @staticmethod
+    def _held_by_a_session(h, *seats):
+        return patch.object(
+            h.switcher, "live_session_pids_for",
+            side_effect=lambda num, email: [4242] if num in seats else [],
+        )
+
+    def test_the_next_one_is_entered(self, temp_home):
+        h = _xw_harness(temp_home)
+        with self._held_by_a_session(h, "3"):
+            assert _xw_tick(h, self._fleet(h, 3 * _H)) is TickOutcome.SWITCHED
+        assert (h.active_number(), _xw_switch(h).trigger) == (2, "expiring-window")
+
+    def test_a_next_one_the_lapse_rule_does_not_call_for_is_not_entered(self, temp_home):
+        """At 4 points an hour 3's reset in 2 h would lapse quota; without 3, the 106
+        points of 1 and 2 are spent well before 2's reset in 5 days."""
+        h = _xw_harness(temp_home)
+        _xw_burn(h, 4.0)
+        with self._held_by_a_session(h, "3"):
+            assert _xw_tick(h, self._fleet(h, 5 * _D)) is TickOutcome.NO_ACTION
+        assert h.active_number() == 1
+        assert _xw_hold(h).reason == "below-threshold"
+        assert "1 expiring account(s) could not be landed on" in _xw_hold(h).detail
+
+    def test_all_of_them_skipped_is_the_hold(self, temp_home):
+        h = _xw_harness(temp_home)
+        with self._held_by_a_session(h, "2", "3"):
+            assert _xw_tick(h, self._fleet(h, 3 * _H)) is TickOutcome.NO_ACTION
+        assert h.active_number() == 1
+        assert _xw_hold(h).reason == "below-threshold"
+        assert "2 expiring account(s) could not be landed on" in _xw_hold(h).detail

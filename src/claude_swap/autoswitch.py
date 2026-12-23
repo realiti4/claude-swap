@@ -3257,6 +3257,14 @@ class AutoSwitchEngine:
         # tick's readings. A dry run reads it as the "Next best" panel does.
         burn_record = state.get("burn")
 
+        def _walk_on(entries, usage, peers, now):
+            """The primary's walk (`dynamic_expiring_walk`) over ``peers``."""
+            return dynamic_expiring_walk(
+                current, peers, usage, _headroom_by_account(usage, self._models),
+                self._bars, policies, entries, last_active_at, settings, now,
+                _burn_rate(burn_record, now),
+            )
+
         def _plan_on(entries, usage, oauth_candidates, now):
             """(healthy_peers, walk, wall): the peers a healthy active's own moves
             may name (`_healthy_peers`: a rotation, an expiring window or the
@@ -3270,11 +3278,7 @@ class AutoSwitchEngine:
             healthy_peers = _healthy_peers(settings, state, entries, current, oauth_candidates)
             walk: _WalkRows = []
             if settings.strategy == "dynamic":
-                walk = dynamic_expiring_walk(
-                    current, healthy_peers, usage, _headroom_by_account(usage, self._models),
-                    self._bars, policies, entries, last_active_at, settings, now,
-                    _burn_rate(burn_record, now),
-                )
+                walk = _walk_on(entries, usage, healthy_peers, now)
             wall = _departure_wall(current, [n for n, _, _ in walk], self._bars)
             return healthy_peers, walk, wall
 
@@ -3822,7 +3826,15 @@ class AutoSwitchEngine:
                 return TickOutcome.NO_ACTION
             trigger = "alternation"
             logged_trigger = "expiring-window"
-            dynamic_ordered = ahead
+            # A primary that cannot be entered must not hide the next one: walk
+            # again without those listed, until it names the active or nobody.
+            dynamic_ordered = []
+            while ahead:
+                dynamic_ordered += ahead
+                peers = [n for n in healthy_peers if n not in dynamic_ordered]
+                ahead = _expiring_ahead(
+                    [n for n, _, _ in _walk_on(entries, usage, peers, now)], current, walled
+                )
         elif settings.strategy == "dynamic" and trigger == "dynamic-healthy":
             now = self.clock()
             # NOT `_dynamic_rank`: the no-return bar would permanently
