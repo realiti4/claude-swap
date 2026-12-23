@@ -7833,8 +7833,16 @@ class ClaudeAccountSwitcher:
 
         active_num = None
         active: ActiveCredentials | None = None
+        # A live login no slot owns, whose ids rule out the slot the config
+        # names, as (that slot, the login). No row is active for it, so the
+        # collect pass takes it from here.
+        self._active_verdict_tls.unowned = None
         if current_identity is not None:
             active_num, active = self._active_slot(data, current_identity)
+            if active_num is None and active is not None:
+                label_slot = self._find_account_slot(data, *current_identity)
+                if label_slot is not None:
+                    self._active_verdict_tls.unowned = (label_slot, active.value)
         if current_identity is None:
             # NO LIVE IDENTITY, and the slot itself is empty: only a
             # logged-out landing produces that pair, and it is the one case
@@ -10261,6 +10269,15 @@ class ClaudeAccountSwitcher:
                 num: with_sentinel(entries[num], sentinels.get(num))
                 for num in info_by_num
             }
+        # The resync under the labelled slot: the profile names the login's
+        # account, and the adopt path stores it or gives it a slot.
+        unowned = getattr(self._active_verdict_tls, "unowned", None)
+        if unowned is not None:
+            label_slot, live = unowned
+            info = info_by_num.get(label_slot)
+            expires_at = (oauth.extract_oauth_data(live) or {}).get("expiresAt")
+            if info is not None and not oauth.is_oauth_token_expired(expires_at):
+                self._resync_rotated_backup(label_slot, info[1], info[3], live)
         # Every pass, fetches or none: arm A of the sweep still drains a
         # refresh-and-access-dead row even when every fetch below fails, and
         # only THIS loop measures which slots are live enough to license

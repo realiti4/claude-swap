@@ -669,6 +669,133 @@ class TestActiveSlotFromLogin:
         assert s._usage_store.entries(identity)["2"].auth_dead_strikes == 0
         assert entries["2"].sentinel is None
 
+    # -- a login no slot owns, while the config names a slot ---------------
+
+    def test_a_sign_in_no_slot_owns_gets_a_slot(
+        self, temp_home, sample_sequence_data
+    ):
+        live = self._login("rt-new", "uuid-9")
+        s = self._switcher(sample_sequence_data, live)
+        labelled = self._backup(s, "1")
+
+        _, lookup = self._collect_as(s, "9", fetch=set())
+
+        data = s._get_sequence_data()
+        assert data["accounts"]["3"]["email"] == "account9@example.com"
+        assert s._read_account_credentials("3", "account9@example.com") == live
+        assert data["activeAccountNumber"] == 1
+        assert self._backup(s, "1") == labelled
+        assert s.current_account_number() == "3"
+        assert lookup.call_count == 1
+        _, again = self._collect_as(s, "9", fetch=set())
+        again.assert_not_called()
+
+    def test_leftover_ids_beside_a_slots_login_register_nothing(
+        self, temp_home, sample_sequence_data
+    ):
+        """The ids are of an account no slot has and the profile says the
+        tokens are slot 2's: the profile decides, so slot 2 takes the login
+        without them."""
+        live = self._login("rt-new", "uuid-9", stamp=self._LINE_2 + 10 * 86_400_000)
+        s = self._switcher(
+            sample_sequence_data, live,
+            backups={"2": self._login("rt-stored-2", stamp=self._LINE_2)},
+        )
+
+        self._collect_as(s, "2", fetch=set())
+
+        assert set(s._get_sequence_data()["accounts"]) == {"1", "2"}
+        assert self._backup(s, "2") == self._login(
+            "rt-new", stamp=self._LINE_2 + 10 * 86_400_000
+        )
+
+    def test_a_removed_account_signed_in_with_ids_gets_no_slot(
+        self, temp_home, sample_sequence_data
+    ):
+        sample_sequence_data["removedAccounts"] = [
+            {"uuid": "uuid-9", "organizationUuid": ""}
+        ]
+        s = self._switcher(sample_sequence_data, self._login("rt-new", "uuid-9"))
+
+        _, lookup = self._collect_as(s, "9", fetch=set())
+
+        assert lookup.call_count == 1
+        assert set(s._get_sequence_data()["accounts"]) == {"1", "2"}
+
+    def test_a_profile_naming_the_labelled_slot_against_the_ids_writes_nothing(
+        self, temp_home, sample_sequence_data
+    ):
+        s = self._switcher(sample_sequence_data, self._login("rt-new", "uuid-9"))
+        labelled = self._backup(s, "1")
+
+        _, lookup = self._collect_as(s, "1", fetch=set())
+
+        assert lookup.call_count == 1
+        assert self._backup(s, "1") == labelled
+        assert set(s._get_sequence_data()["accounts"]) == {"1", "2"}
+
+    @pytest.mark.parametrize("why", ["two-records", "no-answer"])
+    def test_a_login_that_stays_unplaced_costs_one_profile_request(
+        self, temp_home, sample_sequence_data, why
+    ):
+        """Two records of one account, which neither the login nor the profile
+        tells apart, and a profile request that gets no answer."""
+        slots = ("1", "2", "3") if why == "two-records" else ("1", "2")
+        s = self._switcher(
+            sample_sequence_data, self._login("rt-new", "uuid-9"), slots=slots
+        )
+        if why == "two-records":
+            data = s._get_sequence_data()
+            for num in ("2", "3"):
+                data["accounts"][num].update(
+                    uuid="uuid-9", organizationUuid=f"org-{num}"
+                )
+            s._write_json(s.sequence_file, data)
+
+        with patch(
+            "claude_swap.oauth.fetch_oauth_profile",
+            return_value=None if why == "no-answer" else {
+                "uuid": "uuid-9", "email": "account9@example.com",
+                "organizationUuid": "",
+            },
+        ) as lookup:
+            for _ in range(3):
+                s._collect_usage_entries(s._build_accounts_info(), fetch=set())
+
+        assert lookup.call_count == 1
+        assert set(s._get_sequence_data()["accounts"]) == set(slots)
+
+    @pytest.mark.parametrize(
+        "value, unavailable, degraded",
+        [("", True, True), ("older", False, True), ("", False, False)],
+        ids=["locked", "older-file", "empty"],
+    )
+    def test_a_live_read_that_fails_leaves_the_new_slot_for_the_next_pass(
+        self, temp_home, sample_sequence_data, value, unavailable, degraded
+    ):
+        s = self._switcher(sample_sequence_data, self._login("rt-new", "uuid-9"))
+        failed = ActiveCredentials(
+            value and self._login(value), unavailable, degraded
+        )
+        register = s._register_login_as_new_slot
+
+        def _with_a_failed_read(*args):
+            with patch.object(
+                s, "_read_active_credentials", return_value=failed
+            ):
+                return register(*args)
+
+        with patch.object(
+            s, "_register_login_as_new_slot", side_effect=_with_a_failed_read
+        ):
+            self._collect_as(s, "9", fetch=set())
+        assert set(s._get_sequence_data()["accounts"]) == {"1", "2"}
+
+        _, again = self._collect_as(s, "9", fetch=set())
+
+        assert "3" in s._get_sequence_data()["accounts"]
+        again.assert_not_called()
+
     # -- an account the user removed ---------------------------------------
 
     def test_a_removed_account_is_not_registered_again(
