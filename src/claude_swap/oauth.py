@@ -447,32 +447,42 @@ def try_refresh_oauth_credentials(
         # token the server just spent, and the very next response
         # invalid_grants a live account.
         new_rt = resp_data.get("refresh_token")
-        if isinstance(new_rt, str) and new_rt:
-            oauth["refreshToken"] = new_rt
         access_token = resp_data.get("access_token")
+        got_rt = isinstance(new_rt, str) and bool(new_rt)
+        got_at = isinstance(access_token, str) and bool(access_token)
+        if not (got_rt or got_at):
+            # Nothing to save: a failure to retry, not a success.
+            _warn_grant_fate_unknown(credentials, "200 with no token")
+            _logger.info(
+                "Refresh POST for account %s: failed (transient): "
+                "200 with no token in %.1f s",
+                slot, time.monotonic() - started,
+            )
+            return RefreshOutcome(None, "transient")
+        if got_rt:
+            oauth["refreshToken"] = new_rt
         expires_in = resp_data.get("expires_in")
         # A valid access_token is kept even when expires_in is missing or
         # bad: the server DID issue it, and discarding a good token because
         # a sibling field is malformed loses it for nothing (the caller
         # would keep serving the OLD, possibly-revoked access token).
-        if isinstance(access_token, str) and access_token:
+        if got_at:
             oauth["accessToken"] = access_token
         if (
-            isinstance(expires_in, (int, float))
+            got_at
+            and isinstance(expires_in, (int, float))
             and not isinstance(expires_in, bool)
-            and math.isfinite(expires_in)
+            # False for Infinity and NaN, and makes no float of a huge int:
+            # a raise here would lose the successor.
+            and abs(expires_in) < 1e12
         ):
             oauth["expiresAt"] = now_ms + int(expires_in) * 1000
         else:
-            # Missing, mistyped, or non-finite (Infinity/NaN, which would
-            # otherwise raise out of ``int()`` and into the generic
-            # ``except Exception`` below, reporting a spent grant as
-            # "transient" and making the caller re-POST it) — either way
-            # the grant is spent, so force this generation to read as
-            # already-expired: the next use refreshes again, this time
-            # with whatever refresh token was captured above rather than
-            # the one just consumed.
-            oauth["expiresAt"] = 0
+            # No usable access token or lifetime: the grant is spent, so
+            # store it as expired and the next use refreshes with the token
+            # captured above.
+            # ``now``, not 0: the higher ``expiresAt`` marks the newer login.
+            oauth["expiresAt"] = now_ms
         scope = resp_data.get("scope")
         if isinstance(scope, str) and scope:
             oauth["scopes"] = scope.split()

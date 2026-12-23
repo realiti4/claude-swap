@@ -6,6 +6,7 @@ import base64
 import contextlib
 import errno
 import json
+import logging
 import os
 import socket
 import sys
@@ -20294,6 +20295,27 @@ class TestConsumeGate:
         assert result.error == "transient"
         # nothing consumed; the backup is exactly as it was
         assert s._read_account_credentials("1", "test@example.com") == self._OLD
+
+    def test_gate_saves_nothing_from_a_200_with_no_token(
+        self, temp_home: Path, sample_sequence_data: dict, caplog
+    ):
+        s = self._switcher(sample_sequence_data)
+        s._write_account_credentials("1", "test@example.com", self._OLD)
+        reply = MagicMock()
+        reply.read.return_value = b"{}"
+        reply.__enter__ = lambda r: r
+        reply.__exit__ = MagicMock(return_value=False)
+
+        with patch(
+            "claude_swap.oauth.urllib.request.urlopen", return_value=reply
+        ) as posted, caplog.at_level(logging.INFO, logger="claude-swap"):
+            result = s.consume_backup_grant("1", "test@example.com", self._OLD)
+
+        posted.assert_called_once()
+        assert (result.error, result.credentials) == ("transient", None)
+        assert s._read_account_credentials("1", "test@example.com") == self._OLD
+        assert "ended without a successor (transient)" in caplog.text
+        assert "saved its successor" not in caplog.text
 
     def test_gate_invalid_grant_returns_error_without_persist(
         self, temp_home: Path, sample_sequence_data: dict
