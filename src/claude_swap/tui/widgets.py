@@ -181,13 +181,20 @@ def login_segment(
     return f"{gap}{note}" if note else ""
 
 
-def fit_login(build: Callable[[str | None], list[Text]], budget: int) -> list[Text]:
+def fit_login(
+    build: Callable[[str | None], list[Text]], budget: int, *, wrapping: bool = False
+) -> list[Text]:
     """``build(form)`` for the fullest login form in which every row's first
     line fits ``budget`` columns; usage figures are never cut, so with no
-    fitting form the login goes."""
+    fitting form the login goes. Where rows wrap (``wrapping``), one too wide
+    even without the note has no say."""
+    def fits(row: Text) -> bool:
+        return cell_len(row.plain.strip("\n").partition("\n")[0]) <= budget
+
+    says = [not wrapping or fits(row) for row in build(None)]
     for form in LOGIN_FORMS:
         rows = build(form)
-        if all(cell_len(row.plain.strip("\n").partition("\n")[0]) <= budget for row in rows):
+        if all(fits(row) for row, say in zip(rows, says) if say):
             break
     return rows
 
@@ -392,7 +399,8 @@ def usage_summary_text(
         if not window:
             continue
         part = chip(label, window)
-        if key == "seven_day" and figure(window) is not None:
+        pct = figure(window)
+        if key == "seven_day" and pct is not None and pct < 100:
             result = pace.compute_pace(window, fetched_at=usage.fetched_at)
             if result and result.ahead:
                 part.append(" (ahead)", style=palette.sev_warn)
@@ -406,7 +414,8 @@ def usage_summary_text(
         elif name == binding:
             parts.append(chip(name, window))
     if isinstance(last_good.get("rejected"), dict):  # a refused setup-token probe
-        parts.append(noted("rejected", Text("rejected (!)", style=palette.sev_crit)))
+        label = data.window_chip_label(last_good["rejected"], "rejected", now).removesuffix(":")
+        parts.append(noted("rejected", Text(f"{label} (!)", style=palette.sev_crit)))
     # Spend is its own axis, never ranked (oauth.relevant_windows): a budget
     # can be nearly spent behind windows that still read healthy.
     for label, pct, suffix, _full in usage_rows(last_good, now):

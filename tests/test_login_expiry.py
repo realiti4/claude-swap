@@ -405,6 +405,20 @@ class TestNextBest:
         assert all(cell_len(row) <= width for row in rows)
         assert all(row.endswith("7d(⟳2d23h):10%  re-login in 5d") for row in rows)
 
+    @pytest.mark.asyncio
+    async def test_an_over_wide_row_leaves_the_others_their_note(self, tmp_path, fake_engine):
+        # Spend beside healthy windows overflows 80 columns even without a note.
+        spend = {"used": 12.5, "limit": 50.0, "pct": 25.0, "currency": "USD", "resets_at": _iso_in(7200)}
+        accounts = [
+            make_account(1, active=True, email="active@example.com"),
+            make_account(2, email="spend@example.com", entry=make_entry(spend=spend)),
+            _replace_login(make_account(3, email="due@example.com"), time.time() + DUE),
+        ]
+        plain, width = await _candidates(tmp_path, accounts, (80, 24))
+        wide, due = (next(line for line in plain.splitlines() if name in line) for name in ("spend@", "due@"))
+        assert cell_len(wide) > width
+        assert due.endswith("re-login in 5d 12h")
+
 
 # ---------------------------------------------------------------------------
 # TUI switch screen: the account cards

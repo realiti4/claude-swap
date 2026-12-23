@@ -380,6 +380,7 @@ class AutoScreen(Screen):
                 for acc, head, tail in order
             ],
             budget,
+            wrapping=True,
         ):
             text.append(row)
         return text

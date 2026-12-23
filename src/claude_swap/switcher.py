@@ -585,7 +585,9 @@ class ClaudeAccountSwitcher:
         debug: bool = False,
         interactive: bool = False,
         # Skips the data migrations; the legacy backup directory still moves,
-        # since without the move there is no store to read.
+        # since without the move there is no store to read. A store whose
+        # Keychain migration is still pending shows those slots without
+        # credentials until an ordinary run.
         read_only: bool = False,
     ):
         self.home = Path.home()

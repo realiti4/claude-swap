@@ -833,6 +833,8 @@ class TestMiniAccountText:
         )
         text = mini_account_text(make_account(1, entry=entry), now).plain
         assert text.endswith("5h:20% · 7d:30% · rejected (!)")
+        entry.last_good["rejected"]["resets_at"] = _iso_in(3600)
+        assert "rejected(⟳" in mini_account_text(make_account(1, entry=entry), now).plain
 
     def test_seven_day_ahead_of_pace_marker(self):
         from claude_swap.tui.widgets import mini_account_text
@@ -845,6 +847,8 @@ class TestMiniAccountText:
         )
         acc = make_account(1, entry=entry)
         assert "(ahead)" in mini_account_text(acc, now).plain
+        entry.last_good["seven_day"]["pct"] = 100.0
+        assert "(ahead)" not in mini_account_text(acc, now).plain
 
     def test_five_hour_never_shows_pace_marker(self):
         from claude_swap.tui.widgets import mini_account_text
