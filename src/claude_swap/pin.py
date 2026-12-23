@@ -976,7 +976,10 @@ def _impl() -> ModuleType:
 
 
 def _live_impl() -> ModuleType | None:
-    """The implementation if it is usable RIGHT NOW, else None. Never raises.
+    """The implementation if it is usable RIGHT NOW, else None.
+
+    Raises only ``KeyboardInterrupt``. Anything else out of the import means no
+    usable package, including a ``BaseException`` from a broken Rust binding.
 
     Both display helpers below need the same thing: resolve the package, and
     treat every failure as "no pin" rather than an error. Callers that ACT on
@@ -998,7 +1001,9 @@ def _live_impl() -> ModuleType | None:
     importlib.invalidate_caches()
     try:
         return _impl()
-    except Exception:  # noqa: BLE001
+    except KeyboardInterrupt:
+        raise
+    except BaseException:  # noqa: BLE001
         return None
 
 
@@ -2364,7 +2369,7 @@ def run(
     # `--connectors`, `--get_port`, `--get_certdir`, `--state`, `--heal` and
     # `--clear` are the commands a user reaches for when the pin is the broken
     # thing. Each can be answered from cswap's own files (`--state` asks the
-    # package first, when it can answer). Only pinning itself needs one.
+    # package first, when it can answer). Only pinning itself needs the package.
     if ensure:
         # The launch contract, which `--heal` deliberately does not make. An
         # rc hook calls this before EVERY `claude`, so it never fails (every

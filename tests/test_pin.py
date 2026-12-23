@@ -2375,6 +2375,16 @@ class TestAMidSessionInstallNeedsNoRestart:
         assert pin._live_impl() is None
         assert pin.is_available() is False
 
+    def test_a_ctrl_c_during_the_import_still_interrupts(self, monkeypatch):
+        from claude_swap import pin
+
+        def _interrupted():
+            raise KeyboardInterrupt
+
+        monkeypatch.setattr(pin, "_impl", _interrupted)
+        with pytest.raises(KeyboardInterrupt):
+            pin._live_impl()
+
 class TestSafeRedaction:
     """``_safe`` is the only security-relevant helper in this file, and
     nothing pinned its behaviour: a prior diff replaced its whole regex with
@@ -12963,18 +12973,6 @@ class TestThePinStateVerb:
         assert captured.err.strip(), "no detail on stderr"
         return captured.out.strip(), captured.err
 
-    def test_an_unpinned_host_is_ok(self, tmp_path, monkeypatch, capsys):
-        self._no_package(monkeypatch)
-        assert self._state(self._sw(tmp_path, monkeypatch), capsys)[0] == "OK"
-
-    def test_a_record_with_nothing_wired_is_not_ok(
-        self, tmp_path, monkeypatch, capsys
-    ):
-        """What `--ensure` leaves after clearing a dead wiring."""
-        self._no_package(monkeypatch)
-        sw = self._sw(tmp_path, monkeypatch, record=True)
-        assert self._state(sw, capsys)[0] == "NOT-OK"
-
     def test_a_dead_wiring_is_not_ok(self, tmp_path, monkeypatch, capsys):
         self._no_package(monkeypatch)
         sw = self._sw(tmp_path, monkeypatch, wired_port=_dead_port())
@@ -13022,7 +13020,8 @@ class TestThePinStateVerb:
         assert word == "UNKNOWN"
         assert "daemon record gone" in detail
 
-    @pytest.mark.parametrize("package", ["absent", "too-old", "raises-at-import"])
+    @pytest.mark.parametrize(
+        "package", ["absent", "too-old", "raises-at-import", "panics-at-import"])
     @pytest.mark.parametrize(
         "left, word", [("wiring", "NOT-OK"), ("record", "NOT-OK"), ("nothing", "OK")])
     def test_a_pin_that_cannot_answer_leaves_it_to_cswaps_own_files(
@@ -13033,11 +13032,16 @@ class TestThePinStateVerb:
 
         from claude_swap import pin
 
+        class _Panic(BaseException):
+            """What a broken Rust binding raises: not an Exception."""
+
         def _impl():
             if package == "absent":
                 raise ClaudeSwitchError("not installed")
             if package == "raises-at-import":
                 raise RuntimeError("cryptography is broken")
+            if package == "panics-at-import":
+                raise _Panic("cryptography's binding panicked")
             return types.SimpleNamespace()
 
         monkeypatch.setattr(pin, "_impl", _impl)
