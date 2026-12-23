@@ -531,6 +531,133 @@ class TestBootstrap:
         assert (session_dir / ".credentials.json").read_text() == CREDS
         assert "Could not refresh" in capsys.readouterr().out
 
+    def _signed_in_profile(
+        self, switcher, monkeypatch, login: str, probe_failures: int
+    ) -> Path:
+        """A profile that has run: ``login`` in its Keychain item over the
+        older seed file. The refresh ahead of the launch defers, and the first
+        ``probe_failures`` `claude auth status` calls say signed out."""
+        session_dir = session_dir_for(
+            switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
+        )
+        session_dir.mkdir(parents=True)
+        (session_dir / ".claude.json").write_text(CONFIG)
+        (session_dir / ".credentials.json").write_text(CREDS)
+        macos_keychain.set_password(
+            session_mod.keychain_service_name(session_dir),
+            session_mod._keychain_account_name(), login,
+        )
+        monkeypatch.setattr(
+            ClaudeAccountSwitcher, "consume_backup_grant",
+            lambda self, num, email, snap: oauth.RefreshOutcome(
+                None, "consume-busy"
+            ),
+        )
+        answers = iter(["invalid"] * probe_failures)
+        monkeypatch.setattr(
+            SessionManager, "_session_validity",
+            lambda *a: next(answers, "valid"),
+        )
+        return session_dir
+
+    @pytest.mark.parametrize("probe_failures", [1, 2])
+    def test_a_deferred_refresh_keeps_the_profiles_newer_login(
+        self, manager, seeded_switcher, monkeypatch, probe_failures
+    ):
+        session_dir = self._signed_in_profile(
+            seeded_switcher, monkeypatch, ROTATED_CREDS, probe_failures
+        )
+
+        manager.setup_session("2", share=False)
+
+        assert seeded_switcher.read_account_credentials(
+            ACCOUNT_NUM, ACCOUNT_EMAIL
+        ) == ROTATED_CREDS
+        assert session_mod.read_session_credentials(session_dir) == ROTATED_CREDS
+
+    @pytest.mark.parametrize("missing, refusal", [
+        ("backup", "unreadable right now"), ("config", "no stored config"),
+    ])
+    def test_a_seed_that_cannot_happen_keeps_the_profiles_login(
+        self, manager, seeded_switcher, monkeypatch, missing, refusal
+    ):
+        session_dir = self._signed_in_profile(
+            seeded_switcher, monkeypatch, ROTATED_CREDS, probe_failures=2
+        )
+        if missing == "backup":
+            monkeypatch.setattr(
+                ClaudeAccountSwitcher, "_read_account_credentials_ex",
+                lambda *a: ("", True),
+            )
+        else:
+            seeded_switcher._write_account_config(
+                ACCOUNT_NUM, ACCOUNT_EMAIL, "{}"
+            )
+
+        with pytest.raises(SessionError, match=refusal):
+            manager.setup_session("2", share=False)
+
+        assert session_mod.read_session_credentials(session_dir) == ROTATED_CREDS
+
+    @pytest.mark.parametrize("blocker, refusal", [
+        ("write-fails", "disk full"), ("no-identity-file", "cswap login 2"),
+    ])
+    def test_a_newer_login_that_cannot_be_saved_stops_the_launch(
+        self, manager, seeded_switcher, monkeypatch, blocker, refusal
+    ):
+        session_dir = self._signed_in_profile(
+            seeded_switcher, monkeypatch, ROTATED_CREDS, probe_failures=1
+        )
+        if blocker == "write-fails":
+            monkeypatch.setattr(
+                seeded_switcher._store, "_write_account_credentials",
+                MagicMock(side_effect=OSError("disk full")),
+            )
+        else:
+            (session_dir / ".claude.json").unlink()
+
+        with pytest.raises(SessionError, match=refusal):
+            manager.setup_session("2", share=False)
+
+        assert session_mod.read_session_credentials(session_dir) == ROTATED_CREDS
+        assert seeded_switcher.read_account_credentials(
+            ACCOUNT_NUM, ACCOUNT_EMAIL
+        ) == CREDS
+
+    def test_an_older_profile_login_is_seeded_over(
+        self, manager, seeded_switcher, monkeypatch
+    ):
+        older = json.dumps({"claudeAiOauth": {
+            "accessToken": "older-access", "refreshToken": "older-refresh",
+            "expiresAt": 0,
+        }})
+        session_dir = self._signed_in_profile(
+            seeded_switcher, monkeypatch, older, probe_failures=1
+        )
+
+        manager.setup_session("2", share=False)
+
+        assert session_mod.read_session_credentials(session_dir) == CREDS
+        assert seeded_switcher.read_account_credentials(
+            ACCOUNT_NUM, ACCOUNT_EMAIL
+        ) == CREDS
+
+    @pytest.mark.parametrize("probe_failures", [0, 1])
+    def test_joining_a_live_valid_profile_is_not_refused(
+        self, manager, seeded_switcher, monkeypatch, probe_failures
+    ):
+        session_dir = self._signed_in_profile(
+            seeded_switcher, monkeypatch, ROTATED_CREDS, probe_failures
+        )
+        make_live(session_dir)
+
+        manager.setup_session("2", share=False)
+
+        assert session_mod.read_session_credentials(session_dir) == ROTATED_CREDS
+        assert seeded_switcher.read_account_credentials(
+            ACCOUNT_NUM, ACCOUNT_EMAIL
+        ) == CREDS
+
     def test_an_unreadable_profile_identity_refuses_and_keeps_its_login(
         self, manager, seeded_switcher, monkeypatch
     ):
@@ -605,6 +732,24 @@ class TestBootstrap:
             manager.setup_session("2", share=False)
 
         assert (session_dir / ".credentials.json").read_text() == ROTATED_CREDS
+
+    def test_an_unreadable_profile_keeps_a_login_that_is_not_the_later_one(
+        self, manager, seeded_switcher, monkeypatch
+    ):
+        """No expiry says it is newer, so it is not saved to the slot, and the
+        seed must still not replace it."""
+        undated = json.dumps({"claudeAiOauth": {
+            "accessToken": "undated-access", "refreshToken": "undated-refresh",
+        }})
+        session_dir = self._signed_in_profile(
+            seeded_switcher, monkeypatch, undated, probe_failures=1
+        )
+        (session_dir / ".claude.json").write_text("not json")
+
+        with pytest.raises(SessionError, match="cswap login 2"):
+            manager.setup_session("2", share=False)
+
+        assert session_mod.read_session_credentials(session_dir) == undated
 
     @pytest.mark.parametrize("profile, marked", [
         (CREDS, False), (ROTATED_CREDS, True),

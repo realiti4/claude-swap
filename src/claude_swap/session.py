@@ -1487,6 +1487,32 @@ class SessionManager:
         self, session_dir: Path, account_num: str, email: str, org_uuid: str
     ) -> None:
         """Seed the session profile from backup storage. Caller holds the lock."""
+        # The seed replaces the profile's login, so a newer one is saved to the
+        # slot first and seeded from there.
+        if self.switcher._session_profile_ahead(account_num, email, org_uuid):
+            held = (
+                f"Account-{account_num}: the session profile holds a newer "
+                "login than the stored one"
+            )
+            try:
+                adopted = self.switcher._adopt_session_credential_locked(
+                    account_num, email, org_uuid
+                )
+            except Exception as e:
+                raise SessionError(
+                    f"{held}, and saving it to the slot failed ({e}). The "
+                    "profile is left as it is. Fix that and run this again."
+                ) from e
+            if adopted is None:
+                raise SessionError(
+                    f"{held}. It is not saved to the slot while a Claude "
+                    "instance runs in the profile, or while "
+                    f"{session_dir / '.claude.json'} names no account, so the "
+                    "profile is left as it is. Close that instance and run this "
+                    "again; if it stops here again, run "
+                    f"'cswap login {account_num}'."
+                )
+
         # Checked here, on the login about to be copied, and before anything
         # of the profile is touched. The consume gate's own check does not
         # cover every way in: it reports success without reaching it when the
@@ -1497,10 +1523,6 @@ class SessionManager:
             self.switcher.read_account_credentials(account_num, email) or ""
         ):
             raise self._live_login_error(account_num)
-
-        # Claude reads the keychain before the plaintext file — a stale hashed
-        # entry from an earlier profile at this path would shadow the seed.
-        delete_macos_keychain_entry(session_dir)
 
         creds, unreadable = self.switcher._read_account_credentials_ex(
             account_num, email
@@ -1539,6 +1561,10 @@ class SessionManager:
         session_dir.mkdir(parents=True, exist_ok=True)
         if sys.platform != "win32":
             os.chmod(session_dir, 0o700)
+
+        # Claude reads the keychain before the plaintext file — a stale hashed
+        # entry from an earlier profile at this path would shadow the seed.
+        delete_macos_keychain_entry(session_dir)
 
         creds_path = session_dir / ".credentials.json"
         atomic_write_text(creds_path, creds)
