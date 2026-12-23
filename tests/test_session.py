@@ -704,9 +704,12 @@ class TestBootstrap:
         assert token_endpoint.posted == []
         assert (session_dir / ".credentials.json").read_text() == CREDS
 
-    @pytest.mark.parametrize("login", [True, False], ids=["signed-in", "signed-out"])
+    @pytest.mark.parametrize("login, claude", [
+        (True, "answers"), (True, "does-not-start"), (False, "answers"),
+    ], ids=["signed-in", "signed-in-no-claude", "signed-out"])
     def test_a_running_session_is_not_signed_in_over(
         self, manager, seeded_switcher, monkeypatch, token_endpoint, login,
+        claude,
     ):
         """A /login inside the session moved it to another account. Seeding the
         profile again would replace that login under the running claude. A
@@ -728,6 +731,8 @@ class TestBootstrap:
         make_live(session_dir)
 
         def auth_status(cmd, env=None, **kwargs):
+            if claude == "does-not-start":
+                raise FileNotFoundError("claude")
             config = Path(env["CLAUDE_CONFIG_DIR"])
             found = read_session_identity(config)
             payload = {"loggedIn": False}
@@ -743,8 +748,16 @@ class TestBootstrap:
         monkeypatch.setattr(session_mod.subprocess, "run", auth_status)
 
         if login:
-            with pytest.raises(SessionError, match="running in this profile"):
+            with pytest.raises(SessionError) as raised:
                 manager.setup_session("2", share=False)
+            said = str(raised.value)
+            assert "running in this profile" in said
+            # Nothing was checked when claude did not start.
+            assert "did not check out" not in said
+            # What running again does after a /login to another account, and
+            # how to store that account first.
+            assert f"signs the profile in as Account-{ACCOUNT_NUM} over" in said
+            assert "cswap login" in said
             assert profile.read_text() == other
         else:
             manager.setup_session("2", share=False)

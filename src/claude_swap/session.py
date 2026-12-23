@@ -1415,9 +1415,12 @@ class SessionManager:
             ):
                 raise SessionError(
                     f"Account-{account_num}: a Claude Code session is running "
-                    "in this profile, and the profile did not check out as "
-                    "this account's, so it is not signed in again under that "
-                    "session. Exit the session, then run this again."
+                    "in this profile, and the profile could not be confirmed "
+                    "as this account's, so it is not signed in again under "
+                    "that session. Exit the session, then run this again. That "
+                    f"signs the profile in as Account-{account_num} over a "
+                    "login it holds for another account (a /login in the "
+                    "session): store that account first with cswap login."
                 )
             self._bootstrap(session_dir, account_num, email, org_uuid)
             self._sync_sharing(session_dir, share, share_history)
