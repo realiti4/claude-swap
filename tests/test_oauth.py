@@ -2863,7 +2863,7 @@ class TestInvalidGrantPropagation:
     def test_401_retry_skips_post_when_grant_genuinely_expired(self):
         """Valid-looking access token, server 401, but the refresh grant is
         already past expiry: the 401-retry refresh must not POST either."""
-        creds = self._valid_credentials(refresh_token_expires_at=1)
+        creds = self._valid_credentials(refresh_token_expires_at=1_600_000_000_000)
         err = urllib.error.HTTPError(
             "https://api.anthropic.com/api/oauth/usage", 401, "Unauthorized",
             hdrs=None, fp=None,
@@ -3531,9 +3531,26 @@ class TestLoginExpiresAtIso:
         json.dumps({"claudeAiOauth": {"refreshTokenExpiresAt": "soon"}}),
         json.dumps({"claudeAiOauth": {"refreshTokenExpiresAt": True}}),
         json.dumps({"claudeAiOauth": {"refreshTokenExpiresAt": 0}}),
+        # Epoch seconds, not milliseconds.
+        json.dumps({"claudeAiOauth": {"refreshTokenExpiresAt": 1_791_421_596}}),
         json.dumps({"claudeAiOauth": {"refreshTokenExpiresAt": float("nan")}}),
         json.dumps({"claudeAiOauth": {"refreshTokenExpiresAt": float("inf")}}),
         json.dumps({"other": {}}),
     ])
     def test_anything_but_a_positive_epoch_is_unknown(self, creds):
         assert oauth.login_expires_at_iso(creds) is None
+
+
+class TestRefreshTokenSpent:
+    """A login is past its end only on a readable millisecond stamp."""
+
+    @pytest.mark.parametrize("stamp", [0, -1, True, 1_600_000_000])
+    def test_an_unusable_stamp_is_not_spent(self, stamp):
+        creds = json.dumps({"claudeAiOauth": {"refreshTokenExpiresAt": stamp}})
+        assert oauth.refresh_token_spent(creds) is False
+
+    def test_a_past_millisecond_stamp_is_spent(self):
+        creds = json.dumps(
+            {"claudeAiOauth": {"refreshTokenExpiresAt": 1_600_000_000_000}}
+        )
+        assert oauth.refresh_token_spent(creds) is True

@@ -212,17 +212,21 @@ def login_account_ids(credentials: str) -> tuple[str, str] | None:
     return account.strip(), org.strip() if isinstance(org, str) else ""
 
 
+# Outside these a number is not epoch milliseconds: the floor is 1973 (epoch
+# seconds fall below it), the ceiling keeps the date printable.
+_EPOCH_MS_FLOOR = 1e11
+_EPOCH_MS_CEILING = 1e14
+
+
 def _refresh_token_expires_at_ms(credentials: str) -> float | None:
     """Raw ``refreshTokenExpiresAt`` (epoch milliseconds), or ``None`` when
-    absent/unreadable. Shared parse behind :func:`login_expires_at_iso` and
-    :func:`login_expires_at_epoch` so there is one reader of the field."""
+    absent or unusable. The one reader of the field."""
     data = extract_oauth_data(credentials)
     value = data.get("refreshTokenExpiresAt") if data else None
     if (
         isinstance(value, bool)
         or not isinstance(value, (int, float))
-        or not math.isfinite(value)
-        or value <= 0
+        or not _EPOCH_MS_FLOOR <= value < _EPOCH_MS_CEILING
     ):
         return None
     return float(value)
@@ -327,19 +331,12 @@ def is_oauth_token_expired(expires_at: object, *, buffer_ms: int = OAUTH_EXPIRY_
 def refresh_token_spent(credentials: str, *, buffer_ms: int = OAUTH_EXPIRY_BUFFER_MS) -> bool:
     """Has this credential's own refresh token expired?
 
-    Unknown is not expired — no field, a non-numeric one, JSON carrying no
-    ``claudeAiOauth``, and non-JSON all answer False. The one predicate for
-    "these bytes can mint nothing", so no caller can disagree about a
-    credential.
-
-    It RAISES on JSON that is not an object (``AttributeError``) and on
-    ``None`` (``TypeError``), both out of ``extract_oauth_data``, so a caller
-    that cannot afford a raise must sit behind one that already parsed these
-    bytes.
+    Unknown is not expired: non-JSON, JSON with no ``claudeAiOauth`` object,
+    and a missing or unusable stamp all answer False. ``None`` raises
+    ``TypeError``.
     """
     return is_oauth_token_expired(
-        (extract_oauth_data(credentials) or {}).get("refreshTokenExpiresAt"),
-        buffer_ms=buffer_ms,
+        _refresh_token_expires_at_ms(credentials), buffer_ms=buffer_ms
     )
 
 
