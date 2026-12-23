@@ -624,6 +624,128 @@ class TestBootstrap:
             ACCOUNT_NUM, ACCOUNT_EMAIL
         ) == CREDS
 
+    @staticmethod
+    def _lock_the_profile_item(
+        monkeypatch, session_dir: Path, readable_reads: int = 0
+    ):
+        """The profile's Keychain item answers ``readable_reads`` reads, then
+        none. With no readable read it is locked and refuses a delete too.
+        Returns the unlocked read."""
+        monkeypatch.setattr(session_mod, "_STRICT_KEYCHAIN_RETRY_DELAY", 0)
+        item = keychain_service_name(session_dir)
+        read, delete = macos_keychain.get_password, macos_keychain.delete_password
+        reads = []
+
+        def get_password(service: str, account: str) -> str | None:
+            if service == item:
+                reads.append(service)
+                if len(reads) > readable_reads:
+                    raise macos_keychain.KeychainError("keychain is locked")
+            return read(service, account)
+
+        def delete_password(service: str, account: str) -> None:
+            if service == item and not readable_reads:
+                raise macos_keychain.KeychainError("keychain is locked")
+            delete(service, account)
+
+        monkeypatch.setattr(macos_keychain, "get_password", get_password)
+        monkeypatch.setattr(macos_keychain, "delete_password", delete_password)
+        return read
+
+    @pytest.mark.parametrize("readable_reads, refusal", [
+        (0, "do not re-add"), (1, "Run this again"),
+    ], ids=["never-readable", "first-look-only"])
+    def test_an_unreadable_profile_item_is_not_seeded_over(
+        self, manager, seeded_switcher, monkeypatch, readable_reads, refusal
+    ):
+        """The item holds the only copy of a newer login; the backup reads."""
+        session_dir = self._signed_in_profile(
+            seeded_switcher, monkeypatch, ROTATED_CREDS, probe_failures=2
+        )
+        read = self._lock_the_profile_item(
+            monkeypatch, session_dir, readable_reads
+        )
+
+        with pytest.raises(SessionError, match=refusal):
+            manager.setup_session("2", share=False)
+
+        assert read(
+            keychain_service_name(session_dir),
+            session_mod._keychain_account_name(),
+        ) == ROTATED_CREDS
+        assert (session_dir / ".credentials.json").read_text() == CREDS
+        assert seeded_switcher.read_account_credentials(
+            ACCOUNT_NUM, ACCOUNT_EMAIL
+        ) == CREDS
+
+    def test_no_profile_directory_is_seeded_with_its_keychain_item_unreadable(
+        self, manager, seeded_switcher, auth_status_tracks_seed,
+        refresh_rotates, monkeypatch,
+    ):
+        session_dir = session_dir_for(
+            seeded_switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
+        )
+        self._lock_the_profile_item(monkeypatch, session_dir)
+
+        manager.setup_session("2", share=False)
+
+        assert (session_dir / ".credentials.json").read_text() == ROTATED_CREDS
+
+    @pytest.mark.parametrize("gate", ["rotates", "defers", "marked-meanwhile"])
+    def test_a_stale_profile_is_seeded_with_its_keychain_item_unreadable(
+        self, manager, seeded_switcher, auth_status_tracks_seed, monkeypatch,
+        request, gate,
+    ):
+        """It is due to be replaced, and each way of dropping its login clears
+        the marker before the seed."""
+        session_dir = session_dir_for(
+            seeded_switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
+        )
+        session_dir.mkdir(parents=True)
+        (session_dir / ".claude.json").write_text(CONFIG)
+        if gate == "rotates":
+            request.getfixturevalue("refresh_rotates")
+        else:
+            def defers(*_args):
+                if gate == "marked-meanwhile":
+                    _mark_stale(session_dir)
+                return oauth.RefreshOutcome(None, "consume-busy")
+
+            monkeypatch.setattr(
+                ClaudeAccountSwitcher, "consume_backup_grant", defers
+            )
+        if gate != "marked-meanwhile":
+            _mark_stale(session_dir)
+        self._lock_the_profile_item(monkeypatch, session_dir)
+
+        manager.setup_session("2", share=False)
+
+        assert (session_dir / ".credentials.json").read_text() == (
+            ROTATED_CREDS if gate == "rotates" else CREDS
+        )
+        assert not session_mod.is_session_stale(session_dir)
+
+    def test_a_token_slot_holding_a_newer_login_is_told_to_add_a_token(
+        self, manager, seeded_switcher, monkeypatch
+    ):
+        """`cswap login` refuses a slot under the token placeholder address."""
+        seeded_switcher.add_account_from_token("sk-ant-oat01-first", slot=3)
+        session_dir = session_dir_for(
+            seeded_switcher.backup_dir, "3", "setup-token-3@token.local"
+        )
+        session_dir.mkdir(parents=True)
+        (session_dir / ".credentials.json").write_text(ROTATED_CREDS)
+        monkeypatch.setattr(
+            SessionManager, "_session_validity", lambda *a: "invalid"
+        )
+
+        with pytest.raises(SessionError, match=(
+            r"cswap add-token --slot 3 --email setup-token-3@token\.local"
+        )):
+            manager.setup_session("3", share=False)
+
+        assert (session_dir / ".credentials.json").read_text() == ROTATED_CREDS
+
     def test_an_older_profile_login_is_seeded_over(
         self, manager, seeded_switcher, monkeypatch
     ):
@@ -723,12 +845,29 @@ class TestBootstrap:
             seeded_switcher, ROTATED_CREDS
         )
         self._reuse_needs_an_identity(monkeypatch)
-        remedy = (
-            "cswap add-token --slot 2" if way_in == "no-refresh-token"
-            else "cswap login 2"
+
+        # `cswap login` accepts this account whatever its stored login lacks.
+        with pytest.raises(SessionError, match="cswap login 2"):
+            manager.setup_session("2", share=False)
+
+        assert (session_dir / ".credentials.json").read_text() == ROTATED_CREDS
+
+    def test_an_unreadable_backup_is_not_answered_with_a_new_sign_in(
+        self, manager, seeded_switcher, monkeypatch
+    ):
+        """Neither whether the profile's login differs nor the need for a
+        sign-in is known while the Keychain is locked."""
+        session_dir = self._profile_with_unreadable_identity(
+            seeded_switcher, ROTATED_CREDS
+        )
+        self._reuse_needs_an_identity(monkeypatch)
+        monkeypatch.setattr(session_mod, "_STRICT_KEYCHAIN_RETRY_DELAY", 0)
+        monkeypatch.setattr(
+            macos_keychain, "get_password",
+            MagicMock(side_effect=macos_keychain.KeychainError("locked")),
         )
 
-        with pytest.raises(SessionError, match=remedy):
+        with pytest.raises(SessionError, match="do not re-add"):
             manager.setup_session("2", share=False)
 
         assert (session_dir / ".credentials.json").read_text() == ROTATED_CREDS
@@ -772,15 +911,20 @@ class TestBootstrap:
             ACCOUNT_EMAIL, ORG_UUID,
         )
 
+    @pytest.mark.parametrize(
+        "corrupt", [b"not json", b'{"theme": "\xe2\x82', b"[1]"],
+        ids=["not-json", "cut-mid-character", "not-an-object"],
+    )
     def test_cswap_login_gets_past_an_unreadable_profile_identity(
         self, manager, seeded_switcher, auth_status_tracks_seed,
-        token_endpoint, monkeypatch,
+        token_endpoint, monkeypatch, corrupt,
     ):
         """The remedy the refusal names, with the file left as corrupt as it
         was."""
         session_dir = self._profile_with_unreadable_identity(
             seeded_switcher, ROTATED_CREDS
         )
+        (session_dir / ".claude.json").write_bytes(corrupt)
         self._reuse_needs_an_identity(monkeypatch)
         with pytest.raises(SessionError, match=r"cswap login 2"):
             manager.setup_session("2", share=False)
@@ -800,7 +944,7 @@ class TestBootstrap:
             ),
         )
         seeded_switcher.login_account("2")
-        assert (session_dir / ".claude.json").read_text() == "not json"
+        assert (session_dir / ".claude.json").read_bytes() == corrupt
 
         manager.setup_session("2", share=False)
 

@@ -1269,9 +1269,9 @@ class SessionManager:
         pre_creds = self.switcher.read_account_credentials(account_num, email)
 
         # Seeding replaces the profile's login. With its identity file
-        # unreadable nothing says which of the two is newer, so a profile
-        # holding another login than the stored one is left as it is. A
-        # profile marked stale is already due to be seeded again. Checked
+        # unreadable nothing says whose login that is, so a profile holding
+        # another login than the stored one is left as it is. A profile
+        # marked stale is already due to be seeded again. Checked
         # ahead of the refresh, which can answer without looking here.
         if (
             not is_session_stale(session_dir)
@@ -1281,19 +1281,15 @@ class SessionManager:
                 session_dir, pre_creds or ""
             )
         ):
-            # Storing a new login retires the profile. `login` cannot do
-            # that for a slot added from a token.
-            remedy = f"'cswap login {account_num}'"
-            if pre_creds and not self._has_refresh_token(pre_creds):
-                remedy = (
-                    f"'cswap add-token --slot {account_num} --email {email}' "
-                    "with a new token"
-                )
+            if self.switcher._read_account_credentials_ex(account_num, email)[1]:
+                raise self._unreadable_backup_error(account_num)
+            # Storing a new login retires the profile.
             raise SessionError(
                 f"Account-{account_num}: the session profile's "
                 f"{session_dir / '.claude.json'} cannot be read, and its login "
                 "is not the stored one, so it may be newer and is not written "
-                f"over. Run this again; if it stops here again, run {remedy}."
+                "over. Run this again; if it stops here again, run "
+                f"{self._sign_in_remedy(account_num, email)}."
             )
 
         if pre_creds and self._has_refresh_token(pre_creds):
@@ -1394,6 +1390,7 @@ class SessionManager:
             if is_session_stale(session_dir) and profile_is_quiescent(session_dir):
                 self.switcher._invalidate_session_credentials(account_num, email)
                 clear_session_stale(session_dir)
+                stale = True
             if self._is_session_valid(session_dir, email, org_uuid):
                 # Valid, but possibly not on the generation WE just paid for.
                 # The consume above runs outside this lock (it POSTs), so a
@@ -1418,11 +1415,13 @@ class SessionManager:
                 if not self._profile_matches_backup(
                     session_dir, account_num, email
                 ) and profile_is_quiescent(session_dir):
-                    self._bootstrap(session_dir, account_num, email, org_uuid)
+                    self._bootstrap(
+                        session_dir, account_num, email, org_uuid, stale
+                    )
                 self._sync_sharing(session_dir, share, share_history)
                 return session_dir, account_num, email
 
-            self._bootstrap(session_dir, account_num, email, org_uuid)
+            self._bootstrap(session_dir, account_num, email, org_uuid, stale)
             self._sync_sharing(session_dir, share, share_history)
 
             verdict = self._session_validity(session_dir, email, org_uuid)
@@ -1484,12 +1483,33 @@ class SessionManager:
         ) == _oauth.credential_fingerprint(backup)
 
     def _bootstrap(
-        self, session_dir: Path, account_num: str, email: str, org_uuid: str
+        self, session_dir: Path, account_num: str, email: str, org_uuid: str,
+        stale: bool,
     ) -> None:
-        """Seed the session profile from backup storage. Caller holds the lock."""
+        """Seed the session profile from backup storage. Caller holds the lock.
+
+        ``stale``: the profile was marked stale, so its login is due to be
+        replaced whether or not it can be read.
+        """
         # The seed replaces the profile's login, so a newer one is saved to the
-        # slot first and seeded from there.
-        if self.switcher._session_profile_ahead(account_num, email, org_uuid):
+        # slot first and seeded from there. The read is strict: the lenient one
+        # answers the older seed file for a Keychain item it cannot read.
+        profile = None
+        if not (stale or is_session_stale(session_dir)):
+            try:
+                profile = read_config_dir_credentials(
+                    str(session_dir), strict_keychain=True
+                )
+            except CredentialReadError as e:
+                raise SessionError(
+                    f"Account-{account_num}: the session profile's Keychain "
+                    "item cannot be read right now (locked or no GUI "
+                    "session), and it may hold a newer login than the stored "
+                    "one. Retry from a GUI terminal; do not re-add."
+                ) from e
+        if self.switcher._session_profile_ahead(
+            account_num, email, org_uuid, profile
+        ):
             held = (
                 f"Account-{account_num}: the session profile holds a newer "
                 "login than the stored one"
@@ -1510,7 +1530,12 @@ class SessionManager:
                     f"{session_dir / '.claude.json'} names no account, so the "
                     "profile is left as it is. Close that instance and run this "
                     "again; if it stops here again, run "
-                    f"'cswap login {account_num}'."
+                    f"{self._sign_in_remedy(account_num, email)}."
+                )
+            if not adopted:
+                raise SessionError(
+                    f"{held}, and it could not be read again to save it to the "
+                    "slot. The profile is left as it is. Run this again."
                 )
 
         # Checked here, on the login about to be copied, and before anything
@@ -1529,13 +1554,7 @@ class SessionManager:
         )
         if not creds:
             if unreadable:
-                # Third copy of the switch path's message; same reason not to
-                # send the user to a re-add over a locked Keychain.
-                raise SessionError(
-                    f"Account-{account_num}'s backup is in the macOS Keychain "
-                    f"but it is unreadable right now (locked or no GUI "
-                    f"session). Retry from a GUI terminal; do not re-add."
-                )
+                raise self._unreadable_backup_error(account_num)
             raise SessionError(
                 f"Account-{account_num} has no stored credentials. "
                 f"Re-add with: cswap --add-account --slot {account_num}"
@@ -1577,9 +1596,11 @@ class SessionManager:
         existing: dict = {}
         if config_path.exists():
             try:
-                existing = json.loads(config_path.read_text(encoding="utf-8")) or {}
-            except (json.JSONDecodeError, OSError):
+                existing = json.loads(config_path.read_text(encoding="utf-8"))
+            except (ValueError, OSError):  # ValueError: also undecodable bytes
                 existing = {}
+        if not isinstance(existing, dict):
+            existing = {}
         existing["oauthAccount"] = oauth_account
         existing["hasCompletedOnboarding"] = True
         existing.setdefault("theme", config_data.get("theme") or "dark")
@@ -1587,6 +1608,29 @@ class SessionManager:
 
         self._logger.info(
             f"Bootstrapped session profile for account {account_num} at {session_dir}"
+        )
+
+    @staticmethod
+    def _sign_in_remedy(account_num: str, email: str) -> str:
+        """The command that stores a new login for the slot. `cswap login`
+        refuses a slot under the token placeholder address."""
+        from claude_swap.switcher import TOKEN_PLACEHOLDER_DOMAIN
+
+        if email.endswith(TOKEN_PLACEHOLDER_DOMAIN):
+            return (
+                f"'cswap add-token --slot {account_num} --email {email}' "
+                "with a new token"
+            )
+        return f"'cswap login {account_num}'"
+
+    @staticmethod
+    def _unreadable_backup_error(account_num: str) -> SessionError:
+        # The switch path's message; same reason not to send the user to a
+        # re-add over a locked Keychain.
+        return SessionError(
+            f"Account-{account_num}'s backup is in the macOS Keychain "
+            f"but it is unreadable right now (locked or no GUI "
+            f"session). Retry from a GUI terminal; do not re-add."
         )
 
     @staticmethod

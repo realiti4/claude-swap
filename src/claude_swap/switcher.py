@@ -3650,8 +3650,8 @@ class ClaudeAccountSwitcher:
         None when it could not be read for certain: a read error, an
         unreadable Keychain, a Keychain failure that a fallback file covered,
         whose bytes may be an older generation than the one Claude Code holds,
-        or text that is neither an API key nor a JSON object (a file caught
-        half written). Never raises.
+        or text that opens a JSON object and does not parse as one (a file
+        caught half written). Never raises.
         """
         try:
             live = self._read_active_credentials()
@@ -3663,7 +3663,7 @@ class ClaudeAccountSwitcher:
         value = live.value
         if (
             value
-            and not looks_like_api_key(value)
+            and value.lstrip().startswith("{")
             and _credential_object(value) is None
         ):
             return None
@@ -4091,7 +4091,8 @@ class ClaudeAccountSwitcher:
         return isinstance(at, str) and bool(at) and isinstance(rt, str) and bool(rt)
 
     def _session_profile_ahead(
-        self, account_num: str, email: str, org_uuid: str
+        self, account_num: str, email: str, org_uuid: str,
+        profile: str | None = None,
     ) -> str | None:
         """The session profile's credential when it is a newer generation of
         this slot's family than the stored backup, else None.
@@ -4114,6 +4115,8 @@ class ClaudeAccountSwitcher:
         like ``session_identity_drifted`` it reads as "not drift" here, so
         the switch guard stays on its safe side; the adopting write, which
         needs positive evidence, checks the identity itself.
+
+        ``profile`` is the profile's credential when the caller has read it.
         """
         from claude_swap.session import (
             is_session_stale,
@@ -4124,7 +4127,7 @@ class ClaudeAccountSwitcher:
         session_dir = self._session_dir(account_num, email)
         if is_session_stale(session_dir):
             return None
-        profile = read_session_credentials(session_dir)
+        profile = profile or read_session_credentials(session_dir)
         if not profile or not self._has_oauth_token_pair(profile):
             return None
         if session_identity_drifted(session_dir, email, org_uuid):

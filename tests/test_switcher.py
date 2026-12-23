@@ -12954,10 +12954,15 @@ class TestConsumeGate:
         assert result.error == "live-store-unreadable"
         assert s._read_account_credentials("1", "test@example.com") == self._OLD
 
-    def test_gate_refreshes_when_the_live_login_is_an_api_key(
-        self, temp_home: Path, sample_sequence_data: dict
+    @pytest.mark.parametrize(
+        "live",
+        ["sk-ant-api03-key", "gateway-key", "sk-ant-oat01-bare", "null", "[]"],
+        ids=["api-key", "other-prefix", "bare-token", "null", "list"],
+    )
+    def test_gate_refreshes_when_the_live_login_is_complete_and_no_object(
+        self, temp_home: Path, sample_sequence_data: dict, live
     ):
-        """An API key is not JSON and holds nobody's grant."""
+        """A key of any prefix, or other complete text, holds nobody's grant."""
         from claude_swap.credentials import ActiveCredentials
 
         s = self._switcher(sample_sequence_data)
@@ -12965,7 +12970,7 @@ class TestConsumeGate:
 
         with patch.object(
             s, "_read_active_credentials",
-            return_value=ActiveCredentials("sk-ant-api03-key", False),
+            return_value=ActiveCredentials(live, False),
         ), patch(
             "claude_swap.oauth.try_refresh_oauth_credentials",
             return_value=oauth.RefreshOutcome(self._NEW, None),
