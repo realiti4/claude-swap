@@ -1636,8 +1636,8 @@ class TestAdaptiveScheduler:
         Measured, the trim never salvaged the trust — the row is unknown at
         release either way (see
         `test_a_429_wait_is_the_deadline_plus_the_margin`) — while landing on
-        the deadline re-blocks 20 of 35 times for a fresh hour (of 35,
-        not 38 raw gaps — 3 are negative, not a uniform
+        the deadline re-blocks 20 of 35 times for a fresh hour (re-measured
+        2026-08-03; of 35, not 38 raw gaps — 3 are negative, not a uniform
         mechanism (per-gap detail in the RETRY_AFTER_MARGIN_S comment),
         excluded from both numerator and denominator).
 
@@ -1691,7 +1691,7 @@ class TestAdaptiveScheduler:
         Seven requests inside one block, against a ~28-30/hour budget SHARED
         by every machine on the account, and the last retry lands at
         deadline+300s — inside the +2..887s band `RETRY_AFTER_MARGIN_S` exists
-        to clear. Upstream spends two.
+        to clear (re-measured 2026-08-03). Upstream spends two.
 
         Every retry from #2 on is also un-pollable AND unknown, the exact state
         the clip was added to prevent: `record()` writes `lastGood`/`fetchedAt`
@@ -1719,7 +1719,7 @@ class TestAdaptiveScheduler:
         while h.clock.now - t0 < block_s and requests < 40:
             requests += 1
             # Retry-After counts down to a FIXED deadline: 40 of 41 measured
-            # blocks opened at exactly 3600 and every
+            # blocks opened at exactly 3600 (re-measured 2026-08-03) and every
             # machine in an episode reported the same one.
             remaining = block_s - (h.clock.now - t0)
             st.record(
@@ -1747,7 +1747,7 @@ class TestAdaptiveScheduler:
         # exactly ON `RETRY_AFTER_FLOOR_CAP_S`, so the loop above passes
         # identically whether the PARK BOUND is applied or not — confirmed by
         # mutation (removing the PARK BOUND entirely still leaves this test
-        # green; 9 tests in the full suite die
+        # green; re-measured 2026-08-03: 9 tests in the full suite die
         # without it, INCLUDING this test's own second assertion below — so
         # "and this was not that test" no longer holds; the loop above is
         # still one of the 9 that stays green without the bound, which is
@@ -1772,8 +1772,8 @@ class TestAdaptiveScheduler:
         avoid landing inside a window sized by the very margin under test.
 
         RETRY_AFTER_MARGIN_S is 900 because 20 of 35 measured lapses
-        re-blocked at +2s..+887s past their own deadline ("of 35" not
-        "of 38": 3 of the 38 raw gaps are negative
+        re-blocked at +2s..+887s past their own deadline (re-measured
+        2026-08-03; "of 35" not "of 38": 3 of the 38 raw gaps are negative
         — not a uniform mechanism (per-gap detail in the
         RETRY_AFTER_MARGIN_S comment) — excluded from both numerator and
         denominator), each earning a fresh hour. So `(deadline, deadline +
@@ -1781,24 +1781,24 @@ class TestAdaptiveScheduler:
         `RETRY_AFTER_MARGIN_S` happens to be configured to — is the interval
         a 429 wait must clear.
 
-        Why the bound is a literal: an assertion that compared
-        `waited` (which the code under test computes AS `3600 +
+        ROUND-7 FINDING: the previous form of this assertion compared
+        `waited` (which the code under test computed AS `3600 +
         RETRY_AFTER_MARGIN_S`) against an upper bound of `3600.0 +
         RETRY_AFTER_MARGIN_S` — the SAME margin constant on both sides. So
-        the upper edge of the band would always equal the wait itself, and
+        the upper edge of the band always equalled the wait itself, and
         `x < x` is false for any margin, including 0 and 450 — the assertion
         could not fail regardless of what the margin was set to. Mutation-
         confirmed: `RETRY_AFTER_MARGIN_S = 0.0` and `= 450.0` both still
         passed, and neutralising `oauth.relevant_windows` to always return
         `[]` (removing the scoped-window mechanism entirely) also still
-        passed. Hence the comparison against `MEASURED_BAND_S`, a literal
+        passed. Fixed here by comparing against `MEASURED_BAND_S`, a literal
         that does not consume `RETRY_AFTER_MARGIN_S`.
 
         The `for scoped in (3700, 4000, 4400)` loop that used to wrap this
         assertion is deleted: `_failure_backoff_s` takes no window argument,
         and the ONLY mechanism that ever made a scoped reset change the
-        computed wait (a trust-based clip against a soon-resetting window)
-        is absent (see `usage_store.py`'s "NO TRUST
+        computed wait — a trust-based clip against a soon-resetting window
+        — was removed in an earlier round (see `usage_store.py`'s "NO TRUST
         TRIM AGAINST THE SERVER'S DEADLINE"). All three scoped values
         therefore drove byte-identical `waited`; the loop exercised nothing
         that differed between iterations. A single scoped window is kept

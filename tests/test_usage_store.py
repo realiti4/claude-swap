@@ -502,14 +502,9 @@ class TestBackoff:
     def test_each_arm_is_bounded_by_the_ceiling_its_own_trust_uses(self):
         """A non-429 park must never outlast TRUST_MAX_AGE_S, its own ceiling.
 
-        Pins the PARK duration alone, against the constants `_failure_backoff_s`
-        itself is built from — not `entries()`'s decision trust, which a failed
-        row now caps at `poll_policy.POST_429_MIN_INTERVAL_S` (360s)
-        regardless of arm, well inside this park cap. The 429 arm's own park
-        cap (`RETRY_AFTER_FLOOR_CAP_S`, 4500s) is pinned by
-        `test_the_floor_cap_is_the_measured_block_plus_the_margin` — there is
-        no wider 429-only trust ceiling to check it against: every
-        arm shares the one.
+        Pins the park duration against the constants `_failure_backoff_s` is
+        built from, not against decision trust, which caps a failed row at
+        `poll_policy.POST_429_MIN_INTERVAL_S` on both arms.
         """
         for ask in (3601.0, 4500.0, 7200.0, 86_400.0, float("inf")):
             wait = usage_store._failure_backoff_s(1, ask, rate_limited=False)
@@ -551,13 +546,8 @@ class TestBackoff:
         assert usage_store._failure_backoff_s(1, 300.0) == pytest.approx(300.0)
 
     def test_the_floor_cap_is_the_measured_block_plus_the_margin(self):
-        # RETRY_AFTER_FLOOR_CAP_S's own comment justifies it as "the measured
-        # block (3600s) plus the margin" ("37 of 39 observed blocks opened at
-        # exactly 3600, and 3600 + 900 = this"). Pinned outright: neither
-        # test_hour_scale_retry_after_honored (hardcodes 4500.0, not tied to
-        # the constant) nor test_retry_after_floor_is_capped (pins only that
-        # a huge ask saturates AT the cap, whatever its value) would catch
-        # the constant drifting off that arithmetic.
+        # The cap is the usual block (3600 s) plus the margin; pinned outright,
+        # since no other test ties the constant to that sum.
         assert usage_store.RETRY_AFTER_FLOOR_CAP_S == pytest.approx(
             3600.0 + usage_store.RETRY_AFTER_MARGIN_S
         )
