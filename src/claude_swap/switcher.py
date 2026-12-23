@@ -4944,6 +4944,16 @@ class ClaudeAccountSwitcher:
 
         self._reject_identity_drift_since_verify(identity)
 
+        # A move of the same login keeps its date: only a new one lifts a
+        # quarantine recorded while the login could not be read. Asked before
+        # the old slot is emptied.
+        if migrate_from:
+            added = data["accounts"][migrate_from].get("added")
+            if added and not self._is_new_login(
+                migrate_from, current_email, current_creds
+            ):
+                carried["added"] = added
+
         # Now safe to perform destructive cleanup (new account data is in memory)
         if displace_slot:
             d_num, d_email, d_org = displace_slot
@@ -5182,6 +5192,10 @@ class ClaudeAccountSwitcher:
                 carried = self._carried_settings(prior)
             if migrate_from:
                 carried.update(self._carried_settings(data["accounts"][migrate_from]))
+                # The same login keeps its date, as in ``add_account``.
+                added = data["accounts"][migrate_from].get("added")
+                if added and not self._is_new_login(migrate_from, email, credentials):
+                    carried["added"] = added
 
         if displace_slot:
             d_num, d_email, d_org = displace_slot

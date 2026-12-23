@@ -2879,14 +2879,16 @@ def _store_by_add(h: EngineHarness, tag: str) -> None:
     h.switcher.add_account()
 
 
-def _store_by_add_slot(h: EngineHarness, tag: str) -> None:
+def _store_by_add_slot(h: EngineHarness, tag: str, *, slot: int = 2) -> None:
     _live_as_b(h, _oauth_creds(tag))
-    h.switcher.add_account(slot=2, assume_yes=True)
+    h.switcher.add_account(slot=slot, assume_yes=True)
 
 
-def _store_by_token(h: EngineHarness, tag: str) -> None:
+def _store_by_token(
+    h: EngineHarness, tag: str, *, slot: int | None = None
+) -> None:
     h.switcher.add_account_from_token(
-        f"sk-ant-oat01-{tag}", email="b@example.com"
+        f"sk-ant-oat01-{tag}", email="b@example.com", slot=slot
     )
 
 
@@ -2972,6 +2974,24 @@ class TestQuarantineRecordedBlind:
             store(harness, "same")
 
         assert added() == before
+
+    @pytest.mark.parametrize(
+        "store", [_store_by_add_slot, _store_by_token], ids=["add", "add-token"]
+    )
+    @pytest.mark.parametrize("tag", ["same", "new"])
+    def test_a_move_to_another_slot_stamps_only_a_new_login(
+        self, harness, store, tag
+    ):
+        store(harness, "same", slot=2)
+        data = harness.switcher._get_sequence_data()
+        data["accounts"]["2"]["added"] = "2024-01-01T00:00:00Z"
+        harness.switcher._write_json(harness.switcher.sequence_file, data)
+        _bar_blind(harness)
+
+        store(harness, tag, slot=5)
+
+        assert "5" in _release_pass(harness), "premise: the bar follows the account"
+        assert ("5" not in _release_pass(harness)) is (tag == "new")
 
     def test_a_read_between_the_credential_and_the_stamp_does_not_keep_it(
         self, harness
