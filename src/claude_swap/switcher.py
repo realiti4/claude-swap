@@ -10687,6 +10687,8 @@ class ClaudeAccountSwitcher:
                 creds, unreadable = self._store._read_unclaimed_credential(entry_id)
                 if unreadable or not creds:
                     continue
+                # Ids the row's lookup disproves are never stored.
+                creds = self._bare_when_contradicted(creds, resolved)
                 # A spent refresh token mints nothing: adopting it writes a
                 # dead grant into the dead slot and lifts the quarantine that
                 # is accurate about it.
@@ -10726,9 +10728,8 @@ class ClaudeAccountSwitcher:
                 # Ids inside the login outrank a stamp that fits, and a uuid
                 # match that names no organization. Ids the strip removed from
                 # it before, or that the row's lookup disproves, are not its own.
-                ids = oauth.login_account_ids(self._bare_when_contradicted(
-                    self._store._without_stripped_ids(creds), resolved
-                ))
+                ids = oauth.login_account_ids(
+                    self._store._without_stripped_ids(creds))
                 if ids and self._login_ids_fit_slot(record, *ids) is False:
                     continue
                 if via_lineage and not self._unresolved_row_is_slots_own_rotation(

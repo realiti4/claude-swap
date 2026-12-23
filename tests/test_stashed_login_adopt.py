@@ -1607,27 +1607,45 @@ class TestWhatAnAdoptRefuses:
         assert entry_id in switcher._store._list_unclaimed_credentials()
 
     @pytest.mark.parametrize(
-        "looked_up_org, adopted", [("", False), ("org-x", True)],
-        ids=["lookup-without-organization", "lookup-against-the-ids"],
+        "looked_up_org, ids_org, adopted, ids_stored",
+        [("", "org-y", False, False), ("org-x", "org-y", True, False),
+         ("org-x", "org-x", True, True)],
+        ids=["lookup-without-organization", "lookup-against-the-ids",
+             "lookup-with-the-ids"],
     )
     def test_the_logins_own_ids_bound_a_match_on_the_uuid(
-        self, switcher, looked_up_org, adopted,
+        self, switcher, looked_up_org, ids_org, adopted, ids_stored,
     ):
-        """The login's ids name the other organization. A lookup that names
-        none leaves them standing; one that names the slot's disproves them."""
+        """A lookup that names no organization leaves the login's ids standing.
+        One that disproves them adopts the login without them."""
         data = switcher._get_sequence_data()
         data["accounts"]["2"]["organizationUuid"] = "org-x"
         switcher._write_json(switcher.sequence_file, data)
-        _strike(switcher, creds=_dated("rt-g1", self._STAMP), org="org-x")
-        blob = json.loads(_dated("rt-g2", self._STAMP))
+        held = _dated("rt-g1", self._STAMP)
+        _strike(switcher, creds=held, org="org-x")
+        bare = _dated("rt-g2", self._STAMP)
+        blob = json.loads(bare)
         blob["claudeAiOauth"].update(
-            accountUuid="uuid-owner", organizationUuid="org-y")
-        entry_id = self._row(switcher, json.dumps(blob), org=looked_up_org)
+            accountUuid="uuid-owner", organizationUuid=ids_org)
+        stamped = json.dumps(blob)
+        entry_id = self._row(switcher, stamped, org=looked_up_org)
 
         assert switcher._adopt_stashed_login_for_slot(
             "2", "owner@example.com") is adopted
         assert (entry_id in switcher._store._list_unclaimed_credentials()) \
             is not adopted
+        assert switcher._read_account_credentials("2", "owner@example.com") == (
+            (stamped if ids_stored else bare) if adopted else held)
+
+    def test_the_logins_own_ids_bound_a_match_on_the_address(self, switcher):
+        """A lookup that gave an address and no uuid cannot disprove them."""
+        blob = json.loads(_dated("rt-g2", self._STAMP))
+        blob["claudeAiOauth"]["accountUuid"] = "uuid-other"
+        entry_id = self._row(switcher, json.dumps(blob), uuid="")
+
+        assert switcher._adopt_stashed_login_for_slot(
+            "2", "owner@example.com") is False
+        assert entry_id in switcher._store._list_unclaimed_credentials()
 
     @pytest.mark.parametrize("moved", ["roster", "backup", "lock"])
     def test_what_changes_during_the_wait_for_claude_codes_lock_stops_the_adopt(
