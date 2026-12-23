@@ -5084,7 +5084,7 @@ class ClaudeAccountSwitcher:
         ids nor a stored backup places (``_live_login_is_slots``): a switch or
         /login landing between a caller's pre-lock read and its lock
         acquisition changes this identity, and a mismatch means the live store
-        is no longer the caller's account — nothing there is its to adopt,
+        is no longer the caller's account: nothing there is its to adopt,
         consume, or overwrite. Compares the organization too: two managed
         slots may share an email across orgs.
         """
@@ -5404,9 +5404,10 @@ class ClaudeAccountSwitcher:
         no account, so it registers nothing either, and an account
         ``remove_account`` recorded stays removed until the user adds it.
         All three answer True, since a later pass with the same profile
-        would decide the same. A live store that cannot be read does not say which login is live, and a
-        roster that changed during the wait for Claude Code's lock is not the
-        one decided on, so both answer False and the caller keeps the profile.
+        would decide the same. A live store that cannot be read does not say
+        which login is live, and a roster that changed during the wait for
+        Claude Code's lock is not the one decided on, so both answer False and
+        the caller keeps the profile.
         """
         email = (resolved.get("email") or "").strip()
         uuid = resolved.get("uuid") or ""
