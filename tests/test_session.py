@@ -595,6 +595,53 @@ class TestBootstrap:
         )
         assert not (session_dir / ".credentials.json").exists()
 
+    def test_an_unreadable_profile_identity_refuses_and_keeps_its_login(
+        self, manager, seeded_switcher, monkeypatch
+    ):
+        """The profile may hold a newer login than the backup, and nothing
+        says whose it is. Seeding the backup over it would lose that login."""
+        session_dir = session_dir_for(
+            seeded_switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
+        )
+        session_dir.mkdir(parents=True)
+        profile = session_dir / ".credentials.json"
+        profile.write_text(ROTATED_CREDS)
+        (session_dir / ".claude.json").write_text("{not json")
+        # `claude auth status` cannot name an account from a broken file.
+        monkeypatch.setattr(
+            session_mod.subprocess, "run",
+            lambda cmd, env=None, **kwargs: SimpleNamespace(
+                returncode=0, stdout=json.dumps({"loggedIn": False}), stderr=""
+            ),
+        )
+        before = profile.read_bytes()
+
+        with pytest.raises(SessionError, match=r"\.claude\.json"):
+            manager.setup_session("2", share=False)
+
+        assert profile.read_bytes() == before
+
+    @pytest.mark.parametrize("kind", [
+        "live-store-current", "lineage-condemned", "stash-unreadable",
+        "stash-write-failed",
+    ])
+    def test_a_stored_login_the_gate_says_is_unusable_is_not_seeded(
+        self, manager, seeded_switcher, auth_status_tracks_seed, monkeypatch,
+        kind,
+    ):
+        monkeypatch.setattr(
+            ClaudeAccountSwitcher, "consume_backup_grant",
+            lambda self, num, email, snap: oauth.RefreshOutcome(None, kind),
+        )
+
+        with pytest.raises(SessionError, match=f"Account-{ACCOUNT_NUM}"):
+            manager.setup_session("2", share=False)
+
+        session_dir = session_dir_for(
+            seeded_switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
+        )
+        assert not (session_dir / ".credentials.json").exists()
+
     def test_setup_token_account_skips_refresh_silently(
         self, manager, seeded_switcher, auth_status_tracks_seed, monkeypatch, capsys
     ):

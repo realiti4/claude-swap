@@ -1325,6 +1325,37 @@ class SessionManager:
                 # keeps the "continuing with the stored credentials" warning
                 # below from preceding it.
                 raise self._live_login_error(account_num)
+            # The gate's other answers that leave the stored login unfit to
+            # copy: spent, older than another copy, or another account's.
+            # ``_bootstrap`` would write it over the profile's login.
+            unfit = {
+                "identity-unreadable": (
+                    "session profile may hold a newer login than the stored "
+                    f"one, and {session_dir / '.claude.json'} cannot be read "
+                    "to tell. Run this again. If it repeats, repair that file "
+                    "or move it aside."
+                ),
+                "live-store-current": (
+                    "login is the one Claude Code is using now, and the stored "
+                    "copy may be older. Run 'cswap --switch-to "
+                    f"{account_num}', then start claude normally."
+                ),
+                "lineage-condemned": (
+                    "stored login is another account's. Sign in again: "
+                    f"cswap login {account_num}"
+                ),
+                "stash-unreadable": (
+                    "stored login may be spent, and its saved successor cannot "
+                    "be read. Unlock the Keychain or fix the file, then retry. "
+                    "`cswap unclaimed` lists it."
+                ),
+                "stash-write-failed": (
+                    "stored login is spent, and its successor could not be "
+                    "written back. Fix the storage failure, then retry."
+                ),
+            }.get(outcome.error)
+            if unfit:
+                raise SessionError(f"Account-{account_num}'s {unfit}")
             if outcome.error is not None:
                 warning(
                     f"Could not refresh the token for Account-{account_num}; "
