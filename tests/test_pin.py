@@ -3185,6 +3185,7 @@ class TestAClearThatGaveTheUsersProxyBackIsAClear:
         ok, msg = pin_mod.clear_pin(s)
 
         assert not ok, msg
+        assert pin_mod._pinned_email_now(s) is not None, msg
 
 
 class TestAClearThatCouldNotUnspliceSaysSo:
