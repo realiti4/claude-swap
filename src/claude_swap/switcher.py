@@ -707,15 +707,6 @@ def _same_sign_in(a_at: "float | None", b_at: "float | None") -> bool:
     )
 
 
-def _same_sign_in(a_at: "float | None", b_at: "float | None") -> bool:
-    """Whether two ``refreshTokenExpiresAt`` stamps are one sign-in's."""
-    return (
-        a_at is not None
-        and b_at is not None
-        and not (newer_login(a_at, b_at) or newer_login(b_at, a_at))
-    )
-
-
 #: How long a collect pass waits for the slot lock before leaving a stash
 #: adopt to the next one. `_collect_usage_entries` runs on every list, status
 #: and TUI refresh and asks once per dead slot, so the lock's own 10s default
