@@ -669,6 +669,118 @@ class TestActiveSlotFromLogin:
         assert s._usage_store.entries(identity)["2"].auth_dead_strikes == 0
         assert entries["2"].sentinel is None
 
+    # -- an account the user removed ---------------------------------------
+
+    def test_a_removed_account_is_not_registered_again(
+        self, temp_home, sample_sequence_data
+    ):
+        """Claude Code stays signed in to the removed account while the config
+        names slot 1. ``cswap add`` still takes it back."""
+        live = self._login("rt-stored-2")
+        s = self._switcher(sample_sequence_data, live, backups={"2": live})
+        s.remove_account("2", assume_yes=True)
+        labelled = self._backup(s, "1")
+
+        looked_up = 0
+        for _ in range(3):
+            _, lookup = self._collect_as(s, "2", fetch=set())
+            looked_up += lookup.call_count
+
+        assert set(s._get_sequence_data()["accounts"]) == {"1"}
+        assert self._backup(s, "1") == labelled
+        assert looked_up == 1
+
+        self._add_live(s, "2")
+        data = s._get_sequence_data()
+        assert data["accounts"]["2"]["email"] == self._EMAILS["2"]
+        assert self._backup(s, "2") == live
+        s.remove_account("2", assume_yes=True)
+        assert s._get_sequence_data()["removedAccounts"] == [
+            {"uuid": "uuid-2", "organizationUuid": ""}
+        ]
+
+    def _sign_in_config(self, s, num: str) -> None:
+        s._write_json(s._get_claude_config_path(), self._config(num))
+
+    def _add_live(self, s, num: str, **kwargs) -> None:
+        """``cswap add`` of account ``num``, signed in to in Claude Code."""
+        self._sign_in_config(s, num)
+        with patch(
+            "claude_swap.oauth.fetch_oauth_profile",
+            return_value={
+                "uuid": f"uuid-{num}", "email": self._EMAILS[num],
+                "organizationUuid": "",
+            },
+        ):
+            s.add_account(**kwargs)
+
+    @pytest.mark.parametrize("slot", [None, 3], ids=["next-slot", "slot"])
+    def test_an_account_added_again_is_no_longer_a_removed_one(
+        self, temp_home, sample_sequence_data, slot
+    ):
+        live = self._login("rt-stored-2")
+        s = self._switcher(sample_sequence_data, live, backups={"2": live})
+        s.remove_account("2", assume_yes=True)
+        self._add_live(s, "2", slot=slot)
+        added = s.current_account_number()
+        self._write_live(s, self._login("rt-3"))
+        self._add_live(s, "3", slot=int(added), assume_yes=True)
+
+        self._write_live(s, self._login("rt-again"))
+        self._sign_in_config(s, "1")
+        self._collect_as(s, "2", fetch=set())
+
+        accounts = s._get_sequence_data()["accounts"]
+        assert self._EMAILS["2"] in [a["email"] for a in accounts.values()]
+
+    @pytest.mark.parametrize("step", ["register", "remove"])
+    def test_a_null_list_of_removed_accounts_reads_as_empty(
+        self, temp_home, sample_sequence_data, step
+    ):
+        sample_sequence_data["removedAccounts"] = None
+        live = self._login("rt-new")
+        s = self._switcher(sample_sequence_data, live)
+
+        if step == "register":
+            self._collect_as(s, "9", fetch=set())
+            assert "3" in s._get_sequence_data()["accounts"]
+        else:
+            s.remove_account("2", assume_yes=True)
+            data = s._get_sequence_data()
+            assert set(data["accounts"]) == {"1"}
+            assert data["removedAccounts"] == [
+                {"uuid": "uuid-2", "organizationUuid": ""}
+            ]
+
+    @pytest.mark.parametrize(
+        "removed_org, login_org, registered",
+        [
+            ("o-9", "o-9", False),
+            ("o-9", None, False),
+            ("", "o-9", False),
+            ("o-9", "o-8", True),
+        ],
+        ids=[
+            "same-organization", "profile-without-organization",
+            "record-without-organization", "another-organization",
+        ],
+    )
+    def test_a_removed_accounts_record_refuses_on_a_blank_organization(
+        self, temp_home, sample_sequence_data, removed_org, login_org, registered
+    ):
+        sample_sequence_data["removedAccounts"] = [
+            {"uuid": "uuid-9", "organizationUuid": removed_org}
+        ]
+        live = self._login("rt-new")
+        s = self._switcher(sample_sequence_data, live)
+
+        s._adopt_login_into_owner("1", live, {
+            "uuid": "uuid-9", "email": "account9@example.com",
+            "organizationUuid": login_org,
+        })
+
+        assert ("3" in s._get_sequence_data()["accounts"]) is registered
+
     # -- what the answer costs ---------------------------------------------
 
     def test_login_with_ids_costs_one_live_read_and_no_backup_read(

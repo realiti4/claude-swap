@@ -1075,6 +1075,17 @@ class ClaudeAccountSwitcher:
         Claude Code's ``JSON.parse`` rejects -- in ``~/.claude.json`` that is
         a corrupted config, so it is refused here, before anything is written.
         """
+        if path == self.sequence_file and data.get("removedAccounts"):
+            # An account with a row, however it got one, is not a removed one.
+            listed = {
+                ((acc.get("uuid") or "").strip(),
+                 (acc.get("organizationUuid") or "").strip())
+                for acc in (data.get("accounts") or {}).values()
+            }
+            data["removedAccounts"] = [
+                gone for gone in data["removedAccounts"]
+                if (gone.get("uuid"), gone.get("organizationUuid")) not in listed
+            ]
         try:
             content = json.dumps(data, indent=2, allow_nan=False)
         except ValueError as e:
@@ -5370,9 +5381,10 @@ class ClaudeAccountSwitcher:
         The credential must still be the live one: a switch that landed
         while the server was asked has moved the live store on, and a slot
         holding bytes nothing serves is a phantom. A partial profile names
-        no account, so it registers nothing either; both answer True, since
-        a later pass with the same profile would decide the same. A live
-        store that cannot be read does not say which login is live, and a
+        no account, so it registers nothing either, and an account
+        ``remove_account`` recorded stays removed until the user adds it.
+        All three answer True, since a later pass with the same profile
+        would decide the same. A live store that cannot be read does not say which login is live, and a
         roster that changed during the wait for Claude Code's lock is not the
         one decided on, so both answer False and the caller keeps the profile.
         """
@@ -5382,6 +5394,17 @@ class ClaudeAccountSwitcher:
             self._store._log_detected_login(
                 creds, slot=None, outcome="ignored: partial profile",
                 email=email or None, uuid=uuid or None,
+            )
+            return True
+        org = (resolved.get("organizationUuid") or "").strip()
+        if any(
+            gone.get("uuid") == uuid.strip()
+            and (not org or gone.get("organizationUuid") in ("", org))
+            for gone in data.get("removedAccounts") or []
+        ):
+            self._store._log_detected_login(
+                creds, slot=None, outcome="refused: account was removed",
+                email=email, uuid=uuid,
             )
             return True
         with claude_credentials_lock():
@@ -7649,6 +7672,19 @@ class ClaudeAccountSwitcher:
         # Update sequence.json
         del data["accounts"][account_num]
         data["sequence"] = [n for n in data["sequence"] if n != int(account_num)]
+        # Claude Code may stay signed in to it, and a login no slot owns is
+        # otherwise given one. A slot with no uuid has nothing to record.
+        uuid = (account_info.get("uuid") or "").strip()
+        if uuid:
+            gone = {
+                "uuid": uuid,
+                "organizationUuid": (
+                    account_info.get("organizationUuid") or ""
+                ).strip(),
+            }
+            removed = data.get("removedAccounts") or []
+            if gone not in removed:
+                data["removedAccounts"] = [*removed, gone]
         data["lastUpdated"] = get_timestamp()
 
         self._write_json(self.sequence_file, data)
