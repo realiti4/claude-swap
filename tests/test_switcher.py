@@ -21601,6 +21601,106 @@ class TestGateUltraReviewFixes:
         s._write_json(s.sequence_file, sample_sequence_data)
         return s
 
+    def _assert_next_pass_saves_the_successor_without_a_post(self, s):
+        with patch(
+            "claude_swap.oauth.try_refresh_oauth_credentials",
+            return_value=oauth.RefreshOutcome(None, "invalid_grant"),
+        ) as post:
+            s.consume_backup_grant("1", "test@example.com", self._OLD)
+
+        post.assert_not_called()
+        assert s._read_account_credentials("1", "test@example.com") == self._NEW
+
+    @pytest.mark.parametrize("where", ["at-the-slot-write", "in-the-fallback-stash"])
+    def test_an_interrupted_pass_with_no_stash_on_disk_keeps_the_successor(
+        self, temp_home: Path, sample_sequence_data: dict, monkeypatch, where
+    ):
+        """The first stash entry is refused and Ctrl-C lands, at the slot write
+        or inside the stash that follows a failed one. Nothing on disk holds
+        the successor, so the process keeps it and adopts it without a POST."""
+        s = self._switcher(sample_sequence_data)
+        s._write_account_credentials("1", "test@example.com", self._OLD)
+        in_stash = where == "in-the-fallback-stash"
+        stashes = []
+
+        def stash(*args, **kwargs):
+            stashes.append(args)
+            if in_stash and len(stashes) > 1:
+                raise KeyboardInterrupt
+            raise OSError(28, "No space left on device")
+
+        def slot_write(*args, **kwargs):
+            if in_stash:
+                raise OSError(28, "No space left on device")
+            raise KeyboardInterrupt
+
+        with monkeypatch.context() as m, patch(
+            "claude_swap.oauth.try_refresh_oauth_credentials",
+            return_value=oauth.RefreshOutcome(self._NEW, None),
+        ):
+            m.setattr(s._store, "_write_unclaimed_credential", stash)
+            m.setattr(s, "_write_account_credentials", slot_write)
+            with pytest.raises(KeyboardInterrupt):
+                s.consume_backup_grant("1", "test@example.com", self._OLD)
+
+        self._assert_next_pass_saves_the_successor_without_a_post(s)
+
+    def test_an_interrupted_active_refresh_stash_keeps_the_successor(
+        self, temp_home: Path, sample_sequence_data: dict, monkeypatch
+    ):
+        s = self._switcher(sample_sequence_data)
+        s._write_account_credentials("1", "test@example.com", self._OLD)
+
+        def interrupted(*args, **kwargs):
+            raise KeyboardInterrupt
+
+        with monkeypatch.context() as m:
+            m.setattr(s._store, "_write_unclaimed_credential", interrupted)
+            with pytest.raises(KeyboardInterrupt):
+                s._stash_pending_refresh(
+                    "1", self._NEW, oauth.credential_fingerprint(self._OLD)
+                )
+
+        self._assert_next_pass_saves_the_successor_without_a_post(s)
+
+    @pytest.mark.parametrize("landing", ["slot", "stash", "active-stash"])
+    def test_a_durable_write_drops_the_in_memory_successor(
+        self, temp_home: Path, sample_sequence_data: dict, monkeypatch, landing
+    ):
+        s = self._switcher(sample_sequence_data)
+        s._write_account_credentials("1", "test@example.com", self._OLD)
+        real_stash = s._store._write_unclaimed_credential
+        stashes = []
+
+        def refuse_the_first(*args, **kwargs):
+            stashes.append(args)
+            if len(stashes) == 1:
+                raise OSError(28, "No space left on device")
+            return real_stash(*args, **kwargs)
+
+        def full_disk(*args, **kwargs):
+            raise OSError(28, "No space left on device")
+
+        monkeypatch.setattr(
+            s._store, "_write_unclaimed_credential", refuse_the_first
+        )
+        if landing == "active-stash":
+            consumed = oauth.credential_fingerprint(self._OLD)
+            assert not s._stash_pending_refresh("1", self._NEW, consumed)
+            assert "1" in s._unpersisted
+            assert s._stash_pending_refresh("1", self._NEW, consumed)
+        else:
+            if landing == "stash":
+                monkeypatch.setattr(s, "_write_account_credentials", full_disk)
+            with patch(
+                "claude_swap.oauth.try_refresh_oauth_credentials",
+                return_value=oauth.RefreshOutcome(self._NEW, None),
+            ):
+                s.consume_backup_grant("1", "test@example.com", self._OLD)
+            assert len(stashes) == (2 if landing == "stash" else 1)
+
+        assert s._unpersisted == {}
+
     def test_the_post_window_is_stashed_before_the_slot_write(
         self, temp_home: Path, sample_sequence_data: dict, monkeypatch
     ):
@@ -21931,7 +22031,7 @@ class TestGateUltraReviewFixes:
         before the slot lock, already holds the successor durably. Report
         `stashed=True` (not the unrecoverable `consume-gate-unpersisted`
         shape session.py reads as "the successor is gone") and do not log
-        "it is lost"."""
+        that it survives only in this process."""
         import logging
         s = self._switcher(sample_sequence_data)
         s._write_account_credentials("1", "test@example.com", self._OLD)
@@ -21978,7 +22078,7 @@ class TestGateUltraReviewFixes:
             "no need for the in-memory fallback -- the placeholder already "
             "covers it"
         )
-        assert not any("it is lost" in r.message for r in caplog.records)
+        assert not any("survives only" in r.message for r in caplog.records)
 
     def test_interrupt_during_persist_stashes_before_propagating(
         self, temp_home: Path, sample_sequence_data: dict, monkeypatch
@@ -22073,7 +22173,7 @@ class TestGateUltraReviewFixes:
         losing which interrupt reached the caller and losing the log both.
         The placeholder written right after the POST DID land here (the
         test's own setup lets that first stash call through), so the log
-        must say the successor is safe, not "it is lost"."""
+        must say the successor is safe, not held by this process alone."""
         import logging
         s = self._switcher(sample_sequence_data)
         s._write_account_credentials("1", "test@example.com", self._OLD)
@@ -22124,8 +22224,8 @@ class TestGateUltraReviewFixes:
             for r in caplog.records
         ), "a stash failure during an interrupt must still be logged"
         assert not any(
-            "it is lost" in r.getMessage() for r in caplog.records
-        ), "the placeholder landed -- the successor is not lost"
+            "survives only" in r.getMessage() for r in caplog.records
+        ), "the placeholder landed -- the successor is on disk"
         entries = s.list_unclaimed_credentials()
         assert entries, (
             "the placeholder stashed right after the POST must survive "
