@@ -13049,6 +13049,18 @@ class TestDisabledActiveGateCollectorAndTrigger:
         )
         assert outcome is TickOutcome.SWITCHED
 
+    def test_a_readable_disabled_active_clears_the_network_line_flag(
+        self, harness
+    ):
+        """The disabled arm outranks the readable-headroom arm that clears
+        `_network_outage_logged`, so it must clear it too."""
+        harness.engine._network_outage_logged = True
+        harness.switcher.set_account_disabled("1", True)
+        harness.tick_with_usage({
+            "1": _usage(50), "2": _usage(40), "3": _usage(10),
+        })
+        assert harness.engine._network_outage_logged is False
+
     def test_the_trigger_string_itself_is_pinned(self, harness):
         """The trigger's name is a contract, so it is asserted by value.
 

@@ -1957,6 +1957,8 @@ class AutoSwitchEngine:
         if self.switcher.is_account_disabled(current):
             self._unhealthy_ticks = 0
             self._idle_hold_since = None
+            if active_headroom is not None:
+                self._network_outage_logged = False
             trigger = "disabled-active"
         elif (active_headroom is None or below) and _active_reading_blind(
             active_entry, self.clock()
