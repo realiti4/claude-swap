@@ -12954,6 +12954,27 @@ class TestConsumeGate:
         assert result.error == "live-store-unreadable"
         assert s._read_account_credentials("1", "test@example.com") == self._OLD
 
+    def test_a_swap_that_cannot_save_a_set_aside_login_says_nothing_changed(
+        self, temp_home: Path, sample_sequence_data: dict, monkeypatch
+    ):
+        s = self._switcher(sample_sequence_data)
+        s._write_account_credentials("1", "test@example.com", self._OLD)
+        s._write_account_credentials("2", "account2@example.com", self._NEW)
+        s._store._write_unclaimed_credential(self._NEW, {
+            "reason": "consume-gate-persist-failed",
+            "configSlot": "1",
+            "consumedFp": oauth.credential_fingerprint(self._OLD),
+            "fingerprint": oauth.credential_fingerprint(self._NEW),
+        })
+
+        def full_disk(*args, **kwargs):
+            raise OSError(28, "No space left on device")
+
+        monkeypatch.setattr(s._store, "_write_account_credentials", full_disk)
+
+        with pytest.raises(ConfigError, match="Nothing was changed. Fix the storage"):
+            s.swap_accounts("1", "2")
+
     @pytest.mark.parametrize(
         "live",
         ["sk-ant-api03-key", "gateway-key", "sk-ant-oat01-bare", "null", "[]"],

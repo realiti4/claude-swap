@@ -1526,6 +1526,12 @@ class ClaudeAccountSwitcher:
                 "cannot be told. Nothing was changed. Retry once they are "
                 "readable again, or see `cswap unclaimed`."
             ) from e
+        except CredentialWriteError as e:
+            raise ConfigError(
+                f"A login set aside for Account-{account_num} by an earlier "
+                "refresh could not be saved to it. Nothing was changed. Fix "
+                "the storage failure, then retry."
+            ) from e
         return adopted or creds
 
     def _ensure_no_refresh_in_flight(self, account_num: str, action: str) -> None:
