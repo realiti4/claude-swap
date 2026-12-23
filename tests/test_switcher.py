@@ -7904,6 +7904,122 @@ class TestActiveAccountRefresh:
             "second interrupt" in r.getMessage() for r in caplog.records
         ), [r.getMessage() for r in caplog.records]
 
+    @pytest.mark.parametrize("ids", [True, False], ids=["with-ids", "without-ids"])
+    def test_a_later_sign_in_is_not_posted_again_once_it_has_a_successor(
+        self, temp_home: Path, mock_claude_config: Path,
+        sample_sequence_data: dict, ids,
+    ):
+        """The renewal of a later sign-in that no store took waits in the
+        stash, and a later process, which holds no verdict, writes it instead
+        of posting the spent grant or restoring the older sign-in."""
+        switcher = self._switcher(sample_sequence_data)
+        extra = {"accountUuid": "uuid-1"} if ids else {}
+        live = json.dumps({"claudeAiOauth": {
+            "accessToken": "sk-later", "refreshToken": "rt-later",
+            "expiresAt": 1000, "refreshTokenExpiresAt": 9_000_000_000, **extra,
+        }})
+        older = json.dumps({"claudeAiOauth": {
+            "accessToken": "sk-older", "refreshToken": "rt-older",
+            "expiresAt": 5000, "refreshTokenExpiresAt": 1_000_000_000,
+        }})
+        switcher._write_account_credentials("1", "test@example.com", older)
+        TestActiveSlotFromLogin._write_live(switcher, live)
+        switcher._probe_verdicts[switcher._lineage_key(
+            "1", "test@example.com", oauth.credential_fingerprint(live)
+        )] = True
+
+        with patch("claude_swap.oauth.try_refresh_oauth_credentials",
+                   side_effect=self._refresh_ok) as refresh, \
+             patch("claude_swap.oauth.try_fetch_usage_for_account",
+                   return_value=oauth.UsageOutcome({"five_hour": {"pct": 5}})):
+            with patch.object(switcher, "_write_credentials",
+                              side_effect=OSError("disk full")), \
+                 patch.object(switcher, "_write_account_credentials",
+                              side_effect=OSError("disk full")):
+                switcher._fetch_active_usage("1", "test@example.com", live)
+            assert len(switcher.list_unclaimed_credentials()) == 1
+            later = ClaudeAccountSwitcher()
+            with patch.object(later, "_write_credentials",
+                              wraps=later._write_credentials) as written:
+                later._fetch_active_usage("1", "test@example.com", live)
+
+        assert [c.args[0] for c in refresh.call_args_list] == [live]
+        assert [c.args[0] for c in written.call_args_list] == [self._REFRESHED]
+        assert later._read_account_credentials(
+            "1", "test@example.com") == self._REFRESHED
+        assert oauth.extract_access_token(later._read_credentials()) == "sk-new"
+        assert later.list_unclaimed_credentials() == {}
+
+    def test_a_login_proven_another_accounts_takes_no_set_aside_successor(
+        self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict
+    ):
+        """A False verdict asks the stash nothing: the backup is renewed and
+        the row set aside for that login stays."""
+        switcher = self._switcher(sample_sequence_data)
+        live = json.dumps({"claudeAiOauth": {
+            "accessToken": "sk-later", "refreshToken": "rt-later",
+            "expiresAt": 1000, "refreshTokenExpiresAt": 9_000_000_000,
+            "accountUuid": "uuid-1",
+        }})
+        older = json.dumps({"claudeAiOauth": {
+            "accessToken": "sk-older", "refreshToken": "rt-older",
+            "expiresAt": 5000, "refreshTokenExpiresAt": 1_000_000_000,
+        }})
+        successor = json.dumps({"claudeAiOauth": {
+            "accessToken": "sk-next", "refreshToken": "rt-next",
+            "expiresAt": 9999999999000,
+        }})
+        switcher._write_account_credentials("1", "test@example.com", older)
+        TestActiveSlotFromLogin._write_live(switcher, live)
+        switcher._store._write_unclaimed_credential(successor, {
+            "reason": "active-refresh-unpersisted", "configSlot": "1",
+            "consumedFp": oauth.credential_fingerprint(live),
+        })
+        switcher._probe_verdicts[switcher._lineage_key(
+            "1", "test@example.com", oauth.credential_fingerprint(live)
+        )] = False
+
+        with patch("claude_swap.oauth.try_refresh_oauth_credentials",
+                   side_effect=self._refresh_ok) as refresh, \
+             patch("claude_swap.oauth.try_fetch_usage_for_account",
+                   return_value=oauth.UsageOutcome({"five_hour": {"pct": 5}})):
+            switcher._fetch_active_usage("1", "test@example.com", live)
+
+        assert [c.args[0] for c in refresh.call_args_list] == [older]
+        assert len(switcher.list_unclaimed_credentials()) == 1
+
+    def test_a_later_sign_ins_successor_is_renewed_in_its_place(
+        self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict
+    ):
+        """A successor whose sign-in ends earlier than the login it replaced
+        does not give that spent login the post back."""
+        switcher = self._switcher(sample_sequence_data)
+        live = json.dumps({"claudeAiOauth": {
+            "accessToken": "sk-later", "refreshToken": "rt-later",
+            "expiresAt": 2000, "refreshTokenExpiresAt": 9_000_000_000,
+        }})
+        successor = json.dumps({"claudeAiOauth": {
+            "accessToken": "sk-next", "refreshToken": "rt-next",
+            "expiresAt": 3000, "refreshTokenExpiresAt": 8_000_000_000,
+        }})
+        switcher._write_account_credentials("1", "test@example.com", self._EXPIRED)
+        TestActiveSlotFromLogin._write_live(switcher, live)
+        switcher._store._write_unclaimed_credential(successor, {
+            "reason": "active-refresh-unpersisted", "configSlot": "1",
+            "consumedFp": oauth.credential_fingerprint(live),
+        })
+        switcher._probe_verdicts[switcher._lineage_key(
+            "1", "test@example.com", oauth.credential_fingerprint(live)
+        )] = True
+
+        with patch("claude_swap.oauth.try_refresh_oauth_credentials",
+                   side_effect=self._refresh_ok) as refresh, \
+             patch("claude_swap.oauth.try_fetch_usage_for_account",
+                   return_value=oauth.UsageOutcome({"five_hour": {"pct": 5}})):
+            switcher._fetch_active_usage("1", "test@example.com", live)
+
+        assert [c.args[0] for c in refresh.call_args_list] == [successor]
+
 
 class TestPerformSwitchPostDisplay:
     """Regression tests for the post-switch display running outside the lock."""

@@ -7932,6 +7932,26 @@ class ClaudeAccountSwitcher:
             accounts_info.append((num, email, org_name, org_uuid, is_active, creds, alias))
         return accounts_info
 
+    def _adopt_live_successor(
+        self, account_num: str, email: str, live: str
+    ) -> "tuple[str | None, FetchRecord | None]":
+        """``_adopt_stashed_successor`` for the live login, asked before that
+        login is posted. The second value is the record the pass ends with
+        when a set-aside successor cannot be had."""
+        try:
+            return self._adopt_stashed_successor(account_num, email, live), None
+        except (CredentialReadError, CredentialWriteError) as exc:
+            self._logger.info(
+                "Account %s's stashed active successor could not be adopted "
+                "(%s); deferring the refresh.",
+                account_num, type(exc).__name__, exc_info=True,
+            )
+            return None, FetchRecord(
+                error="stash-unreadable"
+                if isinstance(exc, CredentialReadError)
+                else "stash-write-failed"
+            )
+
     def _fetch_active_usage(
         self,
         account_num: str,
@@ -7968,7 +7988,8 @@ class ClaudeAccountSwitcher:
           the slot's own backup still holds a usable credential, the backup
           is restored to the live store, unless they look newer than it (a
           later access expiry, or a later sign-in of a login that carries
-          account ids): those are left to Claude Code. The backup is by
+          account ids): those take the successor set aside for them, and
+          without one are left to Claude Code. The backup is by
           definition the slot's credential, so no foreign lineage can be
           poisoned by it (measured field case: a stale cross-machine sync
           landing an already-superseded credential).
@@ -8300,6 +8321,7 @@ class ClaudeAccountSwitcher:
                     # right now — defer rather than fight it.
                     restore_source = None
                     posted = False
+                    adopted_live = None
                     # Judged before this pass moves the backup. A login that
                     # says nothing about whose it is and that no backup holds
                     # is not overwritten unkept: only the label made this slot
@@ -8461,44 +8483,12 @@ class ClaudeAccountSwitcher:
                             # have supplied. Falling through to defer there
                             # would leave Claude Code to POST the
                             # already-spent live grant on its next use.
-                            try:
-                                adopted_live = self._adopt_stashed_successor(
-                                    account_num, email, live
-                                )
-                            except (
-                                CredentialReadError, CredentialWriteError
-                            ) as exc:
-                                self._logger.info(
-                                    "Account %s's stashed active "
-                                    "successor could not be adopted "
-                                    "(%s); deferring the refresh.",
-                                    account_num, type(exc).__name__,
-                                    exc_info=True,
-                                )
-                                return FetchRecord(
-                                    error="stash-unreadable"
-                                    if isinstance(exc, CredentialReadError)
-                                    else "stash-write-failed"
-                                )
-                            attributed_live = (
-                                adopted_live is not None or bool(live_verdict)
+                            adopted_live, failed = self._adopt_live_successor(
+                                account_num, email, live
                             )
-                            if attributed_live:
-                                owner_unknown = False
-                                if adopted_live is not None:
-                                    refresh_input = adopted_live
-                                    backup = adopted_live
-                                    adopted_oauth = oauth.extract_oauth_data(
-                                        adopted_live
-                                    )
-                                    backup_usable = bool(
-                                        adopted_oauth
-                                        and adopted_oauth.get("accessToken")
-                                        and adopted_oauth.get("refreshToken")
-                                    )
-                                else:
-                                    refresh_input = live
-                            else:
+                            if failed is not None:
+                                return failed
+                            if adopted_live is None and not live_verdict:
                                 key = (account_num, email,
                                        "expiry-unattributed")
                                 if key not in self._provenance_warned:
@@ -8511,6 +8501,8 @@ class ClaudeAccountSwitcher:
                                         "use.", account_num,
                                     )
                                 return _defer(force_refresh)
+                            owner_unknown = False
+                            refresh_input = adopted_live or live
                         else:
                             refresh_input = backup if backup_usable else creds
                     else:
@@ -8519,18 +8511,22 @@ class ClaudeAccountSwitcher:
                         # another actor is mutating the store; defer.
                         return _defer(force_refresh)
                     # An older sign-in (an import, a set-aside login) can
-                    # carry the later access expiry. It does not replace a
-                    # later sign-in proven this account's: that one is
-                    # renewed. Without a verdict, a later sign-in that carries
-                    # account ids is left to Claude Code. The ids cswap took
-                    # off a login it observed count too
+                    # carry the later access expiry. A later sign-in not proven
+                    # another account's takes the successor set aside for it,
+                    # verdict or not: that row records this tool's own POST.
+                    # Without one, a proven login is renewed and one that
+                    # carries account ids is left to Claude Code. The ids cswap
+                    # took off a login it observed count too
                     # (``_strip_stamped_ids_from_live``), but that record says
                     # a login carried ids, not whose, so another account's
                     # login in it waits for a verdict or for Claude Code. A
-                    # date does not order two accounts' logins, so one without
-                    # ids, or proven another account's, is replaced.
+                    # date does not order two accounts' logins, so one proven
+                    # another account's, or with no ids, verdict or successor,
+                    # is replaced.
                     if (
                         (live_oauth or {}).get("refreshToken")
+                        # Its successor is already in hand: the grant is spent.
+                        and adopted_live is None
                         and oauth.credential_fingerprint(refresh_input)
                         != oauth.credential_fingerprint(live)
                         and self._live_is_a_newer_login(live, refresh_input)
@@ -8541,14 +8537,30 @@ class ClaudeAccountSwitcher:
                                 oauth.credential_fingerprint(live) or "",
                             )
                         )
-                        if verdict:
-                            refresh_input = live
-                        elif verdict is None and (
-                            oauth.login_account_ids(live)
-                            or oauth.credential_fingerprint(live)
-                            in self._store._stripped_fingerprints()
-                        ):
-                            return _defer(force_refresh)
+                        if verdict is not False:
+                            adopted_live, failed = self._adopt_live_successor(
+                                account_num, email, live
+                            )
+                            if failed is not None:
+                                return failed
+                            if adopted_live is not None or verdict:
+                                owner_unknown = False
+                                refresh_input = adopted_live or live
+                            elif (
+                                oauth.login_account_ids(live)
+                                or oauth.credential_fingerprint(live)
+                                in self._store._stripped_fingerprints()
+                            ):
+                                return _defer(force_refresh)
+                    if adopted_live is not None:
+                        # The adopt wrote it to the slot backup.
+                        backup = adopted_live
+                        adopted_oauth = oauth.extract_oauth_data(adopted_live)
+                        backup_usable = bool(
+                            adopted_oauth
+                            and adopted_oauth.get("accessToken")
+                            and adopted_oauth.get("refreshToken")
+                        )
                     input_oauth = oauth.extract_oauth_data(refresh_input)
                     if owner_unknown and refresh_input != live:
                         # The write below replaces this login. Keep it first,
