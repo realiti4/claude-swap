@@ -2965,7 +2965,10 @@ class TestConsumeBusyIsDeterministic:
     """
 
     @pytest.mark.parametrize(
-        "kind", ["consume-busy", "live-login", "identity-unreadable"]
+        "kind", [
+            "consume-busy", "live-login", "identity-unreadable",
+            "profile-unreadable",
+        ]
     )
     def test_a_gate_refusal_keeps_its_kind_and_asks_once(self, kind):
         with patch("claude_swap.oauth.request_usage_data",

@@ -1358,6 +1358,9 @@ class SessionManager:
                 # keeps the "continuing with the stored credentials" warning
                 # below from preceding it.
                 raise self._live_login_error(account_num)
+            if outcome.error == "profile-unreadable":
+                # Also ahead of the warning below.
+                raise self._unreadable_profile_error(account_num)
             # These say the stored login may be spent, older than the live
             # one or another account's.
             refusal = {

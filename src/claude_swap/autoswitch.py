@@ -90,7 +90,8 @@ _logger = logging.getLogger("claude-swap")
 # registration, stash-unreadable until they unlock a keychain or fix the
 # file, lineage-condemned until a re-add replaces the credential, and
 # identity-unreadable until `.claude.json` is readable again (a login) or a
-# re-add. consume-busy is gone by the next pass, so it ranks last.
+# re-add. profile-unreadable can be a single Keychain timeout, so it ranks
+# just above consume-busy, which is gone by the next pass and ranks last.
 # stash-unreadable is per-SLOT rather than global, which costs nothing here:
 # this message is only ever emitted when NO candidate freshened, so naming the
 # real cause of the only slot that had one beats "(network?)".
@@ -114,6 +115,8 @@ _SYSTEMIC_MESSAGES = {
     "live-store-current": "the live login is this account's, on another "
                         "refresh token than the stored one; switch to it "
                         "to realign",
+    "profile-unreadable": "a session profile's Keychain item cannot be read; "
+                        "unlock the keychain or retry from a GUI terminal",
     "consume-busy": "another cswap surface holds the slot — retries next pass",
 }
 # Insertion order IS the precedence order, so the remedy and its rank cannot

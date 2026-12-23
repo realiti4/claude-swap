@@ -13534,9 +13534,9 @@ class TestConsumeGate:
     ):
         """The identity-unreadable arm marks the profile stale when its login
         is provably not ahead of the backup (prof_exp <= cur_exp). With the
-        profile's Keychain item unreadable that figure is the plaintext seed's,
-        and the item may hold a newer generation: marking would make the next
-        `cswap run` drop it. Same strict read, same rule: unknown is no mark."""
+        profile's Keychain item unreadable the gate cannot know that, and
+        marking would make the next `cswap run` drop a newer login: it defers
+        ahead of that arm, and unknown is no mark."""
         from claude_swap.session import is_session_stale
         s = self._switcher(sample_sequence_data)
         s.platform = Platform.MACOS  # the backup goes to the Keychain fake, as on a Mac
@@ -13550,7 +13550,7 @@ class TestConsumeGate:
             out = s.consume_backup_grant("1", "test@example.com", self._NEW)
 
         post.assert_not_called()
-        assert out.error == "identity-unreadable"
+        assert out.error == "profile-unreadable"
         assert not is_session_stale(sdir)
 
     def test_a_lineage_already_condemned_as_foreign_is_never_consumed(
