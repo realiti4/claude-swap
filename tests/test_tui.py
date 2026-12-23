@@ -6174,3 +6174,64 @@ def test_dynamic_panel_names_the_ticks_primary_in_a_fleet_wide_model_blackout(te
     assert h.active_number() == 2
     assert ordered == ["2", "3"]
     assert key.startswith("expiring window, then ")
+
+
+def _hand_held_fleet(temp_home):
+    """A dynamic fleet whose user switched to 3; 2 resets in 3 h with 39 points."""
+    from tests.test_autoswitch import _xw, _xw_harness
+
+    h = _xw_harness(temp_home)
+    h.clock.now = time.time()
+    h.switcher.switch_to("3", json_output=True, manual_source="tui")
+    return h, {
+        "1": _xw(h, 10.0, 32.0, 6 * 86400),
+        "2": _xw(h, 10.0, 60.0, 3 * 3600),
+        "3": _xw(h, 10.0, 10.0, 5 * 86400),
+        "4": _xw(h, 100.0, 100.0, 6.9 * 86400),
+    }
+
+
+@pytest.mark.parametrize(("burn", "moves"), [(30.0, False), (20.0, True)])
+def test_dynamic_panel_agrees_with_the_tick_on_a_hand_switch(temp_home, burn, moves):
+    from tests.test_autoswitch import _xw_burn
+
+    h, fleet = _hand_held_fleet(temp_home)
+    _xw_burn(h, burn)
+    snap = AccountsSnapshot(
+        accounts=[
+            make_account(
+                int(num), active=num == "3",
+                entry=UsageEntry(last_good=value, fetched_at=h.clock.now, age_s=0.0),
+            )
+            for num, value in fleet.items()
+        ],
+        active_number="3", taken_at=0.0,
+    )
+    ordered, key, *_ = tui_data.rank_switch_candidates(
+        snap, h.settings, h.clock.now, "3",
+        state=tui_data.read_engine_state(h.switcher.backup_dir),
+    )
+    h.tick_with_usage(fleet)
+    assert h.active_number() == (2 if moves else 3)
+    assert key.startswith("expiring window") is moves, (ordered, key)
+    if moves:
+        assert ordered[0] == "2", ordered
+
+
+@pytest.mark.asyncio
+async def test_the_engine_log_says_why_a_hand_switch_holds(temp_home, tmp_path, fake_engine):
+    from textual.widgets import RichLog
+
+    h, fleet = _hand_held_fleet(temp_home)
+    h.tick_with_usage(fleet)
+    hold = [e for e in h.events if isinstance(e, NoSwitchEvent)][-1]
+    app = make_app(FakeSwitcher([make_account(1, active=True)], tmp_path))
+    async with app.run_test(size=(200, 40)) as pilot:
+        await push_auto(app)
+        app.screen._on_engine_event(hold)
+        await pilot.pause()
+        shown = " ".join(
+            line.text.strip() for line in app.screen.query_one("#event-log", RichLog).lines
+        )
+        assert "you switched here by hand" in shown, shown
+        assert "pts to 99%" in shown, shown

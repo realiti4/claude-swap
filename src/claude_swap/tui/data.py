@@ -36,6 +36,7 @@ from claude_swap.autoswitch import (
     _headroom_by_account,
     _healthy_peers,
     _model_window_binds_everywhere,
+    _newest_switch,
     _read_state_file,
     _seven_day_reset_ts,
     _walk_dropped_models,
@@ -435,6 +436,7 @@ def rank_switch_candidates(
         dynamic_expiring_walk(
             active_number, healthy_peers, usage, model_headroom, bars, policies,
             entries, last, settings, now, _burn_rate(state.get("burn"), now),
+            _newest_switch(state) == (active_number, "manual"),
         )
         if settings.strategy == "dynamic"
         else []

@@ -576,6 +576,7 @@ def _expiring_walk(
     now: float,
     burn: float,
     switch_cost: float = 0.0,
+    by_hand: bool = False,
 ) -> _WalkRows:
     """The primary's ``(account, room, reset)`` row, ``room`` its Ultra points to its
     wall, or no row when no account qualifies.
@@ -592,6 +593,10 @@ def _expiring_walk(
     active's room plus that of the sooner accounts over ``switch_cost``, added in reset
     order, exceeds ``LAPSE_MARGIN`` of what ``burn`` (Ultra points a second) spends by
     one of their resets. Otherwise the active is the primary. ``burn`` 0 lets it take over.
+
+    ``by_hand``, the user switched to the active: while it serves, only the sooner
+    accounts' own room counts in that test (every row is sooner than an active with no
+    known reset, which then has no row and names nobody), and ``burn`` 0 moves nobody.
     """
     seen: dict[str, tuple[float, float]] = {}
     for n, value in usage.items():
@@ -620,16 +625,24 @@ def _expiring_walk(
         rows.append((n, room * _plan_weight(plans.get(n)), reset))
     if not rows:
         return []
-    first = next((r for r in rows if r[0] == accounts[0] or r[1] > switch_cost), rows[0])
-    active = next((r for r in rows if r[0] == accounts[0]), None)
-    if active is None or first is active:
+    current = accounts[0]
+    first = next((r for r in rows if r[0] == current or r[1] > switch_cost), rows[0])
+    active = next((r for r in rows if r[0] == current), None)
+    # An active with no row because it was never measured still serves; one at its wall does not.
+    stands = by_hand and (
+        active is not None
+        or (current not in seen and (headroom.get(current) or 0.0) > _wall_headroom(bars.get(current)))
+    )
+    if first is active or (active is None and not stands):
         return [first]
-    must_spend = active[1]
-    for _, room, reset in (r for r in rows[: rows.index(active)] if r[1] > switch_cost):
-        must_spend += room
-        if must_spend > LAPSE_MARGIN * burn * (reset - now):
-            return [first]
-    return [active]
+    if burn or not stands:
+        must_spend = 0.0 if stands else active[1]
+        sooner = rows if active is None else rows[: rows.index(active)]
+        for _, room, reset in (r for r in sooner if r[1] > switch_cost):
+            must_spend += room
+            if must_spend > LAPSE_MARGIN * burn * (reset - now):
+                return [first]
+    return [] if active is None else [active]
 
 
 def _is_number(value: object) -> bool:
@@ -876,6 +889,7 @@ def dynamic_expiring_walk(
     settings: AutoSwitchSettings,
     now: float,
     burn: float,
+    by_hand: bool,
 ) -> _WalkRows:
     """`_expiring_walk` on the inputs the tick reads: the tick and the "Next best"
     panel both call it, so one fleet names one primary. ``headroom`` is read on
@@ -894,7 +908,7 @@ def dynamic_expiring_walk(
             [current, *oauth_candidates], usage, room, bars,
             {n: p.weekly_cap for n, p in policies.items()},
             {n: getattr(e, "plan", None) for n, e in entries.items()},
-            landing_cost, now, burn, settings.switch_cost_pct,
+            landing_cost, now, burn, settings.switch_cost_pct, by_hand,
         )
 
     return walk(headroom) or (
@@ -1327,7 +1341,11 @@ def last_engine_switch(backup_dir: Path) -> tuple[str, str] | None:
     cswap-pin's session-affinity keep reads it and yields its keep to
     ``expiring-window`` and ``manual``. A missing or malformed field drops that
     entry; ``None`` when neither is left. No lock: the writers are atomic."""
-    state = _read_state_file(backup_dir / STATE_FILENAME)
+    return _newest_switch(_read_state_file(backup_dir / STATE_FILENAME))
+
+
+def _newest_switch(state: Mapping) -> tuple[str, str] | None:
+    """``last_engine_switch`` on an already read state file."""
     engine_trigger = state.get("lastSwitchTrigger") or state.get("leftTrigger")
     limit_trigger = state.get("lastLimitSwitchTrigger") or "at-limit"
     entries = []
@@ -2159,12 +2177,11 @@ def record_manual_switch(
 ) -> None:
     """A hand switch leaves the engine's trace: a decisions-log line
     (when ``decision_log`` is on) and, for a real move, ``lastActiveAt`` for
-    BOTH accounts at the hand's own time. Without it the dwell clock reads the
-    engine's stale stamp on the account the owner just chose, and alternation
-    moves them off it a chunk after ITS arrival, not theirs (measured
-    as a hand 2 -> 5 at T+270 s being alternated off at T+662 s). Not
-    ``lastSwitchTo``/``lastSwitchFrom``/``leftTrigger``: the no-return bar is
-    disarmed by a hand switch on purpose.
+    BOTH accounts at the hand's own time, so no dwell or warmth reads the
+    engine's stale stamp, and ``lastManualSwitchAt``/``To``, under which
+    `dynamic` keeps a healthy account on which the user stands (`_newest_switch`).
+    Not ``lastSwitchTo``/``lastSwitchFrom``/``leftTrigger``: the no-return bar
+    is disarmed by a hand switch on purpose.
 
     Called only through `ClaudeAccountSwitcher._record_manual_switch`, by hand
     callers (TUI, CLI, menubar) that run with no engine of their own, so it
@@ -3256,13 +3273,14 @@ class AutoSwitchEngine:
         # The burn the walk reads: the saved record, until a live tick has added this
         # tick's readings. A dry run reads it as the "Next best" panel does.
         burn_record = state.get("burn")
+        by_hand = _newest_switch(state) == (current, "manual")
 
         def _walk_on(entries, usage, peers, now):
             """The primary's walk (`dynamic_expiring_walk`) over ``peers``."""
             return dynamic_expiring_walk(
                 current, peers, usage, _headroom_by_account(usage, self._models),
                 self._bars, policies, entries, last_active_at, settings, now,
-                _burn_rate(burn_record, now),
+                _burn_rate(burn_record, now), by_hand,
             )
 
         def _plan_on(entries, usage, oauth_candidates, now):
@@ -3835,6 +3853,18 @@ class AutoSwitchEngine:
                 ahead = _expiring_ahead(
                     [n for n, _, _ in _walk_on(entries, usage, peers, now)], current, walled
                 )
+        elif by_hand and healthy and not walled:
+            # The user chose this account: no step, dwell or sooner reset moves it.
+            detail = (
+                f"active account is healthy ({pct_label(active_headroom)}% headroom, "
+                "not about to wall); you switched here by hand"
+            )
+            if walk:
+                detail += "; " + _plan_note(
+                    _burn_rate(burn_record, now), walk, now, self._bars
+                )
+            self._emit(NoSwitchEvent(reason="below-threshold", detail=detail))
+            return TickOutcome.NO_ACTION
         elif settings.strategy == "dynamic" and trigger == "dynamic-healthy":
             now = self.clock()
             # NOT `_dynamic_rank`: the no-return bar would permanently

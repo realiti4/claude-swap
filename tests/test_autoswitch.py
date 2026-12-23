@@ -8625,14 +8625,12 @@ class TestWarmthAndAlternation:
         )
         assert h.active_number() == 2
 
-    # -- a hand switch is recorded and restarts the dwell -----------------
+    # -- a hand switch is recorded and stands ----------------------------
 
-    def test_a_hand_switch_restarts_the_dwell_and_logs_itself(self, temp_home):
-        """Owner trace: the engine stamped #5 at T, the owner
-        switched 2 -> 5 by hand at T+270 s (nothing stamped), and the dwell
-        read the engine's stale T (662 s), moving the owner off their
-        choice. A hand switch stamps both accounts at its own time, logs
-        itself, and leaves the no-return family (`lastSwitchTo`) alone."""
+    def test_a_hand_switch_outlasts_the_dwell_and_logs_itself(self, temp_home):
+        """A hand switch stamps both accounts at its own time, logs itself, and
+        leaves the no-return family (`lastSwitchTo`) alone; no dwell moves the
+        account the user chose."""
         from claude_swap.settings import set_setting
 
         h = self._harness(temp_home)
@@ -8645,26 +8643,21 @@ class TestWarmthAndAlternation:
         assert h.engine._read_state()["lastSwitchTo"] == "2"
         h.clock.advance(270.0)
         h.switcher.switch_to("1", json_output=True, manual_source="tui")  # the hand 2 -> 1
-        assert h.engine._read_state()["lastSwitchTo"] == "2", (
+        state = h.engine._read_state()
+        assert state["lastSwitchTo"] == "2", (
             "a hand switch must not write the no-return family"
         )
-        log = (h.switcher.backup_dir / "autoswitch-decisions.log").read_text()
+        assert state["lastActiveAt"] == {"1": h.clock.now, "2": h.clock.now}
+        log =(h.switcher.backup_dir / "autoswitch-decisions.log").read_text()
         assert (
             "Switched Account-2 -> Account-1 (acct1@example.invalid) (manual: tui)"
             in log
         ), log
 
         usage = {"1": _usage(30.0), "2": _usage(30.0)}
-        h.clock.advance(392.0)  # T+662: the engine's stale stamp reads 662 s
-        assert h.tick_with_usage(usage) is TickOutcome.NO_ACTION, (
-            "the dwell must count from the hand arrival (392 s), not the "
-            "engine's stale stamp (662 s)"
-        )
-        h.clock.advance(chunk - 392.0)  # a full chunk after the hand arrival
-        h.events.clear()
-        assert h.tick_with_usage(usage) is TickOutcome.SWITCHED
-        sw = next(e for e in h.events if isinstance(e, SwitchEvent))
-        assert sw.trigger == "alternation", sw.trigger
+        h.clock.advance(chunk * 2)
+        assert h.tick_with_usage(usage) is TickOutcome.NO_ACTION
+        assert h.active_number() == 1
 
     def test_last_engine_switch_is_the_later_of_the_engine_and_the_hand(self, temp_home):
         """The pin reads one answer: a hand switch is `manual` and leaves the
@@ -8682,9 +8675,9 @@ class TestWarmthAndAlternation:
         after = h.engine._read_state()
         assert [after[k] for k in engine_keys] == [before[k] for k in engine_keys]
         h.clock.advance(h.engine.settings.alternation_chunk_seconds)
-        usage = {"1": _usage(30.0), "2": _usage(30.0)}
+        usage = {"1": _usage(97.0), "2": _usage(10.0)}
         assert h.tick_with_usage(usage) is TickOutcome.SWITCHED
-        assert last_engine_switch(backup) == (str(h.active_number()), "alternation")
+        assert last_engine_switch(backup) == ("2", "proactive")
 
     def test_a_hand_record_is_opt_in_and_never_the_engines(self, temp_home):
         """Controls: the engine's own call (no `manual_source`) writes no hand line
@@ -19157,14 +19150,6 @@ class TestThePrimaryIsSpentToItsWall:
         )
         assert (h.active_number(), _xw_switch(h).trigger) == (2, "expiring-window")
 
-    def test_a_hand_switch_to_a_partner_returns_to_the_primary_at_once(self, temp_home):
-        h = _xw_harness(temp_home)
-        h.switcher.switch_to("3", json_output=True, manual_source="cli")
-        h.clock.advance(10.0)
-        assert h.active_number() == 3
-        assert _xw_tick(h, self._fleet(h)) is TickOutcome.SWITCHED
-        assert (h.active_number(), _xw_switch(h).trigger) == (2, "expiring-window")
-
     def test_the_pins_wall_landing_is_followed_by_a_switch_to_the_new_primary(self, temp_home):
         h = _xw_harness(temp_home)
         _xw_stamp(h, **{"3": 120.0, "4": 120.0})
@@ -19708,7 +19693,7 @@ def _sc_walk(usage: dict, headroom: dict, plans: dict | None = None, **settings)
     entries = {n: SimpleNamespace(plan=p) for n, p in (plans or {}).items()}
     return dynamic_expiring_walk(
         "1", ["2", "3"], usage, headroom, {}, {}, entries, {},
-        AutoSwitchSettings(strategy="dynamic", **settings), 1_000_000.0, 0.0,
+        AutoSwitchSettings(strategy="dynamic", **settings), 1_000_000.0, 0.0, False,
     )
 
 
@@ -20062,3 +20047,112 @@ class TestAPrimaryThatCannotBeEnteredDoesNotHideTheNext:
         assert h.active_number() == 1
         assert _xw_hold(h).reason == "below-threshold"
         assert "2 expiring account(s) could not be landed on" in _xw_hold(h).detail
+
+
+class TestAHandSwitchStands:
+    """The user put the fleet on 3. 2 resets sooner with 39 points to 99%, 1 later."""
+
+    @staticmethod
+    def _fleet(h, **over) -> dict:
+        usage = {
+            "1": _xw(h, 10.0, 32.0, 6 * _D),
+            "2": _xw(h, 10.0, 60.0, 3 * _H),
+            "3": _xw(h, 10.0, 10.0, 5 * _D),
+            "4": _xw_spent(h),
+        }
+        usage.update(over)
+        return usage
+
+    @staticmethod
+    def _hand(h) -> None:
+        h.switcher.switch_to("3", json_output=True, manual_source="cli")
+        h.clock.advance(5.0)
+
+    def _held(self, h, usage) -> str:
+        h.events.clear()
+        assert _xw_tick(h, usage) is TickOutcome.NO_ACTION
+        assert h.active_number() == 3
+        assert _xw_hold(h).reason == "below-threshold"
+        assert "you switched here by hand" in _xw_hold(h).detail
+        return _xw_hold(h).detail
+
+    def test_a_sooner_reset_does_not_undo_it_after_a_restart_or_hours(self, temp_home):
+        h = _xw_harness(temp_home)
+        self._hand(h)
+        assert "#3: " in self._held(h, self._fleet(h))
+        h.clock.advance(2 * _H)
+        self._held(h, self._fleet(h, **{"2": _xw(h, 10.0, 60.0, 1 * _H)}))
+
+    @pytest.mark.parametrize(
+        "three",
+        [{"five_hour": {"pct": 10.0}, "seven_day": {"pct": 10.0}}, {"five_hour": {"pct": 10.0}}],
+        ids=["no-known-reset", "no-7d-reading"],
+    )
+    def test_an_untouched_active_stands_too(self, temp_home, three):
+        h = _xw_harness(temp_home)
+        self._hand(h)
+        self._held(h, self._fleet(h, **{"3": three}))
+
+    @pytest.mark.parametrize("chunk", [20.0, 0.0], ids=["step", "dwell"])
+    def test_neither_the_step_nor_the_dwell_moves_it(self, temp_home, chunk):
+        h = _xw_harness(temp_home, alternation_chunk_pct=chunk)
+        self._hand(h)
+        h.clock.advance(1 * _H)
+        since = h.state()["lastActiveAt"]["3"]
+        _xw_state(h, alternation={
+            "account": "3", "since": since, "anchor": 10.0, "rise": 20.0,
+            "ran": True, "levels": {"5h": 10.0, "7d": 10.0},
+        })
+        unknown = {"five_hour": {"pct": 10.0}, "seven_day": {"pct": 10.0}}
+        self._held(h, {"1": unknown, "2": unknown, "3": unknown, "4": _xw_spent(h)})
+
+    @pytest.mark.parametrize("three_reset", [True, False], ids=["reset", "no-reset"])
+    @pytest.mark.parametrize(("burn", "moves"), [(30.0, False), (20.0, True)])
+    def test_only_the_sooner_accounts_room_moves_it(
+        self, temp_home, burn, moves, three_reset
+    ):
+        """2's 39 points in 3 h lapse at 20 points an hour (half of it spends 30) and
+        not at 30; 3's own 89 points count for nothing."""
+        h = _xw_harness(temp_home)
+        self._hand(h)
+        _xw_burn(h, burn)
+        usage = self._fleet(h)
+        if not three_reset:
+            del usage["3"]["seven_day"]["resets_at"]
+        if not moves:
+            self._held(h, usage)
+            return
+        assert _xw_tick(h, usage) is TickOutcome.SWITCHED
+        assert (h.active_number(), _xw_switch(h).trigger) == (2, "expiring-window")
+
+    @pytest.mark.parametrize("seven", [{"pct": 10.0}, None], ids=["reading", "none"])
+    def test_its_wall_moves_it(self, temp_home, seven):
+        h = _xw_harness(temp_home)
+        self._hand(h)
+        walled = {"five_hour": {"pct": 99.0}}
+        if seven:
+            walled["seven_day"] = {**seven, "resets_at": _iso_at(h.clock.now + 5 * _D)}
+        assert _xw_tick(h, self._fleet(h, **{"3": walled})) is TickOutcome.SWITCHED
+        assert (h.active_number(), _xw_switch(h).trigger) == (2, "proactive")
+
+    @pytest.mark.parametrize("later", ["engine", "pin"])
+    def test_a_later_switch_ends_it(self, temp_home, later):
+        h = _xw_harness(temp_home)
+        self._hand(h)
+        if later == "engine":
+            _xw_state(
+                h, lastSwitchAt=h.clock.now, lastSwitchTo="3",
+                lastSwitchTrigger="proactive",
+            )
+        else:
+            record_limit_switch(h.switcher, {"number": 3})
+        h.clock.advance(400.0)
+        assert _xw_tick(h, self._fleet(h)) is TickOutcome.SWITCHED
+        assert (h.active_number(), _xw_switch(h).trigger) == (2, "expiring-window")
+
+    def test_consume_first_still_takes_the_sooner_reset(self, temp_home):
+        h = _xw_harness(temp_home)
+        h.settings = replace(h.settings, strategy="consume-first")
+        self._hand(h)
+        assert _xw_tick(h, self._fleet(h)) is TickOutcome.SWITCHED
+        assert (h.active_number(), _xw_switch(h).trigger) == (2, "consume-first")
