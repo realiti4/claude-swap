@@ -9203,7 +9203,17 @@ class ClaudeAccountSwitcher:
                 # backup moving since the pre-lock read, or `live` being the
                 # older login: of an earlier sign-in, or an earlier generation
                 # of the same one.
-                backup_now = self._read_account_credentials(account_num, email)
+                backup_now, unreadable = self._read_account_credentials_ex(
+                    account_num, email
+                )
+                if unreadable:
+                    # It may hold a newer login or this one's successor.
+                    self._store._log_detected_login(
+                        creds, slot=account_num,
+                        outcome="refused: backup unreadable",
+                        email=email, uuid=own_uuid,
+                    )
+                    return
                 if oauth.credential_fingerprint(
                     backup_now
                 ) != oauth.credential_fingerprint(backup):
@@ -9234,10 +9244,9 @@ class ClaudeAccountSwitcher:
                 # an undated side is none (the fingerprint differs for a
                 # rotation too, and the check above only refuses an older
                 # login).
-                is_login = (
-                    not backup_now
-                    and not self._read_account_credentials_ex(account_num, email)[1]
-                ) or self._live_is_a_newer_login(live, backup_now)
+                is_login = not backup_now or self._live_is_a_newer_login(
+                    live, backup_now
+                )
                 self._write_account_credentials(account_num, email, live)
                 if is_login:
                     # A /login, not a rotation: the strike, backoff and no-plan

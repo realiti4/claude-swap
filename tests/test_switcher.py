@@ -5546,6 +5546,10 @@ class TestActiveAccountRefresh:
                  switcher, "_read_account_credentials",
                  return_value=self._EXPIRED,
              ), \
+             patch.object(
+                 switcher, "_read_account_credentials_ex",
+                 return_value=(self._EXPIRED, False),
+             ), \
              patch.object(switcher, "_write_account_credentials") as write_backup, \
              patch("claude_swap.oauth.fetch_oauth_profile", **kwargs) as mock_probe, \
              patch("claude_swap.oauth.try_fetch_usage_for_account",
@@ -5696,6 +5700,9 @@ class TestActiveAccountRefresh:
         ), patch.object(
             switcher, "_read_account_credentials", return_value=self._EXPIRED
         ), patch.object(
+            switcher, "_read_account_credentials_ex",
+            return_value=(self._EXPIRED, False),
+        ), patch.object(
             switcher, "_write_account_credentials"
         ) as write_backup, patch(
             "claude_swap.oauth.fetch_oauth_profile",
@@ -5789,11 +5796,12 @@ class TestActiveAccountRefresh:
     @pytest.mark.parametrize("unreadable", [False, True], ids=["absent", "unreadable"])
     def test_a_login_seeding_an_empty_backup_clears_the_row(
         self, temp_home: Path, mock_claude_config: Path,
-        sample_sequence_data: dict, unreadable: bool,
+        sample_sequence_data: dict, caplog, unreadable: bool,
     ):
         """With no stored backup there is no rotation to protect, so the seed
         is a login and clears what described the credential it replaces. A
-        backup that merely could not be read is not an absent one."""
+        backup that merely could not be read is not an absent one: it may
+        hold a newer login, so nothing is written over it."""
         switcher = self._switcher(sample_sequence_data)
         state = self._no_plan_row_behind_a_429(switcher)
         before = state()
@@ -5801,12 +5809,19 @@ class TestActiveAccountRefresh:
 
         with patch.object(
             switcher, "_read_account_credentials_ex", return_value=("", unreadable)
-        ):
+        ), patch.object(
+            switcher, "_write_account_credentials",
+            wraps=switcher._write_account_credentials,
+        ) as write, caplog.at_level(logging.INFO, logger="claude-swap"):
             self._resync(switcher, self._login_blob("rt-new", 1_010_000))
 
-        stored = switcher._read_account_credentials("1", "test@example.com")
-        assert json.loads(stored)["claudeAiOauth"]["refreshToken"] == "rt-new"
-        assert state() == (before if unreadable else (None, None, None))
+        if unreadable:
+            write.assert_not_called()
+            assert "outcome=refused: backup unreadable" in caplog.text
+            assert state() == before
+        else:
+            write.assert_called_once()
+            assert state() == (None, None, None)
 
     @pytest.mark.parametrize(
         "backup_at,live_at", [(None, 1_010_000), (1_000_000, None)],
@@ -6043,7 +6058,8 @@ class TestActiveAccountRefresh:
         write_backup.assert_not_called()
 
     def test_resync_refuses_when_backup_already_holds_a_newer_generation(
-        self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict
+        self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict,
+        caplog,
     ):
         """The interleaving: the consume gate releases the lock during
         its POST and persists the successor to the backup ALONE. A switch
@@ -6080,15 +6096,21 @@ class TestActiveAccountRefresh:
         ), patch.object(
             switcher, "_read_account_credentials", return_value=successor
         ), patch.object(
+            switcher, "_read_account_credentials_ex",
+            return_value=(successor, False),
+        ), patch.object(
             switcher, "_write_account_credentials"
         ) as write_backup, patch(
             "claude_swap.oauth.fetch_oauth_profile",
             return_value=self._PROFILE_SELF,
-        ), patch.object(switcher, "_run_usage_fetches") as run_fetches:
+        ), patch.object(
+            switcher, "_run_usage_fetches"
+        ) as run_fetches, caplog.at_level(logging.INFO, logger="claude-swap"):
             switcher._collect_usage_entries(info)
 
         run_fetches.assert_not_called()  # premise: the backoff blocked it
         write_backup.assert_not_called()
+        assert "outcome=refused: backup already newer" in caplog.text
 
     def test_accounts_snapshot_reconcile_carries_by_fingerprint_not_local_expiry(
         self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict
