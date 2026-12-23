@@ -2310,9 +2310,6 @@ def serving_port(switcher, *, connect_timeout: float = 2.0) -> int | None:
     return port if _port_answers(port, connect_timeout) else None
 
 
-_MINT_STALL_WEDGE_S = 60.0  # matches cswap-pin's own bound, proxy.py _serving_can_pin
-
-
 def _health_bytes(port: int, timeout: float) -> bytes:
     """One loopback GET /health body. Raises whatever the round trip raises."""
     import urllib.request
@@ -2343,83 +2340,6 @@ def _health_pid(port: int, timeout: float) -> int | None:
     return pid if isinstance(pid, int) and not isinstance(pid, bool) else None
 
 
-def _daemon_can_pin(port: int, *, timeout: float) -> tuple[bool | None, str]:
-    """`/health`'s serving verdict and the reason for it. None with no
-    verdict at all — unreachable or non-JSON — collapses two causes into one
-    signal on purpose: neither says whether the pin can read the token, only
-    that this probe cannot tell. The reason travels WITH the verdict because
-    the causes of a False do not share one repair (below), and a caller that
-    sees only True/False/None cannot say which one happened.
-
-    ``can_pin`` alone is not the pin's own serving verdict: the pin's own
-    reader (``_serving_can_pin``) refuses once ``mint_stalled_s`` exceeds
-    `_MINT_STALL_WEDGE_S`, before it ever looks at ``can_pin`` -- the mint
-    lock forces ``can_pin`` true while busy so a false reading does not
-    trigger a port recycle. Mirrored here, or this probe calls OK a pin the
-    pin itself would already call not-serving. A body with no
-    ``mint_stalled_s`` (an old daemon) is read as not stalled, never as
-    NOT-OK.
-
-    A connection this function receives already passed `_port_answers`'s raw
-    connect, so a bare socket timeout or a reset mid-response here
-    (`TimeoutError`, `http.client.RemoteDisconnected` -- not a refused
-    connection, which `_port_answers` would already have ruled out) is the
-    daemon accepting TCP and never answering -- the same wedge the pin's own
-    reader treats as not-serving, not "no verdict".
-    """
-    import http.client
-
-    try:
-        body = _health_bytes(port, timeout)
-    except (TimeoutError, http.client.RemoteDisconnected):
-        return False, "accepted a connection but never answered /health"
-    except Exception:  # noqa: BLE001 — unreachable: no verdict
-        return None, "the daemon is unreachable"
-    try:
-        data = json.loads(body.decode())
-    except Exception:  # noqa: BLE001 — malformed: no verdict
-        data = None
-    if not isinstance(data, dict):
-        return None, "/health returned unparseable JSON"
-    stalled = data.get("mint_stalled_s")
-    if isinstance(stalled, (int, float)) and stalled > _MINT_STALL_WEDGE_S:
-        return False, f"mint stalled {stalled:.0f}s past the {_MINT_STALL_WEDGE_S:.0f}s wedge"
-    can_pin = data.get("can_pin")
-    if can_pin is None:
-        return None, "/health carries no can_pin verdict"
-    return can_pin, ("can_pin=true" if can_pin else "can_pin=false")
-
-
-def _pin_state(switcher, *, connect_timeout: float = 2.0) -> tuple[str, str]:
-    """``cswap pin --state``'s verdict and detail: OK / NOT-OK / UNKNOWN.
-
-    The wiring half reuses `_dead_wired_configs` -- "should any wiring be
-    removed" is already the staleness verdict `--ensure` clears on, so a
-    stale wired port is NOT-OK without a second implementation of the
-    config walk. The token half only asks a daemon `serving_port` already
-    located: nothing served means nothing to ask, UNLESS a pin is still
-    RECORDED (`_pinned_email_now`) -- `--ensure` clears a dead wiring without
-    touching that record, so "nothing served" alone would read a pin
-    `--ensure` just tore down as a healthy unpinned machine. A served daemon
-    that can't say either way is UNKNOWN, not NOT-OK -- that distinction is
-    the entire point of this verb.
-    """
-    dead = _dead_wired_configs(switcher, connect_timeout=connect_timeout)
-    if dead:
-        return "NOT-OK", f"{len(dead)} wired config(s) not answering on their own port"
-    port = serving_port(switcher, connect_timeout=connect_timeout)
-    if port is None:
-        if _pinned_email_now(switcher) is not None:
-            return "NOT-OK", "a pin is recorded but nothing is wired or serving"
-        return "OK", "nothing wired, nothing served"
-    can_pin, why = _daemon_can_pin(port, timeout=connect_timeout)
-    if can_pin is None:
-        return "UNKNOWN", f"the daemon on port {port} gave no verdict on /health ({why})"
-    if can_pin:
-        return "OK", f"serving on port {port}, {why}"
-    return "NOT-OK", f"serving on port {port}, {why}"
-
-
 def run(
     switcher,
     account: str | None,
@@ -2443,8 +2363,8 @@ def run(
     # is the contract, not an accident: `--ensure`, `--set_port`, `--desktop`,
     # `--connectors`, `--get_port`, `--get_certdir`, `--state`, `--heal` and
     # `--clear` are the commands a user reaches for when the pin is the broken
-    # thing. Each is answered from cswap's own files. Only pinning itself needs
-    # the package, so only it resolves one.
+    # thing. Each can be answered from cswap's own files (`--state` asks the
+    # package first, when it can answer). Only pinning itself needs one.
     if ensure:
         # The launch contract, which `--heal` deliberately does not make. An
         # rc hook calls this before EVERY `claude`, so it never fails (every
@@ -2562,7 +2482,19 @@ def run(
         import sys
 
         try:
-            verdict, detail = _pin_state(switcher)
+            # The verdict is cswap-pin's. `_live_impl` is None for a package
+            # that is absent or fails to import; the getattr covers one that
+            # has no `pin_state`.
+            ask = getattr(_live_impl(), "pin_state", None)
+            if ask is not None:
+                verdict, detail = ask(switcher)
+            elif _wiring_present(switcher) or _pinned_email_now(switcher) is not None:
+                verdict, detail = "NOT-OK", (
+                    "a pin wiring or record is left, and no usable cswap-pin "
+                    "can check it"
+                )
+            else:
+                verdict, detail = "OK", "nothing wired, nothing recorded"
         except Exception as exc:  # noqa: BLE001 — no verdict, not a crash
             verdict, detail = "UNKNOWN", f"the probe raised: {_safe(exc)}"
         print(verdict)

@@ -12922,250 +12922,157 @@ class TestTheSwitchSplicesTheDaemonsFresherIdentity:
 
 
 class TestThePinStateVerb:
-    """`cswap pin --state`: one word on stdout, exit 0 always. A caller's
-    `grep -c OK` must not see an unreachable host and a broken pin merge
-    into one number, so UNKNOWN has to stay distinguishable from NOT-OK.
+    """`cswap pin --state`: one word on stdout, the detail on stderr, exit 0
+    always, so a caller's `grep -c OK` cannot merge an unreachable host with a
+    broken pin.
 
-    Covers `WiredStale` x `ServingDaemon` x `HealthVerdict` x `PinnedRecord`
-    (the last only asked when nothing is served): a stale wiring or a
-    can_pin=false daemon is NOT-OK, a served daemon with no verdict is
-    UNKNOWN (not NOT-OK), and nothing served with no pin ever recorded is
-    the only OK.
-    """
+    The verdict is cswap-pin's `pin_state`. Without a package that has one,
+    cswap reads its own files: NOT-OK when a wiring or a pin record is left,
+    else OK."""
 
-    def _sw(self, tmp_path):
+    def _sw(self, tmp_path, monkeypatch, *, wired_port=None, record=False):
         import types
 
-        backup = tmp_path / "backup"
-        (backup / "pin-proxy").mkdir(parents=True)
-        return types.SimpleNamespace(backup_dir=backup)
-
-    def test_nothing_wired_nothing_served_is_ok(self, tmp_path, monkeypatch, capsys):
-        """`no / no / none`: an unpinned machine has nothing to ask."""
-        from claude_swap import pin
-
-        monkeypatch.setattr(pin, "_dead_wired_configs", lambda *a, **k: [])
-        rc = pin.run(self._sw(tmp_path), None, state=True)
-        assert rc == 0
-        assert capsys.readouterr().out.strip() == "OK"
-
-    def test_the_daemon_half_decides_ok_or_not_ok(self, tmp_path, monkeypatch, capsys):
-        """`no / yes / ok` is the OK row. `no / yes /
-        bad` is row 2b, the token half fails: the same word as row 2a from a
-        different probe, which is why both must be driven."""
-        from claude_swap import pin
-
-        monkeypatch.setattr(pin, "_dead_wired_configs", lambda *a, **k: [])
-        monkeypatch.setattr(pin, "serving_port", lambda *a, **k: 4242)
-        for verdict, word in (((True, "can_pin=true"), "OK"),
-                              ((False, "can_pin=false"), "NOT-OK")):
-            monkeypatch.setattr(pin, "_daemon_can_pin", lambda *a, _v=verdict, **k: _v)
-            rc = pin.run(self._sw(tmp_path / word), None, state=True)
-            assert rc == 0
-            assert capsys.readouterr().out.strip() == word, verdict
-
-    def test_stale_wiring_is_not_ok(self, tmp_path, monkeypatch, capsys):
-        """`yes / no / none`: row 2a, the wiring half fails.
-
-        A spy, not a raise: `run()`'s own `except Exception` would swallow
-        an `AssertionError` raised from inside `serving_port` and report
-        UNKNOWN, masking the very thing this test checks. Recording the call
-        and asserting on it AFTER `pin.run` returns keeps the failure named.
-        """
-        from claude_swap import pin
-
-        monkeypatch.setattr(pin, "_dead_wired_configs",
-                             lambda *a, **k: [tmp_path / "cfg.json"])
-        calls = []
-        monkeypatch.setattr(pin, "serving_port",
-                             lambda *a, **k: calls.append(1) or 4242)
-        rc = pin.run(self._sw(tmp_path), None, state=True)
-        assert rc == 0
-        assert capsys.readouterr().out.strip() == "NOT-OK"
-        assert not calls, "the token probe ran despite a stale wiring"
-
-    def test_pinned_but_nothing_served_is_not_ok(self, tmp_path, monkeypatch, capsys):
-        """A pin `--ensure` just tore down (dead wiring cleared, no daemon
-        restarted yet) must not read the same as a machine that was never
-        pinned: `_pinned_email_now` still names the record, and only that
-        record's absence makes `nothing served` an honest OK."""
-        import json as _json
-
-        from claude_swap import pin
+        import claude_swap.paths as paths
         from claude_swap.settings import settings_path
 
-        sw = self._sw(tmp_path)
-        settings_path(sw.backup_dir).write_text(_json.dumps(
-            {"remoteControl": {"pinnedEmail": "a@example.com"}}))
-        monkeypatch.setattr(pin, "_dead_wired_configs", lambda *a, **k: [])
-        rc = pin.run(sw, None, state=True)
-        assert rc == 0
-        assert capsys.readouterr().out.strip() == "NOT-OK"
+        backup = tmp_path / "backup"
+        backup.mkdir()
+        cfg = _cfg(tmp_path, "cfgdir", wired_port, marker=wired_port is not None)
+        monkeypatch.setattr(paths, "get_global_config_path", lambda: cfg)
+        monkeypatch.setattr(paths, "get_default_global_config_path", lambda: cfg)
+        if record:
+            settings_path(backup).write_text(json.dumps(
+                {"remoteControl": {"pinnedEmail": "a@example.com"}}))
+        return types.SimpleNamespace(backup_dir=backup)
 
-    def test_not_ok_names_a_mint_stall_not_a_false_can_pin(self, tmp_path, monkeypatch, capsys):
-        """A stalled mint and a plain `can_pin: false` are the same word,
-        NOT-OK, but different repairs -- the detail must name the one that
-        actually happened, not assume the field this probe started with."""
+    def _no_package(self, monkeypatch):
         from claude_swap import pin
 
-        monkeypatch.setattr(pin, "_dead_wired_configs", lambda *a, **k: [])
-        monkeypatch.setattr(pin, "serving_port", lambda *a, **k: 4242)
-        monkeypatch.setattr(
-            pin, "_daemon_can_pin",
-            lambda *a, **k: (False, "mint stalled 90s past the 60s wedge"))
-        rc = pin.run(self._sw(tmp_path), None, state=True)
-        assert rc == 0
-        captured = capsys.readouterr()
-        assert captured.out.strip() == "NOT-OK"
-        assert "stall" in captured.err, captured.err
-        assert "can_pin=false" not in captured.err, captured.err
+        def _absent():
+            raise ClaudeSwitchError("not installed")
 
-    def test_daemon_with_no_verdict_is_unknown(self, tmp_path, monkeypatch, capsys):
-        """`no / yes / none`: row 3, THE CONTROL that separates UNKNOWN
-        from NOT-OK. Without this row a verb that maps every non-OK probe
-        outcome to NOT-OK passes every other row in this class too."""
+        monkeypatch.setattr(pin, "_impl", _absent)
+
+    def _state(self, sw, capsys):
         from claude_swap import pin
 
-        monkeypatch.setattr(pin, "_dead_wired_configs", lambda *a, **k: [])
-        monkeypatch.setattr(pin, "serving_port", lambda *a, **k: 4242)
-        monkeypatch.setattr(pin, "_daemon_can_pin", lambda *a, **k: (None, "no verdict"))
-        rc = pin.run(self._sw(tmp_path), None, state=True)
-        assert rc == 0
+        assert pin.run(sw, None, state=True) == 0
         captured = capsys.readouterr()
-        out = captured.out.strip()
-        assert out == "UNKNOWN", out
+        assert captured.out in ("OK\n", "NOT-OK\n", "UNKNOWN\n"), captured.out
         assert captured.err.strip(), "no detail on stderr"
+        return captured.out.strip(), captured.err
 
-    def test_a_probe_raise_still_exits_0(self, tmp_path, monkeypatch, capsys):
-        """EXIT 0 ON EVERY PATH, including a raise from a probe: that is
-        the property `--state` exists to give a caller in the first place."""
+    def test_an_unpinned_host_is_ok(self, tmp_path, monkeypatch, capsys):
+        self._no_package(monkeypatch)
+        assert self._state(self._sw(tmp_path, monkeypatch), capsys)[0] == "OK"
+
+    def test_a_record_with_nothing_wired_is_not_ok(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        """What `--ensure` leaves after clearing a dead wiring."""
+        self._no_package(monkeypatch)
+        sw = self._sw(tmp_path, monkeypatch, record=True)
+        assert self._state(sw, capsys)[0] == "NOT-OK"
+
+    def test_a_dead_wiring_is_not_ok(self, tmp_path, monkeypatch, capsys):
+        self._no_package(monkeypatch)
+        sw = self._sw(tmp_path, monkeypatch, wired_port=_dead_port())
+        assert self._state(sw, capsys)[0] == "NOT-OK"
+
+    def test_a_probe_raise_is_unknown(self, tmp_path, monkeypatch, capsys):
         from claude_swap import pin
 
         def _boom(*a, **k):
             raise OSError("disk gone")
 
-        monkeypatch.setattr(pin, "_dead_wired_configs", _boom)
-        rc = pin.run(self._sw(tmp_path), None, state=True)
-        assert rc == 0
-        captured = capsys.readouterr()
-        assert captured.out.strip() == "UNKNOWN"
-        assert "disk gone" in captured.err, captured.err
+        self._no_package(monkeypatch)
+        sw = self._sw(tmp_path, monkeypatch)
+        monkeypatch.setattr(pin, "_each_config", _boom)
+        word, detail = self._state(sw, capsys)
+        assert word == "UNKNOWN"
+        assert "disk gone" in detail
 
-
-class TestDaemonCanPinReadsHealth:
-    """`_daemon_can_pin` is the only genuinely new probe `--state` needed --
-    `_dead_wired_configs` and `serving_port` are exercised at length
-    elsewhere in this file. Unreachable, malformed JSON and a missing
-    `can_pin` field must all collapse to the same "no verdict" (None): none
-    of them says whether the pin can read the token, only that this probe
-    cannot tell."""
-
-    def _stub_urlopen(self, monkeypatch, body=b"", *, raises=None):
-        """Stubs the OPENER `_daemon_can_pin` builds, not `urlopen` itself --
-        it calls `build_opener(...).open(...)` so a real proxy env var
-        cannot redirect a loopback probe. Returns the list of handler tuples
-        `build_opener` was called with, for the bypass test below."""
-        calls = []
-
-        class _Resp:
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *a):
-                return False
-
-            def read(self):
-                return body
-
-        class _Opener:
-            def open(self, url, timeout=None):
-                if raises is not None:
-                    raise raises
-                return _Resp()
-
-        def _build_opener(*handlers):
-            calls.append(handlers)
-            return _Opener()
-
-        monkeypatch.setattr("urllib.request.build_opener", _build_opener)
-        return calls
-
-    def test_the_health_body_decides_the_verdict(self, monkeypatch):
-        from claude_swap import pin
-
-        for body, verdict, why in (
-            (b'{"can_pin": true}', True, "can_pin true"),
-            (b'{"can_pin": false}', False, "can_pin false"),
-            (b'{"ok": true}', None, "an old daemon whose /health predates the field"),
-            (b"not json", None, "malformed json"),
-            (b"[1, 2, 3]", None, "valid json but not an object: no can_pin on it"),
-            # Exactly at the wedge is not past it: mirrors the pin's own strict
-            # `>`, not `>=`.
-            (b'{"can_pin": true, "mint_stalled_s": 60.0}', True, "at the wedge"),
-            # Every HEALTHY 0.1.262 daemon publishes `mint_stalled_s` on every
-            # response, `null` when nothing is stalled: the live common case,
-            # distinct from a field genuinely absent (an old daemon).
-            (b'{"can_pin": true, "mint_stalled_s": null}', True, "explicit null"),
-            # The wedge check runs before `can_pin` is even read, so it
-            # overrides a missing field too, not only `can_pin: true`.
-            (b'{"mint_stalled_s": 90.0}', False, "past the wedge, no can_pin"),
-        ):
-            self._stub_urlopen(monkeypatch, body)
-            assert pin._daemon_can_pin(4242, timeout=1.0)[0] is verdict, why
-
-    def test_unreachable_is_no_verdict(self, monkeypatch):
-        from claude_swap import pin
-
-        self._stub_urlopen(monkeypatch, raises=OSError("connection refused"))
-        assert pin._daemon_can_pin(4242, timeout=1.0)[0] is None
-
-    def test_accepts_tcp_but_never_answers_is_not_can_pin(self, monkeypatch):
-        """A connection this probe receives already passed `_port_answers`'s
-        raw connect, so a plain socket timeout here -- not a refused or reset
-        connection -- is a daemon accepting TCP and never responding: the
-        same wedge the pin's own reader (`_serving_can_pin`) calls
-        not-serving, not "no verdict"."""
-        from claude_swap import pin
-
-        self._stub_urlopen(monkeypatch, raises=TimeoutError("timed out"))
-        assert pin._daemon_can_pin(4242, timeout=1.0)[0] is False
-
-    def test_accepts_tcp_but_drops_mid_response_is_not_can_pin(self, monkeypatch):
-        """Same wedge, the other way it shows up: the daemon accepts, starts
-        answering, then the connection resets before a response arrives."""
-        import http.client
+    def _package_with(self, monkeypatch, pin_state):
+        import types
 
         from claude_swap import pin
 
-        self._stub_urlopen(
-            monkeypatch, raises=http.client.RemoteDisconnected("disconnected"))
-        assert pin._daemon_can_pin(4242, timeout=1.0)[0] is False
+        monkeypatch.setattr(
+            pin, "_impl", lambda: types.SimpleNamespace(pin_state=pin_state))
 
-    def test_mint_stalled_past_wedge_is_not_can_pin(self, monkeypatch):
-        """The pin's own consumer (`proxy.py _serving_can_pin`) reads
-        `can_pin` only after checking this same wedge; a reader of the same
-        `/health` body that skips it calls OK a pin the pin itself would
-        already refuse to serve from."""
+    @pytest.mark.parametrize("word", ["OK", "NOT-OK", "UNKNOWN"])
+    def test_the_word_and_the_detail_are_the_pins(
+        self, tmp_path, monkeypatch, capsys, word
+    ):
+        """cswap's own files do not overrule it: they would say NOT-OK here."""
+        sw = self._sw(tmp_path, monkeypatch, record=True)
+        asked = []
+        self._package_with(
+            monkeypatch, lambda s: asked.append(s) or (word, "the pin's reason"))
+        assert self._state(sw, capsys) == (word, "the pin's reason\n")
+        assert asked == [sw]
+
+    def test_a_raise_from_the_pin_is_unknown(self, tmp_path, monkeypatch, capsys):
+        def _boom(switcher):
+            raise OSError("daemon record gone")
+
+        self._package_with(monkeypatch, _boom)
+        word, detail = self._state(self._sw(tmp_path, monkeypatch), capsys)
+        assert word == "UNKNOWN"
+        assert "daemon record gone" in detail
+
+    @pytest.mark.parametrize("package", ["absent", "too-old", "raises-at-import"])
+    @pytest.mark.parametrize(
+        "left, word", [("wiring", "NOT-OK"), ("record", "NOT-OK"), ("nothing", "OK")])
+    def test_a_pin_that_cannot_answer_leaves_it_to_cswaps_own_files(
+        self, tmp_path, monkeypatch, capsys, package, left, word
+    ):
+        import socket
+        import types
+
         from claude_swap import pin
 
-        self._stub_urlopen(
-            monkeypatch, b'{"can_pin": true, "mint_stalled_s": 90.0}')
-        can_pin, why = pin._daemon_can_pin(4242, timeout=1.0)
-        assert can_pin is False
-        assert "stall" in why, why
+        def _impl():
+            if package == "absent":
+                raise ClaudeSwitchError("not installed")
+            if package == "raises-at-import":
+                raise RuntimeError("cryptography is broken")
+            return types.SimpleNamespace()
 
+        monkeypatch.setattr(pin, "_impl", _impl)
+        # A wiring whose port answers: that it is left is what decides.
+        with socket.create_server(("127.0.0.1", 0)) as live:
+            sw = self._sw(
+                tmp_path, monkeypatch, record=left == "record",
+                wired_port=live.getsockname()[1] if left == "wiring" else None)
+            assert self._state(sw, capsys)[0] == word
+
+
+class TestTheHealthProbeGoesDirect:
     def test_bypasses_the_environments_proxy_settings(self, monkeypatch):
-        """A loopback health check must not be routed through `http_proxy`:
-        this box's own proxy chain has no reason to exempt 127.0.0.1, and a
-        probe of OUR daemon redirected through it would misread a healthy
-        pin as unreachable."""
+        """A loopback health check must not be routed through `http_proxy`: a
+        host's proxy chain has no reason to exempt 127.0.0.1, and a probe of
+        our own daemon redirected through it would read a live daemon as
+        dead."""
+        import io
         import urllib.request
 
         from claude_swap import pin
 
-        calls = self._stub_urlopen(monkeypatch, b'{"can_pin": true}')
-        assert pin._daemon_can_pin(4242, timeout=1.0)[0] is True
-        assert calls, "build_opener was never called"
+        calls = []
+
+        def _build_opener(*handlers):
+            calls.append(handlers)
+
+            class _Opener:
+                def open(self, url, timeout=None):
+                    return io.BytesIO(b'{"pin_proxy": true, "pid": 7}')
+
+            return _Opener()
+
+        monkeypatch.setattr(urllib.request, "build_opener", _build_opener)
+        assert pin._health_pid(4242, 1.0) == 7
         assert any(
             isinstance(h, urllib.request.ProxyHandler) and h.proxies == {}
             for h in calls[0]
