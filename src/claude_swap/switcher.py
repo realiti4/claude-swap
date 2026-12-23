@@ -1320,6 +1320,25 @@ class ClaudeAccountSwitcher:
                 creds, slot=None, outcome="ignored: degraded read",
             )
 
+    def _is_new_login(
+        self, account_num: str, email: str, credentials: str
+    ) -> bool:
+        """Whether ``credentials`` is another login than the slot stores.
+        Asked before the write, so the roster's ``added`` can follow it.
+        An unreadable stored login counts as new, so a login the user stores
+        is never left barred."""
+        stored = self._read_account_credentials(account_num, email)
+        return oauth.credential_fingerprint(stored) != oauth.credential_fingerprint(
+            credentials
+        )
+
+    def _stamp_login(self, account_num: str) -> None:
+        """Move the slot's ``added`` stamp: it stores another login now. The
+        caller holds ``self.lock_file``."""
+        data = self._get_sequence_data()
+        data["accounts"][account_num]["added"] = get_timestamp()
+        self._write_json(self.sequence_file, data)
+
     def _write_account_credentials(
         self, account_num: str, email: str, credentials: str,
         *, attributed: bool = False,
@@ -5471,6 +5490,10 @@ class ClaudeAccountSwitcher:
                     "quarantine (%s); it stays out of collect passes until "
                     "one observes the new credential.", owner, e,
                 )
+            # An empty slot, or a later refresh lifetime: a login for sure,
+            # which an `add` after this would see as already stored.
+            if not stored or newer_login(live_at, stored_at):
+                self._stamp_login(owner)
             # Never moves `activeAccountNumber` here either -- see the
             # comment on the identical-bytes branch above.
             self._store._log_detected_login(
@@ -6341,6 +6364,7 @@ class ClaudeAccountSwitcher:
                         f"Alias '{alias}' is already used by account {conflict}"
                     )
 
+            new_login = self._is_new_login(account_num, current_email, current_creds)
             self._write_account_credentials(account_num, current_email, current_creds)
             self._store._sync_active_credentials_file_to_adopted_login(
                 current_creds, slot=account_num, email=current_email,
@@ -6350,6 +6374,8 @@ class ClaudeAccountSwitcher:
                 [account_num], {account_num: (current_email, current_org_uuid)}
             )
 
+            if new_login:
+                data["accounts"][account_num]["added"] = get_timestamp()
             if alias is not None:
                 data["accounts"][account_num]["alias"] = alias
 
@@ -6419,6 +6445,10 @@ class ClaudeAccountSwitcher:
                 and prior.get("organizationUuid", "") == current_org_uuid
             ):
                 carried = self._carried_settings(prior)
+                if prior.get("added") and not self._is_new_login(
+                    account_num, current_email, current_creds
+                ):
+                    carried["added"] = prior["added"]
             if migrate_from:
                 carried.update(self._carried_settings(data["accounts"][migrate_from]))
 
@@ -6631,6 +6661,7 @@ class ClaudeAccountSwitcher:
                 raise ConfigError(
                     f"Existing account metadata for {email} is inconsistent"
                 )
+            new_login = self._is_new_login(account_num, email, credentials)
             self._write_account_credentials(account_num, email, credentials)
             self._write_account_config(account_num, email, config)
             # A refreshed credential invalidates any dead-token quarantine on this
@@ -6640,6 +6671,8 @@ class ClaudeAccountSwitcher:
             self._usage_store.clear_dead_token(
                 [account_num], {account_num: (email, "")}
             )
+            if new_login:
+                data["accounts"][account_num]["added"] = get_timestamp()
             data["lastUpdated"] = get_timestamp()
             self._write_json(self.sequence_file, data)
             kind_label = "API key" if is_api_key else "token"
@@ -6692,6 +6725,10 @@ class ClaudeAccountSwitcher:
                 and prior.get("organizationUuid", "") == ""
             ):
                 carried = self._carried_settings(prior)
+                if prior.get("added") and not self._is_new_login(
+                    account_num, email, credentials
+                ):
+                    carried["added"] = prior["added"]
             if migrate_from:
                 carried.update(self._carried_settings(data["accounts"][migrate_from]))
 
@@ -7057,6 +7094,10 @@ class ClaudeAccountSwitcher:
                     # A failed write included: the slot holds the new login
                     # either way, and the message below says how to finish.
                     activation_error = e
+            if outcome == "updated":
+                # A sign-in is always a new login. Stamped after the
+                # credential, so a failed write never claims one.
+                self._stamp_login(account_num)
 
         if outcome == "unmanaged":
             print(
@@ -9040,6 +9081,9 @@ class ClaudeAccountSwitcher:
                 self._store._sync_active_credentials_file_to_adopted_login(
                     live, slot=account_num, email=email,
                 )
+                # An `add` after this would see the login as already stored.
+                if is_login:
+                    self._stamp_login(account_num)
                 self._logger.info(
                     "Resynced account %s's backup to the rotated live "
                     "credential (rotation completed outside a collect pass).",
@@ -9103,24 +9147,16 @@ class ClaudeAccountSwitcher:
         return max(mdat, file_mtime)
 
     def _fingerprint_unknown_recovered(self, num: str, quarantined_at: str) -> bool:
-        """Is a ``fingerprintUnknown`` quarantine entry on slot ``num``,
-        recorded at ``quarantined_at``, superseded by a later
-        ``--add-account --slot num``?
+        """Whether a new login was stored into slot ``num`` after a
+        quarantine recorded blind, at ``quarantined_at``.
 
-        A blind entry (the generation was never learned) has no
-        fingerprint to compare against, so the roster's own ``added``
-        stamp is the only signal: ``QuarantineEvent.human`` tells the user
-        to log in and re-add, and that rewrites it. Strictly after, so an
-        add in the same second as the quarantine -- a slot that conflicted
-        the moment it was added -- is not read as a recovery. Both stamps
-        are fixed-width UTC ISO strings.
-
-        The ONE predicate ``AutoSwitchEngine._release_recovered_quarantines``
-        (an engine tick) and ``_engine_quarantined`` (which the settle also
-        uses with no engine ticking at all) both call, so a re-add clears
-        the bar in manual mode too -- that release only runs from a
-        tick, and without this a blind entry would otherwise refuse every
-        restore forever with nothing left to lift it.
+        Such a bar never saw the login it was put on, so the roster's own
+        ``added`` stamp is the signal: the commands that store a login write
+        it when the login is new. Strictly after, so an add in the same second
+        as the quarantine (a slot that conflicted the moment it was added) is
+        not read as a recovery. Both stamps are fixed-width UTC ISO strings.
+        ``_engine_quarantined`` asks too, so a new login lifts the bar with
+        no engine running.
         """
         added = (
             (self._get_sequence_data() or {}).get("accounts", {}).get(num) or {}
@@ -9151,9 +9187,9 @@ class ClaudeAccountSwitcher:
         matches ``num``'s current backup -- the same comparison
         ``AutoSwitchEngine._release_recovered_quarantines`` uses to decide a
         quarantine is stale. ``fingerprintUnknown`` (the generation was
-        never learned) still counts UNLESS :meth:`_fingerprint_unknown_recovered`
-        says the roster's own re-add stamp supersedes it -- see that
-        method's docstring for why this must not require an engine tick.
+        never learned) always counts. It, and an entry bound after being
+        recorded that way (``recordedBlind``), stop counting once
+        :meth:`_fingerprint_unknown_recovered` says a new login was stored.
         """
         try:
             raw = json.loads(
@@ -9167,11 +9203,12 @@ class ClaudeAccountSwitcher:
         entry = quarantine.get(num) if isinstance(quarantine, dict) else None
         if not isinstance(entry, dict):
             return False
-        if entry.get("fingerprintUnknown"):
-            return not self._fingerprint_unknown_recovered(
-                num, entry.get("at", "")
-            )
-        return fingerprint == entry.get("refreshTokenFingerprint")
+        blind = entry.get("fingerprintUnknown")
+        if (blind or entry.get("recordedBlind")) and (
+            self._fingerprint_unknown_recovered(num, entry.get("at", ""))
+        ):
+            return False
+        return bool(blind) or fingerprint == entry.get("refreshTokenFingerprint")
 
     def _settle_login_restore(self) -> LoginRestoreOutcome:
         """Put the live store back on the roster's active account A after a

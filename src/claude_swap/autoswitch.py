@@ -1729,29 +1729,24 @@ class AutoSwitchEngine:
             if unreadable:
                 continue
             fingerprint = _refresh_fingerprint(creds) if creds else None
-            if entry.get("fingerprintUnknown"):
-                # THE DOCUMENTED RECOVERY, WHICH THE BIND WOULD SWALLOW.
-                # `QuarantineEvent.human` tells the user to log in and run
-                # `--add-account --slot N`, and that rewrites this stamp.
-                # Without the check the bind takes the replacement as the
-                # quarantine's OWN generation, every later compare matches,
-                # and the slot stays barred with nothing said.
-                # THE ONE PREDICATE, shared with `_engine_quarantined` (the
-                # settle, which uses it with no engine ticking at all) --
-                # see `_fingerprint_unknown_recovered`'s own
-                # docstring.
-                if self.switcher._fingerprint_unknown_recovered(
+            # A RECORD WRITTEN BLIND never saw the login it bars, so a changed
+            # fingerprint cannot show a replacement until one is bound, and
+            # the one bound may already be the replacement: a tick can read it
+            # before the roster says it is new. A later `added` stamp lifts
+            # such a bar, bound or not.
+            blind = entry.get("fingerprintUnknown")
+            if (blind or entry.get("recordedBlind")) and (
+                self.switcher._fingerprint_unknown_recovered(
                     number, entry.get("at", "")
-                ):
-                    to_release.append(
-                        (number, email_now, "credentials-replaced")
-                    )
-                    continue
-                # The generation this quarantine binds to was never learned,
-                # so a difference here is not evidence of a replacement.
-                # Bind it now that the read worked and let the ordinary
-                # compare decide from the next tick -- releasing instead is
-                # how a slot barred for an identity conflict came back.
+                )
+            ):
+                to_release.append((number, email_now, "credentials-replaced"))
+                continue
+            if blind:
+                # A difference here is not evidence of a replacement, and
+                # releasing on one would let a slot barred for an identity
+                # conflict back in. Bind it now that the read works and let the
+                # ordinary compare decide from the next tick.
                 to_bind.append((number, fingerprint))
                 continue
             if fingerprint != entry.get("refreshTokenFingerprint"):
@@ -1782,6 +1777,7 @@ class AutoSwitchEngine:
                     if isinstance(row, dict):
                         row["refreshTokenFingerprint"] = fp
                         row["fingerprintUnknown"] = False
+                        row["recordedBlind"] = True
 
         state = self._mutate_state(drop)
         for number, email, reason in to_release:
