@@ -26,6 +26,7 @@ from claude_swap.exceptions import (
     AccountNotFoundError,
     ConfigError,
     CredentialReadError,
+    CredentialWriteError,
     LockError,
     SessionError,
     SwitchError,
@@ -19861,32 +19862,37 @@ class TestConsumeGate:
         ("test@example.com", "uuid-2", "rt-rotated", False),
         ("test@example.com", "uuid-1", "", False),
         ("test@example.com", None, "rt-rotated", True),
+        ("test@example.com", None, None, False),
     ], ids=[
         "relabelled-config", "another-accounts-login", "signed-out", "no-ids",
+        "api-key-only",
     ])
     def test_the_live_account_check_asks_the_login_before_the_label(
         self, temp_home: Path, sample_sequence_data: dict,
-        label: str, ids: str | None, token: str, refused: bool,
+        label: str, ids: str | None, token: str | None, refused: bool,
     ):
         """Slot 1's stored grant is not POSTed while the live store holds a
         login of its account under another refresh token. The ids the login
         carries say whose it is; the config's label decides only without them,
-        and a login whose tokens are emptied holds nothing to protect."""
+        and a store with no refresh token (emptied tokens, an API key) holds
+        nothing to protect."""
         s = self._switcher(sample_sequence_data)
         s._write_account_credentials("1", "test@example.com", self._OLD)
-        (temp_home / ".claude.json").write_text(
-            json.dumps({"oauthAccount": {"emailAddress": label}})
-        )
-        login = {
-            "accessToken": "sk-live" if token else "",
-            "refreshToken": token,
-            "expiresAt": 9999999999000,
-        }
-        if ids:
-            login["accountUuid"] = ids
-        TestActiveSlotFromLogin._write_live(
-            s, json.dumps({"claudeAiOauth": login})
-        )
+        config = {"oauthAccount": {"emailAddress": label}}
+        if token is None:
+            config["primaryApiKey"] = "sk-ant-api03-live"
+        (temp_home / ".claude.json").write_text(json.dumps(config))
+        if token is not None:
+            login = {
+                "accessToken": "sk-live" if token else "",
+                "refreshToken": token,
+                "expiresAt": 9999999999000,
+            }
+            if ids:
+                login["accountUuid"] = ids
+            TestActiveSlotFromLogin._write_live(
+                s, json.dumps({"claudeAiOauth": login})
+            )
 
         with patch(
             "claude_swap.oauth.try_refresh_oauth_credentials",
@@ -21742,6 +21748,76 @@ class TestGateUltraReviewFixes:
 
         assert s._unpersisted == {}
 
+    @pytest.mark.parametrize("site,left", [
+        ("adopt", True), ("adopt", False), ("slot-write", True),
+        ("stash", True), ("active-stash", True),
+    ], ids=["adopt", "adopt-already-gone", "slot-write", "stash", "active-stash"])
+    def test_dropping_an_in_memory_successor_leaves_another_passs_alone(
+        self, temp_home: Path, sample_sequence_data: dict, monkeypatch,
+        site, left,
+    ):
+        """While this pass's durable write is under way, another one puts its
+        own successor in the slot's place, or takes the entry away."""
+        s = self._switcher(sample_sequence_data)
+        s._write_account_credentials("1", "test@example.com", self._OLD)
+        consumed = oauth.credential_fingerprint(self._OLD)
+        others = {"1": ("fp-other", "other-successor")} if left else {}
+        real_stash = s._store._write_unclaimed_credential
+        stashes = []
+
+        def meanwhile():
+            s._unpersisted.clear()
+            s._unpersisted.update(others)
+
+        def and_meanwhile(real):
+            def write(*args, **kwargs):
+                written = real(*args, **kwargs)
+                meanwhile()
+                return written
+            return write
+
+        def refuse_the_first(*args, **kwargs):
+            stashes.append(args)
+            if len(stashes) == 1:
+                raise OSError(28, "No space left on device")
+            written = real_stash(*args, **kwargs)
+            if site != "slot-write":
+                meanwhile()
+            return written
+
+        def full_disk(*args, **kwargs):
+            raise OSError(28, "No space left on device")
+
+        if site == "adopt":
+            s._unpersisted["1"] = (consumed, self._NEW)
+            monkeypatch.setattr(
+                s, "_write_account_credentials",
+                and_meanwhile(s._write_account_credentials),
+            )
+            assert s._adopt_stashed_successor(
+                "1", "test@example.com", self._OLD
+            ) == self._NEW
+        else:
+            monkeypatch.setattr(
+                s._store, "_write_unclaimed_credential", refuse_the_first
+            )
+            if site == "active-stash":
+                assert not s._stash_pending_refresh("1", self._NEW, consumed)
+                assert s._stash_pending_refresh("1", self._NEW, consumed)
+            else:
+                monkeypatch.setattr(
+                    s, "_write_account_credentials",
+                    full_disk if site == "stash"
+                    else and_meanwhile(s._write_account_credentials),
+                )
+                with patch(
+                    "claude_swap.oauth.try_refresh_oauth_credentials",
+                    return_value=oauth.RefreshOutcome(self._NEW, None),
+                ):
+                    s.consume_backup_grant("1", "test@example.com", self._OLD)
+
+        assert s._unpersisted == others
+
     def test_the_post_window_is_stashed_before_the_slot_write(
         self, temp_home: Path, sample_sequence_data: dict, monkeypatch
     ):
@@ -23231,10 +23307,11 @@ class TestGateUltraReviewFixes:
             )
         else:
             assert stored == self._OLD, "premise: the store rejected the write"
-            assert isinstance(raised, OSError), (
+            assert isinstance(raised, CredentialWriteError), (
                 "the store never advanced; claiming an adoption would "
                 "return credentials the slot does not hold"
             )
+            assert isinstance(raised.__cause__, OSError)
 
     @pytest.mark.skipif(
         sys.platform == "win32" or os.geteuid() == 0,
@@ -24396,33 +24473,131 @@ class TestActiveReloginRecovery:
         assert [c[0] for c in net.mock_calls] == ["profile", "usage"]
         net.profile.assert_called_once_with("at-new")
 
+    _EARLIER, _LATER = 9_999_999_000_000, 9_999_999_008_000
+
+    def _signed_in(self, name, expires_in_s, login_at) -> str:
+        """A login that carries the slot's account ids."""
+        data = json.loads(self._cred(name, expires_in_s, login_at=login_at))
+        data["claudeAiOauth"].update(
+            accountUuid=self.UUID, organizationUuid=self.ORG,
+        )
+        return json.dumps(data)
+
+    def _set_aside(self, s, successor: str, consumed: str) -> None:
+        s._store._write_unclaimed_credential(successor, {
+            "reason": "consume-gate-persist-failed",
+            "configSlot": "1",
+            "consumedFp": oauth.credential_fingerprint(consumed),
+            "fingerprint": oauth.credential_fingerprint(successor),
+        })
+
+    @staticmethod
+    def _live_token(s) -> str:
+        return json.loads(s._read_credentials())["claudeAiOauth"]["accessToken"]
+
+    @pytest.mark.parametrize("ids", ["stripped-by-the-collector", "still-there"])
     def test_an_older_stored_login_is_not_restored_over_a_later_live_one(
-        self, temp_home: Path, monkeypatch
+        self, temp_home: Path, monkeypatch, ids
     ):
         """An import or a stashed login can leave the backup on an older
         sign-in whose access token outlasts the live one's."""
-        def signed_in(name, expires_in_s, login_at):
-            data = json.loads(self._cred(name, expires_in_s))
-            data["claudeAiOauth"].update(
-                refreshTokenExpiresAt=login_at,
-                accountUuid=self.UUID, organizationUuid=self.ORG,
-            )
-            return json.dumps(data)
-
         s, net = self._quarantined(
             temp_home, monkeypatch, self._cred("old", -7200)
         )
         s._write_account_credentials(
-            "1", self.EMAIL, signed_in("older", 3600, 9_999_999_000_000)
+            "1", self.EMAIL, self._signed_in("older", 3600, self._EARLIER)
         )
-        live = signed_in("later", -60, 9_999_999_008_000)
+        live = self._signed_in("later", -60, self._LATER)
+        TestActiveSlotFromLogin._write_live(s, live)
+
+        if ids == "still-there":
+            s._fetch_active_usage("1", self.EMAIL, live, self.ORG)
+        else:
+            self._collect(s)
+
+        assert self._live_token(s) == "at-later"
+        net.refresh.assert_not_called()
+
+    @pytest.mark.parametrize("successor_expires_in_s", [3600, -60],
+                             ids=["restore", "renew"])
+    def test_a_set_aside_successor_is_not_restored_over_a_later_sign_in(
+        self, temp_home: Path, monkeypatch, successor_expires_in_s
+    ):
+        """The set-aside login continues the backup's sign-in, so it is as old
+        as the backup. It goes into the backup, not over the later one."""
+        s, net = self._quarantined(
+            temp_home, monkeypatch, self._cred("old", -7200)
+        )
+        older = self._signed_in("older", -7200, self._EARLIER)
+        successor = self._signed_in(
+            "successor", successor_expires_in_s, self._EARLIER
+        )
+        s._write_account_credentials("1", self.EMAIL, older)
+        self._set_aside(s, successor, older)
+        TestActiveSlotFromLogin._write_live(
+            s, self._signed_in("later", -60, self._LATER)
+        )
+
+        self._collect(s)
+
+        assert self._live_token(s) == "at-later"
+        assert s._read_account_credentials("1", self.EMAIL) == successor
+        net.refresh.assert_not_called()
+
+    def test_the_successor_of_the_live_login_is_restored_over_it(
+        self, temp_home: Path, monkeypatch
+    ):
+        s, _net = self._quarantined(
+            temp_home, monkeypatch, self._cred("old", -7200)
+        )
+        s._write_account_credentials(
+            "1", self.EMAIL, self._signed_in("older", -7200, self._EARLIER)
+        )
+        live = self._signed_in("later", -60, self._LATER)
+        self._set_aside(
+            s, self._signed_in("successor", 3600, self._LATER), live
+        )
         TestActiveSlotFromLogin._write_live(s, live)
 
         self._collect(s)
 
-        assert oauth.credential_fingerprint(
-            s._read_credentials()
-        ) == oauth.credential_fingerprint(live)
+        assert self._live_token(s) == "at-successor"
+
+    @pytest.mark.parametrize("live_is", [
+        "without-ids", "proven-another", "without-a-refresh-token",
+    ])
+    def test_a_later_dated_dead_login_not_this_accounts_is_replaced(
+        self, temp_home: Path, monkeypatch, live_is
+    ):
+        """A date does not order two accounts' logins: only a login that says
+        it is this account's holds the backup back."""
+        s, net = self._quarantined(
+            temp_home, monkeypatch, self._cred("old", -7200)
+        )
+        s._write_account_credentials(
+            "1", self.EMAIL, self._signed_in("stored", 3600, self._EARLIER)
+        )
+        login = json.loads(self._signed_in("later", -60, self._LATER))
+        if live_is == "without-ids":
+            del login["claudeAiOauth"]["accountUuid"]
+            del login["claudeAiOauth"]["organizationUuid"]
+        if live_is == "without-a-refresh-token":
+            del login["claudeAiOauth"]["refreshToken"]
+        live = json.dumps(login)
+        if live_is == "proven-another":
+            s._probe_verdicts[s._lineage_key(
+                "1", self.EMAIL, oauth.credential_fingerprint(live),
+            )] = False
+        TestActiveSlotFromLogin._write_live(s, live)
+
+        self._collect(s)
+
+        assert self._live_token(s) == "at-stored"
+        if live_is == "without-ids":
+            assert [
+                s._store._read_unclaimed_credential(entry)[0]
+                for entry in s.list_unclaimed_credentials()
+            ] == [live]
         net.refresh.assert_not_called()
 
     def test_a_later_dated_login_of_another_account_keeps_the_verdict(

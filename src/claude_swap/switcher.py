@@ -293,7 +293,7 @@ ERROR_NOTES = {
         "or fix the file, then retry; `cswap unclaimed` inspects it"
     ),
     "stash-write-failed": (
-        "this slot's in-memory successor could not be written back — fix "
+        "this slot's saved successor could not be written back: fix "
         "the storage failure, then retry"
     ),
     "identity-unreadable": (
@@ -792,14 +792,14 @@ class ClaudeAccountSwitcher:
         self._probe_retry_after: dict[
             tuple[str, str, str, str, str, str], float
         ] = {}
-        # A consume-gate successor that could be written to NEITHER the
-        # slot backup NOR the unclaimed-credential stash (disk full, a
-        # read-only mount) -- the last resort so the never-discard promise
-        # holds even when every on-disk path failed. Keyed by slot;
-        # `_adopt_stashed_successor` checks it first, before any POST, and
-        # clears it once the write lands. In-memory only: it cannot outlive
-        # this process, but neither can the failure that put it here.
+        # A refresh successor that no store holds yet: the unclaimed-credential
+        # stash refused it (disk full, a read-only mount), or an interrupt came
+        # first. The last resort of the never-discard promise. Keyed by slot,
+        # as (consumed fingerprint, successor); `_adopt_stashed_successor`
+        # checks it first, before any POST. An entry is dropped once a store
+        # holds its successor, and otherwise lives as long as the process.
         self._unpersisted: dict[str, tuple[str, str]] = {}
+        self._unpersisted_lock = threading.Lock()
 
         # When each quarantined slot's session profile was last looked at for
         # a renewed login, and what was found, keyed by (slot, email). See
@@ -3291,13 +3291,13 @@ class ClaudeAccountSwitcher:
                     )
                     return oauth.RefreshOutcome(None, "stash-unreadable")
                 except CredentialWriteError:
-                    # Distinct from the read failure above: the in-memory
+                    # Distinct from the read failure above: the saved
                     # successor IS readable, it just could not be written
                     # back to the store. A keychain-unlock remedy would be
                     # the wrong advice here — the fault is the write, not
                     # the read.
                     self._logger.info(
-                        "Account %s's in-memory successor could not be "
+                        "Account %s's saved successor could not be "
                         "written back; deferring the refresh.",
                         account_num, exc_info=True,
                     )
@@ -3607,11 +3607,10 @@ class ClaudeAccountSwitcher:
                 # the live login carries say whose it is before the config's
                 # label does (``_live_login_is_slots``).
                 live_oauth = oauth.extract_oauth_data(live_creds or "")
-                # An empty store, or tokens Claude Code emptied: nothing there
-                # could be renewing this account's login.
-                signed_out = not live_creds or (
-                    live_oauth is not None and not live_oauth.get("refreshToken")
-                )
+                # No refresh token there (an empty store, emptied tokens, an
+                # API key, MCP sign-ins alone): nothing in it could be
+                # renewing this account's login.
+                signed_out = not (live_oauth or {}).get("refreshToken")
                 try:
                     # For the raise alone: an unreadable config defers even
                     # where the ids decide.
@@ -3755,7 +3754,7 @@ class ClaudeAccountSwitcher:
                     ),
                 },
             )
-            self._unpersisted.pop(account_num, None)
+            self._drop_unpersisted(account_num, result.credentials)
             nonlocal stashed_reason
             stashed_reason = reason
             self._logger.warning(note, account_num)
@@ -3799,8 +3798,8 @@ class ClaudeAccountSwitcher:
                 # No entry on disk: this process holds the successor, so no
                 # exit below, an interrupt included, leaves it stored nowhere.
                 if early_entry_id is None:
-                    self._unpersisted[account_num] = (
-                        consumed_fp, result.credentials
+                    self._keep_unpersisted(
+                        account_num, consumed_fp, result.credentials
                     )
             try:
                 with FileLock(self.lock_file):
@@ -3850,7 +3849,7 @@ class ClaudeAccountSwitcher:
                         self._write_account_credentials(
                             account_num, email, result.credentials
                         )
-                        self._unpersisted.pop(account_num, None)
+                        self._drop_unpersisted(account_num, result.credentials)
                         self._logger.info(
                             "Refresh for account %s saved its successor (%s).",
                             account_num,
@@ -3916,9 +3915,9 @@ class ClaudeAccountSwitcher:
                     stashed_reason = "consume-gate-unpersisted"
                     self._logger.error(
                         "Account %s's consumed successor could not be "
-                        "persisted or stashed — it survives only for this "
-                        "pass. Fix the storage failure, then `cswap login "
-                        "%s` if the slot strikes.",
+                        "persisted or stashed: it survives only while this "
+                        "process runs. Fix the storage failure, then `cswap "
+                        "login %s` if the slot strikes.",
                         account_num, account_num, exc_info=True,
                     )
         except BaseException:
@@ -4056,6 +4055,19 @@ class ClaudeAccountSwitcher:
                 account_num, entry_id, exc_info=True,
             )
 
+    def _keep_unpersisted(
+        self, account_num: str, consumed_fp: str, creds: str
+    ) -> None:
+        with self._unpersisted_lock:
+            self._unpersisted[account_num] = (consumed_fp, creds)
+
+    def _drop_unpersisted(self, account_num: str, creds: str) -> None:
+        """Forget the slot's in-memory successor once a store holds ``creds``.
+        Only that one: another thread may have kept its own since."""
+        with self._unpersisted_lock:
+            if self._unpersisted.get(account_num, ("", ""))[1] == creds:
+                del self._unpersisted[account_num]
+
     def _adopt_stashed_successor(
         self, account_num: str, email: str, current: str
     ) -> str | None:
@@ -4115,7 +4127,7 @@ class ClaudeAccountSwitcher:
                     "be persisted; deferring adoption rather than "
                     "discarding its generation"
                 ) from None
-            del self._unpersisted[account_num]
+            self._drop_unpersisted(account_num, pending[1])
             self._logger.info(
                 "Adopted account %s's in-memory successor: the stored "
                 "generation was already consumed by a gate pass that could "
@@ -4245,9 +4257,17 @@ class ClaudeAccountSwitcher:
             # attributed=True: the manifest match just above (`configSlot`
             # == this slot, `consumedFp` == `cur_fp`) is this call site's
             # own independent attribution, same as the in-memory CAS above.
-            self._write_account_credentials(
-                account_num, email, creds, attributed=True
-            )
+            try:
+                self._write_account_credentials(
+                    account_num, email, creds, attributed=True
+                )
+            except Exception as e:
+                # The entry stays: the next pass tries the write again.
+                raise CredentialWriteError(
+                    f"account {account_num}'s stashed successor could not "
+                    "be persisted; deferring adoption rather than POSTing "
+                    "the generation it superseded"
+                ) from e
             # Housekeeping, and non-fatal for the same reason: the slot is
             # advanced, so a raise would report a failed refresh for a
             # credential the store holds. A stale row is retried next pass or
@@ -7193,10 +7213,12 @@ class ClaudeAccountSwitcher:
           in ``_probe_verdicts``). Unattributable live bytes are never
           consumed or persisted — but when they are *dead* (expired) and
           the slot's own backup still holds a usable credential, the backup
-          is restored to the live store: the backup is by definition the
-          slot's credential, so no foreign lineage can be poisoned by it
-          (measured field case: a stale cross-machine sync landing an
-          already-superseded credential).
+          is restored to the live store, unless they look newer than it (a
+          later access expiry, or a later sign-in of a login that carries
+          account ids): those are left to Claude Code. The backup is by
+          definition the slot's credential, so no foreign lineage can be
+          poisoned by it (measured field case: a stale cross-machine sync
+          landing an already-superseded credential).
         - **Never discard a consumed generation**: once the refresh grant is
           POSTed, the successor is persisted unconditionally (active store +
           slot backup; backup even survives a failing live write). A consumed
@@ -7564,10 +7586,10 @@ class ClaudeAccountSwitcher:
                         return FetchRecord(error="stash-unreadable")
                     except CredentialWriteError:
                         # Distinct from the read failure above: the
-                        # in-memory successor IS readable, it just could
+                        # saved successor IS readable, it just could
                         # not be written back to the store.
                         self._logger.info(
-                            "Account %s's in-memory active successor could "
+                            "Account %s's saved active successor could "
                             "not be written back; deferring the refresh.",
                             account_num, exc_info=True,
                         )
@@ -7639,16 +7661,10 @@ class ClaudeAccountSwitcher:
                             backup_oauth.get("expiresAt") or 0
                             if backup_oauth else 0
                         )
-                        # An older sign-in in the backup (an import, a stashed
-                        # login) can carry the later access expiry. It does
-                        # not replace a later sign-in.
                         if (
                             live_oauth
                             and live_oauth.get("refreshToken")
-                            and (
-                                live_exp > backup_exp
-                                or self._live_is_a_newer_login(live, backup)
-                            )
+                            and live_exp > backup_exp
                         ):
                             # A prior pass may already have POSTed this exact
                             # lineage and failed to persist the successor
@@ -7747,6 +7763,32 @@ class ClaudeAccountSwitcher:
                         # another actor is mutating the store; defer.
                         return _defer(force_refresh)
                     input_oauth = oauth.extract_oauth_data(refresh_input)
+                    # An older sign-in (an import, a set-aside login) can
+                    # carry the later access expiry. It does not replace a
+                    # later sign-in that says it is this account's: that one
+                    # is Claude Code's to renew. A date does not order two
+                    # accounts' logins, so one without ids, or proven another
+                    # account's, is replaced. cswap takes the ids off a login
+                    # it observes (``_strip_stamped_ids_from_live``), so its
+                    # record of that says what the ids did.
+                    if (
+                        (live_oauth or {}).get("refreshToken")
+                        and oauth.credential_fingerprint(refresh_input)
+                        != oauth.credential_fingerprint(live)
+                        and (
+                            oauth.login_account_ids(live)
+                            or oauth.credential_fingerprint(live)
+                            in self._store._stripped_fingerprints()
+                        )
+                        and self._live_is_a_newer_login(live, refresh_input)
+                        and self._probe_verdicts.get(
+                            self._lineage_key(
+                                account_num, email,
+                                oauth.credential_fingerprint(live) or "",
+                            )
+                        ) is not False
+                    ):
+                        return _defer(force_refresh)
                     if owner_unknown and refresh_input != live:
                         # The write below replaces this login. Keep it first,
                         # while no grant is spent: a stash that fails after the
@@ -8208,7 +8250,7 @@ class ClaudeAccountSwitcher:
         """
         # Held until the entry is on disk, so no exit below, an interrupt
         # included, leaves the successor stored nowhere.
-        self._unpersisted[account_num] = (consumed_fp, creds)
+        self._keep_unpersisted(account_num, consumed_fp, creds)
         try:
             self._store._write_unclaimed_credential(
                 creds,
@@ -8239,7 +8281,7 @@ class ClaudeAccountSwitcher:
                 account_num, account_num, exc_info=True,
             )
             raise
-        self._unpersisted.pop(account_num, None)
+        self._drop_unpersisted(account_num, creds)
         self._logger.info(
             "Refresh for account %s stashed its successor (%s).",
             account_num, _fingerprint_head(oauth.credential_fingerprint(creds)),
