@@ -32,6 +32,7 @@ from claude_swap.autoswitch import (
     _burn_rate,
     _classify_dynamic_trigger,
     _departure_wall,
+    _drain_latch,
     _dynamic_active_headroom,
     _headroom_by_account,
     _healthy_peers,
@@ -436,10 +437,13 @@ def rank_switch_candidates(
     last = last if isinstance(last, dict) else {}
     healthy_peers = _healthy_peers(settings, state, entries, active_number, oauth_candidates)
     by_hand = _newest_switch(state) == (active_number, "manual")
+    # The engine keeps the latch only while draining is armed, so its key is the switch.
+    taken_back = _drain_latch(state["drain"]) if "drain" in state else None
     walk = (
         dynamic_expiring_walk(
             active_number, healthy_peers, usage, model_headroom, bars, policies,
             entries, last, settings, now, _burn_rate(state.get("burn"), now), by_hand,
+            taken_back,
         )
         if settings.strategy == "dynamic"
         else []

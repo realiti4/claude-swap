@@ -40,6 +40,7 @@ read-modify-write under a dedicated file lock.
 from __future__ import annotations
 
 import enum
+import importlib
 import json
 import logging
 import math
@@ -178,6 +179,17 @@ PRIMARY_WALL_PCT = 1.0
 # Waiting on the active is safe only while what must be spent by a sooner reset fits
 # in this share of the fleet's burn until then, so demand that halves lapses nothing.
 LAPSE_MARGIN = 0.5
+
+# With a pin that keeps each live conversation on its account, the primary drains once
+# this long at the burn is left to its wall: new work goes on to the next one.
+DRAIN_S = 30 * 60.0
+
+# A draining account whose room is over this share of what the burn spends by its reset
+# could lapse it: it is taken back, and does not drain again before that reset.
+DRAIN_BACK = 0.2
+
+# A latched reset is a row's own window within this: ``resets_at`` jitters.
+_SAME_WINDOW_S = 3600.0
 
 # The burn is read from the 7d rises of this long, over at least BURN_MIN_SPAN_S.
 BURN_WINDOW_S = 3 * 3600.0
@@ -342,9 +354,11 @@ def _departure_wall(
     current: str | None, expiring: Sequence[str], bars: Mapping[str, float]
 ) -> float:
     """The headroom the active leaves at: its own bar's, else ``PRIMARY_WALL_PCT`` when
-    it is the primary (``expiring``, the walk's account), else ``SPENT_HEADROOM_PCT``."""
+    it is the primary (``expiring``, the walk's account) or only drains (`_DrainTo`),
+    else ``SPENT_HEADROOM_PCT``."""
+    primary = current in expiring or any(isinstance(n, _DrainTo) for n in expiring)
     return _wall_headroom(
-        bars.get(current), PRIMARY_WALL_PCT if current in expiring else SPENT_HEADROOM_PCT
+        bars.get(current), PRIMARY_WALL_PCT if primary else SPENT_HEADROOM_PCT
     )
 
 
@@ -565,6 +579,19 @@ def expiring_order(
 _WalkRows = list[tuple[str, float, float]]  # (account, room, reset) rows
 
 
+class _DrainTo(str):
+    """A primary only the drain calls for. The tick logs the switch to it ``drain``, and
+    the active, still the lapse rule's primary, keeps that wall (`_departure_wall`)."""
+
+
+def _drain_latch(saved: object) -> dict[str, float]:
+    """The saved ``drain`` latch, account -> the reset it was taken back for. A
+    malformed value reads as empty."""
+    if not isinstance(saved, dict):
+        return {}
+    return {n: reset for n, reset in saved.items() if _is_number(reset)}
+
+
 def _expiring_walk(
     accounts: Sequence[str],
     usage: Mapping[str, dict | str | None],
@@ -577,6 +604,7 @@ def _expiring_walk(
     burn: float,
     switch_cost: float = 0.0,
     by_hand: bool = False,
+    taken_back: dict[str, float] | None = None,
 ) -> _WalkRows:
     """The primary's ``(account, room, reset)`` row, ``room`` its Ultra points to its
     wall, or no row when no account qualifies.
@@ -597,6 +625,15 @@ def _expiring_walk(
     ``by_hand``, the user switched to the active: while it serves, only the sooner
     accounts' own room counts in that test (every row is sooner than an active with no
     known reset, which then has no row and names nobody), and ``burn`` 0 moves nobody.
+
+    ``taken_back``, the drain latch (account -> reset), arms draining; None is off. A
+    row drains when ``burn`` spends its room within ``DRAIN_S``, unless that room is over
+    ``DRAIN_BACK`` of what ``burn`` spends by its reset: then it is added to
+    ``taken_back``, in place, and drains no more in that window. A draining account other
+    than the active takes nothing over and adds no room, unless no other row is left.
+    While the active drains and nothing takes over, the primary is the first other row
+    over ``switch_cost``, marked `_DrainTo`; with none the active stays. An active the
+    user switched to does not drain.
     """
     seen: dict[str, tuple[float, float]] = {}
     for n, value in usage.items():
@@ -626,21 +663,40 @@ def _expiring_walk(
     if not rows:
         return []
     current = accounts[0]
+    draining: set[str] = set()
+    if taken_back is not None:
+        for n, room, reset in rows:
+            latched = abs(taken_back.get(n, -math.inf) - reset) < _SAME_WINDOW_S
+            if latched or room > DRAIN_S * burn:
+                continue
+            if room > DRAIN_BACK * burn * (reset - now):
+                taken_back[n] = reset
+            else:
+                draining.add(n)
+        if by_hand:
+            draining.discard(current)
+        rows = [r for r in rows if r[0] == current or r[0] not in draining] or rows
     first = next((r for r in rows if r[0] == current or r[1] > switch_cost), rows[0])
     active = next((r for r in rows if r[0] == current), None)
     # An active with no row because it was never measured still serves; one at its wall does not.
     serves = (headroom.get(current) or 0.0) > _wall_headroom(bars.get(current))
     stands = by_hand and (active is not None or (current not in seen and serves))
-    if first is active or (active is None and not stands):
+    if active is None and not stands:
         return [first]
-    if burn or not stands:
+    if first is not active and (burn or not stands):
         must_spend = 0.0 if stands else active[1]
         sooner = rows if active is None else rows[: rows.index(active)]
         for _, room, reset in (r for r in sooner if r[1] > switch_cost):
             must_spend += room
             if must_spend > LAPSE_MARGIN * burn * (reset - now):
                 return [first]
-    return [] if active is None else [active]
+    if active is None:
+        return []
+    if current in draining:
+        for n, room, reset in rows:
+            if n != current and room > switch_cost:
+                return [(_DrainTo(n), room, reset)]
+    return [active]
 
 
 def _is_number(value: object) -> bool:
@@ -888,6 +944,7 @@ def dynamic_expiring_walk(
     now: float,
     burn: float,
     by_hand: bool,
+    taken_back: dict[str, float] | None = None,
 ) -> _WalkRows:
     """`_expiring_walk` on the inputs the tick reads: the tick and the "Next best"
     panel both call it, so one fleet names one primary. An active the user switched
@@ -911,7 +968,7 @@ def dynamic_expiring_walk(
         [current, *oauth_candidates], usage, headroom, bars,
         {n: p.weekly_cap for n, p in policies.items()},
         {n: getattr(e, "plan", None) for n, e in entries.items()},
-        landing_cost, now, burn, settings.switch_cost_pct, by_hand,
+        landing_cost, now, burn, settings.switch_cost_pct, by_hand, taken_back,
     )
 
 
@@ -1302,6 +1359,19 @@ def _read_state_file(path: Path) -> dict:
     return raw if isinstance(raw, dict) else {}
 
 
+def _pin_holds_conversations(backup_dir: Path) -> bool:
+    """Whether an installed cswap-pin keeps each live conversation on its account
+    across a switch, and has that armed: only then does draining the primary pay."""
+    try:
+        pin = importlib.import_module("cswap_pin.proxy")
+        return (
+            pin.HOLDS_CONVERSATIONS is True
+            and pin.session_affinity_config(Path(backup_dir) / "pin-proxy") is not None
+        )
+    except Exception:  # noqa: BLE001 -- an optional package must not break a tick
+        return False
+
+
 def last_engine_switch(backup_dir: Path) -> tuple[str, str] | None:
     """The newest switch on record as (target slot, trigger): the engine's
     (``lastSwitchTrigger``, else ``leftTrigger``), a hand's (``manual``) or the
@@ -1539,7 +1609,7 @@ class PollEvent(AutoSwitchEvent):
 class SwitchEvent(AutoSwitchEvent):
     kind: ClassVar[str] = "switch"
     # proactive | at-limit | failover | consume-first | priority | alternation
-    # | expiring-window | disabled-active | weekly-capped | active-stale
+    # | expiring-window | drain | disabled-active | weekly-capped | active-stale
     trigger: str
     from_ref: dict | None
     to_ref: dict | None
@@ -3242,13 +3312,17 @@ class AutoSwitchEngine:
         # tick's readings. A dry run reads it as the "Next best" panel does.
         burn_record = state.get("burn")
         by_hand = _newest_switch(state) == (current, "manual")
+        # The drain latch the walks add to; None while no pin keeps live conversations.
+        taken_back = None
+        if settings.strategy == "dynamic" and _pin_holds_conversations(self.switcher.backup_dir):
+            taken_back = _drain_latch(state.get("drain"))
 
         def _walk_on(entries, usage, peers, now):
             """The primary's walk (`dynamic_expiring_walk`) over ``peers``."""
             return dynamic_expiring_walk(
                 current, peers, usage, _headroom_by_account(usage, self._models),
                 self._bars, policies, entries, last_active_at, settings, now,
-                _burn_rate(burn_record, now), by_hand,
+                _burn_rate(burn_record, now), by_hand, taken_back,
             )
 
         def _plan_on(entries, usage, oauth_candidates, now):
@@ -3258,9 +3332,9 @@ class AutoSwitchEngine:
             until it is read; at the wall `_dynamic_rank` and the at-limit escape
             rule), the primary's walk over them, and the wall the active leaves at.
             The primary (`_expiring_walk`) is spent to `PRIMARY_WALL_PCT` and the
-            wall is that while it is the active, so the classification below
-            leaves it at a 99% reading. `_bars` stays the owner's thresholds (it
-            also feeds the poll cadence)."""
+            wall is that while it is the active, a draining one included, so the
+            classification below leaves it at a 99% reading. `_bars` stays the
+            owner's thresholds (it also feeds the poll cadence)."""
             healthy_peers = _healthy_peers(settings, state, entries, current, oauth_candidates)
             walk: _WalkRows = []
             if settings.strategy == "dynamic":
@@ -3296,6 +3370,9 @@ class AutoSwitchEngine:
             entries, usage, oauth_candidates, now
         )
         expiring = [n for n, _, _ in walk]
+        if not self.dry_run:
+            # The walk over every peer has latched all that a later one could.
+            self._store_drain(state.get("drain"), taken_back, now)
         bar = proactive_switch_bar_pct(settings.strategy, settings.threshold)
         unavailable = self._unavailable_peers(usage)
         self._emit(
@@ -3303,8 +3380,10 @@ class AutoSwitchEngine:
                 active=active_ref,
                 headroom=headroom,
                 threshold=thresholds[current],
-                switch_bar=100.0 - self._active_wall if current in expiring
-                else self._bars.get(current, bar),
+                switch_bar=self._bars.get(
+                    current,
+                    100.0 - self._active_wall if settings.strategy == "dynamic" else bar,
+                ),
                 landing_bars={num: self._bars.get(num, bar) for num in headroom},
                 strategy=settings.strategy,
                 weekly_threshold=settings.weekly_threshold,
@@ -3700,8 +3779,9 @@ class AutoSwitchEngine:
                 bar_active = False
             return ordered, bar_active
 
-        # A healthy active's switch to the primary is logged `expiring-window`
-        # while every gate downstream keeps reading `alternation`.
+        # A healthy active's switch to the primary is logged `expiring-window`, or
+        # `drain` where only the drain calls for it (`_DrainTo`), while every gate
+        # downstream keeps reading `alternation`.
         logged_trigger: str | None = None
 
         # A healthy active that is not the primary yields to it. A `walled` one leaves
@@ -4591,11 +4671,12 @@ class AutoSwitchEngine:
                         )
                     )
                     continue
+            label = "drain" if isinstance(num, _DrainTo) else logged_trigger
             if self.dry_run:
                 # Dry-run stops at the decision: no token refresh, no
                 # quarantine writes — freshening is a mutation.
                 return self._perform(
-                    num, email, trigger, left_snapshot, logged_trigger, decided_on=current
+                    num, email, trigger, left_snapshot, label, decided_on=current
                 )
             status = self._freshen_target(num, email)
             if self._stop.is_set():
@@ -4638,7 +4719,7 @@ class AutoSwitchEngine:
                 continue
             try:
                 return self._perform(
-                    num, email, trigger, left_snapshot, logged_trigger, decided_on=current
+                    num, email, trigger, left_snapshot, label, decided_on=current
                 )
             except TargetSlotError as e:
                 self._emit(
@@ -6565,6 +6646,28 @@ class AutoSwitchEngine:
         except (OSError, LockError):
             _logger.warning("could not store the burn record", exc_info=True)
         return record
+
+    def _store_drain(
+        self, saved: object, taken_back: dict[str, float] | None, now: float | None
+    ) -> None:
+        """Keep the drain latch for the next tick and the "Next best" panel, without
+        the windows that have reset; the key is there only while draining is armed.
+        Written on a change only, and a failed write is logged."""
+        if taken_back is not None:
+            taken_back = {n: reset for n, reset in taken_back.items() if reset > now}
+        if taken_back == saved:
+            return
+
+        def store(state: dict) -> None:
+            if taken_back is None:
+                state.pop("drain", None)
+            else:
+                state["drain"] = taken_back
+
+        try:
+            self._mutate_state(store)
+        except (OSError, LockError):
+            _logger.warning("could not store the drain latch", exc_info=True)
 
     def _step_alternation(
         self,
