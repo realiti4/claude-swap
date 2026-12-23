@@ -3613,6 +3613,8 @@ class ClaudeAccountSwitcher:
                     live_oauth is not None and not live_oauth.get("refreshToken")
                 )
                 try:
+                    # For the raise alone: an unreadable config defers even
+                    # where the ids decide.
                     self._get_current_account(strict=True)
                     live_is_this_account = (
                         not signed_out
