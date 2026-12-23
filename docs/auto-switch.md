@@ -79,6 +79,14 @@ For cron/systemd timers, `--once` reports the outcome in its exit code (`0` swit
 */5 * * * * cswap auto --once --json >> ~/.cswap-auto.log 2>&1
 ```
 
+## One live engine per machine
+
+Only one engine switches at a time, whether it is `cswap auto`, the TUI or the menu bar. A second one runs dry-run, says so, and takes over when the first exits. A `cswap auto --once` that would have switched while another engine is live changes nothing and exits `2`.
+
+## Decision log
+
+`cswap config set autoswitch.decisionLog true` writes each event of the live engine, with its reason, to `autoswitch-decisions.log` in the backup directory (rotated at 1 MB, two old files kept). It is off by default.
+
 ## Defaults
 
 Defaults like the threshold and cooldown are configurable with `cswap config set autoswitch.threshold 80` — flags override them (see [Configuration](../README.md#configuration)).

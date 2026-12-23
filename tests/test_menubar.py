@@ -1040,3 +1040,36 @@ def test_format_title_attention_prefix():
     assert menubar.format_title(None, None, settings, attention=True) == "⚠ ⇄"
     assert menubar.format_title("loc@papaya.asia", _USAGE, settings, attention=True).startswith("⚠ ⇄ ")
     assert not menubar.format_title("loc@papaya.asia", _USAGE, settings).startswith("⚠")
+
+
+def test_auto_switch_item_shows_a_demoted_engine_as_dry_run():
+    class Engine:
+        demoted_from_live = False
+
+    engine = Engine()
+    assert menubar.auto_switch_item(False, engine) == ("Auto-switch accounts", 0)
+    assert menubar.auto_switch_item(True, None) == ("Auto-switch accounts", 1)
+    assert menubar.auto_switch_item(True, engine) == ("Auto-switch accounts", 1)
+    # The flag clears on a later promotion, so the item follows it live.
+    engine.demoted_from_live = True
+    assert menubar.auto_switch_item(True, engine) == ("Auto-switch accounts (dry run)", -1)
+    engine.demoted_from_live = False
+    assert menubar.auto_switch_item(True, engine) == ("Auto-switch accounts", 1)
+
+
+def test_engine_stop_error_is_left_to_the_engine_stopped_notice():
+    # run_loop's final non-transient error and the menu bar's own
+    # EngineStoppedEvent describe one stop; only the second is surfaced.
+    ev = ErrorEvent(message="engine stopped: unhandled error", transient=False)
+    assert should_surface_engine_error(ev, {}, now=1000.0) is False
+
+
+def test_health_label_demoted_engine_is_dry_run_not_running():
+    # An engine that lost the live lock stays hosted but only dry-runs; the
+    # auto-switch item already says so, and "stopped" would offer a restart
+    # that returns early while an engine is hosted.
+    label, attention = menubar.health_label(
+        auto_enabled=True, engine_running=True, dry_run=True, usage_age=30, refresh_interval=60
+    )
+    assert label == "Auto-switch dry run · usage read just now"
+    assert attention is False

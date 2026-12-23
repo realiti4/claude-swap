@@ -1403,6 +1403,12 @@ Defaults live in settings.json in the backup root; flags override them.
             line = dimmed(line)
         print(f"{stamp}  {line}", flush=True)
 
+    def _say_stopped():
+        print(
+            f"\n{dimmed('Auto-switch stopped')}",
+            file=sys.stderr if args.json else sys.stdout,
+        )
+
     try:
         switcher = ClaudeAccountSwitcher(debug=args.debug)
         if sys.platform != "win32":
@@ -1418,11 +1424,33 @@ Defaults live in settings.json in the backup root; flags override them.
             dry_run=args.dry_run,
         )
 
+        # ARMED BEFORE THE `--once` BRANCH, not after. SIGTERM (systemd stop,
+        # a cron wrapper's timeout) and SIGINT (the Ctrl-C the loop banner
+        # promises) must be handled wherever `_perform` can run, and `--once`
+        # runs it. KeyboardInterrupt is a BaseException: neither `except
+        # ClaudeSwitchError` nor `except Exception` in `tick()` catches it, so
+        # it propagates out of `_perform` between `switch_to` and the state
+        # write: the account switched, `lastSwitchAt` never recorded, the LIVE
+        # lock still held. The next engine then sees no cooldown and can
+        # switch again immediately.
+        signal.signal(signal.SIGTERM, lambda *_: engine.stop("SIGTERM"))
+        interrupted = []
+
+        def _interrupt(*_):
+            # ESCALATE. `stop()` is idempotent, so a second Ctrl-C hits its
+            # early return and does nothing, leaving a tick wedged in a
+            # network call with no way out but SIGKILL from another terminal,
+            # under a banner that says Ctrl-C stops it. Restoring the default
+            # makes the second signal raise KeyboardInterrupt.
+            signal.signal(signal.SIGINT, signal.default_int_handler)
+            interrupted.append(True)
+            engine.stop("SIGINT")
+
+        signal.signal(signal.SIGINT, _interrupt)
+
         if args.once:
             sys.exit(engine.tick().value)
 
-        # Loop mode: SIGTERM (systemd stop) exits the loop cleanly.
-        signal.signal(signal.SIGTERM, lambda *_: engine.stop())
         if not args.json:
             weekly = (
                 f", weekly {pct_label(settings.weekly_threshold)}%"
@@ -1433,7 +1461,12 @@ Defaults live in settings.json in the backup root; flags override them.
                 dimmed(
                     f"Auto-switch running: threshold {pct_label(settings.threshold)}%"
                     f"{weekly}, every {settings.interval_seconds:.0f}s"
-                    f"{' (dry-run)' if args.dry_run else ''} — Ctrl-C to stop"
+                    # THE ENGINE, NOT THE REQUEST. A demoted engine has
+                    # `dry_run` True while `args.dry_run` is False, and this
+                    # line then announces switching to somebody watching a
+                    # process that will switch nothing. `tui/autoview.py`
+                    # already reads it this way.
+                    f"{' (dry-run)' if engine.dry_run else ''} — Ctrl-C to stop"
                 )
             )
             # Only here: --json and --once feed scripts and cron logs, and a
@@ -1450,7 +1483,11 @@ Defaults live in settings.json in the backup root; flags override them.
                     ),
                     file=sys.stderr,
                 )
-        sys.exit(engine.run_loop())
+        code = engine.run_loop()
+        if interrupted:
+            # Said here, not in the handler, which may run inside a print.
+            _say_stopped()
+        sys.exit(code)
     except ClaudeSwitchError as e:
         if args.json:
             print(json.dumps(error_envelope(e)))
@@ -1458,10 +1495,7 @@ Defaults live in settings.json in the backup root; flags override them.
             error(f"Error: {e}")
         sys.exit(1)
     except KeyboardInterrupt:
-        print(
-            f"\n{dimmed('Auto-switch stopped')}",
-            file=sys.stderr if args.json else sys.stdout,
-        )
+        _say_stopped()
         sys.exit(130)
 
 

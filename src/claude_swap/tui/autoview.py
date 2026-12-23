@@ -119,7 +119,7 @@ class AutoScreen(Screen):
 
     def on_unmount(self) -> None:
         if self._engine is not None:
-            self._engine.stop()
+            self._engine.stop("view closed")
         # A session threshold must not outlive the engine it steered: unpin
         # the poll planner and put the bar tick back on the file value.
         self.app.switcher.clear_poll_policy_inputs()
@@ -226,6 +226,10 @@ class AutoScreen(Screen):
             dry_run=dry_run,
         )
         self._engine = engine
+        # A LIVE request the engine could not honor: another LIVE engine holds
+        # the machine's lock. Report what actually started, not what was asked
+        # for, the badge reads engine.dry_run, so it is already right.
+        dry_run = engine.dry_run
         self.run_worker(
             engine.run_loop,
             thread=True,
@@ -256,6 +260,11 @@ class AutoScreen(Screen):
             return
         palette = Palette.from_theme(self.app.current_theme)
         self.query_one("#event-log", RichLog).write(event_text(event, palette=palette))
+        # The engine can PROMOTE itself mid-run: a demotion is a contention
+        # answer, and the holder eventually exits. Nothing else re-reads
+        # `dry_run` after mount, so without this the badge keeps saying
+        # DRY-RUN over an engine that is switching accounts.
+        self._update_badge()
         if event.kind == "switch":
             self.app.request_refresh()
 
@@ -282,7 +291,7 @@ class AutoScreen(Screen):
 
     def _restart_engine(self, *, dry_run: bool) -> None:
         if self._engine is not None:
-            self._engine.stop()
+            self._engine.stop("switched to dry-run" if dry_run else "switched to LIVE")
         self._start_engine(dry_run=dry_run)
 
     def _update_badge(self) -> None:
