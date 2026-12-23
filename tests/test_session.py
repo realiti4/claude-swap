@@ -250,7 +250,7 @@ class _TokenEndpoint:
         self.posted: list[str] = []
         self._issued = 0
 
-    def refresh(self, credentials: str, timeout_s: float = 10.0):
+    def refresh(self, credentials: str, timeout_s: float = 10.0, **_kw):
         from claude_swap import oauth as oauth_mod
 
         data = json.loads(credentials)

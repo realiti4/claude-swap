@@ -317,7 +317,7 @@ class TestListJson:
         assert by_num[2]["usageStatus"] == "no_credentials"
 
     @pytest.mark.parametrize(
-        "age_s,expected_status", [(100.0, "ok"), (400.0, "ok"), (4000.0, "unavailable")]
+        "age_s,expected_status", [(100.0, "ok"), (350.0, "ok"), (4000.0, "unavailable")]
     )
     def test_stale_usage_is_decision_gated_in_json(
         self, temp_home: Path, mock_claude_config: Path,
