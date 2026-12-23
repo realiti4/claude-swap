@@ -1562,7 +1562,7 @@ class SessionManager:
         if sys.platform != "win32":
             os.chmod(session_dir, 0o700)
 
-        # Claude reads the keychain before the plaintext file — a stale hashed
+        # Claude reads the keychain before the plaintext file, so a stale hashed
         # entry from an earlier profile at this path would shadow the seed.
         delete_macos_keychain_entry(session_dir)
 
