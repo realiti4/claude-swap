@@ -3,6 +3,19 @@
 Reads session PID files (~/.claude/sessions/{pid}.json) and IDE lockfiles
 (~/.claude/ide/{port}.lock) to determine which Claude Code instances are
 currently running. Uses the same mechanism Claude Code itself uses internally.
+
+Not every claude writes a session record. A ``claude remote-control`` server
+does not: in Claude Code 2.1.335 to 2.1.337 the ``remote-control`` argument
+takes a path that never reaches ``registerSession``, the one writer of
+``sessions/<pid>.json``. Only the sessions the server starts write one, and
+they exit when idle, so a server with no session running is invisible in
+``sessions/``. Measured on macOS with 2.1.337: a server started by
+``cswap rc`` ran for days with no record once its sessions had exited.
+So ``cswap run`` and ``cswap rc`` leave a launch marker of their own in the
+profile's ``cswap-launches/`` directory before they hand the process to
+claude (:func:`write_launch_marker`). The pid survives the exec, and
+:func:`scan_launch_markers` reads a marker the way :func:`scan_sessions`
+reads a record.
 """
 
 from __future__ import annotations
@@ -13,6 +26,7 @@ import logging
 import os
 import subprocess
 import sys
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -260,7 +274,11 @@ def scan_sessions(claude_dir: Path | None = None) -> tuple[list[ClaudeSession], 
     that has never been run holds no records, and refusing on it would block
     every guarded step against it permanently.
     """
-    sessions_dir = (claude_dir or get_claude_dir()) / "sessions"
+    return _scan_records((claude_dir or get_claude_dir()) / "sessions")
+
+
+def _scan_records(sessions_dir: Path) -> tuple[list[ClaudeSession], int]:
+    """:func:`scan_sessions` over one directory of pid records."""
     try:
         # ``match`` keeps the platform casing the old ``glob`` had (a
         # ``.JSON`` record still counts on Windows); ``endswith`` would not.
@@ -311,6 +329,81 @@ def scan_sessions(claude_dir: Path | None = None) -> tuple[list[ClaudeSession], 
             unreadable += 1
             logger.debug("Skipping session file %s: %s", path, exc)
     return sessions, unreadable
+
+
+LAUNCH_MARKER_DIR = "cswap-launches"
+LAUNCH_MARKER_KIND = "cswap-launch"
+
+
+def own_start_stamp() -> str | None:
+    """This process's start, in the form claude stamps into ``procStart``.
+
+    Linux: the ``/proc/self/stat`` start time in clock ticks since boot.
+    Elsewhere on POSIX: ``ps -o lstart`` under ``LC_ALL=C TZ=UTC``. Windows,
+    and any read that fails, give None, which :func:`pid_matches_record`
+    passes.
+    """
+    pid = os.getpid()
+    ticks = process_start_ticks(pid)
+    if ticks is not None:
+        return ticks
+    return _ps(pid, "lstart")
+
+
+def write_launch_marker(profile_dir: Path) -> Path:
+    """Record that this process is about to become a claude in ``profile_dir``.
+
+    Written just before ``cswap run`` or ``cswap rc`` hands the process to
+    claude. On POSIX the exec keeps the pid and the start time, so the marker
+    names the claude for as long as it runs. On Windows cswap stays resident
+    as claude's parent, so the marker names that parent, which lives exactly
+    as long. Markers whose process is gone are removed here first. Raises
+    ``OSError`` when the marker cannot be written.
+    """
+    from claude_swap.fsutil import atomic_write_text
+
+    marker_dir = profile_dir / LAUNCH_MARKER_DIR
+    marker_dir.mkdir(parents=True, exist_ok=True)
+    _prune_launch_markers(marker_dir)
+    pid = os.getpid()
+    record = {
+        "pid": pid,
+        "procStart": own_start_stamp(),
+        "startedAt": int(time.time() * 1000),
+        "kind": LAUNCH_MARKER_KIND,
+    }
+    path = marker_dir / f"{pid}.json"
+    atomic_write_text(path, json.dumps(record))
+    return path
+
+
+def _prune_launch_markers(marker_dir: Path) -> None:
+    """Remove the markers whose process has exited. Best effort: a marker
+    that cannot be read or removed is left for the scan to judge."""
+    try:
+        paths = [p for p in marker_dir.iterdir() if p.match("*.json")]
+    except OSError:
+        return
+    for path in paths:
+        try:
+            pid = json.loads(path.read_text(encoding="utf-8"))["pid"]
+            if not is_pid_alive(pid):
+                path.unlink()
+        except (ValueError, KeyError, TypeError, AttributeError, OverflowError,
+                RecursionError, OSError):
+            continue
+
+
+def scan_launch_markers(profile_dir: Path) -> tuple[list[ClaudeSession], int]:
+    """Live processes that ``cswap run`` or ``cswap rc`` started in
+    ``profile_dir``, and how many markers could NOT be read.
+
+    The same reading as :func:`scan_sessions`, over ``cswap-launches/``: a
+    marker counts only while its pid is alive and still the process that
+    wrote it, an unreadable marker is counted rather than skipped, and a
+    missing directory holds none.
+    """
+    return _scan_records(profile_dir / LAUNCH_MARKER_DIR)
 
 
 def list_sessions(claude_dir: Path | None = None) -> list[ClaudeSession]:

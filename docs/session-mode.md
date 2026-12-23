@@ -94,6 +94,8 @@ While a session runs, its account's usage is read with the session's own credent
 
 These commands refuse on an account with a running session, and name its process id: `cswap remove`, `cswap swap`, `cswap move`, and adding a different account into its slot. `cswap purge` refuses while any session is running. Exit the session and retry.
 
+A running session is a Claude Code process in the profile, found by the record Claude Code writes in the profile's `sessions/` directory or by the marker `cswap run` and `cswap rc` leave in `cswap-launches/`. The marker matters for Remote Control: on Claude Code 2.1.337 a `claude remote-control` server writes no record of its own, only the sessions it starts do, so between sessions the server is found by its marker alone. A server started with plain `claude remote-control` and `CLAUDE_CONFIG_DIR` set by hand has no marker, and cswap does not see it while no session runs.
+
 A `cswap run` that is still starting is not a running session yet. When it notices that `cswap swap`, `cswap move` or `cswap remove` changed which account its slot holds, it starts nothing and says to check `cswap list` and run the command again. A change that lands after its last check goes unnoticed.
 
 Inside a session's own terminal, the commands that change accounts or the default login refuse as well: `switch`, `add`, `add-token`, `login`, `remove`, `swap`, `move`, `alias` and `purge`. Run them from a normal terminal.
