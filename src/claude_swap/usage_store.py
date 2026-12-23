@@ -264,14 +264,17 @@ class FetchRecord:
       None when the response carried no window data);
     - failure: ``error`` set (with optional ``retry_after_s``);
     - sentinel: ``sentinel`` set — a derived state ("token expired" with an
-      owner present, ...), recorded as a no-op: sentinels are re-derived every
-      pass and never persisted.
+      owner present, ...): sentinels are re-derived every pass and never
+      persisted.
     """
 
     usage: dict | None = None
     error: str | None = None
     retry_after_s: float | None = None
     sentinel: str | None = None
+    # On a sentinel: did the pass send a request for this account? One that
+    # sent none gives its attempt back to the hourly cap.
+    sent: bool = False
     # Fingerprint of the credential whose refresh token was POSTed when a
     # permanent auth error came back. Strikes bind to it: token_dead() holds
     # only while the stored credential still fingerprints to the struck
@@ -1460,9 +1463,10 @@ class UsageStore:
         without touching the newer row. Success and failure are mutually
         exclusive writers: success resets the failure fields, failure never
         touches ``lastGood``/``fetchedAt``. A supplied success plan commits
-        in the same transaction as its measurement. Sentinel records clear
-        only the claim and are otherwise never persisted, save the refused
-        credential stamp one may carry. Unfenced callers
+        in the same transaction as its measurement. A sentinel record clears
+        the claim and persists nothing but the refused credential stamp it
+        may carry; a fenced one that sent no request also takes its attempt
+        back from the hourly ledger. Unfenced callers
         (no ``claims``) defer to a live lease but never to an expired one.
         A fenced success that started more than ``CLAIM_TTL_S`` after a wall
         mark and contradicts it removes the mark (see ``mark_at_limit``).
@@ -1481,6 +1485,14 @@ class UsageStore:
             if rec.sentinel is not None:
                 if rec.rejected_fp is not None:
                     row["rejectedFingerprint"] = rec.rejected_fp
+                # The cap is on requests. A fenced outcome that sent none
+                # takes back the stamp its ``reserve`` wrote.
+                if claims is not None and not rec.sent:
+                    row["attempts"] = [
+                        t
+                        for t in _pruned_attempts(row, now)
+                        if t != row.get("lastAttemptAt")
+                    ]
                 return
             # The claim's stamp is when this fetch started; unfenced, unknown.
             started = (
@@ -2142,7 +2154,11 @@ def _pruned_attempts(row: dict, now: float) -> list[float]:
     if not isinstance(ledger, list):
         return []
     cutoff = now - ATTEMPT_WINDOW_S
-    return [t for t in ledger if isinstance(t, (int, float)) and t > cutoff]
+    # ``<= now``: a stamp from a clock that ran ahead does not count.
+    return [
+        t for t in ledger
+        if isinstance(t, (int, float)) and cutoff < t <= now
+    ]
 
 
 def _row_eligible(

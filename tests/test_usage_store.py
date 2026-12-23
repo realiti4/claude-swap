@@ -2105,6 +2105,35 @@ class TestAttemptLedger:
         assert now in recorded
         assert all(t > now - window for t in recorded)  # the stale one is pruned
 
+    def _sentinel_pass(self, store, **fields):
+        claims = store.reserve(["1"], IDENT, respect_plans=False)
+        if claims:
+            record = FetchRecord(sentinel="token expired", **fields)
+            store.record({"1": record}, IDENT, claims)
+        return claims
+
+    def test_a_sentinel_that_sent_nothing_is_not_counted(self, store, clock):
+        for tick in range(usage_store.ATTEMPTS_PER_HOUR_MAX + 12):
+            assert self._sentinel_pass(store), f"pass {tick} was refused"
+            clock.advance(60)
+        assert store.entries(IDENT)["1"].attempts_in_window == 0
+        # So a renewed token is read at once.
+        assert store.reserve(["1"], IDENT, respect_plans=False)
+
+    def test_a_sentinel_after_a_request_still_counts(self, store, clock):
+        assert self._sentinel_pass(store, sent=True)
+        assert store.entries(IDENT)["1"].attempts_in_window == 1
+        clock.advance(60)
+        # An unfenced record reserved nothing, so it takes nothing back.
+        store.record({"1": FetchRecord(sentinel="token expired")}, IDENT)
+        assert store.entries(IDENT)["1"].attempts_in_window == 1
+
+    def test_stamps_ahead_of_the_clock_do_not_count(self, store, clock):
+        cap = usage_store.ATTEMPTS_PER_HOUR_MAX
+        self._seed(store, "1", attempts=[clock.now + 100 + i for i in range(cap)])
+        assert store.entries(IDENT)["1"].attempts_in_window == 0
+        assert store.reserve(["1"], IDENT, respect_plans=False)
+
 
 class TestHeaderReading:
     """record_header_reading: a reply's own rate-limit headers, no fetch."""

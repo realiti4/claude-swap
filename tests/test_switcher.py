@@ -1356,6 +1356,7 @@ class TestActiveSlotFromLogin:
         ) as fetch:
             record = s._fetch_active_usage("2", self._EMAILS["2"], read)
         assert record.sentinel == USAGE_TOKEN_EXPIRED
+        assert record.sent is False
         refresh.assert_not_called()
         fetch.assert_not_called()
         assert self._backup(s, "2") == read
@@ -1379,6 +1380,7 @@ class TestActiveSlotFromLogin:
         ) as refresh:
             record = s._fetch_active_usage("2", self._EMAILS["2"], live)
         assert record.sentinel == USAGE_TOKEN_EXPIRED
+        assert record.sent is False
         refresh.assert_not_called()
         assert s._read_credentials() == live
 
@@ -2395,6 +2397,7 @@ class TestFetchAccountUsageSessionProfile:
             record = switcher._fetch_account_usage(self._info(backup))
 
         assert record.sentinel == USAGE_TOKEN_EXPIRED
+        assert record.sent is False
         mock_fetch.assert_not_called()
 
     def test_rejected_session_credentials_with_live_session_is_sentinel(
@@ -2417,6 +2420,7 @@ class TestFetchAccountUsageSessionProfile:
             record = switcher._fetch_account_usage(self._info(backup))
 
         assert record.sentinel == USAGE_TOKEN_EXPIRED
+        assert record.sent is True
         assert record.error is None
         assert record.rejected_fp == oauth.access_token_fingerprint(session)
         assert switcher.read_account_credentials("2", "test@example.com") == backup
@@ -2436,6 +2440,7 @@ class TestFetchAccountUsageSessionProfile:
             record = switcher._fetch_account_usage(self._info(backup), stamp)
 
         assert record.sentinel == USAGE_TOKEN_EXPIRED
+        assert record.sent is False
         mock_fetch.assert_not_called()
 
     def test_rotated_session_credential_after_a_stamp_is_requested(self, temp_home: Path):
@@ -2489,6 +2494,7 @@ class TestFetchAccountUsageSessionProfile:
             record = switcher._fetch_account_usage(self._info(backup))
 
         assert record.sentinel == USAGE_TOKEN_EXPIRED
+        assert record.sent is False
         mock_fetch.assert_not_called()
 
     def test_live_session_rejected_backup_is_sentinel(self, temp_home: Path):
@@ -2503,6 +2509,7 @@ class TestFetchAccountUsageSessionProfile:
             record = switcher._fetch_account_usage(self._info(backup))
 
         assert record.sentinel == USAGE_TOKEN_EXPIRED
+        assert record.sent is True
         assert record.error is None
         assert record.rejected_fp == oauth.access_token_fingerprint(backup)
 
@@ -2521,6 +2528,7 @@ class TestFetchAccountUsageSessionProfile:
             )
 
         assert record.sentinel == USAGE_TOKEN_EXPIRED
+        assert record.sent is False
         mock_fetch.assert_not_called()
 
     def test_refused_credential_is_requested_once_across_passes(self, temp_home: Path):
@@ -2543,6 +2551,8 @@ class TestFetchAccountUsageSessionProfile:
         assert first.sentinel == USAGE_TOKEN_EXPIRED
         assert second.sentinel == USAGE_TOKEN_EXPIRED
         mock_fetch.assert_called_once()
+        # Only the pass that sent a request stays in the hourly ledger.
+        assert (first.attempts_in_window, second.attempts_in_window) == (1, 1)
 
     def test_live_session_other_errors_keep_their_identity(self, temp_home: Path):
         """A 429 is the account's budget, not the credential: it must keep
@@ -2847,6 +2857,24 @@ class TestFetchAccountUsageSessionProfile:
         assert args[2] == session
         assert kwargs.get("is_active") is True
 
+    def test_a_sentinel_after_saving_a_new_login_still_counts(
+        self, temp_home: Path
+    ):
+        """Saving a new active login asks the profile endpoint, so the pass
+        sent a request even when the fetch behind it sends none."""
+        switcher = ClaudeAccountSwitcher()
+        info = self._info(json.dumps({"claudeAiOauth": {"accessToken": "sk"}}))
+        with patch.object(switcher, "_save_active_login", return_value=True), \
+             patch.object(
+                 switcher, "_fetch_account_usage",
+                 return_value=FetchRecord(sentinel=USAGE_TOKEN_EXPIRED),
+             ):
+            saved = switcher._run_usage_fetches([info], relogged={"2": "claim"})
+            plain = switcher._run_usage_fetches([info])
+
+        assert saved["2"].sent is True
+        assert plain["2"].sent is False
+
 
 class TestSetupTokenHeaderProbeWiring:
     """``usage.headerProbe`` reaches every fetch, and a probed setup-token
@@ -3119,6 +3147,7 @@ class TestFetchAccountUsageFromAnotherProfile:
         refresh.assert_not_called()
         mock_fetch.assert_not_called()
         assert record.sentinel == USAGE_TOKEN_EXPIRED
+        assert record.sent is False
 
     def test_a_slot_nobody_is_logged_into_still_refreshes(
         self, temp_home: Path, mock_claude_config: Path, monkeypatch
@@ -4360,6 +4389,7 @@ class TestActiveAccountRefresh:
         write_live.assert_not_called()
         write_backup.assert_called_once_with("1", "test@example.com", self._REFRESHED)
         assert result.sentinel == USAGE_TOKEN_EXPIRED
+        assert result.sent is True
 
     @pytest.mark.parametrize(
         "failure", ["read-error", "keychain-unreadable", "fallback-file-answered"]
@@ -4645,6 +4675,7 @@ class TestActiveAccountRefresh:
             result = switcher._fetch_active_usage("1", "test@example.com", self._EXPIRED)
 
         assert result.sentinel == USAGE_TOKEN_EXPIRED
+        assert result.sent is False
         mock_refresh.assert_not_called()   # nothing consumed
         write_backup.assert_not_called()   # the wipe never reaches the backup
         mock_fetch.assert_not_called()
@@ -4675,6 +4706,7 @@ class TestActiveAccountRefresh:
             result = switcher._fetch_active_usage("1", "test@example.com", self._EXPIRED)
 
         assert result.sentinel == USAGE_TOKEN_EXPIRED
+        assert result.sent is False
         mock_refresh.assert_not_called()
         write_live.assert_not_called()
         mock_fetch.assert_not_called()
@@ -4753,6 +4785,7 @@ class TestActiveAccountRefresh:
             "POSTed a backup grant while another consume held its lock"
         )
         assert result.sentinel == USAGE_TOKEN_EXPIRED
+        assert result.sent is False
         # The default 10s wait made this one case the longest pole of the
         # parallel run; the deferral needs only that the wait ends.
         assert time.monotonic() - started < 5
@@ -4778,6 +4811,7 @@ class TestActiveAccountRefresh:
             result = switcher._fetch_active_usage("1", "test@example.com", self._EXPIRED)
 
         assert result.sentinel == USAGE_TOKEN_EXPIRED
+        assert result.sent is False
         mock_refresh.assert_not_called()
         mock_fetch.assert_not_called()
 
@@ -4837,6 +4871,7 @@ class TestActiveAccountRefresh:
             result = switcher._fetch_active_usage("1", "test@example.com", self._FOREIGN_LIVE)
 
         assert result.sentinel == USAGE_TOKEN_EXPIRED
+        assert result.sent is False
         mock_refresh.assert_not_called()
         mock_fetch.assert_not_called()
 
@@ -4860,6 +4895,7 @@ class TestActiveAccountRefresh:
             result = switcher._fetch_active_usage("1", "test@example.com", self._FOREIGN_LIVE)
 
         assert result.sentinel == USAGE_TOKEN_EXPIRED
+        assert result.sent is False
         mock_refresh.assert_not_called()
         mock_fetch.assert_not_called()
         assert "does not match" not in caplog.text, (
@@ -4924,6 +4960,7 @@ class TestActiveAccountRefresh:
             result = switcher._fetch_active_usage("1", "test@example.com", self._FOREIGN_LIVE)
 
         assert result.sentinel == USAGE_TOKEN_EXPIRED
+        assert result.sent is False
         assert "does not match" in caplog.text, (
             "the real provenance dead end stopped warning: " + caplog.text
         )
@@ -4945,6 +4982,7 @@ class TestActiveAccountRefresh:
             result = switcher._fetch_active_usage("1", "test@example.com", self._EXPIRED)
 
         assert result.sentinel == USAGE_TOKEN_EXPIRED
+        assert result.sent is False
         mock_refresh.assert_not_called()
         mock_fetch.assert_not_called()
 
@@ -5058,6 +5096,7 @@ class TestActiveAccountRefresh:
             )
 
         assert result.sentinel == USAGE_TOKEN_EXPIRED
+        assert result.sent is False
         mock_refresh.assert_not_called()
         write_backup.assert_not_called()   # the other org's rotation is not adopted
         mock_fetch.assert_not_called()
@@ -5220,6 +5259,7 @@ class TestActiveAccountRefresh:
             result = switcher._fetch_active_usage("1", "test@example.com", self._EXPIRED)
 
         assert result.sentinel == USAGE_TOKEN_EXPIRED
+        assert result.sent is False
         mock_fetch.assert_not_called()
 
     def test_transient_refresh_failure_backs_off_via_the_store(
@@ -5269,6 +5309,7 @@ class TestActiveAccountRefresh:
             lock.rmdir()
 
         assert result.sentinel == USAGE_TOKEN_EXPIRED
+        assert result.sent is False
         mock_refresh.assert_not_called()
         mock_fetch.assert_not_called()
 
@@ -5298,6 +5339,37 @@ class TestActiveAccountRefresh:
         )
         # Live store still holds the consumed token → report expired, not usage.
         assert result.sentinel == USAGE_TOKEN_EXPIRED
+        assert result.sent is True
+        mock_fetch.assert_not_called()
+
+    def test_a_200_with_no_token_leaves_both_stores_alone(
+        self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict
+    ):
+        """One POST, nothing written, and a failure the store backs off."""
+        switcher = self._switcher(sample_sequence_data)
+        reply = MagicMock()
+        reply.read.return_value = b"{}"
+        reply.__enter__ = lambda r: r
+        reply.__exit__ = MagicMock(return_value=False)
+
+        with patch.object(switcher, "_read_credentials", return_value=self._EXPIRED), \
+             patch.object(
+                 switcher, "_read_account_credentials", return_value=self._EXPIRED
+             ), \
+             patch.object(switcher, "_write_credentials") as write_live, \
+             patch.object(switcher, "_write_account_credentials") as write_backup, \
+             patch(
+                 "claude_swap.oauth.urllib.request.urlopen", return_value=reply
+             ) as posted, \
+             patch("claude_swap.oauth.try_fetch_usage_for_account") as mock_fetch:
+            result = switcher._fetch_active_usage(
+                "1", "test@example.com", self._EXPIRED
+            )
+
+        posted.assert_called_once()
+        assert result.error == "refresh-failed"
+        write_live.assert_not_called()
+        write_backup.assert_not_called()
         mock_fetch.assert_not_called()
 
     def test_non_expired_fetches_without_refreshing(
@@ -5439,8 +5511,10 @@ class TestActiveAccountRefresh:
             )
 
         assert first.sentinel == USAGE_FOREIGN_CREDENTIAL
+        assert first.sent is True
         assert first.usage is None
         assert second.sentinel == USAGE_FOREIGN_CREDENTIAL
+        assert second.sent is True
         write_backup.assert_called_once()
         assert write_backup.call_args[0][0] != "1", "written into THIS slot"
         assert write_backup.call_args[0][1] == "other@example.com"
@@ -6094,6 +6168,7 @@ class TestActiveAccountRefresh:
         assert write_backup.call_args[0][0] != "1", "written into THIS slot"
         write_backup2.assert_not_called()
         assert first.sentinel == USAGE_FOREIGN_CREDENTIAL
+        assert first.sent is True
         mock_probe2.assert_not_called()   # False cached
         assert switcher.account_identity("1")["uuid"] == ""   # no backfill
 
@@ -6180,6 +6255,7 @@ class TestActiveAccountRefresh:
             )
 
         assert result.sentinel == USAGE_TOKEN_EXPIRED
+        assert result.sent is False
         mock_refresh.assert_not_called()   # stale verdict did not license B
         write_live.assert_not_called()
         mock_fetch.assert_not_called()
@@ -6219,6 +6295,7 @@ class TestActiveAccountRefresh:
             )
 
         assert result.sentinel == USAGE_TOKEN_EXPIRED
+        assert result.sent is False
         mock_refresh.assert_not_called()
         write_backup.assert_not_called()
         write_live.assert_not_called()
@@ -6403,6 +6480,7 @@ class TestActiveAccountRefresh:
         with patch("claude_swap.oauth.try_fetch_usage_for_account") as mock_fetch:
             result = switcher._fetch_active_usage("1", "test@example.com", "")
         assert result.sentinel == USAGE_NO_CREDENTIALS
+        assert result.sent is False
         mock_fetch.assert_not_called()
 
     def test_list_renders_token_expired_line_on_lock_contention(
@@ -6484,6 +6562,7 @@ class TestActiveAccountRefresh:
             result = switcher._fetch_active_usage("1", "test@example.com", self._EXPIRED)
 
         assert result.sentinel == USAGE_TOKEN_EXPIRED
+        assert result.sent is False
         mock_refresh.assert_not_called()   # the foreign grant must not be consumed
         mock_fetch.assert_not_called()
         write_live.assert_not_called()
@@ -6623,6 +6702,7 @@ class TestActiveAccountRefresh:
         )
 
         assert result.sentinel == USAGE_FOREIGN_CREDENTIAL
+        assert result.sent is False
         mock_refresh.assert_not_called()
         write_live.assert_not_called()
         write_backup.assert_not_called()
@@ -6686,6 +6766,7 @@ class TestActiveAccountRefresh:
             "POSTed a backup grant while another consume held its lock"
         )
         assert result.sentinel == USAGE_TOKEN_EXPIRED
+        assert result.sent is False
 
     def test_a_held_consume_lock_defers_the_grant_post(
         self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict
@@ -6892,6 +6973,7 @@ class TestActiveAccountRefresh:
             result = switcher._fetch_active_usage("1", "test@example.com", old_backup)
 
         assert result.sentinel == USAGE_TOKEN_EXPIRED
+        assert result.sent is False
         mock_refresh.assert_not_called()
         mock_fetch.assert_not_called()
         write_live.assert_not_called()
@@ -6968,6 +7050,7 @@ class TestActiveAccountRefresh:
             result = switcher._fetch_active_usage("1", "test@example.com", self._EXPIRED)
 
         assert result.sentinel == USAGE_TOKEN_EXPIRED
+        assert result.sent is False
         mock_refresh.assert_not_called()
         mock_fetch.assert_not_called()
 
@@ -7078,6 +7161,7 @@ class TestActiveAccountRefresh:
             result = switcher._fetch_active_usage("1", "test@example.com", self._EXPIRED)
 
         assert result.sentinel == USAGE_TOKEN_EXPIRED
+        assert result.sent is True
         entries = switcher.list_unclaimed_credentials()
         assert len(entries) == 1, entries
         entry_id, meta = next(iter(entries.items()))
@@ -7117,6 +7201,7 @@ class TestActiveAccountRefresh:
             result = switcher._fetch_active_usage("1", "test@example.com", self._EXPIRED)
 
         assert result.sentinel == USAGE_TOKEN_EXPIRED
+        assert result.sent is True
         assert switcher.list_unclaimed_credentials() == {}  # the disk write failed too
         assert switcher._unpersisted["1"] == (
             oauth.credential_fingerprint(self._EXPIRED), self._REFRESHED
@@ -7167,6 +7252,7 @@ class TestActiveAccountRefresh:
             result1 = switcher._fetch_active_usage("1", "test@example.com", live_newer)
 
         assert result1.sentinel == USAGE_TOKEN_EXPIRED
+        assert result1.sent is True
         assert switcher._unpersisted["1"] == (
             oauth.credential_fingerprint(live_newer), self._REFRESHED
         )
@@ -7278,6 +7364,7 @@ class TestActiveAccountRefresh:
         mock_refresh.assert_not_called()
         write_live.assert_not_called()
         assert result.sentinel == USAGE_TOKEN_EXPIRED
+        assert result.sent is False
         assert switcher._read_account_credentials(
             "1", "test@example.com"
         ) == self._EXPIRED  # untouched
@@ -7314,6 +7401,7 @@ class TestActiveAccountRefresh:
 
         mock_refresh.assert_not_called()
         assert result.sentinel == USAGE_TOKEN_EXPIRED
+        assert result.sent is False
         assert switcher._read_account_credentials(
             "1", "test@example.com"
         ) == self._EXPIRED  # untouched
@@ -18758,6 +18846,7 @@ class TestDegradedReadProvenance:
             )
         mock_refresh.assert_not_called()   # the rt is never consumed
         assert result.sentinel == USAGE_KEYCHAIN_UNAVAILABLE
+        assert result.sent is False
         assert result.error is None        # no strike-advancing error
 
     def test_status_path_sets_the_degraded_flag_too(
