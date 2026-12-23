@@ -10374,20 +10374,26 @@ class ClaudeAccountSwitcher:
         if sweep_stash and may_write:
             # The one write in a memo phase whose input (`slot_creds`) is memoized:
             # safe because a locked item raises, never reads, and a write moves the stamp.
+            # Under the switch's lock, never waited for: a switch writes a row
+            # and then the slot. Busy: a later pass sweeps.
+            lock = FileLock(self.lock_file)
             try:
-                self._sweep_unclaimed_stash(
-                    live_slots=live_slots,
-                    slot_creds={
-                        num: (info[1], info[5])
-                        for num, info in info_by_num.items()
-                    },
-                )
+                if lock.acquire(timeout=0):
+                    self._sweep_unclaimed_stash(
+                        live_slots=live_slots,
+                        slot_creds={
+                            num: (info[1], info[5])
+                            for num, info in info_by_num.items()
+                        },
+                    )
             except (ClaudeSwitchError, OSError, TypeError, AttributeError, ValueError):
                 self._logger.warning(
                     "Could not finish sweeping the unclaimed stash; entries it had "
                     "not reached yet are still there.",
                     exc_info=True,
                 )
+            finally:
+                lock.release()
         requested = [
             num
             for num in info_by_num

@@ -11612,6 +11612,27 @@ class TestSwitchSkipsBrokenSlots:
             data["activeAccountNumber"] = num
         s._write_json(s.sequence_file, data)
 
+    def test_a_pass_does_not_sweep_while_a_switch_holds_the_lock(
+        self, temp_home: Path,
+    ):
+        """A switch holds cswap's lock while it sets a login aside and writes
+        the slot. A pass in between leaves the stash alone and does not wait."""
+        s = self._setup(temp_home)
+        self._seed(s, 1, "a@example.com")
+        self._seed(s, 2, "b@example.com")
+        s._store._write_unclaimed_credential(
+            s._read_account_credentials("2", "b@example.com"),
+            {"reason": "displaced-live-login", "configSlot": "1"},
+        )
+
+        def pass_keeps() -> int:
+            s._collect_usage_entries(s._build_accounts_info(), fetch=set())
+            return len(s._store._list_unclaimed_credentials())
+
+        with FileLock(s.lock_file):
+            assert pass_keeps() == 1
+        assert pass_keeps() == 0
+
     def test_account_is_switchable_helper(self, temp_home: Path):
         """The CREDENTIAL is the axis; the config is rebuildable.
 
