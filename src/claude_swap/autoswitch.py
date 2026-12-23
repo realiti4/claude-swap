@@ -53,7 +53,7 @@ from pathlib import Path
 from typing import ClassVar
 
 from claude_swap import oauth, poll_policy
-from claude_swap.exceptions import ClaudeSwitchError
+from claude_swap.exceptions import ClaudeSwitchError, LockError
 from claude_swap.json_output import SCHEMA_VERSION, USAGE_TOKEN_EXPIRED
 from claude_swap.lines import BindingWindow, binding_window, line_room, window_line
 from claude_swap.locking import FileLock
@@ -1056,12 +1056,12 @@ class AutoSwitchEngine:
         self.demoted_from_live = False
         # The errno that stopped us, when it was not contention. None means
         # the ordinary case: somebody else holds it.
-        self._live_lock_error: OSError | None = None
+        self._live_lock_error: OSError | LockError | None = None
         if not self.dry_run:
             lock = FileLock(switcher.backup_dir / LIVE_LOCK_FILENAME, timeout=0)
             try:
                 got = lock.acquire()
-            except OSError as exc:
+            except (OSError, LockError) as exc:
                 # `acquire()` CREATES the lock's directory and file, so an
                 # unwritable backup_dir raises here -- the same reason
                 # `_retry_live_promotion` guards the identical call. This one
@@ -1532,7 +1532,7 @@ class AutoSwitchEngine:
                     self._live_lock_error = None
                     self._demotion_announced = False
                 return
-        except OSError as exc:
+        except (OSError, LockError) as exc:
             # `acquire()` creates the lock's directory and file, so an
             # unwritable backup_dir raises — and this runs BEFORE `tick()`'s
             # try, whose "never raises" is cli.py's 0/1/2/3 exit contract.

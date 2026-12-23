@@ -7598,7 +7598,7 @@ class ClaudeAccountSwitcher:
             # the heal is never urgent (see _ADOPT_LOCK_WAIT_S).
             if not lock.acquire(timeout=_ADOPT_LOCK_WAIT_S):
                 return False
-        except OSError:
+        except (OSError, LockError):
             return False        # the lock file itself is unusable
         try:
             # RE-DERIVED UNDER THE LOCK, never trusted from the pre-check.
