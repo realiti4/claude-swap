@@ -607,13 +607,19 @@ class TestBootstrap:
         profile = session_dir / ".credentials.json"
         profile.write_text(ROTATED_CREDS)
         (session_dir / ".claude.json").write_text("{not json")
-        # `claude auth status` cannot name an account from a broken file.
-        monkeypatch.setattr(
-            session_mod.subprocess, "run",
-            lambda cmd, env=None, **kwargs: SimpleNamespace(
-                returncode=0, stdout=json.dumps({"loggedIn": False}), stderr=""
-            ),
-        )
+
+        def auth_status(cmd, env=None, **kwargs):
+            # It cannot name an account from a broken file.
+            found = read_session_identity(Path(env["CLAUDE_CONFIG_DIR"]))
+            payload = {"loggedIn": False} if found is None else {
+                "loggedIn": True, "authMethod": "claude.ai",
+                "email": found[0], "orgId": found[1],
+            }
+            return SimpleNamespace(
+                returncode=0, stdout=json.dumps(payload), stderr=""
+            )
+
+        monkeypatch.setattr(session_mod.subprocess, "run", auth_status)
         before = profile.read_bytes()
 
         with pytest.raises(SessionError, match=r"\.claude\.json"):
