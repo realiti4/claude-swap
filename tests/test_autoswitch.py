@@ -19003,7 +19003,7 @@ class TestAnExpiringWindowPullsTheSwitch:
         # A systemic cause is named: the hold would otherwise read as nothing worth doing.
         assert _xw_hold(h).detail == (
             "active account is healthy (68% headroom, not about to wall); "
-            "2 expiring account(s) could not be landed on"
+            "2 account(s) could not be landed on"
             + (f"; {_SYSTEMIC_MESSAGES[systemic]}" if systemic else "")
         )
         assert not [e for e in h.events if isinstance(e, ErrorEvent)]
@@ -19544,6 +19544,29 @@ class TestThePrimaryDrainsBeforeItsWall:
         assert (h.active_number(), _xw_switch(h).trigger) == (1, "drain")
         assert h.state()["drain"] == {}
 
+    def test_a_drained_account_returns_only_once_the_burn_has_halved(
+        self, temp_home, monkeypatch
+    ):
+        """2 drains with 3 points left, 30 minutes at 6 points an hour. At 5.67 they are
+        more than that, and 2 stays drained; at 2.9 they are over an hour, and 1's 80
+        with them could lapse by 2's reset."""
+        _xw_pin(monkeypatch)
+        h = _xw_harness(temp_home)
+        one, two = h.clock.now + 6 * _D, h.clock.now + 10 * _H
+
+        def tick(burn: float) -> TickOutcome:
+            return self._tick(h, self._fleet(h, 19.0, **{
+                "1": _xw(h, 10.0, 19.0, one - h.clock.now),
+                "2": _xw(h, 10.0, 96.0, two - h.clock.now),
+            }), burn=burn)
+
+        for burn in (6.0, 5.67):
+            assert tick(burn) is TickOutcome.NO_ACTION
+            assert h.state()["drain"] == {}
+            h.clock.advance(600.0)
+        assert tick(2.9) is TickOutcome.SWITCHED
+        assert (h.active_number(), _xw_switch(h).trigger) == (2, "expiring-window")
+
     @pytest.mark.parametrize(
         ("limit", "stays", "drains"),
         [({"threshold": 95.0}, 91.9, 92.0), ({"weeklyCap": 90.0}, 86.9, 87.0)],
@@ -19936,6 +19959,25 @@ def test_it_names_nothing_without_a_readable_reset_and_needs_no_burn_rate():
     assert order({}) == []
     assert order({"1": {"seven_day": {"pct": 32.0}}, "2": "token expired"}) == []  # no resets
     assert order(_xw_unit(now, **{"1": (0.0, 6 * _D), "2": (0.0, 2 * _H)})) == ["2"]  # nothing spent
+
+
+@pytest.mark.parametrize(
+    ("left", "expect", "taken"), [(10 * _H, "1", False), (3 * _H, "2", True)],
+    ids=["its-rest-cannot-lapse", "its-rest-could-lapse"],
+)
+def test_an_account_not_in_use_counts_as_drained_within_an_hour(left, expect, taken):
+    """2 has 4.5 points: over 30 minutes at 6 points an hour, within an hour of them."""
+    from claude_swap.autoswitch import _expiring_walk
+
+    now = 1_000_000.0
+    usage = _xw_unit(now, **{"1": (19.0, 6 * _D), "2": (94.5, left)})
+    taken_back: dict[str, float] = {}
+    rows = _expiring_walk(
+        ["1", "2"], usage, {"1": 81.0, "2": 5.5}, {}, {}, {}, lambda n: 0.0, now,
+        6 / _H, taken_back=taken_back,
+    )
+    assert [n for n, _, _ in rows] == [expect]
+    assert list(taken_back) == (["2"] if taken else [])
 
 
 def _xw_note(usage: dict, headroom: dict, now: float, burn: float = 0.0) -> str:
@@ -20339,7 +20381,7 @@ class TestAPrimaryThatCannotBeEnteredDoesNotHideTheNext:
             assert _xw_tick(h, self._fleet(h, 5 * _D)) is TickOutcome.NO_ACTION
         assert h.active_number() == 1
         assert _xw_hold(h).reason == "below-threshold"
-        assert "1 expiring account(s) could not be landed on" in _xw_hold(h).detail
+        assert "1 account(s) could not be landed on" in _xw_hold(h).detail
 
     def test_all_of_them_skipped_is_the_hold(self, temp_home):
         h = _xw_harness(temp_home)
@@ -20347,7 +20389,7 @@ class TestAPrimaryThatCannotBeEnteredDoesNotHideTheNext:
             assert _xw_tick(h, self._fleet(h, 3 * _H)) is TickOutcome.NO_ACTION
         assert h.active_number() == 1
         assert _xw_hold(h).reason == "below-threshold"
-        assert "2 expiring account(s) could not be landed on" in _xw_hold(h).detail
+        assert "2 account(s) could not be landed on" in _xw_hold(h).detail
 
 
 class TestAHandSwitchStands:

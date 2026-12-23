@@ -184,6 +184,10 @@ LAPSE_MARGIN = 0.5
 # this long at the burn is left to its wall: new work goes on to the next one.
 DRAIN_S = 30 * 60.0
 
+# An account not in use drains within this many DRAIN_S: it returns only once the burn
+# has halved, or its rest could lapse.
+DRAIN_AWAY = 2
+
 # A draining account whose room is over this share of what the burn spends by its reset
 # could lapse it: it is taken back, and does not drain again before that reset.
 DRAIN_BACK = 0.2
@@ -626,8 +630,9 @@ def _expiring_walk(
     accounts' own room counts in that test (every row is sooner than an active with no
     known reset, which then has no row and names nobody), and ``burn`` 0 moves nobody.
 
-    ``taken_back``, the drain latch (account -> reset), arms draining; None is off. A
-    row drains when ``burn`` spends its room within ``DRAIN_S``, unless that room is over
+    ``taken_back``, the drain latch (account -> reset), arms draining; None is off. The
+    active's row drains when ``burn`` spends its room within ``DRAIN_S`` (30 minutes),
+    any other within ``DRAIN_AWAY`` times that (an hour), unless that room is over
     ``DRAIN_BACK`` of what ``burn`` spends by its reset: then it is added to
     ``taken_back``, in place, and drains no more in that window. A draining account other
     than the active takes nothing over and adds no room, unless no other row is left.
@@ -667,7 +672,7 @@ def _expiring_walk(
     if taken_back is not None:
         for n, room, reset in rows:
             latched = abs(taken_back.get(n, -math.inf) - reset) < _SAME_WINDOW_S
-            if latched or room > DRAIN_S * burn:
+            if latched or room > (1 if n == current else DRAIN_AWAY) * DRAIN_S * burn:
                 continue
             if room > DRAIN_BACK * burn * (reset - now):
                 taken_back[n] = reset
@@ -4733,7 +4738,7 @@ class AutoSwitchEngine:
                     reason="below-threshold",
                     detail=(
                         f"active account is healthy ({pct_label(active_headroom)}% headroom, "
-                        f"not about to wall); {len(ordered)} expiring account(s) "
+                        f"not about to wall); {len(ordered)} account(s) "
                         "could not be landed on"
                         + (f"; {_SYSTEMIC_MESSAGES[systemic]}" if systemic else "")
                     ),
