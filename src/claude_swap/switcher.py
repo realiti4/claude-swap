@@ -1098,6 +1098,24 @@ class ClaudeAccountSwitcher:
     ) -> str:
         return self._store._read_account_credentials(account_num, email, cached=cached)
 
+    def _log_ignored_degraded_login(
+        self, account_num: str, email: str, creds: str
+    ) -> None:
+        """`_log_detected_login` for the "would have resynced but degraded"
+        case, only when ``creds`` actually differs from the slot's own
+        backup -- the steady state gets no line every pass. Reads the
+        backup via `_read_backup_uncached`, never
+        `_read_account_credentials`: a degraded active read already means
+        the Keychain may be failing, and this comparison is diagnostic
+        only, so it must not flip the Keychain capability cache on behalf
+        of a check nothing else needed.
+        """
+        backup = self._store._read_backup_uncached(account_num, email)
+        if oauth.credential_fingerprint(creds) != oauth.credential_fingerprint(backup):
+            self._store._log_detected_login(
+                creds, slot=None, outcome="ignored: degraded read",
+            )
+
     def _write_account_credentials(
         self, account_num: str, email: str, credentials: str
     ) -> None:
@@ -2902,6 +2920,7 @@ class ClaudeAccountSwitcher:
             )
         finally:
             consume_lock.release()
+
 
     def _consume_backup_grant_locked(
         self, account_num: str, email: str, snapshot: str
@@ -5895,6 +5914,10 @@ class ClaudeAccountSwitcher:
                         self._resync_rotated_backup(
                             account_num, email, org_uuid, creds
                         )
+                    else:
+                        # Would have resynced, but the read is degraded (see
+                        # the comment above) -- see `_log_ignored_degraded_login`.
+                        self._log_ignored_degraded_login(account_num, email, creds)
                     if self._probe_verdicts and self._probe_verdicts.get(
                         self._lineage_key(
                             account_num, email,
@@ -7022,6 +7045,10 @@ class ClaudeAccountSwitcher:
                 active_oauth.get("expiresAt")
             ):
                 sentinels[num] = USAGE_TOKEN_EXPIRED
+                # Same "would have resynced but degraded" case as
+                # `_fetch_active_usage`'s success branch -- see
+                # `_log_ignored_degraded_login`.
+                self._log_ignored_degraded_login(num, info[1], info[5])
 
         accepted: set[str] = set()
         if claims:

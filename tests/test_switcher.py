@@ -15070,6 +15070,43 @@ class TestActiveSlotStrikeParity:
         ):
             s._fetch_active_usage("2", "b@example.com", fresh)
         resync.assert_not_called()
+    @pytest.mark.parametrize("differs_from_backup", [True, False])
+    def test_degraded_read_logs_ignored_only_when_it_differs_from_the_backup(
+        self, temp_home: Path, mock_claude_config: Path,
+        sample_sequence_data: dict, caplog, differs_from_backup: bool,
+    ):
+        """The "ignored: degraded read" line must not fire every
+        pass -- only when the live credential actually differs from the
+        slot's own backup; the steady state (live already matches it) is
+        not a detected login and must produce no line."""
+        import logging
+        from claude_swap.oauth import UsageOutcome
+        sample_sequence_data["accounts"]["2"]["email"] = "b@example.com"
+        s = ClaudeAccountSwitcher()
+        s._setup_directories()
+        s._write_json(s.sequence_file, sample_sequence_data)
+        live = json.dumps({
+            "claudeAiOauth": {"accessToken": "sk-live", "refreshToken": "rt-live",
+                              "expiresAt": 9999999999000}})
+        backup = json.dumps({
+            "claudeAiOauth": {"accessToken": "sk-backup", "refreshToken": "rt-backup",
+                              "expiresAt": 9999999999000}}) if differs_from_backup else live
+        s._write_account_credentials("2", "b@example.com", backup)
+        s._record_active_verdict(ActiveCredentials("", False, True))
+        with patch(
+            "claude_swap.oauth.try_fetch_usage_for_account",
+            return_value=UsageOutcome({"five_hour": {"utilization": 10}}),
+        ), caplog.at_level(logging.INFO, logger="claude-swap"):
+            s._fetch_active_usage("2", "b@example.com", live)
+        lines = [
+            r.getMessage() for r in caplog.records
+            if "ignored: degraded read" in r.getMessage()
+        ]
+        if differs_from_backup:
+            assert len(lines) == 1, f"expected one line, got {lines}"
+            assert "slot=none" in lines[0]
+        else:
+            assert lines == [], f"expected no line in the steady state, got {lines}"
 
 
 class TestActiveReloginRecovery:
@@ -16733,3 +16770,77 @@ class TestSessionProfileQuarantineRecovery:
         assert s._usage_store.entries(self._ident())["2"].token_dead()
         net.usage.assert_not_called()
         net.refresh.assert_not_called()
+
+
+class TestLoginLineHelper:
+    """`_log_detected_login`: every detected login gets exactly one INFO
+    ``login:`` line per (fingerprint, outcome), whatever the outcome, so a
+    masked login is never silent again -- deduplicated across repeats (the
+    TUI's 3s tick must not spam an unchanged verdict) and never carrying a
+    token."""
+
+    _CREDS = json.dumps({"claudeAiOauth": {
+        "accessToken": "sk-ant-oat01-SECRET-ACCESS-VALUE",
+        "refreshToken": "sk-ant-ort01-SECRET-REFRESH-VALUE",
+        "expiresAt": 1}})
+
+    def test_one_line_per_fp_outcome_across_two_passes(
+        self, temp_home: Path, caplog,
+    ):
+        # The dedup key is (fingerprint, outcome) -- any outcome string
+        # exercises the same mechanism, so one representative literal
+        # covers it; the other outcome-producing paths get their OWN
+        # coverage from `test_the_adopted_outcome_line_is_driven_by_the_
+        # real_adopt_path` below.
+        outcome = "adopted into slot 1"
+        import logging
+
+        s = ClaudeAccountSwitcher()
+        with caplog.at_level(logging.INFO, logger="claude-swap"):
+            s._store._log_detected_login(self._CREDS, slot="1", outcome=outcome)
+            s._store._log_detected_login(self._CREDS, slot="1", outcome=outcome)
+        lines = [
+            r.getMessage() for r in caplog.records
+            if r.getMessage().startswith("login:")
+        ]
+        assert len(lines) == 1, f"expected one deduped line, got {lines}"
+        assert outcome in lines[0]
+        assert "SECRET-ACCESS-VALUE" not in lines[0]
+        assert "SECRET-REFRESH-VALUE" not in lines[0]
+
+    def test_fp_field_is_the_digest_not_the_prefixed_string(
+        self, temp_home: Path, caplog,
+    ):
+        """``credential_fingerprint`` returns ``"sha256:<hex>"``
+        or ``"sha256-full:<hex>"``. Slicing THAT string to 8 characters
+        (the field's old implementation) took mostly the prefix's own
+        letters, not the digest. The displayed ``fp=`` field must be 8 hex
+        characters of the digest itself -- and the dedup set (folded in
+        here) must remember the FULL fingerprint, not that displayed
+        slice, or two unrelated credentials sharing a slice could wrongly
+        suppress each other's line."""
+        import logging
+        import re
+
+        s = ClaudeAccountSwitcher()
+        full_fp = oauth.credential_fingerprint(self._CREDS)
+        with caplog.at_level(logging.INFO, logger="claude-swap"):
+            s._store._log_detected_login(
+                self._CREDS, slot="1", outcome="adopted into slot 1",
+            )
+        lines = [
+            r.getMessage() for r in caplog.records
+            if r.getMessage().startswith("login:")
+        ]
+        assert len(lines) == 1
+        match = re.search(r"fp=(\S+)", lines[0])
+        assert match is not None, lines[0]
+        fp_field = match.group(1)
+        assert fp_field == full_fp.split(":", 1)[-1][:8], (
+            f"fp field {fp_field!r} is not the digest's own first 8 hex "
+            f"characters of {full_fp!r}"
+        )
+        assert not fp_field.startswith("sha256"), (
+            "the fp field still carries the fingerprint's prefix"
+        )
+        assert (full_fp, "adopted into slot 1") in s._store._login_line_seen

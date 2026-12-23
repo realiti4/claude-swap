@@ -21,20 +21,21 @@ import base64
 import json
 import logging
 import os
+import socket
 import sys
 import threading
 import time
 from pathlib import Path
 from typing import NamedTuple, Protocol
 
-from claude_swap import macos_keychain
+from claude_swap import macos_keychain, oauth
 from claude_swap.exceptions import (
     CredentialError,
     CredentialReadError,
     CredentialWriteError,
 )
 from claude_swap.fsutil import atomic_write_text
-from claude_swap.models import Platform
+from claude_swap.models import Platform, get_timestamp
 from claude_swap.paths import (
     get_claude_config_home,
     get_credentials_path,
@@ -444,6 +445,13 @@ class CredentialStore:
         # taken inside _pin_file_mode itself, so callers can hold it across it.
         self._pin_lock = threading.Lock()
         self._last_active_credentials_backend: str | None = None
+        # The audit trail: one INFO "login:" line per (fingerprint,
+        # outcome) the collect/resync path sees, so a masked login is not
+        # silent. Bounded so the 3s TUI tick's repeats of an unchanged
+        # verdict can't grow this without limit; a full clear rather than an
+        # LRU eviction, since this is a dedup window, not a correctness
+        # record — losing it early only costs one repeated log line.
+        self._login_line_seen: set[tuple[str, str]] = set()
         # Per-slot cache for DISPLAY reads of backup Keychain items (see
         # `_kc_read_backup`): (num, email) -> (value or "", monotonic read_at).
         # The lock guards dict and epoch; the epoch voids fills that raced a
@@ -1248,6 +1256,60 @@ class CredentialStore:
                 "a running session may not hot-reload until restart"
             )
 
+    # Cap on `_log_detected_login`'s dedup set. Generous for a single
+    # long-lived TUI/daemon process (a handful of accounts, a handful of
+    # outcomes each) -- never expected to fill under ordinary use.
+    _LOGIN_LINE_DEDUP_MAX = 512
+
+    def _log_detected_login(
+        self,
+        creds: "str | None",
+        *,
+        slot: "str | None",
+        outcome: str,
+    ) -> None:
+        """One INFO line per (fingerprint, outcome) for a login the collect
+        path sees, so nothing outside a debugger is needed to see why it was
+        not taken.
+
+        Lives on the store (not the switcher) so a store path -- a leaf
+        collaborator that must never call a switcher method -- can log
+        through the same helper.
+
+        Never called for the NO-DRIFT return (the live credential already
+        matches the matched slot's own backup): that is the steady state,
+        not a login, and logging it every collect pass would drown the
+        outcomes that matter under noise.
+
+        Deduplicates on (fingerprint, outcome) so the TUI's 3s tick does not
+        repeat an unchanged verdict; the set is capped by a full clear, not
+        an LRU eviction -- this is a debug trail, not a correctness record,
+        so losing it early only costs one repeated line.
+        """
+        # `credential_fingerprint` returns "sha256:<hex>" or
+        # "sha256-full:<hex>" -- deduping (or displaying)
+        # on the first 8 characters of THAT string slices off the prefix,
+        # not the digest, so two unrelated logins both starting "sha256:"
+        # would collide into one dedup key. Dedupe on the full value; display
+        # only the digest's own first 8 hex chars (split(":", 1) is prefix-
+        # agnostic: both prefix shapes end in exactly one colon before the
+        # digest).
+        full_fp = (creds and oauth.credential_fingerprint(creds)) or "unknown"
+        key = (full_fp, outcome)
+        if key in self._login_line_seen:
+            return
+        if len(self._login_line_seen) >= self._LOGIN_LINE_DEDUP_MAX:
+            self._login_line_seen.clear()
+        self._login_line_seen.add(key)
+        self._host._logger.info(
+            "login: utc=%s host=%s fp=%s slot=%s outcome=%s",
+            get_timestamp(),
+            socket.gethostname().split(".")[0],
+            full_fp.split(":", 1)[-1][:8],
+            slot or "none",
+            outcome,
+        )
+
     def _uses_file_backup_backend(self) -> bool:
         """Whether per-account backup *writes* go to files vs. the Keychain.
 
@@ -1565,6 +1627,40 @@ class CredentialStore:
                 if failed is not None:
                     failed.append(True)
                 self._host._logger.warning(f"Failed to read credentials from Keychain: {e}")
+        return ""
+
+    def _read_backup_uncached(self, account_num: str, email: str) -> str:
+        """Best-effort backup read that never touches the Keychain capability
+        cache. ``""`` on any absence, corruption or Keychain failure.
+
+        Same backends and ``.enc``-wins order as
+        :meth:`_read_account_credentials`, but the Keychain fallback calls
+        ``macos_keychain.get_password`` directly rather than through
+        ``_kc_call`` -- for a caller that only wants to compare the live
+        credential against this slot's backup to decide whether to LOG,
+        never to serve or write anything, so a Keychain failure here must
+        not flip ``_keychain_usable_cache``/``_keychain_op_failed`` on
+        behalf of a check nothing else needed.
+        """
+        enc_file = self._backup_enc_path(account_num, email)
+        try:
+            encoded = enc_file.read_text(encoding="utf-8").strip()
+        except OSError:
+            encoded = ""
+        if encoded:
+            try:
+                decoded = base64.b64decode(encoded, validate=True).decode("utf-8")
+            except Exception:
+                decoded = ""
+            if decoded:
+                return decoded
+        if self._host.platform == Platform.MACOS:
+            try:
+                return macos_keychain.get_password(
+                    SECURITY_SERVICE, self._backup_username(account_num, email),
+                ) or ""
+            except macos_keychain.KEYCHAIN_ERRORS:
+                return ""
         return ""
 
     def _read_account_credentials_ex(
