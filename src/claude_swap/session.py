@@ -150,8 +150,9 @@ QUARANTINE_DIRNAME = "history-conflicts"
 
 # Deferred-invalidation marker: the backup moved to a login the profile does
 # not hold while a session was live (we never pull credentials out from under
-# a running claude), so the profile must be re-bootstrapped on the next
-# non-live `cswap run` even if it still passes the local reuse check.
+# a running claude), or a Keychain item the profile is read through was left
+# behind when its login was dropped. Either way it must be re-bootstrapped on
+# the next non-live `cswap run` even if it still passes the local reuse check.
 STALE_MARKER = ".cswap-stale-credentials"
 
 # The user-scope MCP key mirrored from the default profile's .claude.json.
@@ -248,7 +249,8 @@ def clear_session_stale(session_dir: Path) -> bool:
 
 
 def mark_session_stale(session_dir: Path) -> bool:
-    """Flag a live session profile for re-bootstrap once it exits.
+    """Flag a session profile for re-bootstrap: a live one once it exits, or
+    one whose login could not be dropped.
 
     Returns whether the marker landed. It can still fail — a read-only mount
     denies the sibling as surely as the child — and the caller that reaches
@@ -1326,6 +1328,9 @@ class SessionManager:
                 # keeps the "continuing with the stored credentials" warning
                 # below from preceding it.
                 raise self._live_login_error(account_num)
+            if outcome.error == "profile-unreadable":
+                # Also ahead of the warning below.
+                raise self._unreadable_profile_error(account_num)
             # The gate's other answers that leave the stored login unfit to
             # copy: spent, older than another copy, or another account's.
             # ``_bootstrap`` would write it over the profile's login.
@@ -1369,9 +1374,10 @@ class SessionManager:
             self._resolve_expecting(account_num, identity)
             # Re-evaluate the marker under the lock, then re-check validity:
             # another `cswap run` may have bootstrapped while we waited.
+            dropped = False
             if is_session_stale(session_dir) and profile_is_quiescent(session_dir):
                 self.switcher._invalidate_session_credentials(account_num, email)
-                clear_session_stale(session_dir)
+                dropped = True
             if self._is_session_valid(session_dir, email, org_uuid):
                 # Valid, but possibly not on the generation WE just paid for.
                 # The consume above runs outside this lock (it POSTs), so a
@@ -1393,8 +1399,13 @@ class SessionManager:
                 # guard most and had it least. Deferring costs the peer a
                 # generation it can still refresh from; rewriting costs it the
                 # session.
-                if not self._profile_matches_backup(
-                    session_dir, account_num, email
+                # A login dropped above is always written again: with its
+                # Keychain item left behind, the probe can still say "valid".
+                if (
+                    dropped
+                    or not self._profile_matches_backup(
+                        session_dir, account_num, email
+                    )
                 ) and profile_is_quiescent(session_dir):
                     self._keep_profile_login(
                         session_dir, account_num, email, org_uuid
@@ -1489,16 +1500,39 @@ class SessionManager:
         """Before the profile is seeded over its login. Caller holds the lock.
 
         A newer login in the profile goes into the backup first, so the seed is
-        that login. Stops the launch when that cannot be done, and when nothing
-        says whose the profile's other login is (its identity file is
-        unreadable).
+        that login. Stops the launch when the profile's Keychain item cannot be
+        read, when that save cannot be done, and when nothing says whose the
+        profile's other login is (its identity file is unreadable).
         """
         switcher = self.switcher
-        if switcher._session_profile_ahead(account_num, email, org_uuid):
-            if switcher._adopt_session_credential_locked(
-                account_num, email, org_uuid
-            ) is not None:
+        # The seed replaces the profile's login, so a newer one is saved to the
+        # slot first and seeded from there. Both reads are strict: a lenient one
+        # answers the older seed file for a Keychain item it cannot read. A
+        # profile marked stale is due to be replaced, readable or not.
+        profile = None
+        if not is_session_stale(session_dir):
+            try:
+                profile = read_config_dir_credentials(
+                    str(session_dir), strict_keychain=True
+                )
+            except CredentialReadError as e:
+                raise self._unreadable_profile_error(account_num) from e
+        if switcher._session_profile_ahead(account_num, email, org_uuid, profile):
+            try:
+                adopted = switcher._adopt_session_credential_locked(
+                    account_num, email, org_uuid, strict=True
+                )
+            except CredentialReadError as e:
+                raise self._unreadable_profile_error(account_num) from e
+            if adopted:
                 return
+            if adopted is not None:
+                raise SessionError(
+                    f"Account-{account_num}: the session profile holds a newer "
+                    "login than the stored one, and it could not be read again "
+                    "to save it to the slot. The profile is left as it is. Run "
+                    "this again."
+                )
         elif not (
             # A stale mark means cswap has stored another login since.
             not is_session_stale(session_dir)
@@ -1527,6 +1561,15 @@ class SessionManager:
             "session is running in the profile. It is not written over. Exit "
             "any session in it and run this again. If it stops here again, "
             f"sign in again: {remedy}"
+        )
+
+    @staticmethod
+    def _unreadable_profile_error(account_num: str) -> SessionError:
+        return SessionError(
+            f"Account-{account_num}: the session profile's Keychain item "
+            "cannot be read right now (locked or no GUI session), and it may "
+            "hold a newer login than the stored one. Retry from a GUI "
+            "terminal; do not re-add."
         )
 
     def _bootstrap(
@@ -1630,6 +1673,8 @@ class SessionManager:
         existing["hasCompletedOnboarding"] = True
         existing.setdefault("theme", config_data.get("theme") or "dark")
         atomic_write_text(config_path, json.dumps(existing, indent=2))
+        # Seeded: a mark left now would drop what the session rotates next.
+        clear_session_stale(session_dir)
 
         self._logger.info(
             f"Bootstrapped session profile for account {account_num} at {session_dir}"

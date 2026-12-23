@@ -300,6 +300,10 @@ ERROR_NOTES = {
         "the session's identity file could not be read — the slot is not "
         "refreshed until it is readable"
     ),
+    "profile-unreadable": (
+        "the session profile's Keychain item cannot be read; unlock the "
+        "keychain or retry from a GUI terminal"
+    ),
     "lineage-condemned": (
         "the slot's stored lineage was condemned as another account's — "
         "`cswap add` re-adopts the live login"
@@ -1826,11 +1830,14 @@ class ClaudeAccountSwitcher:
         # with the old slot key (see _adopt_before_relocation).
         org_a = record_a.get("organizationUuid", "") or ""
         org_b = record_b.get("organizationUuid", "") or ""
+        # Both, before the first adoption writes a backup.
+        profile_a = self._read_profile_or_abort(num_a, email_a)
+        profile_b = self._read_profile_or_abort(num_b, email_b)
         self._adopt_before_relocation(
-            num_a, email_a, org_a, "--swap-accounts", record_a
+            num_a, email_a, org_a, "--swap-accounts", profile_a, record=record_a
         )
         self._adopt_before_relocation(
-            num_b, email_b, org_b, "--swap-accounts", record_b
+            num_b, email_b, org_b, "--swap-accounts", profile_b, record=record_b
         )
 
         # Read both slots' backup material up front so a read failure aborts
@@ -2294,8 +2301,9 @@ class ClaudeAccountSwitcher:
         # item is deleted with the old slot key, so a profile that rotated
         # past its backup advances the backup first.
         org_uuid = record.get("organizationUuid", "") or ""
+        profile = self._read_profile_or_abort(num_src, email)
         self._adopt_before_relocation(
-            num_src, email, org_uuid, "--move-account", record
+            num_src, email, org_uuid, "--move-account", profile, record=record
         )
 
         # Read backup material up front so a read failure aborts before any
@@ -3305,11 +3313,10 @@ class ClaudeAccountSwitcher:
     def _profile_strictly_holds(session_dir: Path, creds: str) -> bool:
         """Whether the session profile's strict read holds ``creds``' login.
 
-        The gate's marks drop the profile on the next `cswap run`, so they
-        rest on this read, not on ``read_session_credentials``: with the
-        profile's Keychain item unreadable the plain read answers the
-        plaintext seed, which may be level with a backup claude has rotated
-        past. Unreadable is unknown, and unknown is False.
+        Not ``read_session_credentials``: with the profile's Keychain item
+        unreadable it answers the plaintext seed, which may be level with a
+        backup claude has rotated past. Unreadable is unknown, and unknown is
+        False.
         """
         from claude_swap.session import read_config_dir_credentials
 
@@ -3334,7 +3341,6 @@ class ClaudeAccountSwitcher:
         from claude_swap.session import (
             is_session_stale,
             mark_session_stale,
-            read_session_credentials,
             session_dir_for,
             session_identity_drifted,
             session_identity_unreadable,
@@ -3430,9 +3436,21 @@ class ClaudeAccountSwitcher:
                     or ""
                 )
                 spent_profile = None
-                if not self._live_session_pids(account_num, email):
+                live = self._live_session_pids(account_num, email)
+                # Read after the scan, so a session that has just exited
+                # cannot leave an older login in hand. An unreadable item
+                # defers under a live session too: that session may hold the
+                # backup's grant.
+                try:
+                    profile = self._read_slot_profile(account_num, email, org_uuid)
+                except CredentialReadError:
+                    self._logger.info(
+                        "Account %s's session profile Keychain item could not "
+                        "be read; deferring the refresh.", account_num,
+                    )
+                    return oauth.RefreshOutcome(None, "profile-unreadable")
+                if not live:
                     sdir = session_dir_for(self.backup_dir, account_num, email)
-                    profile = read_session_credentials(sdir)
                     # A JSON scalar body (torn write mid-login) parses clean
                     # but is not a dict, and `.get("claudeAiOauth")` inside
                     # extract_oauth_data then raises AttributeError instead
@@ -3508,14 +3526,9 @@ class ClaudeAccountSwitcher:
                         # (A possibly-ahead or unknown profile keeps
                         # deferring on every pass -- correct-and-incomplete,
                         # not fixed here.)
-                        # `prof_exp` is the lenient read's, so it counts only
-                        # when the strict read holds the same login: with the
-                        # Keychain item unreadable it is the seed's, and the
-                        # item may be ahead (the mark drops the profile).
                         if (
                             type(prof_exp) in (int, float)
                             and prof_exp <= cur_exp
-                            and self._profile_strictly_holds(sdir, profile)
                         ):
                             if not mark_session_stale(sdir):
                                 self._logger.error(
@@ -3566,7 +3579,8 @@ class ClaudeAccountSwitcher:
                     if (
                         prof_oauth
                         and prof_oauth.get("refreshToken")
-                        and self._profile_strictly_holds(sdir, refresh_input)
+                        and oauth.credential_fingerprint(profile)
+                        == oauth.credential_fingerprint(refresh_input)
                     ):
                         spent_profile = sdir
                 consumed_fp = oauth.credential_fingerprint(refresh_input)
@@ -4563,18 +4577,41 @@ class ClaudeAccountSwitcher:
         backup; the bootstrap merges .claude.json, so the profile's own
         projects/history survive. Used when backup credentials change under
         an existing profile (e.g. --import --force).
+
+        A Keychain item that cannot be deleted, or one the profile is still
+        read through and cannot be read, leaves the profile marked stale: it
+        may hold the dropped login, and the mark keeps the next run from
+        reading it as a newer one. A login made by hand into the profile's
+        own item while it is marked is dropped by that run as well.
         """
         from claude_swap.session import (
             clear_session_stale,
             delete_macos_keychain_entry,
+            mark_session_stale,
+            read_config_dir_credentials,
         )
 
         session_dir = self._session_dir(account_num, email)
         if not session_dir.exists():
             return
-        delete_macos_keychain_entry(session_dir)
+        dropped = delete_macos_keychain_entry(session_dir)
         (session_dir / ".credentials.json").unlink(missing_ok=True)
-        clear_session_stale(session_dir)
+        if dropped:
+            try:
+                # A symlinked profile is also read through its target's item,
+                # which is not this profile's to delete.
+                read_config_dir_credentials(
+                    str(session_dir), strict_keychain=True
+                )
+            except CredentialReadError:
+                dropped = False
+        if dropped:
+            clear_session_stale(session_dir)
+        elif not mark_session_stale(session_dir):
+            self._logger.error(
+                "Account %s's session profile kept a Keychain item and "
+                "could not be marked stale.", account_num,
+            )
         self._logger.info(
             f"Invalidated session credentials for account {account_num}"
         )
@@ -4590,7 +4627,8 @@ class ClaudeAccountSwitcher:
         return isinstance(at, str) and bool(at) and isinstance(rt, str) and bool(rt)
 
     def _session_profile_ahead(
-        self, account_num: str, email: str, org_uuid: str
+        self, account_num: str, email: str, org_uuid: str,
+        profile: str | None = None, strict: bool = False,
     ) -> str | None:
         """The session profile's credential when it is a newer generation of
         this slot's family than the stored backup, else None.
@@ -4606,13 +4644,18 @@ class ClaudeAccountSwitcher:
 
         Three shapes answer None outright: a profile that an in-session
         /login re-pointed at another account (a different family, not a
-        newer generation of this one); a profile flagged stale (the backup
-        moved under it while it was live, and cswap has already decided it
-        re-bootstraps); and anything unreadable, because a read error is not
-        evidence of drift. An unreadable identity file is the one exception:
+        newer generation of this one); a profile flagged stale (its login is
+        retired, under a live session or with a Keychain item left behind,
+        and cswap has already decided it re-bootstraps); and anything
+        unreadable, because a read error is not evidence of drift. An
+        unreadable identity file is the one exception:
         like ``session_identity_drifted`` it reads as "not drift" here, so
         the switch guard stays on its safe side; the adopting write, which
         needs positive evidence, checks the identity itself.
+
+        ``profile`` is the profile's credential when the caller has read it.
+        ``strict`` reads it with :meth:`_read_slot_profile` instead, which
+        raises ``CredentialReadError`` rather than answer from an older copy.
         """
         from claude_swap.session import (
             is_session_stale,
@@ -4623,7 +4666,11 @@ class ClaudeAccountSwitcher:
         session_dir = self._session_dir(account_num, email)
         if is_session_stale(session_dir):
             return None
-        profile = read_session_credentials(session_dir)
+        profile = profile or (
+            self._read_slot_profile(account_num, email, org_uuid)
+            if strict
+            else read_session_credentials(session_dir)
+        )
         if not profile or not self._has_oauth_token_pair(profile):
             return None
         if session_identity_drifted(session_dir, email, org_uuid):
@@ -4646,7 +4693,8 @@ class ClaudeAccountSwitcher:
         return profile if newer else None
 
     def _adopt_session_credential(
-        self, account_num: str, email: str, org_uuid: str
+        self, account_num: str, email: str, org_uuid: str,
+        strict: bool = False,
     ) -> bool | None:
         """Capture a quiescent session profile's credential into the slot backup.
 
@@ -4686,7 +4734,9 @@ class ClaudeAccountSwitcher:
           backup's generation still answers False with its identity gone.
         """
         with FileLock(self.lock_file):
-            return self._adopt_session_credential_locked(account_num, email, org_uuid)
+            return self._adopt_session_credential_locked(
+                account_num, email, org_uuid, strict=strict
+            )
 
     def _adopt_session_credential_locked(
         self,
@@ -4695,10 +4745,13 @@ class ClaudeAccountSwitcher:
         org_uuid: str,
         *,
         entry: UsageEntry | None = None,
+        profile: str | None = None,
+        strict: bool = False,
         record: dict | None = None,
     ) -> bool | None:
         """Body of :meth:`_adopt_session_credential`; the caller holds
-        ``self.lock_file``.
+        ``self.lock_file``. ``profile`` and ``strict`` are as in
+        :meth:`_session_profile_ahead`.
 
         Split out so swap and move, which hold the lock across their whole
         resolve-validate-mutate span (FileLock is non-reentrant), can adopt a
@@ -4709,7 +4762,9 @@ class ClaudeAccountSwitcher:
         session_dir = self._session_dir(account_num, email)
         if not profile_is_quiescent(session_dir):
             return None
-        profile = self._session_profile_ahead(account_num, email, org_uuid)
+        profile = self._session_profile_ahead(
+            account_num, email, org_uuid, profile, strict
+        )
         if profile is None or not self._has_oauth_token_pair(profile):
             return False
         if entry is not None and entry.token_dead(
@@ -4743,8 +4798,67 @@ class ClaudeAccountSwitcher:
         )
         return True
 
+    def _read_slot_profile(
+        self, account_num: str, email: str, org_uuid: str
+    ) -> str | None:
+        """The session profile's login, read strictly for the refresh gate and
+        the switch, which would otherwise send or activate the stored one.
+
+        Raises ``CredentialReadError`` when the Keychain item cannot be read and
+        may hold a newer login than that. It answers None instead for a profile
+        marked stale, which is due to be replaced, and for one logged in as
+        another account, whose item is not this slot's login.
+        """
+        from claude_swap.session import (
+            is_session_stale,
+            read_config_dir_credentials,
+            session_identity_drifted,
+        )
+
+        session_dir = self._session_dir(account_num, email)
+        try:
+            return read_config_dir_credentials(
+                str(session_dir), strict_keychain=True
+            )
+        except CredentialReadError:
+            if is_session_stale(session_dir) or session_identity_drifted(
+                session_dir, email, org_uuid
+            ):
+                return None
+            raise
+
+    def _read_profile_or_abort(self, account_num: str, email: str) -> str | None:
+        """The session profile's login for swap/move, read strictly ahead of
+        their first write; raises when its Keychain item cannot be read.
+
+        The lenient read answers the older seed file instead, and relocating
+        on that answer loses sight of the newer login. A profile marked stale
+        is due to be replaced, so it is not read.
+        """
+        from claude_swap.session import is_session_stale, read_config_dir_credentials
+
+        session_dir = self._session_dir(account_num, email)
+        if is_session_stale(session_dir):
+            return None
+        try:
+            return read_config_dir_credentials(
+                str(session_dir), strict_keychain=True
+            )
+        except CredentialReadError as e:
+            raise SessionError(
+                f"Account-{account_num} ({email}): the session profile's "
+                "Keychain item cannot be read right now (locked or no GUI "
+                "session), so nothing was moved. Retry from a GUI terminal."
+            ) from e
+
     def _adopt_before_relocation(
-        self, account_num: str, email: str, org_uuid: str, action: str,
+        self,
+        account_num: str,
+        email: str,
+        org_uuid: str,
+        action: str,
+        profile: str | None,
+        *,
         record: dict | None = None,
     ) -> None:
         """Advance a slot's backup to its session profile's generation before
@@ -4763,10 +4877,10 @@ class ClaudeAccountSwitcher:
         ahead, since proceeding would carry the consumed generation silently.
         """
         adopted = self._adopt_session_credential_locked(
-            account_num, email, org_uuid, record=record
+            account_num, email, org_uuid, profile=profile, record=record
         )
         if adopted is None and self._session_profile_ahead(
-            account_num, email, org_uuid
+            account_num, email, org_uuid, profile
         ):
             raise SessionError(
                 f"Account-{account_num} ({email}) has a session profile whose "
@@ -6820,7 +6934,10 @@ class ClaudeAccountSwitcher:
         # in another organization has the new login's key.
         shared_key = displaced is not None and displaced[1] == email
         if shared_key:
-            self._adopt_before_relocation(*displaced, "the operation")
+            self._adopt_before_relocation(
+                *displaced, "the operation",
+                self._read_profile_or_abort(*displaced[:2]),
+            )
 
         previous, unreadable = self._read_account_credentials_ex(num, email)
         if unreadable and shared_key:
@@ -14003,12 +14120,27 @@ class ClaudeAccountSwitcher:
         pre_email = pre_account.get("email", "")
         if pre_email:
             pre_org = pre_account.get("organizationUuid", "") or ""
+
+            def strictly(check):
+                # Read where it is used, after the scan or under the adoption's
+                # lock: an earlier copy may be spent by then.
+                try:
+                    return check(target_account, pre_email, pre_org, strict=True)
+                except CredentialReadError as e:
+                    raise SwitchError(
+                        f"Account-{target_account} ({pre_email}): the session "
+                        "profile's Keychain item cannot be read right now (locked "
+                        "or no GUI session), and it may hold a newer login than "
+                        "the stored one. Nothing was changed. Retry from a GUI "
+                        "terminal, or switch to another account."
+                    ) from e
+
             sessions, unreadable = scan_live_sessions(
                 self._session_dir(target_account, pre_email)
             )
             pids = [s.pid for s in sessions]
             if pids or unreadable:
-                if self._session_profile_ahead(target_account, pre_email, pre_org):
+                if strictly(self._session_profile_ahead):
                     who = (
                         "a live session-mode Claude instance "
                         f"(PID {', '.join(map(str, pids))})"
@@ -14039,12 +14171,8 @@ class ClaudeAccountSwitcher:
                     else:
                         warnings_out.append(msg)
             else:
-                adopted = self._adopt_session_credential(
-                    target_account, pre_email, pre_org
-                )
-                if adopted is None and self._session_profile_ahead(
-                    target_account, pre_email, pre_org
-                ):
+                adopted = strictly(self._adopt_session_credential)
+                if adopted is None and strictly(self._session_profile_ahead):
                     # Undecidable with the profile provably ahead: the
                     # identity check inside the adoption refused the write
                     # (or a claude started against the profile since the

@@ -12822,6 +12822,7 @@ class TestFreshenRoutesThroughGate:
         for actionable, needle in (
             ("lineage-condemned", "condemned as"),
             ("identity-unreadable", "could not be read"),
+            ("profile-unreadable", "Keychain item"),
         ):
             h2 = EngineHarness(temp_home / actionable)
             (temp_home / actionable / ".claude").mkdir(parents=True)
