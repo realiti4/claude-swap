@@ -3223,6 +3223,33 @@ class TestLoopObeysThePollPlan:
         )
 
 
+    def test_a_held_candidates_past_plan_never_pins_the_floor(self, harness):
+        """``due_candidates`` skips a held row, so it casts no vote."""
+        harness.engine.settings = replace(
+            harness.engine.settings, interval_seconds=360.0
+        )
+        current = harness.engine.switcher.current_account_number()
+        held = "2" if current != "2" else "3"
+        path = harness.switcher._usage_store.path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        now = harness.clock.now
+        path.write_text(json.dumps({
+            "schemaVersion": 2,
+            "accounts": {
+                held: {
+                    "email": f"{'b' if held == '2' else 'c'}@example.com",
+                    "organizationUuid": "",
+                    "fetchedAt": now - 1000.0,
+                    "nextPollAt": now - 500.0,
+                    "heldUntil": now + 600.0,
+                    "lastGood": {"five_hour": {"pct": 10.0}},
+                }
+            },
+        }))
+        delay = harness.engine._next_delay(TickOutcome.NO_ACTION)
+        assert 0.9 * 360 <= delay <= 1.1 * 360, delay
+
+
 class TestSessionThreshold:
     """apply_threshold(): the TUI's session-only, mid-run override."""
 

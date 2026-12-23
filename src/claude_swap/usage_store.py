@@ -228,57 +228,20 @@ RETRY_AFTER_FLOOR_CAP_S = 4500.0
 AUTH_DEAD_STRIKES = 1
 
 
-def _strike_time(row: dict) -> float | None:
-    """When this row's strike landed.
+def _strike_is_suspected_race(strikes: int, fetched_at: float | None) -> bool:
+    """Whether to doubt this row's first strike because the row has a reading.
 
-    Falls back to `lastAttemptAt` for a struck row written before `struckAt`
-    existed: that is the field the previous release measured, so this
-    reproduces its reading rather than re-condemning every row it was
-    doubting — which no later fetch could undo, the strike being what blocks
-    the fetch that would clear it.
+    A concurrent client can rotate a token between cswap's read and its POST,
+    so one retry settles it: a success zeroes the count, and a second strike
+    condemns. The reading's age does not matter. A local success clears the
+    strike, so a reading newer than the strike is an adopted one, which says
+    nothing about this machine's login.
 
-    The fallback only ever has to answer once. `reserve` migrates such a row
-    before it overwrites `lastAttemptAt`, so the value read here has not been
-    moved by an attempt.
+    A transient failure is no evidence about the token, so the doubt survives
+    it, paced by ``backoffUntil``. A row with no ``fetchedAt`` is dead at its
+    first strike.
     """
-    at = _num_or_none(row.get("struckAt"))
-    return at if at is not None else _num_or_none(row.get("lastAttemptAt"))
-
-
-def _strike_is_suspected_race(
-    strikes: int, fetched_at: float | None, struck_at: float | None
-) -> bool:
-    """Whether to doubt this row's FIRST strike because a success preceded it.
-
-    Only a row at or below the threshold is doubted, so this permits one POST
-    THAT RETURNS A VERDICT: the retry either succeeds (`record` zeroes the
-    count) or lands a second strike no window can excuse. That keeps the
-    endless-401 loop away and makes the width non-critical -- erring either
-    way costs one fetch.
-
-    A TRANSIENT failure returns no verdict, and since it advances neither
-    `struckAt` nor the strike count the doubt survives it. That is deliberate:
-    a timeout is no evidence about the token, so a possibly-live one should
-    keep being retried -- paced by `backoffUntil`, which every RECORDED
-    failure sets (an outcome fenced out by a stale claim records nothing at
-    all, so it neither strikes nor paces).
-
-    THE STRIKE'S OWN TIME, not `lastAttemptAt`. That field advances on every
-    attempt -- `reserve` stamps it before the fetch and `record` stamps it for
-    any outcome -- so a timeout, or a collector killed mid-fetch, would widen
-    a doubted strike out of its window having learned nothing about the token.
-    One `invalid_grant` plus one network blip then quarantines a healthy
-    account permanently, which is the state this guard exists to prevent.
-
-    Missing either timestamp is "no evidence", not "a race", so rows struck
-    before `struckAt` existed read as they did. A negative gap is not one
-    either: there the success is the LATER event and already zeroed the strike.
-    """
-    if strikes > AUTH_DEAD_STRIKES:
-        return False
-    if fetched_at is None or struck_at is None:
-        return False
-    return struck_at >= fetched_at
+    return strikes <= AUTH_DEAD_STRIKES and fetched_at is not None
 
 
 # Fetch errors that prove the stored credential is permanently unusable (vs.
@@ -301,14 +264,17 @@ class FetchRecord:
       None when the response carried no window data);
     - failure: ``error`` set (with optional ``retry_after_s``);
     - sentinel: ``sentinel`` set — a derived state ("token expired" with an
-      owner present, ...), recorded as a no-op: sentinels are re-derived every
-      pass and never persisted.
+      owner present, ...): sentinels are re-derived every pass and never
+      persisted.
     """
 
     usage: dict | None = None
     error: str | None = None
     retry_after_s: float | None = None
     sentinel: str | None = None
+    # On a sentinel: did the pass send a request for this account? One that
+    # sent none gives its attempt back to the hourly cap.
+    sent: bool = False
     # Fingerprint of the credential whose refresh token was POSTed when a
     # permanent auth error came back. Strikes bind to it: token_dead() holds
     # only while the stored credential still fingerprints to the struck
@@ -354,10 +320,6 @@ class UsageEntry:
     # Fingerprint of the generation the strikes condemned (absent on legacy
     # rows → strikes bind unconditionally). See ``token_dead``.
     struck_fingerprint: str | None = None
-    # When the most recent strike landed (at AUTH_DEAD_STRIKES = 1, the only
-    # one). Populated by `entries`, which falls back to `lastAttemptAt` for
-    # rows written before this field existed — see `_strike_time`.
-    struck_at: float | None = None
     # The refused access token a live session's fetch stamped (see
     # ``FetchRecord.rejected_fp``); None once a fetch succeeds.
     rejected_fingerprint: str | None = None
@@ -449,9 +411,7 @@ class UsageEntry:
         """
         if self.auth_dead_strikes < threshold:
             return False
-        if _strike_is_suspected_race(
-            self.auth_dead_strikes, self.fetched_at, self.struck_at
-        ):
+        if _strike_is_suspected_race(self.auth_dead_strikes, self.fetched_at):
             return False
         if (
             stored_fp is not None
@@ -1155,7 +1115,6 @@ class UsageStore:
                 last_429_at=_num_or_none(row.get("last429At")),
                 auth_dead_strikes=int(row.get("authDeadStrikes") or 0),
                 struck_fingerprint=row.get("struckFingerprint"),
-                struck_at=_strike_time(row),
                 rejected_fingerprint=row.get("rejectedFingerprint"),
                 trust_extended=trust_extended,
                 claim_until=claim_until,
@@ -1269,15 +1228,6 @@ class UsageStore:
                     ):
                         continue
                 claim_id = uuid.uuid4().hex
-                # A row struck before `struckAt` existed carries its strike
-                # time in `lastAttemptAt`, and the stamp below is about to
-                # overwrite it. Migrate here, once, or the doubt such a row is
-                # owed survives exactly one retry and a timeout then condemns
-                # it forever.
-                if row.get("struckAt") is None and int(
-                    row.get("authDeadStrikes") or 0
-                ):
-                    row["struckAt"] = row.get("lastAttemptAt")
                 row["lastAttemptAt"] = now
                 row["attempts"] = _pruned_attempts(row, now) + [now]
                 row["claimId"] = claim_id
@@ -1300,9 +1250,10 @@ class UsageStore:
         without touching the newer row. Success and failure are mutually
         exclusive writers: success resets the failure fields, failure never
         touches ``lastGood``/``fetchedAt``. A supplied success plan commits
-        in the same transaction as its measurement. Sentinel records clear
-        only the claim and are otherwise never persisted, save the refused
-        credential stamp one may carry. Unfenced callers
+        in the same transaction as its measurement. A sentinel record clears
+        the claim and persists nothing but the refused credential stamp it
+        may carry; a fenced one that sent no request also takes its attempt
+        back from the hourly ledger. Unfenced callers
         (no ``claims``) defer to a live lease but never to an expired one.
         Returns the accepted slots.
         """
@@ -1319,6 +1270,14 @@ class UsageStore:
             if rec.sentinel is not None:
                 if rec.rejected_fp is not None:
                     row["rejectedFingerprint"] = rec.rejected_fp
+                # The cap is on requests. A fenced outcome that sent none
+                # takes back the stamp its ``reserve`` wrote.
+                if claims is not None and not rec.sent:
+                    row["attempts"] = [
+                        t
+                        for t in _pruned_attempts(row, now)
+                        if t != row.get("lastAttemptAt")
+                    ]
                 return
             row["lastAttemptAt"] = now
             if rec.error is None:
@@ -1357,7 +1316,6 @@ class UsageStore:
                 row["backoffUntil"] = _rejection_backoff_until(rec.usage, now)
                 row["rejectedFingerprint"] = None
                 row["authDeadStrikes"] = 0  # a success proves the token is alive
-                row["struckAt"] = None
             else:
                 failures = int(row.get("consecutiveFailures") or 0) + 1
                 row["consecutiveFailures"] = failures
@@ -1383,9 +1341,6 @@ class UsageStore:
                 # evidence either way and must not reset a real dead-token tally.
                 if rec.error in PERMANENT_AUTH_ERRORS:
                     row["authDeadStrikes"] = int(row.get("authDeadStrikes") or 0) + 1
-                    # The strike's own time. `lastAttemptAt` moves on every
-                    # attempt, so only this can bound the race doubt.
-                    row["struckAt"] = now
                     # SAY SO. This is the only place that knows the slot, the
                     # identity and the verdict at the moment it binds, and at
                     # AUTH_DEAD_STRIKES=1 one line here is the whole
@@ -1418,7 +1373,6 @@ class UsageStore:
                         _doubted = _strike_is_suspected_race(
                             int(row["authDeadStrikes"]),
                             _num_or_none(row.get("fetchedAt")),
-                            now,
                         )
                         if _doubted:
                             _logger.info(
@@ -1643,7 +1597,6 @@ class UsageStore:
             cleared.add(num)
             row["authDeadStrikes"] = 0
             row["struckFingerprint"] = None
-            row["struckAt"] = None
             if row.get("lastError") == NO_PLAN_ERROR:
                 # A new login may carry a plan: drop the day-long one.
                 row["nextPollAt"] = row["pollIntervalS"] = None
@@ -1667,7 +1620,11 @@ def _pruned_attempts(row: dict, now: float) -> list[float]:
     if not isinstance(ledger, list):
         return []
     cutoff = now - ATTEMPT_WINDOW_S
-    return [t for t in ledger if isinstance(t, (int, float)) and t > cutoff]
+    # ``<= now``: a stamp from a clock that ran ahead does not count.
+    return [
+        t for t in ledger
+        if isinstance(t, (int, float)) and cutoff < t <= now
+    ]
 
 
 def _row_eligible(
@@ -1695,7 +1652,6 @@ def _row_eligible(
         and not _strike_is_suspected_race(
             int(row.get("authDeadStrikes") or 0),
             _num_or_none(row.get("fetchedAt")),
-            _strike_time(row),
         )
     ):
         return False

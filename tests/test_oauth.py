@@ -1061,6 +1061,11 @@ class TestTryRefreshOAuthCredentials:
                 {"refresh_token": "new-refresh"},
                 lambda rotated: rotated["expiresAt"] == 0,
             ),
+            # No access token: the old one must not get the new lifetime.
+            (
+                {"refresh_token": "new-refresh", "expires_in": 3600},
+                lambda rotated: rotated["expiresAt"] == 0,
+            ),
             (
                 {
                     "access_token": "new-access", "expires_in": "not-a-number",
@@ -1104,7 +1109,8 @@ class TestTryRefreshOAuthCredentials:
             ),
         ],
         ids=[
-            "missing-access-token", "non-numeric-expires-in",
+            "missing-access-token", "lifetime-without-access-token",
+            "non-numeric-expires-in",
             "infinite-expires-in", "nan-expires-in", "non-string-scope",
         ],
     )
@@ -1132,6 +1138,28 @@ class TestTryRefreshOAuthCredentials:
         rotated = json.loads(outcome.credentials)["claudeAiOauth"]
         assert rotated["refreshToken"] == "new-refresh"
         assert check(rotated)
+
+    @pytest.mark.parametrize(
+        "body",
+        [{}, [], {"expires_in": 3600}, {"access_token": "", "refresh_token": ""}],
+    )
+    def test_a_200_with_no_token_is_a_failure(self, body, caplog):
+        mock_response = MagicMock()
+        mock_response.read.return_value = json.dumps(body).encode()
+        mock_response.__enter__ = lambda s: s
+        mock_response.__exit__ = MagicMock(return_value=False)
+
+        with patch(
+            "claude_swap.oauth.urllib.request.urlopen", return_value=mock_response
+        ), caplog.at_level(logging.INFO, logger="claude-swap"):
+            outcome = oauth.try_refresh_oauth_credentials(
+                self._make_credentials(), slot="3"
+            )
+
+        assert (outcome.error, outcome.credentials) == ("transient", None)
+        said = " ".join(r.getMessage() for r in caplog.records)
+        assert "got no usable reply (200 with no token)" in said, said
+        assert ": ok in" not in said, said
 
     def _transient_info(self, caplog, exc):
         """The INFO lines of one refresh POST that raised ``exc``."""
@@ -2780,7 +2808,7 @@ class TestInvalidGrantPropagation:
     def test_401_retry_skips_post_when_grant_genuinely_expired(self):
         """Valid-looking access token, server 401, but the refresh grant is
         already past expiry: the 401-retry refresh must not POST either."""
-        creds = self._valid_credentials(refresh_token_expires_at=1)
+        creds = self._valid_credentials(refresh_token_expires_at=1_600_000_000_000)
         err = urllib.error.HTTPError(
             "https://api.anthropic.com/api/oauth/usage", 401, "Unauthorized",
             hdrs=None, fp=None,
@@ -3318,12 +3346,29 @@ class TestLoginExpiresAtIso:
         json.dumps({"claudeAiOauth": {"refreshTokenExpiresAt": "soon"}}),
         json.dumps({"claudeAiOauth": {"refreshTokenExpiresAt": True}}),
         json.dumps({"claudeAiOauth": {"refreshTokenExpiresAt": 0}}),
+        # Epoch seconds, not milliseconds.
+        json.dumps({"claudeAiOauth": {"refreshTokenExpiresAt": 1_791_421_596}}),
         json.dumps({"claudeAiOauth": {"refreshTokenExpiresAt": float("nan")}}),
         json.dumps({"claudeAiOauth": {"refreshTokenExpiresAt": float("inf")}}),
         json.dumps({"other": {}}),
     ])
     def test_anything_but_a_positive_epoch_is_unknown(self, creds):
         assert oauth.login_expires_at_iso(creds) is None
+
+
+class TestRefreshTokenSpent:
+    """A login is past its end only on a readable millisecond stamp."""
+
+    @pytest.mark.parametrize("stamp", [0, -1, True, 1_600_000_000])
+    def test_an_unusable_stamp_is_not_spent(self, stamp):
+        creds = json.dumps({"claudeAiOauth": {"refreshTokenExpiresAt": stamp}})
+        assert oauth.refresh_token_spent(creds) is False
+
+    def test_a_past_millisecond_stamp_is_spent(self):
+        creds = json.dumps(
+            {"claudeAiOauth": {"refreshTokenExpiresAt": 1_600_000_000_000}}
+        )
+        assert oauth.refresh_token_spent(creds) is True
 
 
 class TestIsOauthTokenExpired:

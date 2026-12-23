@@ -3121,6 +3121,7 @@ class AutoSwitchEngine:
                     or not (
                         entry.sentinel
                         or entry.in_backoff(now)
+                        or entry.held(now)
                         or entry.token_dead()
                         or entry.attempts_in_window
                         >= poll_policy.ATTEMPTS_PER_HOUR_MAX

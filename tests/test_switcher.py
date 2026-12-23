@@ -1573,6 +1573,7 @@ class TestFetchAccountUsageSessionProfile:
             record = switcher._fetch_account_usage(self._info(backup))
 
         assert record.sentinel == USAGE_TOKEN_EXPIRED
+        assert record.sent is False
         mock_fetch.assert_not_called()
 
     def test_rejected_session_credentials_with_live_session_is_sentinel(
@@ -1595,6 +1596,7 @@ class TestFetchAccountUsageSessionProfile:
             record = switcher._fetch_account_usage(self._info(backup))
 
         assert record.sentinel == USAGE_TOKEN_EXPIRED
+        assert record.sent is True
         assert record.error is None
         assert record.rejected_fp == oauth.access_token_fingerprint(session)
         assert switcher.read_account_credentials("2", "test@example.com") == backup
@@ -1614,6 +1616,7 @@ class TestFetchAccountUsageSessionProfile:
             record = switcher._fetch_account_usage(self._info(backup), stamp)
 
         assert record.sentinel == USAGE_TOKEN_EXPIRED
+        assert record.sent is False
         mock_fetch.assert_not_called()
 
     def test_rotated_session_credential_after_a_stamp_is_requested(self, temp_home: Path):
@@ -4177,6 +4180,7 @@ class TestActiveAccountRefresh:
         )
         # Live store still holds the consumed token → report expired, not usage.
         assert result.sentinel == USAGE_TOKEN_EXPIRED
+        assert result.sent is True  # the grant POST went out
         mock_fetch.assert_not_called()
 
     def test_non_expired_fetches_without_refreshing(
@@ -4317,6 +4321,7 @@ class TestActiveAccountRefresh:
             )
 
         assert first.sentinel == USAGE_FOREIGN_CREDENTIAL
+        assert first.sent is True
         assert first.usage is None
         assert second.sentinel == USAGE_FOREIGN_CREDENTIAL
         write_backup.assert_not_called()
@@ -4813,6 +4818,7 @@ class TestActiveAccountRefresh:
             result = switcher._fetch_active_usage("1", "test@example.com", self._EXPIRED)
 
         assert result.sentinel == USAGE_TOKEN_EXPIRED
+        assert result.sent is False
         mock_refresh.assert_not_called()   # the foreign grant must not be consumed
         mock_fetch.assert_not_called()
         write_live.assert_not_called()
