@@ -751,6 +751,108 @@ class TestBootstrap:
             assert read_session_identity(session_dir) == (ACCOUNT_EMAIL, ORG_UUID)
             assert profile.exists()
 
+    @pytest.mark.parametrize("early", [
+        "consume-busy", "transient", "no-refresh-token",
+    ])
+    def test_a_newer_profile_login_survives_an_early_deferral(
+        self, manager, seeded_switcher, auth_status_tracks_seed, monkeypatch,
+        early,
+    ):
+        """The gate can answer before it has looked at the profile. The login
+        the session rotated to is then the only live one."""
+        if early == "no-refresh-token":
+            seeded_switcher._write_account_credentials(
+                ACCOUNT_NUM, ACCOUNT_EMAIL, json.dumps({"claudeAiOauth": {
+                    "accessToken": "stored-access", "expiresAt": 1,
+                }}),
+            )
+        else:
+            monkeypatch.setattr(
+                ClaudeAccountSwitcher, "consume_backup_grant",
+                lambda self, num, email, snap: oauth.RefreshOutcome(None, early),
+            )
+        session_dir = session_dir_for(
+            seeded_switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
+        )
+        session_dir.mkdir(parents=True)
+        (session_dir / ".credentials.json").write_text(ROTATED_CREDS)
+        (session_dir / ".claude.json").write_text(CONFIG)
+        # Seed again: the profile does not look reusable to this run.
+        monkeypatch.setattr(
+            SessionManager, "_is_session_valid", lambda *a, **k: False
+        )
+
+        manager.setup_session("2", share=False)
+
+        assert (session_dir / ".credentials.json").read_text() == ROTATED_CREDS
+        assert seeded_switcher._read_account_credentials(
+            ACCOUNT_NUM, ACCOUNT_EMAIL
+        ) == ROTATED_CREDS
+
+    @pytest.mark.parametrize("expires_at, token_slot, remedy", [
+        (9999999999999, False, f"cswap login {ACCOUNT_NUM}"),
+        (0, False, f"cswap login {ACCOUNT_NUM}"),
+        (0, True, f"cswap add-token --slot {ACCOUNT_NUM}"),
+    ], ids=["newer", "not-newer", "added-from-a-token"])
+    def test_a_profile_nobody_can_name_is_not_seeded_over_after_a_deferral(
+        self, manager, seeded_switcher, auth_status_tracks_seed, monkeypatch,
+        expires_at, token_slot, remedy,
+    ):
+        """With the identity file unreadable, another login than the stored one
+        may be anyone's and may be the newer one."""
+        monkeypatch.setattr(
+            ClaudeAccountSwitcher, "consume_backup_grant",
+            lambda self, num, email, snap: oauth.RefreshOutcome(
+                None, "consume-busy"
+            ),
+        )
+        session_dir = session_dir_for(
+            seeded_switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
+        )
+        session_dir.mkdir(parents=True)
+        profile = session_dir / ".credentials.json"
+        other = json.dumps({"claudeAiOauth": {
+            "accessToken": "other-access", "refreshToken": "other-refresh",
+            "expiresAt": expires_at,
+        }})
+        profile.write_text(other)
+        (session_dir / ".claude.json").write_text("{not json")
+        monkeypatch.setattr(
+            SessionManager, "_is_session_valid", lambda *a, **k: False
+        )
+        if token_slot:
+            seeded_switcher._write_account_credentials(
+                ACCOUNT_NUM, ACCOUNT_EMAIL, json.dumps({"claudeAiOauth": {
+                    "accessToken": "stored-access", "expiresAt": 1,
+                }}),
+            )
+
+        with pytest.raises(SessionError, match=remedy):
+            manager.setup_session("2", share=False)
+
+        assert profile.read_text() == other
+
+    def test_an_unreadable_backup_leaves_the_profiles_keychain_login(
+        self, manager, seeded_switcher, auth_status_tracks_seed,
+        block_real_keychain, monkeypatch,
+    ):
+        session_dir = session_dir_for(
+            seeded_switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
+        )
+        session_dir.mkdir(parents=True)
+        service = keychain_service_name(session_dir)
+        account = session_mod._keychain_account_name()
+        block_real_keychain.set_password(service, account, ROTATED_CREDS)
+        monkeypatch.setattr(
+            seeded_switcher, "_read_account_credentials_ex",
+            lambda *a, **k: ("", True),
+        )
+
+        with pytest.raises(SessionError, match="unreadable"):
+            manager.setup_session("2", share=False)
+
+        assert block_real_keychain.get_password(service, account) == ROTATED_CREDS
+
     def test_a_set_aside_login_that_cannot_be_written_back_stops_the_launch(
         self, manager, seeded_switcher, auth_status_tracks_seed,
         token_endpoint, monkeypatch,

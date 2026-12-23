@@ -1330,12 +1330,6 @@ class SessionManager:
             # copy: spent, older than another copy, or another account's.
             # ``_bootstrap`` would write it over the profile's login.
             unfit = {
-                "identity-unreadable": (
-                    "session profile may hold a newer login than the stored "
-                    f"one, and {session_dir / '.claude.json'} cannot be read "
-                    "to tell. Run this again. If it repeats, sign in again: "
-                    f"cswap login {account_num}"
-                ),
                 "live-store-current": (
                     "login is the one Claude Code is using now, and the stored "
                     "copy may be older. Run 'cswap --switch-to "
@@ -1402,10 +1396,14 @@ class SessionManager:
                 if not self._profile_matches_backup(
                     session_dir, account_num, email
                 ) and profile_is_quiescent(session_dir):
+                    self._keep_profile_login(
+                        session_dir, account_num, email, org_uuid
+                    )
                     self._bootstrap(session_dir, account_num, email, org_uuid)
                 self._sync_sharing(session_dir, share, share_history)
                 return session_dir, account_num, email
 
+            self._keep_profile_login(session_dir, account_num, email, org_uuid)
             # A running claude keeps its login. A profile that holds none (a
             # /logout inside the session) has nothing to lose.
             if (
@@ -1482,6 +1480,52 @@ class SessionManager:
             profile
         ) == _oauth.credential_fingerprint(backup)
 
+    def _keep_profile_login(
+        self, session_dir: Path, account_num: str, email: str, org_uuid: str
+    ) -> None:
+        """Before the profile is seeded over its login. Caller holds the lock.
+
+        A newer login in the profile goes into the backup first, so the seed is
+        that login. Stops the launch when that cannot be done, and when nothing
+        says whose the profile's other login is (its identity file is
+        unreadable).
+        """
+        switcher = self.switcher
+        if switcher._session_profile_ahead(account_num, email, org_uuid):
+            if switcher._adopt_session_credential_locked(
+                account_num, email, org_uuid
+            ) is not None:
+                return
+        elif not (
+            # A stale mark means cswap has stored another login since.
+            not is_session_stale(session_dir)
+            and session_identity_unreadable(session_dir)
+            and _may_have_credential_material(session_dir)
+            and not switcher._profile_strictly_holds(
+                session_dir,
+                switcher.read_account_credentials(account_num, email) or "",
+            )
+        ):
+            return
+        # Storing a new login retires the profile. `login` cannot do that for
+        # a slot added from a token.
+        remedy = f"cswap login {account_num}"
+        if not self._has_refresh_token(
+            switcher.read_account_credentials(account_num, email) or ""
+        ):
+            remedy = (
+                f"cswap add-token --slot {account_num} --email {email} "
+                "with a new token"
+            )
+        raise SessionError(
+            f"Account-{account_num}'s session profile may hold a newer login "
+            "than the stored one, and it could not be saved: "
+            f"{session_dir / '.claude.json'} cannot be read, or a Claude Code "
+            "session is running in the profile. It is not written over. Exit "
+            "any session in it and run this again. If it stops here again, "
+            f"sign in again: {remedy}"
+        )
+
     def _bootstrap(
         self, session_dir: Path, account_num: str, email: str, org_uuid: str
     ) -> None:
@@ -1496,10 +1540,6 @@ class SessionManager:
             self.switcher.read_account_credentials(account_num, email) or ""
         ):
             raise self._live_login_error(account_num)
-
-        # Claude reads the keychain before the plaintext file — a stale hashed
-        # entry from an earlier profile at this path would shadow the seed.
-        delete_macos_keychain_entry(session_dir)
 
         creds, unreadable = self.switcher._read_account_credentials_ex(
             account_num, email
@@ -1539,6 +1579,9 @@ class SessionManager:
         if sys.platform != "win32":
             os.chmod(session_dir, 0o700)
 
+        # Claude reads the keychain before the plaintext file — a stale hashed
+        # entry from an earlier profile at this path would shadow the seed.
+        delete_macos_keychain_entry(session_dir)
         creds_path = session_dir / ".credentials.json"
         atomic_write_text(creds_path, creds)
 
