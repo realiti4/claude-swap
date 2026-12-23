@@ -122,7 +122,7 @@ def test_a_failed_session_scan_does_not_undo_a_committed_switch(monkeypatch, cap
     def boom():
         raise OSError("sessions directory vanished mid-scan")
 
-    monkeypatch.setattr("claude_swap.switcher.get_running_instances", boom)
+    monkeypatch.setattr("claude_swap.switcher.scan_sessions", boom)
 
     s._print_switch_followup()   # must not raise
 
