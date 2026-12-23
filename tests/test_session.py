@@ -628,11 +628,12 @@ class TestBootstrap:
 
     @staticmethod
     def _lock_the_profile_item(
-        monkeypatch, session_dir: Path, readable_reads: int = 0
+        monkeypatch, session_dir: Path, readable_reads: int = 0,
+        gone: bool = False,
     ):
         """The profile's Keychain item answers ``readable_reads`` reads, then
-        none. With no readable read it is locked and refuses a delete too.
-        Returns the unlocked read."""
+        none, or is absent with ``gone``. With no readable read it is locked and
+        refuses a delete too. Returns the unlocked read."""
         monkeypatch.setattr(session_mod, "_STRICT_KEYCHAIN_RETRY_DELAY", 0)
         item = keychain_service_name(session_dir)
         read, delete = macos_keychain.get_password, macos_keychain.delete_password
@@ -642,6 +643,8 @@ class TestBootstrap:
             if service == item:
                 reads.append(service)
                 if len(reads) > readable_reads:
+                    if gone:
+                        return None
                     raise macos_keychain.KeychainError("keychain is locked")
             return read(service, account)
 
@@ -654,27 +657,48 @@ class TestBootstrap:
         monkeypatch.setattr(macos_keychain, "delete_password", delete_password)
         return read
 
-    @pytest.mark.parametrize("readable_reads, refusal", [
-        (0, "do not re-add"), (1, "Run this again"),
-    ], ids=["never-readable", "first-look-only"])
+    @pytest.mark.parametrize("readable_reads, seed", [
+        (0, CREDS),
+        (1, CREDS),
+        # Newer than the backup, older than the item.
+        (1, CREDS.replace('"expiresAt": 1', '"expiresAt": 2')
+                 .replace("stored-", "seed-")),
+    ], ids=["never-readable", "first-look-only", "newer-seed-file"])
     def test_an_unreadable_profile_item_is_not_seeded_over(
-        self, manager, seeded_switcher, monkeypatch, readable_reads, refusal
+        self, manager, seeded_switcher, monkeypatch, readable_reads, seed
     ):
         """The item holds the only copy of a newer login; the backup reads."""
         session_dir = self._signed_in_profile(
             seeded_switcher, monkeypatch, ROTATED_CREDS, probe_failures=2
         )
+        (session_dir / ".credentials.json").write_text(seed)
         read = self._lock_the_profile_item(
             monkeypatch, session_dir, readable_reads
         )
 
-        with pytest.raises(SessionError, match=refusal):
+        with pytest.raises(SessionError, match="do not re-add"):
             manager.setup_session("2", share=False)
 
         assert read(
             keychain_service_name(session_dir),
             session_mod._keychain_account_name(),
         ) == ROTATED_CREDS
+        assert (session_dir / ".credentials.json").read_text() == seed
+        assert seeded_switcher.read_account_credentials(
+            ACCOUNT_NUM, ACCOUNT_EMAIL
+        ) == CREDS
+
+    def test_a_newer_login_gone_before_its_save_stops_the_launch(
+        self, manager, seeded_switcher, monkeypatch
+    ):
+        session_dir = self._signed_in_profile(
+            seeded_switcher, monkeypatch, ROTATED_CREDS, probe_failures=2
+        )
+        self._lock_the_profile_item(monkeypatch, session_dir, 1, gone=True)
+
+        with pytest.raises(SessionError, match="Run this again"):
+            manager.setup_session("2", share=False)
+
         assert (session_dir / ".credentials.json").read_text() == CREDS
         assert seeded_switcher.read_account_credentials(
             ACCOUNT_NUM, ACCOUNT_EMAIL

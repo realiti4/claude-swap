@@ -1501,7 +1501,7 @@ class SessionManager:
     ) -> None:
         """Seed the session profile from backup storage. Caller holds the lock."""
         # The seed replaces the profile's login, so a newer one is saved to the
-        # slot first and seeded from there. The read is strict: the lenient one
+        # slot first and seeded from there. Both reads are strict: a lenient one
         # answers the older seed file for a Keychain item it cannot read. A
         # profile marked stale is due to be replaced, readable or not.
         profile = None
@@ -1521,8 +1521,10 @@ class SessionManager:
             )
             try:
                 adopted = self.switcher._adopt_session_credential_locked(
-                    account_num, email, org_uuid
+                    account_num, email, org_uuid, strict=True
                 )
+            except CredentialReadError as e:
+                raise self._unreadable_profile_error(account_num) from e
             except Exception as e:
                 raise SessionError(
                     f"{held}, and saving it to the slot failed ({e}). The "
