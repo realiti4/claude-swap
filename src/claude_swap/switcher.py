@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import enum
 import functools
@@ -4034,14 +4035,24 @@ class ClaudeAccountSwitcher:
 
         True on an exact match. False when ``credentials`` carry no refresh
         token, or the live store was read and holds another credential or
-        none. None when the live store could not be read for certain: a read
-        error, an unreadable Keychain, text that does not parse
-        (``_half_written``), or a Keychain failure that a fallback file
-        covered, whose bytes may be an older generation than the one Claude
-        Code holds. Never raises.
+        none. None when the live store could not be read for certain
+        (``_seen_live_login``). Never raises.
         """
         if not (oauth.extract_oauth_data(credentials) or {}).get("refreshToken"):
             return False
+        live = self._seen_live_login()
+        if live is None:
+            return None
+        return bool(live) and oauth.credential_fingerprint(
+            live
+        ) == oauth.credential_fingerprint(credentials)
+
+    def _seen_live_login(self) -> str | None:
+        """What the live store holds, "" for nothing. None when it could not
+        be read for certain: a read error, an unreadable Keychain, text that
+        does not parse (``_half_written``), or a Keychain failure that a
+        fallback file covered, whose bytes may be an older generation than
+        the one Claude Code holds. Never raises."""
         try:
             live = self._read_active_credentials()
         except Exception:
@@ -4049,11 +4060,7 @@ class ClaudeAccountSwitcher:
             return None
         if live.value is None or live.keychain_unavailable or live.degraded:
             return None
-        if _half_written(live.value):
-            return None
-        return bool(live.value) and oauth.credential_fingerprint(
-            live.value
-        ) == oauth.credential_fingerprint(credentials)
+        return None if _half_written(live.value) else live.value
 
     def _retire_stash_entry(self, entry_id: str, account_num: str) -> None:
         """Drop one stash entry as housekeeping. Never fatal.
@@ -13051,6 +13058,12 @@ class ClaudeAccountSwitcher:
         config_before = (
             cfg_path.read_text(encoding="utf-8") if cfg_path.exists() else None
         )
+        # A managed key beside an OAuth login is cleared with it, and the stash
+        # holds the login only.
+        beside = (
+            self._store._read_managed_key()
+            if live and not looks_like_api_key(live) else ""
+        )
         try:
             # BOTH axes. `_read_active_credentials` answers for OAuth *and* a
             # managed API key, so the stash above runs for either — but clearing
@@ -13093,7 +13106,7 @@ class ClaudeAccountSwitcher:
             self._write_json(self.sequence_file, data)
         except BaseException as e:
             # Past the clear, a failure leaves every running Claude signed out.
-            lost = self._write_login_back(live, cfg_path, config_before)
+            lost = self._write_login_back(live, beside, cfg_path, config_before)
             if lost:
                 raise SwitchError(
                     f"Landing on Account-{target_account} failed ({e}), and "
@@ -13134,23 +13147,47 @@ class ClaudeAccountSwitcher:
         }
 
     def _write_login_back(
-        self, live: str, config_path: Path, config_text: str | None
+        self, live: str, beside: str, config_path: Path, config_text: str | None
     ) -> list[str]:
-        """Put back the live login and ``~/.claude.json`` as they were read.
-        Returns what could not be written."""
+        """Put back what a landing that failed took away: the login ``live``,
+        the managed key ``beside`` it, and ``~/.claude.json`` as read. Claude
+        Code saves a sign-in under a lock this path does not take, so another
+        login in the store stays, with the config that came with it, and
+        nothing is written over a store that cannot be read. Returns what could
+        not be put back."""
+        current = self._seen_live_login()
+        if current == beside:
+            current = ""  # only the old key is left: no login is there
+        if current and oauth.credential_fingerprint(
+            current
+        ) != oauth.credential_fingerprint(live):
+            return []
         lost = []
-        if live:
-            try:
-                self._write_credentials(live)
-            except Exception as e:
-                lost.append(f"login ({e})")
-        if config_text is not None:
-            try:
-                # After the login, whose write edits this file too.
-                if config_path.read_text(encoding="utf-8") != config_text:
-                    atomic_write_text(config_path, config_text)
-            except Exception as e:
-                lost.append(f"config ({e})")
+        if current is None:
+            if live:
+                lost.append("login (the live store could not be read)")
+        else:
+            if live and not current:
+                write = self._write_credentials
+                if beside:
+                    # The key first, since its writer clears the login, then the
+                    # login by the writer that leaves the key.
+                    write = self._store._write_oauth_credentials
+                    with contextlib.suppress(Exception):  # reported below
+                        self._store._write_managed_credentials(beside)
+                try:
+                    write(live)
+                except Exception as e:
+                    lost.append(f"login ({e})")
+            if config_text is not None:
+                try:
+                    # After the login, whose write edits this file too.
+                    if config_path.read_text(encoding="utf-8") != config_text:
+                        atomic_write_text(config_path, config_text)
+                except Exception as e:
+                    lost.append(f"config ({e})")
+        if beside and self._store._read_managed_key() != beside:
+            lost.append("API key (the stash does not hold it)")
         return lost
 
     def _target_config(self, data: dict, account_num: str, email: str) -> str:

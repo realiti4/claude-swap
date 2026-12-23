@@ -28922,10 +28922,12 @@ class TestAnEmptySlotLandingThatFailsPutsTheLoginBack:
     }})
     KEY = "sk-ant-api03-" + "k" * 40
 
-    def _setup(self, temp_home: Path, live: str) -> ClaudeAccountSwitcher:
+    def _setup(
+        self, temp_home: Path, live: str, platform: Platform = Platform.LINUX
+    ) -> ClaudeAccountSwitcher:
         """Slot 1 is active with ``live`` in the live store; slot 2 is empty."""
         s = ClaudeAccountSwitcher()
-        s.platform = Platform.LINUX
+        s.platform = platform
         s._setup_directories()
         s._init_sequence_file()
         identity = {"emailAddress": "a@example.com", "accountUuid": "uuid-1"}
@@ -28978,6 +28980,136 @@ class TestAnEmptySlotLandingThatFailsPutsTheLoginBack:
         config = json.loads(get_global_config_path().read_text())
         assert config["oauthAccount"]["emailAddress"] == "a@example.com"
         assert s._get_sequence_data()["activeAccountNumber"] == 1
+
+    NEW_LOGIN = json.dumps({"claudeAiOauth": {
+        "accessToken": "sk-2", "refreshToken": "rt-2",
+        "expiresAt": 9_999_999_999_000,
+    }})
+    NEW_IDENTITY = {"emailAddress": "c@example.com", "accountUuid": "uuid-3"}
+
+    def _sign_in(self) -> None:
+        """What Claude Code's `/login` leaves: its login and its identity."""
+        get_credentials_path().write_text(self.NEW_LOGIN)
+        get_global_config_path().write_text(
+            json.dumps({"oauthAccount": self.NEW_IDENTITY})
+        )
+
+    @staticmethod
+    def _after_the_clear(s, monkeypatch, then) -> None:
+        real = s._store._clear_managed_key
+        pending = [then]
+
+        def clear():
+            done = real()
+            if pending:
+                pending.pop()()
+            return done
+
+        monkeypatch.setattr(s._store, "_clear_managed_key", clear)
+
+    def test_a_sign_in_that_lands_after_the_clear_stays(
+        self, temp_home: Path, monkeypatch
+    ):
+        s = self._setup(temp_home, self.LOGIN)
+        self._after_the_clear(s, monkeypatch, self._sign_in)
+
+        with pytest.raises(SwitchError) as raised:
+            s.switch_to("2", json_output=True)
+
+        assert s._read_credentials() == self.NEW_LOGIN
+        config = json.loads(get_global_config_path().read_text())
+        assert config["oauthAccount"] == self.NEW_IDENTITY
+        assert "written back" not in str(raised.value)
+
+    def test_a_clear_that_failed_reports_nothing_lost(
+        self, temp_home: Path, monkeypatch
+    ):
+        s = self._setup(temp_home, self.LOGIN)
+        monkeypatch.setattr(s._store, "_clear_oauth_credential", lambda: True)
+
+        def read_only(credentials):
+            raise OSError(30, "Read-only file system")
+
+        monkeypatch.setattr(s, "_write_credentials", read_only)
+
+        with pytest.raises(SwitchError, match="could not be cleared") as raised:
+            s.switch_to("2", json_output=True)
+
+        assert s._read_credentials() == self.LOGIN
+        assert "written back" not in str(raised.value)
+
+    def test_a_store_that_cannot_be_read_again_is_not_written_over(
+        self, temp_home: Path, monkeypatch
+    ):
+        s = self._setup(temp_home, self.LOGIN)
+
+        def sign_in_behind_a_locked_store():
+            self._sign_in()
+            monkeypatch.setattr(
+                s._store, "_read_active_credentials",
+                lambda: ActiveCredentials(None, True, True),
+            )
+
+        self._after_the_clear(s, monkeypatch, sign_in_behind_a_locked_store)
+
+        with pytest.raises(SwitchError, match="could not be read.*stash"):
+            s.switch_to("2", json_output=True)
+
+        assert get_credentials_path().read_text() == self.NEW_LOGIN
+        config = json.loads(get_global_config_path().read_text())
+        assert config["oauthAccount"] == self.NEW_IDENTITY
+
+    @pytest.mark.parametrize("keychain", ["takes-it", "refuses-it"])
+    def test_a_managed_key_beside_the_login_comes_back_with_it(
+        self, temp_home: Path, monkeypatch, block_real_keychain, keychain
+    ):
+        beside = "managed-key-beside-the-login"
+        item = ("Claude Code", _kc.keychain_account_name())
+        s = self._setup(temp_home, self.LOGIN, platform=Platform.MACOS)
+        block_real_keychain.set_password(*item, beside)
+        self._full_disk_at(s, monkeypatch, get_global_config_path())
+        if keychain == "refuses-it":
+            def refused(service, account, value):
+                if service == item[0]:
+                    raise KeychainError("write denied")
+                block_real_keychain.set_password(service, account, value)
+
+            monkeypatch.setattr(_kc, "set_password", refused)
+            expected, raises = None, pytest.raises(SwitchError, match="API key")
+        else:
+            expected, raises = beside, pytest.raises(OSError, match="No space")
+
+        with raises as raised:
+            s.switch_to("2", json_output=True)
+
+        assert s._read_credentials() == self.LOGIN
+        assert block_real_keychain.get_password(*item) == expected
+        assert beside not in str(raised.value)
+
+    def test_a_key_that_outlives_the_clear_is_not_taken_for_a_sign_in(
+        self, temp_home: Path, monkeypatch, block_real_keychain
+    ):
+        # Key-shaped, as the store reads it back: every assert is a boolean.
+        beside = "sk-ant-api03-" + "b" * 40
+        item = ("Claude Code", _kc.keychain_account_name())
+        s = self._setup(temp_home, self.LOGIN, platform=Platform.MACOS)
+        block_real_keychain.set_password(*item, beside)
+
+        def denied(service, account):
+            if service == item[0]:
+                raise KeychainError("delete denied")
+            block_real_keychain.data.pop((service, account), None)
+
+        monkeypatch.setattr(_kc, "delete_password", denied)
+
+        with pytest.raises(SwitchError, match="could not be cleared") as raised:
+            s.switch_to("2", json_output=True)
+
+        login_stayed = s._read_credentials() == self.LOGIN
+        key_stayed = block_real_keychain.get_password(*item) == beside
+        assert login_stayed
+        assert key_stayed
+        assert "written back" not in str(raised.value)
 
     def test_a_login_that_cannot_be_written_back_is_said(
         self, temp_home: Path, monkeypatch
