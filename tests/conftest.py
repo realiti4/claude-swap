@@ -991,15 +991,16 @@ def pytest_collection_modifyitems(items):
 
 @pytest.hookimpl(wrapper=True, optionalhook=True)
 def pytest_xdist_auto_num_workers(config):
-    """A run that names only files or tests gets at most one worker per name,
-    and none for a single name: each worker starts Python and collects again.
-    `-n auto` typed by hand is capped too; a number (`-n 8`) runs one large
-    file in parallel."""
+    """A run that names only files or tests gets 1 worker per `::` name and 8
+    per whole file, at most the auto count, and runs a single test in-process.
+    Each worker starts Python and collects again: a single test cannot repay
+    that, a heavy file does. `-n auto` typed by hand follows the same rule; a
+    number (`-n 8`) decides for itself."""
     workers = yield
     if not all(arg.split("::")[0].endswith(".py") for arg in config.args):
         return workers
-    names = len(config.args)
-    return min(workers, names if names > 1 else 0)
+    wanted = sum(1 if "::" in arg else 8 for arg in config.args)
+    return min(workers, wanted if wanted > 1 else 0)
 
 
 def pytest_configure():
