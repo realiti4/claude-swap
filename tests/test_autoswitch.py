@@ -1492,7 +1492,7 @@ class TestAdaptiveScheduler:
             {"1": FetchRecord(usage=reading)}, {"1": ("a@example.com", "")}
         )
         self._refuse(h, "1")
-        h.clock.advance(400)
+        h.clock.advance(340)  # past STALE_OK_S, inside the 360 s trust of a failed row
         counts: dict[str, int] = {}
         outcome = self._tick(
             h, counts, {"1": reading, "2": _usage(40), "3": _usage(10)}
@@ -1586,84 +1586,6 @@ class TestAdaptiveScheduler:
             "the 429 arm's own inf handling regressed"
         )
 
-    def test_shortening_a_429_wait_cannot_move_when_the_row_goes_unknown(
-        self, temp_home
-    ):
-        """Un-pollable and unknown are independent axes, and this is why.
-
-        A previous round clipped the 429 wait to `min(earliest reset, fetchedAt
-        + ceiling) - now`, reading the row's remaining trust as a second
-        deadline the wait had to respect. The reasoning was that a wait running
-        past that instant leaves the row un-pollable AND unknown, which the
-        unhealthy-tick counter converts into a failover.
-
-        The blind window is real. Shortening the wait does not touch it.
-        `entries()` decides trust from `lastGood`/`fetchedAt`, and `record()`
-        writes both in the SUCCESS branch only — a 429 refreshes neither. So
-        the instant the row goes unknown is fixed by the last SUCCESSFUL fetch,
-        and no choice of backoff can move it by one second. A shorter wait only
-        samples that same instant more often, at one request each.
-
-        Asserted by driving two histories that differ ONLY in how long they
-        waited, and reading `decision_value()` at fixed, cadence-independent
-        instants either side of the window's own reset boundary — NOT by
-        polling in a loop and reporting the first sample that observes the
-        flip. A loop's report is only as precise as its own stride, so a
-        stride that happens to divide the reset boundary (1800 % 1800 == 0)
-        agrees with a finer one by coincidence, not because the mechanism was
-        exercised: pick a stride of 2000 instead of 1800 and the same true
-        mechanism reports a different (later, sampling-limited) instant,
-        making the comparison look broken when nothing moved. Checking the
-        same two fixed instants for every cadence removes the coincidence.
-        """
-        from datetime import datetime, timezone
-
-        from claude_swap.usage_store import FetchRecord
-
-        def _at(base, seconds):
-            return (
-                datetime.fromtimestamp(base + seconds, tz=timezone.utc)
-                .isoformat()
-                .replace("+00:00", "Z")
-            )
-
-        def decision_at(home, stride, checkpoint):
-            """`decision_value() is None`, landing the clock EXACTLY on
-            `checkpoint` (never overshooting it), having recorded a 429 every
-            `stride` seconds up to that point — so every cadence is sampled
-            at the identical absolute instant, not at "whenever the loop
-            happens to next check"."""
-            h = EngineHarness(home)
-            h.seed(1, "a@example.com")
-            store = h.switcher._usage_store
-            ids = {"1": ("a@example.com", "")}
-            t0 = h.clock.now
-            store.record({"1": FetchRecord(usage=_usage(50, _at(t0, 1800)))}, ids)
-            elapsed = 0.0
-            while elapsed < checkpoint:
-                store.record(
-                    {"1": FetchRecord(error="http-429", retry_after_s=3600.0)}, ids
-                )
-                step = min(stride, checkpoint - elapsed)
-                h.clock.advance(step)
-                elapsed += step
-            assert h.clock.now - t0 == checkpoint  # landed exactly, not past it
-            return store.entries(ids)["1"].decision_value() is None
-
-        # A 37s stride and an 1801s one (effectively one big wait) do not
-        # share a divisor with 1800 or with each other, unlike the pre-fix
-        # pairing (1800 vs 1800) — a cadence that moved the lapse instant
-        # could no longer hide behind stride alignment.
-        for checkpoint, expect_unknown in ((1799.0, False), (1801.0, True)):
-            hammered = decision_at(temp_home / f"short{checkpoint}", 37.0, checkpoint)
-            honored = decision_at(temp_home / f"long{checkpoint}", 1801.0, checkpoint)
-            assert hammered == honored == expect_unknown, (
-                f"at +{checkpoint:.0f}s: hammered saw unknown={hammered}, "
-                f"honored saw unknown={honored}, expected {expect_unknown} — "
-                "the backoff cadence moved a deadline that belongs to the "
-                "last successful fetch"
-            )
-
     def test_a_re_block_chain_spends_one_request_per_block(self, temp_home):
         """A chain of blocks costs one request each, however long it runs.
 
@@ -1714,8 +1636,8 @@ class TestAdaptiveScheduler:
         Measured, the trim never salvaged the trust — the row is unknown at
         release either way (see
         `test_a_429_wait_is_the_deadline_plus_the_margin`) — while landing on
-        the deadline re-blocks 20 of 35 times for a fresh hour (re-measured
-        2026-08-03; of 35, not 38 raw gaps — 3 are negative, not a uniform
+        the deadline re-blocks 20 of 35 times for a fresh hour (of 35,
+        not 38 raw gaps — 3 are negative, not a uniform
         mechanism (per-gap detail in the RETRY_AFTER_MARGIN_S comment),
         excluded from both numerator and denominator).
 
@@ -1769,7 +1691,7 @@ class TestAdaptiveScheduler:
         Seven requests inside one block, against a ~28-30/hour budget SHARED
         by every machine on the account, and the last retry lands at
         deadline+300s — inside the +2..887s band `RETRY_AFTER_MARGIN_S` exists
-        to clear (re-measured 2026-08-03). Upstream spends two.
+        to clear. Upstream spends two.
 
         Every retry from #2 on is also un-pollable AND unknown, the exact state
         the clip was added to prevent: `record()` writes `lastGood`/`fetchedAt`
@@ -1797,7 +1719,7 @@ class TestAdaptiveScheduler:
         while h.clock.now - t0 < block_s and requests < 40:
             requests += 1
             # Retry-After counts down to a FIXED deadline: 40 of 41 measured
-            # blocks opened at exactly 3600 (re-measured 2026-08-03) and every
+            # blocks opened at exactly 3600 and every
             # machine in an episode reported the same one.
             remaining = block_s - (h.clock.now - t0)
             st.record(
@@ -1825,7 +1747,7 @@ class TestAdaptiveScheduler:
         # exactly ON `RETRY_AFTER_FLOOR_CAP_S`, so the loop above passes
         # identically whether the PARK BOUND is applied or not — confirmed by
         # mutation (removing the PARK BOUND entirely still leaves this test
-        # green; re-measured 2026-08-03: 9 tests in the full suite die
+        # green; 9 tests in the full suite die
         # without it, INCLUDING this test's own second assertion below — so
         # "and this was not that test" no longer holds; the loop above is
         # still one of the 9 that stays green without the bound, which is
@@ -1850,8 +1772,8 @@ class TestAdaptiveScheduler:
         avoid landing inside a window sized by the very margin under test.
 
         RETRY_AFTER_MARGIN_S is 900 because 20 of 35 measured lapses
-        re-blocked at +2s..+887s past their own deadline (re-measured
-        2026-08-03; "of 35" not "of 38": 3 of the 38 raw gaps are negative
+        re-blocked at +2s..+887s past their own deadline ("of 35" not
+        "of 38": 3 of the 38 raw gaps are negative
         — not a uniform mechanism (per-gap detail in the
         RETRY_AFTER_MARGIN_S comment) — excluded from both numerator and
         denominator), each earning a fresh hour. So `(deadline, deadline +
@@ -1859,24 +1781,24 @@ class TestAdaptiveScheduler:
         `RETRY_AFTER_MARGIN_S` happens to be configured to — is the interval
         a 429 wait must clear.
 
-        ROUND-7 FINDING: the previous form of this assertion compared
-        `waited` (which the code under test computed AS `3600 +
+        Why the bound is a literal: an assertion that compared
+        `waited` (which the code under test computes AS `3600 +
         RETRY_AFTER_MARGIN_S`) against an upper bound of `3600.0 +
         RETRY_AFTER_MARGIN_S` — the SAME margin constant on both sides. So
-        the upper edge of the band always equalled the wait itself, and
+        the upper edge of the band would always equal the wait itself, and
         `x < x` is false for any margin, including 0 and 450 — the assertion
         could not fail regardless of what the margin was set to. Mutation-
         confirmed: `RETRY_AFTER_MARGIN_S = 0.0` and `= 450.0` both still
         passed, and neutralising `oauth.relevant_windows` to always return
         `[]` (removing the scoped-window mechanism entirely) also still
-        passed. Fixed here by comparing against `MEASURED_BAND_S`, a literal
+        passed. Hence the comparison against `MEASURED_BAND_S`, a literal
         that does not consume `RETRY_AFTER_MARGIN_S`.
 
         The `for scoped in (3700, 4000, 4400)` loop that used to wrap this
         assertion is deleted: `_failure_backoff_s` takes no window argument,
         and the ONLY mechanism that ever made a scoped reset change the
-        computed wait — a trust-based clip against a soon-resetting window
-        — was removed in an earlier round (see `usage_store.py`'s "NO TRUST
+        computed wait (a trust-based clip against a soon-resetting window)
+        is absent (see `usage_store.py`'s "NO TRUST
         TRIM AGAINST THE SERVER'S DEADLINE"). All three scoped values
         therefore drove byte-identical `waited`; the loop exercised nothing
         that differed between iterations. A single scoped window is kept

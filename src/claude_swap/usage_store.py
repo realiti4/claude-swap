@@ -46,6 +46,7 @@ from claude_swap.poll_policy import (
     JITTER_FRAC,
     NO_PLAN_ERROR,
     NO_PLAN_POLL_INTERVAL_S,
+    POST_429_MIN_INTERVAL_S,
     RECENT_429_WINDOW_S,
     RESET_SLACK_S,
     SERVE_TTL_S,
@@ -89,31 +90,20 @@ def _live_claim(
         and (now - last_attempt_at) < LEGACY_CLAIM_TTL_S
     )
 
-# Deliberate staleness (failure backoff, scheduler-chosen cadence) extends
-# decision trust past STALE_OK_S, but never past this ceiling: a forever-failing
-# account must eventually read as unknown so the unknown-path machinery
-# (escalate-all, unhealthy ticks, verified failover) takes back over. The
-# ceiling deliberately overrides even a Retry-After longer than itself —
-# trust must never be server-controlled and unbounded.
+# Deliberate staleness (a scheduler cadence not yet due or its poll not yet
+# attempted, a live fetch lease, or a live hold from `cswap import-usage`)
+# extends decision trust past STALE_OK_S, but never past this ceiling: an
+# account with nothing scheduled must eventually read as unknown so the
+# unknown-path machinery (escalate-all, unhealthy ticks, verified failover)
+# takes back over. A row
+# whose last poll attempt FAILED does not use this ceiling UNLESS it is also
+# held: it is capped at poll_policy.POST_429_MIN_INTERVAL_S instead (see
+# UsageStore.entries), whatever Retry-After or any window reset says — a
+# throttled or erroring account must go unknown for decisions quickly, not
+# stay trusted on the strength of a stale measurement, unless another
+# machine is actively handing it readings, in which case the hold keeps it
+# trusted up to this wider ceiling instead.
 TRUST_MAX_AGE_S = 3600.0
-
-# A usage-endpoint 429 is a polling throttle, not a change in the account's
-# real model quota: the endpoint budgets *usage requests* (scope is
-# regime-dependent; see poll_policy), independent of the 5h/7d limits it
-# reports. It does NOT move
-# the account's real windows, and usage only rises within a window (monotone
-# until the window resets), so last_good is a valid lower bound on the true
-# usage right up to that reset. Trust it until then — data-driven, not a fixed
-# clock: flipping it to "unknown" early (the old fixed 2h ceiling) made a
-# throttled account an unusable switch target and drove failover flapping /
-# all-exhausted sleeps even while the account was plainly fine. Once the window
-# resets, usage is zeroed and last_good is obsolete → unknown. Matches Claude
-# Code's own 2.1.208 "show last-known usage when rate-limited" behavior.
-#
-# Fallback ceiling for 429-stale data that carries no resets_at (older stored
-# rows): still bounded so it can't be trusted forever. Non-429 failures always
-# use TRUST_MAX_AGE_S (a timeout/network error is no evidence last_good holds).
-RATE_LIMIT_TRUST_MAX_AGE_S = 7200.0
 
 # Failure backoff when the server sent no Retry-After: 30s · 2^(n-1), capped.
 BACKOFF_BASE_S = 30.0
@@ -372,9 +362,13 @@ class UsageEntry:
     # ``FetchRecord.rejected_fp``); None once a fetch succeeds.
     rejected_fingerprint: str | None = None
     # Staleness past STALE_OK_S is still decision-trusted when it is
-    # *deliberate*: the server is refusing fresher data (failure state), or the
-    # scheduler itself chose the cadence (within nextPollAt). Capped at
-    # TRUST_MAX_AGE_S. Computed by UsageStore.entries().
+    # *deliberate*: the scheduler itself chose the cadence (within
+    # nextPollAt, or past it with the poll unattempted), a fetch lease is
+    # live, or the row is held for another machine's reading. Capped at
+    # TRUST_MAX_AGE_S. A row whose last poll attempt FAILED never sets this
+    # from any of those UNLESS it is also held — see UsageStore.entries, which
+    # caps a failed, unheld row's trust at poll_policy.POST_429_MIN_INTERVAL_S
+    # directly. Computed by UsageStore.entries().
     trust_extended: bool = False
     # Appended to preserve positional compatibility for the older read-model
     # fields while exposing whether a fetch lease is currently live.
@@ -688,46 +682,6 @@ def _hold_suspect_drops(
     return out, held
 
 
-def _rate_limited_trust_ok(
-    last_good: dict | None,
-    age_s: float | None,
-    now: float,
-    models: tuple[str, ...] = (),
-) -> bool:
-    """Whether 429-stale ``last_good`` is still trustworthy for decisions.
-
-    Usage rises monotonically within a window, so a rate-limited (frozen)
-    last_good is a valid lower bound until its window resets — but only up to a
-    client-side ceiling, so a far-future or malformed ``resets_at`` can never
-    grant unbounded trust. The bound is:
-
-        now < min(earliest future relevant-window reset, age-ceiling)
-
-    - **earliest** relevant-window reset (not latest): once the *soonest*
-      window rolls over, usage there is zeroed and the whole snapshot is
-      obsolete — a later window's reset can't rescue it. So if the earliest
-      known reset is already in the past, the value is untrusted outright,
-      regardless of any farther-future window.
-    - **age-ceiling** (``RATE_LIMIT_TRUST_MAX_AGE_S`` past ``last_good``): the
-      hard client-side cap. It applies whether or not any reset is known, so
-      even an all-``resets_at`` response — including a far-future or malformed
-      one — is bounded, matching the ~1h stale fallback Claude Code itself uses.
-      Rows with no reset info at all fall back to it alone.
-
-    A window carrying no ``resets_at`` simply contributes no timestamp; it never
-    extends trust, so partial metadata can only tighten the bound, never loosen
-    it. ``models`` selects the per-model scoped windows that also gate the
-    account, so their resets are considered too (matching the scheduler's view).
-    """
-    if age_s is None:
-        return False
-    ceiling = now + (RATE_LIMIT_TRUST_MAX_AGE_S - age_s)
-    soonest = _earliest_reset(last_good, models)
-    # The soonest window to roll over invalidates the snapshot; never trust past
-    # it, and never past the client-side ceiling.
-    return now < (min(soonest, ceiling) if soonest is not None else ceiling)
-
-
 def _rejection_backoff_until(usage: dict | None, now: float) -> float | None:
     """When a reading from a refused setup-token header probe (``rejected``
     with a Retry-After, see ``oauth.request_usage_via_probe``) allows the
@@ -809,49 +763,39 @@ def _failure_backoff_s(
     # "may this ask park a row for a day" — through one flag. Separating them
     # is why the bound is now its own unconditional statement below.
     if retry_after_s > BACKOFF_CAP_S and rate_limited:
-        # THE MARGIN IS 429-ONLY, and the ceiling is why. It was measured on
-        # usage-endpoint blocks, whose stale data stays decision-trusted until
-        # `min(earliest relevant-window reset, fetched_at +
-        # RATE_LIMIT_TRUST_MAX_AGE_S)` — not the age-ceiling alone. A window
-        # that resets before the ceiling ends trust first, so the 4500s wait
-        # does NOT always sit inside its own trust: an earlier reset can leave
-        # the row un-pollable (still in backoff) and unknown (trust expired)
-        # for the remainder of the wait — see
-        # `test_a_soon_resetting_window_can_end_trust_before_the_429_wait_releases`.
+        # THE MARGIN IS 429-ONLY. It was measured on usage-endpoint blocks.
+        # A failed row's stale data stays decision-trusted only
+        # to `fetched_at + poll_policy.POST_429_MIN_INTERVAL_S` (360s) on
+        # EVERY arm — no window-reset component, and no separate wider
+        # ceiling for the 429 arm, which gets no trust age
+        # of its own; the exception is a row also HELD for another machine's
+        # reading (`cswap import-usage`), which keeps the wider
+        # `TRUST_MAX_AGE_S` ceiling instead: the hold's own promise that a
+        # handed-over reading stays trusted outranks this row's own failure
+        # state (`UsageStore.entries`). So the 4500s wait never sits inside its own
+        # trust, not even for a row fresh at the moment it failed: `record()`
+        # writes `fetchedAt` on SUCCESS only, so a chain of failed blocks
+        # keeps measuring trust from the first success while each block adds
+        # another full wait, and past block 1 the row is blind for the whole
+        # thing, not a growing fraction of it (measured end-to-end through
+        # `store.record()` / `entries().decision_value()`; ``blind`` is the
+        # duration both un-pollable and unknown at once):
         #
-        # AND THE EARLY RESET IS ONLY ONE WAY IN. The age-ceiling half opens
-        # the same gap with no early reset at all, because `record()` writes
-        # `fetchedAt` on SUCCESS only: a chain of failed blocks keeps measuring
-        # trust from the first success while each block adds another full wait.
-        # Measured with far-future resets only, so only the ceiling can bind:
+        #     block 1  wait [    0,  4500]  trust ends   360  blind   4140s
+        #     block 2  wait [ 4500,  9000]  trust ends   360  blind   4500s (whole block)
+        #     block 3  wait [ 9000, 13500]  trust ends   360  blind   4500s (whole block)
         #
-        #     block 1  wait [    0,  4500]  trust ends 7200  blind      0s
-        #     block 2  wait [ 4500,  9000]  trust ends 7200  blind   1800s
-        #     block 3  wait [ 9000, 13500]  trust ends 7200  blind   4500s
+        # That is the tradeoff this margin makes in exchange for fewer
+        # requests, and it is worth stating at its true, now much larger,
+        # size rather than as a single-block figure.
         #
-        # So the gap is bounded PER BLOCK and not across a chain — by block 3
-        # the row is blind for the whole wait. That is the tradeoff this margin
-        # makes in exchange for fewer requests, and it is worth stating at its
-        # true size rather than as a single-block figure.
-        #
-        # WHAT ACTUALLY BOUNDS IT is the identity `cap == 3600 + MARGIN` in
-        # `test_the_cap_sits_inside_the_trust_it_relies_on`, NOT the
-        # `cap <= RATE_LIMIT_TRUST_MAX_AGE_S` inequality that test also states.
-        # The inequality admits [4500, 7200], and at 7200 an ask of 6300s or
-        # more pushes the wait itself to 7200, taking the same three blocks
-        # from 6300s to 14400s blind (2.3x). Reason about this from blind
-        # time; the constant comparison does not imply it. Pinned by
-        # `test_consecutive_blocks_go_blind_because_fetchedAt_only_moves_on_success`.
-        #
-        # Every other failure falls back to TRUST_MAX_AGE_S = 3600s — and
-        # `_classify_usage_error` parses Retry-After for ANY HTTPError code,
-        # not just 429. A 503 carrying `Retry-After: 3600` therefore took the
-        # margin and waited 4500s while its last_good went untrusted at 3600s:
-        # 900s in which the row can neither be re-polled (still in backoff) nor
-        # used (unknown), and the unhealthy-tick counter reads that blindness
-        # as a failing account and fails over. Measured: blind window 179s ->
-        # 1079s, and (at a 120s tick interval, 3 unhealthy ticks) a failover
-        # at +3781s that main never performs.
+        # Every other failure (non-429 included) uses the SAME
+        # POST_429_MIN_INTERVAL_S ceiling — there is no separate non-429
+        # ceiling either. `_classify_usage_error` parses Retry-After
+        # for ANY HTTPError code, not just 429, so a non-429 error carrying a
+        # long one still parks the row on the non-429 arm's own cap
+        # (`TRUST_MAX_AGE_S`, 3600s, below) — see the non-429 table further
+        # down for the same blind-window shape on that arm.
         #
         # Capping the constant instead would land a 3600s ask exactly on its
         # deadline — the defect this whole change exists to fix.
@@ -866,15 +810,20 @@ def _failure_backoff_s(
         # by mutation: adding it back (`min(x, RETRY_AFTER_FLOOR_CAP_S)`
         # around the line below) survives the full suite.
         asked = retry_after_s + RETRY_AFTER_MARGIN_S
-    # PARK BOUND — every ask is capped, but by the ceiling ITS OWN arm's trust
-    # actually uses, not a single shared constant. This restores nothing about
-    # trust: `entries()` still reads the row unknown once the relevant ceiling
-    # elapses past the last SUCCESS, exactly as before this line, so a capped
-    # ask can still be released un-pollable and unknown together. What this
-    # bounds is the PARK itself — how long the row can be held un-pollable —
-    # not whether it is trusted at the end of it.
+    # PARK BOUND — every ask is capped, arm-specific
+    # (`RETRY_AFTER_FLOOR_CAP_S` for 429, `TRUST_MAX_AGE_S` for non-429), but
+    # neither cap is the ceiling decision trust actually uses:
+    # `entries()` caps a failed row's trust at
+    # `poll_policy.POST_429_MIN_INTERVAL_S` (360s) on BOTH arms (see the
+    # table above). This restores nothing about trust: `entries()` still
+    # reads the row unknown once POST_429_MIN_INTERVAL_S elapses past the
+    # last SUCCESS, with or without this line, so a capped ask is still
+    # released un-pollable and unknown together — now for nearly its whole
+    # length on both arms. What this bounds is the PARK itself — how long
+    # the row can be held un-pollable — not whether it is trusted at the end
+    # of it.
     #
-    # Without it BOTH arms are at risk of outliving their own trust:
+    # Without it BOTH arms are at risk of parking indefinitely:
     # `_classify_usage_error` (oauth.py) parses Retry-After for ANY HTTPError
     # code, not just 429, and the usage endpoint sits behind Cloudflare, which
     # emits Retry-After on 503s as routine overload signaling. Measured: a
@@ -884,65 +833,72 @@ def _failure_backoff_s(
     # non-standard `Infinity` literal, which survives a restart.
     #
     # A PRIOR REVISION reused RETRY_AFTER_FLOOR_CAP_S (4500) for both arms,
-    # reasoning "one answer to how long any ask can park a row". That is
-    # wrong for the non-429 arm: `entries()` reads a non-429 row unknown once
-    # TRUST_MAX_AGE_S (3600) elapses past the last success, not
-    # RETRY_AFTER_FLOOR_CAP_S — so a non-429 ask above 3600 parked the row
-    # 900s past its own trust: blind (un-pollable AND unknown) for that whole
-    # margin. See `test_each_arm_is_bounded_by_the_ceiling_its_own_trust_uses`.
-    # The 429 arm keeps RETRY_AFTER_FLOOR_CAP_S (4500), correctly inside its
-    # own ceiling RATE_LIMIT_TRUST_MAX_AGE_S (7200).
+    # reasoning "one answer to how long any ask can park a row". Keeping the
+    # two PARK caps arm-specific is still right: PARK bounds how long a row
+    # is un-pollable, a question with no single right answer across arms
+    # (`test_each_arm_is_bounded_by_the_ceiling_its_own_trust_uses` pins
+    # each PARK cap against its own arm's constant); unifying the DECISION
+    # TRUST ceiling across arms is a separate matter (it is
+    # `poll_policy.POST_429_MIN_INTERVAL_S`), not this bound's job.
     #
-    # CORRECTED 2026-08-03 — the line above does NOT close the blind window
-    # in general, on either arm, and an earlier version of this comment
-    # wrongly claimed it did ("a regression this PR introduced against
-    # upstream/main ... the blind window was always 0"). That is false,
-    # measured. The bound below compares the wrong pair of quantities:
+    # The line above does NOT close the blind window
+    # in general, on either arm: the blind window is not always 0.
+    # Measured through `store.record()` and `entries()`.
+    # The bound below
+    # compares the wrong pair of quantities:
     # `asked` is a DURATION measured from the FAILURE (now), but the ceiling
     # it is capped against (`RETRY_AFTER_FLOOR_CAP_S` / `TRUST_MAX_AGE_S`) is
     # an AGE measured from the last SUCCESS (`fetchedAt`), which `entries()`
     # actually uses. Those agree only when the row was already fresh (age 0)
-    # at the moment it failed. On the arm measured directly below (non-429,
-    # whose park cap equals the trust ceiling it is checked against) the gap
-    # reduces to the row's AGE AT FAILURE, up to the whole park — but that is
-    # an ARM-SPECIFIC coincidence, not the general rule: see the general
-    # closed form and the 429-arm numbers further down, where cap and
-    # ceiling are different constants and the identity does not hold.
-    # Measured end-to-end through `store.record()` / `entries().decision_
-    # value()`, with a control (row already fresh at failure -> no gap):
+    # at the moment it failed.
     #
-    #  age@fail     ask    park   blind  starts  verdict
-    #         0    5000    3600       0    None  ok      <- CONTROL
-    #         1    5000    3600       0    None  ok
-    #       120    5000    3600     119  3481.0  blind
-    #       300    5000    3600     299  3301.0  blind
-    #      1800    5000    3600    1799  1801.0  blind
-    #      3599    5000    3600    3598     2.0  blind
-    #       300    4000    3600     299  3301.0  blind
-    #       300    3600    3600     299  3301.0  blind
-    #       300     600     600       0    None  ok
+    # NOTE: a non-429 park cap
+    # (TRUST_MAX_AGE_S) equal to the decision-trust ceiling
+    # `entries()` checks against would, on that arm
+    # alone, reduce the gap to the row's age at failure, an ARM-SPECIFIC
+    # coincidence. Decision trust is
+    # `poll_policy.POST_429_MIN_INTERVAL_S` (360s) on BOTH arms, so neither
+    # arm's park cap equals its trust ceiling and there is no such
+    # coincidence: every table below shows a large blind window from
+    # a small age at failure. Measured end-to-end through
+    # `store.record()` / `entries().decision_value()`, with a control (row
+    # already fresh at failure — still blind, since even age 0 now exceeds
+    # nothing: the park itself now vastly outlasts the ceiling):
+    #
+    #  age@fail     ask    park   blind  verdict
+    #         0    5000    3600    3240  blind   <- CONTROL: even fresh is blind now
+    #         1    5000    3600    3241  blind
+    #       120    5000    3600    3360  blind
+    #       300    5000    3600    3540  blind
+    #      1800    5000    3600    3600  blind   <- capped at park: age@fail already exceeds the ceiling
+    #      3599    5000    3600    3600  blind
+    #       300    4000    3600    3540  blind
+    #       300    3600    3600    3540  blind
+    #       300     600     600     540  blind   <- even the shortest ask goes blind now
     #
     # Blind = the row is in backoff (un-pollable) AND `decision_value()` is
     # None (unknown) at the same instant. Every row above is the non-429
-    # (`rate_limited=False`) arm, where the park cap equals TRUST_MAX_AGE_S
-    # (3600) exactly — the ask=4000/3600 rows show the SAME park (3600) as
-    # ask=5000 once the ask exceeds the ceiling, and ask=600 shows a park
-    # shorter than the ceiling never goes blind at all (its own curve is the
-    # binding constraint, not the ceiling). On THIS ARM, and only this arm,
-    # "the blind window equals the age at failure" holds — because the cap
-    # (TRUST_MAX_AGE_S) and the trust ceiling `entries()` actually reads
-    # against (also TRUST_MAX_AGE_S) are the SAME constant, so they cancel.
-    # General form, both arms: `blind = age_at_fail - (ceiling - park)`,
-    # where `ceiling` is RATE_LIMIT_TRUST_MAX_AGE_S (7200) on the 429 arm and
-    # TRUST_MAX_AGE_S (3600) on the non-429 arm above. It equals the age at
-    # failure only where `ceiling == park`, which is true on the non-429 arm
-    # (3600 == 3600) and false on the 429 arm (7200 != 4500).
+    # (`rate_limited=False`) arm, where the park cap is TRUST_MAX_AGE_S
+    # (3600) — the ask=4000/3600 rows show the SAME park (3600) as ask=5000
+    # once the ask exceeds it. General form, both arms:
+    # `blind = park - max(0, ceiling - age_at_fail)`, where `ceiling` is
+    # `poll_policy.POST_429_MIN_INTERVAL_S` (360) on BOTH arms,
+    # so `blind` saturates at the full `park` once `age_at_fail >= ceiling`,
+    # which happens almost immediately (360s in) rather than needing the
+    # park's own length (3600s or 4500s) to elapse first.
     #
-    # CORRECTED 2026-08-03 (round 8) — the paragraph that used to sit here
-    # said this is "PRE-EXISTING, not a regression this PR introduced",
-    # backed by a byte-identical table against a real upstream/main
-    # worktree. Both halves are true and together prove nothing about this
-    # PR: the table above is entirely the non-429 arm, whose cap
+    # The table below compares parks under a 7200s trust ceiling on the
+    # 429 arm, not under the single 360s
+    # `poll_policy.POST_429_MIN_INTERVAL_S` ceiling that the table above
+    # uses. No 7200s ceiling applies in the code, so the numbers in the
+    # table below do not describe current behaviour. Read them only as a
+    # comparison of the two park caps.
+    #
+    # The table above does not show the blind window is only
+    # PRE-EXISTING. That it matches a real upstream/main worktree byte
+    # for byte proves nothing about the 429 arm either,
+    # because
+    # the table above is entirely the non-429 arm, whose cap
     # (TRUST_MAX_AGE_S = 3600) this PR does not touch — of course it is
     # byte-identical to upstream, whose non-429 cap is also 3600. The arm
     # this PR DOES change is the 429 arm (RETRY_AFTER_FLOOR_CAP_S: upstream
@@ -960,20 +916,20 @@ def _failure_backoff_s(
     # earlier — and every age past onset is a flat +900s worse than
     # upstream. This is reachable with no contrived staleness: after one 429
     # block the row's age at the next failure IS the park length, so a real
-    # chain of blocks compounds it (see `test_park_bound_blind_window_
-    # equals_age_at_failure`'s 429-arm cases and the DECISION note below).
+    # chain of blocks compounds it (see the block table above and the
+    # DECISION note below).
     # `autoswitch.py` reads a blind row as `active_headroom is None` and
     # turns it into failover pressure — the exact downstream consequence
     # round 6 was written to remove, and on the 429 arm this PR makes it
     # worse than upstream, not merely pre-existing.
     #
-    # DECISION: left open in this PR, not closed, WITH the true 429 numbers
-    # above (not the ones an earlier round of this comment cited).
+    # DECISION: left open, not closed, WITH the 429 numbers
+    # above.
     #
-    # CORRECTED 2026-08-03 (round 10) — this block used to defer the fix on
-    # the claim that it "needs `_failure_backoff_s` to know the row's age at
-    # the moment it failed — a real signature change" that "ripples well
-    # past this bound". That is false, measured: `record()` already computes
+    # The fix needs no signature change in `_failure_backoff_s` (which
+    # would have to know the row's age at the moment it failed) and does
+    # not ripple past this bound. Measured:
+    # `record()` already computes
     # `row["backoffUntil"] = now + _failure_backoff_s(...)` at the one call
     # site (usage_store.py, in `record()`'s failure branch) and already
     # holds `fetchedAt` in the same row. Clamping the PRODUCT there —
@@ -985,8 +941,8 @@ def _failure_backoff_s(
     #   call-site clamp min(now+wait, fetchedAt+ceiling)  :  park 3600s  blind    0s
     #   _failure_backoff_s signature UNCHANGED             :  4500s still returned
     #
-    # The real reason to keep this open is the one below, not the signature
-    # claim: that call-site clamp is the SAME trim NO TRUST TRIM AGAINST THE
+    # The real reason to keep this open is the one below, not a signature
+    # change: that call-site clamp is the SAME trim NO TRUST TRIM AGAINST THE
     # SERVER'S DEADLINE (a few lines down) spent a full section arguing
     # against removing — it bounds `backoffUntil` against
     # `fetchedAt + ceiling`, exactly the quantity that section calls a no-op-
@@ -1013,7 +969,7 @@ def _failure_backoff_s(
     # fired 35 of 180 offsets, salvaged 0). It only lands us on the deadline,
     # where 10 of 19 lapses re-block for a fresh hour (as measured when this
     # was derived — the re-block fraction has since moved to 20 of 35
-    # (re-measured 2026-08-03, method corrected round 8: see
+    # (measured with the OPENING-deadline reading: see
     # RETRY_AFTER_MARGIN_S); the episode model below is not re-derived at the
     # new fraction, since it concerns the removed 429 trust-trim and is out
     # of the live path).
@@ -1116,10 +1072,8 @@ class UsageStore:
         """Identity-guarded snapshot for the given slots (empty entry when the
         row is missing or belongs to a different account).
 
-        ``models`` are the configured scoped-window model names; they let the
-        429-stale trust bound also honor per-model (e.g. Fable) window resets,
-        matching the scheduler's window view. Omitted (``()``) for callers that
-        only read timestamps/last-good and never consult scoped resets."""
+        ``models`` is accepted and not read: trust no longer depends on a
+        window's reset."""
         now = self.clock()
         rows = self._read_rows()
         out: dict[str, UsageEntry] = {}
@@ -1136,44 +1090,58 @@ class UsageStore:
             age_s = (now - fetched_at) if fetched_at is not None else None
             consecutive_failures = int(row.get("consecutiveFailures") or 0)
             next_poll_at = _num_or_none(row.get("nextPollAt"))
+            poll_interval_s = _num_or_none(row.get("pollIntervalS"))
             last_attempt_at = _num_or_none(row.get("lastAttemptAt"))
             claim_until = _num_or_none(row.get("claimUntil"))
             held_until = _num_or_none(row.get("heldUntil"))
-            # Strict < mirrors due_candidate: at nextPollAt the entry is due,
-            # its staleness no longer scheduler-chosen. A live claim keeps the
+            # At nextPollAt the entry is due (strict <, as in due_candidate),
+            # but a tick can be minutes away, so its staleness stays
+            # scheduler-chosen until its poll was attempted (lastAttemptAt,
+            # stamped on claim and on record, reaches nextPollAt) or one poll
+            # interval past nextPollAt (at least POST_429_MIN_INTERVAL_S, the
+            # longest tick) has run out. By then the first tick at or after
+            # nextPollAt had its chance, and a row it declined (the hourly
+            # attempt cap) must not keep the unknown-path takeover off for the
+            # rest of TRUST_MAX_AGE_S. A live claim keeps the
             # trust bridge up: when another collector just won the fetch, this
             # reader must not flip trusted → unknown (and e.g. count an
             # unhealthy tick) for the seconds the result is in flight.
-            # A usage-endpoint 429 throttles polling without moving the
-            # account's real windows. Usage is monotone within a window, so
-            # last_good is a valid lower bound until that window resets: trust it
-            # right up to the earliest future reset (data-driven, no fixed
-            # clock). Rows with no reset info fall back to a bounded ceiling. A
-            # non-429 failure (timeout/network) is no evidence last_good still
-            # holds, so it always uses the general ceiling.
-            if row.get("lastError") == "http-429":
-                within_ceiling = _rate_limited_trust_ok(
-                    last_good if isinstance(last_good, dict) else None,
-                    age_s,
-                    now,
-                    models,
+            #
+            # A live hold is deliberate staleness as well: another machine
+            # polls this account and hands its readings over, so between two
+            # hand-overs the last one is what decisions should run on. It
+            # overrides the failed-row cap below, matching adopt()'s promise
+            # that a held reading stays "decision-trusted meanwhile" — the
+            # hold itself keeps local collectors off the slot, so a failed
+            # row's own counters never get a chance to clear while it lasts.
+            held = held_until is not None and now < held_until
+            # A row whose last poll attempt FAILED (any error, 429 included)
+            # is capped at POST_429_MIN_INTERVAL_S past the last success,
+            # full stop — never the scheduler-cadence/live-claim extension
+            # below, and never a window's own reset: a reading the poller
+            # could not refresh must go unknown quickly, not stay trusted on
+            # an old percentage. A row that has NOT failed (or is held) keeps
+            # the scheduler-cadence/live-claim extension, capped at
+            # TRUST_MAX_AGE_S, exactly as before.
+            if consecutive_failures > 0 and not held:
+                trust_extended = (
+                    age_s is not None and age_s <= POST_429_MIN_INTERVAL_S
                 )
             else:
                 within_ceiling = age_s is not None and age_s <= TRUST_MAX_AGE_S
-            live_claim = _live_claim(claim_until, last_attempt_at, now)
-            # A live hold is deliberate staleness as well: another machine
-            # polls this account and hands its readings over, so between two
-            # hand-overs the last one is what decisions should run on.
-            held = held_until is not None and now < held_until
-            trust_extended = (
-                within_ceiling
-                and (
-                    consecutive_failures > 0
-                    or (next_poll_at is not None and now < next_poll_at)
+                live_claim = _live_claim(claim_until, last_attempt_at, now)
+                poll_grace_s = max(poll_interval_s or 0.0, POST_429_MIN_INTERVAL_S)
+                poll_untried = (
+                    next_poll_at is not None
+                    and now < next_poll_at + poll_grace_s
+                    and (last_attempt_at is None or last_attempt_at < next_poll_at)
+                )
+                trust_extended = within_ceiling and (
+                    (next_poll_at is not None and now < next_poll_at)
+                    or poll_untried
                     or live_claim
                     or held
                 )
-            )
             out[num] = UsageEntry(
                 last_good=last_good if isinstance(last_good, dict) else None,
                 fetched_at=fetched_at,
@@ -1183,7 +1151,7 @@ class UsageStore:
                 last_error=row.get("lastError"),
                 backoff_until=_num_or_none(row.get("backoffUntil")),
                 next_poll_at=next_poll_at,
-                poll_interval_s=_num_or_none(row.get("pollIntervalS")),
+                poll_interval_s=poll_interval_s,
                 last_429_at=_num_or_none(row.get("last429At")),
                 auth_dead_strikes=int(row.get("authDeadStrikes") or 0),
                 struck_fingerprint=row.get("struckFingerprint"),
