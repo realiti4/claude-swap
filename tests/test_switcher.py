@@ -24374,6 +24374,35 @@ class TestActiveReloginRecovery:
         assert [c[0] for c in net.mock_calls] == ["profile", "usage"]
         net.profile.assert_called_once_with("at-new")
 
+    def test_an_older_stored_login_is_not_restored_over_a_later_live_one(
+        self, temp_home: Path, monkeypatch
+    ):
+        """An import or a stashed login can leave the backup on an older
+        sign-in whose access token outlasts the live one's."""
+        def signed_in(name, expires_in_s, login_at):
+            data = json.loads(self._cred(name, expires_in_s))
+            data["claudeAiOauth"].update(
+                refreshTokenExpiresAt=login_at,
+                accountUuid=self.UUID, organizationUuid=self.ORG,
+            )
+            return json.dumps(data)
+
+        s, net = self._quarantined(
+            temp_home, monkeypatch, self._cred("old", -7200)
+        )
+        s._write_account_credentials(
+            "1", self.EMAIL, signed_in("older", 3600, 9_999_999_000_000)
+        )
+        live = signed_in("later", -60, 9_999_999_008_000)
+        TestActiveSlotFromLogin._write_live(s, live)
+
+        self._collect(s)
+
+        assert oauth.credential_fingerprint(
+            s._read_credentials()
+        ) == oauth.credential_fingerprint(live)
+        net.refresh.assert_not_called()
+
     def test_no_attempt_inside_the_backoff(self, temp_home: Path, monkeypatch):
         from claude_swap.json_output import USAGE_RELOGIN_REQUIRED
         old = self._cred("old", -3600)

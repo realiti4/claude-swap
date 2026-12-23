@@ -7625,10 +7625,18 @@ class ClaudeAccountSwitcher:
                             backup_oauth.get("expiresAt") or 0
                             if backup_oauth else 0
                         )
+                        # An older sign-in in the backup (an import, a stashed
+                        # login) can carry the later access expiry. It does
+                        # not replace a later sign-in.
                         if (
                             live_oauth
                             and live_oauth.get("refreshToken")
-                            and live_exp > backup_exp
+                            and (
+                                live_exp > backup_exp
+                                or self._live_is_a_newer_login(
+                                    live, backup, False
+                                )
+                            )
                         ):
                             # A prior pass may already have POSTed this exact
                             # lineage and failed to persist the successor
