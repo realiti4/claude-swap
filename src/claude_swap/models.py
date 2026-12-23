@@ -250,15 +250,6 @@ class AccountSnapshot:
     usage: UsageEntry
     alias: str = ""
     disabled: bool = False  # held out of auto-rotation (still a valid explicit target)
-    # The access token's fingerprint (oauth.access_token_fingerprint), taken
-    # fresh every snapshot. Lets a reconciler require it to match before
-    # carrying a stale "token expired" sentinel forward: unchanged bytes mean
-    # the rejected credential is still what's on disk (worth carrying even
-    # while a 429 backoff blocks every usage fetch), while a changed
-    # fingerprint means Claude Code already refreshed it, so the label drops
-    # on the next pass regardless of whether that refresh happened to land
-    # before or after the token's own local expiry.
-    access_token_fp: str | None = None
     #: Per-account auto-switch overrides. Appended last and defaulted, so every
     #: pre-existing construction site keeps working and yields the default.
     policy: AccountPolicy = AccountPolicy()
@@ -270,6 +261,13 @@ class AccountSnapshot:
     # unreadable; see oauth.login_expires_at_epoch. Feeds the "re-login in
     # 5d 12h" note every account view shows while the login is due.
     login_expires_at: float | None = None
+    # Fingerprint (oauth.access_token_fingerprint) of the access token in the
+    # credential this snapshot read, which for an idle slot may come from the
+    # display read cache. A "token expired" sentinel is carried forward only
+    # while it matches: the rejected token is still the stored one, even if a
+    # 429 backoff blocks every usage fetch. A different one means Claude Code
+    # has refreshed it, so the label drops.
+    access_token_fp: str | None = None
 
     @property
     def display_tag(self) -> str:
