@@ -9048,8 +9048,9 @@ class ClaudeAccountSwitcher:
                                     )
                             if rollback_config_text is not None:
                                 try:
-                                    config_path.write_text(
-                                        rollback_config_text, encoding="utf-8"
+                                    # By rename, as the other rollbacks (#419).
+                                    atomic_write_text(
+                                        config_path, rollback_config_text
                                     )
                                 except Exception as e:
                                     self._logger.error(

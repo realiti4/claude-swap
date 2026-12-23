@@ -27237,6 +27237,34 @@ class TestLoginRestore:
             "N's own backup must still hold its login"
         )
 
+    def test_a_failed_restore_rolls_the_config_back_by_rename(
+        self, temp_home: Path, sample_sequence_data: dict, monkeypatch,
+    ):
+        """A write in place truncates first, and on a full disk leaves every
+        running Claude Code an empty ~/.claude.json."""
+        s, login, _active_backup = self._setup(sample_sequence_data, temp_home)
+        self._make_settled_candidate(s, login)
+        config = temp_home / ".claude.json"
+        before = config.read_text()
+        real = Path.write_text
+
+        def full_disk(path, data, *args, **kwargs):
+            if path.name == ".claude.json":
+                real(path, "")
+                raise OSError(28, "No space left on device")
+            return real(path, data, *args, **kwargs)
+
+        def refused(*args, **kwargs):
+            config.write_bytes(b"{}")
+            raise OSError(28, "No space left on device")
+
+        monkeypatch.setattr(s, "_write_oauth_account_to_live_config", refused)
+        with monkeypatch.context() as m:
+            m.setattr(Path, "write_text", full_disk)
+            s._settle_login_restore()
+
+        assert config.read_text() == before
+
     def test_settle_waits_under_the_settle_floor(
         self, temp_home: Path, sample_sequence_data: dict,
     ):
