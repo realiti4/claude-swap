@@ -4794,14 +4794,18 @@ class ClaudeAccountSwitcher:
 
     def _init_sequence_file(self) -> None:
         """Initialize sequence.json if it doesn't exist."""
-        if not self.sequence_file.exists():
-            init_data = {
-                "activeAccountNumber": None,
-                "lastUpdated": get_timestamp(),
-                "sequence": [],
-                "accounts": {},
-            }
-            self._write_json(self.sequence_file, init_data)
+        if self.sequence_file.exists():
+            return
+        with FileLock(self.lock_file):
+            # Asked again: another command may have made the list and filled it.
+            if not self.sequence_file.exists():
+                init_data = {
+                    "activeAccountNumber": None,
+                    "lastUpdated": get_timestamp(),
+                    "sequence": [],
+                    "accounts": {},
+                }
+                self._write_json(self.sequence_file, init_data)
 
     def _get_sequence_data(self) -> dict | None:
         """Get sequence data. None ONLY when the roster does not exist yet.

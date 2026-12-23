@@ -10,6 +10,7 @@ import os
 import shutil
 import socket
 import sys
+import threading
 import time
 import urllib.error
 from datetime import datetime, timedelta, timezone
@@ -10181,6 +10182,21 @@ class TestOtherWritersOfTheAccountList:
             "1": "a@x.com", "2": "b@x.com", "4": "d@x.com",
         }
         assert _tokens(switcher) == {"1": "at-a", "2": "at-b", "4": "at-d"}
+
+    def test_a_new_list_is_not_written_over_one_made_meanwhile(self, temp_home):
+        switcher = ClaudeAccountSwitcher()
+        switcher._setup_directories()
+        first_run = threading.Thread(target=switcher._init_sequence_file)
+        listed = {"accounts": {"1": {}}, "sequence": [1]}
+
+        with FileLock(switcher.lock_file):
+            first_run.start()
+            first_run.join(0.5)
+            assert not switcher.sequence_file.exists()
+            switcher._write_json(switcher.sequence_file, listed)
+        first_run.join(10)
+
+        assert switcher._get_sequence_data() == listed
 
     def test_add_updates_the_live_file_once_the_list_names_the_slot(
         self, temp_home
