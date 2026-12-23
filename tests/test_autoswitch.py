@@ -16709,6 +16709,22 @@ def _oauth_creds(tag: str) -> str:
     }})
 
 
+def _dated_creds(tag: str, *, sign_in: int = 0, issued: int = 0) -> str:
+    """``sign_in`` dates the login itself; blobs that share it are rotations
+    of one, and ``issued`` orders their access tokens."""
+    data = json.loads(_oauth_creds(tag))
+    data["claudeAiOauth"]["refreshTokenExpiresAt"] = (
+        4_000_000_000_000 + sign_in * 86_400_000
+    )
+    data["claudeAiOauth"]["expiresAt"] += issued
+    return json.dumps(data)
+
+
+_PROFILE_B = {
+    "uuid": "uuid-2", "email": "b@example.com", "organizationUuid": "",
+}
+
+
 def _stored_config_for_b() -> dict:
     return {"oauthAccount": {
         "emailAddress": "b@example.com", "accountUuid": "uuid-2",
@@ -16739,9 +16755,9 @@ def _store_by_add(h: EngineHarness, tag: str) -> None:
     h.switcher.add_account()
 
 
-def _store_by_add_slot(h: EngineHarness, tag: str) -> None:
+def _store_by_add_slot(h: EngineHarness, tag: str, *, slot: int = 2) -> None:
     _live_as_b(h, _oauth_creds(tag))
-    h.switcher.add_account(slot=2, assume_yes=True)
+    h.switcher.add_account(slot=slot, assume_yes=True)
 
 
 def _store_by_token(
@@ -16884,32 +16900,193 @@ class TestQuarantineRecordedBlind:
     ):
         """A `/login` can reach its slot before the `add` the notice names,
         which then sees the same login."""
-        def blob(tag: str, login_ends: int) -> str:
-            data = json.loads(_oauth_creds(tag))
-            data["claudeAiOauth"]["refreshTokenExpiresAt"] = login_ends
-            return json.dumps(data)
-
         harness.switcher._write_account_credentials(
-            "2", "b@example.com", blob("old", 4_000_000_000_000)
+            "2", "b@example.com", _dated_creds("old")
         )
         _bar_blind(harness)
-        live = blob("new", 4_000_000_000_000 + (86_400_000 if new_login else 0))
-        profile = {
-            "uuid": "uuid-2", "email": "b@example.com", "organizationUuid": "",
-        }
+        live = _dated_creds("new", sign_in=int(new_login))
         if by == "active":
             _live_as_b(harness, live)
             with patch(
-                "claude_swap.oauth.fetch_oauth_profile", return_value=profile
+                "claude_swap.oauth.fetch_oauth_profile", return_value=_PROFILE_B
             ):
                 harness.switcher._resync_rotated_backup(
                     "2", "b@example.com", "", live
                 )
         else:
             (harness.temp_home / ".claude" / ".credentials.json").write_text(live)
-            harness.switcher._adopt_login_into_owner("1", live, profile)
+            harness.switcher._adopt_login_into_owner("1", live, _PROFILE_B)
         assert harness.switcher._read_account_credentials(
             "2", "b@example.com"
         ) == live or (by == "owner" and not new_login), "premise: adopted"
 
         assert ("2" not in _release_pass(harness)) is new_login
+
+    @pytest.mark.parametrize(
+        "path, new_login",
+        [
+            ("outgoing", True), ("outgoing", False),
+            ("unresolved", True), ("unresolved", False),
+            ("foreign", True), ("foreign", False),
+            ("foreign-empty", True),
+        ],
+        ids=[
+            "outgoing-login", "outgoing-rotation",
+            "unresolved-login", "unresolved-rotation",
+            "foreign-login", "foreign-rotation", "foreign-empty-slot",
+        ],
+    )
+    def test_a_switch_stamps_a_login_it_stores_and_not_a_rotation(
+        self, harness, path, new_login
+    ):
+        """A switch can store the `/login` before the `add` the notice names."""
+        if path == "foreign-empty":
+            harness.switcher._delete_account_credentials("2", "b@example.com")
+        else:
+            harness.switcher._write_account_credentials(
+                "2", "b@example.com", _dated_creds("old")
+            )
+        _bar_blind(harness)
+        live = _dated_creds("new", sign_in=int(new_login), issued=1)
+        if path.startswith("foreign"):
+            # The config still names slot 1, the login is slot 2's.
+            (harness.temp_home / ".claude" / ".credentials.json").write_text(live)
+        else:
+            _live_as_b(harness, live)
+            harness.set_active(2)
+
+        profile = None if path == "unresolved" else _PROFILE_B
+        with patch(
+            "claude_swap.oauth.fetch_oauth_profile", return_value=profile
+        ):
+            harness.switcher.switch_to("3", json_output=True)
+
+        assert harness.active_number() == 3, "premise: switched"
+        assert harness.switcher._read_account_credentials(
+            "2", "b@example.com"
+        ) == live, "premise: stored"
+        assert ("2" not in _release_pass(harness)) is new_login
+
+    @pytest.mark.parametrize("path", ["outgoing", "foreign"])
+    def test_a_switch_that_fails_after_storing_a_login_keeps_its_stamp(
+        self, harness, path
+    ):
+        harness.switcher._write_account_credentials(
+            "2", "b@example.com", _dated_creds("old")
+        )
+        _bar_blind(harness)
+        live = _dated_creds("new", sign_in=1)
+        if path == "foreign":
+            (harness.temp_home / ".claude" / ".credentials.json").write_text(live)
+        else:
+            _live_as_b(harness, live)
+            harness.set_active(2)
+
+        with patch(
+            "claude_swap.oauth.fetch_oauth_profile", return_value=_PROFILE_B
+        ), patch.object(
+            harness.switcher, "_target_config", side_effect=OSError("gone")
+        ), pytest.raises(OSError):
+            harness.switcher.switch_to("3", json_output=True)
+
+        assert "2" not in _release_pass(harness)
+
+    @pytest.mark.parametrize("new_login", [True, False], ids=["login", "rotation"])
+    def test_a_stash_adopt_stamps_a_login_and_not_a_rotation(
+        self, harness, new_login
+    ):
+        harness.switcher._write_account_credentials(
+            "2", "b@example.com", _dated_creds("old")
+        )
+        _bar_blind(harness)
+        parked = _dated_creds("new", sign_in=int(new_login))
+        harness.switcher._store._write_unclaimed_credential(parked, {
+            "reason": "foreign",
+            "configSlot": "1",
+            "fingerprint": oauth.credential_fingerprint(parked),
+            "resolvedIdentity": _PROFILE_B,
+        })
+
+        with patch.object(harness.switcher, "_slot_token_dead", return_value=True):
+            assert harness.switcher._adopt_stashed_login_for_slot(
+                "2", "b@example.com"
+            )
+
+        assert ("2" not in _release_pass(harness)) is new_login
+
+    @pytest.mark.parametrize("new_login", [True, False], ids=["login", "rotation"])
+    @pytest.mark.parametrize("by", ["run", "move", "swap"])
+    def test_a_session_profile_adopt_stamps_a_login_and_not_a_rotation(
+        self, harness, by, new_login
+    ):
+        """A `/login` inside `cswap run` reaches the slot through the profile.
+        Move and swap adopt it first, and then write the account list they
+        read before."""
+        harness.switcher._write_account_credentials(
+            "2", "b@example.com", _dated_creds("old")
+        )
+        _bar_blind(harness)
+        profile_dir = harness.switcher._session_dir("2", "b@example.com")
+        profile_dir.mkdir(parents=True)
+        fresh = _dated_creds("new", sign_in=int(new_login), issued=1)
+        (profile_dir / ".credentials.json").write_text(fresh)
+        (profile_dir / ".claude.json").write_text(
+            json.dumps(_stored_config_for_b())
+        )
+
+        slot = {"run": "2", "move": "5", "swap": "3"}[by]
+        if by == "run":
+            assert harness.switcher._adopt_session_credential(
+                "2", "b@example.com", ""
+            )
+        elif by == "move":
+            harness.switcher.move_account("2", "5")
+        else:
+            harness.switcher.swap_accounts("2", "3")
+        assert harness.switcher._read_account_credentials(
+            slot, "b@example.com"
+        ) == fresh, "premise: adopted"
+
+        if by != "run":
+            assert slot in _release_pass(harness), "premise: the bar follows"
+        assert (slot not in _release_pass(harness)) is new_login
+
+    @pytest.mark.parametrize(
+        "store", [_store_by_add_slot, _store_by_token], ids=["add", "add-token"]
+    )
+    @pytest.mark.parametrize("tag", ["same", "new"])
+    def test_a_move_to_another_slot_stamps_only_a_new_login(
+        self, harness, store, tag
+    ):
+        store(harness, "same", slot=2)
+        data = harness.switcher._get_sequence_data()
+        data["accounts"]["2"]["added"] = "2024-01-01T00:00:00Z"
+        harness.switcher._write_json(harness.switcher.sequence_file, data)
+        _bar_blind(harness)
+
+        store(harness, tag, slot=5)
+
+        assert "5" in _release_pass(harness), "premise: the bar follows the account"
+        assert ("5" not in _release_pass(harness)) is (tag == "new")
+
+    @pytest.mark.parametrize(
+        "store",
+        [
+            _store_by_add, _store_by_token,
+            functools.partial(_store_by_import, force=True),
+        ],
+        ids=["add", "add-token", "import"],
+    )
+    def test_the_stamp_is_on_disk_before_a_later_step_can_raise(
+        self, harness, store
+    ):
+        """Run again, the command sees the same login and stamps nothing."""
+        _bar_blind(harness)
+
+        with patch.object(
+            harness.switcher._usage_store, "clear_dead_token",
+            side_effect=LockError("busy"),
+        ), pytest.raises(LockError):
+            store(harness, "new")
+
+        assert "2" not in _release_pass(harness)

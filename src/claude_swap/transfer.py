@@ -588,13 +588,18 @@ def import_accounts(
         # When this roster gained the login, not when the exporting machine
         # did. A slot that already holds this login keeps its stamp.
         added = get_timestamp()
-        if existing_slot is not None and not switcher._is_new_login(
+        new_login = existing_slot is not None and switcher._is_new_login(
             target_num, entry["email"], entry["creds_text"]
-        ):
+        )
+        if existing_slot is not None and not new_login:
             added = data["accounts"][target_num].get("added") or added
         switcher._write_account_credentials(
             target_num, entry["email"], entry["creds_text"]
         )
+        # Before any step that can fail: the same import run again sees the
+        # same login and would keep the old stamp.
+        if new_login:
+            switcher._stamp_login(target_num)
         switcher._write_account_config(
             target_num, entry["email"], entry["config_text"]
         )
