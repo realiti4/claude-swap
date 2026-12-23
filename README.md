@@ -97,6 +97,7 @@ cswap auto --model Fable             # also switch when the Fable weekly limit i
 cswap auto --strategy weekly-first   # spend the soonest-expiring weekly quota first
 cswap auto --once                    # single check-and-switch, for cron/scripts
 cswap auto --dry-run                 # log what it would do, never switch
+cswap auto --tui                     # run the loop inside the dashboard's auto-switch screen
 ```
 
 Claude Code may pause an open session after an account switch. If you want it to continue on the new account without asking, run `cswap config set claude.disableAccountDialog true` before starting Claude Code. See [Running alongside Claude Code](https://github.com/realiti4/claude-swap/blob/main/docs/auto-switch.md#running-alongside-claude-code).
