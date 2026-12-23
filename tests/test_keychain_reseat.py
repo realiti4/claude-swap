@@ -16,7 +16,7 @@ import pytest
 from claude_swap import credentials, macos_keychain, oauth
 from claude_swap.exceptions import ClaudeCodeLockTimeout
 from claude_swap.models import Platform
-from claude_swap.switcher import ClaudeAccountSwitcher
+from claude_swap.switcher import ClaudeAccountSwitcher, LoginWrites
 from tests.test_autoswitch import EngineHarness
 
 EMAIL = "a@example.com"
@@ -161,7 +161,8 @@ def test_a_pass_that_may_not_reseat_leaves_the_item_as_it_was(
     s, live = _mac(temp_home, block_real_keychain, **setup)
     before = dict(block_real_keychain.data)
     mtime = live.stat().st_mtime
-    s._suppress_login_restore_write = mode == "dry_run"
+    if mode == "dry_run":
+        s._login_writes = LoginWrites.NONE
     if mode == "roster_elsewhere":  # the live identity is slot 1, the roster names slot 2
         data = s._get_sequence_data()
         data["activeAccountNumber"] = 2

@@ -53,6 +53,7 @@ from claude_swap.switcher import (
     LOGIN_RESTORE_SETTLE_FLOOR_S,
     ClaudeAccountSwitcher,
     LoginRestoreOutcome,
+    LoginWrites,
     SECURITY_SERVICE,
     SETUP_TOKEN_SCOPES,
     _format_usage_lines,
@@ -1310,12 +1311,12 @@ class TestActiveSlotFromLogin:
     def test_a_demoted_engines_raw_restamped_creds_do_not_hide_a_server_401_refresh(
         self, temp_home, sample_sequence_data,
     ):
-        """A demoted engine's collector never strips, so `creds` is Claude
+        """A demoted TUI view renews but never strips, so `creds` is Claude
         Code's raw re-stamp while another process listed the login: both
         sides of the comparison are read through the strip."""
         bare = self._login("rt-1")
         s = self._switcher(sample_sequence_data, bare, backups={"1": bare})
-        s._suppress_login_restore_write = True
+        s._login_writes = LoginWrites.RENEWALS
         stamped = self._stamped_and_listed(s, bare)
         with patch(
             "claude_swap.oauth.try_fetch_usage_for_account",
@@ -29516,7 +29517,7 @@ class TestLoginRestore:
             # right before the write, so this must read identically to
             # plain "quarantined" above.
             monkeypatch.setattr(s, "_slot_token_dead", lambda num, email: num == "2")
-            s._suppress_login_restore_write = True
+            s._login_writes = LoginWrites.NONE
         elif condition == "engine_quarantined":
             # The auto-switch engine's own ledger, not `_slot_token_dead`'s
             # (a different quarantine, e.g. an `identity-conflict` strike),
@@ -29669,7 +29670,7 @@ class TestLoginRestore:
             # perform the write, even for an otherwise fully valid
             # candidate -- it stays pending on disk for the live engine or
             # a manual collect instead.
-            s._suppress_login_restore_write = True
+            s._login_writes = LoginWrites.NONE
         elif condition == "inside_margin":
             s._write_account_credentials("2", "b@example.com", json.dumps({
                 "claudeAiOauth": {"accessToken": "sk-2", "refreshToken": "rt-2",
@@ -29717,7 +29718,7 @@ class TestLoginRestore:
             else LoginRestoreOutcome.WAITING
             if condition in (
                 "consume_locked", "d_backup_unreadable", "backup_unreadable",
-                "write_suppressed", "d_backup_unreadable_unlocked",
+                "d_backup_unreadable_unlocked",
             )
             else LoginRestoreOutcome.NONE
         )
@@ -29734,31 +29735,24 @@ class TestLoginRestore:
                 == oauth.credential_fingerprint(login)
             ), f"a refused restore ({condition}) must leave live on N's login"
 
-    def test_with_active_verdict_carries_write_suppression_across_threads(
+    def test_with_active_verdict_carries_what_it_may_write_across_threads(
         self, temp_home: Path, sample_sequence_data: dict,
     ):
         """ `_with_active_verdict` already carries THIS thread's
-        active-read verdict across a `ThreadPoolExecutor` worker boundary
-        -- a plain thread-local does not cross it on its own. The write-
-        suppression flag needs the identical carry: `_run_usage_fetches`
-        wraps every pool worker in it, and `_resync_rotated_backup`'s own
-        settle call (the collect pass's no-drift adopt) can run on one of
-        those, fetching the ACTIVE account's usage. An unwrapped thread
-        must see the correctly-scoped default (False), or this test would
-        pin the fallback rather than the carry."""
+        active-read verdict across a `ThreadPoolExecutor` worker boundary."""
         import threading
 
         s, _login, _active_backup = self._setup(sample_sequence_data, temp_home)
-        s._suppress_login_restore_write = True
-        seen: dict[str, bool] = {}
+        s._login_writes = LoginWrites.NONE
+        seen: dict[str, LoginWrites] = {}
 
         def read_it():
-            seen["value"] = s._suppress_login_restore_write
+            seen["value"] = s._login_writes
 
         wrapped = threading.Thread(target=s._with_active_verdict(read_it))
         wrapped.start()
         wrapped.join(3)
-        assert seen["value"] is True, (
+        assert seen["value"] is LoginWrites.NONE, (
             "a fetch-pool worker must inherit the calling thread's "
             "write-suppression, or a demoted engine's own collect-pass "
             "resync could write the live store from inside "
@@ -29769,7 +29763,7 @@ class TestLoginRestore:
         unwrapped = threading.Thread(target=read_it)
         unwrapped.start()
         unwrapped.join(3)
-        assert seen["value"] is False
+        assert seen["value"] is LoginWrites.ALL
 
     def test_settle_keeps_a_live_mcpOAuth_key(
         self, temp_home: Path, sample_sequence_data: dict,

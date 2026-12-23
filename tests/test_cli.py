@@ -1881,6 +1881,15 @@ class TestAutoCommand:
                 cli.main()
         return excinfo.value.code
 
+    @pytest.mark.parametrize("argv, runs", [
+        (["--once"], 1), (["--once", "--dry-run"], 0),
+    ], ids=["live", "dry-run"])
+    def test_a_dry_run_runs_no_migration(self, temp_home, argv, runs):
+        with patch("claude_swap.migrations.run_migrations") as migrate:
+            self._run(argv, temp_home)
+
+        assert migrate.call_count == runs
+
     def test_once_exit_code_switched(self, temp_home):
         from claude_swap.autoswitch import TickOutcome
 

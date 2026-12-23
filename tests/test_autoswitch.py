@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import json
 import logging
@@ -9,6 +10,7 @@ import os
 import re
 import threading
 import time
+import urllib.error
 from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
@@ -61,6 +63,7 @@ from claude_swap.switcher import (
     LOGIN_RESTORE_SETTLE_FLOOR_S,
     ClaudeAccountSwitcher,
     LoginRestoreOutcome,
+    LoginWrites,
 )
 
 
@@ -15146,6 +15149,9 @@ class TestSettleWiring:
         assert oauth.credential_fingerprint(live_now) == oauth.credential_fingerprint(
             active_backup
         ), "the tick's own settle-first call never restored A"
+        assert [(e.kind, e.reason) for e in h.events] == [
+            ("no-switch", "login-restored")
+        ]
 
     def test_tick_waits_under_the_floor_and_touches_nothing(
         self, temp_home: Path,
@@ -15209,15 +15215,17 @@ class TestSettleWiring:
         perform.assert_not_called()
         assert outcome is TickOutcome.NO_ACTION
 
+    @pytest.mark.parametrize("restored_by", ["the-engine", "the-collect"])
     def test_tick_bails_when_the_collects_own_adopt_settles_mid_pass(
-        self, temp_home: Path, monkeypatch,
+        self, temp_home: Path, monkeypatch, restored_by: str,
     ):
         """Call site (b): the collect pass's own resync can write N's backup
         mid-pass while `current_account_number()` never moves at all -- the
         live identity was already N's for the whole tick. The drift check
         alone (`current_account_number() != current`) cannot see this
         settle through; only a second `_settle_login_restore()` call, after
-        the collect, catches it."""
+        the collect, catches it. The collect can also run the restore
+        itself."""
         h = EngineHarness(temp_home)
         h.seed(1, "a@example.com", expires_at=99_999_999_999_999)
         h.seed(2, "z@example.com")  # N's own backup is stale: "rt-2"
@@ -15247,6 +15255,8 @@ class TestSettleWiring:
             h.switcher._write_account_credentials(
                 "2", "z@example.com", login, attributed=True,
             )
+            if restored_by == "the-collect":
+                h.switcher._settle_login_restore()
             return {}, {}, {}
 
         monkeypatch.setattr(h.engine, "_collect_scheduled_usage", _collect_adopts)
@@ -15262,6 +15272,9 @@ class TestSettleWiring:
         assert oauth.credential_fingerprint(live_now) == oauth.credential_fingerprint(
             active_backup
         ), "the second settle call (after the collect) never restored A"
+        assert [e.reason for e in h.events if e.kind == "no-switch"] == [
+            "login-restored"
+        ]
 
     def test_tick_never_performs_while_a_consume_lock_is_held(
         self, temp_home: Path,
@@ -15295,61 +15308,50 @@ class TestSettleWiring:
             LOGIN_RESTORE_RECHECK_MARGIN_S
         ), "a transient WAITING must not spin at the 0.1s floor"
 
-    def test_tick_write_suppressed_for_a_dry_run_engine(
-        self, temp_home: Path,
+    @pytest.mark.parametrize("renews", [False, True], ids=["cli", "tui"])
+    def test_a_dry_run_decides_where_it_may_not_restore(
+        self, temp_home: Path, renews: bool,
     ):
-        """A dry-run engine (a demoted one forces
-        `dry_run` True the same way) must never let its own settle calls
-        write the live store, even for a fully valid, past-floor candidate
-        -- it stays pending on disk for the live engine or a manual
-        collect instead, and the suppressed WAITING (past the settle
-        floor) must not arm the 1s recheck margin or spin `_next_delay` at
-        it (that WAITING) -- nothing would clear
-        it sooner, so arming it would spin every tick instead of the
-        ordinary cadence for no gain."""
+        """``cswap auto --dry-run``, a demoted engine and the TUI's view write
+        no login, and go on with the pass about the signed-in account. Nothing
+        would clear a suppressed restore sooner, so no recheck is armed."""
         h = EngineHarness(temp_home)
         h.engine.dry_run = True
+        h.engine.renews_in_dry_run = renews
         login = self._seed_settle_candidate(h, age_s=10.0)
-        with patch.object(h.engine, "_perform") as perform:
-            outcome = h.engine.tick()
-        perform.assert_not_called()
-        assert outcome is TickOutcome.NO_ACTION
-        live_now = h.switcher._read_credentials()
-        assert oauth.credential_fingerprint(live_now) == oauth.credential_fingerprint(
-            login
-        ), "a dry-run tick must never perform the settle's write"
-        assert h.engine._settle_wait_until is None, (
-            "a suppressed WAITING must not arm the recheck wait"
-        )
-        delay = h.engine._next_delay(outcome)
-        assert delay > LOGIN_RESTORE_RECHECK_MARGIN_S, (
-            "a suppressed WAITING must fall back to the ordinary cadence, "
-            "not spin at the recheck margin"
-        )
+
+        h.tick_with_usage({"1": _usage(10.0), "2": _usage(100.0)})
+
+        poll = next(e for e in h.events if isinstance(e, PollEvent))
+        assert poll.active["number"] == 2
+        assert [e.to_ref["number"] for e in h.events if e.kind == "switch"] == [1]
+        assert h.switcher._read_credentials() == login
+        assert h.engine._settle_wait_until is None
+
+    def test_a_dry_run_waits_under_the_settle_floor(self, temp_home: Path):
+        h = EngineHarness(temp_home)
+        h.engine.dry_run = True
+        self._seed_settle_candidate(h, age_s=LOGIN_RESTORE_SETTLE_FLOOR_S - 1)
+
+        assert h.engine.tick() is TickOutcome.NO_ACTION
+        assert h.events == []
+        assert h.engine._settle_wait_until is not None
 
     def test_stop_never_clears_the_write_suppression(
         self, temp_home: Path,
     ):
-        """`stop()` leaves the flag alone. A
-        `_suppress_login_restore_write` shared across threads and cleared by
-        `stop()` on the CALLER's thread, ahead of `_stop`, would let a stop
-        landing after `_tick_inner`'s/`_next_delay`'s own `_stop` gates but before
-        `_settle_login_restore`'s flag read make it read False and restore.
-
-        The flag is thread-local: set only by this engine's
-        own tick, on its own thread, so `stop()` never needs to touch it
-        at all, and a settle on ANOTHER thread (a manual collect, a
-        freshly promoted LIVE engine, a user-initiated `switch()`) is
-        never suppressed by this engine's leftover flag."""
+        """`stop()` leaves the flag alone: cleared from the caller's thread, a
+        tick already past its `_stop` gates would write.
+        """
         h = EngineHarness(temp_home)
         h.engine.dry_run = True
         self._seed_settle_candidate(h, age_s=10.0)  # A = 1, N = 2
         with patch.object(h.engine, "_perform") as perform:
             h.engine.tick()
         perform.assert_not_called()
-        assert h.switcher._suppress_login_restore_write is True
+        assert h.switcher._login_writes is LoginWrites.NONE
         h.engine.stop()
-        assert h.switcher._suppress_login_restore_write is True, (
+        assert h.switcher._login_writes is LoginWrites.NONE, (
             "stop() must never clear the write suppression -- only this "
             "engine's own tick, on its own thread, ever does"
         )
@@ -17251,3 +17253,358 @@ class TestQuarantineRecordedBlind:
             store(harness, "new")
 
         assert "2" not in _release_pass(harness)
+
+
+class TestADryRunWritesNoLogin:
+    """A dry-run or demoted engine asks usage and caches it, but changes no
+    login, no stash row and no account list, and renews nothing."""
+
+    _EXPIRED = 1_000
+    _SPENT_MS = 1_100_000_000_000  # a past date the expiry reader accepts
+
+    def _world(self, temp_home: Path, **engine) -> EngineHarness:
+        h = EngineHarness(temp_home)
+        h.seed(1, "a@example.com", expires_at=99_999_999_999_999)
+        h.seed(2, "b@example.com", expires_at=self._EXPIRED)
+        h.seed(3, "c@example.com", expires_at=99_999_999_999_999)
+        h.make_live("a@example.com", 1)
+        # Slot 3 is dead and has a login set aside for it; another row can
+        # never be used again.
+        h.switcher._usage_store.record(
+            {"3": FetchRecord(error="invalid_grant")},
+            {"3": ("c@example.com", "")},
+        )
+        h.switcher._store._write_unclaimed_credential(
+            json.dumps({"claudeAiOauth": {
+                "accessToken": "sk-3-new", "refreshToken": "rt-3-new",
+                "expiresAt": 99_999_999_999_999,
+            }}),
+            {"reason": "unresolved", "configSlot": "1", "resolvedIdentity": {
+                "uuid": "uuid-3", "email": "c@example.com",
+                "organizationUuid": "",
+            }},
+        )
+        h.switcher._store._write_unclaimed_credential(
+            json.dumps({"claudeAiOauth": {
+                "accessToken": "sk-old", "refreshToken": "rt-old",
+                "expiresAt": self._SPENT_MS,
+                "refreshTokenExpiresAt": self._SPENT_MS,
+            }}),
+            {"reason": "alien", "configSlot": "1"},
+        )
+        # A row with no organization recorded.
+        data = h.switcher._get_sequence_data()
+        del data["accounts"]["2"]["organizationUuid"]
+        h.switcher._write_json(h.switcher.sequence_file, data)
+        if engine:
+            h.engine = h._make_engine(**engine)
+        return h
+
+    @staticmethod
+    def _logins(h: EngineHarness) -> dict:
+        """Every login file, the stash and the account list, byte by byte."""
+        files = [
+            h.temp_home / ".claude" / ".credentials.json",
+            h.temp_home / ".claude.json",
+        ]
+        files += [
+            p for p in h.switcher.backup_dir.rglob("*")
+            if p.is_file()
+            and "cache" not in p.parts
+            and p.suffix not in (".lock", ".log")
+            and p.name != "autoswitch_state.json"
+        ]
+        return {str(p): p.read_bytes() for p in files}
+
+    @staticmethod
+    @contextlib.contextmanager
+    def _server(rejected: tuple[str, ...] = ()):
+        """Usage answers for every token but the ``rejected`` ones; yields the
+        refresh grants posted."""
+        posted: list[str] = []
+
+        def usage(token, **kwargs):
+            if token in rejected:
+                raise urllib.error.HTTPError("u", 401, "no", None, None)
+            return {"five_hour": {"utilization": 10.0}}
+
+        def refresh(credentials, **kwargs):
+            posted.append(credentials)
+            return oauth.RefreshOutcome(json.dumps({"claudeAiOauth": {
+                "accessToken": "sk-renewed", "refreshToken": "rt-renewed",
+                "expiresAt": 99_999_999_999_999,
+            }}), None)
+
+        with patch("claude_swap.oauth.request_usage_data", usage), patch(
+            "claude_swap.oauth.try_refresh_oauth_credentials", refresh
+        ), patch(
+            "claude_swap.oauth.fetch_oauth_profile", return_value=None
+        ):
+            yield posted
+
+    def test_a_tick_changes_no_login_stash_or_account_list(
+        self, temp_home: Path
+    ):
+        h = self._world(temp_home, dry_run=True)
+        before = self._logins(h)
+
+        with self._server() as posted:
+            h.engine.tick()
+
+        assert self._logins(h) == before
+        assert posted == []
+        entries = h.switcher._usage_store.entries(
+            {"1": ("a@example.com", "")}
+        )
+        assert entries["1"].last_good is not None, "usage is still cached"
+
+    def test_an_engine_demoted_by_another_writes_nothing_either(
+        self, temp_home: Path
+    ):
+        h = self._world(temp_home)
+        holder = h.engine
+        demoted = h._make_engine()
+        assert demoted.demoted_from_live
+        before = self._logins(h)
+
+        with self._server() as posted:
+            demoted.tick()
+
+        assert self._logins(h) == before
+        assert posted == []
+        holder.stop()
+
+    @pytest.mark.parametrize("renews", [False, True], ids=["cli", "tui"])
+    @pytest.mark.parametrize(
+        "owner", [1, 2, 3], ids=["own", "another-accounts", "no-slots"]
+    )
+    def test_a_login_no_backup_holds_is_asked_whose_it_is(
+        self, temp_home: Path, owner: int, renews: bool
+    ):
+        """The config names slot 1. Another account's usage is never cached
+        as slot 1's, and nothing is written for a login that is its own."""
+        h = EngineHarness(temp_home)
+        h.seed(1, "a@example.com")
+        h.seed(2, "b@example.com")
+        h.make_live("a@example.com", 1)
+        h.switcher._write_credentials(json.dumps({"claudeAiOauth": {
+            "accessToken": "sk-live", "refreshToken": "rt-live",
+            "expiresAt": 99_999_999_999_999,
+        }}))
+        # No uuid yet, so an answer about the slot's own account would add one.
+        data = h.switcher._get_sequence_data()
+        data["accounts"]["1"]["uuid"] = ""
+        h.switcher._write_json(h.switcher.sequence_file, data)
+        identity = {"1": ("a@example.com", "")}
+        h.switcher._usage_store.record(
+            {"1": FetchRecord(usage={"five_hour": {"pct": 42.0}})}, identity
+        )
+        h.clock.now += 3_600
+        h.engine = h._make_engine(dry_run=True, renews_in_dry_run=renews)
+        before = self._logins(h)
+        profile = {
+            "uuid": f"uuid-{owner}", "organizationUuid": "",
+            "email": {1: "a@example.com", 2: "b@example.com",
+                      3: "c@example.com"}[owner],
+        }
+
+        with self._server(), patch(
+            "claude_swap.oauth.fetch_oauth_profile", return_value=profile
+        ):
+            h.engine.tick()
+            # The next pass answers from the remembered verdict.
+            h.clock.now += 3_600
+            h.engine.tick()
+
+        entry = h.switcher._usage_store.entries(identity)["1"]
+        if owner == 1:
+            assert entry.last_good["five_hour"]["pct"] == 10.0
+        else:
+            assert entry.last_good == {"five_hour": {"pct": 42.0}}
+        assert self._logins(h) == before
+
+    def test_a_sign_in_whose_ids_no_slot_has_gets_no_slot(
+        self, temp_home: Path
+    ):
+        """A live pass gives such a sign-in a slot of its own."""
+        h = EngineHarness(temp_home)
+        h.seed(1, "a@example.com", expires_at=99_999_999_999_999)
+        h.make_live("a@example.com", 1)
+        h.switcher._write_credentials(json.dumps({"claudeAiOauth": {
+            "accessToken": "sk-live", "refreshToken": "rt-live",
+            "expiresAt": 99_999_999_999_999, "accountUuid": "uuid-9",
+        }}))
+        h.engine.dry_run = True
+        before = self._logins(h)
+
+        with self._server(), patch(
+            "claude_swap.oauth.fetch_oauth_profile",
+            return_value={
+                "uuid": "uuid-9", "email": "i@example.com",
+                "organizationUuid": "",
+            },
+        ) as lookup:
+            h.engine.tick()
+
+            assert self._logins(h) == before
+
+            h.switcher._login_writes = LoginWrites.ALL
+            h.clock.now += 3_600
+            h.switcher.usage_entries_by_account()
+
+        assert h.switcher._get_sequence_data()["accounts"]["2"]["email"] == (
+            "i@example.com"
+        )
+        lookup.assert_called_once()
+
+    @staticmethod
+    def _strike(h: EngineHarness, num: str, email: str, creds: str) -> None:
+        h.switcher._usage_store.record(
+            {num: FetchRecord(
+                error="invalid_grant",
+                struck_fp=oauth.credential_fingerprint(creds),
+            )},
+            {num: (email, "")},
+        )
+        h.clock.now += 3_600
+
+    @pytest.mark.parametrize("struck", [False, True], ids=["healthy", "struck"])
+    def test_it_takes_up_no_renewed_session_profile(
+        self, temp_home: Path, struck: bool
+    ):
+        h = self._world(temp_home, dry_run=True)
+        if struck:
+            self._strike(h, "2", "b@example.com", (
+                h.switcher._read_account_credentials("2", "b@example.com")
+            ))
+        profile = h.switcher._session_dir("2", "b@example.com")
+        profile.mkdir(parents=True)
+        (profile / ".claude.json").write_text(json.dumps({"oauthAccount": {
+            "emailAddress": "b@example.com", "accountUuid": "uuid-2",
+        }}))
+        (profile / ".credentials.json").write_text(json.dumps({
+            "claudeAiOauth": {
+                "accessToken": "sk-2-session", "refreshToken": "rt-2-session",
+                "expiresAt": 99_999_999_999_999,
+            },
+        }))
+        before = self._logins(h)
+
+        with self._server():
+            h.engine.tick()
+
+            assert self._logins(h) == before
+
+            # On demand: every slot is a candidate, as it is not in a tick.
+            h.switcher.usage_entries_by_account()
+
+            assert self._logins(h) == before
+
+            # A live pass takes the profile's login up.
+            h.switcher._login_writes = LoginWrites.ALL
+            h.switcher._session_login_checks.clear()
+            h.clock.now += 3_600
+            h.switcher.usage_entries_by_account()
+
+        assert "sk-2-session" in h.switcher._read_account_credentials(
+            "2", "b@example.com"
+        )
+
+    def test_it_takes_up_no_new_login_for_a_struck_active_slot(
+        self, temp_home: Path
+    ):
+        h = self._world(temp_home, dry_run=True)
+        h.switcher._write_credentials(json.dumps({"claudeAiOauth": {
+            "accessToken": "sk-live", "refreshToken": "rt-live",
+            "expiresAt": 99_999_999_999_999, "accountUuid": "uuid-1",
+        }}))
+        self._strike(h, "1", "a@example.com", (
+            h.switcher._read_account_credentials("1", "a@example.com")
+        ))
+
+        with self._server():
+            h.engine.tick()
+
+        entry = h.switcher._usage_store.entries(
+            {"1": ("a@example.com", "")}
+        )["1"]
+        assert entry.last_error == "invalid_grant", "no attempt was charged"
+
+    def test_it_leaves_a_healed_strike_on_the_row(self, temp_home: Path):
+        h = self._world(temp_home, dry_run=True)
+        self._strike(h, "2", "b@example.com", json.dumps({"claudeAiOauth": {
+            "accessToken": "sk-gone", "refreshToken": "rt-gone",
+        }}))
+
+        with self._server():
+            h.engine.tick()
+
+        entry = h.switcher._usage_store.entries(
+            {"2": ("b@example.com", "")}
+        )["2"]
+        assert entry.auth_dead_strikes == 1
+
+    def test_it_does_not_renew_the_live_login(self, temp_home: Path):
+        h = self._world(temp_home, dry_run=True)
+        h.switcher._write_credentials(json.dumps({"claudeAiOauth": {
+            "accessToken": "sk-1", "refreshToken": "rt-1",
+            "expiresAt": self._EXPIRED,
+        }}))
+        h.switcher._write_account_credentials(
+            "1", "a@example.com", h.switcher._read_credentials()
+        )
+        before = self._logins(h)
+
+        with self._server() as posted:
+            h.engine.tick()
+
+        assert posted == []
+        assert self._logins(h) == before
+
+    def test_a_view_that_nothing_else_renews_still_renews(
+        self, temp_home: Path
+    ):
+        h = self._world(temp_home, dry_run=True, renews_in_dry_run=True)
+        stash = h.switcher._store._list_unclaimed_credentials()
+
+        with self._server(rejected=("sk-2",)) as posted:
+            h.engine.tick()
+
+        assert len(posted) == 1
+        assert "sk-renewed" in h.switcher._read_account_credentials(
+            "2", "b@example.com"
+        )
+        assert h.switcher._store._list_unclaimed_credentials() == stash
+
+    @pytest.mark.parametrize(
+        "writes, rows", [(LoginWrites.RENEWALS, 3), (LoginWrites.ALL, 2)],
+        ids=["renewing-view", "live"],
+    )
+    def test_a_stash_a_renewal_makes_drops_no_other_row(
+        self, temp_home: Path, writes: LoginWrites, rows: int,
+    ):
+        h = self._world(temp_home, dry_run=True, renews_in_dry_run=True)
+        h.switcher._login_writes = writes
+
+        h.switcher._stash_live_credential(
+            h.switcher._read_credentials(), "unowned-live-login", "1", None
+        )
+
+        assert len(h.switcher._store._list_unclaimed_credentials()) == rows
+
+    @pytest.mark.parametrize("expires_at", [_EXPIRED, 99_999_999_999_999],
+                             ids=["expired", "rejected"])
+    def test_what_it_stores_does_not_stop_a_later_renewal(
+        self, temp_home: Path, expires_at: int
+    ):
+        h = self._world(temp_home, dry_run=True)
+        h.seed(2, "b@example.com", expires_at=expires_at)
+        with self._server(rejected=("sk-2",)) as posted:
+            h.engine.tick()
+            assert posted == []
+
+            h.switcher._login_writes = LoginWrites.ALL
+            h.clock.now += 3600
+            h.switcher.usage_entries_by_account()
+
+        assert len(posted) == 1
