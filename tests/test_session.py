@@ -1477,6 +1477,73 @@ class TestBootstrap:
 # validation strictness
 # ---------------------------------------------------------------------------
 
+    @pytest.mark.skipif(
+        sys.platform == "win32", reason="a mode cannot deny a read on Windows"
+    )
+    @pytest.mark.parametrize("rename", ["works", "fails"])
+    def test_a_config_that_cannot_be_read_is_kept_before_it_is_replaced(
+        self, manager, seeded_switcher, auth_status_tracks_seed, monkeypatch,
+        rename,
+    ):
+        session_dir = session_dir_for(
+            seeded_switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
+        )
+        session_dir.mkdir(parents=True)
+        config = session_dir / ".claude.json"
+        config.write_text('{"projects": {"/work": {}}}')
+        config.chmod(0)
+        kept = session_dir / ".claude.json.unreadable"
+
+        if rename == "fails":
+            real = os.replace
+
+            def replace(src, dst):
+                if Path(dst) == kept:
+                    raise OSError(30, "Read-only file system")
+                return real(src, dst)
+
+            monkeypatch.setattr(session_mod.os, "replace", replace)
+            with pytest.raises(SessionError, match="Read-only file system"):
+                manager.setup_session("2", share=False)
+            assert not (session_dir / ".credentials.json").exists()
+            untouched = config
+        else:
+            manager.setup_session("2", share=False)
+            assert read_session_identity(session_dir) == (ACCOUNT_EMAIL, ORG_UUID)
+            untouched = kept
+
+        untouched.chmod(0o600)
+        assert untouched.read_text() == '{"projects": {"/work": {}}}'
+
+    @pytest.mark.skipif(
+        sys.platform == "win32", reason="a mode cannot deny a read on Windows"
+    )
+    @pytest.mark.parametrize("fault", ["not-json", "unreadable"])
+    def test_a_config_kept_earlier_is_not_replaced(
+        self, manager, seeded_switcher, auth_status_tracks_seed, caplog, fault,
+    ):
+        session_dir = session_dir_for(
+            seeded_switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
+        )
+        session_dir.mkdir(parents=True)
+        earlier = [".claude.json.unreadable", ".claude.json.unreadable.1"]
+        for name in earlier:
+            (session_dir / name).write_text(name)
+        config = session_dir / ".claude.json"
+        config.write_text("{broken")
+        if fault == "unreadable":
+            config.chmod(0)
+
+        with caplog.at_level(logging.WARNING, logger="claude-swap"):
+            manager.setup_session("2", share=False)
+
+        for name in earlier:
+            assert (session_dir / name).read_text() == name
+        kept = session_dir / ".claude.json.unreadable.2"
+        kept.chmod(0o600)
+        assert kept.read_text() == "{broken"
+        assert str(kept) in caplog.text
+
 
 class TestRelocationReadsTheProfile:
     """Swap and move carry the backup to another slot key. They read the
