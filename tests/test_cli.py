@@ -3439,7 +3439,7 @@ class TestTuiAutoFlag:
         import claude_swap.cli as cli
         called = {}
 
-        def fake_run(switcher, start="dashboard"):
+        def fake_run(switcher, start="dashboard", mouse=True):
             called["start"] = start
             return 0
 
@@ -3454,7 +3454,7 @@ class TestTuiAutoFlag:
         import claude_swap.cli as cli
         called = {}
 
-        def fake_run(switcher, start="dashboard"):
+        def fake_run(switcher, start="dashboard", mouse=True):
             called["start"] = start
             return 0
 
