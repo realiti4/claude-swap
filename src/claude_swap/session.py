@@ -1325,6 +1325,35 @@ class SessionManager:
                 # keeps the "continuing with the stored credentials" warning
                 # below from preceding it.
                 raise self._live_login_error(account_num)
+            # These say the stored login may be spent, older than the live
+            # one or another account's, or that the profile may hold the only
+            # copy of a newer one, which seeding it would overwrite.
+            refusal = {
+                "identity-unreadable": (
+                    f"the session profile's {session_dir / '.claude.json'} "
+                    "cannot be read, so the profile may hold a newer login "
+                    "than the stored one and is not written over. Run this "
+                    "again; if it stops here again, repair or remove that file."
+                ),
+                "live-store-current": (
+                    "the live login is this account's on another refresh "
+                    "token, so a session would be a second Claude Code holding "
+                    "the account's older grant. Run 'cswap --switch-to "
+                    f"{account_num}' so cswap treats it as the active account, "
+                    "then start claude normally."
+                ),
+                "lineage-condemned": (
+                    "the stored login was found to be another account's. Log "
+                    "in as this account and re-add it: cswap --add-account "
+                    f"--slot {account_num}"
+                ),
+                "stash-write-failed": (
+                    "the stored login is spent, and the refreshed one could "
+                    "not be written back. Fix the storage failure, then retry."
+                ),
+            }.get(outcome.error)
+            if refusal:
+                raise SessionError(f"Account-{account_num}: {refusal}")
             if outcome.error is not None:
                 warning(
                     f"Could not refresh the token for Account-{account_num}; "

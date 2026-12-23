@@ -90,12 +90,10 @@ _logger = logging.getLogger("claude-swap")
 # registration, stash-unreadable until they unlock a keychain or fix the
 # file, lineage-condemned until a re-add replaces the credential, and
 # identity-unreadable until `.claude.json` is readable again (a login) or a
-# re-add — consume-busy alone clears itself on the next pass, so it ranks
-# LAST: hiding any of the other four behind it is the same misattribution
-# stash-unreadable was split out of "transient" to escape. stash-unreadable is
-# the one that is per-SLOT rather than global, which costs nothing here: this
-# message is only ever emitted when NO candidate freshened, so naming the real
-# cause of the only slot that had one beats "(network?)".
+# re-add. consume-busy is gone by the next pass, so it ranks last.
+# stash-unreadable is per-SLOT rather than global, which costs nothing here:
+# this message is only ever emitted when NO candidate freshened, so naming the
+# real cause of the only slot that had one beats "(network?)".
 _SYSTEMIC_MESSAGES = {
     "store-unmirrored": "CLAUDE_SECURESTORAGE_CONFIG_DIR is set — unset it or "
                         "run cswap from a normal shell",
@@ -113,9 +111,9 @@ _SYSTEMIC_MESSAGES = {
                         "replaces the stored credential",
     "live-store-unreadable": "the live credential store could not be read "
                         "— unlock the keychain or fix the file, then retry",
-    "live-store-current": "the live credential store already holds this "
-                        "slot's lineage — clears once another account is "
-                        "switched to",
+    "live-store-current": "the live login is this account's, on another "
+                        "refresh token than the stored one; switch to it "
+                        "to realign",
     "consume-busy": "another cswap surface holds the slot — retries next pass",
 }
 # Insertion order IS the precedence order, so the remedy and its rank cannot

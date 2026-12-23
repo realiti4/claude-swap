@@ -13504,17 +13504,9 @@ class TestConsumeGate:
     def test_a_lineage_already_condemned_as_foreign_is_never_consumed(
         self, temp_home: Path, sample_sequence_data: dict
     ):
-        """`current` is read straight from the backup store with nothing to
-        attribute it to this slot — unlike every sibling POST site (the
-        active path's `refresh_via`, `_classify_outgoing_credential`'s
-        known-foreign check), this gate never consulted `_probe_verdicts` at
-        all. So a lineage some OTHER code path already proved foreign under
-        this slot's identity (an oracle probe from the active-path drift
-        resync, say) could still be POSTed here and its one-time grant
-        burned. This is the shape behind a past forced-relogin
-        incident: a different writer bug landed account 6's live bytes in
-        slot 1's backup, and the consume gate had no bytes gate to catch a
-        lineage already known not to be this slot's."""
+        """A backup carries nothing that says whose it is. A lineage a
+        profile probe already found foreign under this slot's identity is
+        another account's one-time grant, and the gate leaves it alone."""
         s = self._switcher(sample_sequence_data)
         s._write_account_credentials("1", "test@example.com", self._OLD)
         s._probe_verdicts[
@@ -13539,70 +13531,134 @@ class TestConsumeGate:
         # nothing consumed; the backup is exactly as it was
         assert s._read_account_credentials("1", "test@example.com") == self._OLD
 
-    def test_live_store_holding_this_account_under_a_rotated_lineage_is_never_consumed(
-        self, temp_home: Path, sample_sequence_data: dict,
-        mock_claude_config: Path,
+    @staticmethod
+    def _label(temp_home: Path, email: str) -> None:
+        (temp_home / ".claude.json").write_text(json.dumps(
+            {"oauthAccount": {"emailAddress": email}}))
+
+    @staticmethod
+    def _live(account_uuid: str | None = None) -> str:
+        data = {"accessToken": "sk-live", "refreshToken": "rt-live",
+                "expiresAt": 1000}
+        if account_uuid:
+            data["accountUuid"] = account_uuid
+        return json.dumps({"claudeAiOauth": data})
+
+    def _gate_one(self, s):
+        with patch(
+            "claude_swap.oauth.try_refresh_oauth_credentials",
+            return_value=oauth.RefreshOutcome(self._NEW, None),
+        ) as post:
+            return post, s.consume_backup_grant(
+                "1", "test@example.com", self._OLD)
+
+    @pytest.mark.parametrize(
+        "label, live_uuid",
+        [("account2@example.com", "uuid-1"), ("test@example.com", None)],
+        ids=["ids-name-it-under-another-label", "no-ids-the-label-names-it"],
+    )
+    def test_the_live_account_is_not_refreshed_on_a_rotated_login(
+        self, temp_home: Path, sample_sequence_data: dict, label, live_uuid,
     ):
-        """A Claude Code self-rotation never dates as a newer
-        login (`_refresh_expiry`'s own docstring), so `_adopt_login_into_slot`
-        refuses to update this INACTIVE slot's backup for it -- the backup
-        stays on the pre-rotation grant while the live store moves to the
-        rotated one. The fingerprint guard above no longer matches (two
-        different generations), but the live store is still THIS slot's own
-        account (``mock_claude_config``'s identity == this slot's email) --
-        POSTing the stale grant risks the token endpoint's refresh-token-reuse
-        detection revoking the whole family, including the live copy Claude
-        Code is using. Defer on account ownership, not just lineage."""
+        """The live login is this account's on another refresh token than the
+        backup. The ids it carries say whose it is, and the config's label
+        only when it carries none."""
         s = self._switcher(sample_sequence_data)
         s._write_account_credentials("1", "test@example.com", self._OLD)
+        s._write_credentials(self._live(live_uuid))
+        self._label(temp_home, label)
 
-        with patch.object(s, "_read_capture_credentials",
-                           return_value=self._NEW), \
-             patch(
-                 "claude_swap.oauth.try_refresh_oauth_credentials",
-                 return_value=oauth.RefreshOutcome(self._NEW, None),
-             ) as mock_refresh:
-            result = s.consume_backup_grant("1", "test@example.com", self._OLD)
+        post, result = self._gate_one(s)
 
-        mock_refresh.assert_not_called()
+        post.assert_not_called()
         assert result.credentials is None
         assert result.error == "live-store-current"
         assert s._read_account_credentials("1", "test@example.com") == self._OLD
 
-    def test_an_unreadable_live_identity_refuses_rather_than_posts(
-        self, temp_home: Path, sample_sequence_data: dict,
-        mock_claude_config: Path,
+    def test_another_accounts_login_under_this_label_holds_nothing_back(
+        self, temp_home: Path, sample_sequence_data: dict
     ):
-        """Fail closed on the identity read too: an unreadable
-        ``.claude.json`` is not proof the live account differs from this
-        slot's -- refuse the POST rather than treat unreadable as logged
-        out."""
         s = self._switcher(sample_sequence_data)
         s._write_account_credentials("1", "test@example.com", self._OLD)
-        mock_claude_config.write_text("not json")
+        s._write_credentials(self._live("uuid-2"))
+        self._label(temp_home, "test@example.com")
 
-        with patch.object(s, "_read_capture_credentials",
-                           return_value=self._NEW), \
-             patch(
-                 "claude_swap.oauth.try_refresh_oauth_credentials",
-                 return_value=oauth.RefreshOutcome(self._NEW, None),
-             ) as mock_refresh:
-            result = s.consume_backup_grant("1", "test@example.com", self._OLD)
+        post, result = self._gate_one(s)
 
-        mock_refresh.assert_not_called()
+        post.assert_called_once()
+        assert result.error is None
+
+    def test_a_signed_out_default_login_holds_nothing_back(
+        self, temp_home: Path, sample_sequence_data: dict
+    ):
+        """No live refresh token is nothing of Claude Code's to lose, whatever
+        account the config still names."""
+        s = self._switcher(sample_sequence_data)
+        s._write_account_credentials("1", "test@example.com", self._OLD)
+        self._label(temp_home, "test@example.com")
+
+        post, result = self._gate_one(s)
+
+        post.assert_called_once()
+        assert result.error is None
+
+    def test_an_unreadable_live_identity_refuses_rather_than_posts(
+        self, temp_home: Path, sample_sequence_data: dict
+    ):
+        """A live login without ids is this account's or not by the config's
+        label alone, and an unreadable ``.claude.json`` says neither."""
+        s = self._switcher(sample_sequence_data)
+        s._write_account_credentials("1", "test@example.com", self._OLD)
+        s._write_credentials(self._live())
+        (temp_home / ".claude.json").write_text("not json")
+
+        post, result = self._gate_one(s)
+
+        post.assert_not_called()
         assert result.credentials is None
         assert result.error == "live-store-unreadable"
+
+    @pytest.mark.parametrize("stash_takes_it", [False, True],
+                             ids=["slot-write", "reasoned-stash"])
+    def test_a_successor_on_disk_is_no_longer_held_in_memory(
+        self, temp_home: Path, sample_sequence_data: dict, monkeypatch,
+        stash_takes_it,
+    ):
+        """The first stash write is refused, so the successor is held in
+        memory until the slot, or a later stash entry, holds it. Kept past
+        that, it would be written back over an older backup restored later."""
+        s = self._switcher(sample_sequence_data)
+        s._write_account_credentials("1", "test@example.com", self._OLD)
+        real_stash = s._store._write_unclaimed_credential
+        refused = []
+
+        def first_refused(*args, **kwargs):
+            if not refused:
+                refused.append(True)
+                raise OSError("disk full")
+            return real_stash(*args, **kwargs)
+
+        monkeypatch.setattr(
+            s._store, "_write_unclaimed_credential", first_refused)
+        if stash_takes_it:
+            monkeypatch.setattr(
+                s, "_write_account_credentials",
+                MagicMock(side_effect=OSError("disk full")))
+
+        _post, result = self._gate_one(s)
+
+        assert result.stashed is stash_takes_it
+        assert refused and s._unpersisted == {}
 
     def test_gate_survives_a_roster_read_that_raises_after_the_lock_releases(
         self, temp_home: Path, sample_sequence_data: dict
     ):
         """`_lineage_key` -> `account_identity` -> `_get_sequence_data()` is a
-        STRICT read (raises `ConfigError` on a torn `sequence.json`). The
-        probe-verdict gate calls it AFTER the slot `FileLock` has released
-        and outside the enclosing `try/except` -- so a roster renumber (an
-        account moving slots) tearing the file in exactly that window must
-        not escape `consume_backup_grant`: the collect pass thread-pools
-        every slot's gate call and never expects one to raise."""
+        STRICT read (raises `ConfigError` on a torn `sequence.json`). A
+        roster renumber can tear the file between the gate's first read and
+        that one, and it must not escape `consume_backup_grant`: the collect
+        pass thread-pools every slot's gate call and never expects one to
+        raise."""
         s = self._switcher(sample_sequence_data)
         s._write_account_credentials("1", "test@example.com", self._OLD)
 
@@ -15728,9 +15784,8 @@ class TestGateUltraReviewFixes:
         BOTH on the next pass and falls through to POST the backup --
         exactly the invalid_grant strike the comment above exists to avoid.
 
-        Deferring forever is the residual left for this one case (queued
-        separately) -- correct-and-incomplete. This
-        test only proves the backup is never POSTed.
+        Such a profile defers on every pass. This test only proves the backup
+        is never POSTed.
         """
         from claude_swap.session import is_session_stale, session_dir_for
         s = self._switcher(sample_sequence_data)
@@ -16021,70 +16076,6 @@ class TestActiveSlotStrikeParity:
             s._fetch_active_usage("2", "b@example.com", fresh)
         resync.assert_not_called()
 
-    @pytest.mark.parametrize("jitter_ms", [427, -427])
-    def test_a_same_lineage_stamp_jitter_does_not_release_the_strike(
-        self, temp_home: Path, mock_claude_config: Path,
-        sample_sequence_data: dict, jitter_ms: int
-    ):
-        """The backup is the struck generation; the live bytes are the SAME
-        lineage re-minted `jitter_ms` later (sign arbitrary, sub-second in
-        practice). That is a rotation, not a newer login, on either sign — the
-        strike must hold both ways."""
-        from claude_swap.usage_store import FetchRecord as FR
-        sample_sequence_data["accounts"]["2"]["email"] = "b@example.com"
-        s = ClaudeAccountSwitcher()
-        s._setup_directories()
-        s._write_json(s.sequence_file, sample_sequence_data)
-        base = 9_999_999_999_000
-        dead_backup = json.dumps({"claudeAiOauth": {
-            "accessToken": "sk-dead", "refreshToken": "rt-dead",
-            "expiresAt": 1000, "refreshTokenExpiresAt": base}})
-        live = json.dumps({"claudeAiOauth": {
-            "accessToken": "sk-live", "refreshToken": "rt-live",
-            "expiresAt": 2000, "refreshTokenExpiresAt": base + jitter_ms}})
-        s._write_account_credentials("2", "b@example.com", dead_backup)
-        identities = {"2": ("b@example.com", "")}
-        s._usage_store.record(
-            {"2": FR(error="invalid_grant",
-                     struck_fp=oauth.credential_fingerprint(dead_backup))},
-            identities,
-        )
-        entry = s._usage_store.entries(identities, [])["2"]
-        assert s._entry_token_dead(entry, "2", "b@example.com", live, True), (
-            f"a {jitter_ms}ms stamp jitter released a strike still bound to "
-            "the stored generation"
-        )
-
-    def test_CONTROL_a_stamp_8s_later_is_a_real_newer_login_and_heals(
-        self, temp_home: Path, mock_claude_config: Path,
-        sample_sequence_data: dict
-    ):
-        """8s is well past the lineage jitter — a real newer login must still
-        release a strike bound to the superseded backup."""
-        from claude_swap.usage_store import FetchRecord as FR
-        sample_sequence_data["accounts"]["2"]["email"] = "b@example.com"
-        s = ClaudeAccountSwitcher()
-        s._setup_directories()
-        s._write_json(s.sequence_file, sample_sequence_data)
-        base = 9_999_999_999_000
-        dead_backup = json.dumps({"claudeAiOauth": {
-            "accessToken": "sk-dead", "refreshToken": "rt-dead",
-            "expiresAt": 1000, "refreshTokenExpiresAt": base}})
-        live = json.dumps({"claudeAiOauth": {
-            "accessToken": "sk-live", "refreshToken": "rt-live",
-            "expiresAt": 2000, "refreshTokenExpiresAt": base + 8_000}})
-        s._write_account_credentials("2", "b@example.com", dead_backup)
-        identities = {"2": ("b@example.com", "")}
-        s._usage_store.record(
-            {"2": FR(error="invalid_grant",
-                     struck_fp=oauth.credential_fingerprint(dead_backup))},
-            identities,
-        )
-        entry = s._usage_store.entries(identities, [])["2"]
-        assert not s._entry_token_dead(entry, "2", "b@example.com", live, True), (
-            "a real newer login (8s later) must still release the strike"
-        )
-
     def test_idle_slot_heals_while_the_active_read_is_degraded(
         self, temp_home: Path, mock_claude_config: Path,
         sample_sequence_data: dict
@@ -16145,29 +16136,54 @@ class TestActiveSlotStrikeParity:
         ]
         if differs_from_backup:
             assert len(lines) == 1, f"expected one line, got {lines}"
-            assert "slot=none" in lines[0]
         else:
             assert lines == [], f"expected no line in the steady state, got {lines}"
+
+    @pytest.mark.parametrize("degraded", [True, False])
+    def test_an_expired_login_held_off_the_fetch_is_logged_only_when_degraded(
+        self, temp_home: Path, mock_claude_config: Path,
+        sample_sequence_data: dict, caplog, degraded: bool,
+    ):
+        """A pass that does not fetch the active slot reports its expired
+        login. It was ignored only if the read was degraded, and then one line
+        says so, however many passes see it."""
+        import logging
+        sample_sequence_data["accounts"]["2"]["email"] = "b@example.com"
+        s = ClaudeAccountSwitcher()
+        s._setup_directories()
+        s._write_json(s.sequence_file, sample_sequence_data)
+        live, backup = (json.dumps({"claudeAiOauth": {
+            "accessToken": f"sk-{n}", "refreshToken": f"rt-{n}",
+            "expiresAt": 1000}}) for n in ("live", "backup"))
+        s._write_account_credentials("2", "b@example.com", backup)
+        s._record_active_verdict(ActiveCredentials(live, False, degraded))
+        info = [(2, "b@example.com", "", "", True, live, "")]
+
+        with patch.object(s, "current_account_number", return_value="2"), \
+             caplog.at_level(logging.INFO, logger="claude-swap"):
+            s._collect_usage_entries(info, fetch=set())
+            s._collect_usage_entries(info, fetch=set())
+
+        lines = [
+            r.getMessage() for r in caplog.records
+            if "ignored: degraded read" in r.getMessage()
+        ]
+        assert len(lines) == (1 if degraded else 0), lines
+        assert not any("sk-live" in line or "rt-live" in line for line in lines)
 
     def test_collector_own_active_read_does_not_condemn_a_healed_slot_on_degraded_read(
         self, temp_home: Path, mock_claude_config: Path,
         sample_sequence_data: dict, monkeypatch
     ):
-        """The test above hand-builds the info tuple and feeds
-        it the ALREADY-HEALED bytes (`new_gen`) as `creds` -- it never
-        exercises `_build_accounts_info`'s own active read, the third
-        collapse site the test above does not touch. `_build_accounts_info`
-        does `creds = active.value or ""` and records `_active_read_degraded`
-        one line later, but the collector's quarantine scan never consulted
-        it -- a degraded read serving the STALE (still-struck) generation
-        fingerprint-matched and condemned an already-healed slot.
+        """`_build_accounts_info` reads the live store and records whether
+        that read was degraded, and the collector's quarantine scan has to
+        heed it: a degraded read serving the STALE (still-struck) generation
+        must not condemn a slot whose backup already holds the NEW one.
 
         This test drives the REAL `_build_accounts_info` +
         `_collect_usage_entries` (not a hand-built info row), with the
-        degraded read serving the OLD, struck generation while the backup
-        already holds the healed NEW one -- exactly what "degraded" means:
-        the Keychain read failed and a lagging plaintext fallback covered
-        it.
+        degraded read serving the OLD generation: the Keychain read failed
+        and a lagging plaintext fallback covered it.
         """
         from claude_swap.json_output import USAGE_RELOGIN_REQUIRED
         from claude_swap.usage_store import FetchRecord as FR
@@ -16385,9 +16401,12 @@ class TestActiveReloginRecovery:
 
     @staticmethod
     def _cred(name: str, expires_in_s: int = 3600, refresh: bool = True) -> str:
+        # A sign-in dates its refresh token; the later one ends later.
+        days = 31 if name == "new" else 30
         data = {
             "accessToken": f"at-{name}",
             "expiresAt": int((time.time() + expires_in_s) * 1000),
+            "refreshTokenExpiresAt": int((time.time() + days * 86400) * 1000),
         }
         if refresh:
             data["refreshToken"] = f"rt-{name}"
@@ -18034,77 +18053,3 @@ class TestSessionProfileQuarantineRecovery:
         assert s._usage_store.entries(self._ident())["2"].token_dead()
         net.usage.assert_not_called()
         net.refresh.assert_not_called()
-
-
-class TestLoginLineHelper:
-    """`_log_detected_login`: every detected login gets exactly one INFO
-    ``login:`` line per (fingerprint, outcome), whatever the outcome, so a
-    masked login is never silent again -- deduplicated across repeats (the
-    TUI's 3s tick must not spam an unchanged verdict) and never carrying a
-    token."""
-
-    _CREDS = json.dumps({"claudeAiOauth": {
-        "accessToken": "sk-ant-oat01-SECRET-ACCESS-VALUE",
-        "refreshToken": "sk-ant-ort01-SECRET-REFRESH-VALUE",
-        "expiresAt": 1}})
-
-    def test_one_line_per_fp_outcome_across_two_passes(
-        self, temp_home: Path, caplog,
-    ):
-        # The dedup key is (fingerprint, outcome) -- any outcome string
-        # exercises the same mechanism, so one representative literal
-        # covers it; the other outcome-producing paths get their OWN
-        # coverage from `test_the_adopted_outcome_line_is_driven_by_the_
-        # real_adopt_path` below.
-        outcome = "adopted into slot 1"
-        import logging
-
-        s = ClaudeAccountSwitcher()
-        with caplog.at_level(logging.INFO, logger="claude-swap"):
-            s._store._log_detected_login(self._CREDS, slot="1", outcome=outcome)
-            s._store._log_detected_login(self._CREDS, slot="1", outcome=outcome)
-        lines = [
-            r.getMessage() for r in caplog.records
-            if r.getMessage().startswith("login:")
-        ]
-        assert len(lines) == 1, f"expected one deduped line, got {lines}"
-        assert outcome in lines[0]
-        assert "SECRET-ACCESS-VALUE" not in lines[0]
-        assert "SECRET-REFRESH-VALUE" not in lines[0]
-
-    def test_fp_field_is_the_digest_not_the_prefixed_string(
-        self, temp_home: Path, caplog,
-    ):
-        """``credential_fingerprint`` returns ``"sha256:<hex>"``
-        or ``"sha256-full:<hex>"``. Slicing THAT string to 8 characters
-        (the field's old implementation) took mostly the prefix's own
-        letters, not the digest. The displayed ``fp=`` field must be 8 hex
-        characters of the digest itself -- and the dedup set (folded in
-        here) must remember the FULL fingerprint, not that displayed
-        slice, or two unrelated credentials sharing a slice could wrongly
-        suppress each other's line."""
-        import logging
-        import re
-
-        s = ClaudeAccountSwitcher()
-        full_fp = oauth.credential_fingerprint(self._CREDS)
-        with caplog.at_level(logging.INFO, logger="claude-swap"):
-            s._store._log_detected_login(
-                self._CREDS, slot="1", outcome="adopted into slot 1",
-            )
-        lines = [
-            r.getMessage() for r in caplog.records
-            if r.getMessage().startswith("login:")
-        ]
-        assert len(lines) == 1
-        match = re.search(r"fp=(\S+)", lines[0])
-        assert match is not None, lines[0]
-        fp_field = match.group(1)
-        assert fp_field == full_fp.split(":", 1)[-1][:8], (
-            f"fp field {fp_field!r} is not the digest's own first 8 hex "
-            f"characters of {full_fp!r}"
-        )
-        assert not fp_field.startswith("sha256"), (
-            "the fp field still carries the fingerprint's prefix"
-        )
-        assert (full_fp, "adopted into slot 1") in s._store._login_line_seen

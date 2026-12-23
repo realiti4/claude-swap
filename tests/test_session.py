@@ -529,6 +529,64 @@ class TestBootstrap:
         assert (session_dir / ".credentials.json").read_text() == CREDS
         assert "Could not refresh" in capsys.readouterr().out
 
+    def test_an_unreadable_profile_identity_refuses_and_keeps_its_login(
+        self, manager, seeded_switcher, monkeypatch
+    ):
+        """The profile's .claude.json cannot be read and its credential is
+        newer than the backup, so it may be the only copy of that login.
+        Seeding the profile from the backup would overwrite it."""
+        session_dir = session_dir_for(
+            seeded_switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
+        )
+        session_dir.mkdir(parents=True)
+        newer = json.dumps({"claudeAiOauth": {
+            "accessToken": "newer-access", "refreshToken": "newer-refresh",
+            "expiresAt": 9999999999999 + 1,
+        }}).encode()
+        (session_dir / ".credentials.json").write_bytes(newer)
+        (session_dir / ".claude.json").write_text("not json")
+        monkeypatch.setattr(
+            session_mod.subprocess, "run",
+            lambda cmd, env=None, **kwargs: SimpleNamespace(
+                returncode=0, stdout=json.dumps({"loggedIn": False}), stderr=""
+            ),
+        )
+
+        with pytest.raises(SessionError, match=r"\.claude\.json"):
+            manager.setup_session("2", share=False)
+
+        assert (session_dir / ".credentials.json").read_bytes() == newer
+
+    @pytest.mark.parametrize("kind, refusal", [
+        ("live-store-current", "second Claude Code"),
+        ("lineage-condemned", "another account"),
+        ("stash-write-failed", "spent"),
+        ("stash-unreadable", None),
+        ("live-store-unreadable", None),
+    ])
+    def test_a_deferred_refresh_refuses_or_carries_on_by_its_kind(
+        self, manager, seeded_switcher, auth_status_tracks_seed, monkeypatch,
+        capsys, kind, refusal,
+    ):
+        """A deferral that says the stored login may be spent, older than the
+        live one or another account's stops the launch before the profile is
+        seeded. The rest carry on with the stored login."""
+        monkeypatch.setattr(
+            ClaudeAccountSwitcher, "consume_backup_grant",
+            lambda self, num, email, snap: oauth.RefreshOutcome(None, kind),
+        )
+        session_dir = session_dir_for(
+            seeded_switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
+        )
+        if refusal:
+            with pytest.raises(SessionError, match=refusal):
+                manager.setup_session("2", share=False)
+            assert not (session_dir / ".credentials.json").exists()
+        else:
+            manager.setup_session("2", share=False)
+            assert (session_dir / ".credentials.json").read_text() == CREDS
+            assert "Could not refresh" in capsys.readouterr().out
+
     def test_a_session_is_not_seeded_from_the_live_login(
         self, manager, seeded_switcher, auth_status_tracks_seed, monkeypatch
     ):
