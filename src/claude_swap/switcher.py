@@ -700,7 +700,14 @@ _ADOPT_LOCK_WAIT_S = 0.5
 class ClaudeAccountSwitcher:
     """Multi-account switcher for Claude Code."""
 
-    def __init__(self, debug: bool = False, interactive: bool = False):
+    def __init__(
+        self,
+        debug: bool = False,
+        interactive: bool = False,
+        # Skips the data migrations; the legacy backup directory still moves,
+        # since without the move there is no store to read.
+        read_only: bool = False,
+    ):
         self.home = Path.home()
         self.platform = Platform.detect()
         self.backup_dir = get_backup_root()
@@ -823,7 +830,8 @@ class ClaudeAccountSwitcher:
         # aborts construction. No-op on fresh installs / once recorded.
         from claude_swap.migrations import run_migrations
 
-        run_migrations(self)
+        if not read_only:
+            run_migrations(self)
         # Set by `AutoSwitchEngine` (never
         # by anything in this class) for as long as it is dry-run or
         # demoted, so `_settle_login_restore` answers WAITING instead of
@@ -6064,8 +6072,9 @@ class ClaudeAccountSwitcher:
             f"Use account number instead (e.g., cswap --switch-to 1)."
         )
 
-    def _get_sequence_data_migrated(self) -> dict | None:
-        """Get sequence data, ensuring org-field migration has run."""
+    def _get_sequence_data_migrated(self, *, save: bool = True) -> dict | None:
+        """Get sequence data, ensuring org-field migration has run. With
+        ``save=False`` the missing fields are filled in the answer only."""
         data = self._get_sequence_data()
         if not data:
             return data
@@ -6074,20 +6083,20 @@ class ClaudeAccountSwitcher:
             for acc in data.get("accounts", {}).values()
         )
         if needs_migration:
-            self._migrate_org_fields()
-            data = self._get_sequence_data()  # Re-read after migration
+            data = self._migrate_org_fields(save=save)
         return data
 
-    def _migrate_org_fields(self) -> None:
+    def _migrate_org_fields(self, *, save: bool = True) -> dict | None:
         """Backfill organizationUuid/Name for accounts added before org support.
 
         For the currently active account, reads org info from the live config
         (which is authoritative). For inactive accounts, falls back to backup
-        configs. Writes updated fields back to sequence.json.
+        configs. Writes updated fields back to sequence.json unless ``save``
+        is False, and returns the filled data.
         """
         data = self._get_sequence_data()
         if not data:
-            return
+            return data
 
         # Read live config for the currently active account
         live_email = ""
@@ -6135,9 +6144,10 @@ class ClaudeAccountSwitcher:
                 account["organizationName"] = ""
             updated = True
 
-        if updated:
+        if updated and save:
             data["lastUpdated"] = get_timestamp()
             self._write_json(self.sequence_file, data)
+        return data
 
     def add_account(
         self,
@@ -7526,7 +7536,7 @@ class ClaudeAccountSwitcher:
         (:meth:`_active_slot`), and its credentials are that read of the live
         store; every other slot reads its backup copy.
         """
-        data = self._get_sequence_data_migrated() or {}
+        data = self._get_sequence_data_migrated(save=not read_only) or {}
         current_identity = self._get_current_account()
 
         active_num = None
@@ -11410,8 +11420,8 @@ class ClaudeAccountSwitcher:
 
         ``fetch`` restricts which accounts *may* be fetched this pass (the TUI
         watch view's adaptive set); ``None`` — the CLI default — leaves every
-        stale account eligible. ``read_only`` reads the store as-is: no fetch,
-        no login adopt, no stash sweep.
+        stale account eligible. ``read_only`` refreshes nothing, saves nothing
+        and asks nothing.
 
         ``usable_first`` orders the accounts by when they can serve requests
         (``_usable_first``) and heads each account at a limit with when it is
@@ -11429,7 +11439,8 @@ class ClaudeAccountSwitcher:
                     "accounts": [],
                 }
             print(dimmed("No accounts are managed yet."))
-            self._first_run_setup()
+            if not read_only:
+                self._first_run_setup()
             return None
 
         accounts_info = self._build_accounts_info(read_only=read_only)
@@ -11627,7 +11638,7 @@ class ClaudeAccountSwitcher:
             return {"schemaVersion": SCHEMA_VERSION, "active": None}
         current_email = identity[0]
 
-        data = self._get_sequence_data_migrated()
+        data = self._get_sequence_data_migrated(save=not read_only)
         if not data:
             return {
                 "schemaVersion": SCHEMA_VERSION,
@@ -11701,7 +11712,7 @@ class ClaudeAccountSwitcher:
             return None
         current_email, current_org_uuid = identity
 
-        data = self._get_sequence_data_migrated()
+        data = self._get_sequence_data_migrated(save=not read_only)
         if not data:
             print(f"{bolded('Status:')} {current_email} {dimmed('(not managed)')}")
             return None
