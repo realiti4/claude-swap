@@ -500,6 +500,64 @@ class TestMarkLift:
         self._fetch(store, FetchRecord(usage=after))
         assert not store.entries(IDENT)["1"].walled
 
+    @pytest.mark.parametrize("claim,reading", [
+        ("overage", USAGE),
+        ("seven_day", {"five_hour": {"pct": 10.0}}),
+    ])
+    def test_a_claim_the_reading_does_not_list_keeps_the_mark_to_its_end(
+        self, store, clock, claim, reading
+    ):
+        end = clock.now + 1000
+        self._fetch(store, FetchRecord(usage=USAGE))
+        store.mark_at_limit(
+            "1", IDENT, ("all",), account_uuid="u", wall_until=end, claim=claim
+        )
+        clock.advance(CLAIM_TTL_S + 1)
+        self._fetch(store, FetchRecord(usage=reading))
+
+        assert store.entries(IDENT)["1"].walled
+        clock.now = end + 1
+        assert not store.entries(IDENT)["1"].walled
+
+    @pytest.mark.parametrize("claim,window", [
+        ("five_hour", "5h"), ("seven_day", "7d"),
+    ])
+    def test_a_claim_names_the_window_a_later_reading_can_lift(
+        self, store, clock, claim, window
+    ):
+        self._fetch(store, FetchRecord(usage=USAGE))
+        store.mark_at_limit("1", IDENT, ("all",), account_uuid="u", claim=claim)
+        row = store._read_rows()["1"]
+        assert (row["walledWindow"], row["walledClaim"]) == (window, claim)
+        clock.advance(CLAIM_TTL_S + 1)
+        self._fetch(store, FetchRecord(
+            usage={"five_hour": {"pct": 10.0}, "seven_day": {"pct": 10.0}}))
+
+        assert not store.entries(IDENT)["1"].walled
+        assert "walledClaim" not in store._read_rows()["1"]
+
+    @pytest.mark.parametrize("after,walled", [
+        (dict(USAGE, scoped=[{"name": "Fable", "pct": 10.0}]), False),
+        (USAGE, True),
+    ])
+    def test_a_scoped_claim_names_its_window(self, store, clock, after, walled):
+        self._fetch(store, FetchRecord(usage=USAGE))
+        store.mark_at_limit(
+            "1", IDENT, ("all",), account_uuid="u",
+            claim="seven_day_overage_included",
+        )
+        assert store._read_rows()["1"]["walledWindow"] == "Fable"
+        clock.advance(CLAIM_TTL_S + 1)
+        self._fetch(store, FetchRecord(usage=after))
+
+        assert store.entries(IDENT)["1"].walled is walled
+
+    def test_a_mark_without_a_claim_drops_the_old_one(self, store, clock):
+        store.mark_at_limit("1", IDENT, claim="overage")
+        store.mark_at_limit("1", IDENT)
+
+        assert "walledClaim" not in store._read_rows()["1"]
+
     def test_a_header_reading_lifts_nothing(self, store, clock):
         self._mark(store, clock)
         assert store.record_header_reading("1", IDENT, {
