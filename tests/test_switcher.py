@@ -6148,6 +6148,44 @@ class TestDeadTokenQuarantine:
 
         assert not switcher._usage_store.entries({"1": identity})["1"].token_dead()
 
+    def test_post_fetch_invalid_grant_on_active_slot_does_not_condemn_when_unreadable(
+        self, temp_home, monkeypatch
+    ):
+        """At the SECOND `_entry_token_dead` call site: a fetch
+        that just returned invalid_grant, on an ACTIVE slot, with the
+        Keychain locked, and the strike bound to a DIFFERENT generation than
+        the live credential (i.e. this exact fetch's failure doesn't confirm
+        the live bytes are the condemned ones -- the active-slot backup
+        might already hold a fresher, healthy generation we simply can't
+        see). Must not get USAGE_RELOGIN_REQUIRED -- same ambiguity as the
+        pre-fetch scan, just reached from the post-fetch branch."""
+        from claude_swap.json_output import USAGE_RELOGIN_REQUIRED
+        from claude_swap.usage_store import FetchRecord
+        switcher = ClaudeAccountSwitcher()
+        switcher.platform = Platform.MACOS
+        switcher._setup_directories()
+        live = self._dead_creds()  # the live credential the fetch POSTed
+        other_gen = json.dumps({"claudeAiOauth": {
+            "accessToken": "at-other", "refreshToken": "rt-other",
+            "expiresAt": 1}})
+        info = [(2, "test@example.com", "Org", "", True, live, "")]
+
+        monkeypatch.setattr(macos_keychain, "get_password", _raise_locked)
+        with patch.object(
+            switcher, "_run_usage_fetches",
+            return_value={"2": FetchRecord(
+                error="invalid_grant",
+                struck_fp=oauth.credential_fingerprint(other_gen),
+            )},
+        ):
+            entries = switcher._collect_usage_entries(info)
+
+        assert entries["2"].sentinel != USAGE_RELOGIN_REQUIRED, (
+            "Regression at the post-fetch call site: an ambiguous "
+            "unreadable read on an active slot was condemned, "
+            f"sentinel={entries['2'].sentinel!r}"
+        )
+
 
 class TestAddAccountOrgFields:
     def test_allows_same_email_different_org(self, temp_home):
@@ -15070,6 +15108,97 @@ class TestActiveSlotStrikeParity:
         ):
             s._fetch_active_usage("2", "b@example.com", fresh)
         resync.assert_not_called()
+
+    @pytest.mark.parametrize("jitter_ms", [427, -427])
+    def test_a_same_lineage_stamp_jitter_does_not_release_the_strike(
+        self, temp_home: Path, mock_claude_config: Path,
+        sample_sequence_data: dict, jitter_ms: int
+    ):
+        """The backup is the struck generation; the live bytes are the SAME
+        lineage re-minted `jitter_ms` later (sign arbitrary, sub-second in
+        practice). That is a rotation, not a newer login, on either sign — the
+        strike must hold both ways."""
+        from claude_swap.usage_store import FetchRecord as FR
+        sample_sequence_data["accounts"]["2"]["email"] = "b@example.com"
+        s = ClaudeAccountSwitcher()
+        s._setup_directories()
+        s._write_json(s.sequence_file, sample_sequence_data)
+        base = 9_999_999_999_000
+        dead_backup = json.dumps({"claudeAiOauth": {
+            "accessToken": "sk-dead", "refreshToken": "rt-dead",
+            "expiresAt": 1000, "refreshTokenExpiresAt": base}})
+        live = json.dumps({"claudeAiOauth": {
+            "accessToken": "sk-live", "refreshToken": "rt-live",
+            "expiresAt": 2000, "refreshTokenExpiresAt": base + jitter_ms}})
+        s._write_account_credentials("2", "b@example.com", dead_backup)
+        identities = {"2": ("b@example.com", "")}
+        s._usage_store.record(
+            {"2": FR(error="invalid_grant",
+                     struck_fp=oauth.credential_fingerprint(dead_backup))},
+            identities,
+        )
+        entry = s._usage_store.entries(identities, [])["2"]
+        assert s._entry_token_dead(entry, "2", "b@example.com", live, True), (
+            f"a {jitter_ms}ms stamp jitter released a strike still bound to "
+            "the stored generation"
+        )
+
+    def test_CONTROL_a_stamp_8s_later_is_a_real_newer_login_and_heals(
+        self, temp_home: Path, mock_claude_config: Path,
+        sample_sequence_data: dict
+    ):
+        """8s is well past the lineage jitter — a real newer login must still
+        release a strike bound to the superseded backup."""
+        from claude_swap.usage_store import FetchRecord as FR
+        sample_sequence_data["accounts"]["2"]["email"] = "b@example.com"
+        s = ClaudeAccountSwitcher()
+        s._setup_directories()
+        s._write_json(s.sequence_file, sample_sequence_data)
+        base = 9_999_999_999_000
+        dead_backup = json.dumps({"claudeAiOauth": {
+            "accessToken": "sk-dead", "refreshToken": "rt-dead",
+            "expiresAt": 1000, "refreshTokenExpiresAt": base}})
+        live = json.dumps({"claudeAiOauth": {
+            "accessToken": "sk-live", "refreshToken": "rt-live",
+            "expiresAt": 2000, "refreshTokenExpiresAt": base + 8_000}})
+        s._write_account_credentials("2", "b@example.com", dead_backup)
+        identities = {"2": ("b@example.com", "")}
+        s._usage_store.record(
+            {"2": FR(error="invalid_grant",
+                     struck_fp=oauth.credential_fingerprint(dead_backup))},
+            identities,
+        )
+        entry = s._usage_store.entries(identities, [])["2"]
+        assert not s._entry_token_dead(entry, "2", "b@example.com", live, True), (
+            "a real newer login (8s later) must still release the strike"
+        )
+
+    def test_idle_slot_heals_while_the_active_read_is_degraded(
+        self, temp_home: Path, mock_claude_config: Path,
+        sample_sequence_data: dict
+    ):
+        """The collector passes the process-wide degraded flag for EVERY slot,
+        but it withholds only the ACTIVE slot's live bytes: an idle slot whose
+        backup was replaced still heals."""
+        from claude_swap.usage_store import FetchRecord as FR
+        sample_sequence_data["accounts"]["2"]["email"] = "b@example.com"
+        s = ClaudeAccountSwitcher()
+        s._setup_directories()
+        s._write_json(s.sequence_file, sample_sequence_data)
+        replaced = json.dumps({
+            "claudeAiOauth": {"accessToken": "sk-re",
+                              "refreshToken": "rt-re", "expiresAt": 2000}})
+        s._write_account_credentials("2", "b@example.com", replaced)
+        identities = {"2": ("b@example.com", "")}
+        s._usage_store.record(
+            {"2": FR(error="invalid_grant", struck_fp="sha256:deadbeef")},
+            identities,
+        )
+        entry = s._usage_store.entries(identities, [])["2"]
+        assert s._entry_token_dead(
+            entry, "2", "b@example.com", replaced, False, True
+        ) is False
+
     @pytest.mark.parametrize("differs_from_backup", [True, False])
     def test_degraded_read_logs_ignored_only_when_it_differs_from_the_backup(
         self, temp_home: Path, mock_claude_config: Path,
@@ -15107,6 +15236,229 @@ class TestActiveSlotStrikeParity:
             assert "slot=none" in lines[0]
         else:
             assert lines == [], f"expected no line in the steady state, got {lines}"
+
+    def test_collector_own_active_read_does_not_condemn_a_healed_slot_on_degraded_read(
+        self, temp_home: Path, mock_claude_config: Path,
+        sample_sequence_data: dict, monkeypatch
+    ):
+        """The test above hand-builds the info tuple and feeds
+        it the ALREADY-HEALED bytes (`new_gen`) as `creds` -- it never
+        exercises `_build_accounts_info`'s own active read, the third
+        collapse site the test above does not touch. `_build_accounts_info`
+        does `creds = active.value or ""` and records `_active_read_degraded`
+        one line later, but the collector's quarantine scan never consulted
+        it -- a degraded read serving the STALE (still-struck) generation
+        fingerprint-matched and condemned an already-healed slot.
+
+        This test drives the REAL `_build_accounts_info` +
+        `_collect_usage_entries` (not a hand-built info row), with the
+        degraded read serving the OLD, struck generation while the backup
+        already holds the healed NEW one -- exactly what "degraded" means:
+        the Keychain read failed and a lagging plaintext fallback covered
+        it.
+        """
+        from claude_swap.json_output import USAGE_RELOGIN_REQUIRED
+        from claude_swap.usage_store import FetchRecord as FR
+        sample_sequence_data["accounts"]["2"]["email"] = "b@example.com"
+        s = ClaudeAccountSwitcher()
+        s.platform = Platform.MACOS
+        s._setup_directories()
+        s._write_json(s.sequence_file, sample_sequence_data)
+        old_gen = json.dumps({
+            "claudeAiOauth": {"accessToken": "sk-old",
+                              "refreshToken": "rt-old", "expiresAt": 1000}})
+        new_gen = json.dumps({
+            "claudeAiOauth": {"accessToken": "sk-new", "refreshToken": "rt-new",
+                              "expiresAt": 99999999999000}})
+        identities = {"2": ("b@example.com", "")}
+        s._usage_store.record(
+            {"2": FR(error="invalid_grant",
+                     struck_fp=oauth.credential_fingerprint(old_gen))},
+            identities,
+        )
+        # HEALED: backup now holds the new generation; the struck fp
+        # matches nothing there.
+        s._write_account_credentials("2", "b@example.com", new_gen)
+        # The active read itself is DEGRADED and serves the STALE (struck)
+        # generation -- a lagging plaintext fallback covering a failed
+        # Keychain read, which is what "degraded" means.
+        monkeypatch.setattr(
+            s, "_read_active_credentials",
+            lambda: ActiveCredentials(old_gen, False, True),
+        )
+        # _build_accounts_info derives active_num from the live IDENTITY
+        # (_get_current_account), not current_account_number. `*a, **k`:
+        # this double stands in for the real method, which itself takes an
+        # optional `strict` kwarg -- a bare no-arg lambda works today only
+        # because nothing on this path passes it yet.
+        monkeypatch.setattr(s, "_get_current_account",
+                             lambda *a, **k: ("b@example.com", ""))
+        with patch.object(s, "current_account_number", return_value="2"):
+            info = s._build_accounts_info()
+            entries = s._collect_usage_entries(info, fetch=set())
+        assert entries["2"].sentinel != USAGE_RELOGIN_REQUIRED, (
+            "Regression: the collector's OWN active read "
+            "condemned an already-healed slot on a degraded read, "
+            f"sentinel={entries['2'].sentinel!r}"
+        )
+
+    def test_collector_does_not_silently_heal_an_unresolved_strike_on_locked_keychain(
+        self, temp_home: Path, mock_claude_config: Path,
+        sample_sequence_data: dict, monkeypatch
+    ):
+        """Mutation guard for the `dead is None` branch: an ambiguous read
+        (unreadable backup, struck active slot, NOT actually healed -- the
+        live credential still matches the struck generation as far as
+        `stored` can tell, i.e. the fail-closed scenario) must not be silently
+        auto-healed by falling through to the collector's fingerprint-healed
+        `elif` (which calls `clear_dead_token`). If it fell through, the
+        strike row would be wiped even though nothing confirmed the backup
+        actually changed -- reopening that exact bug. Assert on the
+        STORE ROW surviving a second read, not just the sentinel (the
+        fallthrough sets no sentinel either, so a sentinel-only assertion
+        cannot see this)."""
+        from claude_swap.usage_store import FetchRecord as FR
+        sample_sequence_data["accounts"]["2"]["email"] = "b@example.com"
+        s = ClaudeAccountSwitcher()
+        s.platform = Platform.MACOS
+        s._setup_directories()
+        s._write_json(s.sequence_file, sample_sequence_data)
+        dead_backup = json.dumps({
+            "claudeAiOauth": {"accessToken": "sk-dead",
+                              "refreshToken": "rt-dead", "expiresAt": 1000}})
+        live = json.dumps({
+            "claudeAiOauth": {"accessToken": "sk-live",
+                              "refreshToken": "rt-live", "expiresAt": 2000}})
+        s._write_account_credentials("2", "b@example.com", dead_backup)
+        identities = {"2": ("b@example.com", "")}
+        s._usage_store.record(
+            {"2": FR(error="invalid_grant",
+                     struck_fp=oauth.credential_fingerprint(dead_backup))},
+            identities,
+        )
+        monkeypatch.setattr(macos_keychain, "get_password", _raise_locked)
+        info = [(2, "b@example.com", "", "", True, live, "")]
+        with patch.object(s, "current_account_number", return_value="2"):
+            s._collect_usage_entries(info, fetch=set())
+        # Re-read the row directly from the store: the strike must survive.
+        post = s._usage_store.entries(identities, [])["2"]
+        assert post.auth_dead_strikes >= 1, (
+            "Regression: an ambiguous (unreadable, unresolved) "
+            "strike was silently healed by the collector -- "
+            f"auth_dead_strikes={post.auth_dead_strikes}"
+        )
+
+    def test_active_strike_survives_unreadable_backup_already_healed(
+        self, temp_home: Path, mock_claude_config: Path,
+        sample_sequence_data: dict, monkeypatch
+    ):
+        """The fail-closed guard must not condemn a
+        HEALED slot. Same struck generation as before, but the backup (and
+        live credential) have ALREADY been rewritten to a NEW generation by
+        a re-login -- the strike is bound to a generation that no longer
+        exists anywhere. A Keychain read failure on THIS process must not
+        turn that into "re-login needed" (`_entry_token_dead` returning
+        `True`): the slot is healthy and the strike is stale.
+
+        This is the mutation guard: reverting the fix (letting
+        `unreadable` return the raw `entry.token_dead()` -- i.e. `True`
+        whenever raw strikes are at threshold, exactly the unguarded
+        code) must fail this assertion."""
+        from claude_swap.usage_store import FetchRecord as FR
+        sample_sequence_data["accounts"]["2"]["email"] = "b@example.com"
+        s = ClaudeAccountSwitcher()
+        s.platform = Platform.MACOS
+        s._setup_directories()
+        s._write_json(s.sequence_file, sample_sequence_data)
+        old_gen = json.dumps({
+            "claudeAiOauth": {"accessToken": "sk-old",
+                              "refreshToken": "rt-old", "expiresAt": 1000}})
+        new_gen = json.dumps({
+            "claudeAiOauth": {"accessToken": "sk-new",
+                              "refreshToken": "rt-new", "expiresAt": 2000}})
+        # Strike bound to the OLD generation.
+        identities = {"2": ("b@example.com", "")}
+        s._usage_store.record(
+            {"2": FR(error="invalid_grant",
+                     struck_fp=oauth.credential_fingerprint(old_gen))},
+            identities,
+        )
+        # HEAL: a re-login rewrote the backup to the NEW generation --
+        # bypassing `clear_dead_token` (mirrors a re-login through Claude
+        # Code itself, or `_resync_rotated_backup`'s write path, neither of
+        # which clears the strike row).
+        s._write_account_credentials("2", "b@example.com", new_gen)
+        entry = s._usage_store.entries(identities, [])["2"]
+
+        monkeypatch.setattr(macos_keychain, "get_password", _raise_locked)
+        result = s._entry_token_dead(entry, "2", "b@example.com", new_gen, True)
+        assert result is not True, (
+            "Regression: an already-healed slot was condemned by an "
+            f"unreadable Keychain read, got {result}"
+        )
+
+    def test_an_empty_live_credential_does_not_confirm_a_strike(
+        self, temp_home: Path, mock_claude_config: Path,
+        sample_sequence_data: dict, monkeypatch, block_real_keychain
+    ):
+        """An active slot whose live credential is cleanly ABSENT confirms
+        nothing: `credential_fingerprint("")` is None, and `token_dead`
+        skips the binding check on a None fingerprint and answers on the
+        raw strike count. The backup is the source that can answer.
+
+        Both directions in one case, because a blanket refusal would pass
+        the first assert and lose the second.
+        """
+        from claude_swap.usage_store import FetchRecord as FR
+        sample_sequence_data["accounts"]["2"]["email"] = "b@example.com"
+        s = ClaudeAccountSwitcher()
+        s.platform = Platform.MACOS
+        s._setup_directories()
+        s._write_json(s.sequence_file, sample_sequence_data)
+        struck_gen = json.dumps({
+            "claudeAiOauth": {"accessToken": "sk-struck",
+                              "refreshToken": "rt-struck", "expiresAt": 1000}})
+        healed_gen = json.dumps({
+            "claudeAiOauth": {"accessToken": "sk-healed",
+                              "refreshToken": "rt-healed", "expiresAt": 2000}})
+        identities = {"2": ("b@example.com", "")}
+        s._usage_store.record(
+            {"2": FR(error="invalid_grant",
+                     struck_fp=oauth.credential_fingerprint(struck_gen))},
+            identities,
+        )
+        cfg = s._get_claude_config_path()
+        cfg.parent.mkdir(parents=True, exist_ok=True)
+        s._write_json(cfg, {"oauthAccount": {
+            "emailAddress": "b@example.com", "accountUuid": "acct-2",
+            "organizationUuid": "", "organizationName": "",
+        }})
+        assert s.current_account_number() == "2"
+
+        # PREMISE: the live read is CLEANLY empty -- no failure on either
+        # axis, so neither flag nor the `.value is None` arm can refuse, and
+        # only the emptiness itself is left to decide.
+        active = s._store._read_active_credentials()
+        assert active == ("", False, False), (
+            f"premise: a clean empty active read, got {active!r}"
+        )
+
+        # The healed backup: no source matches the struck generation.
+        s._write_account_credentials("2", "b@example.com", healed_gen)
+        assert s._slot_token_dead("2", "b@example.com") is False, (
+            "DEFECT: an active slot was condemned on nothing -- the live "
+            "bytes are absent and the backup is a different generation, so "
+            "no stored source matches the strike. `cswap import` then "
+            "replaces the healthy backup without --force"
+        )
+
+        # CONTROL: the backup DOES match the struck generation, so the
+        # strike is confirmed by a source that was actually read. A blanket
+        # refusal on an empty live value would lose this.
+        s._write_account_credentials("2", "b@example.com", struck_gen)
+        assert s._slot_token_dead("2", "b@example.com") is True, (
+            "control: a matching backup must still confirm dead"
+        )
 
 
 class TestActiveReloginRecovery:

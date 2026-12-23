@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 
 import pytest
 
@@ -1376,6 +1377,80 @@ class TestDeadTokenQuarantine:
         assert store.clear_dead_token(["1"], IDENT) == {"1"}
         assert store.record(self.OUTCOME, IDENT, claims) == set()
 
+    def test_lifting_a_quarantine_says_so(self, store, caplog):
+        """A transition log that speaks in ONE direction reports every
+        recovery as a permanent fault: the quarantine is a WARNING and the
+        heal was silent.
+        """
+        store.record({"1": FetchRecord(error="invalid_grant")}, IDENT)
+        assert store.entries(IDENT)["1"].token_dead()
+        # DROP THE SETUP'S OWN RECORDS. `caplog.records` accumulates over the
+        # whole test, not over the `with` block, so without this the strike's
+        # own QUARANTINE line satisfies the assertion below.
+        caplog.clear()
+        with caplog.at_level(logging.INFO, logger="claude-swap"):
+            store.clear_dead_token(["1"], IDENT)
+        said = " ".join(r.getMessage() for r in caplog.records)
+        assert "1" in said and "a@x.com" in said, (
+            f"the heal names neither the slot nor the account: {said!r}"
+        )
+        assert "no longer matches" not in said, (
+            "the heal claims a fingerprint comparison it never made -- this "
+            "method never reads a credential, and only the collector path "
+            f"passes a fingerprint at all: {said!r}"
+        )
+        assert caplog.records[-1].args[:2] == ("1", "a@x.com"), (
+            f"the heal swapped its slot and identity args: "
+            f"{caplog.records[-1].args[:2]!r}"
+        )
+        # DIRECTION. Position, level, args and guard are each pinned; without
+        # this the line could announce the opposite and still pass them all.
+        assert "out of quarantine" in said, (
+            f"the heal announces the wrong direction: {said!r}"
+        )
+
+    def test_clear_dead_token_can_preserve_a_live_claim(self, store, clock):
+        """`revoke_claim=False`: a lock-free heal (no credential change, no
+        network) must not be able to void a lease it did not issue.
+
+        Without the guard, a zero-strike row holding a
+        live fetch claim (a collector's in-flight lease) has `claimId`
+        nulled by `clear_dead_token` unconditionally, reachable from the
+        TUI's lock-free 3s `fetch=set()` poll, every tick, with no strikes
+        involved at all. `record()` fences its own writes on `claimId`, so
+        that silently discarded a concurrent collector's in-flight fetch
+        outcome — the engine's own measurement, thrown away by a stale
+        read one poll cycle later.
+
+        Control in the same test: strikes/backoff/error state are still
+        cleared with the flag off — only the CLAIM is preserved, proving
+        the mutator's real job (lifting the quarantine) survives the guard.
+        """
+        claims = store.reserve(["1"], IDENT, respect_plans=True)
+        assert claims, "premise: the reserve won a live claim"
+        before = store.entries(IDENT)["1"]
+        assert before.auth_dead_strikes == 0, "premise: no strikes"
+        assert before.claimed(clock.now), "premise: the claim is live"
+
+        store.clear_dead_token(["1"], IDENT, revoke_claim=False)
+
+        after = store.entries(IDENT)["1"]
+        assert after.claimed(clock.now), (
+            f"claim_until {before.claim_until!r} -> {after.claim_until!r}: "
+            "revoke_claim=False must leave a live claim untouched"
+        )
+        assert after.claim_until == before.claim_until
+        assert store.record(
+            {"1": FetchRecord(usage=USAGE)}, IDENT, claims
+        ) == {"1"}, "the preserved claim must still fence a real record()"
+
+        # Control: strike/backoff/error state is still cleared with the flag
+        # off — the guard narrows the write, it does not disable it.
+        store.record({"2": FetchRecord(error="invalid_grant")}, IDENT)
+        assert store.entries(IDENT)["2"].token_dead()
+        store.clear_dead_token(["2"], IDENT, revoke_claim=False)
+        assert not store.entries(IDENT)["2"].token_dead()
+
 
 class TestReserve:
     """Atomic fetch reservation: eligibility re-checked under the lock."""
@@ -2027,3 +2102,70 @@ class TestAdopt:
         store.adopt({"2": (USAGE, 0.0)}, IDENT)
         row = json.loads(store.path.read_text(encoding="utf-8"))["accounts"]["2"]
         assert (row["email"], row["organizationUuid"]) == IDENT["2"]
+
+
+class TestStrikeOnlyHeal:
+    """``clear_dead_token(strike_only=True)`` clears the STRIKE only
+    -- ``authDeadStrikes``/``struckFingerprint`` -- and leaves the server's
+    own throttle state (``consecutiveFailures``/``lastError``/
+    ``backoffUntil``) untouched. The five credential-refresh callers keep
+    the full clear (``strike_only`` defaults False)."""
+
+    def test_strike_only_preserves_backoff(self, store):
+        ident = {"1": ("a@b.c", "")}
+        store.record(
+            {"1": FetchRecord(error="invalid_grant", retry_after_s=1800.0,
+                               struck_fp="sha256:old")},
+            ident,
+        )
+        row = store._read_rows()["1"]
+        backoff_before = row["backoffUntil"]
+        assert backoff_before is not None
+        store.clear_dead_token(["1"], ident, revoke_claim=False,
+                                strike_only=True)
+        entry = store.entries(ident)["1"]
+        assert entry.auth_dead_strikes == 0
+        assert entry.struck_fingerprint is None
+        assert entry.backoff_until == backoff_before, (
+            "strike_only must not touch the server's own throttle deadline"
+        )
+        assert entry.last_error == "invalid_grant"
+        assert entry.consecutive_failures == 1
+
+    def test_expected_fingerprint_mismatch_is_a_no_op(self, store, caplog):
+        """The TOCTOU re-check: a row whose struckFingerprint moved since
+        the caller's lock-free read (a fresh strike, or a different
+        collector's own heal, landed in the gap) must be left untouched."""
+        ident = {"1": ("a@b.c", "")}
+        store.record(
+            {"1": FetchRecord(error="invalid_grant", retry_after_s=1800.0,
+                               struck_fp="sha256:old")},
+            ident,
+        )
+        # A concurrent writer moved the fingerprint before this heal's lock.
+        store.record(
+            {"1": FetchRecord(error="invalid_grant", retry_after_s=60.0,
+                               struck_fp="sha256:concurrent")},
+            ident,
+        )
+        row_before = dict(store._read_rows()["1"])
+        caplog.clear()
+        # at_level(INFO) or this asserts NOTHING: bare caplog captures nothing
+        # below WARNING, so the absence below would hold however loud the heal.
+        with caplog.at_level(logging.INFO, logger="claude-swap"):
+            store.clear_dead_token(
+                ["1"], ident, revoke_claim=False, strike_only=True,
+                expected_fingerprints={"1": "sha256:old"},  # the STALE read
+            )
+        row_after = store._read_rows()["1"]
+        assert row_after == row_before, (
+            "a stale-read heal must not overwrite a row that changed under it"
+        )
+        # THE THIRD OUTCOME. Struck-but-REFUSED is neither of the two the heal
+        # line splits on, and a line here claims a transition that did not
+        # happen -- the exact defect class this wording change exists to remove.
+        ours = [r for r in caplog.records if r.name == "claude-swap"]
+        assert ours == [], (
+            "a refused heal announced a heal that did not happen: "
+            f"{[r.getMessage() for r in ours]!r}"
+        )
