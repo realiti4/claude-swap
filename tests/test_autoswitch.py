@@ -15276,6 +15276,57 @@ class TestSettleWiring:
             "login-restored"
         ]
 
+    def test_a_restore_a_refresh_made_is_not_announced_by_a_later_tick(
+        self, temp_home: Path,
+    ):
+        h = EngineHarness(temp_home)
+        self._seed_settle_candidate(h)
+        restored = h.switcher._settle_login_restore()
+        assert restored is LoginRestoreOutcome.RESTORED
+
+        h.engine.tick()
+
+        assert "login-restored" not in [
+            e.reason for e in h.events if e.kind == "no-switch"
+        ]
+
+    def test_a_hand_switch_after_the_restore_is_not_announced_over(
+        self, temp_home: Path, monkeypatch,
+    ):
+        h = EngineHarness(temp_home)
+        login = self._seed_settle_candidate(h)
+        h.seed(3, "c@example.com")
+        # No slot holds the login at tick start, so the collect pass restores.
+        h.switcher._write_account_credentials(
+            "2", "b@example.com",
+            h.switcher._read_account_credentials("3", "c@example.com"),
+        )
+        h.make_live("a@example.com", 1)
+
+        def _restore_then_switch_by_hand(current, *args, **kwargs):
+            h.switcher._write_account_credentials("2", "b@example.com", login)
+            h.switcher._write_credentials(login)
+            (h.temp_home / ".claude.json").write_text(json.dumps({
+                "oauthAccount": {"emailAddress": "b@example.com",
+                                  "accountUuid": "uuid-2"},
+            }))
+            now = time.time()
+            os.utime(get_credentials_path(), (now - 10.0, now - 10.0))
+            restored = h.switcher._settle_login_restore()
+            assert restored is LoginRestoreOutcome.RESTORED
+            h.make_live("c@example.com", 3)
+            h.set_active(3)
+            return {}, {}, {}
+
+        monkeypatch.setattr(
+            h.engine, "_collect_scheduled_usage", _restore_then_switch_by_hand
+        )
+
+        outcome = h.engine.tick()
+
+        assert outcome is TickOutcome.NO_ACTION
+        assert [e.reason for e in h.events if e.kind == "no-switch"] == []
+
     def test_tick_never_performs_while_a_consume_lock_is_held(
         self, temp_home: Path,
     ):

@@ -851,8 +851,8 @@ class ClaudeAccountSwitcher:
         # _SESSION_LOGIN_RECHECK_S. In-memory only.
         self._session_login_checks: dict[tuple[str, str], tuple[float, bool]] = {}
 
-        # The slot the last login restore put back, until a running engine has
-        # reported it.
+        # The slot the last login restore put back, for the engine tick that
+        # ran it to report.
         self._restored_login_to: str | None = None
 
         # Run any pending one-time data migrations (e.g. relocating Windows

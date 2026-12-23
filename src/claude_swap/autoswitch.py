@@ -2100,11 +2100,12 @@ class AutoSwitchEngine:
 
     def _announce_restore(self) -> None:
         """Say once that a sign-in to another account was undone, whether the
-        engine or its collect pass ran the restore."""
+        engine or its collect pass ran the restore, while that account is
+        still the live one."""
         num, self.switcher._restored_login_to = (
             self.switcher._restored_login_to, None,
         )
-        if num is not None:
+        if num is not None and num == self.switcher.current_account_number():
             self._emit(NoSwitchEvent(
                 reason="login-restored",
                 detail=(
@@ -2293,6 +2294,9 @@ class AutoSwitchEngine:
         # Code's own `/login` write is non-atomic); either way this tick
         # decides nothing from a `current` that is about to change or that
         # cannot yet be acted on.
+        # Only what this tick restores is its to report, not what a refresh
+        # or a switch on the same switcher left behind.
+        self.switcher._restored_login_to = None
         self._tick_settled = self._settle_or_arm_wait() in (
             LoginRestoreOutcome.RESTORED, LoginRestoreOutcome.WAITING,
         )
