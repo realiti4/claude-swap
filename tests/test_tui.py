@@ -1914,6 +1914,50 @@ class TestAutoScreen:
                 "LIVE and switching accounts"
             )
 
+    async def test_a_dead_engine_does_not_keep_the_live_badge(
+        self, tmp_path, monkeypatch
+    ):
+        """The REAL engine, ending by a gone consumer, not by `stop()`.
+
+        The badge reads `not engine.dry_run` and redraws on the very event the
+        exit emits, so it only turns DRY-RUN if the engine flips before that
+        event. A fake engine preset to `dry_run=True` would prove nothing.
+        """
+        from textual.widgets import Static
+
+        from claude_swap.autoswitch import AutoSwitchEngine, TickOutcome
+        from claude_swap.tui.app import CswapApp
+        from tests.test_autoswitch import (
+            TestABrokenPipeEndsTheLoopInsteadOfOrphaningIt as BrokenPipeTests,
+        )
+
+        go = threading.Event()
+
+        def tick(engine):
+            go.wait(5)
+            engine._consumer_gone = True
+            engine._wake.set()
+            return TickOutcome.NO_ACTION
+
+        monkeypatch.setattr(AutoSwitchEngine, "tick", tick)
+        app = CswapApp(
+            FakeSwitcher([make_account(1, active=True)], tmp_path), start="auto"
+        )
+        async with app.run_test(size=(100, 40)) as pilot:
+            await pilot.pause(0)
+            BrokenPipeTests._no_waiting(app.screen._engine, monkeypatch)
+            badge = app.screen.query_one("#mode-badge", Static)
+            assert badge.has_class("live"), "premise: --auto starts LIVE"
+
+            go.set()
+            await app.workers.wait_for_complete(
+                [w for w in app.workers if w.group == "engine"]
+            )
+
+            assert badge.has_class("dry"), (
+                "the engine is dead and the badge still reads LIVE"
+            )
+
 
 class TestEventText:
     def test_switch_event_styling_and_content(self):
@@ -1982,7 +2026,7 @@ class TestBareInvocation:
 
         launched = {}
 
-        def fake_run(switcher):
+        def fake_run(switcher, start="dashboard"):
             launched["switcher"] = switcher
             return 0
 
@@ -2187,3 +2231,52 @@ def contended_fake_engine(monkeypatch):
         "claude_swap.tui.autoview.AutoSwitchEngine", _ContendedFakeEngine
     )
     return _ContendedFakeEngine
+
+
+class TestTheAutoFlagIsTheOnlyRouteToLive:
+    """`cswap tui --auto` is the one thing that starts a LIVE engine.
+
+    A bare `cswap tui` lands on the dashboard, and reaching the auto view
+    from the menu watches without switching: opening a view must never
+    begin switching accounts. That the menu route starts dry-run is asserted
+    by `TestAutoScreen::test_opens_in_dry_run_and_store_only`, which drives
+    the real keypress; these two cover the flag's own halves.
+
+    No persisted setting makes a launch LIVE: one would let a single
+    confirmed "Go live" make every later launch switch accounts unasked, on
+    every machine sharing settings.json.
+    """
+
+    @pytest.mark.asyncio
+    async def test_a_bare_launch_lands_on_the_dashboard_with_no_engine(
+        self, tmp_path, fake_engine
+    ):
+        from claude_swap.tui.dashboard import DashboardScreen
+
+        fake = FakeSwitcher([make_account(1, active=True)], tmp_path)
+        app = make_app(fake)  # default start="dashboard", no --auto
+        async with app.run_test(size=(100, 40)) as pilot:
+            await settle(pilot)
+            assert isinstance(app.screen, DashboardScreen)
+            assert fake_engine.instances == [], (
+                "a bare launch constructed the auto-switch engine"
+            )
+
+    @pytest.mark.asyncio
+    async def test_the_auto_flag_opens_the_view_and_starts_live(
+        self, tmp_path, fake_engine
+    ):
+        """Both halves in one: `--auto` must SHOW the auto view (not merely
+        construct it and never push it) and the engine it starts must be LIVE."""
+        from claude_swap.tui.app import CswapApp
+        from claude_swap.tui.autoview import AutoScreen
+
+        fake = FakeSwitcher([make_account(1, active=True)], tmp_path)
+        app = CswapApp(fake, start="auto")
+        async with app.run_test(size=(100, 40)) as pilot:
+            await pilot.pause(0)  # `pause()` waits for cpu idle, about 0.1 s
+            assert isinstance(app.screen, AutoScreen)
+            assert fake_engine.instances, "no engine was constructed"
+            assert fake_engine.instances[-1].dry_run is False, (
+                "--auto did not start a LIVE engine"
+            )

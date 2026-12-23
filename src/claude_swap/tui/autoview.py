@@ -1,9 +1,9 @@
 """Live auto-switch screen: the real engine, visualized.
 
 Runs :class:`AutoSwitchEngine` in a thread worker and renders its typed
-events. Opens in **dry-run** — opening a view must never start switching
-accounts on its own; going live is an explicit, confirmed action. The
-engine's own state file semantics (shared cooldown, quarantine list, state
+events. Opens in **dry-run**, since opening a view must never start switching
+accounts on its own: going live is an explicit, confirmed action, or the
+``cswap tui --auto`` flag. The engine's own state file semantics (shared cooldown, quarantine list, state
 lock) make it safe to run alongside an external ``cswap auto``.
 
 The active account's full card sits on top (same widget as the dashboard's
@@ -75,10 +75,13 @@ class AutoScreen(Screen):
 
     app: "CswapApp"
 
-    def __init__(self) -> None:
+    def __init__(self, *, start_live: bool = False) -> None:
         super().__init__()
         self._engine: AutoSwitchEngine | None = None
         self._settings = None
+        # `cswap tui --auto` only. The engine starts LIVE without the modal
+        # because the flag IS the consent, for that launch alone.
+        self._start_live = start_live
         # Session-only threshold adjustment (t, then arrows). Never written
         # to settings.json — same memory-only precedent as the dry-run
         # toggle. ``_configured_threshold`` is the mount-time file value the
@@ -115,7 +118,13 @@ class AutoScreen(Screen):
         self._update_summary()
         self.watch(self.app, "snapshot", self._on_snapshot)
         self.watch(self.app, "theme", self._on_theme_change)
-        self._start_engine(dry_run=True)
+        # ONLY `cswap tui --auto` starts LIVE. Entering the view from the
+        # menu always starts dry-run, because opening a view must never
+        # begin switching accounts, and a persisted "yes" is not consent
+        # for a launch nobody asked to be live. A setting read
+        # here would let one confirmed "Go live" make every later menu visit
+        # switch accounts unasked, on every machine sharing settings.json.
+        self._start_engine(dry_run=not self._start_live)
 
     def on_unmount(self) -> None:
         if self._engine is not None:

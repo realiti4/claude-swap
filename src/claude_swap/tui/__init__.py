@@ -18,7 +18,8 @@ def run(switcher: "ClaudeAccountSwitcher", start: str = "dashboard") -> int:
     """Run the TUI over an existing switcher. Returns the process exit code.
 
     ``start="watch"`` (the ``cswap watch`` command) opens directly on the
-    live watch page, stacked over the dashboard.
+    live watch page, stacked over the dashboard. ``start="auto"``
+    (``cswap tui --auto``) opens the auto-switch view with the engine live.
     """
     from claude_swap.appearance import detect_terminal_background, drain_stdin
     from claude_swap.tui.app import CswapApp
