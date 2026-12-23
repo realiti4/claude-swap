@@ -2726,6 +2726,19 @@ class TestPurgeDoesNotStrandTheWiring:
             f"the receipt that listed them is about to be rmtree'd: {out!r}"
         )
 
+    def test_purge_does_not_ask_the_user_to_delete_their_own_proxy(
+        self, tmp_path, monkeypatch
+    ):
+        cfg = tmp_path / "cfg.json"
+        monkeypatch.setenv("HOME", str(tmp_path))
+        mine = _wired_over_a_user_proxy(cfg)
+
+        out = self._purge_with(tmp_path, monkeypatch, cfg)
+
+        assert json.loads(cfg.read_text())["env"] == {**mine, "UNRELATED": "keep me"}
+        assert "Cloud pin wiring" in out, out
+        assert "Could not remove the cloud pin wiring" not in out, out
+
     def test_an_unwired_config_says_nothing(self, tmp_path, monkeypatch):
         """...and the silent case must stay silent: nothing wired, nothing to
         report. A warning here cries wolf on every ordinary purge."""
@@ -3061,6 +3074,117 @@ class TestTheRecordSurvivesUntilTheWiringIsConfirmedGone:
         )
         assert not ok
         assert "the pin" in msg and "the wiring" in msg, msg
+
+
+def _wired_over_a_user_proxy(cfg, displaced=None) -> dict:
+    """Wire ``cfg`` over ``displaced``, receipt in the sidecar. Returns it.
+
+    ``displaced`` defaults to a proxy of the user's own under ``HTTPS_PROXY``,
+    the key the wiring takes, so a clear puts a value back under that name.
+    """
+    from claude_swap.pin import _ledger_path
+
+    if displaced is None:
+        displaced = {"HTTPS_PROXY": f"http://127.0.0.1:{_dead_port()}"}
+    port = _dead_port()
+    cfg.write_text(json.dumps({"env": {
+        "HTTPS_PROXY": f"http://127.0.0.1:{port}",
+        "CSWAP_PIN_PORT": str(port),
+        "UNRELATED": "keep me",
+    }}))
+    side = _ledger_path(cfg)
+    side.parent.mkdir(parents=True, exist_ok=True)
+    side.write_text(json.dumps({
+        "_cswapPinWiredKeys": ["HTTPS_PROXY", "CSWAP_PIN_PORT"],
+        "_cswapPinWiredKeysSaved": displaced,
+    }))
+    return displaced
+
+
+class TestAClearThatGaveTheUsersProxyBackIsAClear:
+    """A clear puts the displaced values back under the names it took, so a key
+    holding its displaced value is not a surviving wiring."""
+
+    def _pinned(self, temp_home, displaced=None):
+        s = TestTheRecordSurvivesUntilTheWiringIsConfirmedGone()._pinned_switcher(
+            temp_home)
+        cfg = temp_home / ".claude.json"
+        return s, cfg, _wired_over_a_user_proxy(cfg, displaced)
+
+    @pytest.mark.parametrize("package", ["absent", "raising", "restoring"])
+    def test_clear_succeeds_and_drops_the_record(
+        self, temp_home, monkeypatch, package
+    ):
+        from claude_swap import pin as pin_mod
+
+        s, cfg, mine = self._pinned(temp_home)
+
+        class _Impl:
+            def apply_pin(self, switcher, email, org_uuid, **kw):
+                if package == "raising":
+                    raise RuntimeError("broken")
+                pin_mod.clear_wiring(switcher)
+                pin_mod._clear_pin_record(switcher)
+
+        def _load():
+            if package == "absent":
+                raise ImportError("cswap_pin")
+            return _Impl()
+
+        monkeypatch.setattr(pin_mod, "_impl", _load)
+
+        ok, msg = pin_mod.clear_pin(s)
+
+        assert ok, msg
+        assert pin_mod._pinned_email_now(s) is None, msg
+        assert json.loads(cfg.read_text())["env"] == {**mine, "UNRELATED": "keep me"}
+
+    def test_heal_reports_the_dead_wiring_removed(self, temp_home, monkeypatch):
+        from claude_swap import pin as pin_mod
+
+        s, cfg, mine = self._pinned(temp_home)
+        monkeypatch.setattr(pin_mod, "_live_impl", lambda: None)
+
+        changed, msg = pin_mod.heal(s)
+
+        assert changed, msg
+        assert json.loads(cfg.read_text())["env"] == {**mine, "UNRELATED": "keep me"}
+
+    def test_a_clear_that_cannot_write_the_config_still_fails(
+        self, temp_home, monkeypatch
+    ):
+        from claude_swap import pin as pin_mod
+
+        s, _cfg_path, _mine = self._pinned(temp_home)
+        monkeypatch.setattr(pin_mod, "_impl", lambda: None)
+
+        def _refuse(*_a, **_k):
+            raise OSError("read-only")
+
+        monkeypatch.setattr(s, "_write_json", _refuse)
+
+        ok, msg = pin_mod.clear_pin(s)
+
+        assert not ok, msg
+        assert pin_mod._pinned_email_now(s) is not None, msg
+
+    def test_a_displaced_pin_wiring_is_not_the_users_proxy(
+        self, temp_home, monkeypatch
+    ):
+        """An unmarked pin block that a later wiring displaced comes back on a
+        clear, still naming a proxy nothing serves."""
+        from claude_swap import pin as pin_mod
+
+        older = _dead_port()
+        s, _cfg_path, _mine = self._pinned(temp_home, {
+            "HTTPS_PROXY": f"http://127.0.0.1:{older}",
+            "CSWAP_PIN_PORT": str(older),
+        })
+        monkeypatch.setattr(pin_mod, "_impl", lambda: None)
+
+        ok, msg = pin_mod.clear_pin(s)
+
+        assert not ok, msg
 
 
 class TestAClearThatCouldNotUnspliceSaysSo:
@@ -10654,7 +10778,8 @@ class TestAnUnreadableConfigIsNotACleanOne:
         try:
             if os.access(cfg, os.R_OK):        # root reads anything
                 pytest.skip("cannot make an unreadable file here (root, or Windows)")
-            left = self._pin().env_keys_survive({cfg: ["HTTPS_PROXY", "CSWAP_PIN_PORT"]})
+            left = self._pin().env_keys_survive(
+                {cfg: {"HTTPS_PROXY": None, "CSWAP_PIN_PORT": None}})
         finally:
             cfg.chmod(0o600)
         assert left == {cfg: ["HTTPS_PROXY", "CSWAP_PIN_PORT"]}, (
@@ -10664,7 +10789,7 @@ class TestAnUnreadableConfigIsNotACleanOne:
         """The other way a config becomes un-checkable, and it needs no
         permission bits -- so this arm runs as root too."""
         cfg = self._config(tmp_path, "{not json")
-        assert self._pin().env_keys_survive({cfg: ["HTTPS_PROXY"]}) == {
+        assert self._pin().env_keys_survive({cfg: {"HTTPS_PROXY": None}}) == {
             cfg: ["HTTPS_PROXY"]}
 
     def test_a_config_that_no_longer_carries_the_key_is_clean(self, tmp_path):
@@ -10674,11 +10799,12 @@ class TestAnUnreadableConfigIsNotACleanOne:
         as surviving over a config with no env block at all."""
         for body in ('{"env": {}}', '{"env": "HTTPS_PROXY"}'):
             cfg = self._config(tmp_path, body)
-            assert self._pin().env_keys_survive({cfg: ["HTTPS_PROXY"]}) == {}, body
+            assert self._pin().env_keys_survive({cfg: {"HTTPS_PROXY": None}}) == {}, body
 
     def test_a_readable_config_that_KEPT_the_key_is_named(self, tmp_path):
         cfg = self._config(tmp_path, '{"env": {"HTTPS_PROXY": "http://dead"}}')
-        assert self._pin().env_keys_survive({cfg: ["HTTPS_PROXY", "GONE"]}) == {
+        assert self._pin().env_keys_survive(
+                {cfg: {"HTTPS_PROXY": None, "GONE": None}}) == {
             cfg: ["HTTPS_PROXY"]}
 
 

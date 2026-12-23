@@ -1718,7 +1718,14 @@ def _wiring_present(_switcher) -> bool:
 
 
 def wired_env_keys(_switcher=None) -> dict:
-    """``{config path: the env keys its receipt names}`` — read BEFORE a clear.
+    """``{config path: {env key: value a clear puts back, or None}}``, for the
+    keys each receipt names. Read BEFORE a clear.
+
+    A wiring that displaced a value takes its key and a clear puts the value
+    back there, so the name alone cannot tell the two apart. A displaced block
+    naming ``CSWAP_PIN_PORT`` is itself a pin wiring, not the user's: none of
+    it counts as put back. The values can hold a proxy password, so they never
+    go into a message or a log.
 
     THE MARKER CANNOT ANSWER "DID IT SURVIVE", because the marker is one of
     the things a clear removes. `purge` asked `wired_config_paths` afterwards
@@ -1742,7 +1749,10 @@ def wired_env_keys(_switcher=None) -> dict:
             continue
         mark = _wire_mark_of(raw, path)
         if mark:
-            keys[path] = list(mark)
+            saved = _saved_of(raw, path)
+            if "CSWAP_PIN_PORT" in saved:
+                saved = {}
+            keys[path] = {key: saved.get(key) for key in mark}
     return keys
 
 
@@ -1772,14 +1782,17 @@ def env_keys_survive(before: dict) -> dict:
     and the env block is the thing that actually strands a launch. A config
     that has become unreadable counts as surviving: "I cannot check it" must
     not render as "it is clean" in the one message a purged user still gets.
+
+    A key survives when it is in env with a value other than the one a clear
+    puts back.
     """
     left = {}
-    for path, names in before.items():
+    for path, put_back in before.items():
         env = _env_of_config(path)
         if env is None:
-            left[path] = list(names)      # unreadable is not clean
+            left[path] = list(put_back)   # unreadable is not clean
             continue
-        still = [n for n in names if n in env]
+        still = [n for n, old in put_back.items() if n in env and env[n] != old]
         if still:
             left[path] = still
     return left
