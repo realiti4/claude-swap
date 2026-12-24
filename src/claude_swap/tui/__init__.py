@@ -14,12 +14,17 @@ if TYPE_CHECKING:
     from claude_swap.switcher import ClaudeAccountSwitcher
 
 
-def run(switcher: "ClaudeAccountSwitcher", start: str = "dashboard") -> int:
+def run(
+    switcher: "ClaudeAccountSwitcher", start: str = "dashboard", mouse: bool = True
+) -> int:
     """Run the TUI over an existing switcher. Returns the process exit code.
 
     ``start="watch"`` (the ``cswap watch`` command) opens directly on the
     live watch page, stacked over the dashboard. ``start="auto"``
     (``cswap tui --auto``) opens the auto-switch view with the engine live.
+
+    ``mouse=False`` (``--no-mouse``) never asks the terminal for mouse events,
+    so clicks stay with whatever hosts the pane, such as a multiplexer's tabs.
     """
     from claude_swap.appearance import detect_terminal_background, drain_stdin
     from claude_swap.tui.app import CswapApp
@@ -40,5 +45,5 @@ def run(switcher: "ClaudeAccountSwitcher", start: str = "dashboard") -> int:
         drain_stdin()
     except Exception:
         pass
-    app.run()
+    app.run(mouse=mouse)
     return app.return_code or 0

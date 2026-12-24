@@ -2026,8 +2026,9 @@ class TestBareInvocation:
 
         launched = {}
 
-        def fake_run(switcher, start="dashboard"):
+        def fake_run(switcher, start="dashboard", mouse=True):
             launched["switcher"] = switcher
+            launched["mouse"] = mouse
             return 0
 
         monkeypatch.setattr(sys, "argv", ["cswap"])
@@ -2038,6 +2039,7 @@ class TestBareInvocation:
             cli.main()
         assert excinfo.value.code == 0
         assert "switcher" in launched
+        assert launched["mouse"] is True
 
     def test_bare_non_tty_keeps_usage_error(self, monkeypatch, temp_home):
         import claude_swap.cli as cli
@@ -2055,8 +2057,9 @@ class TestBareInvocation:
 
         launched = {}
 
-        def fake_run(switcher, start="dashboard"):
+        def fake_run(switcher, start="dashboard", mouse=True):
             launched["start"] = start
+            launched["mouse"] = mouse
             return 0
 
         monkeypatch.setattr(sys, "argv", ["cswap", "watch"])
@@ -2065,6 +2068,34 @@ class TestBareInvocation:
             cli.main()
         assert excinfo.value.code == 0
         assert launched["start"] == "watch"
+        assert launched["mouse"] is True
+
+
+class TestNoMouse:
+    @pytest.mark.parametrize("command", ["tui", "watch"])
+    def test_flag_starts_the_dashboard_without_mouse(
+        self, command, monkeypatch, temp_home
+    ):
+        import claude_swap.cli as cli
+        from claude_swap.tui.app import CswapApp
+
+        ran = []
+        monkeypatch.setattr(CswapApp, "run", lambda self, **kwargs: ran.append(kwargs))
+        for argv in (["cswap", command], ["cswap", command, "--no-mouse"]):
+            monkeypatch.setattr(sys, "argv", argv)
+            with pytest.raises(SystemExit) as excinfo:
+                cli.main()
+            assert excinfo.value.code == 0
+        assert ran == [{"mouse": True}, {"mouse": False}]
+
+    def test_flag_is_rejected_for_other_commands(self, monkeypatch, temp_home, capsys):
+        import claude_swap.cli as cli
+
+        monkeypatch.setattr(sys, "argv", ["cswap", "list", "--no-mouse"])
+        with pytest.raises(SystemExit) as excinfo:
+            cli.main()
+        assert excinfo.value.code == 2
+        assert "--no-mouse can only be used with 'tui' or 'watch'" in capsys.readouterr().err
 
 
 # ---------------------------------------------------------------------------
