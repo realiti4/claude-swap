@@ -8898,8 +8898,8 @@ class ClaudeAccountSwitcher:
     ) -> tuple[str, str | None]:
         """Decide what the switch-time backup may do with the live credential.
 
-        ``disputed`` says the config names another slot than
-        ``current_account``, the roster's record.
+        ``disputed`` says the config names another slot than the roster
+        records as active.
 
         Returns ``(kind, foreign_slot)``:
 
@@ -9701,9 +9701,11 @@ class ClaudeAccountSwitcher:
                         int(foreign_slot),
                         data["accounts"][foreign_slot].get("email", ""),
                     )
-                elif kind == "unresolved" and candidate_slot != current_account:
-                    # Nobody can place the bytes: report the account the
-                    # config names as the one being left.
+                elif candidate_slot != current_account and kind not in (
+                    "own-bytes", "own-family", "own-rotated",
+                ):
+                    # Not shown to be the recorded slot's: report the account
+                    # the config names as the one being left.
                     from_ref = account_ref(
                         int(candidate_slot),
                         data["accounts"][candidate_slot].get("email", ""),
@@ -9846,12 +9848,18 @@ class ClaudeAccountSwitcher:
                         == "api_key"
                         else "log in as it and run: cswap add"
                     )
+                    named = (
+                        ", and may be the new key or login of Account-"
+                        f"{candidate_slot}, which the config names"
+                        if candidate_slot != current_account
+                        else ""
+                    )
                     msg = (
                         "The live credential diverges from Account-"
                         f"{current_account}'s stored backup and its "
                         "ownership could not be verified. It was preserved "
-                        f"and not written into Account-{current_account}. If "
-                        f"Account-{current_account} later cannot "
+                        f"and not written into Account-{current_account}"
+                        f"{named}. If Account-{current_account} later cannot "
                         f"authenticate, {fix}"
                     )
                     if emit_output:

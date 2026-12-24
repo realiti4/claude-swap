@@ -10434,6 +10434,8 @@ class TestProvenanceGuard:
         assert _read_safety_copy(switcher, entry_id) == mystery
         assert entries[entry_id]["reason"] == "unresolved"
         assert any("could not be verified" in w for w in op["warnings"])
+        # Config and record agree, so there is no second account to name.
+        assert not any("config names" in w for w in op["warnings"])
         # The switch itself proceeded, onto the target's stored backup.
         assert json.loads(live_state["creds"])["claudeAiOauth"]["accessToken"] == "sk-stale-2"
 
@@ -11105,6 +11107,7 @@ class TestProvenanceGuard:
         assert result["from"]["number"] == 2
         (warning_text,) = result["warnings"]
         assert "could not be verified" in warning_text
+        assert "new key or login of Account-2, which the config names" in warning_text
         # No lookup exists for a key, and the repair named is the recorded
         # slot's own: `cswap add` refuses a live API key.
         assert "offline" not in warning_text
@@ -11139,31 +11142,84 @@ class TestProvenanceGuard:
                 p.stop()
         assert verdict == ("foreign-synced", "2")
 
+    @pytest.mark.parametrize(
+        "kind_1,live,stashed",
+        [
+            ("oauth", _STALE_LOGIN, 1),
+            ("api_key", _STALE_LOGIN, 1),
+            ("oauth", json.dumps({"claudeAiOauth": {
+                "accessToken": "", "refreshToken": "",
+            }}), 0),
+        ],
+        ids=["unresolved", "api-key-mismatch", "wiped"],
+    )
     def test_disputed_unverified_login_is_reported_as_left_from_the_named_slot(
         self, temp_home, mock_claude_config, sample_sequence_data,
+        kind_1, live, stashed,
     ):
-        """Same disagreement with an OAuth login nobody can place: it is
-        stashed, and the switch back to the recorded slot is a real one."""
+        """The config names slot 2, the record says slot 1, and the live login
+        is not shown to be slot 1's: the switch to slot 1 is a real one, from
+        the account the config names. Slot 1's config backup keeps slot 1's
+        identity."""
+        sample_sequence_data["accounts"]["1"]["kind"] = kind_1
+        backup = "sk-ant-api03-one" if kind_1 == "api_key" else self._A1_BACKUP
         switcher, creds_store, configs_store = self._setup_two_accounts(
             temp_home, sample_sequence_data,
         )
-        creds_store[("1", "test@example.com")] = self._A1_BACKUP
+        creds_store[("1", "test@example.com")] = backup
         configs_store[("1", "test@example.com")] = mock_claude_config.read_text()
         mock_claude_config.write_text(json.dumps({"oauthAccount": {
             "emailAddress": "account2@example.com", "accountUuid": "uuid-2",
         }}))
         patches = self._install_store_patches(
-            switcher, creds_store, configs_store,
-            {"creds": self._oauth("sk-x", "rt-x", 1_000)},
+            switcher, creds_store, configs_store, {"creds": live},
         )
         try:
             result = self._switch_to(switcher, "1")
         finally:
             for p in patches:
                 p.stop()
-        assert len(switcher.list_unclaimed_credentials()) == 1
+        assert creds_store[("1", "test@example.com")] == backup
+        assert len(switcher.list_unclaimed_credentials()) == stashed
         assert result["switched"] is True
         assert result["from"]["number"] == 2
+        stored_config = json.loads(configs_store[("1", "test@example.com")])
+        assert stored_config["oauthAccount"]["emailAddress"] == "test@example.com"
+
+    @pytest.mark.parametrize(
+        "kind_1,backup,live",
+        [
+            ("api_key", "sk-ant-api03-one", "sk-ant-api03-one"),
+            ("oauth", _A1_BACKUP, json.dumps({"claudeAiOauth": {
+                "accessToken": "sk-newer-1", "refreshToken": "rt-1",
+            }})),
+        ],
+        ids=["own-bytes", "own-family"],
+    )
+    def test_disputed_own_login_is_reported_as_left_from_its_slot(
+        self, temp_home, mock_claude_config, sample_sequence_data,
+        kind_1, backup, live,
+    ):
+        """The config names slot 2, but the live login is the recorded slot
+        1's own: the switch to slot 2 leaves slot 1."""
+        sample_sequence_data["accounts"]["1"]["kind"] = kind_1
+        switcher, creds_store, configs_store = self._setup_two_accounts(
+            temp_home, sample_sequence_data,
+        )
+        creds_store[("1", "test@example.com")] = backup
+        mock_claude_config.write_text(json.dumps({"oauthAccount": {
+            "emailAddress": "account2@example.com", "accountUuid": "uuid-2",
+        }}))
+        patches = self._install_store_patches(
+            switcher, creds_store, configs_store, {"creds": live},
+        )
+        try:
+            result = self._switch_to_two(switcher)
+        finally:
+            for p in patches:
+                p.stop()
+        assert result["switched"] is True
+        assert result["from"]["number"] == 1
 
     def test_api_key_slot_does_not_capture_a_key_while_a_peer_is_unreadable(
         self, temp_home, mock_claude_config, sample_sequence_data,
