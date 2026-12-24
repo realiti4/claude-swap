@@ -9586,9 +9586,9 @@ class ClaudeAccountSwitcher:
                 candidate_slot = self._find_account_slot(
                     data, current_email, current_org_uuid
                 )
-                # The config's oauthAccount is a claim: it overrides the
-                # roster's active slot only with a resolved lookup or a backup
-                # that matches the live bytes.
+                # The config's oauthAccount is a claim: it names another
+                # managed slot as the outgoing one only with a resolved lookup
+                # or a backup that matches the live bytes.
                 if candidate_slot is None or provenance.get("resolved") is not None or (
                     self._live_matches_slot_backup(candidate_slot, current_email)
                 ):
