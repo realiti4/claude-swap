@@ -9828,6 +9828,35 @@ class TestProvenanceGuard:
             "1", "test@example.com", live, {}, sample_sequence_data,
         ) == ("alien", None)
 
+    def test_a_stored_copy_of_the_live_token_outranks_the_stamp_rescue(
+        self, temp_home, mock_claude_config, sample_sequence_data,
+    ):
+        """Slot 2 stores the live refresh token and carries no stamp, so the
+        stamps alone would take the login as slot 1's next generation and
+        leave two slots sharing one single-use token."""
+        switcher, creds_store, configs_store = self._setup_two_accounts(
+            temp_home, sample_sequence_data,
+        )
+        g1 = self._stamped("sk-1-g1", "rt-1-g1", 1_000, 1_700_000_000_000)
+        creds_store[("1", "test@example.com")] = g1
+        creds_store[("2", "account2@example.com")] = json.dumps({"claudeAiOauth": {
+            "accessToken": "sk-2", "refreshToken": "rt-shared",
+        }})
+        live = self._stamped("sk-new", "rt-shared", 2_000, 1_700_000_000_700)
+        patches = self._install_store_patches(
+            switcher, creds_store, configs_store, {"creds": live},
+        )
+        try:
+            verdict = switcher._attribute_live_credential(
+                "1", "test@example.com", live, {}, sample_sequence_data,
+            )
+            self._run_switch(switcher, resolver=None)
+        finally:
+            for p in patches:
+                p.stop()
+        assert verdict == ("foreign-synced", "2")
+        assert creds_store[("1", "test@example.com")] == g1
+
     def test_stamp_rescue_answers_a_login_without_ids(
         self, temp_home, mock_claude_config, sample_sequence_data,
     ):

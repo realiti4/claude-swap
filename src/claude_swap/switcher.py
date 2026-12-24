@@ -9168,11 +9168,11 @@ class ClaudeAccountSwitcher:
 
         A lineage that a collect pass in this process already found not to
         be this slot's stays ``"known-foreign"``, unless the ids name its
-        owner. Then a login the ids do not rule this slot out for, that
-        :meth:`_live_is_own_newer_generation` shows to be this slot's newer
-        generation, is ``"own-rotated"``. A login without ids, or one whose
-        ids settle nothing because this slot records no uuid, gets
-        :meth:`_verdict_without_identity`.
+        owner. A login without ids, or one whose ids settle nothing because
+        this slot records no uuid, gets :meth:`_verdict_without_identity`.
+        Only a login that no other slot stores, and that the ids do not rule
+        this slot out for, can be ``"own-rotated"`` on
+        :meth:`_live_is_own_newer_generation`.
         """
         ids = oauth.login_account_ids(original_creds)
         owner = self._slot_for_login_ids(data, *ids) if ids else None
@@ -9187,24 +9187,19 @@ class ClaudeAccountSwitcher:
             return ("known-foreign", None)
         if owner is not None:
             return ("own-rotated", None)
-        own = data.get("accounts", {}).get(current_account, {})
-        # The stamp rescue reads bytes only, so it never overrides a
-        # definite answer: ids that rule this slot out stay "alien" below.
-        if (
-            not ids or self._login_ids_fit_slot(own, *ids) is not False
-        ) and self._live_is_own_newer_generation(
-            current_account, live_oauth, backup, data
-        ):
-            return ("own-rotated", None)
         kind, slot = self._verdict_without_identity(
             current_account, original_creds, data
         )
-        if (
-            kind == "unresolved"
-            and ids
-            and self._login_ids_fit_slot(own, *ids) is False
-        ):
+        if kind != "unresolved":
+            return (kind, slot)
+        own = data.get("accounts", {}).get(current_account, {})
+        if ids and self._login_ids_fit_slot(own, *ids) is False:
             return ("alien", None)
+        # Last: the stamps are weaker evidence than any answer above.
+        if self._live_is_own_newer_generation(
+            current_account, live_oauth, backup, data
+        ):
+            return ("own-rotated", None)
         return (kind, slot)
 
     def _verdict_without_identity(
