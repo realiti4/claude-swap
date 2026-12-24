@@ -414,3 +414,159 @@ def test_the_pin_record(temp_home, settings, local, expected):
             (s.backup_dir / name).write_text(text)
 
     assert pin.pinned_identity(s) == expected
+
+
+@pytest.mark.parametrize("missing", ["email", "organizationUuid"])
+@pytest.mark.parametrize("slot", [None, 4])
+def test_add_refuses_a_profile_that_does_not_name_the_account(
+    pinned_machine, monkeypatch, slot, missing
+):
+    """A reply with no organization block is not a personal account."""
+    monkeypatch.setattr(
+        "claude_swap.oauth.fetch_oauth_profile",
+        lambda token: {**profile_of(token), missing: None},
+    )
+    before = pinned_machine.stored()
+
+    with pytest.raises(ClaudeSwitchError, match="pinned account"):
+        pinned_machine.s.add_account(slot=slot, assume_yes=True)
+
+    assert pinned_machine.stored() == before
+
+
+@pytest.mark.parametrize(
+    "live",
+    [
+        login("a"),
+        json.dumps({"claudeAiOauth": {"accessToken": "", "refreshToken": ""}}),
+    ],
+    ids=["unanswered", "wiped"],
+)
+def test_add_refusal_names_both_ways_out(pinned_machine, server, live):
+    """An expired or wiped login gets no answer however often it is asked."""
+    server(False)
+    pinned_machine.s._write_credentials(live)
+
+    with pytest.raises(ClaudeSwitchError) as refused:
+        pinned_machine.s.add_account()
+
+    assert "log in again" in str(refused.value)
+    assert "when the server can be reached" in str(refused.value)
+
+
+@pytest.mark.parametrize("slot", [None, 4])
+def test_add_refuses_a_changed_login_when_the_store_cannot_be_read_again(
+    pinned_machine, monkeypatch, slot
+):
+    """What the server was asked about must be what gets stored."""
+    def name_once(token):
+        monkeypatch.setattr("claude_swap.oauth.fetch_oauth_profile", lambda _: None)
+        pinned_machine.s._write_credentials(login("c", "new"))
+        return profile_of(token)
+
+    read = pinned_machine.s._read_capture_credentials
+    reads = []
+
+    def readable_twice():
+        reads.append(None)
+        if len(reads) > 2:
+            raise OSError("the store cannot be read")
+        return read()
+
+    monkeypatch.setattr("claude_swap.oauth.fetch_oauth_profile", name_once)
+    monkeypatch.setattr(pinned_machine.s, "_read_capture_credentials", readable_twice)
+    before = pinned_machine.stored()
+
+    with pytest.raises(ClaudeSwitchError, match="rotated"):
+        pinned_machine.s.add_account(slot=slot, assume_yes=True)
+
+    assert pinned_machine.stored() == before
+
+
+@pytest.mark.parametrize("row", ["gone", "without a uuid"])
+@pytest.mark.parametrize(
+    "named, stripped",
+    [(("b", None), True), (("a", None), False), (("b", "org-x"), False)],
+    ids=["pinned", "another account", "another organization"],
+)
+def test_the_config_names_the_pinned_uuid_when_the_roster_cannot(
+    temp_home, row, named, stripped
+):
+    machine = Machine()
+    machine.pin()
+    data = machine.s._get_sequence_data()
+    if row == "gone":
+        del data["accounts"]["2"]
+        data["sequence"] = [1, 3]
+    else:
+        data["accounts"]["2"]["uuid"] = ""
+    machine.s._write_json(machine.s.sequence_file, data)
+    machine.name_in_config(*named)
+
+    machine.s._write_account_credentials(
+        "1", "a@example.com", login("a", "new", "b"), attributed=True
+    )
+
+    assert machine.backups()["1"].get("accountUuid") == (
+        None if stripped else "uuid-b"
+    )
+
+
+def test_an_add_after_the_pinned_slot_is_taken_stores_none_of_its_ids(
+    pinned_machine,
+):
+    pinned_machine.s.add_account(slot=2, assume_yes=True)
+    pinned_machine.s._write_credentials(login("a", "new", "b"))
+
+    pinned_machine.s.add_account()
+
+    stored = pinned_machine.backups()["2"]
+    assert stored["refreshToken"] == "rt-a-9"
+    assert "accountUuid" not in stored
+
+
+def test_a_login_without_ids_reads_no_settings(temp_home, monkeypatch):
+    from claude_swap import pin
+
+    machine = Machine()
+    machine.pin()
+    monkeypatch.setattr(
+        "claude_swap.pin.pinned_identity",
+        lambda _: pytest.fail("the settings were read"),
+    )
+
+    assert pin.without_pinned_ids(machine.s, login("a")) == login("a")
+
+
+@pytest.mark.parametrize("stamps", [True, False], ids=["stamped", "no stamps"])
+def test_the_active_pinned_slots_renewed_login_on_a_switch_away(
+    temp_home, server, stamps
+):
+    """B's own ids count as none under the pin, so only the refresh token's
+    expiry can say this renewal is slot 2's. Without it the login is set
+    aside (``Machine.run`` fails if it is lost)."""
+    server(False)
+    machine = Machine(backup_ids=True)
+    machine.pin()
+    s = machine.s
+    data = s._get_sequence_data()
+    data["activeAccountNumber"] = 2
+    s._write_json(s.sequence_file, data)
+
+    def with_stamp(credentials: str, days: int) -> str:
+        payload = json.loads(credentials)
+        if stamps:
+            payload["claudeAiOauth"]["refreshTokenExpiresAt"] += days * 86_400_000
+        else:
+            del payload["claudeAiOauth"]["refreshTokenExpiresAt"]
+        return json.dumps(payload)
+
+    for days, (who, num) in enumerate(SLOTS.items()):
+        s._write_account_credentials(
+            num, f"{who}@example.com", with_stamp(login(who, ids=who), days),
+            attributed=True,
+        )
+
+    outcome = machine.run("switch_c", with_stamp(login("b", "renewed", "b"), 1))
+
+    assert outcome == ("2" if stamps else "")

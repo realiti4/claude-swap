@@ -51,13 +51,21 @@ def without_pinned_ids(switcher, credentials: str) -> str:
     other organization. Returns the input on any failure.
     """
     try:
-        pinned = pinned_identity(switcher)
         ids = oauth.login_account_ids(credentials)
-        if pinned is None or ids is None:
+        if ids is None:
+            return credentials
+        pinned = pinned_identity(switcher)
+        if pinned is None:
             return credentials
         data = switcher._get_sequence_data() or {}
         slot = switcher._find_account_slot(data, *pinned)
         uuid = data.get("accounts", {}).get(slot, {}).get("uuid")
+        if not uuid:
+            # The roster cannot say. The config still can, while it names
+            # the pinned account.
+            named = switcher._get_current_identity_triple()
+            if named and named[:2] == pinned:
+                uuid = named[2]
         if ids[0] != uuid or (ids[1] and pinned[1] and ids[1] != pinned[1]):
             return credentials
         payload = json.loads(credentials)

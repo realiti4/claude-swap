@@ -618,3 +618,30 @@ class TestDisableAccountDialogCli:
         assert code == 1
         assert "expects true or false" in err
         assert not claude_settings.exists()
+
+
+class TestConfigPinRecord:
+    """``remoteControl`` holds the pin record: read, but not a setting."""
+
+    def test_the_two_keys_read_are_not_called_ignored(self, temp_home, capsys):
+        path = _settings_file(capsys)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({
+            "remoteControl": {
+                "pinnedEmail": "b@example.com",
+                "pinnedOrganizationUuid": "org-b",
+                "futureKnob": True,
+            },
+        }))
+        code, out, err = _run([], capsys)
+        assert code == 0
+        assert "remoteControl" not in out
+        assert err.count("is not a key this version reads") == 1
+        assert "'remoteControl.futureKnob' is not a key this version reads" in err
+
+    def test_the_pin_record_cannot_be_set(self, temp_home, capsys):
+        code, _, err = _run(
+            ["set", "remoteControl.pinnedEmail", "b@example.com"], capsys
+        )
+        assert code != 0
+        assert "remoteControl.pinnedEmail" in err

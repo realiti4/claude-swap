@@ -4421,7 +4421,9 @@ class ClaudeAccountSwitcher:
         )
 
 
-    def _reject_credential_drift_since_verify(self, verified: str) -> None:
+    def _reject_credential_drift_since_verify(
+        self, verified: str, now: str | None = None
+    ) -> None:
         """Refuse when the credential store rotated during the ownership check.
 
         The identity guard sees a ``/login`` because that moves
@@ -4437,10 +4439,11 @@ class ClaudeAccountSwitcher:
 
         Unreadable is UNVERIFIABLE, not a refusal: this can only ever add a
         refusal, and a store that cannot be re-read is the fail-open case the
-        ownership guard already treats that way.
+        ownership guard already treats that way. ``now`` is compared in place
+        of a fresh read when the caller already holds the bytes it will store.
         """
         try:
-            now = self._read_capture_credentials()
+            now = now or self._read_capture_credentials()
         except Exception:  # noqa: BLE001 -- unreadable is unverifiable
             return
         if not now:
@@ -4837,15 +4840,19 @@ class ClaudeAccountSwitcher:
         self._reject_live_api_key_capture(creds)
         token = oauth.extract_access_token(creds)
         profile = oauth.fetch_oauth_profile(token) if token else None
-        if not profile or not profile.get("email"):
+        profile = profile or {}
+        email = profile.get("email")
+        # None is a reply with no organization block, not a personal account.
+        org_uuid = profile.get("organizationUuid")
+        if not email or org_uuid is None:
             raise ConfigError(
                 f"The Claude config names {identity[0]}, the pinned account, "
                 "whichever account is logged in, and the server could not say "
-                "whose login this is. Nothing was changed. Run the command "
-                "again when the server can be reached."
+                "whose login this is. Nothing was changed. The login may have "
+                "expired: start Claude Code once or log in again. Otherwise "
+                "run the command again when the server can be reached."
             )
-        org_uuid = profile.get("organizationUuid") or ""
-        return (profile["email"], org_uuid, profile["uuid"]), creds
+        return (email, org_uuid, profile["uuid"]), creds
 
     def add_account(
         self,
@@ -4910,7 +4917,9 @@ class ClaudeAccountSwitcher:
                 current_creds, current_email, current_org_uuid,
                 current_account_uuid,
             )
-            self._reject_credential_drift_since_verify(asked or current_creds)
+            self._reject_credential_drift_since_verify(current_creds)
+            if asked:
+                self._reject_credential_drift_since_verify(asked, current_creds)
 
             config_path = self._get_claude_config_path()
             try:
@@ -5041,7 +5050,9 @@ class ClaudeAccountSwitcher:
         current_creds = self._reject_foreign_credential_capture(
             current_creds, current_email, current_org_uuid, current_account_uuid
         )
-        self._reject_credential_drift_since_verify(asked or current_creds)
+        self._reject_credential_drift_since_verify(current_creds)
+        if asked:
+            self._reject_credential_drift_since_verify(asked, current_creds)
 
         config_path = self._get_claude_config_path()
         try:
