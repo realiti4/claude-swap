@@ -50,6 +50,23 @@ class TestJsonHelpers:
         assert out["spend"]["used"] == 12.5
         assert out["spend"]["resetsAt"] == resets_at
 
+    def test_usage_to_json_keeps_spend_with_no_limit(self):
+        out = usage_to_json({"spend": {
+            "used": 12.34, "limit": None, "pct": None, "currency": "USD",
+        }})
+        assert out["spend"] == {
+            "used": 12.34, "limit": None, "pct": None, "currency": "USD",
+            "enabled": True, "disabledReason": None,
+        }
+
+    def test_usage_to_json_carries_why_extra_usage_is_off(self):
+        out = usage_to_json({"spend": {
+            "used": 0.0, "limit": None, "pct": None, "currency": "USD",
+            "enabled": False, "disabled_reason": "out_of_credits",
+        }})
+        assert out["spend"]["enabled"] is False
+        assert out["spend"]["disabledReason"] == "out_of_credits"
+
     def test_usage_to_json_projects_scoped_windows(self):
         resets_at = (datetime.now(timezone.utc) + timedelta(hours=3, seconds=30)).isoformat()
         countdown, clock = oauth.format_reset(resets_at)
@@ -863,6 +880,17 @@ class TestUsageFromJson:
             assert window.pop("countdown") and window.pop("clock")
         assert back == self.INTERNAL
 
+    @pytest.mark.parametrize("spend", [
+        {"used": 12.34, "limit": None, "pct": None, "currency": "USD"},
+        {"used": 0.0, "limit": None, "pct": None, "currency": "USD",
+         "enabled": False, "disabled_reason": "out_of_credits"},
+    ])
+    def test_round_trips_spend_with_no_limit(self, spend):
+        from claude_swap.json_output import usage_from_json, usage_to_json
+
+        internal = {"spend": dict(spend)}
+        assert usage_from_json(usage_to_json(internal)) == internal
+
     def test_header_probe_reading_keeps_its_source_and_rejection(self):
         """An imported setup-token reading must still read as partial or
         refused on the other machine, not as a healthy endpoint reading."""
@@ -964,6 +992,11 @@ class TestUsageFromJson:
         {"fiveHour": {"pct": None}, "sevenDay": {"pct": 5}, "source": "headers"},
         {"sevenDay": {"pct": 1, "resetsAt": "next tuesday"}},
         {"spend": {"pct": 1, "used": 1, "currency": "USD"}},
+        {"spend": {"pct": 1, "used": 1, "limit": None, "currency": "USD"}},
+        {"spend": {"pct": None, "used": 1, "limit": None, "currency": "USD",
+                   "enabled": False}},
+        {"spend": {"pct": None, "used": 1, "limit": None, "currency": "USD",
+                   "enabled": "no"}},
         {"scoped": [{"pct": 1}]},
         {"scoped": {"name": "Fable", "pct": 1}},
         {"source": "headers"},

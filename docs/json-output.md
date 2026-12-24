@@ -14,6 +14,7 @@ Each account row has a `usage` object with `fiveHour` and `sevenDay` windows (`p
 
 - A window's `pct` is `null` when the usage API reported `utilization: null` for it.
 - A window the account does not have (an Ultra account's `fiveHour`) is omitted.
+- `spend` (extra-usage credits) is present when extra usage is on and has spend, or off with a stated reason. It carries `used`, `limit`, `pct`, `currency`, `enabled` and `disabledReason`. With extra usage on and no monthly limit, `limit` and `pct` are `null` and `used` is the amount spent; with it off, `enabled` is `false`, `used` is `0` and `disabledReason` says why (e.g. `out_of_credits`). The human views print a spend row only when there is a limit.
 - A per-model `scoped` window carries `probeAfter` (ISO-8601) when a setup-token's Fable probe (`usage.fableProbe`) found it used up: the row is kept as read, and Fable is not asked again before that time.
 - Usage is served from a per-account cache: when the usage API is briefly unreachable, the last-known numbers are shown instead of nothing (the human view heads them with their age and the failure, e.g. `last read 6m ago (timeout)`).
 - A window's `pct` is the figure as last read. Once its `resetsAt` has passed, that figure describes the window that ended; the human views print `?` for it, and the JSON is unchanged.
