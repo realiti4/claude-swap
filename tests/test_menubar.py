@@ -842,6 +842,16 @@ def test_engine_errors_differing_only_in_numbers_are_one_error():
     assert should_surface_engine_error(later, seen, now=1060.0) is False
 
 
+def test_engine_errors_differing_only_in_their_session_lines_are_one_error():
+    """The lines after the first describe running sessions, whose status and
+    age change between ticks."""
+    seen: dict = {}
+    first = ErrorEvent(message="Refused.\n  PID 4242  ~/app  (CLI, idle, started 5m ago)")
+    later = ErrorEvent(message="Refused.\n  PID 4242  ~/app  (CLI, busy, started 1h ago)")
+    assert should_surface_engine_error(first, seen, now=1000.0) is True
+    assert should_surface_engine_error(later, seen, now=1060.0) is False
+
+
 def test_engine_error_table_is_pruned():
     seen: dict = {}
     for i in range(50):

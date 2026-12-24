@@ -38,7 +38,7 @@ from claude_swap.fsutil import (
 from claude_swap.locking import FileLock
 from claude_swap.models import Platform
 from claude_swap.paths import get_backup_root, get_global_config_path
-from claude_swap.process_detection import ClaudeSession
+from claude_swap.process_detection import ClaudeSession, SessionHost
 from claude_swap.session import (
     MCP_DISPLACED_STASH,
     MCP_MIRROR_MARKER,
@@ -288,12 +288,12 @@ def token_endpoint(monkeypatch):
     return endpoint
 
 
-def make_live(session_dir: Path, pid: int | None = None) -> None:
+def make_live(session_dir: Path, pid: int | None = None, **record: object) -> None:
     """Simulate a live claude instance in a profile (own PID is always alive)."""
     pid = pid or os.getpid()
     pid_dir = session_dir / "sessions"
     pid_dir.mkdir(parents=True, exist_ok=True)
-    (pid_dir / f"{pid}.json").write_text(json.dumps({"pid": pid}))
+    (pid_dir / f"{pid}.json").write_text(json.dumps({"pid": pid, **record}))
 
 
 def _mark_stale(session_dir: Path, legacy_location: bool = False) -> None:
@@ -777,6 +777,67 @@ class TestBootstrap:
 
         assert token_endpoint.accepts((session_dir / ".credentials.json").read_text())
         assert token_endpoint.posted == []
+
+    def test_a_profile_ahead_of_a_spent_backup_keeps_its_login(
+        self, manager, seeded_switcher, auth_status_tracks_seed, token_endpoint,
+        monkeypatch,
+    ):
+        """A session refreshed in its profile and exited, so the backup holds
+        a spent refresh token and the profile the live one. When the profile
+        check answers "invalid", the refresh gate takes the profile's newer
+        login instead of the backup, so the spent refresh token is never
+        posted and the profile keeps a login the endpoint accepts."""
+        session_dir, _, _ = manager.setup_session("2", share=False)
+        token_endpoint.refresh_in_profile(session_dir)
+        spent = json.loads(
+            seeded_switcher.read_account_credentials(ACCOUNT_NUM, ACCOUNT_EMAIL)
+        )["claudeAiOauth"]["refreshToken"]
+        live = json.loads((session_dir / ".credentials.json").read_text())[
+            "claudeAiOauth"
+        ]["refreshToken"]
+        # Days later: the stored login's access token has long expired.
+        stored = json.loads(
+            seeded_switcher.read_account_credentials(ACCOUNT_NUM, ACCOUNT_EMAIL)
+        )
+        stored["claudeAiOauth"]["expiresAt"] = 1
+        seeded_switcher._store._write_account_credentials(
+            ACCOUNT_NUM, ACCOUNT_EMAIL, json.dumps(stored)
+        )
+        token_endpoint.posted.clear()
+        answers = iter(["invalid"])
+        real = session_mod.SessionManager._session_validity
+        monkeypatch.setattr(
+            session_mod.SessionManager,
+            "_session_validity",
+            lambda self, *a: next(answers, None) or real(self, *a),
+        )
+
+        manager.setup_session("2", share=False)
+
+        assert spent not in token_endpoint.posted
+        assert token_endpoint.posted in ([], [live])
+        assert token_endpoint.accepts((session_dir / ".credentials.json").read_text())
+
+    def test_a_dead_stored_login_refuses_instead_of_seeding_the_profile(
+        self, manager, seeded_switcher, auth_status_tracks_seed, token_endpoint
+    ):
+        """The token endpoint refuses the stored login and the profile holds
+        nothing newer: seeding the profile with that login only moves the
+        "Please /login" into claude, and replaces whatever the profile held.
+        The run says to sign in again and leaves the profile alone."""
+        session_dir = session_dir_for(
+            seeded_switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
+        )
+        session_dir.mkdir(parents=True)
+        (session_dir / ".claude.json").write_text(CONFIG)
+        (session_dir / "keep.txt").write_text("the profile's own file")
+        token_endpoint.valid.clear()
+
+        with pytest.raises(SessionError, match="cswap login 2"):
+            manager.setup_session("2", share=False)
+
+        assert not (session_dir / ".credentials.json").exists()
+        assert (session_dir / "keep.txt").read_text() == "the profile's own file"
 
     def test_new_login_stored_while_a_session_ran_replaces_its_later_refresh(
         self, manager, seeded_switcher, auth_status_tracks_seed, token_endpoint
@@ -2655,6 +2716,71 @@ class TestGuards:
             seeded_switcher.read_account_credentials(ACCOUNT_NUM, ACCOUNT_EMAIL)
             == CREDS
         )
+
+    @pytest.mark.parametrize("action", ["switch", "refused", "remove", "purge"])
+    def test_a_message_about_a_live_session_says_which_one(
+        self, seeded_switcher, monkeypatch, capsys, action
+    ):
+        """A PID alone does not tell the user which window to close."""
+        session_dir = session_dir_for(
+            seeded_switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
+        )
+        make_live(session_dir, name="Fix the login page", cwd="/srv/app")
+        monkeypatch.setattr(seeded_switcher, "_get_current_account", lambda: None)
+        monkeypatch.setattr(seeded_switcher, "list_accounts", lambda **kw: None)
+
+        if action == "switch":
+            seeded_switcher._perform_switch(ACCOUNT_NUM)
+            message = capsys.readouterr().out
+        else:
+            if action == "refused":
+                (session_dir / ".credentials.json").write_text(ROTATED_CREDS)
+                (session_dir / ".claude.json").write_text(CONFIG)
+            run = {
+                "refused": lambda: seeded_switcher._perform_switch(ACCOUNT_NUM),
+                "remove": lambda: seeded_switcher.remove_account(ACCOUNT_NUM),
+                "purge": seeded_switcher.purge,
+            }[action]
+            with pytest.raises((SessionError, SwitchError)) as exc:
+                run()
+            message = str(exc.value)
+
+        assert f'\n  PID {os.getpid()}  "Fix the login page"  /srv/app' in message
+
+    def test_the_guard_names_the_sessions_of_one_scan(
+        self, seeded_switcher, monkeypatch
+    ):
+        """The PID in the sentence and the line below it come from the same
+        scan, so a session that exits in between cannot split them."""
+        answers = iter([123, 321])
+        scans = []
+
+        def scan(_dir):
+            scans.append(_dir)
+            pid = next(answers)
+            return [ClaudeSession(pid, "s", "/srv/app", 0, "interactive", "cli")], 0
+
+        monkeypatch.setattr(session_mod, "scan_live_sessions", scan)
+        monkeypatch.setattr(session_mod, "session_hosts", lambda s: [SessionHost()] * len(s))
+        with pytest.raises(SessionError) as exc:
+            seeded_switcher._delete_account_files(ACCOUNT_NUM, ACCOUNT_EMAIL)
+        assert len(scans) == 1
+        assert "(PID 123)" in str(exc.value)
+        assert str(exc.value).endswith("\n  PID 123  /srv/app  (CLI)")
+
+    def test_a_json_switch_carries_the_session_in_its_warning(
+        self, seeded_switcher, monkeypatch
+    ):
+        session_dir = session_dir_for(
+            seeded_switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
+        )
+        make_live(session_dir, name="Fix the login page", cwd="/srv/app")
+        monkeypatch.setattr(seeded_switcher, "_get_current_account", lambda: None)
+
+        result = seeded_switcher._perform_switch(ACCOUNT_NUM, emit_output=False)
+
+        [warning_text] = result["warnings"]
+        assert f'\n  PID {os.getpid()}  "Fix the login page"  /srv/app' in warning_text
 
     def test_switch_adopts_exited_session_credential_first(
         self, seeded_switcher, monkeypatch
@@ -6321,3 +6447,17 @@ class TestDefaultLoginSignedOut:
         monkeypatch.setenv("CLAUDE_SECURESTORAGE_CONFIG_DIR", "")
 
         assert manager._default_login_signed_out() is True
+
+
+def test_session_details_put_each_session_on_its_own_line(monkeypatch):
+    sessions = [
+        ClaudeSession(1001, "a", "/srv/a", 0, "interactive", "cli"),
+        ClaudeSession(1002, "b", "/srv/b", 0, "interactive", "sdk-cli"),
+    ]
+    monkeypatch.setattr(
+        session_mod, "session_hosts", lambda s: [SessionHost("pts/1"), SessionHost()]
+    )
+    assert session_mod.session_details(sessions) == (
+        "\n  PID 1001  /srv/a  (CLI, pts/1)\n  PID 1002  /srv/b  (SDK)"
+    )
+    assert session_mod.session_details([]) == ""
