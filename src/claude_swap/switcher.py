@@ -10009,9 +10009,9 @@ class ClaudeAccountSwitcher:
         "Usually", not "never", which is why already-running sessions get
         named: a rejected credential surfaces as
         ``InvalidRequestHeaderValueError`` while BUILDING the request. With no
-        HTTP status, none of the paths that rebuild the client on 401/403/
-        socket errors fire, so nothing cswap writes afterwards is re-read and
-        only a restart clears it.
+        HTTP status, no client rebuild (401/403/socket errors) fires, so only a
+        restart clears it (read in the Claude Code 2.1.251 binary; seen once on
+        a session running through several switches).
         """
         backend = self._last_active_credentials_backend
         if backend is None:
