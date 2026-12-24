@@ -1323,8 +1323,8 @@ class ClaudeAccountSwitcher:
             # slot exists; the roster is the fallback.
             stored = self._read_account_config(account_num, email)
             if stored:
-                # Its own guard: an unreadable backup costs the full identity,
-                # not the correction.
+                # An unreadable backup costs the full identity, not the
+                # correction.
                 try:
                     _parsed = json.loads(stored)
                 except (ValueError, TypeError):
@@ -5006,7 +5006,6 @@ class ClaudeAccountSwitcher:
 
         self._reject_identity_drift_since_verify(identity, current_config)
 
-        # Account UUID and org fields, from the same text.
         oauth_data = json.loads(current_config)["oauthAccount"]
         account_uuid = oauth_data.get("accountUuid", "") or ""
         organization_uuid = oauth_data.get("organizationUuid", "") or ""
@@ -6547,7 +6546,7 @@ class ClaudeAccountSwitcher:
                                 "Backup and active-store writes failed after "
                                 "a consumed refresh for account %s; the "
                                 "rotated credential was NOT persisted "
-                                "anywhere — re-login may be required.",
+                                "anywhere; re-login may be required.",
                                 account_num,
                             )
                         else:
@@ -8956,16 +8955,10 @@ class ClaudeAccountSwitcher:
           access token in the blob, bytes moved since the pre-lock read) —
           or was only *partially* established: a response missing email or
           organization matching nothing is indistinguishable from schema
-          drift. Routed like ``"foreign"``/``"alien"``: preserved in a
-          safety stash, never written into any slot. Fail-closed: the
-          live bytes can be another slot's refresh token, so a mismatch
-          that cannot be attributed is never
-          copied into the outgoing slot's
-          backup — the identity oracle is advisory only in the sense that
-          its failure never widens what gets written, only narrows it.
-          Returned only when no other slot's stored backup holds the
-          lineage either, and the login carries no account ids that
-          say otherwise.
+          drift. Preserved in a safety stash and written into no slot, since
+          the live bytes can be another slot's refresh token. Returned only
+          when no other slot's stored backup holds the lineage either, and
+          the login carries no account ids that say otherwise.
         """
         kind, foreign_slot = self._attribute_live_credential(
             current_account, current_email, original_creds, provenance, data,
@@ -9406,22 +9399,13 @@ class ClaudeAccountSwitcher:
         backup: str,
         data: dict,
     ) -> bool:
-        """Stamp-only rescue for an oracle-unresolved live credential.
+        """Whether the stamps show the live login to be this slot's newer
+        generation. It reads bytes only, for when the lookup gave no answer.
 
-        True when the live bytes and this slot's own stored backup carry
-        ``refreshTokenExpiresAt`` within ``_LINEAGE_STAMP_JITTER_MS`` of each
-        other (same lineage — refresh never moves that stamp, so this is
-        proof of ancestry, not of order) AND the live credential's access
-        token ``expiresAt`` is later than the backup's (the newer
-        generation, the way the codebase already orders generations), and no
-        OTHER slot's backup stamp sits within that same jitter of the live
-        value. Guards a class of defect where a 401 on the ownership probe
-        (body never read) left the profile oracle silent on a genuine
-        same-lineage rotation, so the fail-narrow "unresolved" path stashed
-        the slot's own next generation as unadoptable while the backup kept
-        the generation the rotation had already consumed — invalid_grant on
-        the next refresh. Works from the bytes alone; no probe body is read
-        here.
+        A refresh does not move ``refreshTokenExpiresAt``, so a live value
+        within ``_LINEAGE_STAMP_JITTER_MS`` of the slot's backup marks the
+        same login, and a later access-token ``expiresAt`` the newer
+        generation. No other slot's backup may sit within that jitter too.
         """
         if not backup or not live_oauth:
             return False
@@ -9588,25 +9572,15 @@ class ClaudeAccountSwitcher:
             current_account = str(active_account) if active_account is not None else None
             target_email = data["accounts"][target_account]["email"]
             to_ref = account_ref(int(target_account), target_email)
-            # A local `.claude.json` read: no network under the locks.
             current_identity = self._get_current_account()
             if current_identity is not None:
                 current_email, current_org_uuid = current_identity
                 candidate_slot = self._find_account_slot(
                     data, current_email, current_org_uuid
                 )
-                # AN IDENTITY FILE CLAIM IS NOT A VERIFICATION. An incident
-                # traced a re-login-forcing credential wipe to exactly this
-                # line: the config's oauthAccount named one slot while the
-                # roster's real active slot still held the live credential,
-                # and this override took that slot's word for it
-                # uncontested. Only trust the override when either the
-                # pre-lock oracle actually resolved the live bytes' owner
-                # (`provenance["resolved"]`), or the candidate slot's own
-                # stored backup already matches the live bytes (byte or
-                # refresh-token lineage) — an unmanaged/unresolved candidate
-                # is left as `None` unchanged, which already routes to the
-                # direct-activation path's own stash.
+                # The config's oauthAccount is a claim: it overrides the
+                # roster's active slot only with a resolved lookup or a backup
+                # that matches the live bytes.
                 if candidate_slot is None or provenance.get("resolved") is not None or (
                     self._live_matches_slot_backup(candidate_slot, current_email)
                 ):
@@ -9628,18 +9602,8 @@ class ClaudeAccountSwitcher:
                     warnings_out=warnings_out,
                 )
 
-            # NOT `current_identity[0]`: when the override above was
-            # rejected, that email is the identity file's unverified claim,
-            # while `current_account` correctly stayed the roster's real
-            # active slot — pairing the two would feed
-            # `_classify_outgoing_credential` a (slot, email) pair assembled
-            # from two different sources, so its backup lookup for the REAL
-            # slot misses (keyed on the wrong email) and a genuine
-            # own-rotation falls through to "unresolved" and is stashed as
-            # unclaimed instead of landing in its slot. The account's own
-            # stored email is right either way: when the override WAS
-            # accepted, `current_account` is the slot `_find_account_slot`
-            # matched on this exact email, so the two already agree.
+            # The slot's stored email, not the config's: the override above
+            # may have been refused, and the two would name different accounts.
             try:
                 current_email = data["accounts"][current_account]["email"]
                 from_ref = account_ref(int(current_account), current_email)
@@ -9677,10 +9641,8 @@ class ClaudeAccountSwitcher:
                 config_path=config_path,
             )
 
-            # The backup writes below store this as the outgoing slot's
-            # config, and a program that rewrote the live config can have left
-            # another account's identity in it. After the transaction, so a
-            # rollback still restores the live bytes as they were.
+            # What the writes below store as the outgoing slot's config. Done
+            # after the transaction, so a rollback restores the live bytes.
             if current_account and current_email:
                 original_config = self._config_naming_slot(
                     original_config, current_account, current_email
@@ -9691,7 +9653,7 @@ class ClaudeAccountSwitcher:
                 # outgoing slot; only the classification says who
                 # owns the live bytes (issue #117: an external write here
                 # used to destroy the outgoing slot's refresh token). The
-                # identity oracle is strictly advisory — every unverified
+                # identity oracle is strictly advisory: every unverified
                 # outcome (foreign, alien, "unresolved") stashes instead of
                 # writing into a slot, so endpoint state never decides
                 # whether a switch completes.
@@ -9829,26 +9791,10 @@ class ClaudeAccountSwitcher:
                     else:
                         warnings_out.append(msg)
                 elif kind == "unresolved":
-                    # Ownership could not be established (offline, endpoint
-                    # failure, malformed response, non-OAuth blob). Fail-closed:
-                    # the live bytes can be another slot's refresh token, and a
-                    # refresh grant is single-use at the server, so a background
-                    # credential consumer that spends it from this slot's backup
-                    # can force a re-login. The live bytes are therefore never written to
-                    # the outgoing slot's backup: the identity oracle is
-                    # advisory, and its failure only narrows what gets written.
-                    # Same as the sibling foreign/alien
-                    # arms: never into a slot, always preserved.
-                    #
-                    # `unresolved` means ownership could not be verified (the
-                    # oracle was offline or failing) — never confirmed. No
-                    # `consumed_fp`: setting it here made the row match
-                    # `_adopt_stashed_successor`'s gate by construction the
-                    # instant it was written (nothing else need happen to the
-                    # slot in between), so a later grant-consume would
-                    # silently adopt these unverified bytes — a cross-wire
-                    # one step later. Left stranded until a manual
-                    # `cswap add` confirms it.
+                    # Ownership could not be established. The live bytes can
+                    # be another slot's single-use refresh token, so preserve
+                    # them and write no slot. The stash carries no consumedFp:
+                    # unverified bytes must not be adoptable.
                     self._stash_live_credential(
                         original_creds, "unresolved", current_account,
                         provenance.get("resolved"),
@@ -9887,16 +9833,9 @@ class ClaudeAccountSwitcher:
                         current_account, current_email, original_config
                     )
                     if kind == "own-rotated" and provenance.get("live") == original_creds:
-                        # The profile call proved the identity for THESE
-                        # bytes; backfill a missing slot uuid (add-token
-                        # placeholder) while the sequence file is being
-                        # rewritten anyway. Gated on live-bytes equality:
-                        # `resolved` is "only trustworthy while the live
-                        # bytes haven't moved" (`_prefetch_live_identity`'s
-                        # docstring) — the stamp-only rescue can return
-                        # "own-rotated" from bytes alone even when `resolved`
-                        # holds a stale identity for different bytes, and
-                        # backfilling that uuid would poison the roster.
+                        # The lookup proved an identity: backfill a missing
+                        # slot uuid. Only for the bytes it resolved, since the
+                        # stamp rescue also answers "own-rotated".
                         resolved = provenance.get("resolved") or {}
                         acct = data.get("accounts", {}).get(current_account, {})
                         if not acct.get("uuid") and resolved.get("uuid"):

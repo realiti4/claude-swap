@@ -1026,8 +1026,7 @@ class TestTryRefreshOAuthCredentials:
         assert outcome.error == "no_refresh_token"
 
     def test_condemned_true_refuses_before_any_network_call(self):
-        """The guard's polarity, proven at the chokepoint itself: a CONFIRMED
-        mismatch refuses without a single byte on the wire."""
+        """A confirmed mismatch refuses before anything is sent."""
         with patch("claude_swap.oauth.urllib.request.urlopen") as mock_urlopen:
             outcome = oauth.try_refresh_oauth_credentials(
                 self._make_credentials(), condemned=lambda fp: True,
@@ -1037,11 +1036,7 @@ class TestTryRefreshOAuthCredentials:
         assert outcome.credentials is None
 
     def test_CONTROL_condemned_false_or_absent_still_posts(self):
-        """Positive control: without this, the RED test above would pass
-        just as well for a guard that refuses every refresh. Absence of
-        evidence (``condemned`` returning False, or not passed at all) must
-        never refuse — refusing a legitimate refresh is the harm the guard
-        exists to prevent."""
+        """Absent evidence never refuses a refresh."""
         mock_response = MagicMock()
         mock_response.read.return_value = json.dumps({
             "access_token": "new-access",

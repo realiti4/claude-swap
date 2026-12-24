@@ -10049,12 +10049,12 @@ class TestProvenanceGuard:
             )
         assert (kind, foreign_slot) == ("own-rotated", None)
 
-    def test_partial_identity_matching_nothing_falls_open(
+    def test_partial_identity_matching_nothing_is_unresolved(
         self, temp_home, mock_claude_config, sample_sequence_data,
     ):
         """A response missing email/organization that matches no slot is
         indistinguishable from schema drift → unresolved, never alien
-        (preserve-and-skip stays unavailable to a partial response) — but
+        (preserve-and-skip stays unavailable to a partial response), but
         unresolved is itself preserve-and-skip now, never a slot write."""
         switcher, creds_store, configs_store = self._setup_two_accounts(
             temp_home, sample_sequence_data,
@@ -10111,14 +10111,11 @@ class TestProvenanceGuard:
         assert len(switcher.list_unclaimed_credentials()) == 1
         assert any("Account-2" in w for w in op["warnings"])
 
-    def test_unresolvable_mismatch_backs_up_pre_fix(
+    def test_unresolvable_mismatch_is_stashed_not_backed_up(
         self, temp_home, mock_claude_config, sample_sequence_data,
     ):
-        """Offline / endpoint failure means the identity oracle is silent.
-        Fail-closed: an unresolvable divergence is preserved as
-        unclaimed and never backed into the outgoing slot, since the
-        bytes can be another slot's refresh
-        token."""
+        """With the lookup silent the bytes can be another slot's refresh
+        token, so they are stashed and no slot is written."""
         switcher, creds_store, configs_store = self._setup_two_accounts(
             temp_home, sample_sequence_data,
         )
@@ -10149,13 +10146,8 @@ class TestProvenanceGuard:
     def test_unresolved_probe_with_own_newer_generation_backs_up(
         self, temp_home, mock_claude_config, sample_sequence_data,
     ):
-        """A 401 on the ownership probe (body never read) must not stash
-        the slot's own rotated grant as unadoptable while its stored
-        backup keeps the generation the rotation consumed (invalid_grant
-        2.5h after a fresh login). Same lineage stamp (a 700ms gap -- the
-        measured shape, refresh never moves it), newer generation by
-        access-token `expiresAt` (the way the codebase already orders
-        generations), no cross-slot collision -> backs up like a resolved
+        """With the lookup silent, a matching lineage stamp, a later access
+        expiry and no other slot near the stamp back up like a resolved
         `own-rotated`."""
         switcher, creds_store, configs_store = self._setup_two_accounts(
             temp_home, sample_sequence_data,
@@ -10282,19 +10274,8 @@ class TestProvenanceGuard:
     def test_unresolved_stash_is_not_adoptable_back_into_its_slot(
         self, temp_home, mock_claude_config, sample_sequence_data,
     ):
-        """An unresolved-arm stash must NOT be adoptable back into its slot.
-
-        `unresolved` means ownership could not be verified — the oracle was
-        offline or failing, not that it confirmed the bytes are this slot's
-        own next generation. Setting `consumedFp` from the slot's own stored
-        backup made the row match `_adopt_stashed_successor`'s gate BY
-        CONSTRUCTION the instant it was written (the gate is only
-        `configSlot == account_num AND consumedFp == the slot's current
-        stored backup`), so the next `consume_backup_grant` on that slot
-        would silently adopt genuinely foreign bytes into it — a
-        cross-wire one step later. The CAS proves the slot has not
-        moved since the stash; it never proves ownership, and for
-        `unresolved` ownership is unknown by definition."""
+        """Ownership of an unresolved stash is unknown, so no later
+        grant-consume may adopt it into the slot."""
         switcher, creds_store, configs_store = self._setup_two_accounts(
             temp_home, sample_sequence_data,
         )
@@ -10323,20 +10304,16 @@ class TestProvenanceGuard:
     def test_unresolvable_mismatch_with_wrong_active_slot_never_poisons_it(
         self, temp_home, mock_claude_config, sample_sequence_data,
     ):
-        """A cross-wire shape: the roster's active slot is 2, but
-        the un-spliced identity file names slot 1's email. Two independent
-        guards must both hold: the roster's active slot (2) is not
-        overridden by the unverified identity-file claim (never attributed
-        to slot 1), and even if it were, an unresolved divergence is never
-        backed into whichever slot is named."""
+        """The roster's active slot is 2 and the config names slot 1: the
+        unverified name does not override the roster, and an unresolved login
+        is written into neither slot."""
         sample_sequence_data["activeAccountNumber"] = 2
         switcher, creds_store, configs_store = self._setup_two_accounts(
             temp_home, sample_sequence_data,
         )
         creds_store[("1", "test@example.com")] = self._A1_BACKUP
         a2_backup = creds_store[("2", "account2@example.com")]
-        # The live bytes are actually account 2's (the roster's real active
-        # slot) — not slot 1's, whichever slot classification lands on.
+        # The live bytes are account 2's.
         live_bytes = json.dumps({"claudeAiOauth": {
             "accessToken": "sk-live-2", "refreshToken": "rt-live-2",
         }})
@@ -10359,10 +10336,7 @@ class TestProvenanceGuard:
         assert len(entries) == 1
         (entry_id, entry) = next(iter(entries.items()))
         assert _read_safety_copy(switcher, entry_id) == live_bytes
-        # The attribution guard: the outgoing slot named is the roster's
-        # real active slot (2), never the identity file's unverified claim
-        # (1) — an unverified identity override cannot mask which account
-        # the switch left, so a re-login gets pointed at the right slot.
+        # The outgoing slot is the roster's active one, not the config's.
         assert entry["configSlot"] == "2", (
             f"outgoing slot misattributed to {entry['configSlot']!r} instead "
             "of the roster's real active slot 2"
@@ -10375,18 +10349,8 @@ class TestProvenanceGuard:
     def test_own_rotation_with_wrong_active_slot_lands_in_the_right_backup(
         self, temp_home, mock_claude_config, sample_sequence_data,
     ):
-        """Same cross-wire shape as the test above, but the live bytes are
-        genuinely slot 2's OWN rotation (same refresh-token lineage as its
-        stored backup) — the "right-slot-but-wrong-email" case.
-        `current_account` correctly stays 2 (the override above is
-        rejected), but `current_email` must not be left as slot 1's:
-        `_classify_outgoing_credential` reads the backup keyed on
-        ``(current_account, current_email)``, and slot 2's backup is stored
-        under slot 2's OWN email, not slot 1's. The wrong email makes the
-        own-family fast path unreachable and the classifier falls through to
-        "unresolved", stashing the freshly rotated token as unclaimed
-        instead of landing it in slot 2 — the same re-login-forcing outcome
-        this guard exists to prevent, reached one branch over."""
+        """As above, but the live bytes are slot 2's own rotation: the
+        backup is read under slot 2's stored email, not the config's."""
         sample_sequence_data["activeAccountNumber"] = 2
         switcher, creds_store, configs_store = self._setup_two_accounts(
             temp_home, sample_sequence_data,
@@ -10396,7 +10360,7 @@ class TestProvenanceGuard:
             "accessToken": "sk-2-orig", "refreshToken": "rt-2",
         }})
         creds_store[("2", "account2@example.com")] = a2_backup
-        # Same refresh-token lineage as the stored backup — a routine
+        # Same refresh-token lineage as the stored backup: a routine
         # access-token rotation, not a foreign credential.
         rotated = json.dumps({"claudeAiOauth": {
             "accessToken": "sk-2-rotated", "refreshToken": "rt-2",
@@ -10412,7 +10376,7 @@ class TestProvenanceGuard:
                 p.stop()
         assert creds_store[("1", "test@example.com")] == self._A1_BACKUP
         assert creds_store[("2", "account2@example.com")] == rotated, (
-            "slot 2's own rotation was not recognised as its own lineage — "
+            "slot 2's own rotation was not recognised as its own lineage: "
             "current_email leaked slot 1's identity into the classifier"
         )
         assert switcher.list_unclaimed_credentials() == {}
@@ -10457,7 +10421,7 @@ class TestProvenanceGuard:
         assert any("previously identified" in w for w in op["warnings"])
         assert json.loads(live_state["creds"])["claudeAiOauth"]["accessToken"] == "sk-stale-2"
 
-    def test_profile_exception_falls_back_to_pre_fix_backup(
+    def test_profile_exception_stashes_the_live_login(
         self, temp_home, mock_claude_config, sample_sequence_data,
     ):
         """A raising profile call must be indistinguishable from None: the
@@ -10839,7 +10803,7 @@ class TestProvenanceGuard:
     ):
         """A pre-lock resolution only binds to the bytes it resolved: when
         the live store moved in between, the stale answer is discarded and
-        the switch falls back to unresolved — stashed, never backed into
+        the switch falls back to unresolved: stashed, never backed into
         the outgoing slot."""
         switcher, creds_store, configs_store = self._setup_two_accounts(
             temp_home, sample_sequence_data,
@@ -11396,18 +11360,9 @@ class TestActiveRefreshProvenance:
 
 
 class TestDanglingActiveAccountRaisesNamedError:
-    """`current_account` can stay `str(activeAccountNumber)` — a slot the
-    roster no longer carries (edited by hand, or a stale value a prior bug
-    left behind) — when the live identity resolves to a REAL slot whose
-    stored backup does not (yet) match the live bytes, so the override at
-    `_perform_switch`'s top declines to trust it. `data["accounts"]
-    [current_account]["email"]` then raises a raw `KeyError` that escapes
-    the switch, telling the caller nothing -- this file's own convention
-    elsewhere (`AccountNotFoundError(f"Account-{account_num} does not
-    exist")`, e.g. `_remove_account`) names the containment instead.
-    `int(current_account)` right below it is the same failure mode for a
-    non-numeric `activeAccountNumber`.
-    """
+    """With the config's claim refused, the outgoing slot is whatever
+    `activeAccountNumber` says, which is hand-editable: a value that names no
+    slot raises `AccountNotFoundError`, not a bare `KeyError`."""
 
     def test_dangling_current_account_raises_account_not_found(
         self, temp_home, sample_sequence_data,
@@ -11434,11 +11389,8 @@ class TestDanglingActiveAccountRaisesNamedError:
     def test_non_numeric_active_account_raises_account_not_found(
         self, temp_home, sample_sequence_data,
     ):
-        """The `int(current_account)` conversion right below the dict lookup
-        has the same containment gap: `activeAccountNumber` is arbitrary,
-        hand-editable JSON, so a non-numeric slot key that IS still present
-        in "accounts" clears the dict lookup and then raises a raw
-        `ValueError` instead."""
+        """A non-numeric key that is in "accounts" passes the lookup and
+        fails `int()` instead."""
         sample_sequence_data["activeAccountNumber"] = "abc"
         sample_sequence_data["accounts"]["1"]["email"] = "live@example.com"
         sample_sequence_data["accounts"]["abc"] = {

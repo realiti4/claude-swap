@@ -328,10 +328,8 @@ class RefreshOutcome:
       token is dead and re-login is required
     - ``"no_refresh_token"`` — the stored credential carries no usable refresh
       token (also permanent for retry purposes)
-    - ``"foreign-lineage"`` — the caller's own ``condemned`` check confirmed
-      these bytes are a different slot's grant; refused before any network
-      call. Not a strike-worthy verdict about THIS slot's credential — the
-      next pass re-reads and, if the slot's own bytes changed, may proceed.
+    - ``"foreign-lineage"``: the caller's ``condemned`` check confirmed these
+      bytes are another slot's grant; nothing was sent and nothing is struck
     - ``"transient"`` — network/server error; the token may still be valid
 
     ``token_account`` is the account identity the token endpoint optionally
@@ -376,18 +374,8 @@ def try_refresh_oauth_credentials(
     A redirect from the token address is not followed (:func:`open_no_redirect`)
     and comes back as ``transient``.
 
-    ``condemned``, when given, is consulted with ``credentials``'
-    ``credential_fingerprint`` right before the POST: a confirmed
-    ``True`` refuses without sending a single byte over the wire
-    (``"foreign-lineage"``, no strike). This is the ONE place every
-    in-tree caller's refresh POST passes through, so a caller that wants
-    the "never POST another slot's grant" guarantee holds it here rather
-    than re-implementing its own pre-POST check — a second call site that
-    forgot to would otherwise reopen exactly this hole. Never refuses on
-    ``condemned`` returning False OR on no ``condemned`` at all: absence of
-    evidence is not a mismatch (see the module's ``_probe_verdicts``
-    convention), and refusing a refresh this codebase cannot prove is
-    foreign is the very re-login this guard exists to prevent.
+    ``condemned``, when given, is asked about the credential's fingerprint
+    right before the POST; ``True`` refuses with ``"foreign-lineage"``.
     """
     # ``no_refresh_token`` is a PERMANENT verdict (it strikes at
     # AUTH_DEAD_STRIKES=1), so it demands a structurally complete OAuth dict
