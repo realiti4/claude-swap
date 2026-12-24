@@ -491,11 +491,10 @@ class _FakeLaunchd:
     """
 
     def __init__(
-        self, *, loaded=False, pid=None, switched_off=False, launchd_disabled=False,
+        self, *, loaded=False, pid=None, launchd_disabled=False,
         etime="00:10",
     ):
         self.loaded, self.pid = loaded, pid
-        self.switched_off = switched_off  # the System Settings switch (BTM)
         self.launchd_disabled = launchd_disabled  # launchd's own override list
         self.etime = etime  # what `ps -o etime=` says about the running job
         self.calls: list[list[str]] = []
@@ -506,8 +505,7 @@ class _FakeLaunchd:
         if argv[0] == "ps":
             return _completed(0, stdout=f"{self.etime}\n")
         if argv[0] == "sfltool":
-            disposition = "disallowed" if self.switched_off else "allowed"
-            return _completed(0, stdout=_btm_dump(disposition))
+            raise AssertionError("sfltool puts an administrator password dialog on the screen")
         if sub == "print":
             if not self.loaded:
                 return _completed(1)
@@ -530,27 +528,6 @@ class _FakeLaunchd:
     @property
     def subcommands(self):
         return [c[1] for c in self.calls]
-
-
-def _btm_dump(disposition: str, label: str = launch_agent.LABEL) -> str:
-    """Two records in `sfltool dumpbtm`'s shape; ours carries ``disposition``."""
-    return (
-        " #1:\n"
-        "                 Name: Docker\n"
-        "                 Type: legacy daemon (0x10010)\n"
-        "          Disposition: [enabled, allowed, notified] (0xb)\n"
-        "           Identifier: 16.com.docker.socket\n"
-        "                  URL: /Library/LaunchDaemons/com.docker.socket.plist\n"
-        "\n"
-        " #2:\n"
-        "                 Name: cswap\n"
-        "       Developer Name: (null)\n"
-        "                 Type: legacy agent (0x10008)\n"
-        f"          Disposition: [enabled, {disposition}, notified] (0x9)\n"
-        f"           Identifier: 8.{label}\n"
-        f"                  URL: /Users/501/Library/LaunchAgents/{label}.plist\n"
-        "    Parent Identifier: Unknown Developer\n"
-    )
 
 
 def _homes(tmp_path):
@@ -610,8 +587,6 @@ def test_ensure_leaves_a_running_service_alone(tmp_path):
     assert result["action"] == "already-running"
     assert result["pid"] == 4242
     assert not {"bootstrap", "bootout", "kickstart"} & set(fake.subcommands)
-    # The ~2 s System Settings read is skipped when nothing is about to start.
-    assert "dumpbtm" not in fake.subcommands
     assert result["switched_off"] is False
 
 
@@ -714,21 +689,13 @@ def test_ensure_starts_a_switched_off_service_and_reports_the_switch(tmp_path):
     The caller is told instead.
     """
     home, data = _homes(tmp_path)
-    fake = _FakeLaunchd(switched_off=True)
+    fake = _FakeLaunchd(launchd_disabled=True)
 
     result = _ensure(fake, home, data)
 
     assert result["action"] == "first-setup"
     assert result["switched_off"] is True
     assert "bootstrap" in fake.subcommands
-    assert "dumpbtm" in fake.subcommands
-
-
-def test_ensure_reports_launchds_own_disable_the_same_way(tmp_path):
-    home, data = _homes(tmp_path)
-    fake = _FakeLaunchd(launchd_disabled=True)
-    result = _ensure(fake, home, data)
-    assert result["switched_off"] is True
 
 
 def test_ensure_refuses_off_macos(tmp_path):
@@ -738,25 +705,6 @@ def test_ensure_refuses_off_macos(tmp_path):
 
 
 # --- is_disabled / the job's pid -------------------------------------------
-
-
-@pytest.mark.parametrize("disposition, expected", [("disallowed", True), ("allowed", False)])
-def test_btm_record_disallowed_reads_our_items_disposition(disposition, expected):
-    assert launch_agent._btm_record_disallowed(_btm_dump(disposition), launch_agent.LABEL) is expected
-
-
-def test_btm_record_disallowed_ignores_other_items_and_a_missing_record():
-    dump = _btm_dump("disallowed", label="com.other.agent")
-    assert launch_agent._btm_record_disallowed(dump, launch_agent.LABEL) is False
-    assert launch_agent._btm_record_disallowed("", launch_agent.LABEL) is False
-
-
-def test_btm_disallowed_is_false_when_the_dump_cannot_be_read():
-    with patch.object(launch_agent.subprocess, "run") as run:
-        run.return_value = _completed(1, stderr="Must be run as root")
-        assert launch_agent._btm_disallowed() is False
-    with patch.object(launch_agent.subprocess, "run", side_effect=FileNotFoundError):
-        assert launch_agent._btm_disallowed() is False
 
 
 @pytest.mark.parametrize(
@@ -867,7 +815,7 @@ def test_install_removes_a_session_plist_so_login_wins(tmp_path):
 def test_status_reports_start_at_login_and_the_system_settings_switch(tmp_path):
     home, data = _homes(tmp_path)
     session = _session_plist(home, data)
-    fake = _FakeLaunchd(loaded=True, pid=4242, switched_off=True)
+    fake = _FakeLaunchd(loaded=True, pid=4242, launchd_disabled=True)
     with patch.object(launch_agent.subprocess, "run", side_effect=fake):
         result = launch_agent.status(home=home, uid=UID, backup_dir=data)
     assert result["start_at_login"] is False
