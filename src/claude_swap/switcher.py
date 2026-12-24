@@ -8976,8 +8976,8 @@ class ClaudeAccountSwitcher:
           the live bytes can be another slot's refresh token. Returned only
           when no other slot's stored backup holds the lineage either, and
           the login carries no account ids that say otherwise. Also an API
-          key no slot stores while the slot is ``disputed``: there the
-          record alone would attribute it, whatever the slot's kind.
+          key no slot stores while the slot is ``disputed``, whatever the
+          slot's kind: nothing says which account it is new to.
         """
         kind, foreign_slot = self._attribute_live_credential(
             current_account, current_email, original_creds, provenance, data,
@@ -9841,7 +9841,7 @@ class ClaudeAccountSwitcher:
                     )
                     fix = (
                         "add its key again with: cswap add-token --slot "
-                        f"{current_account}"
+                        f"{current_account} --email {current_email}"
                         if data["accounts"][current_account].get("kind")
                         == "api_key"
                         else "log in as it and run: cswap add"

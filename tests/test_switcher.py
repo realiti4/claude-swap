@@ -9218,10 +9218,10 @@ class TestProvenanceGuard:
     def test_switch_with_config_and_record_agreeing_reads_the_live_store_twice(
         self, temp_home, mock_claude_config, sample_sequence_data,
     ):
-        """There is no override to check when the config names the recorded
-        slot, so each read is one a Keychain user pays for a reason: the live
-        login before and under the lock, the outgoing backup before and under
-        it, and the target's."""
+        """An ordinary switch reads the live login before and under the lock,
+        the outgoing backup before and under it, and the target's once: the
+        override check reads nothing when the config names the recorded
+        slot."""
         switcher, creds_store, configs_store = self._setup_two_accounts(
             temp_home, sample_sequence_data,
         )
@@ -11108,7 +11108,11 @@ class TestProvenanceGuard:
         # No lookup exists for a key, and the repair named is the recorded
         # slot's own: `cswap add` refuses a live API key.
         assert "offline" not in warning_text
-        repair = "add-token --slot 1" if kind_1 == "api_key" else "run: cswap add"
+        # --email keeps the slot's identity: without it add-token makes one up.
+        repair = (
+            "add-token --slot 1 --email test@example.com"
+            if kind_1 == "api_key" else "run: cswap add"
+        )
         assert warning_text.endswith(repair)
 
     def test_disputed_api_key_another_slot_stores_is_not_stashed(
