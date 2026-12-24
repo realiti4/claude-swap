@@ -9608,8 +9608,10 @@ class ClaudeAccountSwitcher:
                 # The config's oauthAccount is a claim: it names another
                 # managed slot as the outgoing one only with a resolved lookup
                 # or a backup that matches the live bytes.
-                if candidate_slot is None or provenance.get("resolved") is not None or (
-                    self._live_matches_slot_backup(candidate_slot, current_email)
+                if candidate_slot != current_account and (
+                    candidate_slot is None
+                    or provenance.get("resolved") is not None
+                    or self._live_matches_slot_backup(candidate_slot, current_email)
                 ):
                     current_account = candidate_slot
 

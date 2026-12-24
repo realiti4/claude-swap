@@ -9215,6 +9215,39 @@ class TestProvenanceGuard:
         assert creds_store[("1", "test@example.com")] == rotated
         assert op["warnings"] == []
 
+    def test_switch_with_config_and_record_agreeing_reads_the_live_store_twice(
+        self, temp_home, mock_claude_config, sample_sequence_data,
+    ):
+        """There is no override to check when the config names the recorded
+        slot, so each read is one a Keychain user pays for a reason: the live
+        login before and under the lock, the outgoing backup before and under
+        it, and the target's."""
+        switcher, creds_store, configs_store = self._setup_two_accounts(
+            temp_home, sample_sequence_data,
+        )
+        creds_store[("1", "test@example.com")] = self._A1_BACKUP
+        patches = self._install_store_patches(
+            switcher, creds_store, configs_store, {"creds": self._A1_BACKUP},
+        )
+        try:
+            with patch.object(switcher, "_replan_new_active"):
+                self._run_switch(switcher)
+            live_reads = (
+                switcher._read_credentials.call_count
+                + switcher._read_active_credentials.call_count
+            )
+            backup_reads = [
+                call.args[0] for call in (
+                    switcher._read_account_credentials.call_args_list
+                    + switcher._read_account_credentials_ex.call_args_list
+                )
+            ]
+        finally:
+            for p in patches:
+                p.stop()
+        assert live_reads == 2
+        assert sorted(backup_reads) == ["1", "1", "2"]
+
     def test_full_rotation_resolved_to_outgoing_slot_backs_up(
         self, temp_home, mock_claude_config, sample_sequence_data,
     ):
