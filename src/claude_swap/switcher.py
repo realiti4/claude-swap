@@ -8893,8 +8893,13 @@ class ClaudeAccountSwitcher:
         original_creds: str,
         provenance: dict,
         data: dict,
+        *,
+        disputed: bool = False,
     ) -> tuple[str, str | None]:
         """Decide what the switch-time backup may do with the live credential.
+
+        ``disputed`` says the config names another slot than
+        ``current_account``, the roster's record.
 
         Returns ``(kind, foreign_slot)``:
 
@@ -8910,7 +8915,7 @@ class ClaudeAccountSwitcher:
           live→backup re-sync that keeps slots alive across Claude Code's
           routine refresh-token rotations). Also a rotated API key
           live in an API-key slot, which has no OAuth lineage to resolve,
-          when no other slot stores it.
+          when no other slot stores it and the slot is not ``disputed``.
         - ``"foreign"``        — uuid-positively *another* managed slot's
           (``foreign_slot``), which holds a different lineage: resolved by
           the profile endpoint, or named by the login's own account ids when
@@ -8970,11 +8975,21 @@ class ClaudeAccountSwitcher:
           drift. Preserved in a safety stash and written into no slot, since
           the live bytes can be another slot's refresh token. Returned only
           when no other slot's stored backup holds the lineage either, and
-          the login carries no account ids that say otherwise.
+          the login carries no account ids that say otherwise. Also an API
+          key no slot stores while the slot is ``disputed``: there the
+          record alone would attribute it, whatever the slot's kind.
         """
         kind, foreign_slot = self._attribute_live_credential(
             current_account, current_email, original_creds, provenance, data,
         )
+        if (
+            disputed
+            and kind in ("oauth-absent", "unresolved")
+            and looks_like_api_key(original_creds)
+        ):
+            return self._verdict_without_identity(
+                current_account, original_creds, data
+            )
         if (
             kind in ("own-family", "own-rotated", "unresolved")
             and data.get("accounts", {}).get(current_account, {}).get("kind")
@@ -9672,6 +9687,7 @@ class ClaudeAccountSwitcher:
                 kind, foreign_slot = self._classify_outgoing_credential(
                     current_account, current_email, original_creds,
                     provenance, data,
+                    disputed=candidate_slot != str(active_account),
                 )
                 if foreign_slot is not None:
                     # The login being left is that slot's, whichever account
@@ -9679,6 +9695,13 @@ class ClaudeAccountSwitcher:
                     from_ref = account_ref(
                         int(foreign_slot),
                         data["accounts"][foreign_slot].get("email", ""),
+                    )
+                elif kind == "unresolved" and candidate_slot != current_account:
+                    # Nobody can place the bytes: report the account the
+                    # config names as the one being left.
+                    from_ref = account_ref(
+                        int(candidate_slot),
+                        data["accounts"][candidate_slot].get("email", ""),
                     )
                 if kind in ("foreign", "alien", "known-foreign"):
                     # Positively not this slot's bytes: never into this slot;
@@ -9811,14 +9834,20 @@ class ClaudeAccountSwitcher:
                         original_creds, "unresolved", current_account,
                         provenance.get("resolved"),
                     )
+                    fix = (
+                        "add its key again with: cswap add-token --slot "
+                        f"{current_account}"
+                        if data["accounts"][current_account].get("kind")
+                        == "api_key"
+                        else "log in as it and run: cswap add"
+                    )
                     msg = (
                         "The live credential diverges from Account-"
                         f"{current_account}'s stored backup and its "
-                        "ownership could not be verified (offline or "
-                        "endpoint failure). It was preserved and not "
-                        f"written into Account-{current_account}. If "
+                        "ownership could not be verified. It was preserved "
+                        f"and not written into Account-{current_account}. If "
                         f"Account-{current_account} later cannot "
-                        "authenticate, log in as it and run: cswap add"
+                        f"authenticate, {fix}"
                     )
                     if emit_output:
                         warning(msg)
