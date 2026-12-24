@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import logging
@@ -68,6 +69,68 @@ _OAUTH_ERROR_CODES = frozenset({
     "invalid_request", "invalid_client", "invalid_grant",
     "unauthorized_client", "unsupported_grant_type", "invalid_scope",
 })
+
+
+def bearer_request(
+    url: str,
+    access_token: str,
+    headers: dict[str, str],
+    *,
+    data: bytes | None = None,
+    method: str | None = None,
+) -> urllib.request.Request:
+    """A request that carries ``access_token`` to ``url`` and nowhere else.
+
+    urllib follows a redirect by copying the request's headers to the new
+    address, a different host included, so a token passed in ``headers`` would
+    travel with it. A header added as unredirected goes out with the first
+    request only. Measured on Python 3.13.5 and 3.15.3 against two local
+    servers: a redirected GET, and a POST redirected with a 302, delivered a
+    plain ``Authorization`` header to the second server.
+
+    Send it with :func:`open_no_redirect`, which does not follow a redirect at
+    all.
+    """
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    req.add_unredirected_header("Authorization", f"Bearer {access_token}")
+    return req
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Leaves every redirect unanswered, so urllib raises the 3xx reply as
+    the ``HTTPError`` it is."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+@functools.cache
+def _no_redirect_opener() -> urllib.request.OpenerDirector:
+    """urllib's default opener without the redirect step. Built once, at the
+    first request, as urllib builds its own."""
+    return urllib.request.build_opener(_NoRedirect)
+
+
+def open_no_redirect(req: urllib.request.Request, timeout: float):
+    """``urlopen`` for a request that carries a token: a redirect is an
+    ``HTTPError`` with the 3xx status, and no second request is made.
+
+    What the address in a redirect answers is not this endpoint's answer, and
+    urllib's own opener hands it back as if it were. A 401 from there would be
+    taken for a refused access token, and on that the usage path spends an
+    idle account's refresh token and marks a live session's login expired. A
+    refresh request answered with a 302 is repeated there as a GET without
+    its body: an ``invalid_grant`` in the reply would mark a working login
+    dead, and a token in it would be stored as the account's. Refused, the
+    redirect is one more failed request, an ``http-3xx`` kind for a usage
+    request and ``transient`` for a refresh.
+
+    Measured on Python 3.15.3 against two local servers: with this opener the
+    caller gets the 302 and the second server gets no request; with urllib's
+    own, the refresh came back as ``invalid_grant`` or with the second
+    server's token, as that server answered.
+    """
+    return _no_redirect_opener().open(req, timeout=timeout)
 
 
 def extract_access_token(credentials: str) -> str | None:
@@ -290,6 +353,10 @@ class RefreshOutcome:
     # tell the user what to do next must not promise a stash that never
     # happened.
     stashed: bool = False
+    # A ``transient`` that is a network-layer failure with no HTTP answer, so
+    # it says nothing about the token. The same rule as the usage path's
+    # ``"network"`` kind: a timeout or a TLS refusal is not marked.
+    offline: bool = False
 
 
 def try_refresh_oauth_credentials(
@@ -300,6 +367,9 @@ def try_refresh_oauth_credentials(
     ``timeout_s`` bounds the network exchange. Callers that hold locks other
     processes contend for should pass a budget comfortably inside the
     contenders' acquire timeout (see ``_fetch_active_usage``).
+
+    A redirect from the token address is not followed (:func:`open_no_redirect`)
+    and comes back as ``transient``.
     """
     # ``no_refresh_token`` is a PERMANENT verdict (it strikes at
     # AUTH_DEAD_STRIKES=1), so it demands a structurally complete OAuth dict
@@ -332,7 +402,7 @@ def try_refresh_oauth_credentials(
             },
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+        with open_no_redirect(req, timeout=timeout_s) as resp:
             resp_data = json.loads(resp.read().decode())
 
         now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
@@ -397,10 +467,12 @@ def try_refresh_oauth_credentials(
         # reading the reply arrives unwrapped, below.
         reason = e.reason
         what = "URLError" if isinstance(reason, str) else type(reason).__name__
+        offline = _classify_usage_error(e)[0] == "network"
         if isinstance(reason, (str, *_NEVER_SENT)):
             # Nothing reached the server, so no grant can have been spent.
             # The ordinary offline case; it stays quiet.
             _logger.debug("OAuth refresh not sent: %s", what)
+            return RefreshOutcome(None, "transient", offline=offline)
         else:
             # A timeout or a reset here can be the connect or the write, and
             # the exception does not say which. INFO, because the default log
@@ -411,7 +483,7 @@ def try_refresh_oauth_credentials(
                 credential_fingerprint(credentials)[:19],
                 what,
             )
-        return RefreshOutcome(None, "transient")
+        return RefreshOutcome(None, "transient", offline=offline)
     except Exception as e:
         # The request went out and no usable reply came back: a timeout or
         # reset while waiting, or a reply that could not be read. The type
@@ -498,13 +570,12 @@ def fetch_oauth_profile(access_token: str) -> dict | None:
     """
     url = "https://api.anthropic.com/api/oauth/profile"
     headers = {
-        "Authorization": f"Bearer {access_token}",
         "Content-Type": "application/json",
         "User-Agent": "claude-swap/1.0",
     }
-    req = urllib.request.Request(url, headers=headers)
+    req = bearer_request(url, access_token, headers)
     try:
-        with urllib.request.urlopen(req, timeout=5) as resp:
+        with open_no_redirect(req, timeout=5) as resp:
             data = json.loads(resp.read().decode())
     except urllib.error.HTTPError as e:
         if e.code == 401:
@@ -643,14 +714,13 @@ def request_usage_data(
     :func:`_log_usage_request`); ``slot`` is the account number it names."""
     url = "https://api.anthropic.com/api/oauth/usage"
     headers = {
-        "Authorization": f"Bearer {access_token}",
         "anthropic-beta": OAUTH_BETA_HEADER,
         "User-Agent": "claude-swap/1.0",
     }
-    req = urllib.request.Request(url, headers=headers)
+    req = bearer_request(url, access_token, headers)
     outcome, resp_headers = "?", None
     try:
-        with urllib.request.urlopen(req, timeout=5) as resp:
+        with open_no_redirect(req, timeout=5) as resp:
             resp_headers = resp.headers
             data = json.loads(resp.read().decode())
         outcome = "http-200"
@@ -843,7 +913,7 @@ def request_usage_via_probe(access_token: str) -> dict:
     with its Retry-After.
     """
     try:
-        with urllib.request.urlopen(
+        with open_no_redirect(
             _probe_request(access_token, USAGE_PROBE_MODEL), timeout=10
         ) as resp:
             return parse_unified_ratelimit_headers(resp.headers)
@@ -871,14 +941,13 @@ def _probe_request(access_token: str, model: str) -> urllib.request.Request:
         "messages": [{"role": "user", "content": "hi"}],
     }).encode()
     headers = {
-        "Authorization": f"Bearer {access_token}",
         "anthropic-beta": OAUTH_BETA_HEADER,
         "anthropic-version": USAGE_PROBE_API_VERSION,
         "Content-Type": "application/json",
         "User-Agent": "claude-swap/1.0",
     }
-    return urllib.request.Request(
-        USAGE_PROBE_URL, data=body, headers=headers, method="POST"
+    return bearer_request(
+        USAGE_PROBE_URL, access_token, headers, data=body, method="POST"
     )
 
 
@@ -966,7 +1035,7 @@ def _probe_scoped_limit(
     access to the model, a network error) says nothing about it: None.
     """
     try:
-        with urllib.request.urlopen(
+        with open_no_redirect(
             _probe_request(access_token, model), timeout=10
         ) as resp:
             return _scoped_limit_from_headers(resp.headers, prefix, None, now)
@@ -1264,14 +1333,19 @@ def build_usage_result(data: dict) -> dict | None:
     eu = data.get("extra_usage")
     if eu and eu.get("is_enabled"):
         # Claude Code returns nullable used_credits, monthly_limit, and utilization
-        # (monthly_limit=None = unlimited). All three are needed to render the spend
-        # line, so when any is null skip just the spend entry; five_hour/seven_day
-        # go through unchanged.
+        # (monthly_limit=None = unlimited). Used and limit are both needed to render
+        # the spend line, so when either is null skip just the spend entry;
+        # five_hour/seven_day go through unchanged. /api/oauth/usage sends
+        # utilization null beside a set limit when nothing is spent yet
+        # (used_credits 0.0, monthly_limit 7500, seen 2026-12-07), so a null
+        # utilization is worked out from the other two.
         used_credits = eu.get("used_credits")
         monthly_limit = eu.get("monthly_limit")
         utilization = eu.get("utilization")
-        if used_credits is not None and monthly_limit is not None and utilization is not None:
+        if used_credits is not None and monthly_limit is not None:
             try:
+                if utilization is None:
+                    utilization = float(used_credits) / float(monthly_limit) * 100
                 spend_entry: dict = {
                     "used": float(used_credits) / 100,
                     "limit": float(monthly_limit) / 100,
@@ -1282,7 +1356,7 @@ def build_usage_result(data: dict) -> dict | None:
                     spend_entry["resets_at"] = eu["resets_at"]
                     spend_entry["countdown"], spend_entry["clock"] = format_reset(eu["resets_at"])
                 result["spend"] = spend_entry
-            except (TypeError, ValueError) as e:
+            except (TypeError, ValueError, ZeroDivisionError) as e:
                 _logger.debug("extra_usage parse failed: %r", e)
 
     # Per-model weekly limits live in the newer ``limits`` array as
