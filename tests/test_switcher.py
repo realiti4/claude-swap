@@ -11226,6 +11226,91 @@ class TestProvenanceGuard:
         assert result["switched"] is True
         assert result["from"]["number"] == 1
 
+    # Pairs the already-on check answers, so no verdict is ever reached: the
+    # login, or else the config, already says the target is in use.
+    _ANSWERED_AS_ALREADY_ON = {
+        ("own-bytes", "1"), ("own-family", "1"), ("own-rotated", "1"),
+        ("foreign", "3"), ("foreign-synced", "3"), ("oauth-absent", "2"),
+    }
+
+    @pytest.mark.parametrize("target", ["1", "2", "3"])
+    @pytest.mark.parametrize("verdict", [
+        "unresolved", "alien", "known-foreign", "api-key-mismatch", "wiped",
+        "oauth-absent", "own-bytes", "own-family", "own-rotated", "foreign",
+        "foreign-synced",
+    ])
+    def test_disputed_switch_is_reported_exactly_when_the_live_login_changes(
+        self, temp_home, mock_claude_config, sample_sequence_data,
+        verdict, target,
+    ):
+        """The record says slot 1, the config names slot 2 and the identity
+        lookup gives no answer. Whatever is live, ``switched`` is true exactly
+        when the live store changed, and the account then reported as left is
+        not the target."""
+        self._add_third_slot(sample_sequence_data)
+        slot_one = sample_sequence_data["accounts"]["1"]
+        backup = self._A1_BACKUP
+        if verdict in ("unresolved", "api-key-mismatch"):
+            # No recorded uuid, so a login's ids cannot rule slot 1 out.
+            slot_one["uuid"] = ""
+        if verdict == "api-key-mismatch":
+            slot_one["kind"] = "api_key"
+            backup = "sk-ant-api03-one"
+        unknown = self._login_with_ids("sk-x", "rt-x", 500, "uuid-nobody")
+        live = {
+            "unresolved": unknown,
+            "alien": unknown,
+            "known-foreign": unknown,
+            "api-key-mismatch": unknown,
+            "wiped": self._login_with_ids("", "", 500, "uuid-nobody"),
+            "oauth-absent": self._MCP_ONLY,
+            "own-bytes": self._A1_BACKUP,
+            "own-family": self._oauth("sk-newer-1", "rt-1", 2_000),
+            "own-rotated": self._login_with_ids("sk-r", "rt-r", 2_000, "uuid-1"),
+            # Older than slot 3's backup, so it is not moved into that slot.
+            "foreign": self._login_with_ids("sk-f", "rt-f", 500, "uuid-3"),
+            "foreign-synced": self._oauth("sk-newer-3", "rt-3", 2_000),
+        }[verdict]
+        switcher, creds_store, configs_store = self._setup_two_accounts(
+            temp_home, sample_sequence_data,
+        )
+        creds_store[("1", "test@example.com")] = backup
+        configs_store[("1", "test@example.com")] = mock_claude_config.read_text()
+        self._store_third_slot(creds_store, configs_store)
+        mock_claude_config.write_text(json.dumps({"oauthAccount": {
+            "emailAddress": "account2@example.com", "accountUuid": "uuid-2",
+        }}))
+        if verdict == "known-foreign":
+            switcher._probe_verdicts[switcher._lineage_key(
+                "1", "test@example.com", oauth.credential_fingerprint(live),
+            )] = False
+        classify = switcher._classify_outgoing_credential
+        reached: list[str] = []
+
+        def recording(*args, **kwargs):
+            outcome = classify(*args, **kwargs)
+            reached.append(outcome[0])
+            return outcome
+
+        live_state = {"creds": live}
+        patches = self._install_store_patches(
+            switcher, creds_store, configs_store, live_state,
+        )
+        try:
+            with patch.object(
+                switcher, "_classify_outgoing_credential",
+                side_effect=recording,
+            ):
+                result = self._switch_to(switcher, target)
+        finally:
+            for p in patches:
+                p.stop()
+        answered = (verdict, target) in self._ANSWERED_AS_ALREADY_ON
+        assert reached == ([] if answered else [verdict])
+        changed = live_state["creds"] != live
+        assert result["switched"] is changed
+        assert (result["from"]["number"] != int(target)) is changed
+
     def test_api_key_slot_does_not_capture_a_key_while_a_peer_is_unreadable(
         self, temp_home, mock_claude_config, sample_sequence_data,
     ):
