@@ -3154,7 +3154,6 @@ class TestQuarantineLifecycle:
 
         harness.events.clear()
         harness.tick_with_usage({"1": _usage(95), "2": _usage(100), "3": _usage(0)})
-        q = harness.state().get("quarantine") or {}
         assert harness.active_number() != 3, (
             "DEFECT: the swap moved the barred lineage to slot 3 and the bar "
             "stayed on slot 2, where it was correctly dropped as account-replaced; "
@@ -3202,7 +3201,6 @@ class TestQuarantineLifecycle:
             harness.tick_with_usage({"1": _usage(95), "3": _usage(50), "4": _usage(0)})
 
         q = harness.state().get("quarantine") or {}
-        unq = [e for e in harness.events if isinstance(e, UnquarantineEvent)]
         assert "4" not in q, (
             "DEFECT: the bar was carried onto slot 4, a DIFFERENT account that "
             "shares only the email; the blind-bind then wrote slot 4's own "
@@ -3226,12 +3224,10 @@ class TestQuarantineLifecycle:
         assert set(q0) == {"2", "3"}, f"premise: both barred, got {list(q0)}"
 
         harness.switcher.swap_accounts("2", "3")
-        r = harness.switcher._get_sequence_data()["accounts"]
         harness.events.clear()
         harness.tick_with_usage({"1": _usage(95), "2": _usage(0), "3": _usage(0), "4": _usage(100)})
 
         q = harness.state().get("quarantine") or {}
-        unq = [(e.number, e.reason) for e in harness.events if isinstance(e, UnquarantineEvent)]
         assert set(q) == {"2", "3"}, (
             "DEFECT: swapping two barred slots dropped BOTH bars -- each carry "
             f"could not see the other because it is itself quarantined: {list(q)}"
@@ -3261,7 +3257,6 @@ class TestQuarantineLifecycle:
             harness.tick_with_usage({"1": _usage(95), "3": _usage(50), "4": _usage(0)})
 
         q = harness.state().get("quarantine") or {}
-        unq = [e for e in harness.events if isinstance(e, UnquarantineEvent)]
         assert "4" not in q, (
             "DEFECT: a LEGACY record matched on the address alone and carried the "
             "bar onto the org sibling; the blind bind then wrote slot 4's own "
@@ -3289,7 +3284,6 @@ class TestQuarantineLifecycle:
         q = harness.state().get("quarantine") or {}
         unq = [(e.number, e.email, e.reason) for e in harness.events
                if isinstance(e, UnquarantineEvent)]
-        sw = [e for e in harness.events if isinstance(e, SwitchEvent)]
         assert "3" in q, (
             "DEFECT: the bar on b@ was carried to slot 3 and then popped by slot "
             f"3's OWN release, with no event naming b@; unq={unq}"
@@ -3314,7 +3308,6 @@ class TestQuarantineLifecycle:
         assert "organizationUuid" not in harness.switcher._get_sequence_data()[
             "accounts"]["3"]
         harness.engine._quarantine("3", "c@example.com", "invalid_grant")
-        rec = harness.state()["quarantine"]["3"]
 
         harness.switcher._get_sequence_data_migrated()        # the backfill any command runs
         row = harness.switcher._get_sequence_data()["accounts"]["3"]
