@@ -561,6 +561,33 @@ class TestProperLockfile:
         assert (lock_dir / "owner").read_text() == "kept"
         assert list(lock_dir.parent.glob("*.set-aside-*")) == []
 
+    def test_lock_holding_a_file_refreshed_mid_takeover_is_left_alone(
+        self, lock_dir, monkeypatch
+    ):
+        """The holder's heartbeat lands after the failed rmdir, so the lock is
+        live by the time of the rename."""
+        lock_dir.mkdir()
+        (lock_dir / "owner").write_text("kept")
+        past = time.time() - 30
+        os.utime(lock_dir, (past, past))
+
+        real_rmdir = os.rmdir
+
+        def rmdir_then_heartbeat(path, *a, **k):
+            try:
+                return real_rmdir(path, *a, **k)
+            except OSError:
+                if os.fspath(path) == os.fspath(lock_dir):
+                    os.utime(lock_dir)
+                raise
+
+        monkeypatch.setattr(claude_locks.os, "rmdir", rmdir_then_heartbeat)
+        with pytest.raises(ClaudeCodeLockTimeout):
+            with proper_lockfile(lock_dir, timeout=0.2):
+                pass
+        assert (lock_dir / "owner").read_text() == "kept"
+        assert list(lock_dir.parent.glob("*.set-aside-*")) == []
+
     def test_dead_takeover_dir_holding_a_file_does_not_block_takeover(
         self, lock_dir
     ):

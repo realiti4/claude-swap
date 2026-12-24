@@ -111,21 +111,30 @@ def _nap(want: float, start: float, timeout: float) -> None:
         time.sleep(min(want, left))
 
 
-def _clear_dead_dir(path: Path) -> None:
+def _clear_dead_dir(path: Path, staleness: float) -> bool:
     """Remove a dead holder's directory, renaming it aside if it is not empty.
 
     ``rmdir`` cannot remove a directory holding a file, and no file is deleted,
     so the whole directory moves to ``<name>.set-aside-<ns>``. The name
     follows the ``.oauth_refresh.lock.set-aside-`` string in Claude Code 2.1.354.
+
+    Returns False, leaving the directory in place, if it is no longer older
+    than ``staleness`` when the rename is due.
     """
     try:
         os.rmdir(path)
     except OSError as e:
         if e.errno != errno.ENOTEMPTY:
             raise
+        # The failed rmdir sits between the caller's staleness check and the
+        # rename, so check again: a lock its holder refreshed meanwhile, or a
+        # fresh one taken at the same path, is live.
+        if time.time() - os.lstat(path).st_mtime <= staleness:
+            return False
         aside = f"{path}.set-aside-{time.time_ns()}"
         os.rename(path, aside)
         _logger.warning("Dead lock %s was not empty; renamed it to %s", path, aside)
+    return True
 
 
 def _remove_if_still_stale(lock_dir: Path, staleness: float) -> bool:
@@ -141,7 +150,8 @@ def _remove_if_still_stale(lock_dir: Path, staleness: float) -> bool:
         try:
             if time.time() - os.lstat(takeover).st_mtime > TAKEOVER_STALENESS_S:
                 try:
-                    _clear_dead_dir(takeover)  # its holder died mid-takeover
+                    # Its holder died mid-takeover.
+                    _clear_dead_dir(takeover, TAKEOVER_STALENESS_S)
                 except NotADirectoryError:
                     os.unlink(takeover)  # a file or symlink; not ours to keep
         except OSError:
@@ -154,8 +164,7 @@ def _remove_if_still_stale(lock_dir: Path, staleness: float) -> bool:
         # dead lock and taken a fresh one at the same path.
         if time.time() - os.stat(lock_dir).st_mtime <= staleness:
             return False
-        _clear_dead_dir(lock_dir)
-        return True
+        return _clear_dead_dir(lock_dir, staleness)
     except OSError:
         return False
     finally:
