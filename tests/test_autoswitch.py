@@ -3154,6 +3154,8 @@ class TestQuarantineLifecycle:
 
         harness.events.clear()
         harness.tick_with_usage({"1": _usage(95), "2": _usage(100), "3": _usage(0)})
+        q = harness.state().get("quarantine") or {}
+        assert set(q) == {"3"}, f"the bar belongs on slot 3 only: {list(q)}"
         assert harness.active_number() != 3, (
             "DEFECT: the swap moved the barred lineage to slot 3 and the bar "
             "stayed on slot 2, where it was correctly dropped as account-replaced; "
@@ -3206,6 +3208,7 @@ class TestQuarantineLifecycle:
             "shares only the email; the blind-bind then wrote slot 4's own "
             "fingerprint so no later compare can lift it"
         )
+        assert "2" not in q, "the bar stayed on the emptied slot 2"
 
     def test_two_barred_slots_that_exchanged_keep_both_bars(
         self, harness, temp_home
@@ -3262,6 +3265,10 @@ class TestQuarantineLifecycle:
             "bar onto the org sibling; the blind bind then wrote slot 4's own "
             "generation so no later compare can lift it"
         )
+        assert "2" not in q, "the bar stayed on the emptied slot 2"
+        unq = [(e.number, e.reason) for e in harness.events
+               if isinstance(e, UnquarantineEvent)]
+        assert unq == [("2", "account-replaced")]
 
     def test_a_release_does_not_eat_a_bar_carried_onto_the_same_slot(
         self, harness
