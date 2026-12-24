@@ -118,10 +118,7 @@ class EngineHarness:
             **kwargs,
         )
 
-    def seed(
-        self, num: int, email: str, *, expires_at: int | None = None,
-        attributed: bool = False,
-    ) -> None:
+    def seed(self, num: int, email: str, *, expires_at: int | None = None) -> None:
         oauth_blob: dict = {
             "accessToken": f"sk-{num}",
             "refreshToken": f"rt-{num}",
@@ -129,8 +126,7 @@ class EngineHarness:
         if expires_at is not None:
             oauth_blob["expiresAt"] = expires_at
         self.switcher._write_account_credentials(
-            str(num), email, json.dumps({"claudeAiOauth": oauth_blob}),
-            attributed=attributed,
+            str(num), email, json.dumps({"claudeAiOauth": oauth_blob})
         )
         self.switcher._write_account_config(
             str(num),
@@ -2807,7 +2803,6 @@ class TestQuarantineLifecycle:
             json.dumps({
                 "claudeAiOauth": {"accessToken": "sk-2b", "refreshToken": "rt-2b"},
             }),
-            attributed=True,
         )
         harness.events.clear()
         outcome = harness.tick_with_usage({
@@ -2882,7 +2877,6 @@ class TestDryRunAndNoOp:
         h.switcher._write_account_credentials(
             "2", "b@example.com",
             json.dumps({"claudeAiOauth": {"accessToken": "n", "refreshToken": "n"}}),
-            attributed=True,
         )
         h.events.clear()
         h.engine = h._make_engine(dry_run=True)
@@ -3365,7 +3359,6 @@ class TestTokenIdentity:
                 "accessToken": "sk-2-dead", "refreshToken": "rt-2-dead",
                 "expiresAt": 0,
             }}),
-            attributed=True,
         )
 
         def refresh(creds, **_kw):
@@ -6753,18 +6746,9 @@ class TestAllAboveHeadroomDoesNotFlap:
         ]
         for label, active_row, expected_outcome, expected_active in cases:
             h = EngineHarness(temp_home)
-            # attributed: a prior case's switch backed its live login into slot 1.
-            h.seed(1, "a@example.com", attributed=True)
+            h.seed(1, "a@example.com")
             h.seed(2, "b@example.com")
             h.make_live("a@example.com", 1)
-            # Each case shares `temp_home`'s sequence.json with the ones
-            # before it in this loop, so a prior case's switch can leave
-            # `activeAccountNumber` at 2 -- reset it to match `make_live`
-            # below, or this case starts from a roster/identity mismatch
-            # none of its own fixtures intended.
-            data = h.switcher._get_sequence_data()
-            data["activeAccountNumber"] = 1
-            h.switcher._write_json(h.switcher.sequence_file, data)
 
             outcome = None
             for _ in range(3):  # unhealthy_ticks default is 3
@@ -6844,18 +6828,9 @@ class TestAllAboveHeadroomDoesNotFlap:
         ]
         for label, active_row, peer_reset, expected_outcome, expected_active in cases:
             h = EngineHarness(temp_home)
-            # attributed: a prior case's switch backed its live login into slot 1.
-            h.seed(1, "a@example.com", attributed=True)
+            h.seed(1, "a@example.com")
             h.seed(2, "b@example.com")
             h.make_live("a@example.com", 1)
-            # Each case shares `temp_home`'s sequence.json with the ones
-            # before it in this loop, so a prior case's switch can leave
-            # `activeAccountNumber` at 2 -- reset it to match `make_live`
-            # below, or this case starts from a roster/identity mismatch
-            # none of its own fixtures intended.
-            data = h.switcher._get_sequence_data()
-            data["activeAccountNumber"] = 1
-            h.switcher._write_json(h.switcher.sequence_file, data)
 
             outcome = None
             for _ in range(3):  # unhealthy_ticks default is 3

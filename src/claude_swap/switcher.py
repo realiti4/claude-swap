@@ -23,7 +23,6 @@ from claude_swap.exceptions import (
     ClaudeSwitchError,
     ConfigError,
     CredentialReadError,
-    CredentialWriteError,
     LockError,
     SessionError,
     SignInError,
@@ -1059,131 +1058,14 @@ class ClaudeAccountSwitcher:
     def _backup_enc_path(self, account_num: str, email: str) -> Path:
         return self._store._backup_enc_path(account_num, email)
 
-    def _write_backup_enc(
-        self, account_num: str, email: str, credentials: str,
-        *, attributed: bool = False,
-    ) -> None:
-        """Backend-only write (no session invalidation, no dispatch): used
-        to seed a slot's ``.enc`` directly and by the macOS-keyring-to-
-        security migration, which must not fall through to a different
-        backend. Routes through the same attribution guard as
-        ``_write_account_credentials`` so a caller here cannot bypass it —
-        pass ``attributed=True`` only with the same independent proof that
-        method requires.
-        """
-        self._refuse_if_peer_shares_grant(account_num, email, credentials, attributed)
-        self._store._check_attribution(account_num, email, credentials, attributed)
+    def _write_backup_enc(self, account_num: str, email: str, credentials: str) -> None:
         self._store._write_backup_enc(account_num, email, credentials)
 
     def _kc_read_backup(self, account_num: str, email: str) -> str:
         return self._store._kc_read_backup(account_num, email)
 
-    def _kc_write_backup(
-        self, account_num: str, email: str, credentials: str,
-        *, attributed: bool = False,
-    ) -> None:
-        """Backend-only write (no session invalidation, no dispatch): see
-        ``_write_backup_enc``, same guard and same reason it exists."""
-        self._refuse_if_peer_shares_grant(account_num, email, credentials, attributed)
-        self._store._check_attribution(account_num, email, credentials, attributed)
+    def _kc_write_backup(self, account_num: str, email: str, credentials: str) -> None:
         self._store._kc_write_backup(account_num, email, credentials)
-
-    def _refuse_if_peer_shares_grant(
-        self, account_num: str, email: str, credentials: str, attributed: bool,
-    ) -> None:
-        """Refuse a write that would leave two slots holding the same
-        single-use refresh grant -- the precondition for the fan-out
-        double-spend: two slots each POST the same grant, one wins, the
-        other's lineage dies and forces a re-login inside its own grant's
-        window. Closes the write-time path that CREATES a new
-        duplicate; it does not by itself retire the consume gate's lock (an
-        attributed=True write -- the same login added under a second org,
-        for one -- can still leave a peer holding matching bytes, since
-        ``attributed`` attests IDENTITY, never NON-DUPLICATION).
-
-        Scoped to the ``sha256:`` fingerprint arm only. ``sha256-full:`` is
-        a raw setup-token with no ``refreshToken``, and one pasted into two
-        slots on purpose is a SUPPORTED shape, not this defect --
-        ``add_account_from_token`` itself always writes ``attributed=True``
-        and never reaches this arm either way; what it exempts is the two
-        unattributed writers below that could otherwise re-refuse an
-        already-duplicated setup-token account.
-
-        Skipped whenever ``attributed`` is True: every ``attributed=True``
-        call site already independently verified this write's identity, and
-        several of them (a slot swap, a relocate) legitimately hold the same
-        bytes in two slots for the instant between the two halves of a move.
-        By the same token every write on the consume gate's fan-out
-        (``_consume_backup_grant_locked``, ``_fetch_active_usage``) is
-        always attributed=True, so this guard costs it nothing -- the only
-        payers are the rare unattributed writes (a switch's own-family
-        resync, a session-bootstrap seam), each an O(other slots) read,
-        never a network call.
-
-        Reads each peer with ``_read_account_credentials_direct`` -- this
-        slot's own key, never a renumber-fallback sweep for
-        the same email under a different slot (see
-        ``_check_attribution``'s docstring) -- and refuses on a peer whose
-        backup could not be read at all, the same fail-closed rule
-        ``_check_attribution`` already applies to THIS slot's own prior
-        state: unreadable is "cannot verify", which refuses like a
-        mismatch, never "empty", which would permit like an absent slot.
-        """
-        # Refuses the write that would CREATE a new duplicate, not
-        # a backfill scan for one already on disk before this guard existed
-        # -- a census finding no existing duplicate across the managed
-        # accounts is what makes that ceiling acceptable today.
-        if attributed:
-            return
-        fp = oauth.credential_fingerprint(credentials)
-        if not fp or not fp.startswith("sha256:"):
-            return
-        own_failed: list = []
-        own_creds = self._store._read_account_credentials_direct(
-            account_num, email, own_failed
-        )
-        if own_creds and oauth.credential_fingerprint(own_creds) == fp:
-            # This slot's own stored backup already carries this exact
-            # fingerprint -- an own-family resync writing back what the
-            # slot already held creates no NEW duplicate, even if a peer
-            # also shares it from before this guard existed.
-            return
-        data = self._get_sequence_data() or {}
-        for num in data.get("sequence", []):
-            peer_num = str(num)
-            if peer_num == str(account_num):
-                continue
-            peer_email = data.get("accounts", {}).get(peer_num, {}).get(
-                "email", "unknown"
-            )
-            failed: list = []
-            peer_creds = self._store._read_account_credentials_direct(
-                peer_num, peer_email, failed
-            )
-            if bool(failed) and not peer_creds:
-                self._logger.error(
-                    "Refusing to write Account-%s-%s's backup: Account-%s's "
-                    "own backup could not be read to verify it does not "
-                    "already hold this grant. Retry once it is readable.",
-                    account_num, email, peer_num,
-                )
-                raise CredentialWriteError(
-                    f"Refusing write into Account-{account_num} ({email}): "
-                    f"Account-{peer_num}'s backup is unreadable, so it "
-                    "cannot be ruled out as already holding this grant"
-                )
-            if peer_creds and oauth.credential_fingerprint(peer_creds) == fp:
-                self._logger.error(
-                    "Refusing to write Account-%s-%s's backup: Account-%s "
-                    "already holds this exact refresh grant, and writing it "
-                    "here too would let both slots race to spend it once. "
-                    "Log in fresh for one of them: cswap add --slot %s",
-                    account_num, email, peer_num, account_num,
-                )
-                raise CredentialWriteError(
-                    f"Refusing write into Account-{account_num} ({email}): "
-                    f"Account-{peer_num} already holds this refresh grant"
-                )
 
     def _delete_backup_keychain_quiet(self, account_num: str, email: str) -> None:
         self._store._delete_backup_keychain_quiet(account_num, email)
@@ -1223,8 +1105,7 @@ class ClaudeAccountSwitcher:
         return self._store._read_account_credentials(account_num, email, cached=cached)
 
     def _write_account_credentials(
-        self, account_num: str, email: str, credentials: str,
-        *, attributed: bool = False,
+        self, account_num: str, email: str, credentials: str
     ) -> None:
         """Write account credentials to backup, then invalidate the slot's
         session profile when the write left it behind.
@@ -1251,14 +1132,6 @@ class ClaudeAccountSwitcher:
         strictly: with its Keychain item unreadable, the plaintext seed beside
         it may be older than the login claude holds, so it is no evidence
         that the profile is level with the backup.
-
-        ``attributed`` is passed straight through to the store's own
-        attribution guard (``CredentialStore._write_account_credentials``):
-        pass it only when THIS call site has independently established that
-        ``credentials`` belongs to ``(account_num, email)`` (a uuid-verified
-        identity resolution, or a structural move/rotation of that same
-        account's own record) — never as a blanket default. See the store
-        method's docstring for what the guard refuses without it.
 
         The store performs the pure write and raises on failure *before* returning,
         so ``_post_backup_write`` (the session-invalidation chokepoint) runs at
@@ -1289,7 +1162,6 @@ class ClaudeAccountSwitcher:
         ``Exception`` disarmed exactly that guard for every write routing
         through here.
         """
-        self._refuse_if_peer_shares_grant(account_num, email, credentials, attributed)
         previous, previous_unreadable = self._read_account_credentials_ex(
             account_num, email
         )
@@ -1299,9 +1171,7 @@ class ClaudeAccountSwitcher:
             and not previous_unreadable
             and oauth.credential_fingerprint(previous) == written
         )
-        self._store._write_account_credentials(
-            account_num, email, credentials, attributed=attributed
-        )
+        self._store._write_account_credentials(account_num, email, credentials)
         if keeps_refresh_token:
             return
         try:
@@ -1784,14 +1654,7 @@ class ClaudeAccountSwitcher:
             # earlier crash. The old keys are cleared only after the commit
             # below, so the records never point at missing material.
             if creds_a:
-                # attributed=True: `creds_a`/`creds_b` were each just read
-                # from their OWN account's current slot (`num_a, email_a` /
-                # `num_b, email_b`) a few lines up under this same lock — a
-                # renumber of an account's own material, never another
-                # account's bytes.
-                self._write_account_credentials(
-                    num_b, email_a, creds_a, attributed=True
-                )
+                self._write_account_credentials(num_b, email_a, creds_a)
             else:
                 self._delete_account_credentials_strict(num_b, email_a)
             if config_a:
@@ -1799,9 +1662,7 @@ class ClaudeAccountSwitcher:
             else:
                 self._delete_config_backup(num_b, email_a)
             if creds_b:
-                self._write_account_credentials(
-                    num_a, email_b, creds_b, attributed=True
-                )
+                self._write_account_credentials(num_a, email_b, creds_b)
             else:
                 self._delete_account_credentials_strict(num_a, email_b)
             if config_b:
@@ -2050,13 +1911,7 @@ class ClaudeAccountSwitcher:
             try:
                 if original:
                     if kind == "creds":
-                        # attributed=True: `original` is exactly this same
-                        # (num, email) key's own pre-swap snapshot, read
-                        # earlier under this same lock — a restore, not a
-                        # cross-account write.
-                        self._write_account_credentials(
-                            num, email, original, attributed=True
-                        )
+                        self._write_account_credentials(num, email, original)
                     else:
                         self._write_account_config(num, email, original)
                 elif overlap:
@@ -2251,12 +2106,7 @@ class ClaudeAccountSwitcher:
             # earlier crash. The old key is cleared only after the commit
             # below, so the records never point at missing material.
             if creds:
-                # attributed=True: `creds` is `num_src`'s own material, read
-                # a few lines up under this same lock, moving to its new
-                # (empty, just-checked) slot number — not another account's.
-                self._write_account_credentials(
-                    target, email, creds, attributed=True
-                )
+                self._write_account_credentials(target, email, creds)
             else:
                 self._delete_account_credentials_strict(target, email)
             if config:
@@ -2974,19 +2824,9 @@ class ClaudeAccountSwitcher:
         For inactive accounts only — never routes to the active store. Mirrors
         the persist callback ``_fetch_account_usage`` uses. The caller must NOT
         hold ``self.lock_file`` (FileLock is non-reentrant).
-
-        attributed=True: this is a compatibility path for an external caller
-        that already POSTed the refresh for THIS slot's own grant and is
-        persisting the successor it got back, the same shape as
-        ``_fetch_account_usage``'s own attributed resync. Every genuine
-        rotation changes the refresh token (and so the fingerprint), so
-        leaving this unattested would refuse the routine call this method
-        exists for.
         """
         with FileLock(self.lock_file):
-            self._write_account_credentials(
-                account_num, email, credentials, attributed=True,
-            )
+            self._write_account_credentials(account_num, email, credentials)
 
     def account_identity(self, account_num: str) -> dict:
         """Stored identity for a slot: ``{"email", "organizationUuid", "uuid"}``."""
@@ -3251,14 +3091,8 @@ class ClaudeAccountSwitcher:
                             # backup rt is already consumed. Resync so the
                             # slot's stored credential is the live lineage,
                             # then consume THAT.
-                            #
-                            # attributed=True: `profile` came from THIS
-                            # slot's own session directory and just passed
-                            # `session_identity_drifted`'s check against
-                            # `email`/`org_uuid` above — a verified identity,
-                            # not a bare claim.
                             self._write_account_credentials(
-                                account_num, email, profile, attributed=True
+                                account_num, email, profile
                             )
                             refresh_input = profile
                             input_oauth = prof_oauth
@@ -3459,15 +3293,8 @@ class ClaudeAccountSwitcher:
                         )
                         outcome_creds = store_now
                     else:
-                        # attributed=True: the CAS just above proved
-                        # `store_now`'s fingerprint still equals
-                        # `consumed_fp` — the exact lineage this refresh
-                        # grant was requested against — so the rotated
-                        # result belongs to this slot even though its
-                        # fingerprint necessarily differs after rotation.
                         self._write_account_credentials(
-                            account_num, email, result.credentials,
-                            attributed=True,
+                            account_num, email, result.credentials
                         )
                         self._logger.info(
                             "Refresh for account %s saved its successor (%s).",
@@ -3731,14 +3558,7 @@ class ClaudeAccountSwitcher:
             # cannot raise past its own store write. Open-coding the split
             # here made this one call site safe and left the other two — the
             # resync and the post-POST persist — carrying the defect.
-            #
-            # attributed=True: this row's `consumedFp` (checked above)
-            # matches the slot's CURRENT stored fingerprint — a CAS proving
-            # `creds` is this slot's own pending successor, not another
-            # account's stash entry.
-            self._write_account_credentials(
-                account_num, email, creds, attributed=True
-            )
+            self._write_account_credentials(account_num, email, creds)
             # Housekeeping, and non-fatal for the same reason: the slot is
             # advanced, so a raise would report a failed refresh for a
             # credential the store holds. A stale row is retried next pass or
@@ -4076,13 +3896,7 @@ class ClaudeAccountSwitcher:
             return False
         if read_session_identity(session_dir) is None:
             return None
-        # attributed=True: `profile` came from THIS slot's own session
-        # directory (`_session_dir(account_num, email)`), never another
-        # slot's — a rotation of this account's own lineage, not a
-        # cross-slot write.
-        self._store._write_account_credentials(
-            account_num, email, profile, attributed=True
-        )
+        self._store._write_account_credentials(account_num, email, profile)
         self._logger.info(
             f"Adopted account {account_num}'s session profile credential "
             "into its backup"
@@ -5072,13 +4886,7 @@ class ClaudeAccountSwitcher:
             # only on a race.
             self._reject_identity_drift_since_verify(identity, current_config)
 
-            # attributed=True: `current_creds` already passed
-            # `_reject_foreign_credential_capture` (an oracle-verified uuid
-            # check) above, and `account_num` was found FROM that same
-            # verified identity — not an external claim.
-            self._write_account_credentials(
-                account_num, current_email, current_creds, attributed=True
-            )
+            self._write_account_credentials(account_num, current_email, current_creds)
             self._write_account_config(account_num, current_email, current_config)
             self._usage_store.clear_dead_token(
                 [account_num], {account_num: (current_email, current_org_uuid)}
@@ -5227,13 +5035,7 @@ class ClaudeAccountSwitcher:
             self._write_json(self.sequence_file, data)
 
         # Store backups
-        #
-        # attributed=True: `current_creds` already passed
-        # `_reject_foreign_credential_capture` (an oracle-verified uuid
-        # check) above — the same attestation as the refresh-in-place path.
-        self._write_account_credentials(
-            account_num, current_email, current_creds, attributed=True
-        )
+        self._write_account_credentials(account_num, current_email, current_creds)
         self._write_account_config(account_num, current_email, current_config)
         self._usage_store.clear_dead_token(
             [account_num], {account_num: (current_email, organization_uuid)}
@@ -5368,13 +5170,7 @@ class ClaudeAccountSwitcher:
                 raise ConfigError(
                     f"Existing account metadata for {email} is inconsistent"
                 )
-            # attributed=True: a raw token carries no identity to verify
-            # against (no oracle call is made for it); `account_num` was
-            # found FROM this same `email`, and this is the refresh-in-place
-            # branch for that exact account.
-            self._write_account_credentials(
-                account_num, email, credentials, attributed=True
-            )
+            self._write_account_credentials(account_num, email, credentials)
             self._write_account_config(account_num, email, config)
             # A refreshed credential invalidates any dead-token quarantine on this
             # slot (mirrors ``add_account``); otherwise the stale strike row keeps
@@ -5473,13 +5269,7 @@ class ClaudeAccountSwitcher:
             del data["accounts"][migrate_from]
             self._write_json(self.sequence_file, data)
 
-        # attributed=True: `account_num` is either auto-assigned (a fresh
-        # slot) or the exact slot the caller named via ``--slot`` (displaced/
-        # migrated above, with an explicit overwrite confirmation when
-        # occupied); a raw token has no identity to verify against.
-        self._write_account_credentials(
-            account_num, email, credentials, attributed=True
-        )
+        self._write_account_credentials(account_num, email, credentials)
         self._write_account_config(account_num, email, config)
         # Reusing/overwriting a slot with a fresh credential lifts any dead-token
         # quarantine carried by that slot's prior lineage (mirrors ``add_account``).
@@ -5819,15 +5609,8 @@ class ClaudeAccountSwitcher:
                     f"Alias '{alias}' is already used by account {conflict}"
                 )
         self._write_account_config(account_num, result.email, result.config)
-        # attributed=True on both credential writes below: `credentials`
-        # passed `_reject_foreign_credential_capture` in `login_account`, and
-        # the slot was found from the same signed-in identity. A renewal's new
-        # grant has no lineage in common with the old one, so the write-time
-        # guard would refuse every re-login of a stored account.
         if slot is None:
-            self._write_account_credentials(
-                account_num, result.email, credentials, attributed=True
-            )
+            self._write_account_credentials(account_num, result.email, credentials)
             accounts[account_num] = {
                 "email": result.email,
                 "uuid": result.account_uuid,
@@ -5846,9 +5629,7 @@ class ClaudeAccountSwitcher:
         data["lastUpdated"] = get_timestamp()
         self._write_json(self.sequence_file, data)
         if slot is not None:
-            self._write_account_credentials(
-                account_num, result.email, credentials, attributed=True
-            )
+            self._write_account_credentials(account_num, result.email, credentials)
         return ("added" if slot is None else "updated"), account_num, is_live
 
     def remove_account(self, identifier: str, assume_yes: bool = False) -> None:
@@ -6104,29 +5885,6 @@ class ClaudeAccountSwitcher:
 
             accounts_info.append((num, email, org_name, org_uuid, is_active, creds, alias))
         return accounts_info
-
-    def _recovery_may_write_live(
-        self, account_num: str, refresh_input: str, live: str
-    ) -> bool:
-        """The live store is the roster's active slot's. A grant refreshed
-        from the live credential goes back where it came from; another
-        slot's backup may not, or the machine changes login with no switch
-        recorded and the roster still naming the old slot."""
-        if refresh_input == live:
-            return True
-        data = self._get_sequence_data() or {}
-        recorded = data.get("activeAccountNumber")
-        if recorded is None or str(recorded) == str(account_num):
-            return True
-        key = (account_num, "", "not-the-active-slot")
-        if key not in self._provenance_warned:
-            self._provenance_warned.add(key)
-            self._logger.warning(
-                "Account-%s's credential was refreshed for its backup only: "
-                "the roster's active slot is %s, and the live store is that "
-                "slot's to keep.", account_num, recorded,
-            )
-        return False
 
     def _fetch_active_usage(
         self,
@@ -6456,12 +6214,8 @@ class ClaudeAccountSwitcher:
                         oauth.credential_fingerprint(live) == backup_fp
                     ):
                         try:
-                            # attributed=True: the condition just above IS
-                            # the guard's own rule (an oracle-verified
-                            # `live_verdict`, or a fingerprint match against
-                            # the slot's own backup).
                             self._write_account_credentials(
-                                account_num, email, live, attributed=True
+                                account_num, email, live
                             )
                         except Exception:
                             self._logger.warning(
@@ -6719,12 +6473,8 @@ class ClaudeAccountSwitcher:
                     backup_ok = live_ok = True
                     if restore_source is None:
                         try:
-                            # attributed=True: `working` is either our own
-                            # POST's result (self-attributed, see above) or
-                            # `restore_source`'s exact bytes for this same
-                            # slot — never another account's.
                             self._write_account_credentials(
-                                account_num, email, working, attributed=True
+                                account_num, email, working
                             )
                         except Exception:
                             backup_ok = False
@@ -6779,26 +6529,18 @@ class ClaudeAccountSwitcher:
                                         != oauth.credential_fingerprint(live)
                                     )
                             if not (replaced or unseen):
-                                # A REFUSAL IS A DEFERRAL: it leaves the
-                                # live store on bytes this pass judged
-                                # unusable, which is the state the guard
-                                # below reports.
-                                live_ok = self._recovery_may_write_live(
-                                    account_num, refresh_input, live
-                                )
-                                if live_ok:
-                                    # The shared fields (mcpOAuth, ...) are
-                                    # the live store's, as of the second
-                                    # read: a successor built from the backup
-                                    # or the collector's read carries that
-                                    # snapshot's, and Claude Code can save
-                                    # one while the request is out.
-                                    live_write = working
-                                    if refresh_input != current:
-                                        live_write = self._prepare_credentials_for_activation(
-                                            working, current
-                                        )
-                                    self._write_credentials(live_write)  # active store — CC reads this
+                                # The shared fields (mcpOAuth, ...) are the
+                                # live store's, as of the second read: a
+                                # successor built from the backup or the
+                                # collector's read carries that snapshot's,
+                                # and Claude Code can save one while the
+                                # request is out.
+                                live_write = working
+                                if refresh_input != current:
+                                    live_write = self._prepare_credentials_for_activation(
+                                        working, current
+                                    )
+                                self._write_credentials(live_write)  # active store — CC reads this
                     except Exception:
                         live_ok = False
                         self._logger.warning(
@@ -6826,16 +6568,13 @@ class ClaudeAccountSwitcher:
                         )
                     if not backup_ok and not live_ok:
                         # The grant is consumed and neither store holds the
-                        # successor (a refused live write is a return value,
-                        # not an exception, so the handler above never sees
-                        # it): stash it in the consume gate's shape, keyed
-                        # on the generation it superseded, so the next gate
-                        # pass adopts it.
+                        # successor: stash it, keyed on the generation it
+                        # superseded, so the next consume-gate pass adopts it.
                         try:
                             self._store._write_unclaimed_credential(
                                 working,
                                 {
-                                    "reason": "recovery-write-refused",
+                                    "reason": "recovery-persist-failed",
                                     "configSlot": account_num,
                                     "consumedFp": oauth.credential_fingerprint(
                                         refresh_input
@@ -7039,13 +6778,7 @@ class ClaudeAccountSwitcher:
                     == oauth.credential_fingerprint(creds)
                 ):
                     return
-                # attributed=True: the oracle above
-                # (`_resolved_matches_slot_identity`) already positively
-                # verified this lineage belongs to `account_num`'s identity,
-                # re-checked under this lock.
-                self._write_account_credentials(
-                    account_num, email, live, attributed=True
-                )
+                self._write_account_credentials(account_num, email, live)
                 self._logger.info(
                     "Resynced account %s's backup to the rotated live "
                     "credential (rotation completed outside a collect pass).",
@@ -9518,7 +9251,6 @@ class ClaudeAccountSwitcher:
         reason: str,
         current_account: str,
         resolved: dict | None,
-        consumed_fp: str | None = None,
     ) -> str:
         """Preserve an unowned live credential before it is overwritten.
 
@@ -9526,26 +9258,6 @@ class ClaudeAccountSwitcher:
         live store (the bytes may be the only live copy of some account's
         refresh token). The logged evidence doubles as the instrumentation for
         identifying what wrote the credential (#117's writer is unidentified).
-
-        ``consumed_fp``, when given, is the fingerprint of the SLOT'S OWN
-        stored backup at stash time — the generation this stash supersedes.
-        It lets ``_adopt_stashed_successor`` install the stash back into that
-        slot once its own backup grant is next consumed, the way an ordinary
-        ``own-rotated`` resync would have.
-
-        No call site passes it today, including the "unresolved" arm: a CAS
-        match on ``configSlot``+``consumedFp`` only proves the slot has not
-        moved since the stash, never that the bytes belong to it, and
-        ``unresolved`` means ownership was never verified in the first
-        place. Passing it there made an unresolved stash adoptable by
-        construction the instant it was written — the exact incident this
-        stash exists to prevent, one step later. An unresolved stash must
-        never be made adoptable; it is left stranded until a manual
-        ``cswap add`` confirms it. A future caller must independently
-        re-verify ownership at ADOPTION time (inside
-        ``_adopt_stashed_successor``, under the slot's lock, against a fresh
-        oracle call or a fresh CAS against the ACTIVE store) before this
-        parameter is used for anything.
         """
         creds_mtime: str | None = None
         try:
@@ -9569,7 +9281,6 @@ class ClaudeAccountSwitcher:
             {
                 "reason": reason,
                 "configSlot": current_account,
-                "consumedFp": consumed_fp,
                 "fingerprint": oauth.credential_fingerprint(original_creds),
                 "liveOauthAccount": live_oauth_account,
                 "resolvedIdentity": resolved,
@@ -9645,13 +9356,7 @@ class ClaudeAccountSwitcher:
                 return False
             if float(live.get("expiresAt") or 0) <= float(stored_exp or 0):
                 return False
-            # attributed=True: the "foreign" verdict is uuid-positive: the
-            # lookup named `foreign_slot`, or the login's own account ids did
-            # (`_verdict_without_lookup`). The newer-generation check above
-            # is the ordering half.
-            self._write_account_credentials(
-                foreign_slot, email, original_creds, attributed=True
-            )
+            self._write_account_credentials(foreign_slot, email, original_creds)
             self._logger.info(
                 "Resynced account %s's backup to its newer live credential "
                 "(found under another account's config label; the safety "
@@ -9775,11 +9480,7 @@ class ClaudeAccountSwitcher:
                 num, acct.get("email", "")
             )
             if unreadable:
-                # Cannot verify a peer's backup does not also share this
-                # stamp — fail closed, the same rule
-                # `_refuse_if_peer_shares_grant`/`_check_attribution` apply
-                # to an unreadable peer: "cannot verify" refuses like a
-                # collision, never "empty" like an absent slot.
+                # Cannot verify counts as a collision, not as an empty slot.
                 return False
             if not other_backup:
                 continue
@@ -10213,24 +9914,8 @@ class ClaudeAccountSwitcher:
                         "credentials unchanged)"
                     )
                 else:  # own-family / own-rotated
-                    # attributed only for "own-rotated": that kind is
-                    # established by `_classify_outgoing_credential`'s
-                    # uuid-verified lookup match, by the login's own account
-                    # ids when the lookup is silent, by its stamp-only rescue
-                    # (`_live_is_own_newer_generation`, for a lookup-silent
-                    # rotation) or by a key live in an API-key slot, so its
-                    # fingerprint legitimately differs from the stored
-                    # backup and needs the attestation.
-                    # "own-family" is a stored-backup
-                    # fingerprint match already, which the store's own
-                    # attribution guard re-derives independently below — left
-                    # unattributed on purpose, as a second, redundant check
-                    # against exactly the incident this guard exists for (an
-                    # unverified switch-time claim once let a mismatched
-                    # `kind` reach this branch).
                     self._write_account_credentials(
-                        current_account, current_email, original_creds,
-                        attributed=(kind == "own-rotated"),
+                        current_account, current_email, original_creds
                     )
                     self._write_account_config(
                         current_account, current_email, original_config

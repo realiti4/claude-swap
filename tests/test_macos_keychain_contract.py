@@ -99,7 +99,7 @@ class TestBackupCredentialsSecurity:
         with patch("claude_swap.credentials.macos_keychain") as mock_kc:
             mock_kc.get_password.return_value = "old-generation"
             macos_switcher._write_account_credentials(
-                "2", "alice@example.com", "secret-token", attributed=True
+                "2", "alice@example.com", "secret-token"
             )
 
             mock_kc.set_password.assert_has_calls([
@@ -171,11 +171,7 @@ class TestLongBackupGoesToItsFile:
         return base64.b64decode(path.read_text(encoding="utf-8")).decode("utf-8")
 
     def _write(self, store, login: str) -> None:
-        # attributed=True: each test login is this slot's next generation, and
-        # an unattested change of lineage is refused.
-        store._write_account_credentials(
-            self.NUM, self.EMAIL, login, attributed=True
-        )
+        store._write_account_credentials(self.NUM, self.EMAIL, login)
 
     def test_the_test_logins_sit_on_either_side_of_the_limit(self):
         assert macos_keychain.fits_stdin(*self.ITEM, _login("short"))
