@@ -5179,6 +5179,70 @@ class TestRecoveryStashWhenNeitherStoreTakesTheSuccessor:
         gate_post.assert_not_called()
         assert out.credentials == self._REFRESHED
 
+    def test_a_new_login_stored_during_the_lock_wait_keeps_the_slot(
+        self, temp_home: Path, sample_sequence_data: dict,
+    ):
+        """Another process stores a new login in the slot after this pass read
+        the backup and before it holds the locks, so the stashed successor of
+        the old login is not adopted over it."""
+        ahead = json.dumps({"claudeAiOauth": {
+            "accessToken": "sk-1-mid", "refreshToken": "rt-1-mid",
+            "expiresAt": 2000,
+        }})
+        relogin = json.dumps({"claudeAiOauth": {
+            "accessToken": "sk-1-relogin", "refreshToken": "rt-1-relogin",
+            "expiresAt": 3000,
+        }})
+        (temp_home / ".claude.json").write_text(json.dumps({
+            "oauthAccount": {
+                "emailAddress": "test@example.com", "accountUuid": "u",
+            },
+        }))
+        switcher = ClaudeAccountSwitcher()
+        switcher._setup_directories()
+        switcher._write_json(switcher.sequence_file, sample_sequence_data)
+        switcher._write_account_credentials(
+            "1", "test@example.com", self._EXPIRED
+        )
+        switcher._probe_verdicts[switcher._lineage_key(
+            "1", "test@example.com", oauth.credential_fingerprint(ahead),
+        )] = True
+        read = switcher._read_account_credentials
+        write = switcher._write_account_credentials
+        reads = []
+
+        def read_then_other_process_logs_in(*args, **kwargs):
+            value = read(*args, **kwargs)
+            if not reads:
+                write("1", "test@example.com", relogin)
+            reads.append(value)
+            return value
+
+        failed = Exception("write failed")
+        with patch.object(switcher, "_read_credentials", return_value=ahead), \
+             patch.object(
+                 switcher, "_read_account_credentials",
+                 side_effect=read_then_other_process_logs_in,
+             ), \
+             patch.object(switcher, "_write_credentials", side_effect=failed), \
+             patch.object(
+                 switcher, "_write_account_credentials", side_effect=failed,
+             ), \
+             patch("claude_swap.oauth.try_refresh_oauth_credentials",
+                   return_value=oauth.RefreshOutcome(self._REFRESHED, None)):
+            switcher._fetch_active_usage("1", "test@example.com", ahead)
+
+        with patch(
+            "claude_swap.oauth.try_refresh_oauth_credentials",
+            return_value=oauth.RefreshOutcome(None, "invalid_grant"),
+        ) as gate_post:
+            switcher.consume_backup_grant("1", "test@example.com", relogin)
+
+        assert gate_post.call_args.args[0] == relogin
+        assert switcher._read_account_credentials(
+            "1", "test@example.com"
+        ) == relogin
+
     def test_a_failed_stash_writes_no_stashed_line(
         self, temp_home: Path, sample_sequence_data: dict, caplog,
     ):

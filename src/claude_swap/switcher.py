@@ -6528,25 +6528,26 @@ class ClaudeAccountSwitcher:
                         )
                     if not backup_ok and not live_ok:
                         # The grant is consumed and neither store holds the
-                        # successor: stash it, keyed on what the slot's backup
-                        # holds now, under the locks, which is what adoption
-                        # compares. The POSTed grant can be ahead of it, and
-                        # the backup can have moved since it was first read.
+                        # successor: stash it, keyed on the backup read under
+                        # the locks if that is the first read or the POSTed
+                        # grant, else on the first read.
                         try:
                             stored = self._read_account_credentials(
                                 account_num, email
                             )
                         except Exception:
                             stored = ""
+                        stored_fp = oauth.credential_fingerprint(stored)
+                        posted_fp = oauth.credential_fingerprint(refresh_input)
                         try:
                             self._store._write_unclaimed_credential(
                                 working,
                                 {
                                     "reason": "recovery-persist-failed",
                                     "configSlot": account_num,
-                                    "consumedFp": oauth.credential_fingerprint(
-                                        stored
-                                    ) or backup_fp,
+                                    "consumedFp": stored_fp
+                                    if stored_fp in (backup_fp, posted_fp)
+                                    else backup_fp,
                                 },
                             )
                         except Exception:
