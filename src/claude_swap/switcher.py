@@ -9431,9 +9431,12 @@ class ClaudeAccountSwitcher:
         within ``_LINEAGE_STAMP_JITTER_MS`` of the slot's backup marks the
         same login, and a later access-token ``expiresAt`` the newer
         generation. No other slot's backup may sit within that jitter too.
-        A login stamp that cannot be compared refuses.
+        A login stamp that cannot be compared refuses, and so does a live
+        login without both an access token and a refresh token.
         """
         if not backup or not live_oauth:
+            return False
+        if not (live_oauth.get("accessToken") and live_oauth.get("refreshToken")):
             return False
         own_oauth = oauth.extract_oauth_data(backup) or {}
         try:

@@ -10545,6 +10545,41 @@ class TestProvenanceGuard:
         assert entries[entry_id]["reason"] == "unresolved"
         assert any("could not be verified" in w for w in op["warnings"])
 
+    @pytest.mark.parametrize(
+        "tokens",
+        [
+            {"accessToken": "sk-new"},
+            {"accessToken": "sk-new", "refreshToken": ""},
+            {"refreshToken": "rt-new"},
+        ],
+        ids=["no-refresh-token", "empty-refresh-token", "no-access-token"],
+    )
+    def test_stamp_rescue_refuses_a_login_without_a_full_token_pair(
+        self, temp_home, mock_claude_config, sample_sequence_data, tokens,
+    ):
+        """Matching stamps must not let half a login replace a stored pair."""
+        switcher, creds_store, configs_store = self._setup_two_accounts(
+            temp_home, sample_sequence_data,
+        )
+        backup = self._stamped("sk-1", "rt-1", 1_000, 1_700_000_000_000)
+        creds_store[("1", "test@example.com")] = backup
+        live = json.dumps({"claudeAiOauth": {
+            **tokens,
+            "expiresAt": 2_000,
+            "refreshTokenExpiresAt": 1_700_000_000_700,
+        }})
+        patches = self._install_store_patches(
+            switcher, creds_store, configs_store, {"creds": live},
+        )
+        try:
+            self._run_switch(switcher)
+        finally:
+            for p in patches:
+                p.stop()
+        assert creds_store[("1", "test@example.com")] == backup
+        (entry_id,) = switcher.list_unclaimed_credentials()
+        assert _read_safety_copy(switcher, entry_id) == live
+
     def test_stamp_rescue_refuses_on_an_unreadable_peer_backup(
         self, temp_home, mock_claude_config, sample_sequence_data,
     ):
@@ -10554,7 +10589,10 @@ class TestProvenanceGuard:
             temp_home, sample_sequence_data,
         )
         data = switcher._get_sequence_data()
-        live_oauth = {"refreshTokenExpiresAt": 1_700_000_000_700, "expiresAt": 2000}
+        live_oauth = {
+            "accessToken": "sk-new", "refreshToken": "rt-new",
+            "refreshTokenExpiresAt": 1_700_000_000_700, "expiresAt": 2000,
+        }
         backup = json.dumps({"claudeAiOauth": {
             "refreshTokenExpiresAt": 1_700_000_000_000, "expiresAt": 1000,
         }})
@@ -10581,7 +10619,10 @@ class TestProvenanceGuard:
             temp_home, sample_sequence_data,
         )
         data = switcher._get_sequence_data()
-        live_oauth = {"refreshTokenExpiresAt": live_at, "expiresAt": 2000}
+        live_oauth = {
+            "accessToken": "sk-new", "refreshToken": "rt-new",
+            "refreshTokenExpiresAt": live_at, "expiresAt": 2000,
+        }
         backup = json.dumps({"claudeAiOauth": {
             "refreshTokenExpiresAt": own_at, "expiresAt": 1000,
         }})
