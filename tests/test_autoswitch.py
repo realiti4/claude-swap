@@ -32,6 +32,7 @@ from claude_swap.autoswitch import (
 from claude_swap.json_output import USAGE_FOREIGN_CREDENTIAL, USAGE_TOKEN_EXPIRED
 from claude_swap.usage_store import BACKOFF_CAP_S, FetchRecord, UsageEntry
 from claude_swap.models import Platform
+from claude_swap.process_detection import ClaudeSession
 from claude_swap.settings import AutoSwitchSettings, settings_path
 from claude_swap.switcher import ClaudeAccountSwitcher
 from claude_swap.transfer import FORMAT_VERSION, import_accounts
@@ -76,6 +77,13 @@ def _entry_for(value: dict | str | None, now: float) -> UsageEntry:
     if isinstance(value, str):
         return UsageEntry(sentinel=value)
     return UsageEntry()
+
+
+def _live_session(pid: int) -> ClaudeSession:
+    return ClaudeSession(
+        pid=pid, session_id="s", cwd="/", started_at=0,
+        kind="interactive", entrypoint="cli",
+    )
 
 
 class EngineHarness:
@@ -2809,6 +2817,94 @@ class TestFreshening:
         assert outcome is TickOutcome.BLOCKED
         mock_refresh.assert_not_called()
         assert h.active_number() == 1
+
+    def test_live_session_registered_after_freshen_is_stopped_under_state_lock(
+        self, temp_home
+    ):
+        """A `cswap run` session claimed between _freshen_target and _perform
+        must be caught by the recheck inside _state_lock() instead of being
+        activated as the default login (issue #508)."""
+        h = EngineHarness(temp_home)
+        h.seed(1, "a@example.com")
+        h.seed(2, "b@example.com", expires_at=int(h.clock() * 1000) + 3_600_000)
+        h.make_live("a@example.com", 1)
+
+        lock_held_at_recheck: list[bool] = []
+        in_lock = False
+        real_state_lock = h.engine._state_lock
+
+        from contextlib import contextmanager
+
+        @contextmanager
+        def tracking_state_lock():
+            nonlocal in_lock
+            with real_state_lock():
+                in_lock = True
+                try:
+                    yield
+                finally:
+                    in_lock = False
+
+        target_dir = h.switcher._session_dir("2", "b@example.com")
+        calls = 0
+
+        # _freshen_target and the recheck both read the profile through
+        # scan_live_sessions.
+        def racing_scan(session_dir: Path):
+            nonlocal calls
+            if session_dir != target_dir:
+                return [], 0
+            calls += 1
+            if calls == 1:
+                assert not in_lock  # pre-lock check in _freshen_target
+                return [], 0
+            lock_held_at_recheck.append(in_lock)
+            return [_live_session(4242)], 0
+
+        with patch.object(h.engine, "_state_lock", side_effect=tracking_state_lock), \
+             patch("claude_swap.session.scan_live_sessions", side_effect=racing_scan), \
+             patch.object(h.switcher, "switch_to", wraps=h.switcher.switch_to) as spy_switch:
+            outcome = h.tick_with_usage({"1": _usage(95), "2": _usage(10)})
+
+        assert outcome is TickOutcome.NO_ACTION
+        assert lock_held_at_recheck == [True]
+        spy_switch.assert_not_called()
+        assert h.active_number() == 1
+        assert not h.state().get("lastSwitchAt")
+        no_switches = [e for e in h.events if isinstance(e, NoSwitchEvent)]
+        assert any(
+            e.reason == "live-session" and e.detail == "account 2"
+            for e in no_switches
+        )
+
+    def test_live_session_recheck_blocks_at_limit_escape(self, temp_home):
+        """Unlike cooldown, the live-session guard under _state_lock() applies
+        to at-limit escapes too so dual refresh-token ownership is prevented."""
+        h = EngineHarness(temp_home)
+        h.seed(1, "a@example.com")
+        h.seed(2, "b@example.com", expires_at=int(h.clock() * 1000) + 3_600_000)
+        h.make_live("a@example.com", 1)
+
+        target_dir = h.switcher._session_dir("2", "b@example.com")
+        scans = iter([([], 0), ([_live_session(9001)], 0)])
+
+        with patch(
+            "claude_swap.session.scan_live_sessions",
+            side_effect=lambda d: next(scans) if d == target_dir else ([], 0),
+        ), patch.object(
+            h.switcher, "switch_to", wraps=h.switcher.switch_to
+        ) as spy_switch:
+            outcome = h.tick_with_usage({"1": _usage(100), "2": _usage(10)})
+
+        assert outcome is TickOutcome.NO_ACTION
+        spy_switch.assert_not_called()
+        assert h.active_number() == 1
+        assert any(
+            isinstance(e, NoSwitchEvent)
+            and e.reason == "live-session"
+            and e.detail == "account 2"
+            for e in h.events
+        )
 
     def test_at_limit_says_a_running_session_is_not_rescued(self, temp_home):
         """A switch changes the DEFAULT login. It cannot move a session-mode

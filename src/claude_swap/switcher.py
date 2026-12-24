@@ -1648,8 +1648,10 @@ class ClaudeAccountSwitcher:
                 try:
                     self._delete_account_files(num, email)
                 except Exception as e:
+                    # A refusal lists live sessions, titles included, on later lines.
+                    why = str(e).partition("\n")[0]
                     self._logger.error(
-                        f"Stale backup left under old key {num} ({email}): {e}"
+                        f"Stale backup left under old key {num} ({email}): {why}"
                     )
         # The .prev generations retained while writing the destination keys
         # hold the displaced material — another account's credential (or a
@@ -2095,8 +2097,10 @@ class ClaudeAccountSwitcher:
         try:
             self._delete_account_files(num_src, email)
         except Exception as e:
+            # A refusal lists live sessions, titles included, on later lines.
+            why = str(e).partition("\n")[0]
             self._logger.error(
-                f"Stale backup left under old key {num_src} ({email}): {e}"
+                f"Stale backup left under old key {num_src} ({email}): {why}"
             )
         if creds:
             # Any .prev retained while overwriting a stale target key holds

@@ -3306,6 +3306,18 @@ class AutoSwitchEngine:
                 self._emit(NoSwitchEvent(reason="cooldown"))
                 return TickOutcome.NO_ACTION
 
+            # Recheck live `cswap run` sessions under the state lock so a
+            # session registered after `_freshen_target` ran outside the lock
+            # cannot be activated as the default login too.
+            if (
+                self.switcher.account_kind_for(number) != "api_key"
+                and self.switcher.live_session_pids_for(number, email)
+            ):
+                self._emit(
+                    NoSwitchEvent(reason="live-session", detail=f"account {number}")
+                )
+                return TickOutcome.NO_ACTION
+
             # A stopped engine must not act: `stop()` only asks the loop to
             # exit, a tick in flight runs on, and every caller builds the
             # successor right after. Tested under the state lock, so the

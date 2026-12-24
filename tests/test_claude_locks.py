@@ -542,6 +542,68 @@ class TestProperLockfile:
             assert time.time() - lock_dir.stat().st_mtime < 5.0
         assert not takeover.exists()
 
+    def test_stale_lock_holding_a_file_is_set_aside(self, lock_dir):
+        lock_dir.mkdir()
+        (lock_dir / "owner").write_text("kept")
+        past = time.time() - 30
+        os.utime(lock_dir, (past, past))
+        with proper_lockfile(lock_dir, timeout=2.0):
+            assert list(lock_dir.iterdir()) == []
+        (aside,) = lock_dir.parent.glob(f"{lock_dir.name}.set-aside-*")
+        assert (aside / "owner").read_text() == "kept"
+
+    def test_fresh_lock_holding_a_file_is_never_taken(self, lock_dir):
+        lock_dir.mkdir()
+        (lock_dir / "owner").write_text("kept")
+        with pytest.raises(ClaudeCodeLockTimeout):
+            with proper_lockfile(lock_dir, timeout=0.2):
+                pass
+        assert (lock_dir / "owner").read_text() == "kept"
+        assert list(lock_dir.parent.glob("*.set-aside-*")) == []
+
+    def test_lock_holding_a_file_refreshed_mid_takeover_is_left_alone(
+        self, lock_dir, monkeypatch
+    ):
+        """The holder's heartbeat lands after the failed rmdir, so the lock is
+        live by the time of the rename."""
+        lock_dir.mkdir()
+        (lock_dir / "owner").write_text("kept")
+        past = time.time() - 30
+        os.utime(lock_dir, (past, past))
+
+        real_rmdir = os.rmdir
+
+        def rmdir_then_heartbeat(path, *a, **k):
+            try:
+                return real_rmdir(path, *a, **k)
+            except OSError:
+                if os.fspath(path) == os.fspath(lock_dir):
+                    os.utime(lock_dir)
+                raise
+
+        monkeypatch.setattr(claude_locks.os, "rmdir", rmdir_then_heartbeat)
+        with pytest.raises(ClaudeCodeLockTimeout):
+            with proper_lockfile(lock_dir, timeout=0.2):
+                pass
+        assert (lock_dir / "owner").read_text() == "kept"
+        assert list(lock_dir.parent.glob("*.set-aside-*")) == []
+
+    def test_dead_takeover_dir_holding_a_file_does_not_block_takeover(
+        self, lock_dir
+    ):
+        lock_dir.mkdir()
+        takeover = lock_dir.with_name(lock_dir.name + claude_locks.TAKEOVER_SUFFIX)
+        takeover.mkdir()
+        (takeover / "owner").write_text("kept")
+        past = time.time() - 30
+        os.utime(lock_dir, (past, past))
+        os.utime(takeover, (past, past))
+        with proper_lockfile(lock_dir, timeout=2.0):
+            pass
+        assert not takeover.exists()
+        (aside,) = lock_dir.parent.glob(f"{takeover.name}.set-aside-*")
+        assert (aside / "owner").read_text() == "kept"
+
     @pytest.mark.parametrize("dead", [True, False], ids=["dead", "fresh"])
     @pytest.mark.parametrize(
         "kind",
@@ -839,6 +901,33 @@ class TestEveryArmOfTheLoopBacksOff:
             f"{tries['n']} rmdir attempts in a 0.3s budget — the arm that "
             "cannot remove a stale lock backed off less than it claims to"
         )
+
+    def test_the_rename_refusal_does_not_spin(self, tmp_path, monkeypatch):
+        """A stale lock holding a file whose rename is refused (a Windows
+        sharing violation) is waited on like one that cannot be removed."""
+        target = tmp_path / "target.lock"
+        target.mkdir()
+        (target / "owner").write_text("kept")
+        stale = time.time() - 60
+        os.utime(target, (stale, stale))
+
+        tries = {"n": 0}
+        real_rename = os.rename
+
+        def refusing(src, dst, *a, **k):
+            if os.fspath(src) != os.fspath(target):
+                return real_rename(src, dst, *a, **k)
+            tries["n"] += 1
+            raise PermissionError(errno.EACCES, "in use by another process")
+
+        monkeypatch.setattr(claude_locks.os, "rename", refusing)
+        _scripted_time(monkeypatch, 0.3)
+        with pytest.raises(ClaudeCodeLockTimeout):
+            with proper_lockfile(target, timeout=0.3, staleness=1.0):
+                pass
+
+        assert 1 < tries["n"] <= 20, f"{tries['n']} rename attempts in 0.3s"
+        assert (target / "owner").read_text() == "kept"
 
     def test_the_swept_name_arm_sleeps_only_what_is_left(
         self, tmp_path, monkeypatch
