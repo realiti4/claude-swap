@@ -9857,6 +9857,66 @@ class TestProvenanceGuard:
         assert verdict == ("foreign-synced", "2")
         assert creds_store[("1", "test@example.com")] == g1
 
+    @staticmethod
+    def _setup_token(mcp: str | None = None, refresh: str | None = None) -> str:
+        blob: dict = {"claudeAiOauth": {"accessToken": "sk-ant-oat01-one"}}
+        if refresh:
+            blob["claudeAiOauth"]["refreshToken"] = refresh
+        if mcp:
+            blob["mcpOAuth"] = {"server": {"refreshToken": mcp}}
+        return json.dumps(blob)
+
+    def test_setup_token_with_changed_shared_fields_is_the_slots_own(
+        self, temp_home, mock_claude_config, sample_sequence_data,
+    ):
+        """A setup token has no refresh token, so its fingerprint covers the
+        shared fields that activation merges into the live login."""
+        switcher, creds_store, configs_store = self._setup_two_accounts(
+            temp_home, sample_sequence_data,
+        )
+        creds_store[("1", "test@example.com")] = self._setup_token()
+        configs_store[("1", "test@example.com")] = mock_claude_config.read_text()
+        live_state = {"creds": self._setup_token(mcp="gen-1")}
+        patches = self._install_store_patches(
+            switcher, creds_store, configs_store, live_state,
+        )
+        warnings = []
+        try:
+            warnings += self._run_switch(switcher)["warnings"]
+            with patch.object(switcher, "list_accounts"), patch(
+                "claude_swap.oauth.fetch_oauth_profile", return_value=None
+            ):
+                switcher._perform_switch("1", emit_output=False)
+            live = json.loads(live_state["creds"])
+            live["mcpOAuth"] = {"server": {"refreshToken": "gen-2"}}
+            live_state["creds"] = json.dumps(live)
+            warnings += self._run_switch(switcher)["warnings"]
+        finally:
+            for p in patches:
+                p.stop()
+        assert warnings == []
+        assert switcher.list_unclaimed_credentials() == {}
+
+    def test_a_live_blob_without_a_refresh_token_is_not_a_full_logins_bytes(
+        self, temp_home, mock_claude_config, sample_sequence_data,
+    ):
+        switcher, creds_store, configs_store = self._setup_two_accounts(
+            temp_home, sample_sequence_data,
+        )
+        creds_store[("1", "test@example.com")] = self._setup_token(refresh="rt-1")
+        live = self._setup_token(mcp="gen-1")
+        patches = self._install_store_patches(
+            switcher, creds_store, configs_store, {"creds": live},
+        )
+        try:
+            verdict = switcher._attribute_live_credential(
+                "1", "test@example.com", live, {}, sample_sequence_data,
+            )
+        finally:
+            for p in patches:
+                p.stop()
+        assert verdict == ("unresolved", None)
+
     def test_stamp_rescue_answers_a_login_without_ids(
         self, temp_home, mock_claude_config, sample_sequence_data,
     ):

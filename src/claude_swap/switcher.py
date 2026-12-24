@@ -9057,7 +9057,17 @@ class ClaudeAccountSwitcher:
             live_oauth.get("accessToken") or live_oauth.get("refreshToken")
         ):
             return ("wiped", None)
-        if live_oauth is None and backup and oauth.extract_oauth_data(backup):
+        stored = oauth.extract_oauth_data(backup) if backup else None
+        # A setup token's fingerprint covers the whole blob, so compare the
+        # token itself. Activation takes the shared fields from the live
+        # store, so the backup needs no write.
+        if (
+            live_oauth and stored
+            and not (live_oauth.get("refreshToken") or stored.get("refreshToken"))
+            and live_oauth.get("accessToken") == stored.get("accessToken")
+        ):
+            return ("own-bytes", None)
+        if live_oauth is None and stored:
             # Only the asymmetry — nothing to preserve on the live side, a
             # refresh token to lose on the slot's — is the
             # destruction case.
