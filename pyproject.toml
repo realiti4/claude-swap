@@ -38,8 +38,7 @@ menubar = ["rumps>=0.4.0"]
 # and `_pointer_owner` are not covered either: absent below 0.1.223, 0.1.215
 # and 0.1.232, `_ask` answers None there -- `_pointer_owner` absent skips the
 # carry outright -- and every caller reads None as the behaviour it had
-# before the seam existed. Degraded, not a TypeError -- which is what keeps
-# this floor a correctness one.
+# before the seam existed, so no command fails or answers wrong without them.
 #
 # 0.1.438 is where `pin_state` lives, which `cswap pin --state` asks. An older
 # release raises nothing: the command answers from cswap's own files, NOT-OK

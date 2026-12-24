@@ -3835,10 +3835,10 @@ class TestClearRunsWithTheExtraGone:
         )
 
     def test_the_installed_package_carries_the_pin_cleared_marker_contract(self, tmp_path):
-        """The `pin` extra's floor is the release where `apply_pin` takes the
-        keyword-only `everywhere`: only from there does the set arm unlink the
-        `pin-cleared` marker `--clear` writes. Below it a re-pin leaves the
-        marker and the host reads as cleared after a successful pin.
+        """The `pin` extra's floor is at or above the release where `apply_pin`
+        takes the keyword-only `everywhere`: only from there does the set arm
+        unlink the `pin-cleared` marker `--clear` writes. Below it a re-pin
+        leaves the marker and the host reads as cleared after a successful pin.
 
         And the half the signature cannot show: its READER honours the marker.
         The record is readable without it, so the marker is what reads None."""
@@ -12998,6 +12998,10 @@ class TestThePinStateVerb:
         verb asks, in the shape the verb calls it."""
         from cswap_pin import proxy
 
+        from claude_swap import pin
+
+        # `_impl` refuses on Windows before it looks for the package.
+        monkeypatch.setattr(pin, "_impl", lambda: proxy)
         sw = self._sw(tmp_path, monkeypatch, record=True)
         word, detail = proxy.pin_state(sw)
         assert self._state(sw, capsys) == (word, detail + "\n")
