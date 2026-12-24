@@ -2774,6 +2774,85 @@ class TestFreshening:
         mock_refresh.assert_not_called()
         assert h.active_number() == 1
 
+    def test_live_session_registered_after_freshen_is_stopped_under_state_lock(
+        self, temp_home
+    ):
+        """A `cswap run` session claimed between _freshen_target and _perform
+        must be caught by the recheck inside _state_lock() instead of being
+        activated as the default login (issue #508)."""
+        h = EngineHarness(temp_home)
+        h.seed(1, "a@example.com")
+        h.seed(2, "b@example.com", expires_at=int(h.clock() * 1000) + 3_600_000)
+        h.make_live("a@example.com", 1)
+
+        lock_held_at_recheck: list[bool] = []
+        in_lock = False
+        real_state_lock = h.engine._state_lock
+
+        from contextlib import contextmanager
+
+        @contextmanager
+        def tracking_state_lock():
+            nonlocal in_lock
+            with real_state_lock():
+                in_lock = True
+                try:
+                    yield
+                finally:
+                    in_lock = False
+
+        calls = 0
+
+        def racing_pids(number: str, email: str) -> list[int]:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                assert not in_lock  # pre-lock check in _freshen_target
+                return []
+            lock_held_at_recheck.append(in_lock)
+            return [4242]
+
+        with patch.object(h.engine, "_state_lock", side_effect=tracking_state_lock), \
+             patch.object(h.switcher, "live_session_pids_for", side_effect=racing_pids), \
+             patch.object(h.switcher, "switch_to", wraps=h.switcher.switch_to) as spy_switch:
+            outcome = h.tick_with_usage({"1": _usage(95), "2": _usage(10)})
+
+        assert outcome is TickOutcome.NO_ACTION
+        assert lock_held_at_recheck == [True]
+        spy_switch.assert_not_called()
+        assert h.active_number() == 1
+        assert not h.state().get("lastSwitchAt")
+        no_switches = [e for e in h.events if isinstance(e, NoSwitchEvent)]
+        assert any(
+            e.reason == "live-session" and e.detail == "account 2"
+            for e in no_switches
+        )
+
+    def test_live_session_recheck_blocks_at_limit_escape(self, temp_home):
+        """Unlike cooldown, the live-session guard under _state_lock() applies
+        to at-limit escapes too so dual refresh-token ownership is prevented."""
+        h = EngineHarness(temp_home)
+        h.seed(1, "a@example.com")
+        h.seed(2, "b@example.com", expires_at=int(h.clock() * 1000) + 3_600_000)
+        h.make_live("a@example.com", 1)
+
+        with patch.object(
+            h.switcher, "live_session_pids_for", side_effect=[[], [9001]]
+        ), patch.object(
+            h.switcher, "switch_to", wraps=h.switcher.switch_to
+        ) as spy_switch:
+            outcome = h.tick_with_usage({"1": _usage(100), "2": _usage(10)})
+
+        assert outcome is TickOutcome.NO_ACTION
+        spy_switch.assert_not_called()
+        assert h.active_number() == 1
+        assert any(
+            isinstance(e, NoSwitchEvent)
+            and e.reason == "live-session"
+            and e.detail == "account 2"
+            for e in h.events
+        )
+
 
 class TestQuarantineLifecycle:
     def test_quarantine_persists_across_engine_instances(self, harness):
