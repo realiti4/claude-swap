@@ -2958,7 +2958,7 @@ class ClaudeAccountSwitcher:
                     # (`cswap unclaimed --purge`).
                     self._logger.info(
                         "Account %s's stashed successor is unreadable; "
-                        "deferring the refresh.", account_num, exc_info=True,
+                        "deferring the refresh.", account_num,
                     )
                     return oauth.RefreshOutcome(None, "stash-unreadable")
                 if adopted_creds is not None:
@@ -3063,7 +3063,7 @@ class ClaudeAccountSwitcher:
             # pass re-reads a slot that is already fresh.
             self._logger.warning(
                 "Pre-consume window failed for account %s; deferring.",
-                account_num, exc_info=True,
+                account_num,
             )
             return oauth.RefreshOutcome(None, "transient")
 
@@ -3232,7 +3232,7 @@ class ClaudeAccountSwitcher:
             # only in this return value — say so loudly.
             self._logger.warning(
                 "Persisting account %s's refreshed credential failed; "
-                "stashing instead.", account_num, exc_info=True,
+                "stashing instead.", account_num,
             )
             try:
                 stash_successor(
@@ -3250,7 +3250,7 @@ class ClaudeAccountSwitcher:
                     "Account %s's consumed successor could not be persisted "
                     "or stashed — it survives only for this pass. Fix the "
                     "storage failure, then `cswap login %s` if the slot "
-                    "strikes.", account_num, account_num, exc_info=True,
+                    "strikes.", account_num, account_num,
                 )
         if stashed_reason in _DEMOTING_STASH_REASONS:
             # The successor is parked, not persisted: the slot still holds the
@@ -3302,7 +3302,7 @@ class ClaudeAccountSwitcher:
         try:
             live = self._read_active_credentials()
         except Exception:
-            self._logger.debug("live credential read failed", exc_info=True)
+            self._logger.debug("Live credential read failed")
             return None
         if live.value is None or live.keychain_unavailable or live.degraded:
             return None
@@ -4227,7 +4227,7 @@ class ClaudeAccountSwitcher:
         try:
             active = self._read_active_credentials()
         except Exception:
-            self._logger.debug("live credential read failed", exc_info=True)
+            self._logger.debug("Live credential read failed")
             return label_slot, None
         live = active.value
         if not live or active.keychain_unavailable or active.degraded:
@@ -6476,7 +6476,7 @@ class ClaudeAccountSwitcher:
             # account). Config/lock-file I/O errors land here.
             self._logger.warning(
                 "Active-token refresh for account %s failed unexpectedly; "
-                "deferring to the next pass.", account_num, exc_info=True,
+                "deferring to the next pass.", account_num,
             )
             return _defer(force_refresh)
 
@@ -6634,7 +6634,7 @@ class ClaudeAccountSwitcher:
             self._logger.warning(
                 "Backup resync for account %s failed; the recovery branch's "
                 "newer-generation check still guards the next expiry.",
-                account_num, exc_info=True,
+                account_num,
             )
 
     def _static_usage_sentinel(
@@ -6748,7 +6748,7 @@ class ClaudeAccountSwitcher:
                 adopted = self._adopt_session_credential(str(num), email, org_uuid)
             except LockError:
                 adopted = None
-            except Exception as e:
+            except Exception:
                 # Never raises: this runs one worker per slot under
                 # ``_run_usage_fetches``'s executor.map, where a raise
                 # discards every slot's result for the pass (and the auto
@@ -6756,7 +6756,7 @@ class ClaudeAccountSwitcher:
                 # file write, and the lock file's own open can fail likewise.
                 self._logger.warning(
                     f"Could not adopt account {num}'s session profile "
-                    f"credential into its backup: {e}"
+                    "credential into its backup"
                 )
                 adopted = None
             if adopted:
@@ -7274,10 +7274,10 @@ class ClaudeAccountSwitcher:
                 )
         except LockError:
             adopted = None
-        except (ClaudeSwitchError, OSError) as e:
+        except (ClaudeSwitchError, OSError):
             self._logger.warning(
                 f"Could not adopt account {slot}'s session profile "
-                f"credential into its backup: {e}"
+                "credential into its backup"
             )
             adopted = None
         if not adopted:
@@ -8750,11 +8750,11 @@ class ClaudeAccountSwitcher:
             return result  # raw API key / garbled JSON — nothing to resolve
         try:
             result["resolved"] = oauth.fetch_oauth_profile(access_token)
-        except Exception as e:
+        except Exception:
             # fetch_oauth_profile swallows its own failures; this belt keeps
             # the invariant structural — the oracle is advisory and must
             # never fail a switch.
-            self._logger.debug(f"Profile resolution raised: {e!r}")
+            self._logger.debug("Profile resolution raised")
         return result
 
     def _classify_outgoing_credential(
@@ -9176,7 +9176,7 @@ class ClaudeAccountSwitcher:
             self._logger.warning(
                 "Could not advance account %s's backup to its newer live "
                 "credential; the safety copy keeps it.",
-                foreign_slot, exc_info=True,
+                foreign_slot,
             )
             return False
 
@@ -9677,20 +9677,21 @@ class ClaudeAccountSwitcher:
                 )
 
             except Exception as e:
-                self._logger.error(f"Switch failed: {e}, attempting rollback")
+                cause = str(e) if isinstance(e, ClaudeSwitchError) else type(e).__name__
+                self._logger.error("Switch failed: %s, attempting rollback", cause)
                 if transaction.completed_steps:
                     success = transaction.rollback(self)
                     if success:
                         self._logger.info("Rollback successful")
                         raise SwitchError(
-                            f"Switch failed and was rolled back: {e}"
-                        )
+                            f"Switch failed and was rolled back: {cause}"
+                        ) from None
                     else:
                         self._logger.error("Rollback failed!")
                         raise SwitchError(
-                            f"Switch failed and rollback also failed: {e}. "
-                            f"Manual recovery may be needed."
-                        )
+                            f"Switch failed and rollback also failed: {cause}. "
+                            "Manual recovery may be needed."
+                        ) from None
                 raise
 
         # Lock released. Safe to do network I/O and let persist callbacks
@@ -9701,8 +9702,8 @@ class ClaudeAccountSwitcher:
             print(f"{accent('Switched to')} Account-{target_account} ({target_email})")
             try:
                 self.list_accounts()
-            except Exception as e:
-                self._logger.warning(f"Post-switch usage display failed: {e!r}")
+            except Exception:
+                self._logger.warning("Post-switch usage display failed")
                 print(dimmed("  (usage display unavailable — run `cswap --list` to retry)"))
             print()
             self._print_switch_followup()
@@ -9812,16 +9813,16 @@ class ClaudeAccountSwitcher:
                     current_account or "unmanaged",
                     None,
                 )
-            except Exception as e:
+            except Exception:
                 if not force_activate:
                     raise SwitchError(
                         "Could not preserve the live credential before "
-                        f"activation (safety-copy write failed: {e}); "
+                        "activation (safety-copy write failed); "
                         "aborting rather than destroying it"
-                    )
+                    ) from None
                 msg = (
                     "Could not preserve the replaced live credential "
-                    f"(safety-copy write failed: {e}) — proceeding "
+                    "(safety-copy write failed) — proceeding "
                     "because --force explicitly rewrites the live login."
                 )
                 if emit_output:
@@ -9897,9 +9898,9 @@ class ClaudeAccountSwitcher:
             if creds_written and rollback_creds is not None:
                 try:
                     self._write_credentials(rollback_creds)
-                except Exception as e:
+                except Exception:
                     self._logger.error(
-                        f"Failed to rollback credentials: {e}"
+                        "Failed to rollback credentials"
                     )
             raise
 
