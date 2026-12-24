@@ -1,0 +1,11 @@
+Tokens this computer sent per window (input + cache): the use, not the limit|
+  3  ultra3@example.com  · Ultra                                             peak   last    now|
+     ├ billing                                             ░▇▄█▄▇▄█▄▇▆▆▆│▅   1.1G   780M   624M|
+     ├ 7d      ░▂▃▇▆▇▃▂▃▆▄▅█▆▆▁▆▆▁▆▆█▅▄▆▃▂▃▇▆▇▃▂▃▆▄▅█▆▆▁▆▆▁▆▆█▅▄▆▃▂▃▇▆▇▃│_   300M   120M      0  60%|
+     └ Fable   ░▂▃▇▆▇▃▂▃▆▄▅█▆▆▁▆▆▁▆▆█▅▄▆▃▂▃▇▆▇▃▂▃▆▄▅█▆▆▁▆▆▁▆▆█▅▄▆▃▂▃▇▆▇▃│_   100M    40M      0  99%|
+│ now: right of it the window still running. Columns: billing periods; weeks (7d|
+and scoped windows share them).|
+Each row is scaled to its peak. _ nothing sent.|
+░ began before the history (Nov 5).|
+Per-account figures are an estimate: each request is credited from cswap's|
+switch log, and the server's usage reading wins where they disagree.|

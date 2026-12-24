@@ -1,0 +1,46 @@
+{
+  "schemaVersion": 1,
+  "active": {
+    "number": 1,
+    "email": "test@example.com",
+    "organizationName": "",
+    "organizationUuid": "",
+    "isOrganization": false,
+    "managed": true,
+    "usageStatus": "ok",
+    "usage": {
+      "fiveHour": {
+        "pct": 10,
+        "resetsAt": "2026-12-10T11:40:30Z",
+        "countdown": "3h 0m",
+        "clock": "12:40"
+      },
+      "sevenDay": {
+        "pct": 50,
+        "resetsAt": "2026-12-12T08:40:30Z",
+        "countdown": "2d 0h",
+        "clock": "Dec 12 09:40",
+        "expectedPct": 71.4,
+        "aheadOfPace": false,
+        "projectedExhaustionAt": "2026-12-15T08:39:30Z",
+        "willLastToReset": true
+      },
+      "scoped": [
+        {
+          "pct": 40.0,
+          "resetsAt": "2026-12-12T08:40:30Z",
+          "countdown": "2d 0h",
+          "clock": "Dec 12 09:40",
+          "expectedPct": 71.4,
+          "aheadOfPace": false,
+          "projectedExhaustionAt": "2026-12-17T20:39:15Z",
+          "willLastToReset": true,
+          "name": "Fable"
+        }
+      ]
+    },
+    "usageFetchedAt": "2026-12-10T08:40:00Z",
+    "usageAgeSeconds": 0.0
+  },
+  "totalManagedAccounts": 2
+}

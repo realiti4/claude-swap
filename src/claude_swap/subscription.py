@@ -3,7 +3,9 @@
 The plan comes from ``GET /api/oauth/profile`` — the same endpoint
 :func:`oauth.fetch_oauth_profile` calls to resolve identity. That function
 returns only the identity it needs; the response carries a good deal more, of
-which five ``organization`` fields are kept here.
+which six ``organization`` fields are kept here. ``subscription_created_at``
+is the one Claude Code 2.1.287 reads for its own ``subscriptionCreatedAt``;
+the token figures of ``cswap list`` take the billing period's start from it.
 
 Measured shapes, one account each:
 
@@ -48,6 +50,7 @@ from __future__ import annotations
 import json
 import logging
 import time
+from datetime import datetime, timezone
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -107,6 +110,7 @@ _KEPT_FIELDS = (
     ("billing_type", "billingType"),
     ("subscription_status", "subscriptionStatus"),
     ("plan_display_name", "planDisplayName"),
+    ("subscription_created_at", "subscriptionCreatedAt"),
 )
 
 
@@ -218,6 +222,33 @@ def is_expired(plan: dict | None) -> bool:
         and plan.get("subscriptionStatus") == "canceled"
         and plan.get("tier") == FREE_TIER
     )
+
+
+def billing_anchor(record: object) -> float | None:
+    """Return when the stored plan's subscription began, in epoch seconds.
+
+    That is the anchor the billing period of ``cswap list``'s token figures
+    is taken to renew on. None when the record carries no readable
+    ``subscriptionCreatedAt`` or the subscription has lapsed, in which case
+    the views fall back to a setting or the calendar month
+    (``token_windows.period_start``). A time without a zone is read as UTC.
+    """
+    if not valid_record(record):
+        return None
+    plan = record["plan"]
+    if is_expired(plan):
+        return None
+    value = plan.get("subscriptionCreatedAt")
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        created = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if created.tzinfo is None:
+        # A time without a zone is UTC, as Claude Code 2.1.287 reads this field.
+        created = created.replace(tzinfo=timezone.utc)
+    return created.timestamp()
 
 
 def identity_key(email: str, org_uuid: str | None) -> str:

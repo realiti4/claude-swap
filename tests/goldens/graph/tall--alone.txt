@@ -1,0 +1,11 @@
+Tokens this computer sent per window (input + cache): the use, not the limit|
+  1  one@example.com|
+     billing  5.1M ┤       │█  now 5.1M|
+                   ┤       │█|
+                 0 ┤░      │█|
+                    Nov 1  │Dec 1|
+│ now: right of it the window still running. Columns: billing periods.|
+Each measure is scaled to the peak on its axis.|
+░ began before the history (Nov 10).|
+Per-account figures are an estimate: each request is credited from cswap's|
+switch log, and the server's usage reading wins where they disagree.|

@@ -1,0 +1,19 @@
+Tokens from this computer's Claude Code logs, last 192h (sent = input + cache read + cache write; received = output)|
+Per-account figures are an estimate: each request is credited from cswap's switch log, and the server's usage reading wins where they disagree.|
+  account       sent  received  prompts  calls cache hit|
+  #1            5.2G     17.9M        6      6      100%|
+  #10          72.0M    330.0k        1      1      100%|
+  #12           4.0M     45.2k        1      1      100%|
+  #13            812        96        1      1        0%|
+  #2           32.4M    123.4k        2      2      100%|
+  #3          305.0M      2.0M        2      2      100%|
+  #4           41.0M    225.0k        3      3      100%|
+  #5            1.1G      4.0M        2      2      100%|
+  #7          900.2k      7.0k        1      1      100%|
+  #8            2.0M      8.1k        1      1      100%|
+|
+  time        acct   project          model      calls     sent    recv peak ctx|
+  12-10 07:10 #2     work             opus 5.5       1     1.4M    3.4k     1.4M|
+  12-10 08:10 #1     work             opus 5.5       1   120.0M  640.0k   120.0M|
+  12-10 09:00 #1     work             fable 5.1      1     8.4M   52.0k     8.4M|
+Only this computer is visible; claude.ai or other machines on the same accounts are not.|

@@ -1,0 +1,32 @@
+Tokens from this computer's Claude Code logs, last 24h (sent = input + cache read + cache write; received = output)|
+Per-account figures are an estimate: each request is credited from cswap's switch log, and the server's usage reading wins where they disagree.|
+  account       sent  received  prompts  calls cache hit|
+  #1            5.1M     46.5k       30     30       91%|
+|
+  time        acct   project          model      calls     sent    recv peak ctx|
+  12-09 14:25 #1     work             opus 5.5       1    66.0k     600    66.0k|
+  12-09 15:10 #1     work             opus 5.5       1    77.0k     700    77.0k|
+  12-09 15:55 #1     work             opus 5.5       1    88.0k     800    88.0k|
+  12-09 16:40 #1     work             opus 5.5       1    99.0k     900    99.0k|
+  12-09 17:25 #1     work             opus 5.5       1   110.0k    1.0k   110.0k|
+  12-09 18:10 #1     work             opus 5.5       1   121.0k    1.1k   121.0k|
+  12-09 18:55 #1     work             opus 5.5       1   132.0k    1.2k   132.0k|
+  12-09 19:40 #1     work             opus 5.5       1   143.0k    1.3k   143.0k|
+  12-09 20:25 #1     work             opus 5.5       1   154.0k    1.4k   154.0k|
+  12-09 21:10 #1     work             opus 5.5       1   165.0k    1.5k   165.0k|
+  12-09 21:55 #1     work             opus 5.5       1   176.0k    1.6k   176.0k|
+  12-09 22:40 #1     work             opus 5.5       1   187.0k    1.7k   187.0k|
+  12-09 23:25 #1     work             opus 5.5       1   198.0k    1.8k   198.0k|
+  12-10 00:10 #1     work             opus 5.5       1   209.0k    1.9k   209.0k|
+  12-10 00:55 #1     work             opus 5.5       1   220.0k    2.0k   220.0k|
+  12-10 01:40 #1     work             opus 5.5       1   231.0k    2.1k   231.0k|
+  12-10 02:25 #1     work             opus 5.5       1   242.0k    2.2k   242.0k|
+  12-10 03:10 #1     work             opus 5.5       1   253.0k    2.3k   253.0k|
+  12-10 03:55 #1     work             opus 5.5       1   264.0k    2.4k   264.0k|
+  12-10 04:40 #1     work             opus 5.5       1   275.0k    2.5k   275.0k|
+  12-10 05:25 #1     work             opus 5.5       1   286.0k    2.6k   286.0k|
+  12-10 06:10 #1     work             opus 5.5       1   297.0k    2.7k   297.0k|
+  12-10 06:55 #1     work             opus 5.5       1   308.0k    2.8k   308.0k|
+  12-10 07:40 #1     work             opus 5.5       1   319.0k    2.9k   319.0k|
+  12-10 08:25 #1     work             opus 5.5       1   330.0k    3.0k   330.0k|
+Only this computer is visible; claude.ai or other machines on the same accounts are not.|

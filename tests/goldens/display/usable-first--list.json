@@ -1,0 +1,830 @@
+{
+  "schemaVersion": 1,
+  "activeAccountNumber": 1,
+  "accounts": [
+    {
+      "number": 2,
+      "email": "dev@example.com",
+      "organizationName": "",
+      "organizationUuid": "org-dev",
+      "isOrganization": true,
+      "active": false,
+      "usageStatus": "ok",
+      "usage": {
+        "fiveHour": {
+          "pct": 8,
+          "resetsAt": "2026-12-10T10:30:00Z",
+          "countdown": "1h 50m",
+          "clock": "11:30"
+        },
+        "sevenDay": {
+          "pct": 21,
+          "resetsAt": "2026-12-13T08:40:00Z",
+          "countdown": "3d 0h",
+          "clock": "Dec 13 09:40",
+          "expectedPct": 57.1,
+          "aheadOfPace": false,
+          "projectedExhaustionAt": "2026-12-25T09:48:34Z",
+          "willLastToReset": true
+        },
+        "spend": {
+          "used": 1.5,
+          "limit": 10.0,
+          "pct": 15,
+          "currency": "USD",
+          "resetsAt": "2027-01-01T00:00:00Z",
+          "countdown": "21d 15h",
+          "clock": "Jan 1 01:00"
+        }
+      },
+      "plan": {
+        "label": "Pro",
+        "tier": "default_claude_ai",
+        "organizationType": "claude_pro",
+        "billingType": "stripe_subscription",
+        "subscriptionStatus": "active",
+        "planDisplayName": "Pro",
+        "subscriptionCreatedAt": "2024-11-08T14:05:00Z",
+        "expired": false,
+        "fetchedAt": "2026-12-10T08:30:00Z"
+      },
+      "tokens": {
+        "anchor": "subscription",
+        "period": {
+          "start": "2026-12-08T14:00:00Z",
+          "sent": 1400420,
+          "received": 3400,
+          "complete": true
+        },
+        "previousPeriod": {
+          "start": "2026-11-08T14:00:00Z",
+          "end": "2026-12-08T14:00:00Z",
+          "sent": 31001500,
+          "received": 120000,
+          "complete": true
+        },
+        "fiveHour": {
+          "start": "2026-12-10T05:30:00Z",
+          "sent": 1400420,
+          "received": 3400,
+          "complete": true
+        },
+        "sevenDay": {
+          "start": "2026-12-06T08:40:00Z",
+          "sent": 32401920,
+          "received": 123400,
+          "complete": true
+        }
+      },
+      "usageFetchedAt": "2026-12-10T08:40:00Z",
+      "usageAgeSeconds": 0.0
+    },
+    {
+      "number": 3,
+      "email": "dev@example.com",
+      "organizationName": "Acme Corp",
+      "organizationUuid": "org-acme",
+      "isOrganization": true,
+      "active": false,
+      "usageStatus": "ok",
+      "usage": {
+        "fiveHour": {
+          "pct": 12,
+          "resetsAt": "2026-12-10T12:50:00Z",
+          "countdown": "4h 10m",
+          "clock": "13:50"
+        },
+        "scoped": [
+          {
+            "pct": 55,
+            "resetsAt": "2026-12-12T08:40:00Z",
+            "countdown": "2d 0h",
+            "clock": "Dec 12 09:40",
+            "expectedPct": 71.4,
+            "aheadOfPace": false,
+            "projectedExhaustionAt": "2026-12-14T10:50:54Z",
+            "willLastToReset": true,
+            "name": "Fable"
+          }
+        ]
+      },
+      "alias": "acme",
+      "plan": {
+        "label": "Team",
+        "tier": "default_claude_max_5x",
+        "organizationType": "claude_team",
+        "billingType": "stripe_subscription",
+        "subscriptionStatus": "active",
+        "planDisplayName": "Team",
+        "expired": false,
+        "fetchedAt": "2026-12-10T08:30:00Z"
+      },
+      "tokens": {
+        "anchor": "calendar",
+        "period": {
+          "start": "2026-11-30T23:00:00Z",
+          "sent": 1555001900,
+          "received": 5120000,
+          "complete": true
+        },
+        "previousPeriod": {
+          "start": "2026-10-31T23:00:00Z",
+          "end": "2026-11-30T23:00:00Z",
+          "sent": 0,
+          "received": 0,
+          "complete": true
+        },
+        "fiveHour": {
+          "start": "2026-12-10T07:50:00Z",
+          "sent": 0,
+          "received": 0,
+          "complete": true
+        },
+        "scoped": [
+          {
+            "name": "Fable",
+            "start": "2026-12-05T08:40:00Z",
+            "sent": 300000800,
+            "received": 2000000,
+            "complete": true
+          }
+        ]
+      },
+      "usageFetchedAt": "2026-12-10T08:40:00Z",
+      "usageAgeSeconds": 0.0
+    },
+    {
+      "number": 4,
+      "email": "ops@globex.example",
+      "organizationName": "Globex",
+      "organizationUuid": "org-globex",
+      "isOrganization": true,
+      "active": false,
+      "usageStatus": "ok",
+      "usage": {
+        "fiveHour": {
+          "pct": null,
+          "resetsAt": "2026-12-10T10:40:00Z",
+          "countdown": "2h 0m",
+          "clock": "11:40"
+        },
+        "sevenDay": {
+          "pct": 18,
+          "resetsAt": "2026-12-16T08:40:00Z",
+          "countdown": "6d 0h",
+          "clock": "Dec 16 09:40"
+        },
+        "scoped": [
+          {
+            "pct": 9,
+            "resetsAt": "2026-12-16T08:40:00Z",
+            "countdown": "6d 0h",
+            "clock": "Dec 16 09:40",
+            "name": "Fable"
+          }
+        ]
+      },
+      "plan": {
+        "label": "Enterprise",
+        "tier": "default_claude_zero",
+        "organizationType": "claude_enterprise",
+        "billingType": "stripe_subscription",
+        "subscriptionStatus": "active",
+        "subscriptionCreatedAt": "2025-01-05T23:20:00Z",
+        "expired": false,
+        "fetchedAt": "2026-12-10T08:30:00Z"
+      },
+      "tokens": {
+        "anchor": "subscription",
+        "period": {
+          "start": "2026-12-05T23:00:00Z",
+          "sent": 41001550,
+          "received": 225000,
+          "complete": true
+        },
+        "previousPeriod": {
+          "start": "2026-11-05T23:00:00Z",
+          "end": "2026-12-05T23:00:00Z",
+          "sent": 0,
+          "received": 0,
+          "complete": true
+        },
+        "fiveHour": {
+          "start": "2026-12-10T05:40:00Z",
+          "sent": 3000350,
+          "received": 11000,
+          "complete": true
+        },
+        "sevenDay": {
+          "start": "2026-12-09T08:40:00Z",
+          "sent": 41001550,
+          "received": 225000,
+          "complete": true
+        },
+        "scoped": [
+          {
+            "name": "Fable",
+            "start": "2026-12-09T08:40:00Z",
+            "sent": 12000500,
+            "received": 64000,
+            "complete": true
+          }
+        ]
+      },
+      "usageFetchedAt": "2026-12-10T08:36:00Z",
+      "usageAgeSeconds": 240
+    },
+    {
+      "number": 5,
+      "email": "ultra@example.com",
+      "organizationName": "",
+      "organizationUuid": "org-ultra",
+      "isOrganization": true,
+      "active": false,
+      "usageStatus": "ok",
+      "usage": {
+        "sevenDay": {
+          "pct": 60,
+          "resetsAt": "2026-12-12T08:40:00Z",
+          "countdown": "2d 0h",
+          "clock": "Dec 12 09:40",
+          "expectedPct": 71.4,
+          "aheadOfPace": false,
+          "projectedExhaustionAt": "2026-12-13T16:40:00Z",
+          "willLastToReset": true
+        },
+        "scoped": [
+          {
+            "pct": 99,
+            "resetsAt": "2026-12-12T08:40:00Z",
+            "countdown": "2d 0h",
+            "clock": "Dec 12 09:40",
+            "expectedPct": 71.4,
+            "aheadOfPace": true,
+            "projectedExhaustionAt": "2026-12-10T09:52:43Z",
+            "willLastToReset": false,
+            "name": "Fable"
+          }
+        ]
+      },
+      "plan": {
+        "label": "Ultra",
+        "tier": "default_claude_max_20x",
+        "organizationType": "claude_max",
+        "billingType": "stripe_subscription",
+        "subscriptionStatus": "active",
+        "planDisplayName": "Ultra",
+        "subscriptionCreatedAt": "2026-03-14T07:30:00Z",
+        "expired": false,
+        "fetchedAt": "2026-12-10T08:30:00Z"
+      },
+      "tokens": {
+        "anchor": "subscription",
+        "period": {
+          "start": "2026-11-14T07:00:00Z",
+          "sent": 1710006000,
+          "received": 5900000,
+          "complete": true
+        },
+        "previousPeriod": {
+          "start": "2026-10-14T07:00:00Z",
+          "end": "2026-11-14T07:00:00Z",
+          "sent": 0,
+          "received": 0,
+          "complete": true
+        },
+        "sevenDay": {
+          "start": "2026-12-05T08:40:00Z",
+          "sent": 1070004000,
+          "received": 4000000,
+          "complete": true
+        },
+        "scoped": [
+          {
+            "name": "Fable",
+            "start": "2026-12-05T08:40:00Z",
+            "sent": 250001000,
+            "received": 1000000,
+            "complete": true
+          }
+        ]
+      },
+      "usageFetchedAt": "2026-12-10T08:40:00Z",
+      "usageAgeSeconds": 0.0
+    },
+    {
+      "number": 7,
+      "email": "old-max@example.com",
+      "organizationName": "",
+      "organizationUuid": "org-oldmax",
+      "isOrganization": true,
+      "active": false,
+      "usageStatus": "ok",
+      "usage": {
+        "fiveHour": {
+          "pct": 20,
+          "resetsAt": "2026-12-10T09:10:00Z",
+          "countdown": "30m",
+          "clock": "10:10"
+        },
+        "sevenDay": {
+          "pct": 50,
+          "resetsAt": "2026-12-10T07:40:00Z",
+          "countdown": "0m",
+          "clock": "08:40"
+        }
+      },
+      "disabled": true,
+      "plan": {
+        "label": "Max 20x",
+        "tier": "default_claude_max_20x",
+        "organizationType": "claude_max",
+        "billingType": "stripe_subscription",
+        "subscriptionStatus": "active",
+        "planDisplayName": "Max",
+        "expired": false,
+        "fetchedAt": "2026-12-10T08:30:00Z"
+      },
+      "tokens": {
+        "anchor": "calendar",
+        "period": {
+          "start": "2026-11-30T23:00:00Z",
+          "sent": 900250,
+          "received": 7000,
+          "complete": true
+        },
+        "previousPeriod": {
+          "start": "2026-10-31T23:00:00Z",
+          "end": "2026-11-30T23:00:00Z",
+          "sent": 0,
+          "received": 0,
+          "complete": true
+        },
+        "fiveHour": {
+          "start": "2026-12-10T04:10:00Z",
+          "sent": 900250,
+          "received": 7000,
+          "complete": true
+        }
+      },
+      "usageFetchedAt": "2026-12-10T08:38:00Z",
+      "usageAgeSeconds": 120
+    },
+    {
+      "number": 8,
+      "email": "lapsed@example.com",
+      "organizationName": "",
+      "organizationUuid": "org-lapsed",
+      "isOrganization": true,
+      "active": false,
+      "usageStatus": "ok",
+      "usage": {
+        "fiveHour": {
+          "pct": 0.0
+        },
+        "sevenDay": {
+          "pct": 3,
+          "resetsAt": "2026-12-16T08:40:00Z",
+          "countdown": "6d 0h",
+          "clock": "Dec 16 09:40"
+        }
+      },
+      "plan": {
+        "label": "Free",
+        "tier": "default_claude_ai",
+        "billingType": "none",
+        "subscriptionStatus": "canceled",
+        "subscriptionCreatedAt": "2025-02-20T10:00:00Z",
+        "expired": true,
+        "fetchedAt": "2026-12-10T08:30:00Z"
+      },
+      "tokens": {
+        "anchor": "calendar",
+        "period": {
+          "start": "2026-11-30T23:00:00Z",
+          "sent": 2000300,
+          "received": 8100,
+          "complete": true
+        },
+        "previousPeriod": {
+          "start": "2026-10-31T23:00:00Z",
+          "end": "2026-11-30T23:00:00Z",
+          "sent": 0,
+          "received": 0,
+          "complete": true
+        },
+        "fiveHour": {
+          "start": "2026-12-10T08:38:00Z",
+          "sent": 0,
+          "received": 0,
+          "complete": true
+        },
+        "sevenDay": {
+          "start": "2026-12-09T08:40:00Z",
+          "sent": 2000300,
+          "received": 8100,
+          "complete": true
+        }
+      },
+      "usageFetchedAt": "2026-12-10T08:38:00Z",
+      "usageAgeSeconds": 120
+    },
+    {
+      "number": 1,
+      "email": "max@example.com",
+      "organizationName": "",
+      "organizationUuid": "org-max",
+      "isOrganization": true,
+      "active": true,
+      "usageStatus": "ok",
+      "usage": {
+        "fiveHour": {
+          "pct": 100,
+          "resetsAt": "2026-12-10T12:00:00Z",
+          "countdown": "3h 20m",
+          "clock": "13:00"
+        },
+        "sevenDay": {
+          "pct": 62,
+          "resetsAt": "2026-12-15T20:40:00Z",
+          "countdown": "5d 12h",
+          "clock": "Dec 15 21:40",
+          "expectedPct": 21.4,
+          "aheadOfPace": true,
+          "projectedExhaustionAt": "2026-12-11T06:43:52Z",
+          "willLastToReset": false
+        },
+        "scoped": [
+          {
+            "pct": 100,
+            "resetsAt": "2026-12-15T20:40:00Z",
+            "countdown": "5d 12h",
+            "clock": "Dec 15 21:40",
+            "expectedPct": 21.4,
+            "aheadOfPace": true,
+            "projectedExhaustionAt": "2026-12-10T08:40:00Z",
+            "willLastToReset": false,
+            "name": "Fable"
+          },
+          {
+            "pct": 41,
+            "resetsAt": "2026-12-15T20:40:00Z",
+            "countdown": "5d 12h",
+            "clock": "Dec 15 21:40",
+            "expectedPct": 21.4,
+            "aheadOfPace": true,
+            "projectedExhaustionAt": "2026-12-12T12:28:17Z",
+            "willLastToReset": false,
+            "name": "Opus 4.8"
+          }
+        ]
+      },
+      "loginExpiresAt": "2026-12-12T08:40:00Z",
+      "plan": {
+        "label": "Max 5x",
+        "tier": "default_claude_max_5x",
+        "organizationType": "claude_max",
+        "billingType": "stripe_subscription",
+        "subscriptionStatus": "active",
+        "planDisplayName": "Max",
+        "subscriptionCreatedAt": "2025-07-03T06:20:00Z",
+        "expired": false,
+        "fetchedAt": "2026-12-10T08:30:00Z"
+      },
+      "usableAt": "2026-12-10T12:00:00Z",
+      "tokens": {
+        "anchor": "subscription",
+        "period": {
+          "start": "2026-12-03T06:00:00Z",
+          "sent": 5183446300,
+          "received": 17902000,
+          "complete": true
+        },
+        "previousPeriod": {
+          "start": "2026-11-03T06:00:00Z",
+          "end": "2026-12-03T06:00:00Z",
+          "sent": 0,
+          "received": 0,
+          "complete": true
+        },
+        "fiveHour": {
+          "start": "2026-12-10T07:00:00Z",
+          "sent": 128402600,
+          "received": 692000,
+          "complete": true
+        },
+        "sevenDay": {
+          "start": "2026-12-08T20:40:00Z",
+          "sent": 2783445200,
+          "received": 10102000,
+          "complete": true
+        },
+        "scoped": [
+          {
+            "name": "Fable",
+            "start": "2026-12-08T20:40:00Z",
+            "sent": 318401100,
+            "received": 1252000,
+            "complete": true
+          },
+          {
+            "name": "Opus 4.8",
+            "start": "2026-12-08T20:40:00Z",
+            "sent": 45000900,
+            "received": 210000,
+            "complete": true
+          }
+        ]
+      },
+      "usageFetchedAt": "2026-12-10T08:40:00Z",
+      "usageAgeSeconds": 0.0
+    },
+    {
+      "number": 13,
+      "email": "setup-token-13@token.local",
+      "organizationName": "",
+      "organizationUuid": "",
+      "isOrganization": false,
+      "active": false,
+      "usageStatus": "ok",
+      "usage": {
+        "sevenDay": {
+          "pct": 100,
+          "resetsAt": "2026-12-11T08:40:00Z",
+          "countdown": "1d 0h",
+          "clock": "Dec 11 09:40",
+          "expectedPct": 85.7,
+          "aheadOfPace": false,
+          "projectedExhaustionAt": "2026-12-10T08:40:00Z",
+          "willLastToReset": false
+        },
+        "source": "headers",
+        "rejected": {
+          "retryAfterS": 3600,
+          "resetsAt": "2026-12-10T09:40:00Z"
+        }
+      },
+      "usableAt": "2026-12-11T08:40:00Z",
+      "tokens": {
+        "anchor": "calendar",
+        "period": {
+          "start": "2026-11-30T23:00:00Z",
+          "sent": 812,
+          "received": 96,
+          "complete": true
+        },
+        "previousPeriod": {
+          "start": "2026-10-31T23:00:00Z",
+          "end": "2026-11-30T23:00:00Z",
+          "sent": 0,
+          "received": 0,
+          "complete": true
+        },
+        "sevenDay": {
+          "start": "2026-12-04T08:40:00Z",
+          "sent": 812,
+          "received": 96,
+          "complete": true
+        }
+      },
+      "usageFetchedAt": "2026-12-10T08:40:00Z",
+      "usageAgeSeconds": 0.0
+    },
+    {
+      "number": 6,
+      "email": "api-key-6@token.local",
+      "organizationName": "",
+      "organizationUuid": "",
+      "isOrganization": false,
+      "active": false,
+      "usageStatus": "api_key",
+      "usage": null,
+      "tokens": {
+        "anchor": "calendar",
+        "period": {
+          "start": "2026-11-30T23:00:00Z",
+          "sent": 45000,
+          "received": 1200,
+          "complete": true
+        },
+        "previousPeriod": {
+          "start": "2026-10-31T23:00:00Z",
+          "end": "2026-11-30T23:00:00Z",
+          "sent": 0,
+          "received": 0,
+          "complete": true
+        }
+      }
+    },
+    {
+      "number": 9,
+      "email": "relogin@example.com",
+      "organizationName": "",
+      "organizationUuid": "org-relogin",
+      "isOrganization": true,
+      "active": false,
+      "usageStatus": "relogin_required",
+      "usage": null,
+      "plan": {
+        "label": "Max 5x",
+        "tier": "default_claude_max_5x",
+        "organizationType": "claude_max",
+        "billingType": "stripe_subscription",
+        "subscriptionStatus": "active",
+        "planDisplayName": "Max",
+        "subscriptionCreatedAt": "2025-08-22T05:10:00Z",
+        "expired": false,
+        "fetchedAt": "2026-12-10T08:30:00Z"
+      },
+      "tokens": {
+        "anchor": "subscription",
+        "period": {
+          "start": "2026-11-22T05:00:00Z",
+          "sent": 88001000,
+          "received": 410000,
+          "complete": true
+        },
+        "previousPeriod": {
+          "start": "2026-10-22T05:00:00Z",
+          "end": "2026-11-22T05:00:00Z",
+          "sent": 0,
+          "received": 0,
+          "complete": true
+        }
+      },
+      "lastGoodUsage": {
+        "fiveHour": {
+          "pct": 41,
+          "resetsAt": "2026-12-10T09:40:00Z",
+          "countdown": "1h 0m",
+          "clock": "10:40"
+        },
+        "sevenDay": {
+          "pct": 41,
+          "resetsAt": "2026-12-14T08:40:00Z",
+          "countdown": "4d 0h",
+          "clock": "Dec 14 09:40",
+          "expectedPct": 41.1,
+          "aheadOfPace": false,
+          "projectedExhaustionAt": "2026-12-14T08:57:33Z",
+          "willLastToReset": true
+        }
+      },
+      "lastGoodFetchedAt": "2026-12-10T05:40:00Z",
+      "lastGoodAgeSeconds": 10800
+    },
+    {
+      "number": 10,
+      "email": "busy@example.com",
+      "organizationName": "",
+      "organizationUuid": "org-busy",
+      "isOrganization": true,
+      "active": false,
+      "usageStatus": "unavailable",
+      "usage": null,
+      "loginExpiresAt": "2026-12-13T08:40:00Z",
+      "plan": {
+        "label": "Max 5x",
+        "tier": "default_claude_max_5x",
+        "organizationType": "claude_max",
+        "billingType": "stripe_subscription",
+        "subscriptionStatus": "active",
+        "planDisplayName": "Max",
+        "subscriptionCreatedAt": "2025-09-01T12:00:00Z",
+        "expired": false,
+        "fetchedAt": "2026-12-10T08:30:00Z"
+      },
+      "tokens": {
+        "anchor": "subscription",
+        "period": {
+          "start": "2026-12-01T12:00:00Z",
+          "sent": 72000900,
+          "received": 330000,
+          "complete": true
+        },
+        "previousPeriod": {
+          "start": "2026-11-01T12:00:00Z",
+          "end": "2026-12-01T12:00:00Z",
+          "sent": 0,
+          "received": 0,
+          "complete": true
+        }
+      },
+      "usageError": "http-429"
+    },
+    {
+      "number": 11,
+      "email": "expired@example.com",
+      "organizationName": "",
+      "organizationUuid": "org-expired",
+      "isOrganization": true,
+      "active": false,
+      "usageStatus": "token_expired",
+      "usage": null,
+      "loginExpiresAt": "2026-12-10T07:40:00Z",
+      "tokens": {
+        "anchor": "calendar",
+        "period": {
+          "start": "2026-11-30T23:00:00Z",
+          "sent": 0,
+          "received": 0,
+          "complete": true
+        },
+        "previousPeriod": {
+          "start": "2026-10-31T23:00:00Z",
+          "end": "2026-11-30T23:00:00Z",
+          "sent": 0,
+          "received": 0,
+          "complete": true
+        }
+      },
+      "lastGoodUsage": {
+        "fiveHour": {
+          "pct": 41,
+          "resetsAt": "2026-12-10T09:40:00Z",
+          "countdown": "1h 0m",
+          "clock": "10:40"
+        },
+        "sevenDay": {
+          "pct": 41,
+          "resetsAt": "2026-12-14T08:40:00Z",
+          "countdown": "4d 0h",
+          "clock": "Dec 14 09:40",
+          "expectedPct": 42.7,
+          "aheadOfPace": false,
+          "projectedExhaustionAt": "2026-12-14T15:27:48Z",
+          "willLastToReset": true
+        }
+      },
+      "lastGoodFetchedAt": "2026-12-10T08:20:00Z",
+      "lastGoodAgeSeconds": 1200
+    },
+    {
+      "number": 12,
+      "email": "idle@example.com",
+      "organizationName": "",
+      "organizationUuid": "org-idle",
+      "isOrganization": true,
+      "active": false,
+      "usageStatus": "unavailable",
+      "usage": null,
+      "plan": {
+        "label": "Max 5x",
+        "tier": "default_claude_max_5x",
+        "organizationType": "claude_max",
+        "billingType": "stripe_subscription",
+        "subscriptionStatus": "active",
+        "planDisplayName": "Max",
+        "subscriptionCreatedAt": "2025-04-06T09:00:00Z",
+        "expired": false,
+        "fetchedAt": "2026-12-10T08:30:00Z"
+      },
+      "tokens": {
+        "anchor": "subscription",
+        "period": {
+          "start": "2026-12-06T09:00:00Z",
+          "sent": 4000600,
+          "received": 45200,
+          "complete": true
+        },
+        "previousPeriod": {
+          "start": "2026-11-06T09:00:00Z",
+          "end": "2026-12-06T09:00:00Z",
+          "sent": 0,
+          "received": 0,
+          "complete": true
+        },
+        "sevenDay": {
+          "start": "2026-12-06T08:40:00Z",
+          "sent": 4000600,
+          "received": 45200,
+          "complete": true
+        }
+      },
+      "lastGoodUsage": {
+        "fiveHour": {
+          "pct": 0.0
+        },
+        "sevenDay": {
+          "pct": 5,
+          "resetsAt": "2026-12-13T08:40:00Z",
+          "countdown": "3d 0h",
+          "clock": "Dec 13 09:40",
+          "expectedPct": 53.6,
+          "aheadOfPace": false,
+          "projectedExhaustionAt": "2027-02-19T08:40:00Z",
+          "willLastToReset": true
+        }
+      },
+      "lastGoodFetchedAt": "2026-12-10T02:40:00Z",
+      "lastGoodAgeSeconds": 21600
+    }
+  ],
+  "tokenScan": {
+    "scannedAt": "2026-12-10T08:40:00Z",
+    "complete": true,
+    "pendingUntil": null,
+    "historyFrom": "2026-10-11T08:00:00Z"
+  },
+  "accountsEstimated": true
+}

@@ -378,9 +378,189 @@ def subscription_plan_fields(record: dict) -> dict:
     name = plan.get("planDisplayName")
     if isinstance(name, str) and name:
         fields["planDisplayName"] = name
+    created = plan.get("subscriptionCreatedAt")
+    if isinstance(created, str) and created:
+        fields["subscriptionCreatedAt"] = created
     fields["expired"] = subscription.is_expired(plan)
     fields["fetchedAt"] = _timestamp(record["fetchedAt"])
     return fields
+
+
+def _token_figure_fields(figure) -> dict:
+    """One token figure (``token_windows.Figure``) as JSON.
+
+    Only a period that has closed has an ``end``.
+    """
+    fields = {"start": _timestamp(figure.start)}
+    if figure.end is not None:
+        fields["end"] = _timestamp(figure.end)
+    fields.update(sent=figure.sent, received=figure.received, complete=figure.complete)
+    return fields
+
+
+def tokens_to_json(account_tokens) -> dict:
+    """Return the additive ``tokens`` field of a list or status row.
+
+    From ``token_windows.AccountTokens``: tokens sent and received from this
+    computer since each window began, since the billing period began
+    (``period``, with the ``anchor`` that decided its start: ``subscription``,
+    ``setting`` or ``calendar``), and in the billing period before it
+    (``previousPeriod``, with an exclusive ``end`` where ``period`` starts),
+    which the views may leave out when too little of it was read. A window
+    with no figure omits its key. Documented in docs/json-output.md.
+    """
+    out: dict = {"anchor": account_tokens.anchor}
+    if account_tokens.period is not None:
+        out["period"] = _token_figure_fields(account_tokens.period)
+    if account_tokens.previous is not None:
+        out["previousPeriod"] = _token_figure_fields(account_tokens.previous)
+    if account_tokens.five_hour is not None:
+        out["fiveHour"] = _token_figure_fields(account_tokens.five_hour)
+    if account_tokens.seven_day is not None:
+        out["sevenDay"] = _token_figure_fields(account_tokens.seven_day)
+    scoped = [
+        {"name": name, **_token_figure_fields(figure)}
+        for name, figure in account_tokens.scoped.items()
+    ]
+    if scoped:
+        out["scoped"] = scoped
+    return out
+
+
+def token_scan_to_json(coverage, *, skipped: bool = False, failed: bool = False) -> dict:
+    """Return the additive payload field ``tokenScan`` (``tokens.Coverage``).
+
+    It says how far the transcripts have been read. ``complete`` False means
+    figures whose span starts before ``pendingUntil`` are lower bounds;
+    ``historyFrom`` is the earliest time the ledger accounts for.
+    ``coverage`` is None when this run shows no figures: ``skipped`` (the
+    read did not finish in time) or ``failed`` (an error stopped them) is
+    then true and the other fields are null or false. Each of the two keys
+    is present only when true.
+    """
+    if coverage is None:
+        out: dict = {"scannedAt": None, "complete": False, "pendingUntil": None, "historyFrom": None}
+    else:
+        out = {
+            "scannedAt": _timestamp(coverage.scanned_at) if coverage.scanned_at is not None else None,
+            "complete": coverage.complete,
+            "pendingUntil": (
+                _timestamp(coverage.pending_until) if coverage.pending_until is not None else None
+            ),
+            "historyFrom": (
+                _timestamp(coverage.history_from) if coverage.history_from is not None else None
+            ),
+        }
+    if skipped:
+        out["skipped"] = True
+    if failed:
+        out["failed"] = True
+    return out
+
+
+def _graph_window_fields(window, models_from: float | None) -> dict:
+    """One window of the graph (``token_series.Window``) as JSON.
+
+    Its cache counts are null when it starts before ``models_from``, whose
+    hourly sums may not split them out (``tokens.Coverage.models_from``), and
+    for every window while that is None.
+    """
+    split = models_from is not None and window.start >= models_from
+    return {
+        "start": _timestamp(window.start),
+        "end": _timestamp(window.end),
+        "sent": window.sent,
+        "received": window.received,
+        "cacheRead": window.cache_read if split else None,
+        "cacheWrite": window.cache_write if split else None,
+        "complete": window.complete,
+        "approximate": window.approximate,
+        "current": window.current,
+    }
+
+
+def _graph_reading_fields(series) -> dict:
+    """The stored reading a row of the graph was placed by (``token_series.Series``), as read."""
+    out: dict = {"pct": series.pct}
+    if series.fetched_at is not None:
+        out["usageFetchedAt"] = _timestamp(series.fetched_at)
+    if series.resets_at is not None:
+        out["resetsAt"] = series.resets_at
+    return out
+
+
+def token_graph_to_json(graph) -> dict:
+    """Return the ``cswap tokens --graph --json`` document.
+
+    ``graph`` is a ``token_series.TokenGraph``, or None when no account is
+    managed. Each of its accounts, in list order, has its windows per
+    billing period (``billing``, with the ``anchor`` that started the
+    periods), per week of its weekly window (``sevenDay``) and of each
+    per-model window (``scoped``), and per 5-hour window (``fiveHour``,
+    with ``rebuildConfirmed``); a row its stored reading does not name is
+    left out. ``tokenScan`` is :func:`token_scan_to_json` with
+    ``modelsFrom`` after ``historyFrom``. Documented in docs/json-output.md.
+    """
+    out: dict = {"schemaVersion": SCHEMA_VERSION}
+    if graph is None:
+        out["graph"] = {"accounts": []}
+        return out
+    coverage = graph.coverage
+    models_from = coverage.models_from if coverage is not None else None
+    if coverage is not None:
+        out["accountsEstimated"] = True
+
+    def windows(series) -> list[dict]:
+        return [_graph_window_fields(window, models_from) for window in series.windows]
+
+    accounts = []
+    for account in graph.accounts:
+        series = account.series
+        row: dict = {"number": account.number, "email": account.email}
+        if account.alias:
+            row["alias"] = account.alias
+        row["billing"] = {"anchor": series.anchor, "windows": windows(series.billing)}
+        if series.seven_day is not None:
+            row["sevenDay"] = {**_graph_reading_fields(series.seven_day), "windows": windows(series.seven_day)}
+        if series.scoped:
+            row["scoped"] = [
+                {"name": scoped.label, **_graph_reading_fields(scoped), "windows": windows(scoped)}
+                for scoped in series.scoped
+            ]
+        five_hour = series.five_hour
+        if five_hour is not None:
+            row["fiveHour"] = {
+                **_graph_reading_fields(five_hour),
+                "rebuildConfirmed": five_hour.rebuild_confirmed,
+                "windows": windows(five_hour),
+            }
+        accounts.append(row)
+    out["graph"] = {"accounts": accounts}
+    if coverage is not None or graph.failed:
+        scan = token_scan_to_json(coverage, failed=graph.failed)
+        failed = scan.pop("failed", False)
+        scan["modelsFrom"] = _timestamp(models_from) if models_from is not None else None
+        if failed:
+            scan["failed"] = True
+        out["tokenScan"] = scan
+    return out
+
+
+def token_payload_fields(coverage, *, skipped: bool = False, failed: bool = False) -> dict:
+    """Return the additive payload fields of the token figures.
+
+    ``tokenScan`` (:func:`token_scan_to_json`) comes also for a run whose
+    count was skipped or failed; ``accountsEstimated`` comes with the
+    figures, true because which account paid for each request is estimated
+    from cswap's switch log and, for a ``cswap run`` session, the login it
+    runs under (docs/tokens.md). Empty when no figures were asked for.
+    """
+    if coverage is None and not (skipped or failed):
+        return {}
+    out = {"tokenScan": token_scan_to_json(coverage, skipped=skipped, failed=failed)}
+    if coverage is not None:
+        out["accountsEstimated"] = True
+    return out
 
 
 def account_row(
@@ -402,10 +582,12 @@ def account_row(
     login_expires_at: str | None = None,
     subscription_plan: dict | None = None,
     usable_at: str | None = None,
+    tokens=None,
 ) -> dict:
     """A full account row for ``--list``. ``backoff_until`` is the live
     backoff only; a lapsed one is the caller's to withhold. ``usable_at`` is
-    ``oauth.Availability.resets_at`` for an account at its limit."""
+    ``oauth.Availability.resets_at`` for an account at its limit. ``tokens``
+    is the row's ``token_windows.AccountTokens`` when the view shows them."""
     status, usage = usage_fields(usage_entry, usage_fetched_at)
     row = {
         "number": number,
@@ -441,6 +623,10 @@ def account_row(
     # the ``resetsAt`` of the last full window to reset; absent otherwise.
     if usable_at:
         row["usableAt"] = usable_at
+    # Additive field: the tokens this computer sent and received on the
+    # account, per window and billing period (``tokens_to_json``).
+    if tokens is not None:
+        row["tokens"] = tokens_to_json(tokens)
     if usage is not None:
         row.update(usage_freshness_fields(usage_fetched_at, usage_age_s))
     else:

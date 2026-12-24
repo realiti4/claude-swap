@@ -1,0 +1,90 @@
+{
+  "schemaVersion": 1,
+  "active": {
+    "number": 1,
+    "email": "test@example.com",
+    "organizationName": "",
+    "organizationUuid": "",
+    "isOrganization": false,
+    "managed": true,
+    "usageStatus": "ok",
+    "usage": {
+      "fiveHour": {
+        "pct": 10,
+        "resetsAt": "2026-12-10T11:40:30Z",
+        "countdown": "3h 0m",
+        "clock": "12:40"
+      },
+      "sevenDay": {
+        "pct": 50,
+        "resetsAt": "2026-12-12T08:40:30Z",
+        "countdown": "2d 0h",
+        "clock": "Dec 12 09:40",
+        "expectedPct": 71.4,
+        "aheadOfPace": false,
+        "projectedExhaustionAt": "2026-12-15T08:39:30Z",
+        "willLastToReset": true
+      },
+      "scoped": [
+        {
+          "pct": 40.0,
+          "resetsAt": "2026-12-12T08:40:30Z",
+          "countdown": "2d 0h",
+          "clock": "Dec 12 09:40",
+          "expectedPct": 71.4,
+          "aheadOfPace": false,
+          "projectedExhaustionAt": "2026-12-17T20:39:15Z",
+          "willLastToReset": true,
+          "name": "Fable"
+        }
+      ]
+    },
+    "usageFetchedAt": "2026-12-10T08:40:00Z",
+    "usageAgeSeconds": 0.0,
+    "tokens": {
+      "anchor": "calendar",
+      "period": {
+        "start": "2026-11-30T23:00:00Z",
+        "sent": 10002000,
+        "received": 12000,
+        "complete": true
+      },
+      "previousPeriod": {
+        "start": "2026-10-31T23:00:00Z",
+        "end": "2026-11-30T23:00:00Z",
+        "sent": 0,
+        "received": 0,
+        "complete": false
+      },
+      "fiveHour": {
+        "start": "2026-12-10T06:40:30Z",
+        "sent": 10002000,
+        "received": 12000,
+        "complete": true
+      },
+      "sevenDay": {
+        "start": "2026-12-05T08:40:30Z",
+        "sent": 10002000,
+        "received": 12000,
+        "complete": true
+      },
+      "scoped": [
+        {
+          "name": "Fable",
+          "start": "2026-12-05T08:40:30Z",
+          "sent": 1001000,
+          "received": 2000,
+          "complete": true
+        }
+      ]
+    }
+  },
+  "totalManagedAccounts": 2,
+  "tokenScan": {
+    "scannedAt": "2026-12-10T08:40:00Z",
+    "complete": true,
+    "pendingUntil": null,
+    "historyFrom": "2026-11-10T08:00:00Z"
+  },
+  "accountsEstimated": true
+}

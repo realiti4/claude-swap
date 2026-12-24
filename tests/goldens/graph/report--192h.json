@@ -1,0 +1,505 @@
+{
+  "schemaVersion": 1,
+  "hours": 192.0,
+  "accountsEstimated": true,
+  "totals": {
+    "1": {
+      "sent": 5183446300,
+      "received": 17902000,
+      "calls": 6,
+      "prompts": 6,
+      "cacheRead": 5183400000,
+      "uncertainCalls": 0,
+      "uncertainSent": 0
+    },
+    "2": {
+      "sent": 32401920,
+      "received": 123400,
+      "calls": 2,
+      "prompts": 2,
+      "cacheRead": 32400000,
+      "uncertainCalls": 0,
+      "uncertainSent": 0
+    },
+    "4": {
+      "sent": 41001550,
+      "received": 225000,
+      "calls": 3,
+      "prompts": 3,
+      "cacheRead": 41000000,
+      "uncertainCalls": 0,
+      "uncertainSent": 0
+    },
+    "7": {
+      "sent": 900250,
+      "received": 7000,
+      "calls": 1,
+      "prompts": 1,
+      "cacheRead": 900000,
+      "uncertainCalls": 0,
+      "uncertainSent": 0
+    },
+    "8": {
+      "sent": 2000300,
+      "received": 8100,
+      "calls": 1,
+      "prompts": 1,
+      "cacheRead": 2000000,
+      "uncertainCalls": 0,
+      "uncertainSent": 0
+    },
+    "3": {
+      "sent": 305001200,
+      "received": 2020000,
+      "calls": 2,
+      "prompts": 2,
+      "cacheRead": 305000000,
+      "uncertainCalls": 0,
+      "uncertainSent": 0
+    },
+    "12": {
+      "sent": 4000600,
+      "received": 45200,
+      "calls": 1,
+      "prompts": 1,
+      "cacheRead": 4000000,
+      "uncertainCalls": 0,
+      "uncertainSent": 0
+    },
+    "5": {
+      "sent": 1070004000,
+      "received": 4000000,
+      "calls": 2,
+      "prompts": 2,
+      "cacheRead": 1070000000,
+      "uncertainCalls": 0,
+      "uncertainSent": 0
+    },
+    "13": {
+      "sent": 812,
+      "received": 96,
+      "calls": 1,
+      "prompts": 1,
+      "cacheRead": 0,
+      "uncertainCalls": 0,
+      "uncertainSent": 0
+    },
+    "10": {
+      "sent": 72000900,
+      "received": 330000,
+      "calls": 1,
+      "prompts": 1,
+      "cacheRead": 72000000,
+      "uncertainCalls": 0,
+      "uncertainSent": 0
+    }
+  },
+  "prompts": [
+    {
+      "ts": "2026-12-03T08:50:00Z",
+      "account": "10",
+      "accounts": {
+        "10": {
+          "calls": 1,
+          "sent": 72000900,
+          "received": 330000
+        }
+      },
+      "project": "work",
+      "calls": 1,
+      "sent": 72000900,
+      "received": 330000,
+      "cacheRead": 72000000,
+      "peakContext": 72000900,
+      "models": {
+        "claude-opus-5-5": 1
+      }
+    },
+    {
+      "ts": "2026-12-03T22:40:00Z",
+      "account": "1",
+      "accounts": {
+        "1": {
+          "calls": 1,
+          "sent": 2400001100,
+          "received": 7800000
+        }
+      },
+      "project": "work",
+      "calls": 1,
+      "sent": 2400001100,
+      "received": 7800000,
+      "cacheRead": 2400000000,
+      "peakContext": 2400001100,
+      "models": {
+        "claude-opus-5-5": 1
+      }
+    },
+    {
+      "ts": "2026-12-04T08:50:00Z",
+      "account": "13",
+      "accounts": {
+        "13": {
+          "calls": 1,
+          "sent": 812,
+          "received": 96
+        }
+      },
+      "project": "work",
+      "calls": 1,
+      "sent": 812,
+      "received": 96,
+      "cacheRead": 0,
+      "peakContext": 812,
+      "models": {
+        "claude-opus-5-5": 1
+      }
+    },
+    {
+      "ts": "2026-12-05T08:50:00Z",
+      "account": "5",
+      "accounts": {
+        "5": {
+          "calls": 1,
+          "sent": 820003000,
+          "received": 3000000
+        }
+      },
+      "project": "work",
+      "calls": 1,
+      "sent": 820003000,
+      "received": 3000000,
+      "cacheRead": 820000000,
+      "peakContext": 820003000,
+      "models": {
+        "claude-opus-5-5": 1
+      }
+    },
+    {
+      "ts": "2026-12-05T09:00:00Z",
+      "account": "5",
+      "accounts": {
+        "5": {
+          "calls": 1,
+          "sent": 250001000,
+          "received": 1000000
+        }
+      },
+      "project": "work",
+      "calls": 1,
+      "sent": 250001000,
+      "received": 1000000,
+      "cacheRead": 250000000,
+      "peakContext": 250001000,
+      "models": {
+        "claude-fable-5-1": 1
+      }
+    },
+    {
+      "ts": "2026-12-06T08:50:00Z",
+      "account": "2",
+      "accounts": {
+        "2": {
+          "calls": 1,
+          "sent": 31001500,
+          "received": 120000
+        }
+      },
+      "project": "work",
+      "calls": 1,
+      "sent": 31001500,
+      "received": 120000,
+      "cacheRead": 31000000,
+      "peakContext": 31001500,
+      "models": {
+        "claude-opus-5-5": 1
+      }
+    },
+    {
+      "ts": "2026-12-07T08:50:00Z",
+      "account": "12",
+      "accounts": {
+        "12": {
+          "calls": 1,
+          "sent": 4000600,
+          "received": 45200
+        }
+      },
+      "project": "work",
+      "calls": 1,
+      "sent": 4000600,
+      "received": 45200,
+      "cacheRead": 4000000,
+      "peakContext": 4000600,
+      "models": {
+        "claude-opus-5-5": 1
+      }
+    },
+    {
+      "ts": "2026-12-08T08:50:00Z",
+      "account": "3",
+      "accounts": {
+        "3": {
+          "calls": 1,
+          "sent": 300000800,
+          "received": 2000000
+        }
+      },
+      "project": "work",
+      "calls": 1,
+      "sent": 300000800,
+      "received": 2000000,
+      "cacheRead": 300000000,
+      "peakContext": 300000800,
+      "models": {
+        "claude-fable-5-1": 1
+      }
+    },
+    {
+      "ts": "2026-12-08T09:00:00Z",
+      "account": "3",
+      "accounts": {
+        "3": {
+          "calls": 1,
+          "sent": 5000400,
+          "received": 20000
+        }
+      },
+      "project": "work",
+      "calls": 1,
+      "sent": 5000400,
+      "received": 20000,
+      "cacheRead": 5000000,
+      "peakContext": 5000400,
+      "models": {
+        "claude-opus-5-5": 1
+      }
+    },
+    {
+      "ts": "2026-12-09T12:50:00Z",
+      "account": "4",
+      "accounts": {
+        "4": {
+          "calls": 1,
+          "sent": 12000500,
+          "received": 64000
+        }
+      },
+      "project": "work",
+      "calls": 1,
+      "sent": 12000500,
+      "received": 64000,
+      "cacheRead": 12000000,
+      "peakContext": 12000500,
+      "models": {
+        "claude-fable-5-1": 1
+      }
+    },
+    {
+      "ts": "2026-12-09T13:40:00Z",
+      "account": "4",
+      "accounts": {
+        "4": {
+          "calls": 1,
+          "sent": 26000700,
+          "received": 150000
+        }
+      },
+      "project": "work",
+      "calls": 1,
+      "sent": 26000700,
+      "received": 150000,
+      "cacheRead": 26000000,
+      "peakContext": 26000700,
+      "models": {
+        "claude-opus-5-5": 1
+      }
+    },
+    {
+      "ts": "2026-12-09T14:50:00Z",
+      "account": "8",
+      "accounts": {
+        "8": {
+          "calls": 1,
+          "sent": 2000300,
+          "received": 8100
+        }
+      },
+      "project": "work",
+      "calls": 1,
+      "sent": 2000300,
+      "received": 8100,
+      "cacheRead": 2000000,
+      "peakContext": 2000300,
+      "models": {
+        "claude-opus-5-5": 1
+      }
+    },
+    {
+      "ts": "2026-12-09T16:50:00Z",
+      "account": "1",
+      "accounts": {
+        "1": {
+          "calls": 1,
+          "sent": 2300041200,
+          "received": 8000000
+        }
+      },
+      "project": "work",
+      "calls": 1,
+      "sent": 2300041200,
+      "received": 8000000,
+      "cacheRead": 2300000000,
+      "peakContext": 2300041200,
+      "models": {
+        "claude-opus-5-5": 1
+      }
+    },
+    {
+      "ts": "2026-12-09T17:40:00Z",
+      "account": "1",
+      "accounts": {
+        "1": {
+          "calls": 1,
+          "sent": 310000500,
+          "received": 1200000
+        }
+      },
+      "project": "work",
+      "calls": 1,
+      "sent": 310000500,
+      "received": 1200000,
+      "cacheRead": 310000000,
+      "peakContext": 310000500,
+      "models": {
+        "claude-fable-5-1": 1
+      }
+    },
+    {
+      "ts": "2026-12-09T18:40:00Z",
+      "account": "1",
+      "accounts": {
+        "1": {
+          "calls": 1,
+          "sent": 45000900,
+          "received": 210000
+        }
+      },
+      "project": "work",
+      "calls": 1,
+      "sent": 45000900,
+      "received": 210000,
+      "cacheRead": 45000000,
+      "peakContext": 45000900,
+      "models": {
+        "claude-opus-4-8": 1
+      }
+    },
+    {
+      "ts": "2026-12-10T04:30:00Z",
+      "account": "7",
+      "accounts": {
+        "7": {
+          "calls": 1,
+          "sent": 900250,
+          "received": 7000
+        }
+      },
+      "project": "work",
+      "calls": 1,
+      "sent": 900250,
+      "received": 7000,
+      "cacheRead": 900000,
+      "peakContext": 900250,
+      "models": {
+        "claude-opus-5-5": 1
+      }
+    },
+    {
+      "ts": "2026-12-10T05:50:00Z",
+      "account": "4",
+      "accounts": {
+        "4": {
+          "calls": 1,
+          "sent": 3000350,
+          "received": 11000
+        }
+      },
+      "project": "work",
+      "calls": 1,
+      "sent": 3000350,
+      "received": 11000,
+      "cacheRead": 3000000,
+      "peakContext": 3000350,
+      "models": {
+        "claude-opus-5-5": 1
+      }
+    },
+    {
+      "ts": "2026-12-10T06:10:00Z",
+      "account": "2",
+      "accounts": {
+        "2": {
+          "calls": 1,
+          "sent": 1400420,
+          "received": 3400
+        }
+      },
+      "project": "work",
+      "calls": 1,
+      "sent": 1400420,
+      "received": 3400,
+      "cacheRead": 1400000,
+      "peakContext": 1400420,
+      "models": {
+        "claude-opus-5-5": 1
+      }
+    },
+    {
+      "ts": "2026-12-10T07:10:00Z",
+      "account": "1",
+      "accounts": {
+        "1": {
+          "calls": 1,
+          "sent": 120002000,
+          "received": 640000
+        }
+      },
+      "project": "work",
+      "calls": 1,
+      "sent": 120002000,
+      "received": 640000,
+      "cacheRead": 120000000,
+      "peakContext": 120002000,
+      "models": {
+        "claude-opus-5-5": 1
+      }
+    },
+    {
+      "ts": "2026-12-10T08:00:00Z",
+      "account": "1",
+      "accounts": {
+        "1": {
+          "calls": 1,
+          "sent": 8400600,
+          "received": 52000
+        }
+      },
+      "project": "work",
+      "calls": 1,
+      "sent": 8400600,
+      "received": 52000,
+      "cacheRead": 8400000,
+      "peakContext": 8400600,
+      "models": {
+        "claude-fable-5-1": 1
+      }
+    }
+  ],
+  "tokenScan": {
+    "scannedAt": "2026-12-10T08:40:00Z",
+    "complete": true,
+    "pendingUntil": null,
+    "historyFrom": "2026-11-20T08:00:00Z"
+  }
+}

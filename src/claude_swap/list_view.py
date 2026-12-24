@@ -6,7 +6,9 @@ figures by severity, and set the account header and the running instances
 in columns. Output that is piped or captured keeps the plain text layout,
 byte for byte, because scripts and the TUI's captured actions read it. So
 does a window too narrow for the widest row with the shortest bar
-(``BarLayout.fits``), which would otherwise wrap.
+(``BarLayout.fits``), which would otherwise wrap. On a terminal, a header
+too wide with its ``previous:`` figure prints that figure on a line of its
+own, in either layout; piped output keeps it on the header line.
 
 The pieces here are built as Rich ``Text`` and turned into a string by
 ``to_ansi``, which goes through ``printer.colors_enabled`` like every other
@@ -36,7 +38,7 @@ from claude_swap.usage_bars import (
     bar_cells,
     switch_line,
 )
-from claude_swap.usage_rows import UsageRow, pct_text
+from claude_swap.usage_rows import UsageRow, pct_text, shows_cell, token_cell_text
 
 # How close a reset must be before its countdown reads as relief in sight
 # (``countdown_style``): an hour for the 5h window, a day for the others.
@@ -102,6 +104,16 @@ class BarLayout:
         return self.columns - self.indent - 2 - (self.label_width + 1) - 1 - 1 - self.tail_width
 
 
+def palette() -> Palette:
+    """The palette of the current terminal and CLI theme: ``Palette.BASIC``
+    on a terminal of 16 colours, else the light or the dark one."""
+    if _get_console().color_system == "standard":
+        return Palette.BASIC
+    if printer.current_theme() == "light":
+        return Palette.LIGHT
+    return Palette.DARK
+
+
 def make_layout(
     indent: int,
     threshold: float | None,
@@ -109,17 +121,11 @@ def make_layout(
     labels: Iterable[str],
     tails: Iterable[int],
 ) -> BarLayout:
-    """A ``BarLayout`` for the current terminal and CLI theme, fitted to the
-    labels and tail widths (``tail_width``) of the rows the view shows.
-    A terminal of 16 colours gets ``Palette.BASIC``."""
-    if _get_console().color_system == "standard":
-        palette = Palette.BASIC
-    elif printer.current_theme() == "light":
-        palette = Palette.LIGHT
-    else:
-        palette = Palette.DARK
+    """A ``BarLayout`` in the current :func:`palette`, fitted to the
+    terminal and to the labels and tail widths (``tail_width``) of the rows
+    the view shows."""
     return BarLayout(
-        palette=palette,
+        palette=palette(),
         columns=shutil.get_terminal_size((100, 24)).columns,
         indent=indent,
         threshold=threshold,
@@ -160,6 +166,25 @@ def to_ansi(text: Text) -> str:
     return capture.get()
 
 
+def wrap(text: Text | str, columns: int) -> list[Text]:
+    """``text`` word-wrapped into lines of at most ``columns`` cells, each
+    without trailing blanks; a word longer than a line is folded. A width
+    under one cell is taken as one, and one under the widest character of
+    ``text`` as that character's width, so no character is lost. The
+    layout settings ``text`` carries (``justify``, ``overflow``,
+    ``no_wrap``) are not passed on: they change no line, here or where a
+    line is drawn."""
+    source = Text(text) if isinstance(text, str) else text.copy()
+    source.justify = source.overflow = source.no_wrap = None
+    widest = max(map(cell_len, set(source.plain)), default=1)
+    lines = list(source.wrap(
+        _get_console(), max(1, columns, widest), justify="left", overflow="fold", no_wrap=False
+    ))
+    for line in lines:
+        line.rstrip()
+    return lines
+
+
 def countdown_style(row: UsageRow, palette: Palette) -> str:
     """The countdown's colour: the ok colour when a window at or over the
     warn band resets soon (relief is in sight), dim otherwise."""
@@ -188,6 +213,9 @@ def _append_tail(text: Text, row: UsageRow, palette: Palette, stale: bool) -> No
     text.append(
         pct_text(row), style=pct_style if row.pct is not None else palette.muted
     )
+    if shows_cell(row):
+        text.append("   ")
+        text.append(token_cell_text(row.tokens), style="dim" if stale else "")
     if row.kind == "passed":
         clock = row.reset[1] if row.reset else ""
         text.append(f"   {'reset':<6} {clock}", style=palette.muted)
@@ -280,12 +308,19 @@ def account_header(
     plan: dict | None,
     plan_age: str | None,
     usable_in: str | None = None,
+    tokens: tuple[str, str] | None = None,
+    previous: str | None = None,
 ) -> Text:
-    """`` 1  mujo  mujo@example.com  [Org]   ACTIVE   · Ultra``: the number
-    dim, the alias bold in the accent, the email muted (bold when there is
-    no alias), the ACTIVE badge on the accent (``[ACTIVE]`` without colour).
-    ``usable_in`` (``cswap list --usable-first``) ends the line with
-    ``· usable in 40m`` for an account at its limit."""
+    """Return one account's header in the bar layout.
+
+    `` 1  mujo  mujo@example.com  [Org]   ACTIVE   · Ultra  · ↑9.8G ↓41.2M since Nov 14``:
+    the number dim, the alias bold in the accent, the email muted (bold when
+    there is no alias), the ACTIVE badge on the accent (``[ACTIVE]`` without
+    colour), then the plan, ``· usable in 40m`` for an account at its limit
+    when ``usable_in`` is given (``cswap list --usable-first``) and, when the
+    view shows them, the tokens of the billing period as ``(figures, since)``
+    and those of the period before it as ``  · previous: ↑2.3G ↓17.0M``.
+    """
     text = Text()
     text.append(f"{num:>3}  ", style="dim")
     if alias:
@@ -312,7 +347,32 @@ def account_header(
             text.append(f" ({plan_age})", style="dim")
     if usable_in:
         text.append(f"  · usable in {usable_in}", style=palette.muted)
+    if tokens:
+        figures, since = tokens
+        text.append("  · ", style=palette.muted)
+        text.append(figures)
+        text.append(f" since {since}", style="dim")
+    if previous:
+        text.append("  · ", style=palette.muted)
+        _append_previous(text, previous)
     return text
+
+
+def previous_line(previous: str, indent: int) -> Text:
+    """A header's ``previous:`` figure on a line of its own, ``indent`` columns in."""
+    return _append_previous(Text(" " * indent), previous)
+
+
+def _append_previous(text: Text, previous: str) -> Text:
+    """Append ``previous: ↑2.3G ↓17.0M`` to ``text``: the label dim, the figures unstyled."""
+    text.append("previous: ", style="dim")
+    text.append(previous)
+    return text
+
+
+def visible_width(line: str) -> int:
+    """The columns ``line`` takes on a terminal: its colour codes take none."""
+    return cell_len(Text.from_ansi(line).plain)
 
 
 def _instance_tint(label: str, palette: Palette) -> str:

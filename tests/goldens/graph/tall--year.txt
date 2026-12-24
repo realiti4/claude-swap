@@ -1,0 +1,29 @@
+Tokens this computer sent per window (input + cache): the use, not the limit|
+  1  max1@example.com  · Max 5x|
+     billing   1.2G ┤             ▂                           ▂             █      │   now 48M|
+                    ┤             █      ▆      ▂      ▄      █      ▅      █      │   last 1.2G|
+                  0 ┤      ‹      █      █      █      █      █      █      █      │▁|
+                                  May 3  Jun 3  Jul 3  Aug 3  Sep 3  Oct 3  Nov 3  │Dec 3|
+     7d        324M ┤  ▅ ▁ ▄   █                         █   ▄ ▁ ▅       ▅ ▁ ▄   █ │   now 48M  62%|
+                    ┤  █ █ █   █   ▄     ▇     ▇     ▄   █   █ █ █ ▃   ▃ █ █ █   █ │   last 324M|
+                  0 ┤‹ █ █ █ ▇ █ ▄ █ ▆ ▇ █ █ █ █ ▇ ▆ █ ▄ █ ▇ █ █ █ █ ▇ █ █ █ █ ▇ █ │▄|
+                             Jun 2     Jul 7   Aug 4   Sep 1     Oct 6   Nov 3     │Dec 8|
+     Fable     108M ┤  ▅ ▁ ▄   █                         █   ▄ ▁ ▅       ▅ ▁ ▄   █ │   now 16M 100%|
+                    ┤  █ █ █   █   ▄     ▇     ▇     ▄   █   █ █ █ ▃   ▃ █ █ █   █ │   last 108M|
+                  0 ┤‹ █ █ █ ▇ █ ▄ █ ▆ ▇ █ █ █ █ ▇ ▆ █ ▄ █ ▇ █ █ █ █ ▇ █ █ █ █ ▇ █ │▄|
+                             Jun 2     Jul 7   Aug 4   Sep 1     Oct 6   Nov 3     │Dec 8|
+     Opus 4.8   54M ┤  ▅ ▁ ▄   █                         █   ▄ ▁ ▅       ▅ ▁ ▄   █ │   now 8.0M  41%|
+                    ┤  █ █ █   █   ▄     ▇     ▇     ▄   █   █ █ █ ▃   ▃ █ █ █   █ │   last 54M|
+                  0 ┤‹ █ █ █ ▇ █ ▄ █ ▆ ▇ █ █ █ █ ▇ ▆ █ ▄ █ ▇ █ █ █ █ ▇ █ █ █ █ ▇ █ │▄|
+                             Jun 2     Jul 7   Aug 4   Sep 1     Oct 6   Nov 3     │Dec 8|
+     5h           0 ┤                                                              │   now 0  34%|
+                    ┤                                                              │|
+                  0 ┤‹ ░ ░ ░ ░ ░ ░ ░ ░ ░ ░ ░ ░ ░ ░ ░ ░ ░ ░ ░ ░ ░ ░ ░ ░ ░ ░ ░ ░ ░ ░ │_|
+                           Sep 9   Sep 23  Oct 7   Oct 21  Nov 4   Nov 18  Dec 2   │08:00|
+│ now: right of it the window still running. Columns: billing periods; weeks (7d|
+and scoped windows share them); 5h windows.|
+Each measure is scaled to the peak on its axis. _ nothing sent. ‹ older windows|
+left out.|
+░ rebuilt from requests, not confirmed by the recorded readings.|
+Per-account figures are an estimate: each request is credited from cswap's|
+switch log, and the server's usage reading wins where they disagree.|

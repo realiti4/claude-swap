@@ -1,0 +1,6 @@
+Status: Account-1 (max@example.com)|
+  Total managed accounts: 3|
+  ├ 5h:     34%   resets 13:00         in 3h 20m|
+  ├ 7d:     62%   resets Dec 15 21:40  in 5d 12h  (ahead of pace)|
+  └ Fable: 100%   resets Dec 15 21:40  in 5d 12h  (!)|
+  Token counts failed: an error stopped them this run (see claude-swap.log)|

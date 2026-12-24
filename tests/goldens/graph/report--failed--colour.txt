@@ -1,0 +1,5 @@
+Tokens from this computer's Claude Code logs, last 24h (sent = input + cache read + cache write; received = output)|
+\x1b[2mPer-account figures are an estimate: each request is credited from cswap's switch log, and the server's usage reading wins where they disagree.\x1b[0m|
+\x1b[2mToken counts failed: an error stopped them this run (see claude-swap.log).\x1b[0m|
+  account       sent  received  prompts  calls cache hit|
+\x1b[2mOnly this computer is visible; claude.ai or other machines on the same accounts are not.\x1b[0m|

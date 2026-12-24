@@ -1,0 +1,26 @@
+Accounts:|
+  1: max@example.com (active) · Max 5x · ↑1.1G ↓5.0M since Dec 6 · previous: ↑≥2.3G ↓≥17.0M|
+     ├ 5h:  34%   ↑      0 ↓      0   resets 13:00         in 3h 20m|
+     └ 7d:  10%   ↑      0 ↓      0   resets Dec 16 09:40  in 6d 0h|
+|
+  2: dev@example.com · Pro · ↑1.4M ↓3.4k since Dec 8 · previous: ↑23.0M ↓170.0k|
+     ├ 5h:   8%   ↑   1.4M ↓   3.4k   resets 11:30         in 1h 50m|
+     └ 7d:  21%   ↑   1.4M ↓   3.4k   resets Dec 13 09:40  in 3d 0h|
+|
+  3: ultra@example.com · Ultra · ↑520.0M ↓2.0M since Nov 14|
+     └ 7d:  20%   ↑      0 ↓      0   resets Dec 12 09:40  in 2d 0h|
+|
+  4: platform (platform-engineering@acme-corporation.example) · Team · ↑12.0M ↓80.0k since Dec 1|
+     └ 5h:  12%   ↑      0 ↓      0   resets 13:50         in 4h 10m|
+|
+  5: exact@example.com · Max 5x · ↑9.0M ↓40.0k since Dec 5 · previous: ↑≥61.0M ↓≥250.0k|
+     └ 7d:  15%   ↑      0 ↓      0   resets Dec 15 09:40  in 5d 0h|
+|
+  6: short@example.com · Max 5x · ↑4.0M ↓30.0k since Dec 5|
+     └ 7d:  25%   ↑   4.0M ↓  30.0k   resets Dec 15 09:40  in 5d 0h|
+|
+  7: new@example.com · Max 5x · ↑0 ↓0 since Dec 5 · previous: ↑≥56.0M ↓≥274.0k|
+     └ 7d:   5%   ↑      0 ↓      0   resets Dec 15 09:40  in 5d 0h|
+|
+≥ Claude Code's logs on this computer start Nov 8 09:00|
+A previous period less than 90 % covered is hidden; the logs here start Nov 8.|

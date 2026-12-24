@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import re
 import subprocess
@@ -12,6 +13,8 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
+from rich.console import Console, Group
+from rich.text import Span, Text
 
 from claude_swap import list_view, printer
 from claude_swap.json_output import USAGE_API_KEY, USAGE_RELOGIN_REQUIRED
@@ -348,6 +351,96 @@ class TestTerminal:
         assert out.stdout.split() == ["False", "False"]
 
 
+class TestPalette:
+    @pytest.mark.parametrize("color_system, dark, light", [
+        ("truecolor", Palette.DARK, Palette.LIGHT),
+        ("256", Palette.DARK, Palette.LIGHT),
+        ("standard", Palette.BASIC, Palette.BASIC),
+    ])
+    def test_the_terminal_and_theme_choose_the_palette(self, monkeypatch, color_system, dark, light):
+        monkeypatch.setattr(list_view, "_COLOR_SYSTEM", color_system)
+        assert list_view.palette() == dark
+        printer.set_theme("light")
+        try:
+            assert list_view.palette() == light
+        finally:
+            printer.set_theme("dark")
+
+    def test_the_bar_layout_takes_its_palette_from_it(self, monkeypatch):
+        monkeypatch.setattr(list_view, "palette", lambda: Palette.LIGHT)
+        assert list_view.make_layout(5, 90.0, None, ["5h", "7d"], [38]).palette == Palette.LIGHT
+
+
+class TestWrap:
+    TITLE = "Tokens this computer sent per window (input + cache): the use, not the limit"
+
+    @pytest.mark.parametrize("columns, lines", [
+        (40, ["Tokens this computer sent per window", "(input + cache): the use, not the limit"]),
+        (60, ["Tokens this computer sent per window (input + cache): the", "use, not the limit"]),
+        (80, [TITLE]),
+    ])
+    def test_prose_wraps_at_words_within_the_width_and_keeps_no_trailing_blank(self, columns, lines):
+        wrapped = list_view.wrap(self.TITLE, columns)
+        assert [line.plain for line in wrapped] == lines
+        assert all(line.cell_len <= columns for line in wrapped)
+
+    def test_a_word_longer_than_the_width_is_folded(self):
+        assert [line.plain for line in list_view.wrap("a" * 25 + " b", 10)] == ["a" * 10, "a" * 10, "aaaaa b"]
+
+    def test_styles_carry_to_the_lines_they_fall_on_and_the_text_is_left_as_it_was(self):
+        text = Text.assemble(("│ now:", "dim"), " right of it the window still running.", style="bold")
+        wrapped = list_view.wrap(text, 12)
+        assert [line.plain for line in wrapped] == ["│ now: right", "of it the", "window still", "running."]
+        assert wrapped[0].spans == [Span(0, 6, "dim")] and not any(line.spans for line in wrapped[1:])
+        assert {line.style for line in wrapped} == {"bold"}
+        assert text.plain == "│ now: right of it the window still running."
+
+    def test_a_line_break_starts_a_new_line(self):
+        assert [line.plain for line in list_view.wrap("two\nlines here", 40)] == ["two", "lines here"]
+
+    @pytest.mark.parametrize("settings", [
+        {"overflow": "ellipsis"}, {"overflow": "crop"}, {"no_wrap": True},
+        {"justify": "right"}, {"justify": "center"}, {"justify": "full"},
+    ], ids=["ellipsis", "crop", "no-wrap", "right", "center", "full"])
+    def test_the_text_s_own_alignment_and_overflow_change_no_line(self, settings):
+        prose = "Tokens this computer sent per window " + "x" * 45 + " end"
+        lines = ["Tokens this computer sent per window", "x" * 40, "xxxxx end"]
+        assert [line.plain for line in list_view.wrap(prose, 40)] == lines
+        assert [line.plain for line in list_view.wrap(Text(prose, **settings), 40)] == lines
+
+    @pytest.mark.parametrize("columns", [0, -1])
+    def test_a_width_under_one_cell_is_taken_as_one(self, columns):
+        assert [line.plain for line in list_view.wrap("ab", columns)] == ["a", "b"]
+
+    @pytest.mark.parametrize("settings", [
+        {"overflow": "ellipsis"}, {"overflow": "crop"}, {"overflow": "ignore"}, {"no_wrap": True},
+        {"justify": "right"}, {"justify": "center"}, {"justify": "full"},
+        {"justify": "right", "overflow": "ellipsis", "no_wrap": True},
+    ], ids=["ellipsis", "crop", "ignore", "no-wrap", "right", "center", "full", "all-three"])
+    def test_the_lines_carry_none_of_the_text_s_layout_to_where_they_are_drawn(self, settings):
+        # Drawn on its own, as a Group draws each line, a line would apply what it carries.
+        prose = "Tokens this computer sent per window " + "x" * 45 + " end"
+
+        def drawn(lines, width):
+            out = io.StringIO()
+            Console(file=out, width=width, color_system=None).print(Group(*lines))
+            return out.getvalue()
+
+        text = Text(prose, **settings)
+        lines = list_view.wrap(text, 40)
+        assert {(line.justify, line.overflow, line.no_wrap) for line in lines} == {(None, None, None)}
+        # The Text given keeps its own.
+        assert (text.justify, text.overflow, text.no_wrap) == (
+            settings.get("justify"), settings.get("overflow"), settings.get("no_wrap"))
+        for width in (30, 60):
+            assert drawn(lines, width) == drawn(list_view.wrap(prose, 40), width)
+
+    @pytest.mark.parametrize("columns", [1, 0])
+    def test_a_character_wider_than_the_width_keeps_a_line_of_its_own(self, columns):
+        assert [line.plain for line in list_view.wrap("中文字", columns)] == ["中", "文", "字"]
+        assert [line.plain for line in list_view.wrap("a中b", columns)] == ["a", "中", "b"]
+
+
 # ---------------------------------------------------------------------------
 # list_accounts / status end to end
 # ---------------------------------------------------------------------------
@@ -681,3 +774,105 @@ class TestInstanceAlignment:
             "  ● CLI      ~/a    (2 sessions)",
             "  ● Desktop  ~/bcd  (1 session)",
         ]
+
+
+# ---------------------------------------------------------------------------
+# Token cells
+# ---------------------------------------------------------------------------
+
+
+class TestTokenCells:
+    def _tokens(self):
+        from claude_swap.token_windows import AccountTokens, Figure
+
+        return AccountTokens(
+            period=Figure(0.0, 9_800_000_000, 41_200_000, True),
+            anchor="calendar",
+            five_hour=Figure(0.0, 1_200_000, 3400, True),
+            seven_day=Figure(0.0, 2_900_000_000, 11_400_000, False),
+            scoped={},
+        )
+
+    def test_rows_with_cells_keep_the_clock_column(self):
+        printer._colors_enabled = False
+        now = time.time()
+        layout = _layout(tail_width=60)
+        lines = _usage_entry_lines(
+            UsageEntry(last_good=_measured(), fetched_at=now), now + 2 * DAY, 1, layout, self._tokens()
+        )
+        assert "↑   1.2M ↓   3.4k" in lines[0]
+        assert "↑≥  2.9G ↓≥ 11.4M" in lines[1]
+        clocks = {_clock_column(line) for line in lines}
+        assert len(clocks) == 1, lines
+
+    def test_a_bar_row_with_neither_clock_nor_figure_ends_at_its_percentage(self):
+        from claude_swap.usage_rows import build_usage_rows, with_token_cells
+
+        printer._colors_enabled = False
+        [row] = with_token_cells(build_usage_rows({"five_hour": {"pct": 0.0}}), {})
+        assert list_view.tail_width(row) == 4
+        assert list_view.to_ansi(list_view.usage_row_text(row, _layout())).endswith(" 0%")
+
+    def test_an_age_suffix_follows_a_bare_last_row_directly(self):
+        printer._colors_enabled = False
+        usage = {**_measured(), "scoped": [{"name": "Fable", "pct": 5.0}]}
+        entry = UsageEntry(last_good=usage, fetched_at=time.time() - 240, age_s=240.0)
+        for layout in (None, _layout(tail_width=60)):
+            last = _usage_entry_lines(entry, None, 1, layout, self._tokens())[-1]
+            assert last.endswith(" 5% · 4m ago"), last
+
+    def test_without_cells_the_rows_are_unchanged(self):
+        printer._colors_enabled = False
+        now = time.time()
+        entry = UsageEntry(last_good=_measured(), fetched_at=now)
+        assert _usage_entry_lines(entry, None, 1, _layout()) == _usage_entry_lines(
+            entry, None, 1, _layout(), None
+        )
+
+    def test_tail_width_grows_by_the_cell(self):
+        from claude_swap.usage_rows import TOKEN_CELL_WIDTH, TokenCell, with_token_cells
+        from claude_swap.usage_rows import build_usage_rows
+
+        [row] = build_usage_rows({"five_hour": {"pct": 34.0, "resets_at": _iso_in(3600)}}, None)
+        [with_cell] = with_token_cells([row], {"5h": TokenCell(1, 1)})
+        assert list_view.tail_width(with_cell) == list_view.tail_width(row) + TOKEN_CELL_WIDTH + 3
+
+    def test_the_header_carries_the_period_figures(self):
+        printer._colors_enabled = False
+        header = list_view.to_ansi(
+            list_view.account_header(
+                Palette.DARK, 8, "a@example.com", alias=None, tag=None, active=False,
+                disabled=False, plan=None, plan_age=None, tokens=("↑9.8G ↓41.2M", "Nov 14"),
+            )
+        )
+        assert header.endswith("· ↑9.8G ↓41.2M since Nov 14")
+
+    def test_the_bar_header_ends_with_the_previous_period(self):
+        parts = dict(alias=None, tag=None, active=False, disabled=False, plan=None, plan_age=None,
+                     tokens=("↑9.8G ↓41.2M", "Nov 14"))
+        header = list_view.account_header(Palette.DARK, 8, "name@example.com", **parts, previous="↑≥3.1G ↓≥22.6M")
+        line = list_view.previous_line("↑2.3G ↓17.0M", 5)
+        printer._colors_enabled = False
+        assert list_view.to_ansi(header) == (
+            "  8  name@example.com  · ↑9.8G ↓41.2M since Nov 14  · previous: ↑≥3.1G ↓≥22.6M"
+        )
+        assert list_view.to_ansi(line) == "     previous: ↑2.3G ↓17.0M"
+        printer._colors_enabled = True
+        assert list_view.to_ansi(header).endswith(
+            "\x1b[2m since Nov 14\x1b[0m\x1b[38;2;138;138;138m  · \x1b[0m\x1b[2mprevious: \x1b[0m↑≥3.1G ↓≥22.6M"
+        )
+        assert list_view.to_ansi(line) == "     \x1b[2mprevious: \x1b[0m↑2.3G ↓17.0M"
+        assert list_view.visible_width(list_view.to_ansi(line)) == 27
+        # Without the figure the header is what it was.
+        assert list_view.account_header(Palette.DARK, 8, "name@example.com", **parts, previous=None) == (
+            list_view.account_header(Palette.DARK, 8, "name@example.com", **parts)
+        )
+
+
+def _clock_column(line: str) -> int:
+    """Where the reset or expiry clock starts on a line, whether it shows a
+    time of day or a date."""
+    for word in ("resets ", "expires ", "reset  "):
+        if word in line:
+            return line.index(word) + len(word)
+    raise AssertionError(line)

@@ -1,0 +1,108 @@
+{
+  "schemaVersion": 1,
+  "active": {
+    "number": 1,
+    "email": "max@example.com",
+    "organizationName": "",
+    "organizationUuid": "org-max",
+    "isOrganization": true,
+    "managed": true,
+    "usageStatus": "ok",
+    "usage": {
+      "fiveHour": {
+        "pct": 34,
+        "resetsAt": "2026-12-10T12:00:00Z",
+        "countdown": "3h 20m",
+        "clock": "13:00"
+      },
+      "sevenDay": {
+        "pct": 62,
+        "resetsAt": "2026-12-15T20:40:00Z",
+        "countdown": "5d 12h",
+        "clock": "Dec 15 21:40",
+        "expectedPct": 21.4,
+        "aheadOfPace": true,
+        "projectedExhaustionAt": "2026-12-11T06:43:52Z",
+        "willLastToReset": false
+      },
+      "scoped": [
+        {
+          "pct": 100,
+          "resetsAt": "2026-12-15T20:40:00Z",
+          "countdown": "5d 12h",
+          "clock": "Dec 15 21:40",
+          "expectedPct": 21.4,
+          "aheadOfPace": true,
+          "projectedExhaustionAt": "2026-12-10T08:40:00Z",
+          "willLastToReset": false,
+          "name": "Fable"
+        },
+        {
+          "pct": 41,
+          "resetsAt": "2026-12-15T20:40:00Z",
+          "countdown": "5d 12h",
+          "clock": "Dec 15 21:40",
+          "expectedPct": 21.4,
+          "aheadOfPace": true,
+          "projectedExhaustionAt": "2026-12-12T12:28:17Z",
+          "willLastToReset": false,
+          "name": "Opus 4.8"
+        }
+      ]
+    },
+    "usageFetchedAt": "2026-12-10T08:40:00Z",
+    "usageAgeSeconds": 0.0,
+    "tokens": {
+      "anchor": "subscription",
+      "period": {
+        "start": "2026-12-03T06:00:00Z",
+        "sent": 5183446300,
+        "received": 17902000,
+        "complete": true
+      },
+      "previousPeriod": {
+        "start": "2026-11-03T06:00:00Z",
+        "end": "2026-12-03T06:00:00Z",
+        "sent": 0,
+        "received": 0,
+        "complete": false
+      },
+      "fiveHour": {
+        "start": "2026-12-10T07:00:00Z",
+        "sent": 128402600,
+        "received": 692000,
+        "complete": true
+      },
+      "sevenDay": {
+        "start": "2026-12-08T20:40:00Z",
+        "sent": 2783445200,
+        "received": 10102000,
+        "complete": true
+      },
+      "scoped": [
+        {
+          "name": "Fable",
+          "start": "2026-12-08T20:40:00Z",
+          "sent": 318401100,
+          "received": 1252000,
+          "complete": true
+        },
+        {
+          "name": "Opus 4.8",
+          "start": "2026-12-08T20:40:00Z",
+          "sent": 45000900,
+          "received": 210000,
+          "complete": true
+        }
+      ]
+    }
+  },
+  "totalManagedAccounts": 13,
+  "tokenScan": {
+    "scannedAt": "2026-12-10T08:40:00Z",
+    "complete": true,
+    "pendingUntil": null,
+    "historyFrom": "2026-11-20T08:00:00Z"
+  },
+  "accountsEstimated": true
+}
