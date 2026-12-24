@@ -8805,10 +8805,10 @@ class TestUsageEntryLinesAge:
         # A person reading the list is told of the failure at once, while the
         # engine trusts the reading up to the poll period after its last success.
         entry = self._entry(
-            90 * 60, last_error="http-429", consecutive_failures=3, trust_extended=True
+            330, last_error="http-429", consecutive_failures=3, trust_extended=True
         )
         assert entry.decision_value() is not None
-        assert _usage_entry_lines(entry)[0] == "last read 1h ago (http-429)"
+        assert _usage_entry_lines(entry)[0] == "last read 5m ago (http-429)"
 
     def test_failure_is_worded_as_the_unavailable_line_words_it(self):
         entry = self._entry(600, last_error="tls-cert", consecutive_failures=1)
