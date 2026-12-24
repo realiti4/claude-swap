@@ -29,10 +29,9 @@ classifiers = [
 
 [project.optional-dependencies]
 menubar = ["rumps>=0.4.0"]
-# A CORRECTNESS FLOOR, not a freshness one: below it,
-# `apply_pin(identity=...)` is a TypeError at the call rather than a degraded
-# feature. Raise it for each API claude-swap requires OUTRIGHT, and name the
-# error the old version actually raises. `heal(identity=...)` is deliberately
+# A CORRECTNESS FLOOR, not a freshness one: below it a command fails or answers
+# wrong. Raise it for each API claude-swap requires OUTRIGHT, and name what the
+# old version actually does. `heal(identity=...)` is deliberately
 # NOT covered -- the caller probes the installed signature and falls back to
 # the positional form -- so do not raise the floor for it and do not delete
 # that probe as redundant. `carry_live_pointers`, `remembered_pin_identity`
@@ -42,19 +41,14 @@ menubar = ["rumps>=0.4.0"]
 # before the seam existed. Degraded, not a TypeError -- which is what keeps
 # this floor a correctness one.
 #
-# 0.1.303 is where `set_pin` and `pin_run` live: `cswap pin <n>` and the TUI's
-# pin action hand off to `pin_run` and `set_pin`, and a release without them
-# raises AttributeError at that call.
-#
-# 0.1.309 is where `apply_pin` takes the keyword-only `everywhere` and the
-# `pin-cleared` marker `cswap pin --clear` writes is honoured: its set arm
-# unlinks it and `load_pin` reads None while it exists. On 0.1.303-0.1.308 a
-# re-pin leaves the marker, so the host reads as cleared after a successful pin.
+# 0.1.438 is where `pin_state` lives, which `cswap pin --state` asks. An older
+# release raises nothing: the command answers from cswap's own files, NOT-OK
+# when a wiring or a pin record is left, so a working pin reads NOT-OK.
 #
 # NO `; sys_platform != 'win32'` MARKER (proposed twice): the dev group
 # installs this so the seam test runs on Windows too, and a marker makes that
 # test decorative instead of red.
-pin = ["cswap-pin>=0.1.309"]
+pin = ["cswap-pin>=0.1.438"]
 
 [project.urls]
 Homepage = "https://github.com/realiti4/claude-swap"

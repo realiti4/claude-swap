@@ -114,7 +114,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "cswap-pin", marker = "extra == 'pin'", specifier = ">=0.1.309" },
+    { name = "cswap-pin", marker = "extra == 'pin'", specifier = ">=0.1.438" },
     { name = "rumps", marker = "extra == 'menubar'", specifier = ">=0.4.0" },
     { name = "textual", specifier = ">=8.2.8,<9" },
     { name = "truststore", specifier = ">=0.10.4" },
@@ -190,14 +190,14 @@ wheels = [
 
 [[package]]
 name = "cswap-pin"
-version = "0.1.309"
+version = "0.1.438"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "cryptography" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/a5/72/ce75184b405480fd77bb2cc0a7ea51a75862dba22bb55c8f621cc28633b6/cswap_pin-0.1.309.tar.gz", hash = "sha256:6535de017812d22449f7df79e99576af779de06a00d6cce5c2369b2e886defc5", size = 1077630, upload-time = "2026-10-02T20:18:01.033Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/91/32/7cb81a79d8c2a7ced5ed7f8854d5294f9fa0b48be968da114a443d9377dd/cswap_pin-0.1.438.tar.gz", hash = "sha256:1c64db58fcf963f086317afacb41478709b27146e0560b2f4e5619b92963d0e3", size = 1558163, upload-time = "2026-12-24T03:37:03.817Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/cd/5c/312e73ee1ee9e53c5a8c68121ca232851e161448fcca9d36a18a0c8ddf87/cswap_pin-0.1.309-py3-none-any.whl", hash = "sha256:ab1db189a22f103ead2fab5abaaec1ce1203939642bfe691c9842bd1d1dcc5d8", size = 406729, upload-time = "2026-10-02T20:17:59.552Z" },
+    { url = "https://files.pythonhosted.org/packages/65/a1/d6f7612e83ad85d109b1378198b5c447b803ec9952b2b36658a89771f00b/cswap_pin-0.1.438-py3-none-any.whl", hash = "sha256:053646c57badbedf37d1d4399b8f685b78c5fb69a020f690acf2b0ee35270f39", size = 561814, upload-time = "2026-12-24T03:37:01.844Z" },
 ]
 
 [[package]]

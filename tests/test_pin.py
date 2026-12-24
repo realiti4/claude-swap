@@ -12991,6 +12991,17 @@ class TestThePinStateVerb:
         assert word == "UNKNOWN"
         assert "disk gone" in detail
 
+    def test_the_installed_pin_gives_the_verdict(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        """No stand-in: the package the extra installs has the `pin_state` the
+        verb asks, in the shape the verb calls it."""
+        from cswap_pin import proxy
+
+        sw = self._sw(tmp_path, monkeypatch, record=True)
+        word, detail = proxy.pin_state(sw)
+        assert self._state(sw, capsys) == (word, detail + "\n")
+
     def _package_with(self, monkeypatch, pin_state):
         import types
 
