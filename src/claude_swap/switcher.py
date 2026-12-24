@@ -246,8 +246,8 @@ ERROR_NOTES = {
         "or fix the file, then retry; `cswap unclaimed` inspects it"
     ),
     "foreign-lineage": (
-        "this slot's stored grant is confirmed another account's — a switch "
-        "restores the slot's own backup"
+        "this slot's stored login is confirmed another account's: log in to "
+        "this slot's account, then run `cswap add --slot` with its number"
     ),
     "live-login": (
         "the live login is this account's, so Claude Code renews it — "
@@ -3183,24 +3183,6 @@ class ClaudeAccountSwitcher:
             )
             return oauth.RefreshOutcome(None, "live-login", None, consumed_fp)
 
-        def _condemned(fp: str) -> bool:
-            # This runs OUTSIDE any handler here (between the pre-consume
-            # window's own `except` above and the next `try` below), and
-            # `_lineage_key` -> `account_identity` -> `_get_sequence_data()`
-            # reads `sequence.json` with `strict=True` — a torn/unreadable
-            # file at this exact instant raises `ConfigError` straight
-            # through `try_refresh_oauth_credentials` (whose own `condemned`
-            # call is likewise unguarded) and `consume_backup_grant`
-            # (try/finally, no except), killing the whole collect pass.
-            # Unreadable is absence of evidence, never a refusal — caught
-            # here and reported as "no evidence" rather than left to raise.
-            try:
-                return self._probe_verdicts.get(
-                    self._lineage_key(account_num, email, fp)
-                ) is False
-            except Exception:
-                return False
-
         # Every POST is bracketed in the log: this line, then one line for how
         # it ended (saved, stashed, or no successor). A start with no line
         # after it means the process stopped in between, which is the one
@@ -3211,7 +3193,7 @@ class ClaudeAccountSwitcher:
         )
         result = oauth.try_refresh_oauth_credentials(
             refresh_input, timeout_s=oauth.GATE_REFRESH_TIMEOUT_S,
-            condemned=_condemned,
+            condemned=lambda fp: self._confirmed_foreign(account_num, email, fp),
         )
         if result.error is not None or not result.credentials:
             self._logger.info(
@@ -4186,6 +4168,22 @@ class ClaudeAccountSwitcher:
         if r_email and r_org is not None:
             return False
         return None
+
+    def _confirmed_foreign(
+        self, account_num: str, email: str, fingerprint: str
+    ) -> bool:
+        """Whether a probe in this process found this lineage not to be the
+        slot's."""
+        if not self._probe_verdicts:
+            return False
+        try:
+            return self._probe_verdicts.get(
+                self._lineage_key(account_num, email, fingerprint)
+            ) is False
+        except Exception:
+            # An unreadable roster says nothing about whose the grant is, and
+            # the callers must not raise or refuse on it.
+            return False
 
     def _lineage_key(
         self, account_num: str, email: str, fingerprint: str
@@ -5987,27 +5985,10 @@ class ClaudeAccountSwitcher:
                             account_num, email, org_uuid, creds
                         )
 
-                    def _confirmed_foreign() -> bool:
-                        # Same shape as `_consume_backup_grant_locked`'s
-                        # `_condemned`: this runs outside the locked `try`
-                        # below, and `_lineage_key` reads `sequence.json`
-                        # with `strict=True`, raising `ConfigError` on a
-                        # torn/unreadable file. Unreadable is absence of
-                        # evidence, never a refusal — caught here instead of
-                        # escaping uncaught through `_fetch_active_usage`
-                        # (whose caller, `_fetch_account_usage`, promises
-                        # never to raise) and killing the whole collect pass.
-                        try:
-                            return self._probe_verdicts.get(
-                                self._lineage_key(
-                                    account_num, email,
-                                    oauth.credential_fingerprint(creds) or "",
-                                )
-                            ) is False
-                        except Exception:
-                            return False
-
-                    if self._probe_verdicts and _confirmed_foreign():
+                    if self._confirmed_foreign(
+                        account_num, email,
+                        oauth.credential_fingerprint(creds) or "",
+                    ):
                         # The probe just proved the served credential is
                         # another account's: its quota is not this slot's,
                         # and recording it would poison history and switch
@@ -6338,23 +6319,6 @@ class ClaudeAccountSwitcher:
                         # inside that budget so a slow network can't make a
                         # concurrent switch's acquire expire — the switch
                         # then waits out the tail instead of erroring.
-                        def _condemned(fp: str) -> bool:
-                            # Same shape as `_consume_backup_grant_locked`'s
-                            # `_condemned`: `_lineage_key` reads
-                            # `sequence.json` with `strict=True` and raises
-                            # `ConfigError` on a torn/unreadable file.
-                            # Unreadable is absence of evidence, never a
-                            # refusal — caught here instead of escaping to
-                            # this call's own blanket `except Exception`
-                            # (below), which would otherwise defer a live
-                            # refresh for one pass on no evidence at all.
-                            try:
-                                return self._probe_verdicts.get(
-                                    self._lineage_key(account_num, email, fp)
-                                ) is False
-                            except Exception:
-                                return False
-
                         # Bracketed in the log like the gate's POST (see
                         # ``_consume_backup_grant_locked``).
                         self._logger.info(
@@ -6366,7 +6330,9 @@ class ClaudeAccountSwitcher:
                         )
                         result = oauth.try_refresh_oauth_credentials(
                             refresh_input, timeout_s=6.0,
-                            condemned=_condemned,
+                            condemned=lambda fp: self._confirmed_foreign(
+                                account_num, email, fp
+                            ),
                         )
                         if result.error is not None or not result.credentials:
                             self._logger.info(
@@ -6436,12 +6402,7 @@ class ClaudeAccountSwitcher:
                             # Transient failure: backoff via store. A network
                             # failure keeps its kind so callers can tell it
                             # from a dead token, and "foreign-lineage" keeps
-                            # its own identity too (mirrors
-                            # try_fetch_usage_for_account's own retry-branch
-                            # treatment): collapsing it to the generic
-                            # "refresh-failed" hides the one signal this branch
-                            # exists to produce. No strike either way: struck_fp
-                            # is only set in the branch above.
+                            # its own, which has its own note.
                             if result.error == "foreign-lineage":
                                 return FetchRecord(error=result.error)
                             return FetchRecord(
