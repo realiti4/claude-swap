@@ -6529,15 +6529,24 @@ class ClaudeAccountSwitcher:
                     if not backup_ok and not live_ok:
                         # The grant is consumed and neither store holds the
                         # successor: stash it, keyed on what the slot's backup
-                        # still holds (the POSTed live grant can be ahead of
-                        # it), so the next consume-gate pass adopts it.
+                        # holds now, under the locks, which is what adoption
+                        # compares. The POSTed grant can be ahead of it, and
+                        # the backup can have moved since it was first read.
+                        try:
+                            stored = self._read_account_credentials(
+                                account_num, email
+                            )
+                        except Exception:
+                            stored = ""
                         try:
                             self._store._write_unclaimed_credential(
                                 working,
                                 {
                                     "reason": "recovery-persist-failed",
                                     "configSlot": account_num,
-                                    "consumedFp": backup_fp,
+                                    "consumedFp": oauth.credential_fingerprint(
+                                        stored
+                                    ) or backup_fp,
                                 },
                             )
                         except Exception:
@@ -9402,6 +9411,7 @@ class ClaudeAccountSwitcher:
         within ``_LINEAGE_STAMP_JITTER_MS`` of the slot's backup marks the
         same login, and a later access-token ``expiresAt`` the newer
         generation. No other slot's backup may sit within that jitter too.
+        A login stamp that cannot be compared refuses.
         """
         if not backup or not live_oauth:
             return False
@@ -9415,7 +9425,8 @@ class ClaudeAccountSwitcher:
             return False
         if not live_at or not own_at:
             return False
-        if abs(live_at - own_at) > _LINEAGE_STAMP_JITTER_MS:
+        # Negated so that NaN, which fails every comparison, refuses.
+        if not abs(live_at - own_at) <= _LINEAGE_STAMP_JITTER_MS:
             return False
         if not (live_exp > own_exp):
             return False
@@ -9433,9 +9444,9 @@ class ClaudeAccountSwitcher:
             other_oauth = oauth.extract_oauth_data(other_backup) or {}
             try:
                 other_at = float(other_oauth.get("refreshTokenExpiresAt") or 0)
-            except (TypeError, ValueError):
-                continue
-            if other_at and abs(live_at - other_at) <= _LINEAGE_STAMP_JITTER_MS:
+            except (TypeError, ValueError, OverflowError):
+                return False
+            if other_at and not abs(live_at - other_at) > _LINEAGE_STAMP_JITTER_MS:
                 return False
         return True
 

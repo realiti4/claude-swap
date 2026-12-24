@@ -566,12 +566,11 @@ def fetch_oauth_profile(access_token: str) -> dict | None:
     ``GET /api/oauth/profile`` answers the one question the credential bytes
     can't: *whose* token is this. Returns ``{"uuid", "email",
     "organizationUuid"}`` or None on any failure — callers treat None as
-    "unresolvable", never as an error. The identity oracle is strictly
-    advisory (a switch proceeds pre-fix on None), so the boundary is strict
-    the other way: a response counts as resolved only when it carries a
-    non-empty string ``account.uuid`` — a response without a usable uuid,
-    including a schema change that renames it, is None, keeping that drift
-    on the fail-open path rather than silently degrading switches.
+    "unresolvable", never as an error. On None a switch judges the live
+    login by its bytes, and stashes it when that settles nothing. A response
+    counts as resolved only when it carries a non-empty string
+    ``account.uuid``: one without a usable uuid, including after a schema
+    change that renames it, is None.
     ``email``/``organizationUuid`` are optional (str-or-None); a uuid-only
     response *does* resolve, and classification decides whether such partial
     evidence is sufficient for each decision. Must not be called while any

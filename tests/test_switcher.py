@@ -5120,6 +5120,65 @@ class TestRecoveryStashWhenNeitherStoreTakesTheSuccessor:
             "1", "test@example.com"
         ) == self._REFRESHED
 
+    def test_the_gate_adopts_the_successor_when_the_backup_moves_before_the_locks(
+        self, temp_home: Path, sample_sequence_data: dict,
+    ):
+        """Another process brings the backup up to the live generation after
+        this pass read it and before it holds the locks."""
+        ahead = json.dumps({"claudeAiOauth": {
+            "accessToken": "sk-1-mid", "refreshToken": "rt-1-mid",
+            "expiresAt": 2000,
+        }})
+        (temp_home / ".claude.json").write_text(json.dumps({
+            "oauthAccount": {
+                "emailAddress": "test@example.com", "accountUuid": "u",
+            },
+        }))
+        switcher = ClaudeAccountSwitcher()
+        switcher._setup_directories()
+        switcher._write_json(switcher.sequence_file, sample_sequence_data)
+        switcher._write_account_credentials(
+            "1", "test@example.com", self._EXPIRED
+        )
+        switcher._probe_verdicts[switcher._lineage_key(
+            "1", "test@example.com", oauth.credential_fingerprint(ahead),
+        )] = True
+        read = switcher._read_account_credentials
+        write = switcher._write_account_credentials
+        reads = []
+
+        def read_then_other_process_resyncs(*args, **kwargs):
+            value = read(*args, **kwargs)
+            if not reads:
+                write("1", "test@example.com", ahead)
+            reads.append(value)
+            return value
+
+        failed = Exception("write failed")
+        with patch.object(switcher, "_read_credentials", return_value=ahead), \
+             patch.object(
+                 switcher, "_read_account_credentials",
+                 side_effect=read_then_other_process_resyncs,
+             ), \
+             patch.object(switcher, "_write_credentials", side_effect=failed), \
+             patch.object(
+                 switcher, "_write_account_credentials", side_effect=failed,
+             ), \
+             patch("claude_swap.oauth.try_refresh_oauth_credentials",
+                   return_value=oauth.RefreshOutcome(self._REFRESHED, None)
+                   ) as active_post:
+            switcher._fetch_active_usage("1", "test@example.com", ahead)
+        assert active_post.call_args.args[0] == ahead
+
+        with patch(
+            "claude_swap.oauth.try_refresh_oauth_credentials",
+            return_value=oauth.RefreshOutcome(None, "invalid_grant"),
+        ) as gate_post:
+            out = switcher.consume_backup_grant("1", "test@example.com", ahead)
+
+        gate_post.assert_not_called()
+        assert out.credentials == self._REFRESHED
+
     def test_a_failed_stash_writes_no_stashed_line(
         self, temp_home: Path, sample_sequence_data: dict, caplog,
     ):
@@ -10404,6 +10463,34 @@ class TestProvenanceGuard:
         }})
         with patch.object(
             switcher, "_read_account_credentials_ex", return_value=("", True),
+        ):
+            assert switcher._live_is_own_newer_generation(
+                "1", live_oauth, backup, data,
+            ) is False
+
+    @pytest.mark.parametrize("live_at,own_at,peer_at", [
+        (float("nan"), 1_700_000_000_000, 1),
+        (1_700_000_000_000, float("nan"), 1),
+        (float("inf"), float("inf"), 1),
+        (1_700_000_000_700, 1_700_000_000_000, float("nan")),
+        (1_700_000_000_700, 1_700_000_000_000, 10**400),
+        (1_700_000_000_700, 1_700_000_000_000, "soon"),
+    ])
+    def test_stamp_rescue_refuses_a_stamp_it_cannot_compare(
+        self, temp_home, mock_claude_config, sample_sequence_data,
+        live_at, own_at, peer_at,
+    ):
+        switcher, _, _ = self._setup_two_accounts(
+            temp_home, sample_sequence_data,
+        )
+        data = switcher._get_sequence_data()
+        live_oauth = {"refreshTokenExpiresAt": live_at, "expiresAt": 2000}
+        backup = json.dumps({"claudeAiOauth": {
+            "refreshTokenExpiresAt": own_at, "expiresAt": 1000,
+        }})
+        peer = json.dumps({"claudeAiOauth": {"refreshTokenExpiresAt": peer_at}})
+        with patch.object(
+            switcher, "_read_account_credentials_ex", return_value=(peer, False),
         ):
             assert switcher._live_is_own_newer_generation(
                 "1", live_oauth, backup, data,
