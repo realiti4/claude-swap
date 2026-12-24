@@ -108,8 +108,9 @@ def _host_can_symlink(where: Path) -> bool:
 
 
 def _item_dir(profile: Path) -> Path | str:
-    r"""What a profile's Keychain item is named from. For a link that is the
-    target as ``os.readlink`` spells it, which on Windows adds ``\\?\``."""
+    r"""What a profile's Keychain item is named from. For a link to an absolute
+    target that is the target as ``os.readlink`` spells it, which on Windows
+    adds ``\\?\``."""
     return os.readlink(profile) if profile.is_symlink() else profile
 
 
@@ -631,6 +632,21 @@ class TestBootstrap:
         assert seeded_switcher.read_account_credentials(
             ACCOUNT_NUM, ACCOUNT_EMAIL
         ) == CREDS
+
+    def test_the_running_instance_holding_a_newer_login_is_listed(
+        self, manager, seeded_switcher, monkeypatch
+    ):
+        session_dir = self._signed_in_profile(
+            seeded_switcher, monkeypatch, ROTATED_CREDS, probe_failures=2
+        )
+        make_live(session_dir)
+
+        with pytest.raises(SessionError, match="Close that instance") as raised:
+            manager.setup_session("2", share=False)
+
+        sessions = session_mod.scan_live_sessions(session_dir)[0]
+        which = session_mod.session_details(sessions)
+        assert which and which in str(raised.value)
 
     @staticmethod
     def _lock_the_profile_item(
@@ -1627,11 +1643,6 @@ class TestBootstrap:
         assert not (session_dir / ".credentials.json").exists()
 
 
-# ---------------------------------------------------------------------------
-# validation strictness
-# ---------------------------------------------------------------------------
-
-
 class TestRelocationReadsTheProfile:
     """Swap and move carry the backup to another slot key. They read the
     profile's login strictly first: the older seed file must not stand in for
@@ -2092,6 +2103,11 @@ class TestAnUnreadableProfileItemStopsTheRefreshAndTheSwitch:
             seeded_switcher._perform_switch(ACCOUNT_NUM, emit_output=False)
 
         assert self._login_state(seeded_switcher) == before
+
+
+# ---------------------------------------------------------------------------
+# validation strictness
+# ---------------------------------------------------------------------------
 
 
 class TestIsSessionValid:
@@ -4017,9 +4033,10 @@ class TestGuards:
         (session_dir / ".claude.json").write_text("not json{{{")
         monkeypatch.setattr(seeded_switcher, "_get_current_account", lambda: None)
 
-        with pytest.raises(SwitchError, match="could not be adopted"):
+        with pytest.raises(SwitchError, match="could not be adopted") as raised:
             seeded_switcher._perform_switch(ACCOUNT_NUM)
 
+        assert f"cswap login {ACCOUNT_NUM}" in str(raised.value)
         data = seeded_switcher._get_sequence_data()
         assert data["activeAccountNumber"] == 1
         assert (

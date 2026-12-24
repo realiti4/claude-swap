@@ -4299,8 +4299,9 @@ class ClaudeAccountSwitcher:
     def _read_slot_profile(
         self, account_num: str, email: str, org_uuid: str
     ) -> str | None:
-        """The session profile's login, read strictly for the refresh gate and
-        the switch, which would otherwise send or activate the stored one.
+        """The session profile's login, read strictly for the refresh gate, the
+        switch and the save before a session seed, which would otherwise send,
+        activate or copy the stored one.
 
         Raises ``CredentialReadError`` when the Keychain item cannot be read and
         may hold a newer login than that. It answers None instead for a profile
@@ -4378,6 +4379,8 @@ class ClaudeAccountSwitcher:
         if adopted is None and self._session_profile_ahead(
             account_num, email, org_uuid, profile
         ):
+            from claude_swap.session import SessionManager
+
             raise SessionError(
                 f"Account-{account_num} ({email}) has a session profile whose "
                 "credential has rotated past the stored backup, and it could "
@@ -4386,7 +4389,10 @@ class ClaudeAccountSwitcher:
                 "against it just now. Relocating the backup would carry a "
                 "consumed generation and lose the fresh one. Re-login inside "
                 f"the profile ('cswap run {account_num}', then /login) so its "
-                f"identity is rewritten, then retry {action}."
+                "identity is rewritten, or, if that run stops at the profile, "
+                "sign in again with "
+                f"{SessionManager._sign_in_remedy(account_num, email)}. "
+                f"Then retry {action}."
             )
 
     def _delete_session_profile(self, account_num: str, email: str) -> None:
@@ -9987,7 +9993,11 @@ class ClaudeAccountSwitcher:
         The post-switch display runs after the lock releases so that persist
         callbacks inside list_accounts() can re-acquire it.
         """
-        from claude_swap.session import scan_live_sessions, session_details
+        from claude_swap.session import (
+            SessionManager,
+            scan_live_sessions,
+            session_details,
+        )
 
         self._refuse_session_shell()
         warnings_out: list[str] = []
@@ -10075,7 +10085,10 @@ class ClaudeAccountSwitcher:
                         "activating it would fail with invalid_grant on its "
                         "first refresh. Re-login inside the profile "
                         f"('cswap run {target_account}', then /login) so its "
-                        "identity is rewritten, or switch to another account."
+                        "identity is rewritten (if that run stops at the "
+                        "profile, sign in again with "
+                        f"{SessionManager._sign_in_remedy(target_account, pre_email)}"
+                        "), or switch to another account."
                     )
 
         # Pre-lock identity resolution (may hit the network — must happen
