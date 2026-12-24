@@ -6528,17 +6528,16 @@ class ClaudeAccountSwitcher:
                         )
                     if not backup_ok and not live_ok:
                         # The grant is consumed and neither store holds the
-                        # successor: stash it, keyed on the generation it
-                        # superseded, so the next consume-gate pass adopts it.
+                        # successor: stash it, keyed on what the slot's backup
+                        # still holds (the POSTed live grant can be ahead of
+                        # it), so the next consume-gate pass adopts it.
                         try:
                             self._store._write_unclaimed_credential(
                                 working,
                                 {
                                     "reason": "recovery-persist-failed",
                                     "configSlot": account_num,
-                                    "consumedFp": oauth.credential_fingerprint(
-                                        refresh_input
-                                    ),
+                                    "consumedFp": backup_fp,
                                 },
                             )
                         except Exception:
@@ -8888,7 +8887,8 @@ class ClaudeAccountSwitcher:
         - ``"own-bytes"``      — byte-identical to the slot's stored backup;
           nothing changed, nothing to capture.
         - ``"own-family"``     — same refresh-token lineage (access token
-          rotated); back up normally.
+          rotated), or the same setup token with changed shared fields;
+          back up normally.
         - ``"own-rotated"``    — full rotation, but the profile endpoint
           resolved the live token to this slot's identity, or it gave no
           answer and the account ids the login carries are this slot's
@@ -8914,18 +8914,18 @@ class ClaudeAccountSwitcher:
           empty: Claude Code's ``invalid_grant`` reaction empties
           ``accessToken``/``refreshToken`` in place, keeping the wrapper and
           metadata (observed live on 2.1.181). No token → the identity
-          oracle is structurally silent, so this used to fall to
-          ``"unresolved"`` and the fail-open backup copied the empty tokens
-          over the slot's only surviving refresh token. Never written into
-          any slot; nothing worth preserving either.
+          oracle is structurally silent, and backing these bytes up would
+          replace the slot's only surviving refresh token with empty
+          strings. Never written into any slot; nothing worth preserving
+          either.
         - ``"oauth-absent"``   — the live store carries no ``claudeAiOauth``
           section at all while the slot's backup does: an API key in the
           live position, or a credentials item left holding only
           ``mcpOAuth`` after one (issue #383). Structurally the same loss
           as ``"wiped"`` one step earlier — ``extract_oauth_data`` answers
           ``None`` rather than an empty-token dict, so the ``"wiped"``
-          check misses it and the fail-open backup destroys the slot's
-          refresh token. Never written into any slot.
+          check misses it, though backing it up would destroy the slot's
+          refresh token just the same. Never written into any slot.
         - ``"api-key-mismatch"`` — the outgoing slot is an API-key slot, the
           live bytes are not a key, and the verdict would have copied them
           into it (``"own-family"``, ``"own-rotated"``, ``"unresolved"``).
@@ -8946,10 +8946,8 @@ class ClaudeAccountSwitcher:
           collect-pass probe in this process already condemned this exact
           lineage (a cached definitive verdict, revalidated against the
           slot's current identity). Routed like ``"alien"``: preserved,
-          never written — a transient probe failure must not let the
-          fail-open backup poison the slot with bytes we have already
-          proven foreign (this switch may BE the repair that verdict
-          triggered).
+          never written. A later lookup failure does not clear that verdict
+          (this switch may BE the repair it triggered).
         - ``"unresolved"``     — mismatch and identity could not be
           established (offline, endpoint failure, malformed response, no
           access token in the blob, bytes moved since the pre-lock read) —
@@ -9013,14 +9011,14 @@ class ClaudeAccountSwitcher:
             return ("wiped", None)
         stored = oauth.extract_oauth_data(backup) if backup else None
         # A setup token's fingerprint covers the whole blob, so compare the
-        # token itself. Activation takes the shared fields from the live
-        # store, so the backup needs no write.
+        # token itself. The backup is still written: an API-key slot replaces
+        # the whole live login, and the shared fields then survive only there.
         if (
             live_oauth and stored
             and not (live_oauth.get("refreshToken") or stored.get("refreshToken"))
             and live_oauth.get("accessToken") == stored.get("accessToken")
         ):
-            return ("own-bytes", None)
+            return ("own-family", None)
         if live_oauth is None and stored:
             # Only the asymmetry — nothing to preserve on the live side, a
             # refresh token to lose on the slot's — is the
@@ -9073,8 +9071,8 @@ class ClaudeAccountSwitcher:
         if slot is None:
             # A positive "alien" needs a structurally complete identity —
             # email plus organization — matching nothing. A partial one is
-            # indistinguishable from schema drift and must fail open like
-            # any other oracle degradation, not preserve-and-skip.
+            # indistinguishable from schema drift, so it proves nothing and
+            # is judged as no answer at all.
             if r_email and resolved.get("organizationUuid") is not None:
                 return ("alien", None)
             return self._verdict_without_identity(
@@ -9142,12 +9140,10 @@ class ClaudeAccountSwitcher:
         owner = self._slot_for_login_ids(data, *ids) if ids else None
         if owner is not None and owner != current_account:
             return self._foreign_verdict(owner, original_creds, data)
-        if self._probe_verdicts.get(
-            self._lineage_key(
-                current_account, current_email,
-                oauth.credential_fingerprint(original_creds) or "",
-            )
-        ) is False:
+        if self._confirmed_foreign(
+            current_account, current_email,
+            oauth.credential_fingerprint(original_creds) or "",
+        ):
             return ("known-foreign", None)
         if owner is not None:
             return ("own-rotated", None)
@@ -9413,14 +9409,14 @@ class ClaudeAccountSwitcher:
         try:
             live_at = float(live_oauth.get("refreshTokenExpiresAt") or 0)
             own_at = float(own_oauth.get("refreshTokenExpiresAt") or 0)
-        except (TypeError, ValueError):
+            live_exp = float(live_oauth.get("expiresAt") or 0)
+            own_exp = float(own_oauth.get("expiresAt") or 0)
+        except (TypeError, ValueError, OverflowError):
             return False
         if not live_at or not own_at:
             return False
         if abs(live_at - own_at) > _LINEAGE_STAMP_JITTER_MS:
             return False
-        live_exp = live_oauth.get("expiresAt") or 0
-        own_exp = own_oauth.get("expiresAt") or 0
         if not (live_exp > own_exp):
             return False
         for num, acct in data.get("accounts", {}).items():
