@@ -9701,11 +9701,12 @@ class ClaudeAccountSwitcher:
                         int(foreign_slot),
                         data["accounts"][foreign_slot].get("email", ""),
                     )
-                elif candidate_slot != current_account and kind not in (
-                    "own-bytes", "own-family", "own-rotated",
-                ):
+                elif candidate_slot not in (
+                    current_account, target_account
+                ) and kind not in ("own-bytes", "own-family", "own-rotated"):
                     # Not shown to be the recorded slot's: report the account
-                    # the config names as the one being left.
+                    # the config names as the one being left. Not when it is
+                    # the target, which would report the change as no switch.
                     from_ref = account_ref(
                         int(candidate_slot),
                         data["accounts"][candidate_slot].get("email", ""),

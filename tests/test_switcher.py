@@ -11193,15 +11193,20 @@ class TestProvenanceGuard:
             ("oauth", _A1_BACKUP, json.dumps({"claudeAiOauth": {
                 "accessToken": "sk-newer-1", "refreshToken": "rt-1",
             }})),
+            ("oauth", _A1_BACKUP, json.dumps({"claudeAiOauth": {
+                "accessToken": "sk-x", "refreshToken": "rt-x",
+                "accountUuid": "uuid-nobody",
+            }})),
         ],
-        ids=["own-bytes", "own-family"],
+        ids=["own-bytes", "own-family", "alien"],
     )
-    def test_disputed_own_login_is_reported_as_left_from_its_slot(
+    def test_disputed_switch_to_the_named_slot_is_reported_as_left_from_slot_1(
         self, temp_home, mock_claude_config, sample_sequence_data,
         kind_1, backup, live,
     ):
-        """The config names slot 2, but the live login is the recorded slot
-        1's own: the switch to slot 2 leaves slot 1."""
+        """The config names slot 2 and the record says slot 1. A switch to
+        slot 2 leaves slot 1: the live login is slot 1's own, or it is not
+        shown to be and naming slot 2 would report no switch."""
         sample_sequence_data["accounts"]["1"]["kind"] = kind_1
         switcher, creds_store, configs_store = self._setup_two_accounts(
             temp_home, sample_sequence_data,
