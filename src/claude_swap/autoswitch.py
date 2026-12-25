@@ -884,10 +884,10 @@ class AutoSwitchEngine:
         Returns ``"ok"``, ``"invalid_grant"`` (dead lineage — quarantine),
         ``"identity-conflict"`` (alive but authenticates as a different
         account — quarantine, do not activate), ``"transient"`` (network
-        trouble — try again next tick), ``"skip-live-session"`` or
-        ``"skip-live-login"`` (the live login already holds this slot's
-        grant). Only ever touches the slot's *backup* store; the active
-        credential belongs to Claude Code.
+        trouble — try again next tick), ``"skip-live-session"`` (also when
+        the session records could not be read) or ``"skip-live-login"`` (the
+        live login already holds this slot's grant). Only ever touches the
+        slot's *backup* store; the active credential belongs to Claude Code.
         """
         if self.switcher.account_kind_for(number) == "api_key":
             return "ok"  # API keys don't expire/refresh
@@ -910,17 +910,10 @@ class AutoSwitchEngine:
             # Manual switch_to keeps its warn-and-proceed behavior; auto
             # skips.
             if unreadable and not sessions:
-                # No live pid was found, so this skip is the unreadable-record
-                # case, not a known-live one -- the slot leaves the fleet
-                # silently until a human happens to find the stuck record
-                # (Claude Code's own files; cswap never deletes them). Name
-                # the slot and the directory, the same shape as
-                # `_ensure_no_live_session`'s identical verdict.
-                # WARNING, not debug: the daemon runs at INFO by default
-                # (logging_config.setup_logging), and a debug-level record
-                # here never reaches the log file or console at all --
-                # silently removing a slot from the fleet earns better than
-                # a level nobody enables.
+                # No live pid was found, so only this line tells the user why
+                # the account sits out. The record is Claude Code's, so cswap
+                # does not delete it. WARNING because the default log level
+                # is INFO.
                 _logger.warning(
                     "Account-%s (%s): %d session record(s) in %s could "
                     "not be read, so whether a Claude instance is live "
