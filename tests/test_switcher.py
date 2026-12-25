@@ -18433,8 +18433,22 @@ class TestSwitchTargetLivenessGuard:
             result = s.switch_to("1", json_output=True, force=True)
 
         assert result["reason"] == "target-credential-dead"
+        assert "live login of this account is a different one" in result["message"]
+        assert "cswap add" not in result["message"]
         assert self._live(temp_home) == rotated
         assert not s._slot_token_dead("1", "a@example.com")
+
+    def test_the_active_slot_with_no_live_login_is_struck(self, temp_home: Path):
+        """Nothing shows a later login that works, so it is as any other slot."""
+        s = self._two(temp_home)
+        (temp_home / ".claude" / ".credentials.json").unlink()
+        with patch(self.PROBE, return_value=False), patch(
+            self.REFRESH, return_value=self.DEAD
+        ):
+            result = s.switch_to("1", json_output=True, force=True)
+
+        assert "cswap add" in result["message"]
+        assert s._slot_token_dead("1", "a@example.com")
 
     @pytest.mark.parametrize("kind", ["environment", "invalid_client"])
     def test_a_refresh_that_cannot_be_tried_does_not_block_the_switch(

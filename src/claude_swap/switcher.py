@@ -9442,17 +9442,27 @@ class ClaudeAccountSwitcher:
 
     def _strike_dead_target(
         self, num: str, email: str, struck_fp: str | None
-    ) -> None:
+    ) -> str | None:
         """Record a switch-time DEAD verdict through the collector's writer,
         so every reader of the strike sees it.
 
-        Not for the active slot: its live login may be a later generation
-        than the backup that was judged, and works.
+        Not when the slot is the active one and its live login can be read,
+        carries a refresh token and is not the login that was judged: it may
+        be a later generation that works. Answers ``"live-differs"`` then.
         """
         data = self._get_sequence_data() or {}
         identity = self._get_current_account()
-        if identity and self._active_slot(data, identity, cached=False)[0] == num:
-            return
+        if identity:
+            slot, active = self._active_slot(data, identity, cached=False)
+            live = active.value if active else None
+            if (
+                slot == num
+                and live
+                and not (active.keychain_unavailable or active.degraded)
+                and (oauth.extract_oauth_data(live) or {}).get("refreshToken")
+                and oauth.credential_fingerprint(live) != struck_fp
+            ):
+                return "live-differs"
         org = (
             (data.get("accounts", {}).get(num) or {})
             .get("organizationUuid", "") or ""
@@ -9461,6 +9471,7 @@ class ClaudeAccountSwitcher:
             {num: FetchRecord(error="invalid_grant", struck_fp=struck_fp)},
             {num: (email, org)},
         )
+        return None
 
     def _probe_target_credential(
         self, num: str, email: str, creds: str
@@ -9478,8 +9489,8 @@ class ClaudeAccountSwitcher:
 
         - ``(True, False, None)``: accepted, possibly after a refresh that
           the gate has stored.
-        - ``(False, True, None)``: dead, and struck unless it is the active
-          slot (``_strike_dead_target``).
+        - ``(False, True, why)``: dead, and struck, unless ``why`` is
+          ``"live-differs"`` (``_strike_dead_target``).
         - ``(None, False, None)``: the switch goes on. No answer, nothing to
           ask about, a refreshed login with a new token that got no answer, a
           refresh that cannot be tried (``CLAUDE_SECURESTORAGE_CONFIG_DIR``
@@ -9531,15 +9542,13 @@ class ClaudeAccountSwitcher:
                 return None, False, None
             # Struck on what the store now holds, not on `outcome.consumed_fp`,
             # which no later read would match.
-            self._strike_dead_target(
+            return False, True, self._strike_dead_target(
                 num, email, oauth.credential_fingerprint(outcome.credentials)
             )
-            return False, True, None
         if outcome.error in PERMANENT_AUTH_ERRORS:
-            self._strike_dead_target(
+            return False, True, self._strike_dead_target(
                 num, email, outcome.consumed_fp or oauth.credential_fingerprint(creds)
             )
-            return False, True, None
         # `stashed` means something only on a demoted outcome, posted and
         # burned, which alone carries credentials; before a POST it is just
         # False.
@@ -9754,8 +9763,13 @@ class ClaudeAccountSwitcher:
             if live is False:
                 raise TargetCredentialDead(
                     f"Account-{target_account} ({pre_email})'s stored "
-                    "credential was rejected by the API; nothing was "
-                    "activated. Log in as it and run: cswap add"
+                    "credential was rejected by the API; "
+                    + (
+                        "the live login of this account is a different one and "
+                        "was left as it is; nothing was activated."
+                        if why == "live-differs"
+                        else "nothing was activated. Log in as it and run: cswap add"
+                    )
                 )
             if live is None and proven_401:
                 # "Try again" is wrong for a lost successor: a retry posts

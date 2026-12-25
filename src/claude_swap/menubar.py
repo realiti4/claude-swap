@@ -1285,7 +1285,13 @@ def run(switcher) -> int:
                 if result["switched"]:
                     self._notify_switched()
                 else:
-                    rumps.alert(title="claude-swap", message=result["message"])
+                    message = result["message"]
+                    if result["reason"] == "unmanaged-account":
+                        message = (
+                            "Active account is not managed; use "
+                            "Add account > From current login"
+                        )
+                    rumps.alert(title="claude-swap", message=message)
                 self.refresh_async()
 
         def _make_switch_to(self, num):

@@ -1081,7 +1081,8 @@ def test_the_menu_does_not_say_it_switched_when_nothing_was_activated(
     switcher.backup_dir = tmp_path
     switcher._get_claude_config_path.return_value = tmp_path / ".claude.json"
     getattr(switcher, method).return_value = {
-        "switched": False, "message": "Account-2 was rejected",
+        "switched": False, "reason": "target-credential-dead",
+        "message": "Account-2 was rejected",
     }
 
     menubar.run(switcher)
@@ -1091,6 +1092,20 @@ def test_the_menu_does_not_say_it_switched_when_nothing_was_activated(
     rumps.notification.assert_not_called()
     rumps.alert.assert_called_once_with(
         title="claude-swap", message="Account-2 was rejected"
+    )
+
+    # An unmanaged login is answered with the menu's own entry, not a command.
+    getattr(switcher, method).return_value = {
+        "switched": False, "reason": "unmanaged-account",
+        "message": "Active account is not managed; run cswap --add-account",
+    }
+    callback(None)
+    rumps.alert.assert_called_with(
+        title="claude-swap",
+        message=(
+            "Active account is not managed; use "
+            "Add account > From current login"
+        ),
     )
 
     getattr(switcher, method).return_value = {"switched": True}
