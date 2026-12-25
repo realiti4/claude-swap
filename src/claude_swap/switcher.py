@@ -8260,6 +8260,11 @@ class ClaudeAccountSwitcher:
             "warnings": warnings or [],
         }
 
+    def _struck_from_data(self, data: dict, num: str) -> bool:
+        """Whether the slot's stored login is already struck as rejected."""
+        email = data.get("accounts", {}).get(num, {}).get("email", "")
+        return self._slot_token_dead(num, email)
+
     def switch(
         self,
         strategy: str | None = None,
@@ -8326,9 +8331,12 @@ class ClaudeAccountSwitcher:
 
             target = str(preferred)
             target_disabled = self._disabled_from_data(data, target)
-            if target_disabled or not self._account_is_switchable(target):
+            usable = not target_disabled and self._account_is_switchable(target)
+            if not usable or self._struck_from_data(data, target):
                 if target_disabled:
                     reason = console_reason = "(disabled)"
+                elif usable:
+                    reason = console_reason = "(credential rejected by the API)"
                 else:
                     reason = "(no stored credentials/config)"
                     console_reason = (
@@ -8343,12 +8351,15 @@ class ClaudeAccountSwitcher:
                     (str(num) for num in sequence
                      if str(num) != target
                      and not self._disabled_from_data(data, str(num))
-                     and self._account_is_switchable(str(num))),
+                     and self._account_is_switchable(str(num))
+                     and not self._struck_from_data(data, str(num))),
                     None,
                 )
                 if not fallback:
                     if any(
-                        self._account_is_switchable(str(num)) for num in sequence
+                        self._account_is_switchable(str(num))
+                        and not self._struck_from_data(data, str(num))
+                        for num in sequence
                     ):
                         raise ConfigError(
                             "No accounts remain in rotation. Re-enable one with: "
@@ -8560,6 +8571,17 @@ class ClaudeAccountSwitcher:
                         f"{accent('Skipping')} Account-{candidate} "
                         f"(no stored credentials/config, re-add with "
                         f"cswap --add-account --slot {candidate})"
+                    )
+                continue
+            if self._struck_from_data(data, candidate):
+                if json_output:
+                    warnings.append(
+                        f"Skipped Account-{candidate} (credential rejected by the API)"
+                    )
+                else:
+                    print(
+                        f"{accent('Skipping')} Account-{candidate} "
+                        "(credential rejected by the API)"
                     )
                 continue
             if strategy == "next-available":

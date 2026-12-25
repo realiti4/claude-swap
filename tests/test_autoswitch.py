@@ -8284,3 +8284,57 @@ class TestHeaderProbeReadings:
         })
         assert outcome is TickOutcome.SWITCHED
         assert h.active_number() == 3
+
+
+class TestARefusedTarget:
+    """``switch_to`` refuses a target whose login the API rejects. The engine
+    reports that, and does not come back to a dead one."""
+
+    PROBE = "claude_swap.oauth.probe_oauth_profile_live"
+
+    def _tick(self, h: EngineHarness, grant: str) -> None:
+        """One tick on the real collector: account 2 has the most room."""
+        room = {"sk-live": 97.0, "sk-2": 5.0, "sk-3": 40.0}
+
+        def fetch(num, email, creds, *args, **kwargs):
+            token = oauth.extract_oauth_data(creds)["accessToken"]
+            return oauth.UsageOutcome(_usage(room[token]))
+
+        with patch(
+            "claude_swap.oauth.try_fetch_usage_for_account", side_effect=fetch
+        ), patch(self.PROBE, side_effect=lambda token: token != "sk-2"), patch(
+            "claude_swap.oauth.try_refresh_oauth_credentials",
+            return_value=oauth.RefreshOutcome(None, grant),
+        ):
+            h.engine.tick()
+        h.clock.advance(400)
+
+    def _refusals(self, h: EngineHarness) -> list[NoSwitchEvent]:
+        return [e for e in h.events if e.kind == "no-switch"]
+
+    def test_a_dead_target_is_named_and_the_next_tick_takes_the_next_one(
+        self, harness: EngineHarness
+    ):
+        for _ in range(3):  # until every slot has a reading
+            if self._refusals(harness):
+                break
+            self._tick(harness, "invalid_grant")
+
+        [refused] = self._refusals(harness)
+        assert refused.reason == "target-credential-dead"
+        assert "Account-2" in refused.detail
+        assert harness.active_number() == 1
+
+        self._tick(harness, "invalid_grant")
+
+        assert harness.active_number() == 3
+
+    def test_an_unconfirmed_target_is_not_reported_as_already_active(
+        self, harness: EngineHarness
+    ):
+        for _ in range(3):
+            if self._refusals(harness):
+                break
+            self._tick(harness, "transient")
+
+        assert self._refusals(harness)[0].reason == "target-credential-unconfirmed"
