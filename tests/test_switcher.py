@@ -9600,7 +9600,9 @@ class TestProvenanceGuard:
             switcher, creds_store, configs_store, {"creds": self._A1_BACKUP},
         )
         try:
-            with patch.object(switcher, "_replan_new_active"):
+            # The policy re-ask after the switch reads the live login too.
+            with patch.object(switcher, "_replan_new_active"), \
+                 patch.object(switcher, "_refresh_policy_cache"):
                 self._run_switch(switcher)
             live_reads = (
                 switcher._read_credentials.call_count
