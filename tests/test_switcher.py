@@ -7228,9 +7228,13 @@ class TestAccountListUnderTheLock:
         switcher = _managing(_TWO)
         _sign_in(temp_home, "c", "c@x.com")
 
+        taken = []
+
         class LandsFirst(FileLock):
             def __enter__(self):
-                _sign_in(temp_home, tag, email)
+                taken.append(True)
+                if len(taken) == 2:  # the write's lock; the backfill's is first
+                    _sign_in(temp_home, tag, email)
                 return super().__enter__()
 
         with patch("claude_swap.switcher.FileLock", LandsFirst), \
@@ -7270,6 +7274,9 @@ class TestAccountListUnderTheLock:
         self, temp_home, command
     ):
         switcher = _managing(_TWO_ORGS)
+        data = switcher._get_sequence_data()
+        del data["accounts"]["1"]["organizationUuid"]  # so add backfills it
+        switcher._write_json(switcher.sequence_file, data)
         _sign_in(temp_home, "c", "c@x.com")
         free_while_asking, held_while_writing = [], []
         write_json = switcher._write_json
@@ -7297,6 +7304,7 @@ class TestAccountListUnderTheLock:
 
         assert all(free_while_asking)
         assert held_while_writing and all(held_while_writing)
+        assert _rows(switcher)["1"] == ("me@x.com", "org-one")
 
 
 class TestQuestionGoneStale:

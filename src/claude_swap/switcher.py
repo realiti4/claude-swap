@@ -4899,7 +4899,8 @@ class ClaudeAccountSwitcher:
         self._refuse_session_shell()
         self._setup_directories()
         self._init_sequence_file()
-        self._migrate_org_fields()
+        with FileLock(self.lock_file):
+            self._migrate_org_fields()
 
         if alias is not None:
             try:
