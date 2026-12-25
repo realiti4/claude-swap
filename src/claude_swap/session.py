@@ -1306,6 +1306,15 @@ class SessionManager:
                     "another account's, so no session can start from it. Log in "
                     f"as {email} and run: cswap add --slot {account_num}"
                 )
+            if outcome.error == "stash-unreadable":
+                raise SessionError(
+                    f"Account-{account_num}: the stored login may be spent: a "
+                    "login set aside by an earlier refresh may be waiting, and "
+                    "it cannot be read. Make the file readable, then retry. "
+                    "`cswap unclaimed` lists the entries. `cswap unclaimed "
+                    "--purge ID` removes one that stays unreadable, and drops "
+                    "the login saved in it."
+                )
             if outcome.error is not None:
                 warning(
                     f"Could not refresh the token for Account-{account_num}; "
