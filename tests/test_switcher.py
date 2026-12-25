@@ -865,6 +865,25 @@ class TestActiveSlotFromLogin:
 
         assert s.current_account_number() == "2"
 
+    def test_stamps_do_not_name_a_slot_a_lookup_ruled_out(
+        self, temp_home, sample_sequence_data
+    ):
+        """An earlier pass found this lineage not to be slot 2's, and the
+        switch gets no lookup answer: slot 2's backup stays."""
+        live = self._login("rt-x", stamp=self._LINE_2 + 300)
+        stored = self._login("rt-2", expires_at=500, stamp=self._LINE_2)
+        s = self._switcher(sample_sequence_data, live, backups={
+            "1": self._login("rt-1", stamp=self._LINE_1),
+            "2": stored,
+        }, slots=("1", "2", "3"))
+        s._probe_verdicts[s._lineage_key(
+            "2", self._EMAILS["2"], oauth.credential_fingerprint(live)
+        )] = False
+
+        assert s.current_account_number() == "1"
+        assert s.switch_to("3", json_output=True)["switched"] is True
+        assert self._backup(s, "2") == stored
+
     @pytest.mark.parametrize(
         "stamp, expires_at, slot_1_stamp, slot_2_stamp",
         [

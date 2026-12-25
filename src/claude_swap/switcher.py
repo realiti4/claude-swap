@@ -4364,8 +4364,7 @@ class ClaudeAccountSwitcher:
             # about it reads every other backup afresh on each display pass,
             # as a match on another slot does.
             named = self._slot_the_stamps_name(
-                data, oauth.extract_oauth_data(live),
-                skip=label_slot, cached=cached,
+                data, live, skip=label_slot, cached=cached
             )
             if named is not None:
                 return named, active
@@ -9209,7 +9208,7 @@ class ClaudeAccountSwitcher:
             return ("own-rotated", None)
         if not ids:
             named = self._slot_the_stamps_name(
-                data, live_oauth, skip=current_account
+                data, original_creds, skip=current_account
             )
             if named is not None:
                 return ("foreign", named)
@@ -9315,14 +9314,14 @@ class ClaudeAccountSwitcher:
         The ``"foreign"`` verdict says the login is ``foreign_slot``'s, by its
         account ids or, without ids, by the stamps, and that slot's stored
         lineage differs (otherwise it would be ``"foreign-synced"``).
-        Ownership alone never licenses a
-        write — the live bytes could be an older generation, or another
-        machine's (#117). The generation ordering used elsewhere
-        (``expiresAt`` moves forward on every refresh and every login)
-        supplies the missing half: when the live access token was issued
-        after the stored one, the stored refresh token is the consumed
-        predecessor, and keeping it strands the slot (``invalid_grant`` on its
-        next refresh) while its only valid successor sits in the safety copy.
+        Ownership alone never licenses a write — the live bytes could be an
+        older generation, or another machine's (#117). The generation
+        ordering used elsewhere (``expiresAt`` moves forward on every refresh
+        and every login) supplies the missing half: when the live access
+        token was issued after the stored one, the stored refresh token is the
+        consumed predecessor, and keeping it strands the slot
+        (``invalid_grant`` on its next refresh) while its only valid successor
+        sits in the safety copy.
         That is the shape a rotation under a stale ``~/.claude.json`` label
         produces (#489): Claude Code rotated the slot's token while the config
         named another slot, so no collect pass could attribute it.
@@ -9502,24 +9501,30 @@ class ClaudeAccountSwitcher:
     def _slot_the_stamps_name(
         self,
         data: dict,
-        live_oauth: dict | None,
+        live: str,
         *,
         skip: str | None,
         cached: bool = False,
     ) -> str | None:
         """The slot other than ``skip`` for which
-        :meth:`_live_is_own_newer_generation` holds. None at once, with no
-        backup read, for a login without a login stamp."""
+        :meth:`_live_is_own_newer_generation` holds and
+        :meth:`_confirmed_foreign` does not. None at once, with no backup
+        read, for a login without a login stamp."""
+        live_oauth = oauth.extract_oauth_data(live)
         if not live_oauth or not live_oauth.get("refreshTokenExpiresAt"):
             return None
+        fingerprint = oauth.credential_fingerprint(live) or ""
         for num, account in data.get("accounts", {}).items():
-            if num != skip and self._live_is_own_newer_generation(
-                num,
-                live_oauth,
-                self._read_account_credentials(
-                    num, account.get("email", ""), cached=cached
-                ),
-                data,
+            email = account.get("email", "")
+            if (
+                num != skip
+                and self._live_is_own_newer_generation(
+                    num,
+                    live_oauth,
+                    self._read_account_credentials(num, email, cached=cached),
+                    data,
+                )
+                and not self._confirmed_foreign(num, email, fingerprint)
             ):
                 return num
         return None
