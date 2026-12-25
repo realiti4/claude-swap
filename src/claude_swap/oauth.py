@@ -342,8 +342,9 @@ class RefreshOutcome:
     (transient: retry later):
 
     - ``None`` — success (``credentials`` is set)
-    - ``"invalid_grant"`` — the token endpoint rejected the grant; this refresh
-      token is dead and re-login is required
+    - ``"invalid_grant"``: the token endpoint rejected the grant, or its own
+      end date has passed and it was not sent; this refresh token is dead and
+      re-login is required
     - ``"no_refresh_token"`` — the stored credential carries no usable refresh
       token (also permanent for retry purposes)
     - ``"foreign-lineage"``: the caller's ``condemned`` check confirmed these
@@ -360,10 +361,10 @@ class RefreshOutcome:
     credentials: str | None
     error: str | None
     token_account: dict | None = None
-    # Fingerprint of the generation actually consumed (POSTed). Set by the
+    # Fingerprint of the generation consumed or judged. Set by the
     # consume gate, which may substitute a fresher re-read or a session
     # profile for the caller's snapshot — strike binding must follow the
-    # POSTed bytes, not the snapshot.
+    # gate's bytes, not the snapshot.
     consumed_fp: str | None = None
     # Did the consumed successor actually reach the stash? Only meaningful on
     # a demoted (`transient` WITH credentials) outcome from the consume gate.

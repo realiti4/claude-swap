@@ -14026,6 +14026,24 @@ class TestConsumeGate:
         assert result.consumed_fp == oauth.credential_fingerprint(self._OLD)
         assert s._read_account_credentials("1", "test@example.com") == self._OLD
 
+    def test_gate_leaves_an_expired_grant_the_live_login_holds(
+        self, temp_home: Path, sample_sequence_data: dict
+    ):
+        """The live login is judged first: an expired grant it holds is not
+        reported dead on the slot's behalf."""
+        s = self._switcher(sample_sequence_data)
+        data = json.loads(self._OLD)
+        data["claudeAiOauth"]["refreshTokenExpiresAt"] = 1_600_000_000_000
+        spent = json.dumps(data)
+        s._write_account_credentials("1", "test@example.com", spent)
+        s._write_credentials(spent)
+
+        with patch("claude_swap.oauth.try_refresh_oauth_credentials") as post:
+            result = s.consume_backup_grant("1", "test@example.com", spent)
+
+        post.assert_not_called()
+        assert result.error == "live-login"
+
     def test_gate_refreshes_when_the_live_login_is_another_grant(
         self, temp_home: Path, sample_sequence_data: dict
     ):
