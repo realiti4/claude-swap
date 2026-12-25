@@ -5,7 +5,6 @@ from __future__ import annotations
 import argparse
 import contextlib
 import json
-import logging
 import math
 import os
 import sys
@@ -1711,9 +1710,6 @@ Examples:
         sys.exit(130)
 
 
-_logger = logging.getLogger("claude-swap")
-
-
 def _use_native_tls() -> None:
     """Route TLS trust decisions through the OS-native verifier.
 
@@ -1729,22 +1725,14 @@ def _use_native_tls() -> None:
     with its own bundled roots) is unaffected. ``truststore`` delegates to them.
 
     Best-effort: on any failure fall back to stdlib ``ssl`` rather than block
-    the CLI over a TLS-trust nicety, but SAY SO, because the fallback is not
-    trust-neutral: a root an administrator added to the OS store (a corporate
-    proxy's CA) may not be trusted by stdlib ``ssl``.
+    the CLI over a TLS-trust nicety.
     """
     try:
         import truststore
 
         truststore.inject_into_ssl()
-    except Exception as e:
-        _logger.warning(
-            "native TLS trust unavailable (%s: %s); falling back to stdlib "
-            "ssl, which may not read the OS certificate store; a CA trusted "
-            "only there may not verify",
-            type(e).__name__,
-            e,
-        )
+    except Exception:
+        pass
 
 
 def _menubar_settings_path():
