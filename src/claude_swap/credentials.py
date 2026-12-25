@@ -700,10 +700,7 @@ class CredentialStore:
         one: the unsuffixed item, for a user who has never logged in with the
         variable set. See :func:`_active_oauth_keychain_services`. Returns
         ``(value, failed)`` as :meth:`_read_active_oauth_keychain` does.
-        Off macOS there is no Keychain.
         """
-        if self._host.platform != Platform.MACOS:
-            return None, False
         for service in _active_oauth_keychain_services()[1:]:
             value, failed = self._read_one_oauth_keychain(service)
             if value:
@@ -721,7 +718,10 @@ class CredentialStore:
         timeout); a genuinely absent item (rc-44, returned as ``None`` without
         raising) reports ``failed=False`` and is not retried. The retry rides out
         a transient lock/contention — it does not paper over an internal race.
+        Off macOS there is no Keychain.
         """
+        if self._host.platform != Platform.MACOS:
+            return None, False
         last_error: Exception | None = None
         for attempt in range(_ACTIVE_READ_ATTEMPTS):
             try:
@@ -1151,7 +1151,7 @@ class CredentialStore:
                 cleared = False
         return cleared
 
-    def _clear_oauth_credential(self) -> bool:
+    def _clear_oauth_credential(self, *, lift_pin: bool = False) -> bool:
         """Clear the active OAuth credential — Keychain item and plaintext file.
 
         Best-effort: a down Keychain or missing file is fine. Removing
@@ -1162,10 +1162,12 @@ class CredentialStore:
 
         WE remove the file here, so its absence says nothing about Claude Code
         having moved the credential to the Keychain — the premise
-        ``_lift_pin_if_oauth_file_gone`` rests on. Disarm the lift first.
+        ``_lift_pin_if_oauth_file_gone`` rests on. Disarm the lift first,
+        unless ``lift_pin``: the next login is then Claude Code's to save,
+        and a pinned file mode has to ask the Keychain for it.
         """
         with self._pin_lock:
-            self._pinned_to_oauth_file = False
+            self._pinned_to_oauth_file = lift_pin and self._host.platform == Platform.MACOS
         cleared = self._delete_active_keychain_entry()
         cred_file = get_credentials_path()
         try:

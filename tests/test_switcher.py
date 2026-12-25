@@ -18188,6 +18188,31 @@ def _stashed(s) -> dict:
     }
 
 
+_NEW_LOGIN = json.dumps({"claudeAiOauth": {
+    "accessToken": "sk-new", "refreshToken": "rt-new",
+    "expiresAt": 9999999999000,
+}})
+
+
+def _keychain_item(service: str = CLAUDE_CODE_KEYCHAIN_SERVICE) -> tuple:
+    return (service, macos_keychain.keychain_account_name())
+
+
+def _login_and_poll(s, num: int, email: str, store_login) -> None:
+    """What ``/login`` in Claude Code leaves behind, then one usage pass."""
+    store_login(_NEW_LOGIN)
+    config = json.loads(get_global_config_path().read_text())
+    config["oauthAccount"] = {
+        "emailAddress": email, "accountUuid": f"uuid-{num}",
+    }
+    get_global_config_path().write_text(json.dumps(config))
+    profile = {"uuid": f"uuid-{num}", "email": email, "organizationUuid": None}
+    with patch("claude_swap.oauth.fetch_oauth_profile", return_value=profile), \
+         patch("claude_swap.oauth.try_fetch_usage_for_account",
+               return_value=oauth.UsageOutcome({"five_hour": {"pct": 3}})):
+        s._usage_by_account()
+
+
 def _active_slots(s) -> list:
     return [row[0] for row in s._build_accounts_info() if row[4]]
 
@@ -18383,7 +18408,10 @@ class TestALandingThatFailsLeavesWhatWasThere:
             raise OSError(28, "No space left on device")
 
         with patch.object(s._store, "_write_unclaimed_credential", full_disk):
-            self._refused(s, "No space", force=True, raised=OSError)
+            self._refused(
+                s, "No space.*Nothing was changed", force=True,
+                raised=SwitchError,
+            )
 
     def test_force_on_the_active_slot_keeps_the_only_login(self, temp_home: Path):
         s = _empty_slot_world(temp_home)
@@ -18607,28 +18635,10 @@ class TestALandingAgreesWithTheReadAboutTheFallbackItem:
 class TestALoginAfterALandingFillsTheSlot:
     """``/login`` in Claude Code after a landing, then one usage pass."""
 
-    _NEW = json.dumps({"claudeAiOauth": {
-        "accessToken": "sk-new", "refreshToken": "rt-new",
-        "expiresAt": 9999999999000,
-    }})
-
     def _land_and_sign_in(self, temp_home: Path, num: int, email: str):
         s = _empty_slot_world(temp_home)
         s.switch_to("2", json_output=True)
-        get_credentials_path().write_text(self._NEW)
-        config = json.loads(get_global_config_path().read_text())
-        config["oauthAccount"] = {
-            "emailAddress": email, "accountUuid": f"uuid-{num}",
-        }
-        get_global_config_path().write_text(json.dumps(config))
-        profile = {
-            "uuid": f"uuid-{num}", "email": email, "organizationUuid": None,
-        }
-        with patch("claude_swap.oauth.fetch_oauth_profile",
-                   return_value=profile), \
-             patch("claude_swap.oauth.try_fetch_usage_for_account",
-                   return_value=oauth.UsageOutcome({"five_hour": {"pct": 3}})):
-            s._usage_by_account()
+        _login_and_poll(s, num, email, get_credentials_path().write_text)
         return s
 
     def test_the_slots_account_is_stored_and_the_slot_can_be_switched_to(
@@ -18636,7 +18646,7 @@ class TestALoginAfterALandingFillsTheSlot:
     ):
         s = self._land_and_sign_in(temp_home, 2, "b@example.com")
 
-        assert s._read_account_credentials("2", "b@example.com") == self._NEW
+        assert s._read_account_credentials("2", "b@example.com") == _NEW_LOGIN
         # The usage pass stores the login alone; leaving the slot adds its config.
         assert not s._read_account_config("2", "b@example.com")
         s.switch_to("3", json_output=True)
@@ -18650,5 +18660,85 @@ class TestALoginAfterALandingFillsTheSlot:
         s = self._land_and_sign_in(temp_home, 3, "c@example.com")
 
         assert s._read_account_credentials("2", "b@example.com") == ""
-        assert s._read_account_credentials("3", "c@example.com") == self._NEW
+        assert s._read_account_credentials("3", "c@example.com") == _NEW_LOGIN
         assert _active_slots(s) == [3]
+
+
+class TestALandingInAPinnedFileModeSeesTheNextLogin:
+    """A landing removes the file the pin points at, so the login Claude Code
+    saves next is in the Keychain."""
+
+    @staticmethod
+    def _pinned(temp_home: Path, *, residual_cleared: bool = True):
+        s = _empty_slot_world(temp_home)
+        s.platform = Platform.MACOS
+        s._store._pin_file_mode(residual_cleared=residual_cleared)
+        return s
+
+    @staticmethod
+    def _the_login_is_seen(s, keychain):
+        def claude_saves(login):
+            keychain.data[_keychain_item()] = login
+
+        _login_and_poll(s, 2, "b@example.com", claude_saves)
+
+        assert s._store._read_active_credentials().value == _NEW_LOGIN
+        assert s._read_account_credentials("2", "b@example.com") == _NEW_LOGIN
+
+    def test_after_a_switch(self, temp_home: Path, block_real_keychain):
+        s = self._pinned(temp_home)
+
+        assert s.switch_to("2", json_output=True)["needsLogin"] is True
+
+        self._the_login_is_seen(s, block_real_keychain)
+
+    def test_after_the_clear_under_the_managed_key_pin(
+        self, temp_home: Path, block_real_keychain
+    ):
+        """The switch itself refuses here, the live read being degraded, so
+        this runs the clear a landing runs."""
+        s = self._pinned(temp_home, residual_cleared=False)
+
+        s._store._clear_oauth_credential(lift_pin=True)
+        s._store._clear_managed_key()
+
+        self._the_login_is_seen(s, block_real_keychain)
+
+    def test_another_login_in_the_keychain_item_is_kept_too(
+        self, temp_home: Path, block_real_keychain
+    ):
+        """The pinned read is the file alone, and the clear deletes both."""
+        s = self._pinned(temp_home)
+        block_real_keychain.data[_keychain_item()] = _NEW_LOGIN
+
+        assert s.switch_to("2", json_output=True)["needsLogin"] is True
+
+        kept = {
+            s._store._read_unclaimed_credential(entry)[0]
+            for entry in s._store._list_unclaimed_credentials()
+        }
+        assert kept == {_LIVE_LOGIN, _NEW_LOGIN}
+        assert _keychain_item() not in block_real_keychain.data
+
+    def test_an_item_that_cannot_be_read_refuses(
+        self, temp_home: Path, block_real_keychain, monkeypatch
+    ):
+        s = self._pinned(temp_home)
+        block_real_keychain.data[_keychain_item()] = _NEW_LOGIN
+        real = macos_keychain.get_password
+
+        def denied(service, account):
+            if service == CLAUDE_CODE_KEYCHAIN_SERVICE:
+                raise KeychainError("denied")
+            return real(service, account)
+
+        monkeypatch.setattr(macos_keychain, "get_password", denied)
+        monkeypatch.setattr("claude_swap.credentials._ACTIVE_READ_RETRY_DELAY", 0)
+        before = _live_state(s)
+
+        with pytest.raises(CredentialReadError, match="Nothing was changed"):
+            s.switch_to("2", json_output=True)
+
+        assert _live_state(s) == before
+        assert block_real_keychain.data[_keychain_item()] == _NEW_LOGIN
+        assert _stashed(s) == {}

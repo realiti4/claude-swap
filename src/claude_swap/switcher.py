@@ -9415,8 +9415,9 @@ class ClaudeAccountSwitcher:
         """Land on a slot that has no stored login, logged out.
 
         `/login` writes to the active account, so filling such a slot means
-        being on it first. In this order: what can refuse, the stash of every
-        login the clear removes, the config and roster writes, the clear last.
+        being on it first. In this order: what can refuse, the stash of the
+        live login as read, of this environment's Keychain item and of every
+        managed key, the config and roster writes, the clear last.
         A failure leaves all three as they were, except a clear only partly
         done: nothing writes a login back, the error says where it is kept.
         """
@@ -9429,9 +9430,12 @@ class ClaudeAccountSwitcher:
             )
         active = self._store._read_active_credentials()
         live = active.value
+        # Asked directly: a pinned file mode reads the file alone, and the
+        # clear deletes this item too.
+        item, item_unreadable = self._store._read_active_oauth_keychain()
         # `None` cannot be stashed, and a degraded read may be an older
         # generation than the one the clear deletes.
-        if live is None or active.degraded:
+        if live is None or active.degraded or item_unreadable:
             raise CredentialReadError(
                 "The live login cannot be read, so it cannot be kept. Nothing "
                 "was changed. Unlock the Keychain or fix "
@@ -9460,15 +9464,22 @@ class ClaudeAccountSwitcher:
                 "CLAUDE_CONFIG_DIR, log it out or unlock the Keychain."
             )
         previous = str((from_ref or {}).get("number") or "unmanaged")
-        if live:
-            self._stash_live_credential(
-                live, "displaced-by-empty-slot", previous, None
-            )
-        for key in keys:
-            if key != live:  # a managed key beside the login
-                self._stash_live_credential(
-                    key, "displaced-managed-key", previous, None
-                )
+        try:
+            for login in dict.fromkeys((live, item)):
+                if login:
+                    self._stash_live_credential(
+                        login, "displaced-by-empty-slot", previous, None
+                    )
+            for key in keys:
+                if key != live:  # a managed key beside the login
+                    self._stash_live_credential(
+                        key, "displaced-managed-key", previous, None
+                    )
+        except Exception as e:
+            raise SwitchError(
+                "Could not keep the live login (safety-copy write failed: "
+                f"{e}). Nothing was changed."
+            ) from e
 
         old_config = (
             cfg_path.read_text(encoding="utf-8") if cfg_path.exists() else None
@@ -9546,7 +9557,7 @@ class ClaudeAccountSwitcher:
             if failed:
                 self._logger.error("Could not restore %s", failed)
             raise
-        gone = self._store._clear_oauth_credential()
+        gone = self._store._clear_oauth_credential(lift_pin=True)
         # Both, and both verdicts: a managed key left live keeps billing.
         gone = self._store._clear_managed_key() and gone
         # A read alone misses a survivor under a pinned file mode, where the
