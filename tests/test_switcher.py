@@ -18297,7 +18297,7 @@ class TestLoginRestore:
         "session_record_unread", "session_profile_ahead",
         "slot_reused_meanwhile", "signed_in_as_a_meanwhile",
         "signed_in_unmanaged_meanwhile", "another_slots_login_meanwhile",
-        "run_session_shell",
+        "run_session_shell", "restores_off",
     ])
     def test_a_refused_restore_never_writes_over_live(
         self, temp_home: Path, sample_sequence_data: dict, monkeypatch, caplog,
@@ -18373,6 +18373,8 @@ class TestLoginRestore:
                 s._write_account_credentials(*self.D[:2], theirs)
 
             meanwhile(sign_in_under_d)
+        elif condition == "restores_off":
+            s._restores_login = False
         elif condition == "run_session_shell":
             # The live store there is the session's own profile.
             profile = s._session_dir(*self.D[:2])

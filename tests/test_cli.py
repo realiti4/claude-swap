@@ -1969,6 +1969,13 @@ class TestAutoCommand:
         self._run(["--once", "--dry-run"], temp_home)
         assert self.FakeEngine.instances[-1].dry_run is True
 
+    @pytest.mark.parametrize(
+        "flags, restores", [([], True), (["--dry-run"], False)]
+    )
+    def test_only_a_live_run_puts_a_login_back(self, temp_home, flags, restores):
+        self._run(["--once", *flags], temp_home)
+        assert self.FakeEngine.instances[-1].switcher._restores_login is restores
+
     def test_json_stdout_is_pure_jsonl(self, temp_home, capsys):
         from claude_swap.autoswitch import NoSwitchEvent, TickOutcome
 

@@ -1410,6 +1410,8 @@ Defaults live in settings.json in the backup root; flags override them.
                 error("Error: Do not run this script as root (unless running in a container)")
                 sys.exit(1)
 
+        # A dry run writes no state, and its usage passes would restore a login.
+        switcher._restores_login = not args.dry_run
         settings = merged_with_cli(load_settings(switcher.backup_dir), args)
         engine = AutoSwitchEngine(
             switcher,

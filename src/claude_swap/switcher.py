@@ -680,6 +680,7 @@ class ClaudeAccountSwitcher:
         # tick).
         self._seen_active_live: tuple[str, str | None, str] | None = None
         self._restored_login_to: str | None = None
+        self._restores_login = True  # off for `cswap auto --dry-run`
 
         # Run any pending one-time data migrations (e.g. relocating Windows
         # backup credentials out of Credential Manager into files). Imported
@@ -6799,6 +6800,8 @@ class ClaudeAccountSwitcher:
         """
         from claude_swap.session import profile_is_quiescent
 
+        if not self._restores_login:
+            return
         data = self._get_sequence_data() or {}
         a_num = str(data.get("activeAccountNumber"))
         seen = self._account_key(data, a_num)
