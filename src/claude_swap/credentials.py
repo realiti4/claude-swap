@@ -220,7 +220,7 @@ class ActiveCredentials(NamedTuple):
 _LINEAGE_STAMP_JITTER_MS = 5_000
 
 
-def _login_over_item(item: str) -> str | None:
+def _login_over_item(item: str, logger: logging.Logger) -> str | None:
     """The Keychain ``item`` with the login of ``.credentials.json`` in place
     of its own, where the file's is the one to use; None keeps the item.
 
@@ -232,7 +232,8 @@ def _login_over_item(item: str) -> str | None:
         text = get_credentials_path().read_text(encoding="utf-8")
         data = json.loads(item)
         held = data["claudeAiOauth"]
-        login = oauth.extract_oauth_data(text)
+        # Parsed here so that a torn file raises into the log line.
+        login = json.loads(text).get("claudeAiOauth")
         if not (login and login.get("accessToken") and login.get("refreshToken")):
             return None
         signed_in = (
@@ -257,7 +258,14 @@ def _login_over_item(item: str) -> str | None:
         # The item's other keys (mcpOAuth) are the live ones.
         data["claudeAiOauth"] = login
         return json.dumps(data)
-    except Exception:
+    except FileNotFoundError:
+        return None
+    except Exception as e:
+        # No traceback: the error's text names the cause and no token.
+        logger.debug(
+            "Could not check .credentials.json against the Keychain item, "
+            "which is kept: %s: %s", type(e).__name__, e,
+        )
         return None
 
 
@@ -848,7 +856,7 @@ class CredentialStore:
             # which is what makes it self-heal without being erasable.
             self._active_read_failed = keychain_failed
             if val:
-                served = _login_over_item(val)
+                served = _login_over_item(val, self._host._logger)
                 if served:
                     return ActiveCredentials(served, False, item_behind=val)
                 return ActiveCredentials(val, False)

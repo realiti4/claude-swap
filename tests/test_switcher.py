@@ -18375,13 +18375,18 @@ class TestLoginOnlyInTheCredentialsFile:
                         file=self._login(*file), backup=self._old)
         assert s._read_active_credentials() == ActiveCredentials(item, False)
 
-    @pytest.mark.parametrize("file", [b"{torn", b"\xff", b"[]"])
+    @pytest.mark.parametrize("file", [b'{"sk-torn', b"\xff", b"[]", None])
     def test_an_unreadable_file_keeps_the_item(
-        self, temp_home, block_real_keychain, file
+        self, temp_home, block_real_keychain, caplog, file
     ):
         s = self._world(temp_home, block_real_keychain, item=self._blank,
-                        file=file, backup=self._old)
+                        file=file or b"", backup=self._old)
+        if file is None:
+            (temp_home / ".claude" / ".credentials.json").unlink()
+        caplog.set_level(logging.DEBUG, logger="claude-swap")
         assert s._read_active_credentials().value == self._blank
+        assert ("check .credentials.json" in caplog.text) == (file is not None)
+        assert "sk-torn" not in caplog.text
 
     def test_an_item_without_a_login_object_stays(
         self, temp_home, block_real_keychain
