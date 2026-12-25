@@ -250,7 +250,7 @@ class _TokenEndpoint:
         self.posted: list[str] = []
         self._issued = 0
 
-    def refresh(self, credentials: str, timeout_s: float = 10.0):
+    def refresh(self, credentials: str, timeout_s: float = 10.0, condemned=None):
         from claude_swap import oauth as oauth_mod
 
         data = json.loads(credentials)
@@ -550,6 +550,25 @@ class TestBootstrap:
             manager.setup_session("2", share=False)
 
         assert posted == []
+        session_dir = session_dir_for(
+            seeded_switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
+        )
+        assert not (session_dir / ".credentials.json").exists()
+
+    def test_a_session_is_not_seeded_from_another_accounts_grant(
+        self, manager, seeded_switcher, auth_status_tracks_seed, monkeypatch
+    ):
+        monkeypatch.setitem(
+            seeded_switcher._probe_verdicts,
+            seeded_switcher._lineage_key(
+                ACCOUNT_NUM, ACCOUNT_EMAIL, oauth.credential_fingerprint(CREDS)
+            ),
+            False,
+        )
+
+        with pytest.raises(SessionError, match="another account"):
+            manager.setup_session("2", share=False)
+
         session_dir = session_dir_for(
             seeded_switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
         )
