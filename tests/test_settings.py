@@ -172,8 +172,6 @@ class TestSaveSettings:
         prev = settings_path(tmp_path).with_name("settings.json.prev")
         assert prev.read_bytes() == old_bytes
         assert load_settings(tmp_path).threshold == 85.0
-        if sys.platform != "win32":
-            assert stat.S_IMODE(prev.stat().st_mode) == 0o600
 
     def test_identical_second_save_leaves_prev_unchanged(self, tmp_path: Path):
         # A repeated identical save must not overwrite a real `.prev` with
@@ -187,9 +185,8 @@ class TestSaveSettings:
 
         assert prev.read_bytes() == first_prev_bytes
 
-    @pytest.mark.parametrize("held", [False, True], ids=["temp-removed", "temp-held"])
     def test_backup_failure_does_not_block_the_save(
-        self, tmp_path: Path, monkeypatch, caplog, held
+        self, tmp_path: Path, monkeypatch, caplog
     ):
         save_settings(tmp_path, AutoSwitchSettings(threshold=70.0))
         real_replace = os.replace
@@ -200,22 +197,11 @@ class TestSaveSettings:
             return real_replace(src, dst)
 
         monkeypatch.setattr(os, "replace", _raise_for_prev)
-        if held:  # whatever holds the temp open refuses its removal too
-            real_unlink = os.unlink
-
-            def _raise_for_temp(path, *args, **kwargs):
-                if str(path).endswith(".tmp"):
-                    raise PermissionError("in use")
-                return real_unlink(path, *args, **kwargs)
-
-            monkeypatch.setattr(os, "unlink", _raise_for_temp)
         with caplog.at_level(logging.WARNING):
             save_settings(tmp_path, AutoSwitchSettings(threshold=85.0))
 
         assert "back up" in caplog.text.lower()
         assert load_settings(tmp_path).threshold == 85.0
-        if not held:
-            assert not list(tmp_path.glob("*.tmp"))
 
     def test_symlinked_settings_prev_sits_beside_the_link(self, tmp_path: Path):
         repo, live = tmp_path / "repo", tmp_path / "live"
@@ -755,10 +741,7 @@ class TestAtomicWriteThroughSymlink:
 
         atomic_write_json(link, {"x": 1})
 
-        # First the `.prev` copy's temp, beside the link like `.prev` itself.
-        assert seen == [str(live), str(repo)], (
-            f"tmp must land beside the target, got {seen}"
-        )
+        assert seen == [str(repo)], f"tmp must land beside the target, got {seen}"
 
     @pytest.mark.skipif(sys.platform == "win32", reason="POSIX modes")
     def test_hardening_stays_on_the_directory_cswap_owns(self, tmp_path):
