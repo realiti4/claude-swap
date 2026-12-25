@@ -921,6 +921,8 @@ class AutoSwitchEngine:
         if not to_release and not to_rekey:
             return state
 
+        released: list[tuple[str, str, str]] = []
+
         def drop(s: dict) -> None:
             q = s.get("quarantine")
             if isinstance(q, dict):
@@ -928,9 +930,11 @@ class AutoSwitchEngine:
                 # engine may have made the same decision already, or written a
                 # newer record.
                 # Releases first: a released slot can be a carry target.
-                for number, _, _ in to_release:
+                for release in to_release:
+                    number = release[0]
                     if q.get(number) == quarantine[number]:
                         del q[number]
+                        released.append(release)
                 # Pop every source before writing any target: two slots that
                 # exchanged are each other's target.
                 carried: dict[str, dict] = {}
@@ -941,7 +945,7 @@ class AutoSwitchEngine:
                     q.setdefault(new_num, row)
 
         state = self._mutate_state(drop)
-        for number, email, reason in to_release:
+        for number, email, reason in released:
             self._emit(UnquarantineEvent(number=number, email=email, reason=reason))
         return state
 

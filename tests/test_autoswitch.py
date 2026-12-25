@@ -2955,19 +2955,40 @@ class TestQuarantineLifecycle:
         assert q["2"]["email"] == "c@example.com"
         assert q["3"]["email"] == "b@example.com"
 
-    def test_the_same_decision_made_twice_keeps_the_carried_bar(self, harness):
+    @pytest.mark.parametrize("remove, barred, released", [
+        (True, {"3": "b@example.com"}, ["c@example.com"]),
+        (False, {"2": "c@example.com", "3": "b@example.com"}, []),
+    ])
+    def test_the_same_decision_made_twice_keeps_the_carried_bar(
+        self, harness, remove, barred, released
+    ):
         """Two engines (loop and ``--once``) can read one state and both act."""
         harness.engine._quarantine("2", "b@example.com", "identity-conflict")
         harness.engine._quarantine("3", "c@example.com", "identity-conflict")
         harness.switcher.swap_accounts("2", "3")
-        harness.switcher.remove_account("2", assume_yes=True)
+        if remove:
+            harness.switcher.remove_account("2", assume_yes=True)
+        harness.events.clear()
 
         stale = harness.engine._read_state()
         harness.engine._release_recovered_quarantines(stale)
         harness.engine._release_recovered_quarantines(stale)
 
         q = harness.state().get("quarantine") or {}
-        assert {n: e["email"] for n, e in q.items()} == {"3": "b@example.com"}
+        assert {n: e["email"] for n, e in q.items()} == barred
+        assert [e.email for e in harness.events
+                if isinstance(e, UnquarantineEvent)] == released
+
+    def test_a_slot_s_own_record_wins_over_a_carried_one(self, harness):
+        """One account can be barred again at its new slot before the carry."""
+        harness.engine._quarantine("2", "b@example.com", "invalid_grant")
+        harness.switcher.swap_accounts("2", "3")
+        harness.engine._quarantine("3", "b@example.com", "identity-conflict")
+
+        harness.engine._release_recovered_quarantines(harness.engine._read_state())
+
+        q = harness.state().get("quarantine") or {}
+        assert {n: e["reason"] for n, e in q.items()} == {"3": "identity-conflict"}
 
     def test_a_legacy_record_is_released_not_carried(self, harness):
         """A record with no organization names an address, not an account."""
