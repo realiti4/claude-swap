@@ -18374,6 +18374,37 @@ class TestSwitchTargetLivenessGuard:
         assert self._struck(s)
 
     @pytest.mark.parametrize(
+        "readable, reason",
+        [(True, "activated"), (False, "target-credential-unconfirmed")],
+        ids=["held", "unreadable"],
+    )
+    def test_a_refreshed_login_the_live_store_holds_is_not_struck(
+        self, temp_home: Path, readable: bool, reason: str
+    ):
+        """Only its access token was rejected, and renewing it is Claude
+        Code's."""
+        s = self._two(temp_home)
+        rotated = self._blob("sk-1-rotated", "rt-1-rotated")
+        (temp_home / ".claude" / ".credentials.json").write_text(rotated)
+        holds = s._live_login_holds
+
+        def gate(num: str, email: str, creds: str) -> oauth.RefreshOutcome:
+            s._write_account_credentials(num, email, rotated)
+            return oauth.RefreshOutcome(rotated, None)
+
+        with patch(self.PROBE, return_value=False), patch.object(
+            s, "consume_backup_grant", side_effect=gate
+        ), patch.object(
+            s, "_live_login_holds",
+            side_effect=lambda creds: holds(creds) if readable else None,
+        ):
+            result = s.switch_to("1", json_output=True, force=True)
+
+        assert result["reason"] == reason
+        assert self._live(temp_home) == rotated
+        assert not s._slot_token_dead("1", "a@example.com")
+
+    @pytest.mark.parametrize(
         "found, unreadable",
         [([ClaudeSession(123, "s", "/srv/app", 0, "interactive", "cli")], 0), ([], 1)],
         ids=["live", "unreadable-record"],

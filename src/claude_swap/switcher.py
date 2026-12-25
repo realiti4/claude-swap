@@ -9540,6 +9540,11 @@ class ClaudeAccountSwitcher:
             if reprobe_live is None:
                 # Nobody has rejected this one, and it is already persisted.
                 return None, False, None
+            # A login the live store holds is Claude Code's to renew, as in
+            # the gate's own ``live-login``.
+            held = self._live_login_holds(outcome.credentials)
+            if held is not False:
+                return None, held is None, None
             # Struck on what the store now holds, not on `outcome.consumed_fp`,
             # which no later read would match.
             return False, True, self._strike_dead_target(
