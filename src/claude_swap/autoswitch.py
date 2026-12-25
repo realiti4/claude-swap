@@ -57,6 +57,7 @@ from claude_swap.exceptions import ClaudeSwitchError
 from claude_swap.json_output import SCHEMA_VERSION, USAGE_TOKEN_EXPIRED
 from claude_swap.lines import BindingWindow, binding_window, line_room, window_line
 from claude_swap.locking import FileLock
+from claude_swap.logging_config import decision_logger
 from claude_swap.models import AccountPolicy
 from claude_swap.poll_policy import (
     ESCALATION_MARGIN_PCT,
@@ -2995,16 +2996,30 @@ class AutoSwitchEngine:
         return datetime.fromtimestamp(earliest, tz=timezone.utc)
 
     def _emit(self, event: AutoSwitchEvent) -> None:
+        # `human()` is what the TUI panel renders, so log and screen cannot drift.
+        if self.settings.decision_log and not self.dry_run:
+            decision_logger(self.switcher.backup_dir).info(
+                "%s %s", event.ts, event.human()
+            )
         self.on_event(event)
 
     # -- loop -------------------------------------------------------------------
 
-    def stop(self) -> None:
+    def stop(self, reason: str = "stopped") -> None:
         """Ask ``run_loop`` to exit; wakes it from any sleep. Safe to call
         before the loop starts — the stop is never cleared, so the loop
-        exits immediately (engines are single-use)."""
+        exits immediately (engines are single-use).
+
+        A LIVE engine's stop writes one ``<ts> auto off: <reason>`` decision-log
+        line; ``reason`` is a short caller label, never account text.
+        """
+        first = not self._stop.is_set()
         self._stop.set()
         self._wake.set()
+        if first and self.settings.decision_log and not self.dry_run:
+            decision_logger(self.switcher.backup_dir).info(
+                "%s auto off: %s", _now_iso(), reason
+            )
 
     def wake(self) -> None:
         """Cut the current inter-tick sleep short and tick now."""

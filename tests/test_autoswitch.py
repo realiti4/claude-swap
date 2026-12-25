@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import threading
 from dataclasses import replace
 from pathlib import Path
@@ -8284,3 +8285,73 @@ class TestHeaderProbeReadings:
         })
         assert outcome is TickOutcome.SWITCHED
         assert h.active_number() == 3
+
+
+class TestDecisionLog:
+    """Why a tick switched or did not, opt-in, in its own file."""
+
+    def test_off_by_default(self, harness):
+        assert harness.settings.decision_log is False
+        harness.engine._emit(NoSwitchEvent(reason="cooldown", detail="held"))
+        assert not (
+            harness.switcher.backup_dir / "autoswitch-decisions.log"
+        ).exists()
+
+    def test_a_dry_run_engine_writes_no_decision(self, temp_home):
+        h = EngineHarness(temp_home, decision_log=True)
+        h._make_engine(dry_run=True)._emit(NoSwitchEvent(reason="cooldown"))
+        assert not (h.switcher.backup_dir / "autoswitch-decisions.log").exists()
+
+    def test_on_writes_beside_claude_swap_log_and_nowhere_else(
+        self, temp_home, caplog
+    ):
+        h = EngineHarness(temp_home, decision_log=True)
+        ev = NoSwitchEvent(reason="cooldown", detail="held")
+
+        with caplog.at_level(logging.DEBUG):
+            h.engine._emit(ev)
+
+        line = (h.switcher.backup_dir / "autoswitch-decisions.log").read_text()
+        # UTC, from `event.ts`: the file exists to be joined against the usage
+        # cache, and `%(asctime)s` is naive LOCAL.
+        assert line.startswith(f"{ev.ts} "), f"want {ev.ts!r}, got {line[:40]!r}"
+        assert "cooldown" in line
+        # No parent, so nothing reaches the root chain -- swapping the direct
+        # `Logger(...)` back to `getLogger` would spill every tick into
+        # claude-swap.log, and this is what says so.
+        assert "cooldown" not in caplog.text
+
+    @pytest.mark.parametrize(
+        "decision_log, dry_run, want",
+        [(True, False, 1), (False, False, 0), (True, True, 0)],
+    )
+    def test_stopping_a_LIVE_engine_writes_one_auto_off_line(
+        self, temp_home, decision_log, dry_run, want
+    ):
+        h = EngineHarness(temp_home, decision_log=decision_log)
+        engine = h._make_engine(dry_run=True) if dry_run else h.engine
+
+        engine.stop("view closed")
+        engine.stop("again")
+
+        log = h.switcher.backup_dir / "autoswitch-decisions.log"
+        lines = log.read_text().splitlines() if log.exists() else []
+        assert len(lines) == want, lines
+        if want:
+            assert re.fullmatch(
+                r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ auto off: view closed", lines[0]
+            ), lines[0]
+
+    def test_a_log_that_cannot_be_written_fails_neither_emit_nor_stop(
+        self, temp_home, capsys
+    ):
+        h = EngineHarness(temp_home, decision_log=True)
+        (h.switcher.backup_dir / "autoswitch-decisions.log").mkdir()
+        event = NoSwitchEvent(reason="cooldown")
+
+        h.engine._emit(event)
+        h.engine.stop("view closed")
+
+        assert h.events == [event]
+        # Both writes failed for real, and `logging` reported each.
+        assert capsys.readouterr().err.count("--- Logging error ---") == 2
