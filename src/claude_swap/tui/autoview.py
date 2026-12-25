@@ -135,6 +135,9 @@ class AutoScreen(Screen):
         if snap is not None:
             self._on_snapshot(snap)
 
+    def _on_refresh_status(self, _status: str) -> None:
+        self._update_summary()
+
     def action_back(self) -> None:
         if self._adjusting:
             self._end_adjust()
@@ -299,9 +302,6 @@ class AutoScreen(Screen):
             badge.set_classes("dry")
 
     # -- candidates -----------------------------------------------------------
-
-    def _on_refresh_status(self, _status: str) -> None:
-        self._update_summary()
 
     def _on_snapshot(self, snap: AccountsSnapshot | None) -> None:
         if snap is None:
