@@ -12524,7 +12524,7 @@ class TestAPinSwingIsNotALoginInFlight:
 
         s = _sw.ClaudeAccountSwitcher.__new__(_sw.ClaudeAccountSwitcher)
         it = iter(samples)
-        s._get_current_identity_triple = lambda: next(it)
+        s._identity_triple_of = lambda _config: next(it)
         return s
 
     def test_the_guard_refuses_a_swing_nobody_caused(self, monkeypatch):
@@ -12542,7 +12542,7 @@ class TestAPinSwingIsNotALoginInFlight:
         monkeypatch.setattr(_pin, "identity_move_is_not_a_login",
                             lambda *_a, **_k: True)
         try:
-            s._reject_identity_drift_since_verify(verified)
+            s._reject_identity_drift_since_verify(verified, "{}")
         except ConfigError as exc:
             pytest.fail(
                 "add_account refused a move the pin package reports as benign: "
@@ -12561,7 +12561,7 @@ class TestAPinSwingIsNotALoginInFlight:
         other = ("b@example.com", "org-2", "uuid-2")
         s = self._switcher([other])
         with pytest.raises(ConfigError, match="active account changed"):
-            s._reject_identity_drift_since_verify(verified)
+            s._reject_identity_drift_since_verify(verified, "{}")
 
     def test_the_softener_has_a_production_caller(self):
         """The structural half: a helper nothing calls is a helper that does not
@@ -13242,8 +13242,7 @@ class TestAPinKeepsTheTierItsAccountHas:
         if slot == "4":
             s._write_account_credentials(slot, email, self._blob("orphan4", self.ENT))
         s._write_account_credentials(
-            slot, email, self._blob(f"old{slot}", incoming), keep_tier=keep,
-            attributed=True)
+            slot, email, self._blob(f"old{slot}", incoming), keep_tier=keep)
         assert self._tier(s._read_account_credentials(slot, email)) == kept
 
     @pytest.mark.parametrize("roster", [
@@ -13268,7 +13267,7 @@ class TestAPinKeepsTheTierItsAccountHas:
         else:
             s.sequence_file.write_text(roster)
         incoming = self._blob("new3", self.MAX)
-        s._write_account_credentials("3", C[0], incoming, attributed=True)
+        s._write_account_credentials("3", C[0], incoming)
         stored = s._read_account_credentials("3", C[0])
         assert json.loads(stored)["claudeAiOauth"]["refreshToken"] == "rt-new3"
         assert self._tier(stored) == self.ENT
@@ -13289,7 +13288,7 @@ class TestAPinKeepsTheTierItsAccountHas:
         monkeypatch.setattr(s, "_get_sequence_data", _unasked)
         email = {"2": B, "3": C}[slot][0]
         s._write_account_credentials(
-            slot, email, self._blob(f"new{slot}", incoming), attributed=True)
+            slot, email, self._blob(f"new{slot}", incoming))
         assert self._tier(s._read_account_credentials(slot, email)) == incoming
 
     @pytest.mark.parametrize("commit_fails", [

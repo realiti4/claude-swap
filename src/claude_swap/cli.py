@@ -2410,6 +2410,7 @@ Aliases: ls=list  rm=remove  update=upgrade""",
   %(prog)s add-token sk-ant-oat01-... --email me@example.com
   %(prog)s run 2 -- --resume                 # forward args after '--' to claude
   %(prog)s auto --once                       # single auto-switch tick (cron-friendly)
+  %(prog)s watch --no-mouse                  # clicks stay with the terminal or multiplexer
   %(prog)s config set autoswitch.threshold 80
 
 The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep working.
@@ -2518,6 +2519,11 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
         ),
     )
     parser.add_argument(
+        "--yes",
+        action="store_true",
+        help="With 'remove': remove without asking for confirmation",
+    )
+    parser.add_argument(
         "--full",
         action="store_true",
         help="Include full ~/.claude.json in export (default: oauthAccount only)",
@@ -2582,6 +2588,15 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
         help=(
             "With 'menubar' or 'menubar --install-service': turn the menu bar's "
             "auto-switch off"
+        ),
+    )
+
+    parser.add_argument(
+        "--no-mouse",
+        action="store_true",
+        help=(
+            "Leave the mouse to the terminal or multiplexer; the dashboard is "
+            "keyboard-only (use with 'tui' or 'watch')"
         ),
     )
 
@@ -2781,8 +2796,14 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
     if args.force and not (args.import_ or args.switch_to):
         parser.error("--force can only be used with 'import' or 'switch <num|email>'")
 
+    if args.yes and not args.remove_account:
+        parser.error("--yes can only be used with 'remove'")
+
     if args.full and not args.export:
         parser.error("--full can only be used with 'export'")
+
+    if args.no_mouse and not (args.tui or args.watch):
+        parser.error("--no-mouse can only be used with 'tui' or 'watch'")
 
     if args.hold is not None and args.import_usage is None:
         parser.error("--hold can only be used with 'import-usage'")
@@ -2859,7 +2880,7 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
                 open_browser=args.browser,
             )
         elif args.remove_account:
-            switcher.remove_account(args.remove_account)
+            switcher.remove_account(args.remove_account, assume_yes=args.yes)
         elif args.disable_account is not None:
             switcher.set_account_disabled(args.disable_account, True)
         elif args.enable_account is not None:
@@ -2928,11 +2949,11 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
         elif args.tui:
             from claude_swap.tui import run as tui_run
 
-            sys.exit(tui_run(switcher))
+            sys.exit(tui_run(switcher, mouse=not args.no_mouse))
         elif args.watch:
             from claude_swap.tui import run as tui_run
 
-            sys.exit(tui_run(switcher, start="watch"))
+            sys.exit(tui_run(switcher, start="watch", mouse=not args.no_mouse))
         elif args.menubar:
             if sys.platform != "darwin":
                 error("The menu bar is only available on macOS.")

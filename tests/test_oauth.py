@@ -675,6 +675,53 @@ class TestFetchUsage:
         assert result["seven_day"]["pct"] == 61.0
         assert "spend" not in result
 
+    def test_extra_usage_null_utilization_is_worked_out(self):
+        """A set limit with utilization null (nothing spent yet) still gives a spend entry."""
+        result = self._fetch_with_response({
+            "five_hour": None,
+            "seven_day": None,
+            "extra_usage": {
+                "is_enabled": True,
+                "used_credits": 0.0,
+                "monthly_limit": 7500,
+                "utilization": None,
+                "currency": "USD",
+            },
+        })
+        assert result is not None
+        assert result["spend"]["used"] == 0.0
+        assert result["spend"]["limit"] == 75.0
+        assert result["spend"]["pct"] == 0.0
+        assert result["spend"]["currency"] == "USD"
+
+    def test_extra_usage_null_utilization_uses_used_over_limit(self):
+        """The worked-out percentage is used credits over the monthly limit."""
+        result = self._fetch_with_response({
+            "extra_usage": {
+                "is_enabled": True,
+                "used_credits": 1500,
+                "monthly_limit": 7500,
+                "utilization": None,
+            },
+        })
+        assert result is not None
+        assert result["spend"]["pct"] == 20.0
+
+    def test_extra_usage_null_utilization_zero_limit_has_no_spend(self):
+        """A zero limit gives no percentage to work out, so the spend entry is left out."""
+        result = self._fetch_with_response({
+            "five_hour": {"utilization": 22.0, "resets_at": None},
+            "extra_usage": {
+                "is_enabled": True,
+                "used_credits": 0.0,
+                "monthly_limit": 0,
+                "utilization": None,
+            },
+        })
+        assert result is not None
+        assert result["five_hour"]["pct"] == 22.0
+        assert "spend" not in result
+
     def test_extra_usage_partial_keeps_other_rows(self):
         """A null in used_credits leaves the rest of the response untouched."""
         result = self._fetch_with_response({
@@ -1078,8 +1125,7 @@ class TestTryRefreshOAuthCredentials:
         assert outcome.error == "no_refresh_token"
 
     def test_condemned_true_refuses_before_any_network_call(self):
-        """The guard's polarity, proven at the chokepoint itself: a CONFIRMED
-        mismatch refuses without a single byte on the wire."""
+        """A confirmed mismatch refuses before anything is sent."""
         with patch("claude_swap.oauth.urllib.request.urlopen") as mock_urlopen:
             outcome = oauth.try_refresh_oauth_credentials(
                 self._make_credentials(), condemned=lambda fp: True,
@@ -1089,11 +1135,7 @@ class TestTryRefreshOAuthCredentials:
         assert outcome.credentials is None
 
     def test_CONTROL_condemned_false_or_absent_still_posts(self):
-        """Positive control: without this, the RED test above would pass
-        just as well for a guard that refuses every refresh. Absence of
-        evidence (``condemned`` returning False, or not passed at all) must
-        never refuse — refusing a legitimate refresh is the harm the guard
-        exists to prevent."""
+        """Absent evidence never refuses a refresh."""
         mock_response = MagicMock()
         mock_response.read.return_value = json.dumps({
             "access_token": "new-access",
@@ -3292,7 +3334,7 @@ class TestConsumeBusyIsDeterministic:
     """
 
     @pytest.mark.parametrize(
-        "kind", ["consume-busy", "live-login", "foreign-lineage"],
+        "kind", ["consume-busy", "live-login", "foreign-lineage"]
     )
     def test_a_gate_refusal_keeps_its_kind_and_asks_once(self, kind):
         with patch("claude_swap.oauth.request_usage_data",
