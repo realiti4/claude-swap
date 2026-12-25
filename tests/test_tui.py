@@ -2043,6 +2043,44 @@ class TestAutoScreen:
             assert engine.dry_run and not engine.demoted_from_live
             assert app.screen.query_one("#mode-badge", Static).has_class("dry")
 
+    async def test_the_key_withdraws_a_request_being_promoted(
+        self, tmp_path, monkeypatch, fake_engine
+    ):
+        """A promotion landing while the key reads the flags: still a
+        withdrawal, with no question asked."""
+        from claude_swap.tui.modals import ConfirmModal
+
+        class Promoting(fake_engine):
+            armed = False
+
+            @property
+            def dry_run(self):
+                value = self._dry_run
+                if self.armed:
+                    self._dry_run = self.demoted_from_live = False
+                return value
+
+            @dry_run.setter
+            def dry_run(self, value):
+                self._dry_run = value
+
+        monkeypatch.setattr(
+            "claude_swap.tui.autoview.AutoSwitchEngine", Promoting
+        )
+        fake = FakeSwitcher([make_account(1, active=True)], tmp_path)
+        app = make_app(fake)
+        async with app.run_test(size=(100, 40)) as pilot:
+            await self._open(pilot)
+            await settle(pilot)
+            engine = app.screen._engine
+            engine.demoted_from_live = engine.armed = True
+
+            await pilot.press("l")
+            await pilot.pause()
+
+            assert not isinstance(app.screen, ConfirmModal)
+            assert engine.stopped and app.screen._engine.dry_run
+
 
 class _ContendedFakeEngine:
     """An engine that always starts demoted, as one does while another holds
