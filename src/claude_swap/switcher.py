@@ -6034,9 +6034,6 @@ class ClaudeAccountSwitcher:
                 error=outcome.error, retry_after_s=outcome.retry_after_s,
             )
 
-        if self._read_only:
-            return _defer(force_refresh)  # all below renews or restores
-
         # Expired (or server-rejected). Before any recovery that would
         # CONSUME a refresh token: a degraded read (the OAuth Keychain
         # failed and a fallback covered it) may be serving a stale
@@ -6071,6 +6068,9 @@ class ClaudeAccountSwitcher:
                 account_num,
             )
             return FetchRecord(error="store-unmirrored")
+
+        if self._read_only:
+            return _defer(force_refresh)  # all below is renewal or restore
 
         # Attribution against the slot's
         # stored backup decides HOW to recover, never whether to give up
@@ -6970,10 +6970,11 @@ class ClaudeAccountSwitcher:
         """A fetch with a live session's credential, which cswap must never
         refresh. A 401 is the live claude having rotated past the copy we
         hold, and it renews on its own next call, so the slot is expired
-        rather than failing; the refused token is stamped on the row so no
-        pass asks again until the credential has changed. Every other error
-        keeps its identity, a 429 above all, since that budget is the
-        account's."""
+        rather than failing (a read-only switcher sends every idle slot's
+        backup here too, where a 401 can mean a token nobody has renewed);
+        the refused token is stamped on the row so no pass asks again until
+        the credential has changed. Every other error keeps its identity, a
+        429 above all, since that budget is the account's."""
         stamp = oauth.access_token_fingerprint(creds)
         if stamp is not None and stamp == rejected_fp:
             return FetchRecord(sentinel=USAGE_TOKEN_EXPIRED)

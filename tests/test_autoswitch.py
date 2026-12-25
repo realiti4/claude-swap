@@ -31,8 +31,10 @@ from claude_swap.autoswitch import (
     UnquarantineEvent,
     pct_label,
 )
+from claude_swap.credentials import ActiveCredentials
 from claude_swap.json_output import (
     USAGE_FOREIGN_CREDENTIAL,
+    USAGE_KEYCHAIN_UNAVAILABLE,
     USAGE_RELOGIN_REQUIRED,
     USAGE_TOKEN_EXPIRED,
 )
@@ -8422,6 +8424,31 @@ class TestADryRunWritesNoLogin:
             assert (entry.last_error, entry.auth_dead_strikes) == ("http-401", 0)
         else:
             assert entry.sentinel == USAGE_TOKEN_EXPIRED
+
+    def test_an_unreadable_keychain_is_not_called_an_expired_login(
+        self, temp_home: Path, monkeypatch
+    ):
+        h = self._harness(temp_home)
+        h.seed(1, "a@example.com")
+        h.make_live("a@example.com", 1)
+        stale = json.dumps({"claudeAiOauth": {
+            "accessToken": "sk-1", "refreshToken": "rt-1",
+            "expiresAt": self._EXPIRED,
+        }})
+        # The Keychain read failed and the plaintext fallback answered.
+        monkeypatch.setattr(
+            h.switcher._store, "_read_active_credentials",
+            lambda: ActiveCredentials(stale, False, True),
+        )
+        before = self._logins(h)
+
+        with self._server() as posted:
+            # A fetching pass: one that fetches nothing never reads why.
+            entry = h.switcher.usage_entries_by_account()["1"]
+
+        assert self._logins(h) == before
+        assert posted == []
+        assert entry.sentinel == USAGE_KEYCHAIN_UNAVAILABLE
 
     def test_a_login_no_backup_holds_is_asked_whose_it_is(
         self, temp_home: Path
