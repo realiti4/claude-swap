@@ -120,6 +120,24 @@ def _switcher(temp_home: Path, block_real_keychain, n: int) -> ClaudeAccountSwit
     return s
 
 
+def _pin_with_stamped_logins(
+    s: ClaudeAccountSwitcher, block_real_keychain, n: int
+) -> None:
+    """The record pins the account the config names, and the live login
+    carries slot 2's own stamp."""
+    (s.backup_dir / "settings.json").write_text(json.dumps({"remoteControl": {
+        "pinnedEmail": _email(1), "pinnedOrganizationUuid": "org-1",
+    }}))
+    live = (CLAUDE_CODE_KEYCHAIN_SERVICE, macos_keychain.keychain_account_name())
+    stamped = {_backup_key(i): i for i in range(1, n + 1)} | {live: 2}
+    for key, num in stamped.items():
+        login = json.loads(block_real_keychain.data[key])
+        login["claudeAiOauth"]["refreshTokenExpiresAt"] = 5_000_000_000_000 + (
+            100_000 * num
+        )
+        block_real_keychain.data[key] = json.dumps(login)
+
+
 class TestBackupReadCooldown:
     def test_a_failed_backup_read_backs_off_the_next_one(
         self, temp_home: Path, block_real_keychain, keychain: _Keychain
@@ -367,13 +385,17 @@ class TestBackupReadCache:
 
 
 class TestDisplaySitesUseTheCache:
+    @pytest.mark.parametrize("under_a_pin", [False, True])
     def test_a_snapshot_pass_spawns_once_per_slot_then_only_the_live_read(
-        self, temp_home: Path, block_real_keychain, keychain: _Keychain
+        self, temp_home: Path, block_real_keychain, keychain: _Keychain,
+        under_a_pin: bool,
     ):
         """The probe from #496 as a test: 2N+1 spawns per pass became N+1 on
         the first pass and 1 (the live item) on every pass within the TTL."""
         n = 5
         s = _switcher(temp_home, block_real_keychain, n)
+        if under_a_pin:
+            _pin_with_stamped_logins(s, block_real_keychain, n)
         snap = s.accounts_snapshot(fetch=set())
         assert [a.switchable for a in snap.accounts] == [True] * n
         assert [a.usage.sentinel for a in snap.accounts] == [None] * n
@@ -391,6 +413,12 @@ class TestDisplaySitesUseTheCache:
         assert keychain.calls == [
             (CLAUDE_CODE_KEYCHAIN_SERVICE, macos_keychain.keychain_account_name())
         ], "a repaint within the TTL must spawn for the live item only"
+
+        keychain.calls.clear()
+        assert s.current_account_number() == ("2" if under_a_pin else "1")
+        assert keychain.calls == [
+            (CLAUDE_CODE_KEYCHAIN_SERVICE, macos_keychain.keychain_account_name())
+        ]
 
     def test_a_locked_keychain_is_probed_once_per_cooldown(
         self, temp_home: Path, block_real_keychain, keychain: _Keychain

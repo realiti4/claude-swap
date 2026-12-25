@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import functools
 import json
 import logging
 import math
@@ -2791,11 +2792,12 @@ class ClaudeAccountSwitcher:
         the no-backup direct-activation path). Use :meth:`has_live_login` to
         tell the two ``None`` cases apart.
         """
-        identity = self._live_account()
+        read = functools.cache(self._read_active_credentials)
+        identity = self._live_account(cached=True, read=read)
         if identity is None:
             return None
         data = self._get_sequence_data() or {}
-        return self._active_slot(data, identity)[0]
+        return self._active_slot(data, identity, read=read)[0]
 
     def live_login_account(
         self, identity: tuple[str, str] | None
@@ -4062,42 +4064,54 @@ class ClaudeAccountSwitcher:
         return None if triple is None else triple[:2]
 
     def _live_account(
-        self, named: tuple[str, str] | None = None
+        self, named: tuple[str, str] | None = None, *, cached: bool = False,
+        read: Callable[[], ActiveCredentials] | None = None,
     ) -> tuple[str, str] | None:
         """``(email, organization_uuid)`` of the account logged in: what
         ``_get_current_account`` reads, except under a pin. ``named`` is that
-        read, for a caller that already made it."""
+        read, for a caller that already made it. A view passes ``cached``
+        and ``read``, the live read it shares with :meth:`_active_slot`."""
         if named is None:
             named = self._get_current_account()
         # A session profile is never switched, so its config's name is true.
         return named if self._in_session_shell() else self._account_behind(
-            named, self._certain_live_login)
+            named, lambda: self._certain_live_login(read), cached=cached)
 
     def _account_behind(
-        self, named: tuple[str, str] | None, login: Callable[[], str | None]
+        self, named: tuple[str, str] | None, login: Callable[[], str | None],
+        *, cached: bool = False,
     ) -> tuple[str, str] | None:
         """The account logged in where a ``.claude.json`` names ``named``;
         ``login`` reads the login of the store that config belongs to.
 
         A switch writes the pinned account's name whichever login it installs,
-        so under that name the login's stamp answers (:meth:`_login_stamp_slot`),
-        else the recorded active slot. None when neither is in the roster.
+        so under that name the login's stamp answers (:meth:`_login_stamp_slot`)
+        unless its ids name another slot, else the recorded active slot. None
+        when neither is in the roster.
         """
         if named is None or not self._pin_named(named):
             return named
         data = self._get_sequence_data() or {}
-        slot = self._login_stamp_slot(oauth.extract_oauth_data(login() or ""), data)
-        slot = slot or str(data.get("activeAccountNumber"))
+        live = login() or ""
+        slot = self._login_stamp_slot(oauth.extract_oauth_data(live), data, cached=cached)
+        ids = self._login_ids_without_pin_stamp(live)
+        owner = self._slot_for_login_ids(data, *ids) if ids else None
+        if not slot or owner not in (None, slot):
+            slot = str(data.get("activeAccountNumber"))
         record = data.get("accounts", {}).get(slot)
         if record is None:
             return None
         return record.get("email", ""), record.get("organizationUuid", "") or ""
 
-    def _certain_live_login(self) -> str | None:
+    def _certain_live_login(self, read: Callable | None = None) -> str | None:
         """The live login, unless Claude Code may use another (``_active_slot``)."""
         if os.environ.get("CLAUDE_SECURESTORAGE_CONFIG_DIR"):
             return None
-        active = self._read_active_credentials()
+        try:
+            active = (read or self._read_active_credentials)()
+        except Exception:  # ``_active_slot`` goes by the label on this too
+            self._logger.debug("live credential read failed", exc_info=True)
+            return None
         return None if active.keychain_unavailable or active.degraded else active.value
 
     def _pin_stands(self) -> bool:
@@ -4412,7 +4426,8 @@ class ClaudeAccountSwitcher:
         return fits[0] if len(fits) == 1 else None
 
     def _active_slot(
-        self, data: dict, identity: tuple[str, str], *, cached: bool = True
+        self, data: dict, identity: tuple[str, str], *, cached: bool = True,
+        read: Callable[[], ActiveCredentials] | None = None,
     ) -> tuple[str | None, ActiveCredentials | None]:
         """The slot whose login the live store holds, and the read of the
         live store that decided it (None when no read was made).
@@ -4454,7 +4469,7 @@ class ClaudeAccountSwitcher:
         if not accounts or os.environ.get("CLAUDE_SECURESTORAGE_CONFIG_DIR"):
             return label_slot, None
         try:
-            active = self._read_active_credentials()
+            active = (read or self._read_active_credentials)()
         except Exception:
             self._logger.debug("live credential read failed", exc_info=True)
             return label_slot, None
@@ -6106,12 +6121,13 @@ class ClaudeAccountSwitcher:
         store; every other slot reads its backup copy.
         """
         data = self._get_sequence_data_migrated() or {}
-        current_identity = self._live_account()
+        read = functools.cache(self._read_active_credentials)
+        current_identity = self._live_account(cached=True, read=read)
 
         active_num = None
         active: ActiveCredentials | None = None
         if current_identity is not None:
-            active_num, active = self._active_slot(data, current_identity)
+            active_num, active = self._active_slot(data, current_identity, read=read)
 
         accounts_info: list[tuple[int, str, str, str, bool, str, str]] = []
         # Reset each build; set below only when the active slot's OAuth Keychain
@@ -9715,25 +9731,24 @@ class ClaudeAccountSwitcher:
         )
 
     def _login_stamp_slot(
-        self, login: dict | None, data: dict, only: tuple = ()
+        self, login, data: dict, only: tuple = (), *, cached: bool = False
     ) -> str | None:
         """The one slot whose backup carries this login's
         ``refreshTokenExpiresAt`` (a refresh keeps it), or None. ``only``: a
         slot and its backup; the others are read only if it matches."""
-
         def stamp(found: dict | None) -> float | None:
             try:
                 return float((found or {}).get("refreshTokenExpiresAt") or 0)
             except (TypeError, ValueError, OverflowError):
                 return None
 
-        live_at = stamp(login)
-        if not live_at:
+        if not (live_at := stamp(login)):
             return None
         accounts, held = data.get("accounts", {}), []
         for num in dict.fromkeys([*only[:1], *accounts]):
             backup, unreadable = (only[1], False) if only[:1] == (num,) else (
-                self._read_account_credentials_ex(num, accounts[num].get("email", ""))
+                self._read_account_credentials_ex(
+                    num, accounts[num].get("email", ""), cached=cached)
             )
             if unreadable:  # counts as a collision, not as an empty slot
                 return None
@@ -9776,9 +9791,8 @@ class ClaudeAccountSwitcher:
         # Negated so that NaN, which fails every comparison, refuses.
         if not (live_exp > own_exp):
             return False
-        return self._login_stamp_slot(
-            live_oauth, data, (current_account, backup)
-        ) == current_account
+        only = (current_account, backup)
+        return self._login_stamp_slot(live_oauth, data, only) == current_account
 
     def _perform_switch(
         self,
