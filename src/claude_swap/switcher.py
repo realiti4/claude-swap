@@ -3074,9 +3074,10 @@ class ClaudeAccountSwitcher:
                     if (
                         profile
                         # A marked profile's credentials are presumed stale
-                        # (backup changed under the live session — e.g. a
-                        # deliberate re-add/import): never let it supersede
-                        # the backup it is presumed stale against.
+                        # (backup changed under the live session, e.g. a
+                        # deliberate re-add/import, or a Keychain item stayed
+                        # when its login was dropped): never let it supersede
+                        # the backup.
                         and not is_session_stale(sdir)
                         and not session_identity_drifted(sdir, email, org_uuid)
                     ):
@@ -3803,9 +3804,12 @@ class ClaudeAccountSwitcher:
         needs positive evidence, checks the identity itself.
 
         With ``strict``, a Keychain item that cannot be read raises
-        ``CredentialReadError`` instead of being answered from the seed file.
+        ``CredentialReadError`` instead of being answered from the seed file,
+        and a stored login that cannot be read raises ``SessionError`` instead
+        of answering None.
         """
         from claude_swap.session import (
+            SessionManager,
             is_session_stale,
             read_config_dir_credentials,
             read_session_credentials,
@@ -3828,6 +3832,8 @@ class ClaudeAccountSwitcher:
             return None
         backup, unreadable = self._read_account_credentials_ex(account_num, email)
         if unreadable:
+            if strict:
+                raise SessionManager._unreadable_backup_error(account_num)
             return None
         if oauth.credential_fingerprint(profile) == oauth.credential_fingerprint(
             backup

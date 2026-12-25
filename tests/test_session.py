@@ -716,6 +716,24 @@ class TestBootstrap:
         ) == ROTATED_CREDS
         assert (session_dir / ".credentials.json").read_text() == seed
 
+    def test_a_stored_login_unreadable_at_the_check_is_not_seeded_over(
+        self, manager, seeded_switcher, monkeypatch
+    ):
+        session_dir = self._signed_in_profile(
+            seeded_switcher, monkeypatch, ROTATED_CREDS, probe_failures=2
+        )
+        read = seeded_switcher._read_account_credentials_ex
+        answers = iter([("", True)])
+        monkeypatch.setattr(
+            seeded_switcher, "_read_account_credentials_ex",
+            lambda *a: next(answers, None) or read(*a),
+        )
+
+        with pytest.raises(SessionError, match="backup is in the macOS Keychain"):
+            manager.setup_session("2", share=False)
+
+        assert session_mod.read_session_credentials(session_dir) == ROTATED_CREDS
+
     def test_a_newer_login_gone_before_its_save_stops_the_launch(
         self, manager, seeded_switcher, monkeypatch
     ):

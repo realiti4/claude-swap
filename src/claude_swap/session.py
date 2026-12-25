@@ -78,6 +78,7 @@ from claude_swap.claude_locks import proper_lockfile
 from claude_swap.exceptions import (
     AccountNotFoundError,
     ClaudeCodeLockTimeout,
+    ClaudeSwitchError,
     CredentialReadError,
     LockError,
     SessionError,
@@ -193,7 +194,7 @@ _STAGED_CLEANUP_LOCK_TIMEOUT = 5.0
 def stale_marker_for(session_dir: Path) -> Path:
     """Where a profile's stale marker is WRITTEN: a SIBLING of the profile dir.
 
-    Not a child. One of the two writers is the fallback for a session-dir
+    Not a child. One of the writers is the fallback for a session-dir
     invalidation that just failed, and the faults it exists for — EACCES on
     the session dir, a read-only mount — are faults on that same directory.
     A child marker therefore asks the very directory that denied the unlink
@@ -1203,8 +1204,9 @@ class SessionManager:
         session_dir = session_dir_for(self.switcher.backup_dir, account_num, email)
 
         # Deferred invalidation: backup credentials changed while this profile
-        # was live, so its credentials are presumed stale even if they still
-        # pass the local reuse check. Honored only when no session is live —
+        # was live, or a Keychain item stayed when its login was dropped, so
+        # its credentials are presumed stale even if they still pass the local
+        # reuse check. Honored only when no session is live —
         # a second `cswap run` joining a live session must not invalidate
         # under the running claude (the marker survives for later).
         stale = is_session_stale(session_dir) and profile_is_quiescent(session_dir)
@@ -1446,7 +1448,7 @@ class SessionManager:
                 )
             except CredentialReadError as e:
                 raise self._unreadable_profile_error(account_num) from e
-            except Exception as e:
+            except (ClaudeSwitchError, OSError) as e:
                 raise SessionError(
                     f"{held}, and saving it to the slot failed ({e}). The "
                     "profile is left as it is. Fix that and run this again."
@@ -1454,7 +1456,8 @@ class SessionManager:
             if adopted is None:
                 raise SessionError(
                     f"{held}. It is not saved to the slot while a Claude "
-                    "instance runs in the profile, or while "
+                    "instance runs in the profile, while a session record in "
+                    f"{session_dir / 'sessions'} cannot be read, or while "
                     f"{session_dir / '.claude.json'} names no account, so the "
                     "profile is left as it is. Close that instance and run this "
                     "again; if it stops here again, run "
