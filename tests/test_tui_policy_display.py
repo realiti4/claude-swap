@@ -9,7 +9,7 @@ to be visible where the operator already looks, on both account render paths:
 Both render paths show the threshold override on the account row, and an
 account carrying no policy renders byte-identically to before, on both paths —
 asserted against goldens captured from the pre-change engine. The auto screen's
-"Next best" list ranks each account against its own line, as the engine does.
+"Most room left" list ranks each account against its own line, as the engine does.
 
 This module is display-only. Editing a policy from inside the TUI is out of
 scope for this PR; these tests must not grow an input path.
@@ -152,7 +152,7 @@ class TestUnpolicedAccountsRenderExactlyAsBefore:
 
 @pytest.mark.asyncio
 class TestNextBestRanksEachAccountOnItsOwnLine:
-    """The auto screen's "Next best" list ranks with the engine's own key:
+    """The auto screen's "Most room left" list ranks with the engine's room key:
     room under each account's own line, measured on the global threshold.
 
     Global 90, no weekly line. Account 2 is at 5h 50% under a 60% line of its

@@ -223,7 +223,7 @@ SETTING_SPECS: dict[str, SettingSpec] = {
         ),
         SettingSpec(
             "autoswitch", "hysteresisPct", "hysteresis_pct", "float", 0.0, 50.0,
-            help="A target must beat the active account by this many pct of headroom",
+            help="Pct a target needs: a lead over the active account (best), or room under its own lines (consume-first)",
         ),
         SettingSpec(
             "autoswitch", "strategy", "strategy", "choice",

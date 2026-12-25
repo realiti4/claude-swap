@@ -1745,7 +1745,7 @@ class TestAutoScreen:
     async def test_candidates_rank_by_policy_headroom_under_a_weekly_line(
         self, tmp_path, fake_engine
     ):
-        """The 'Next best' list is the engine's own ordering: under a weekly
+        """The 'Most room left' list ranks by the lines in force: under a weekly
         line a 7d 93% account outranks a 5h 95% one (18.5 vs 5 policy points;
         raw pct would put it last), each row names the window that binds and
         the line it is judged against, and the summary shows the line."""
@@ -1770,6 +1770,7 @@ class TestAutoScreen:
             from textual.widgets import Static
 
             plain = app.screen.query_one("#candidates", Static).render().plain
+            assert plain.startswith("Most room left")
             assert plain.index("user2@example.com") < plain.index(
                 "user3@example.com"
             )
@@ -1843,7 +1844,7 @@ class TestAutoScreen:
     async def test_candidates_ranking_honors_configured_model(
         self, tmp_path, fake_engine
     ):
-        """The 'Next best' ranking must use the same window set as the
+        """The 'Most room left' ranking must use the same window set as the
         engine: with autoswitch.model set, a Fable-bound account ranks by
         its Fable pct, not its roomy 5h."""
         import json as _json

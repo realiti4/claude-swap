@@ -32,6 +32,11 @@ a 429 that keeps the active account's usage from being refreshed, the engine
 instead leaves only for an account it has just measured with room to spare
 (``_active_reading_blind``).
 
+That is the ``best`` strategy. The default, ``consume-first``, puts the soonest
+weekly reset before the most headroom, wants ``hysteresis_pct`` points of room
+under a target's lines instead of a lead over the active account, and also
+switches below the lines to an account whose week resets sooner.
+
 Cooldown and quarantine persist in ``<backup_root>/autoswitch_state.json``
 (so cron-driven ``cswap auto --once`` ticks behave across processes), mutated
 read-modify-write under a dedicated file lock.
@@ -1675,11 +1680,15 @@ class AutoSwitchEngine:
                         detail="no candidate has readable usage",
                     )
                 )
+                # Below its lines there was nothing it had to do, as under
+                # `best`: `--once` must not report "blocked".
+                if trigger == "consume-first":
+                    return TickOutcome.NO_ACTION
                 return TickOutcome.BLOCKED
             if trigger == "consume-first":
                 # Below the threshold and healthy: staying put is a correct
                 # outcome, never a block. Distinguish *why* nothing qualified
-                # so an opted-in user can see the strategy working (or inert).
+                # so a user can see the strategy working (or inert).
                 if active_reset_ts is None:
                     # The strictly-sooner filter skips every candidate when the
                     # active account's weekly reset is unknown — without this

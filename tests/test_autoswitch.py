@@ -2430,7 +2430,7 @@ class TestActiveStaleLanding:
     def test_only_a_measured_account_with_room_is_a_landing(
         self, temp_home, peer_pct, age, failures, lands
     ):
-        h = self._harness(temp_home)
+        h = self._harness(temp_home, strategy="best")
         now = h.clock.now
         outcome = h.tick_with_entries({
             "1": self._blind(_usage(70), now),
@@ -2453,7 +2453,7 @@ class TestActiveStaleLanding:
             )
 
     def test_the_landing_with_the_most_room_wins(self, temp_home):
-        h = self._harness(temp_home, accounts=3)
+        h = self._harness(temp_home, accounts=3, strategy="best")
         now = h.clock.now
         outcome = h.tick_with_entries({
             "1": self._blind(_usage(70), now),
@@ -3968,15 +3968,15 @@ class TestConsumeFirstStrategy:
         assert reasons == ["reset-unknown"]
 
     def test_unreadable_candidates_stay_no_comparison(self, temp_home):
-        # Every candidate unreadable this tick is a BLOCKED no-comparison for
-        # any strategy — consume-first must not relabel it as a healthy hold.
+        # Every candidate unreadable below the line: still `no-comparison`,
+        # never a hold claim, and exit code 2 as under `best`.
         h = self._harness(temp_home)
         outcome = h.tick_with_usage({
             "1": _usage7(20, 20, _R_LATER),
             "2": None,
             "3": None,
         })
-        assert outcome is TickOutcome.BLOCKED
+        assert outcome is TickOutcome.NO_ACTION
         reasons = [e.reason for e in h.events if isinstance(e, NoSwitchEvent)]
         assert reasons == ["no-comparison"]
 
@@ -4945,7 +4945,7 @@ class TestAllAboveRoomIsDistanceToTheLimit:
     ):
         """The escape skips the landing gate, and with `best` it sorted by
         line headroom: 96% on a 95 line (8) over 85% on an 80 line (7.5)."""
-        h = self._fleet(temp_home, {"2": 95.0, "3": 80.0})
+        h = self._fleet(temp_home, {"2": 95.0, "3": 80.0}, strategy="best")
         outcome = h.tick_with_usage({
             "1": _usage(100), "2": _usage(96), "3": _usage(85),
         })
@@ -4957,7 +4957,7 @@ class TestAllAboveRoomIsDistanceToTheLimit:
     def test_a_failover_ranks_by_room_under_per_account_lines(self, temp_home):
         """Failover cannot read the active, so the candidates' own lines
         alone decide that nothing sits under them."""
-        h = self._fleet(temp_home, {"2": 95.0, "3": 80.0})
+        h = self._fleet(temp_home, {"2": 95.0, "3": 80.0}, strategy="best")
         outcome = None
         for _ in range(3):  # unhealthy_ticks default is 3
             outcome = h.tick_with_usage({
