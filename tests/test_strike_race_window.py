@@ -152,6 +152,32 @@ def test_a_doubted_slot_is_not_a_switch_target(temp_home, monkeypatch):
     assert h.active_number() == 1
 
 
+def test_a_doubted_strike_clears_once_no_stored_source_holds_the_generation(
+    temp_home, monkeypatch
+):
+    h = _two_accounts(temp_home, monkeypatch)
+    _record(h, "1", usage=_usage(20))
+    _record(h, "2", usage=_usage(10))
+    h.clock.advance(60)
+    _refuse(h, "1")  # bound to the backup's generation; the live one differs
+    _refuse(h, "2")
+    h.switcher._write_account_credentials("2", IDENTS["2"][0], json.dumps({
+        "claudeAiOauth": {"accessToken": "sk-new", "refreshToken": "rt-new"},
+    }))
+    assert h.switcher._usage_store.entries(IDENTS)["2"].in_backoff(h.clock.now)
+
+    entries = h.switcher._collect_usage_entries(
+        h.switcher._build_accounts_info(), set()
+    )
+
+    assert entries["2"].auth_dead_strikes == 0
+    assert entries["2"].decision_value() == _usage(10)
+    # The active slot's backup still holds the refused generation.
+    assert entries["1"].auth_dead_strikes == 1
+    assert not entries["1"].token_dead()
+    assert entries["1"].decision_value() is None
+
+
 def test_a_doubted_active_slot_with_an_expired_token_is_not_idle_held(
     temp_home, monkeypatch
 ):

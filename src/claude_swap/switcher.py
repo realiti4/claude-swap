@@ -7089,6 +7089,8 @@ class ClaudeAccountSwitcher:
                 continue
             entry = entries[num]
             _i = info_by_num[num]
+            # A replaced generation heals a strike whether or not it is doubted.
+            unread = dataclasses.replace(entry, fetched_at=None)
             if self._entry_token_dead(entry, num, _i[1], _i[5], _i[4]):
                 if self._active_login_replaced(entry, _i):
                     relogged.add(num)
@@ -7099,12 +7101,14 @@ class ClaudeAccountSwitcher:
                     session_relogged.add(num)
                 else:
                     sentinels[num] = USAGE_RELOGIN_REQUIRED
-            elif entry.auth_dead_strikes and entry.token_dead():
+            elif unread.token_dead() and not self._entry_token_dead(
+                unread, num, _i[1], _i[5], _i[4]
+            ):
                 # Struck, but no stored source still matches the condemned
                 # generation — the fingerprint healed the verdict.
-                # Clear the stale strike ROW too: display and fetch
-                # eligibility (_row_eligible gates on the raw count) must
-                # agree, or the slot silently freezes at last-good. A row
+                # Clear the stale strike ROW too: fetch eligibility
+                # (_row_eligible) and switch decisions (decision_value) go
+                # by the row's strike count and must agree with it. A row
                 # under another collector's lease is left to it (``claims``):
                 # that collector has just saved a new login and its fetch is
                 # in flight.
