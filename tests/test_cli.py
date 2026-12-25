@@ -3373,12 +3373,18 @@ class TestPersonAtTerminal:
 
 class TestTuiAutoFlag:
     """`cswap tui --auto` opens the TUI on the auto view with the engine
-    LIVE, the flag itself is the go-live consent."""
+    LIVE, the flag itself is the go-live consent. Without it, `cswap tui`
+    opens the dashboard."""
 
     @pytest.mark.parametrize(
-        ("flags", "mouse"), [((), True), (("--no-mouse",), False)]
+        ("flags", "start", "mouse"),
+        [
+            ((), "dashboard", True),
+            (("--auto",), "auto", True),
+            (("--auto", "--no-mouse"), "auto", False),
+        ],
     )
-    def test_tui_auto_passes_start_auto(self, monkeypatch, flags, mouse):
+    def test_tui_passes_start_and_mouse(self, monkeypatch, flags, start, mouse):
         import claude_swap.cli as cli
         called = {}
 
@@ -3388,10 +3394,10 @@ class TestTuiAutoFlag:
 
         import claude_swap.tui as tui_pkg
         monkeypatch.setattr(tui_pkg, "run", fake_run)
-        monkeypatch.setattr("sys.argv", ["cswap", "tui", "--auto", *flags])
+        monkeypatch.setattr("sys.argv", ["cswap", "tui", *flags])
         with pytest.raises(SystemExit):
             cli.main()
-        assert called == {"start": "auto", "mouse": mouse}
+        assert called == {"start": start, "mouse": mouse}
 
     def test_auto_flag_is_refused_where_it_does_nothing(self, capsys):
         """`--auto` is read only by the tui branch.

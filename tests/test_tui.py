@@ -1966,6 +1966,7 @@ class TestBareInvocation:
 
         def fake_run(switcher, start="dashboard", mouse=True):
             launched["switcher"] = switcher
+            launched["start"] = start
             launched["mouse"] = mouse
             return 0
 
@@ -1977,6 +1978,7 @@ class TestBareInvocation:
             cli.main()
         assert excinfo.value.code == 0
         assert "switcher" in launched
+        assert launched["start"] == "dashboard"
         assert launched["mouse"] is True
 
     def test_bare_non_tty_keeps_usage_error(self, monkeypatch, temp_home):
