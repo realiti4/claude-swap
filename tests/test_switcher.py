@@ -12405,6 +12405,58 @@ class TestSharedOAuthCredentialPreservation:
             == target
         )
 
+    def test_target_without_a_login_takes_live_shared_state(self, temp_home):
+        # A slot whose login lives outside this store (a keyless Console
+        # sign-in) backs up as shared fields alone. Those are the machine's,
+        # so the live generation wins there too.
+        switcher = ClaudeAccountSwitcher()
+        target = json.dumps({"mcpOAuth": {
+            "server": {"refreshToken": "stale"},
+            "gone": {"refreshToken": "signed-out"},
+        }})
+        live = json.dumps({
+            "claudeAiOauth": {"accessToken": "live"},
+            "trustedDeviceToken": "device-token-a",
+            "mcpOAuth": {
+                "server": {"refreshToken": "current"},
+                "added": {"refreshToken": "new"},
+            },
+        })
+
+        composed = json.loads(
+            switcher._prepare_credentials_for_activation(target, live)
+        )
+
+        assert composed == {"mcpOAuth": {
+            "server": {"refreshToken": "current"},
+            "added": {"refreshToken": "new"},
+        }}
+
+    def test_round_trip_through_a_slot_without_a_login_keeps_shared_state(
+        self, temp_home
+    ):
+        # OAuth slot -> login-less slot -> OAuth slot. The MCP login rotates
+        # on each side, and each rotation must survive the next switch.
+        switcher = ClaudeAccountSwitcher()
+        prepare = switcher._prepare_credentials_for_activation
+        rotate = lambda blob, token: json.dumps(  # noqa: E731
+            {**json.loads(blob), "mcpOAuth": {"server": {"refreshToken": token}}}
+        )
+        oauth_slot = json.dumps({
+            "claudeAiOauth": {"accessToken": "a"},
+            "mcpOAuth": {"server": {"refreshToken": "rt-1"}},
+        })
+        login_less_slot = json.dumps({"mcpOAuth": {"server": {"refreshToken": "rt-0"}}})
+
+        there = prepare(login_less_slot, rotate(oauth_slot, "rt-2"))
+        back = json.loads(prepare(oauth_slot, rotate(there, "rt-3")))
+
+        assert json.loads(there) == {"mcpOAuth": {"server": {"refreshToken": "rt-2"}}}
+        assert back == {
+            "claudeAiOauth": {"accessToken": "a"},
+            "mcpOAuth": {"server": {"refreshToken": "rt-3"}},
+        }
+
     def test_normal_switch_preserves_live_shared_state(
         self, temp_home, mock_claude_config, sample_sequence_data,
     ):
