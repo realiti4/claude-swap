@@ -18568,6 +18568,22 @@ class TestSwitchTargetLivenessGuard:
         )
         assert "Account-2 (credential rejected by the API)" in said
 
+    def test_best_does_not_pick_a_struck_slot(self, temp_home: Path):
+        s = self._two(temp_home, slots=3)
+        self._strike(s, "2", "b@example.com")
+        usage = {
+            num: {"five_hour": {"pct": pct}, "seven_day": {"pct": 0.0}}
+            for num, pct in (("1", 50), ("2", 5), ("3", 30))
+        }
+
+        with patch.object(s, "_usage_by_account", return_value=usage), patch(
+            self.PROBE, return_value=True
+        ) as probe:
+            result = s.switch(strategy="best", json_output=True)
+
+        assert result["to"]["number"] == 3
+        probe.assert_called_once_with("sk-3")
+
     def test_a_fresh_machine_skips_a_struck_preferred_slot(self, temp_home: Path):
         s = self._setup(temp_home)
         self._seed(s, 1, "a@example.com")
