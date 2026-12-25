@@ -227,9 +227,9 @@ def rank_switch_candidates(
 
     Not mirrored: a real tick first releasing a quarantine whose login was
     replaced, the waits before a move (cooldown, unreadable ticks, idle
-    token), and whatever needs a request (every peer read again before an
-    ``active-stale`` move, the refetch before a consume-first or priority
-    switch, the checks as a target is entered).
+    token), and whatever needs a request (peers read again, where they can
+    be, before an ``active-stale`` move, the refetch before a consume-first
+    or priority switch, the checks as a target is entered).
     """
     reasons = {} if reasons_out is None else reasons_out
     accounts = {acc.number: acc for acc in snap.accounts}
@@ -354,8 +354,8 @@ def rank_switch_candidates(
     })
     if ordered:
         return ordered, ""
-    if "no recent reading" in reasons.values():
-        return ordered, "peers are read again before a move"
+    if trigger == "active-stale":
+        return ordered, "no candidate qualifies on the last readings"
     return ordered, "no candidate qualifies"
 
 

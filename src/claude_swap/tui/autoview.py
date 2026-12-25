@@ -369,9 +369,10 @@ class AutoScreen(Screen):
                     )
                 ranked.append((-binding.line_headroom, acc.number))
             why = reasons.get(acc.number)
-            # A row with a sentinel or no window already says usage is missing.
+            # A row with a sentinel or no window already says usage is missing,
+            # and nothing may follow the login command a sentinel gives to copy.
             if why and not (
-                why == "usage unreadable"
+                why in ("usage unreadable", "no recent reading")
                 and (acc.usage.sentinel is not None or binding is None)
             ):
                 entry.append(f" · {why}", style=palette.muted)

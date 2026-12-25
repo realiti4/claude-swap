@@ -20,7 +20,11 @@ from pathlib import Path
 import pytest
 
 from claude_swap.autoswitch import NoSwitchEvent, SwitchEvent
-from claude_swap.json_output import USAGE_API_KEY, USAGE_TOKEN_EXPIRED
+from claude_swap.json_output import (
+    USAGE_API_KEY,
+    USAGE_RELOGIN_REQUIRED,
+    USAGE_TOKEN_EXPIRED,
+)
 from claude_swap.models import AccountSnapshot, AccountsSnapshot
 from claude_swap.switcher import ClaudeAccountSwitcher
 from claude_swap.tui import data as tui_data
@@ -1983,14 +1987,17 @@ class TestAutoScreen:
                 make_account(
                     4, kind="api_key", entry=make_entry(sentinel=USAGE_API_KEY)
                 ),
+                make_account(5, entry=make_entry(sentinel=USAGE_RELOGIN_REQUIRED)),
             ],
             includeApiKeyAccounts=True,
         )
 
-        assert lines[1] == "  peers are read again before a move"
+        assert lines[1] == "  no candidate qualifies on the last readings"
         assert all(line.endswith("· no recent reading") for line in lines[2:4]), lines
         # An active-stale move never falls back to an API key.
         assert lines[4].endswith("· API key: last resort only"), lines
+        # Nothing follows the login command a dead login's row gives to copy.
+        assert lines[5].endswith("cswap login 5"), lines
 
     @pytest.mark.parametrize(
         ("kind", "heading"),

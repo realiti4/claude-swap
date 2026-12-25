@@ -8305,7 +8305,7 @@ def _screen_ranking(h: EngineHarness, entries: dict, **kwargs) -> list[str]:
     """What a screen ranks from a snapshot of the harness's roster."""
     with patch.object(h.switcher, "_collect_usage_entries", return_value=entries):
         snap = h.switcher.accounts_snapshot(fetch=set())
-    ordered, _staying = tui_data.rank_switch_candidates(
+    ordered, _note = tui_data.rank_switch_candidates(
         snap, h.settings, h.clock.now, snap.active_number, state=h.state(), **kwargs
     )
     return ordered
