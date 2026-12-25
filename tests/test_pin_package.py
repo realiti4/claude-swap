@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 import pytest
 
-from claude_swap import oauth, session as session_mod, transfer
+from claude_swap import oauth, session as session_mod, signin, transfer
 from claude_swap.exceptions import ConfigError
 from claude_swap.switcher import ClaudeAccountSwitcher
 
@@ -374,14 +374,20 @@ def test_a_new_sign_in_knows_which_account_is_live(pinned, num, expected):
     assert pinned._store_sign_in(result, login(num, 3), None, None) == expected
 
 
+def export(switcher, tmp_path) -> dict:
+    """The exported credentials by address."""
+    transfer.export_accounts(switcher, str(tmp_path / "out.json"))
+    exported = json.loads((tmp_path / "out.json").read_text())["accounts"]
+    return {a["email"]: a["credentials"] for a in exported}
+
+
 def test_every_view_of_the_default_login_takes_the_switched_slot(
     pinned, monkeypatch, tmp_path
 ):
     pinned._write_credentials(login("2", 2))
+    monkeypatch.setattr(oauth, "fetch_oauth_profile", profile)
 
-    transfer.export_accounts(pinned, str(tmp_path / "out.json"))
-    exported = json.loads((tmp_path / "out.json").read_text())["accounts"]
-    by_email = {a["email"]: a["credentials"] for a in exported}
+    by_email = export(pinned, tmp_path)
     assert by_email["user2@example.com"] == json.loads(login("2", 2))
     assert by_email[PINNED["emailAddress"]] == json.loads(login("3"))
 
@@ -417,3 +423,153 @@ def test_without_the_package_a_forced_switch_reports_what_the_config_named(
         '"strategy": "direct", "reason": "switched", '
         '"message": "Switched to Account-1 (user1@example.com)", "warnings": []}'
     )
+
+
+@pytest.mark.parametrize("ids", [False, True])
+def test_a_session_shell_reads_its_own_config_as_it_is(pinned, monkeypatch, ids):
+    # `cswap run 3`'s shell, whose login rotated.
+    profile_dir = session_mod.session_dir_for(
+        pinned.backup_dir, "3", PINNED["emailAddress"]
+    )
+    profile_dir.mkdir(parents=True)
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(profile_dir))
+    pinned._write_json(pinned._get_claude_config_path(), {"oauthAccount": PINNED})
+    own = login("3", 2, ids=ids, expires=None if ids else 1000)
+    pinned._write_credentials(own)
+
+    with patch(PROFILE, profile):
+        posted = collect(pinned)
+
+    assert "rt-2-" not in pinned._read_credentials()
+    assert not [grant for grant in posted if "rt-2-" in grant]
+    if ids:
+        assert backup(pinned, "3") == own
+
+
+def test_a_removed_recorded_slot_leaves_nobody_behind_the_name(pinned, capsys):
+    live = login("2", 2, expires=1000)
+    pinned._write_credentials(live)
+    pinned.remove_account("2", assume_yes=True)
+
+    collect(pinned)
+
+    assert pinned._read_credentials() == live
+    assert pinned.current_account_number() is None
+    capsys.readouterr()
+    pinned.status()
+    assert "not a managed account" in capsys.readouterr().out
+    assert pinned.status(json_output=True)["active"] == {
+        "email": PINNED["emailAddress"], "managed": False,
+    }
+
+    with patch(PROFILE, lambda token: None):
+        pinned.switch_to("1", json_output=True)
+
+    assert pinned._read_credentials() == login("1")
+    assert len(pinned.list_unclaimed_credentials()) == 1
+
+
+SERVER_SAYS = {
+    "another account": profile,
+    "the slot's": lambda token: profile("sk-2-1"),
+    "no answer": lambda token: None,
+}
+
+
+@pytest.mark.parametrize("says", SERVER_SAYS)
+def test_export_and_run_ask_whose_login_only_the_record_names(
+    pinned, monkeypatch, tmp_path, capsys, says
+):
+    # `/login` as the pinned account, without ids, while slot 2 is recorded.
+    signed_in = login("3", 2)
+    pinned._write_credentials(signed_in)
+    monkeypatch.setattr(oauth, "fetch_oauth_profile", SERVER_SAYS[says])
+    monkeypatch.setattr(session_mod.shutil, "which", lambda name: "claude")
+    monkeypatch.setattr(
+        session_mod.SessionManager, "setup_session",
+        lambda *args, **kwargs: (tmp_path, "2", "user2@example.com"),
+    )
+
+    by_email = export(pinned, tmp_path)
+    err = capsys.readouterr().err
+    manager = session_mod.SessionManager(pinned)
+    env = launched_env(monkeypatch, lambda: manager.run("2", []))
+
+    expected = signed_in if says == "the slot's" else login("2")
+    assert by_email["user2@example.com"] == json.loads(expected)
+    assert ("did not say" in err) is (says == "no answer")
+    in_a_profile = env.get("CLAUDE_CONFIG_DIR") == str(tmp_path)
+    assert in_a_profile is (says == "another account")
+
+
+@pytest.mark.parametrize("decided_by", ["ids", "backup", "pinned", "no pin"])
+def test_a_login_no_request_is_needed_for(
+    pinned, monkeypatch, tmp_path, decided_by
+):
+    live = login("2", 1 if decided_by == "backup" else 2, ids=decided_by == "ids")
+    pinned._write_credentials(live)
+    if decided_by == "pinned":
+        data = pinned._get_sequence_data()
+        pinned._write_json(
+            pinned.sequence_file, {**data, "activeAccountNumber": 3}
+        )
+    if decided_by == "no pin":
+        remembers(monkeypatch, None)
+    monkeypatch.setattr(
+        oauth, "fetch_oauth_profile", raiser(AssertionError("asked"))
+    )
+
+    by_email = export(pinned, tmp_path)
+
+    owner = "user2@example.com"
+    if decided_by in ("pinned", "no pin"):
+        owner = PINNED["emailAddress"]
+    assert by_email[owner] == json.loads(live)
+
+
+def test_an_add_is_refused_when_the_reply_names_no_organization(pinned):
+    # One person's second organization has the pinned account's id.
+    pinned._write_credentials(login("3", 2))
+
+    with patch(
+        PROFILE, lambda token: {**profile(token), "organizationUuid": None}
+    ), pytest.raises(ConfigError, match="names no organization"):
+        pinned.add_account()
+
+    assert backup(pinned, "3") == login("3")
+
+
+def test_status_reads_the_config_once(pinned, monkeypatch, capsys):
+    pinned._write_credentials(login("4", ids=True))
+    # A sign-out right after the first read.
+    reads = iter([(PINNED["emailAddress"], "org-pin")])
+    monkeypatch.setattr(pinned, "_get_current_account", lambda: next(reads, None))
+
+    pinned.status()
+
+    out = capsys.readouterr().out
+    assert f"(.claude.json names {PINNED['emailAddress']})" in out
+
+
+@pytest.mark.parametrize("removed, says", [
+    (False, "still signed in as user2@example.com."),
+    (True, "still signed in, to an account that is not managed."),
+])
+def test_a_sign_in_says_who_is_still_signed_in(
+    pinned, monkeypatch, capsys, removed, says
+):
+    pinned._write_credentials(login("2", 2))
+    if removed:
+        pinned.remove_account("2", assume_yes=True)
+    who = identity("4")
+    result = signin.SignIn(
+        email=who["emailAddress"], organization_name="",
+        organization_uuid="", account_uuid=who["accountUuid"],
+        credentials=login("4"), config=json.dumps({"oauthAccount": who}),
+    )
+    monkeypatch.setattr(signin, "run", lambda *args, **kwargs: result)
+
+    with patch(PROFILE, profile):
+        pinned.login_account(open_browser=True)
+
+    assert says in capsys.readouterr().out

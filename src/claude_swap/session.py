@@ -860,11 +860,9 @@ class SessionManager:
         # session for this account would copy, so it is read from the
         # default profile rather than from the preset directory.
         if config_dir_preset:
-            labelled = self.switcher._account_behind(
-                self._default_login_identity()
-            )
+            labelled = self._default_login_identity()
         else:
-            labelled = self.switcher._live_account()
+            labelled = self.switcher._get_current_account()
         # The config only names an account. Which account the default login
         # is, the login itself says.
         current = self._default_login_account(labelled)
@@ -1017,12 +1015,19 @@ class SessionManager:
         The login is read from the default profile, whatever
         ``CLAUDE_CONFIG_DIR`` says, like ``_default_login_signed_out``.
         """
+        if labelled is None:
+            return None
         preset = os.environ.pop("CLAUDE_CONFIG_DIR", None)
         try:
-            return self.switcher.live_login_account(labelled)
+            data = self.switcher._get_sequence_data() or {}
+            slot, _, confirmed = self.switcher._default_login_slot(data, labelled)
         finally:
             if preset is not None:
                 os.environ["CLAUDE_CONFIG_DIR"] = preset
+        if slot is None or confirmed is False:
+            return None
+        account = data.get("accounts", {}).get(slot, {})
+        return account.get("email", ""), account.get("organizationUuid", "") or ""
 
     def _default_login_signed_out(self) -> bool:
         """True only when the default login certainly holds no usable token.

@@ -2817,6 +2817,39 @@ class ClaudeAccountSwitcher:
         account = data.get("accounts", {}).get(slot, {})
         return account.get("email", ""), account.get("organizationUuid", "") or ""
 
+    def _default_login_slot(
+        self, data: dict, named: tuple[str, str]
+    ) -> tuple[str | None, ActiveCredentials | None, bool | None]:
+        """``_active_slot`` for a caller that copies the live login or
+        launches on it, where the config names ``named``.
+
+        Under a pin that name says nothing, so a slot that only the roster's
+        record picks is put to the server. The third value is False when the
+        login is not that account's, and None when no answer came. This sends
+        a request, so it is never called under a lock.
+        """
+        identity = self._live_account(named)
+        if identity is None:
+            return None, None, True
+        slot, active = self._active_slot(data, identity, cached=False)
+        if (
+            slot is None
+            or not self._pin_named(named)
+            or slot == self._find_account_slot(data, *named)
+        ):
+            return slot, active, True
+        live = (active.value if active else self._read_credentials()) or ""
+        ids = oauth.login_account_ids(live)
+        if (ids and self._slot_for_login_ids(data, *ids) is not None) or (
+            self._live_matches_slot_backup(slot, data["accounts"][slot]["email"])
+        ):
+            return slot, active, True
+        token = oauth.extract_access_token(live)
+        resolved = oauth.fetch_oauth_profile(token) if token else None
+        return slot, active, resolved and self._resolved_matches_slot_identity(
+            slot, resolved
+        )
+
     def has_live_login(self) -> bool:
         """Whether ``~/.claude.json`` carries any live account identity."""
         return self._get_current_account() is not None
@@ -4029,10 +4062,16 @@ class ClaudeAccountSwitcher:
         triple = self._get_current_identity_triple()
         return None if triple is None else triple[:2]
 
-    def _live_account(self) -> tuple[str, str] | None:
+    def _live_account(
+        self, named: tuple[str, str] | None = None
+    ) -> tuple[str, str] | None:
         """``(email, organization_uuid)`` of the account logged in: what
-        ``_get_current_account`` reads, except under a pin."""
-        return self._account_behind(self._get_current_account())
+        ``_get_current_account`` reads, except under a pin. ``named`` is that
+        read, for a caller that already made it."""
+        if named is None:
+            named = self._get_current_account()
+        # A session profile is never switched, so its config's name is true.
+        return named if self._in_session_shell() else self._account_behind(named)
 
     def _account_behind(
         self, named: tuple[str, str] | None
@@ -4040,14 +4079,18 @@ class ClaudeAccountSwitcher:
         """The account logged in where a ``.claude.json`` names ``named``.
 
         A switch writes the pinned account's name whichever login it installs,
-        so under that name the recorded active slot answers.
+        so under that name the recorded active slot answers. None when that
+        slot is no longer in the roster: nothing then says who it is.
         """
         if named is None or not self._pin_named(named):
             return named
         data = self._get_sequence_data() or {}
-        record = data.get("accounts", {}).get(str(data.get("activeAccountNumber")))
-        if record is None:
+        slot = data.get("activeAccountNumber")
+        if slot is None:
             return named
+        record = data.get("accounts", {}).get(str(slot))
+        if record is None:
+            return None
         return record.get("email", ""), record.get("organizationUuid", "") or ""
 
     def _pin_named(self, identity: tuple[str, str]) -> bool:
@@ -4610,8 +4653,8 @@ class ClaudeAccountSwitcher:
                     f"as {email} in THIS environment, then re-run."
                 )
         resolved_org = profile.get("organizationUuid")
-        if resolved_org is None:
-            return creds                      # structurally absent -- unverifiable
+        if resolved_org is None:              # structurally absent -- unverifiable
+            return unverified("the reply names no organization") if must_verify else creds
         seen_org = resolved_org.strip()
         if seen_org == (org_uuid or ""):
             return creds
@@ -5541,6 +5584,8 @@ class ClaudeAccountSwitcher:
             state = (
                 f"Claude Code is still signed in as {live[0]}."
                 if live
+                else "Claude Code is still signed in, to an account that is not managed."
+                if self.has_live_login()
                 else "Claude Code is not signed in."
             )
             print(dimmed(f"{state} To use this account: cswap switch {account_num}"))
@@ -8112,10 +8157,11 @@ class ClaudeAccountSwitcher:
 
     def _build_status_payload(self) -> dict:
         """Build the ``--status --json`` payload (no active / unmanaged / managed)."""
-        identity = self._live_account()
-        if identity is None:
+        named = self._get_current_account()
+        if named is None:
             return {"schemaVersion": SCHEMA_VERSION, "active": None}
-        current_email = identity[0]
+        identity = self._live_account(named)
+        current_email = (identity or named)[0]
 
         data = self._get_sequence_data_migrated()
         if not data:
@@ -8124,7 +8170,9 @@ class ClaudeAccountSwitcher:
                 "active": {"email": current_email, "managed": False},
             }
 
-        account_num, live = self._active_slot(data, identity)
+        account_num, live = (
+            self._active_slot(data, identity) if identity else (None, None)
+        )
         if not account_num:
             return {
                 "schemaVersion": SCHEMA_VERSION,
@@ -8180,18 +8228,21 @@ class ClaudeAccountSwitcher:
         if json_output:
             return self._build_status_payload()
 
-        identity = self._live_account()
-        if identity is None:
+        named = self._get_current_account()
+        if named is None:
             print(f"{bolded('Status:')} {dimmed('No active Claude account')}")
             return None
-        current_email, current_org_uuid = identity
+        identity = self._live_account(named)
+        current_email = (identity or named)[0]
 
         data = self._get_sequence_data_migrated()
         if not data:
             print(f"{bolded('Status:')} {current_email} {dimmed('(not managed)')}")
             return None
 
-        account_num, live = self._active_slot(data, identity)
+        account_num, live = (
+            self._active_slot(data, identity) if identity else (None, None)
+        )
         if account_num:
             # The slot's own record, not the config's: the two name different
             # accounts when the config was relabelled under the live login.
@@ -8216,12 +8267,12 @@ class ClaudeAccountSwitcher:
             layout = self._bar_layout(indent=2, blocks=[(entry, login_expires_at)])
             for line in _usage_entry_lines(entry, login_expires_at, account_num, layout):
                 print(f"  {line}")
-        elif self._find_account_slot(data, current_email, current_org_uuid):
-            # The config names a managed account, and the login is not its.
+        elif identity is None or self._find_account_slot(data, *identity):
+            # A managed account is named, and the login is not its.
             print(
                 f"{bolded('Status:')} "
                 f"{dimmed('the live login is not a managed account')} "
-                f"{muted(f'(.claude.json names {self._get_current_account()[0]})')}"
+                f"{muted(f'(.claude.json names {named[0]})')}"
             )
         else:
             print(f"{bolded('Status:')} {current_email} {dimmed('(not managed)')}")
@@ -9434,6 +9485,20 @@ class ClaudeAccountSwitcher:
             f"Re-add with: cswap --add-account --slot {account_num}"
         )
 
+    def _in_session_shell(self) -> bool:
+        """Whether ``CLAUDE_CONFIG_DIR`` points inside a ``cswap run``
+        session profile."""
+        cfg_dir = os.environ.get("CLAUDE_CONFIG_DIR")
+        if not cfg_dir:
+            return False
+        try:
+            Path(cfg_dir).resolve().relative_to(
+                (self.backup_dir / "sessions").resolve()
+            )
+        except ValueError:
+            return False
+        return True
+
     def _refuse_session_shell(self) -> None:
         """Refuse live-store mutation from inside a ``cswap run`` shell.
 
@@ -9449,14 +9514,7 @@ class ClaudeAccountSwitcher:
         `remove_account` deleting the session profile of the very shell it
         was running in. Nine call sites is the honest cost of that.
         """
-        cfg_dir = os.environ.get("CLAUDE_CONFIG_DIR")
-        if not cfg_dir:
-            return
-        try:
-            Path(cfg_dir).resolve().relative_to(
-                (self.backup_dir / "sessions").resolve()
-            )
-        except ValueError:
+        if not self._in_session_shell():
             return
         raise SwitchError(
             "This shell is inside a cswap run session profile "

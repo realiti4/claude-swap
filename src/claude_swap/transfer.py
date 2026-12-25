@@ -225,9 +225,16 @@ def export_accounts(
     active_num: str | None = None
     live_login = None
     if current_identity is not None:
-        active_num, live_login = switcher._active_slot(
-            sequence_data, switcher._account_behind(current_identity), cached=False
+        active_num, live_login, confirmed = switcher._default_login_slot(
+            sequence_data, current_identity
         )
+        if not confirmed:
+            if confirmed is None and active_num in target_nums:
+                _eprint(
+                    "Notice: the server did not say whose the live login is, "
+                    f"so Account-{active_num} is exported from its stored backup."
+                )
+            active_num = None
 
     accounts_payload: list[dict[str, Any]] = []
     for num in target_nums:
