@@ -7564,10 +7564,10 @@ class TestAddAccountFromToken:
 
     def test_add_token_without_a_slot_moves_and_replaces_nothing(self, temp_home):
         switcher = ClaudeAccountSwitcher()
-        switcher.add_account_from_token("tok-a", "a@x.com")
-        switcher.add_account_from_token("tok-old")
-        switcher.swap_accounts("1", "2")
-        switcher.remove_account("2", assume_yes=True)
+        switcher.add_account_from_token("tok-3", slot=3)
+        switcher.add_account_from_token("tok-4", slot=4)
+        switcher.move_account("3", "1")
+        switcher.move_account("4", "2")
 
         switcher.add_account_from_token("tok-new")
 
@@ -7575,8 +7575,9 @@ class TestAddAccountFromToken:
             num: (email, oauth.extract_access_token(creds))
             for num, (email, creds) in self._held(switcher).items()
         } == {
-            "1": ("setup-token-2@token.local", "tok-old"),
-            "3": ("setup-token-3@token.local", "tok-new"),
+            "1": ("setup-token-3@token.local", "tok-3"),
+            "2": ("setup-token-4@token.local", "tok-4"),
+            "5": ("setup-token-5@token.local", "tok-new"),
         }
 
     @pytest.mark.parametrize(
