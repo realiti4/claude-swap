@@ -14145,6 +14145,48 @@ class TestConsumeGate:
         # the dead bytes stay put — no destructive write
         assert s._read_account_credentials("1", "test@example.com") == self._OLD
 
+    def test_an_expired_login_is_judged_on_what_the_slot_holds_now(
+        self, temp_home: Path, sample_sequence_data: dict
+    ):
+        """The pass read a login whose refresh token has expired. Nothing is
+        posted for it, and a login written to the slot since then is used."""
+        s = self._switcher(sample_sequence_data)
+        spent = json.dumps({
+            "claudeAiOauth": {
+                "accessToken": "sk-old", "refreshToken": "rt-old",
+                "expiresAt": 1000,
+                "refreshTokenExpiresAt": 1_600_000_000_000,
+            }
+        })
+        s._write_account_credentials("1", "test@example.com", spent)
+        written_meanwhile = []
+
+        def usage(access_token, **_kw):
+            if access_token != "sk-old":
+                return {"five_hour": {"utilization": 5}}
+            for login in written_meanwhile:
+                s._write_account_credentials("1", "test@example.com", login)
+            raise _usage_refused()
+
+        def fetch():
+            return oauth.try_fetch_usage_for_account(
+                "1", "test@example.com", spent, is_active=False,
+                refresh_via=s.consume_backup_grant,
+            )
+
+        with patch("claude_swap.oauth.request_usage_data", side_effect=usage), \
+             patch("claude_swap.oauth.try_refresh_oauth_credentials") as post:
+            outcome = fetch()
+            assert outcome.error == "invalid_grant"
+            assert outcome.struck_fp == oauth.credential_fingerprint(spent)
+
+            written_meanwhile.append(self._NEW)
+            outcome = fetch()
+
+        assert outcome.error is None
+        assert outcome.usage is not None
+        post.assert_not_called()
+
     def _stash_successor_of(self, s, credentials: str, consumed: str) -> None:
         """A prior gate consumed `consumed`'s grant and could not persist
         `credentials`; the store still holds `consumed`."""

@@ -2904,7 +2904,8 @@ class ClaudeAccountSwitcher:
         under the slot lock, POST outside it, then CAS on the refresh-token
         fingerprint and either persist or stash. A grant the live login also
         holds is not POSTed (``live-login``): its successor would reach the
-        backup only. A consumed generation is
+        backup only. Nor is one past its own expiry (``invalid_grant``). A
+        consumed generation is
         never discarded — a stash is adopted by the next pass — and the gate
         never raises after the grant is consumed, since callers run in the
         never-raises collect pass.
@@ -3186,6 +3187,13 @@ class ClaudeAccountSwitcher:
                 "renewal to Claude Code.", account_num,
             )
             return oauth.RefreshOutcome(None, "live-login", None, consumed_fp)
+
+        if oauth.refresh_token_spent(refresh_input, buffer_ms=0):
+            self._logger.info(
+                "Account %s's stored refresh token is past its own expiry; "
+                "reporting invalid_grant without sending it.", account_num,
+            )
+            return oauth.RefreshOutcome(None, "invalid_grant", None, consumed_fp)
 
         # Every POST is bracketed in the log: this line, then one line for how
         # it ended (saved, stashed, or no successor). A start with no line

@@ -1715,20 +1715,12 @@ def try_fetch_usage_for_account(
         # refresh-token lineage is permanently dead — surface it distinctly
         # (not the generic "refresh-failed") so the store can quarantine
         # instead of retrying a dead token forever.
-        if refresh_token_spent(working_credentials, buffer_ms=0):
-            _log_usage_failure(context, e, kind)
-            _logger.info(
-                "Account %s: refresh-token grant already past its own "
-                "expiry, read from the stored credential: reporting "
-                "invalid_grant without a POST.",
-                account_num,
-            )
-            return UsageOutcome(
-                None, error="invalid_grant",
-                struck_fp=credential_fingerprint(working_credentials),
-            )
         if refresh_via is not None:
+            # The gate judges an expired refresh token itself, on the login
+            # the slot holds now.
             refresh = refresh_via(account_num, email, working_credentials)
+        elif refresh_token_spent(working_credentials, buffer_ms=0):
+            refresh = RefreshOutcome(None, "invalid_grant")
         else:
             refresh = try_refresh_oauth_credentials(working_credentials)
         if not refresh.credentials:

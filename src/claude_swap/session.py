@@ -1283,14 +1283,14 @@ class SessionManager:
                     f"re-add it: cswap --add-account --slot {account_num}"
                 )
             if outcome.error == "invalid_grant":
-                # The token endpoint refused the stored login, and the gate
-                # found nothing newer in the profile to post instead. Seeding
-                # the profile with that login would replace whatever it holds
+                # The stored login is refused or expired, and the gate found
+                # nothing newer in the profile to post instead. Seeding the
+                # profile with that login would replace whatever it holds
                 # with one claude cannot use either, so the run stops here
                 # and leaves the profile as it is.
                 raise SessionError(
-                    f"Account-{account_num} ({email}): the token endpoint "
-                    "refused the stored login (invalid_grant), so no session "
+                    f"Account-{account_num} ({email}): the stored login can "
+                    "no longer be renewed (invalid_grant), so no session "
                     "can start from it. The session profile was left as it "
                     f"is. Sign in again with: cswap login {account_num}"
                 )
