@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import logging
@@ -1005,7 +1006,7 @@ class TestBootstrap:
 
         monkeypatch.setattr(macos_keychain, "get_password", locked)
 
-        with pytest.raises(SessionError, match="profile's Keychain item"):
+        with pytest.raises(SessionError, match="profile's login cannot be read"):
             manager.setup_session("2", share=False)
 
         assert item() == ROTATED_CREDS
@@ -1152,6 +1153,83 @@ class TestBootstrap:
 
         assert (session_dir / ".credentials.json").read_text() == CREDS
         assert token_endpoint.posted == []
+
+    @pytest.mark.parametrize(
+        "login, refusal",
+        [(ROTATED_CREDS, "not the stored one"), (CREDS, None)],
+        ids=["another-login", "the-stored-login"],
+    )
+    def test_a_live_profile_with_an_unreadable_identity_costs_no_grant(
+        self, manager, seeded_switcher, auth_status_tracks_seed,
+        token_endpoint, monkeypatch, login, refusal,
+    ):
+        """A live profile is never retired by the run that finds it."""
+        session_dir = self._profile_with_unreadable_identity(
+            seeded_switcher, login
+        )
+        make_live(session_dir)
+        self._reuse_needs_an_identity(monkeypatch)
+
+        with (
+            pytest.raises(SessionError, match=refusal) if refusal
+            else contextlib.nullcontext()
+        ):
+            manager.setup_session("2", share=False)
+
+        assert token_endpoint.posted == []
+        assert (session_dir / ".credentials.json").read_text() == login
+
+    @pytest.mark.parametrize(
+        "fault, refusal",
+        [
+            ("undecodable", "not the stored one"),
+            ("unreadable", "profile's login cannot be read"),
+        ],
+    )
+    def test_a_credentials_file_that_cannot_be_read_is_an_unknown_login(
+        self, manager, seeded_switcher, auth_status_tracks_seed,
+        token_endpoint, monkeypatch, fault, refusal,
+    ):
+        session_dir = self._profile_with_unreadable_identity(
+            seeded_switcher, ""
+        )
+        path = session_dir / ".credentials.json"
+        path.write_bytes(b"\xff\xfe")
+        if fault == "unreadable":
+            read_text = Path.read_text
+
+            def denied(self, *a, **k):
+                if self == path:
+                    raise PermissionError("denied")
+                return read_text(self, *a, **k)
+
+            monkeypatch.setattr(Path, "read_text", denied)
+        self._reuse_needs_an_identity(monkeypatch)
+
+        with pytest.raises(SessionError, match=refusal):
+            manager.setup_session("2", share=False)
+
+        assert token_endpoint.posted == []
+        assert path.read_bytes() == b"\xff\xfe"
+
+    def test_a_token_login_beside_another_key_is_the_stored_one(
+        self, manager, seeded_switcher, auth_status_tracks_seed, monkeypatch,
+    ):
+        """With no refresh token the fingerprint covers the whole file."""
+        stored = {"claudeAiOauth": {"accessToken": "setup-token"}}
+        seeded_switcher._write_account_credentials(
+            ACCOUNT_NUM, ACCOUNT_EMAIL, json.dumps(stored)
+        )
+        session_dir = self._profile_with_unreadable_identity(
+            seeded_switcher, json.dumps({**stored, "mcpOAuth": {}})
+        )
+        self._reuse_needs_an_identity(monkeypatch)
+
+        manager.setup_session("2", share=False)
+
+        assert json.loads(
+            (session_dir / ".credentials.json").read_text()
+        ) == stored
 
 
 # ---------------------------------------------------------------------------

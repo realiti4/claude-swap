@@ -3081,7 +3081,10 @@ class ClaudeAccountSwitcher:
                     # would then spend a used grant. So defer, and mark the
                     # profile only when its login is provably not ahead.
                     try:
-                        unnamed = unidentified_session_login(sdir)
+                        unnamed = (
+                            None if is_session_stale(sdir)
+                            else unidentified_session_login(sdir)
+                        )
                     except CredentialReadError:
                         return oauth.RefreshOutcome(None, "identity-unreadable")
                     if unnamed:

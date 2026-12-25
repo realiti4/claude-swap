@@ -606,20 +606,28 @@ def unidentified_session_login(session_dir: Path) -> str | None:
     """The profile's login when its ``.claude.json`` cannot say whose it is.
 
     ``None`` when the identity is readable or ABSENT (no file, or no
-    ``oauthAccount``: the dead-session-profile shape #96 depends on), when
-    the profile is marked stale, or when it holds no access or refresh token.
-    Bytes that do not parse are unknown, so they are returned. The read is
-    strict: an unreadable Keychain item raises ``CredentialReadError``.
+    ``oauthAccount``: the dead-session-profile shape #96 depends on), or when
+    the profile holds no access or refresh token. Bytes that do not parse are
+    unknown, so they are returned. An unreadable Keychain item or credentials
+    file raises ``CredentialReadError``. A stale mark is the caller's to judge.
     """
     from claude_swap import oauth as _oauth
 
-    if is_session_stale(session_dir):
-        return None
     if not _read_session_identity_state(session_dir)[1]:
         return None
     creds = read_config_dir_credentials(str(session_dir), strict_keychain=True)
     if not creds:
-        return None
+        # That read answers None for a file it could not read, too.
+        try:
+            creds = (session_dir / ".credentials.json").read_text(
+                encoding="utf-8", errors="replace"
+            )
+        except FileNotFoundError:
+            return None
+        except OSError as e:
+            raise CredentialReadError(f"Profile login is unreadable: {e}") from e
+        if not creds:
+            return None
     try:
         json.loads(creds)
     except ValueError:
@@ -1287,7 +1295,15 @@ class SessionManager:
         # accounts (--add-token) have no refresh token by design — skip
         # silently instead of warning about a flow that can't happen.
         pre_creds = self.switcher.read_account_credentials(account_num, email)
-        if pre_creds and self._has_refresh_token(pre_creds):
+        refreshable = bool(pre_creds) and self._has_refresh_token(pre_creds)
+        if refreshable and not profile_is_quiescent(session_dir):
+            # A profile in use is not retired under the lock, so a seed that
+            # would stop is asked about before a grant is spent. A login that
+            # passes is the stored one, which a refresh would move off it.
+            refreshable = not self._refuse_unidentified_login(
+                session_dir, account_num, email, org_uuid
+            )
+        if refreshable:
             outcome = self.switcher.consume_backup_grant(
                 account_num, email, pre_creds
             )
@@ -1363,7 +1379,9 @@ class SessionManager:
                     "another account's, so no session can start from it. Log in "
                     f"as {email} and run: cswap add --slot {account_num}"
                 )
-            if outcome.error == "identity-unreadable":
+            if outcome.error == "identity-unreadable" and not is_session_stale(
+                session_dir
+            ):
                 # Stops here, ahead of the warning, if the seed would refuse.
                 self._refuse_unidentified_login(
                     session_dir, account_num, email, org_uuid
@@ -1562,8 +1580,8 @@ class SessionManager:
 
     def _refuse_unidentified_login(
         self, session_dir: Path, account_num: str, email: str, org_uuid: str
-    ) -> None:
-        """Stop before a seed writes over a login nothing can name."""
+    ) -> bool:
+        """Refuse to seed over an unnamed login. True: it is the stored one."""
         from claude_swap import oauth as _oauth
 
         try:
@@ -1571,22 +1589,23 @@ class SessionManager:
         except CredentialReadError as e:
             raise self._unreadable_profile_error(account_num) from e
         if not login:
-            return
+            return False
         stored, unreadable = self.switcher._read_account_credentials_ex(
             account_num, email
         )
         if unreadable:
             raise self._unreadable_backup_error(account_num)
+        access = _oauth.access_token_fingerprint(login)
         if _oauth.credential_fingerprint(login) == _oauth.credential_fingerprint(
             stored
-        ):
-            return
+        ) or (access and access == _oauth.access_token_fingerprint(stored)):
+            return True
         # Storing a new login retires the profile.
         raise SessionError(
             f"Account-{account_num}: the session profile's "
             f"{session_dir / '.claude.json'} cannot be read, and its login is "
-            "not the stored one, so it is not written over. Run this again; if "
-            "it stops here again, run "
+            "not the stored one, so it is not written over. Exit any session in "
+            "this profile and run this again; if it stops here again, run "
             f"{self._sign_in_remedy(account_num, email, org_uuid, stored)}."
         )
 
@@ -1598,9 +1617,12 @@ class SessionManager:
         records no organization, so `cswap login` refuses such a slot when the
         account has one."""
         from claude_swap import oauth as _oauth
+        from claude_swap.switcher import TOKEN_PLACEHOLDER_DOMAIN
 
         login = _oauth.extract_oauth_data(stored) or {}
-        if not org_uuid and not login.get("refreshToken"):
+        if email.endswith(TOKEN_PLACEHOLDER_DOMAIN) or (
+            stored and not org_uuid and not login.get("refreshToken")
+        ):
             return (
                 f"'cswap add-token --slot {account_num} --email {email}' "
                 "with a new token"
@@ -1620,10 +1642,10 @@ class SessionManager:
     @staticmethod
     def _unreadable_profile_error(account_num: str) -> SessionError:
         return SessionError(
-            f"Account-{account_num}: the session profile's Keychain item "
-            "cannot be read right now (locked or no GUI session), and it may "
-            "hold a newer login than the stored one. Retry from a GUI "
-            "terminal; do not re-add."
+            f"Account-{account_num}: the session profile's login cannot be "
+            "read right now (locked Keychain, no GUI session, or the "
+            "permissions of its .credentials.json), and it may be newer than "
+            "the stored one. Make it readable, then retry; do not re-add."
         )
 
     @staticmethod
