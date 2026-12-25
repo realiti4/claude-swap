@@ -8404,7 +8404,8 @@ class TestDisabledActiveGateCollectorAndTrigger:
 
         `include_api_key_accounts` governs whether an API-key account may be a
         switch TARGET. It must not govern whether the engine may LEAVE one,
-        and `cswap disable` has just promised the user it will.
+        and `cswap disable` has just promised the user it will if another
+        account can take over.
         """
         self._mark_api_key(harness, 1)
         harness.switcher.set_account_disabled("1", True)

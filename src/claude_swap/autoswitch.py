@@ -1212,7 +1212,8 @@ class AutoSwitchEngine:
         # Cadence follows the same snapshot, and does so BEFORE collection is
         # planned below — see `_refresh_poll_policy_inputs`.
         self._refresh_poll_policy_inputs(thresholds)
-        # One read, so the tick cannot choose among rows it did not refresh.
+        # One read, so a `disable` landing mid-tick cannot start a move on rows
+        # that were not refreshed for it.
         active_disabled = self.switcher.is_account_disabled(current)
         entries, usage, headroom = self._collect_scheduled_usage(
             current,
@@ -1251,7 +1252,8 @@ class AutoSwitchEngine:
         # `include_api_key_accounts` decides whether an API-key account may be a
         # switch TARGET. It must not decide whether the engine may LEAVE one:
         # this gate returns before the disabled branch below, and `cswap disable`
-        # tells the user that a running auto-switch leaves a disabled account.
+        # tells the user that a running auto-switch leaves a disabled account
+        # if another account can take over.
         if (
             self.switcher.account_kind_for(current) == "api_key"
             and not settings.include_api_key_accounts
