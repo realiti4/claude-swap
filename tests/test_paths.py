@@ -7,7 +7,9 @@ cswap will read the wrong files and misattribute accounts (see issue #16).
 
 from __future__ import annotations
 
+import errno
 import os
+import shutil
 from pathlib import Path
 from unittest.mock import patch
 
@@ -25,6 +27,7 @@ from claude_swap.paths import (
     get_global_config_path,
     get_legacy_backup_root,
     migrate_legacy_backup_dir,
+    migration_flag_for,
 )
 
 
@@ -311,23 +314,65 @@ class TestMigrateLegacyBackupDir:
     def test_resumes_after_interrupted_move(self, isolated_home: Path):
         """Flag present + legacy still there = previous run was interrupted.
 
-        Discard any partial target and retry the move.
+        What legacy still has is copied over the target, which is never deleted.
         """
+        if os.name == "nt":
+            pytest.skip("symlinks need a privilege on Windows")
         legacy = isolated_home / LEGACY_BACKUP_DIRNAME
         legacy.mkdir()
         (legacy / "sequence.json").write_text('{"src": "legacy"}')
+        (legacy / "read-only").write_text("legacy")
+        (legacy / "read-only").chmod(0o444)
+        (legacy / "link").symlink_to("sequence.json")
 
         target = isolated_home / ".local" / "share" / "claude-swap"
         target.mkdir(parents=True)
-        (target / "stale-partial.json").write_text("garbage")
+        (target / "sequence.json").write_text('{"sr')
+        (target / "read-only").write_text("cut")
+        (target / "read-only").chmod(0o444)
+        (target / "link").symlink_to("sequence.json.old")
+        (target / "only-in-target").write_text("kept")
         flag = target.parent / f".{target.name}.migrating"
         flag.touch()
 
         assert migrate_legacy_backup_dir(target) is True
         assert not legacy.exists()
         assert not flag.exists()
-        assert not (target / "stale-partial.json").exists()
         assert (target / "sequence.json").read_text() == '{"src": "legacy"}'
+        assert (target / "read-only").read_text() == "legacy"
+        assert os.readlink(target / "link") == "sequence.json"
+        assert (target / "only-in-target").read_text() == "kept"
+
+    def test_interrupted_delete_of_legacy_loses_no_login(
+        self, isolated_home: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """A move across file systems copies, then deletes. A stop during the
+        delete leaves a whole target and only part of legacy."""
+        legacy = isolated_home / LEGACY_BACKUP_DIRNAME
+        (legacy / "credentials").mkdir(parents=True)
+        logins = ["a.enc", "b.enc"]
+        for name in logins:
+            (legacy / "credentials" / name).write_text(name)
+        target = isolated_home / ".local" / "share" / "claude-swap"
+
+        def no_rename(*args, **kwargs):
+            raise OSError(errno.EXDEV, "cross-device link")
+
+        def half_delete(path, *args, **kwargs):
+            (Path(path) / "credentials" / "a.enc").unlink()
+            raise OSError("delete stopped")
+
+        with monkeypatch.context() as patched:
+            patched.setattr(os, "rename", no_rename)
+            patched.setattr(shutil, "rmtree", half_delete)
+            with pytest.raises(MigrationError, match="delete stopped"):
+                migrate_legacy_backup_dir(target)
+
+        assert migrate_legacy_backup_dir(target) is True
+        for name in logins:
+            assert (target / "credentials" / name).read_text() == name
+        assert not legacy.exists()
+        assert not migration_flag_for(target).exists()
 
     def test_cleans_stale_flag_after_completed_move(self, isolated_home: Path):
         """Flag present + legacy gone = move completed but flag wasn't unlinked.
