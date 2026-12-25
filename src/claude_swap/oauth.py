@@ -553,10 +553,10 @@ def _warn_grant_fate_unknown(credentials: str, what: str) -> None:
     that later strike can be traced back to this exchange.
 
     The line carries the head of the credential fingerprint ("sha256:" and
-    12 hex digits) because that is the value the usage store writes as
-    ``struckFingerprint``. ``what`` is a status or an exception type name,
-    never a repr: a decode error's repr is the reply body, and a reply body
-    can hold tokens.
+    12 hex digits), and the ``struckFingerprint`` the usage store writes
+    begins with it. ``what`` is a status or an exception type name, never a
+    repr: a decode error's repr is the reply body, and a reply body can hold
+    tokens.
     """
     _logger.warning(
         "OAuth refresh for %s got no usable reply (%s). The refresh token "
