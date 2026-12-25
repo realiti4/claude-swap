@@ -4106,6 +4106,12 @@ class ClaudeAccountSwitcher:
             account = data.get("accounts", {}).get(str(account_num), {})
             if self._login_ids_fit_slot(account, *ids) is False:
                 return False
+        # The config names the pinned account whoever is signed in, so for that
+        # slot cswap's own record of the active one has to agree with it.
+        if pin.pinned_identity(self) == (email, org_uuid):
+            data = self._get_sequence_data() or {}
+            if str(data.get("activeAccountNumber")) != str(account_num):
+                return False
         return self._live_identity_matches(email, org_uuid)
 
     def _is_default_login_from_another_profile(
