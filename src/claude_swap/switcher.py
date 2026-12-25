@@ -5337,8 +5337,8 @@ class ClaudeAccountSwitcher:
           login that is not in use can be dead without cswap knowing: its
           refresh token is tried only once its access token is refused.
         - The account Claude Code is using keeps its login, unless that
-          login is marked dead or the slot was named with ``identifier``.
-          Replacing it rewrites the login running sessions use, and the
+          login is marked dead or missing or the slot was named with
+          ``identifier``. Replacing it rewrites the login running sessions use, and the
           usual cause of signing it in unasked is the browser holding it
           while another account was wanted.
         - With ``identifier`` the account that came back must be the one
@@ -5460,10 +5460,14 @@ class ClaudeAccountSwitcher:
                 result, credentials, target, alias
             )
             if outcome == "updated" and is_live:
+                # Logged out on this slot, there is no live login to restore.
+                held = self.has_live_login()
                 try:
                     self._activate_stored_login(
-                        self._get_sequence_data(), account_num, identity,
-                        account_num, force_activate=True, emit_output=False,
+                        self._get_sequence_data(), account_num,
+                        identity if held else None,
+                        account_num if held else None,
+                        force_activate=True, emit_output=False,
                         warnings_out=activation_warnings,
                     )
                 except (ClaudeSwitchError, OSError) as e:
@@ -5556,10 +5560,11 @@ class ClaudeAccountSwitcher:
 
         Returns ``(outcome, slot, is_live)``. ``outcome`` is ``"added"`` or
         ``"updated"`` for a stored login, ``"kept"`` when the account is the
-        one Claude Code is using and its login, not marked dead and not
-        named, was left alone, and ``"unmanaged"`` when the
+        one Claude Code is using and its login, not marked dead or missing
+        and not named, was left alone, and ``"unmanaged"`` when the
         account is the one Claude Code is using and has no slot. ``is_live``
-        says whether the account is the one Claude Code is using.
+        says whether the account is the one Claude Code is using, or the slot
+        it was left logged out on by landing on an empty one.
 
         Raises:
             SignInError: ``target`` no longer holds this account, or the
@@ -5597,13 +5602,28 @@ class ClaudeAccountSwitcher:
         )
         if slot is None and is_live:
             return "unmanaged", None, True
+        # Empty is a read that SUCCEEDED and found nothing: a locked Keychain
+        # answers the same for a slot that holds a login, which must never be
+        # replaced on that guess.
+        empty = False
+        if slot is not None:
+            stored, unreadable = self._read_account_credentials_ex(
+                slot, result.email
+            )
+            empty = not stored and not unreadable
         if (
             slot is not None
             and target is None
             and is_live
+            and not empty
             and not self._slot_token_dead(slot, result.email)
         ):
             return "kept", slot, True
+        if empty and live is None and str(data.get("activeAccountNumber")) == slot:
+            # `_switch_to_empty_slot` left Claude Code logged out on this slot,
+            # waiting for exactly this login: activate it, as for a live one.
+            now = self._read_active_credentials()
+            is_live = now.value == "" and not now.degraded
 
         account_num = slot or str(self._get_next_account_number())
         if alias is not None:
