@@ -57,7 +57,6 @@ from claude_swap.exceptions import ClaudeSwitchError, LockError
 from claude_swap.json_output import SCHEMA_VERSION, USAGE_TOKEN_EXPIRED
 from claude_swap.lines import BindingWindow, binding_window, line_room, window_line
 from claude_swap.locking import FileLock
-from claude_swap.logging_config import decision_logger
 from claude_swap.models import AccountPolicy
 from claude_swap.poll_policy import (
     ESCALATION_MARGIN_PCT,
@@ -195,17 +194,15 @@ def _all_above_margin_met(candidate_headroom: float, active_headroom: float) -> 
 
 
 _STOP_SWITCH_WAIT_S = 30.0
-# Wait slice: `stop()` must re-read the emit gate rather than block for the
-# whole ceiling on a check it took once.
+# Wait slice: `stop()` re-reads the emit gate between slices rather than
+# blocking for the whole ceiling on a check it took once.
 _STOP_WAIT_SLICE_S = 0.05
 
 
 class _EngineStopped(Exception):
-    """`stop()` landed mid-tick; abandon the tick without pretending to fail.
+    """``stop()`` landed mid-tick: ``tick`` abandons it and says
+    ``engine-stopped`` rather than reporting a switch or a failure."""
 
-    Every `_stop` checkpoint raises this so `tick()` emits `engine-stopped`
-    once. Returning an empty result instead is indistinguishable from a fetch
-    that answered nothing, and charges `_unhealthy_ticks` for a stop."""
 
 # Adaptive scheduling: the baseline request volume is O(1) per tick — the
 # active account plus ONE due candidate (stalest data first) — instead of
@@ -364,7 +361,7 @@ class PollEvent(AutoSwitchEvent):
 class SwitchEvent(AutoSwitchEvent):
     kind: ClassVar[str] = "switch"
     # "proactive" | "at-limit" | "failover" | "consume-first" | "priority"
-    # | "active-stale" | "disabled-active"
+    # | "active-stale"
     trigger: str
     from_ref: dict | None
     to_ref: dict | None
@@ -749,10 +746,9 @@ def _blind_detail(binding: BindingWindow | None, entry: UsageEntry | None) -> st
 class AutoSwitchEngine:
     """Threshold-policy auto-switcher over a :class:`ClaudeAccountSwitcher`.
 
-    ``on_event`` receives every :class:`AutoSwitchEvent`. An ``Exception`` it
-    raises is logged and dropped, so a broken frontend cannot fail a tick, and
-    a ``BrokenPipeError`` also ends ``run_loop``. ``clock`` is wall time
-    (persisted cooldown timestamps must survive processes).
+    ``on_event`` receives every :class:`AutoSwitchEvent`; exceptions it raises
+    are not caught (a broken frontend should fail loudly in tests). ``clock``
+    is wall time (persisted cooldown timestamps must survive processes).
     """
 
     def __init__(
@@ -788,31 +784,21 @@ class AutoSwitchEngine:
         self.dry_run = dry_run
         self.state_path = state_path or (switcher.backup_dir / STATE_FILENAME)
         self.clock = clock
-        # Only one LIVE engine per machine. Two of them race: `_perform`'s
-        # state lock serializes the *write*, but at-limit and failover skip
-        # the cooldown by design, so both decide independently and the second
-        # switches away from what the first just chose. The loser is demoted
-        # to dry-run, not refused: a second TUI must still show its dashboard.
-        # flock rides the open file description, so a killed holder frees it
-        # with no stale-pid sweep of ours.
+        # Only one LIVE engine per machine: at-limit and failover skip the
+        # cooldown, so a second one would undo the first's switch. It is
+        # demoted to dry-run, not refused, so a second TUI still shows its
+        # dashboard. The OS drops the lock of a killed holder.
         self._live_lock: FileLock | None = None
         self.demoted_from_live = False
-        # The errno that stopped us, when it was not contention. None means
-        # the ordinary case: somebody else holds it.
+        # Why the lock could not be taken; None when another engine holds it.
         self._live_lock_error: OSError | LockError | None = None
         if not self.dry_run:
             lock = FileLock(switcher.backup_dir / LIVE_LOCK_FILENAME, timeout=0)
             try:
                 got = lock.acquire()
             except (OSError, LockError) as exc:
-                # `acquire()` creates the lock's directory and file, so an unwritable
-                # backup_dir raises here, on the ordinary CLI path, where it has to
-                # become a demotion rather than a traceback over `cswap auto`'s
-                # documented 0/1/2/3 exit.
-                #
-                # Why is kept apart from contention: a lock nobody can create is not a
-                # lock somebody else holds, and "another engine is running" would send
-                # the operator looking for a process that does not exist.
+                # An unwritable backup_dir demotes rather than raising over
+                # `cswap auto`'s documented exit codes.
                 got = False
                 self._live_lock_error = exc
             if got:
@@ -820,34 +806,24 @@ class AutoSwitchEngine:
             else:
                 self.dry_run = True
                 self.demoted_from_live = True
-        self._decisions = None
         self._stop = threading.Event()
         # Cuts the current inter-tick sleep short (a session threshold change
         # from the TUI should show a fresh decision now, not next interval).
         self._wake = threading.Event()
-        # Clear for the whole tick. `stop()` waits on it before freeing the
-        # LIVE lock, so a successor cannot start acting while the
-        # predecessor's tick is still mutating.
+        # Clear for the whole tick: `stop()` waits on it before freeing the
+        # LIVE lock, so a successor cannot act while this tick still does.
         self._tick_in_flight = threading.Event()
         self._tick_in_flight.set()
-        # WHICH thread runs the tick, so `stop()` can tell "wait for the
-        # worker" from "I am the worker", waiting in the second case
-        # deadlocks the TUI's toggle and `cswap auto`'s SIGTERM alike.
+        # The thread running the tick: `stop()` on that thread must not wait.
         self._tick_thread_id: int | None = None
-        # Set while the worker is parked INSIDE `on_event`, the one state
-        # `stop()` must not wait on: in the TUI that callback runs on the very
-        # thread calling `stop()`. `_tick_thread_id` cannot answer this; it
-        # says who runs the tick, and here that is correctly someone else.
+        # Set while inside `on_event`: in the TUI that callback runs on the
+        # thread calling `stop()`, so waiting for it would deadlock.
         self._emit_in_flight = threading.Event()
-        # Set when `stop()` could not release LIVE safely because the SWITCH is
-        # on the calling thread. The tick's own exit path does it instead.
+        # A `stop()` on the switching thread leaves the release to `_perform`.
         self._release_pending = False
-        # True only while `switch_to` is rewriting credentials, narrower than
-        # `_tick_in_flight`, because the REWRITE is what a successor must not
-        # interleave with.
+        # True only while `switch_to` rewrites credentials.
         self._switch_in_flight = False
-        # `stop()` is both a SIGTERM handler and a TUI callback, so it can
-        # arrive on top of itself, and must not deadlock or release twice.
+        # `stop()` is a SIGTERM handler and a TUI callback, so it can re-enter.
         self._stop_lock = threading.RLock()
         self._unhealthy_ticks = 0
         # Set once the network cause of an expired active token is logged;
@@ -870,20 +846,13 @@ class AutoSwitchEngine:
         # usage — adaptive polling legitimately leaves gaps before that.
         self._model_check_done = not self._models
         self._demotion_announced = not self.demoted_from_live
-        # Set by `_emit` when a consumer's pipe is gone; only `run_loop` reads
-        # it. `--once` never reaches that loop, which is why the emit records
-        # rather than raises.
-        self._consumer_gone = False
 
     def _announce_demotion(self) -> None:
-        """Say once, on the first tick, that this engine lost the LIVE lock.
+        """Say once, from the first tick, that this engine lost the LIVE lock.
 
-        Not from ``__init__``: the frontend installs its event sink after
-        construction (Textual also refuses a ``call_from_thread`` from the
-        thread that built the app), so a constructor emit reaches nobody.
-        On ``tick`` rather than ``run_loop`` because ``cswap auto --once``
-        never enters the loop: a cron tick that demoted itself must still
-        say so.
+        Not from ``__init__``: the TUI cannot take an event from the thread
+        that built it. ``tick`` rather than ``run_loop``, so ``--once`` says
+        it too.
         """
         if self._demotion_announced:
             return
@@ -934,39 +903,15 @@ class AutoSwitchEngine:
     # -- quarantine -----------------------------------------------------------
 
     def _quarantine(self, number: str, email: str, reason: str) -> None:
-        # THE READER THAT SEPARATES FAILED FROM ABSENT, here as well as at
-        # the release. A failed read fingerprints as None, which is exactly
-        # what a genuinely ABSENT backup records -- and the release then
-        # reads any later readable credential as "the user replaced it".
-        # Guarding only the release leaves that hole open from this end.
-        creds, unreadable = self.switcher._read_account_credentials_ex(
-            number, email
-        )
-        fingerprint = None if unreadable else (
-            _refresh_fingerprint(creds) if creds else None
-        )
+        creds = self.switcher.read_account_credentials(number, email)
+        fingerprint = _refresh_fingerprint(creds) if creds else None
 
         def add(state: dict) -> None:
-            # THE MIGRATED ROSTER, as every other caller reads. The plain
-            # one has no `organizationUuid` on a pre-org row, so a later
-            # backfill -- which any ordinary command runs -- makes the
-            # composite compare read a standing bar as "the account moved"
-            # and release it with a false `account-replaced`.
-            row = ((self.switcher._get_sequence_data_migrated() or {})
-                   .get("accounts", {}).get(number) or {})
             state.setdefault("quarantine", {})[number] = {
                 "email": email,
-                # THE COMPOSITE, because an address alone is not an account:
-                # the personal/org pattern puts one address in two slots, and
-                # a carry that matches on the address moves the bar onto the
-                # sibling. A persisted record may not carry this key.
-                "organizationUuid": row.get("organizationUuid") or "",
                 "reason": reason,
                 "at": _now_iso(),
                 "refreshTokenFingerprint": fingerprint,
-                # None means ABSENT; this says the generation was never
-                # learned, so nothing may release on a compare against it.
-                "fingerprintUnknown": unreadable,
             }
 
         self._mutate_state(add)
@@ -983,133 +928,25 @@ class AutoSwitchEngine:
         if not isinstance(quarantine, dict) or not quarantine:
             return state
         to_release: list[tuple[str, str, str]] = []
-        to_bind: list[tuple[str, str | None]] = []
-        to_rekey: list[tuple[str, str]] = []
-        roster = (
-            self.switcher._get_sequence_data_migrated() or {}
-        ).get("accounts", {})
-
-        def _identity(num: str) -> tuple[str, str] | None:
-            row = roster.get(num)
-            if not isinstance(row, dict):
-                return None
-            return (row.get("email") or "", row.get("organizationUuid") or "")
-
-        def _recorded(e: dict) -> tuple[str, str | None]:
-            org = e.get("organizationUuid")
-            return (e.get("email", ""), org if isinstance(org, str) else None)
-
-        def _is(now: tuple[str, str] | None, rec: tuple[str, str | None]) -> bool:
-            if now is None or not rec[0]:
-                return False
-            # A record written before the org was captured can only match on
-            # the address, which is why an ambiguous one is released below
-            # rather than guessed at.
-            return now[0] == rec[0] if rec[1] is None else now == (rec[0], rec[1])
-
-        # A slot whose identity is UNCHANGED keeps its own bar, so it is not
-        # a place another may move to. One that MOVED is vacating, which is
-        # what lets two barred slots exchange.
-        staying = {
-            n for n, e in quarantine.items() if _is(_identity(n), _recorded(e))
-        }
         for number, entry in quarantine.items():
-            recorded = _recorded(entry)
-            barred_email = recorded[0]
-            if not _is(_identity(number), recorded):
-                # THE BAR IS ON A SLOT AND THE ACCOUNT CAN MOVE. `swap` and
-                # `move` exchange the roster rows AND the credentials, so the
-                # barred lineage lands on another number while this one has
-                # correctly stopped being about it. Releasing without looking
-                # puts it straight back in rotation, and nothing re-checks an
-                # identity conflict before the switch. Only when exactly one
-                # OTHER unbarred slot holds it: two would be a guess.
-                # A LEGACY RECORD NEVER CARRIES. It names an address, not
-                # an account, so on the personal/org pair it cannot say
-                # which slot now holds the barred one, and carrying on the
-                # address alone puts the bar on the sibling, where the blind
-                # bind writes THAT account's generation and no later compare
-                # can lift it. It is released instead.
-                elsewhere = [] if recorded[1] is None else [
-                    n for n in roster
-                    if n != number
-                    and n not in staying
-                    and _is(_identity(n), recorded)
-                ]
-                if barred_email and len(elsewhere) == 1:
-                    to_rekey.append((number, elsewhere[0]))
-                    continue
+            email_now = self.switcher.account_email(number)
+            if not email_now or email_now != entry.get("email"):
                 to_release.append(
-                    (number, barred_email, "account-replaced")
+                    (number, entry.get("email", ""), "account-replaced")
                 )
                 continue
-            # Past the identity test, so the slot still holds the account
-            # the record names and the two spellings are the same string.
-            email_now = barred_email
-            # THE READ THAT SEPARATES FAILED FROM ABSENT. The plain reader
-            # answers "" for both, so one locked Keychain or one EACCES
-            # fingerprints as None, differs from the recorded value, and
-            # releases a quarantine on nothing -- permanently, and with a
-            # `credentials-replaced` reason that is false. An
-            # identity-conflict quarantine released that way does not
-            # re-arm: the next tick's `_freshen_target` returns "ok"
-            # without consuming a grant, so nothing re-checks the identity
-            # before the switch.
-            creds, unreadable = self.switcher._read_account_credentials_ex(
-                number, email_now
-            )
-            if unreadable:
-                continue
+            creds = self.switcher.read_account_credentials(number, email_now)
             fingerprint = _refresh_fingerprint(creds) if creds else None
-            # A RECORD WRITTEN BLIND never saw the login it bars, so a changed
-            # fingerprint cannot show a replacement until one is bound, and
-            # the one bound may already be the replacement: a tick can read it
-            # before the roster says it is new. A later `added` stamp lifts
-            # such a bar, bound or not.
-            blind = entry.get("fingerprintUnknown")
-            if (blind or entry.get("recordedBlind")) and (
-                self.switcher._fingerprint_unknown_recovered(
-                    number, entry.get("at", "")
-                )
-            ):
-                to_release.append((number, email_now, "credentials-replaced"))
-                continue
-            if blind:
-                # A difference here is not evidence of a replacement, and
-                # releasing on one would let a slot barred for an identity
-                # conflict back in. Bind it now that the read works and let the
-                # ordinary compare decide from the next tick.
-                to_bind.append((number, fingerprint))
-                continue
             if fingerprint != entry.get("refreshTokenFingerprint"):
                 to_release.append((number, email_now, "credentials-replaced"))
-        if not to_release and not to_bind and not to_rekey:
+        if not to_release:
             return state
 
         def drop(s: dict) -> None:
             q = s.get("quarantine")
             if isinstance(q, dict):
-                # POP EVERY SOURCE BEFORE WRITING ANY TARGET. Two barred
-                # slots that exchanged are each other's target, so writing
-                # in step would overwrite the second bar with the first.
-                # RELEASES FIRST. A slot whose own record has nowhere to
-                # go is released, and the same slot is a legal carry TARGET
-                # -- so popping after writing drops the bar that just
-                # arrived, with no event naming the account it was about.
                 for number, _, _ in to_release:
                     q.pop(number, None)
-                carried: dict[str, dict] = {}
-                for old_num, new_num in to_rekey:
-                    row = q.pop(old_num, None)
-                    if isinstance(row, dict):
-                        carried[new_num] = row
-                q.update(carried)
-                for number, fp in to_bind:
-                    row = q.get(number)
-                    if isinstance(row, dict):
-                        row["refreshTokenFingerprint"] = fp
-                        row["fingerprintUnknown"] = False
-                        row["recordedBlind"] = True
 
         state = self._mutate_state(drop)
         for number, email, reason in to_release:
@@ -1132,43 +969,13 @@ class AutoSwitchEngine:
         """
         if self.switcher.account_kind_for(number) == "api_key":
             return "ok"  # API keys don't expire/refresh
-        from claude_swap.session import scan_live_sessions
-
-        session_dir = self.switcher._session_dir(number, email)
-        # One scan carries both the live pids and the unreadable count, so
-        # a record that cannot be parsed is never lost behind a pid-only
-        # check: either signal alone is enough to skip below.
-        sessions, unreadable = scan_live_sessions(session_dir)
-        if sessions or unreadable:
+        if self.switcher.live_session_pids_for(number, email):
             # A live `cswap run` session owns this account's token in its own
-            # profile -- or its record could not be read, which is not
-            # evidence that nothing is live, and a live claude may already
-            # have rotated past the stored backup grant this freshen would
-            # otherwise consume. Auto-activating it as the default login too
-            # would put one rotating refresh token in two config dirs (the
-            # stale-copy failure class) with nobody reading the warning, and
-            # its quota is already being consumed by that session anyway.
-            # Manual switch_to keeps its warn-and-proceed behavior; auto
-            # skips.
-            if unreadable and not sessions:
-                # No live pid was found, so this skip is the unreadable-record
-                # case, not a known-live one -- the slot leaves the fleet
-                # silently until a human happens to find the stuck record
-                # (Claude Code's own files; cswap never deletes them). Name
-                # the slot and the directory, the same shape as
-                # `_ensure_no_live_session`'s identical verdict.
-                # WARNING, not debug: the daemon runs at INFO by default
-                # (logging_config.setup_logging), and a debug-level record
-                # here never reaches the log file or console at all --
-                # silently removing a slot from the fleet earns better than
-                # a level nobody enables.
-                _logger.warning(
-                    "Account-%s (%s): %d session record(s) in %s could "
-                    "not be read, so whether a Claude instance is live "
-                    "cannot be determined; skipping as a freshen "
-                    "candidate until repaired",
-                    number, email, unreadable, session_dir / "sessions",
-                )
+            # profile. Auto-activating it as the default login too would put
+            # one rotating refresh token in two config dirs (the stale-copy
+            # failure class) with nobody reading the warning — and its quota
+            # is already being consumed by that session anyway. Manual
+            # switch_to keeps its warn-and-proceed behavior; auto skips.
             return "skip-live-session"
         creds = self.switcher.read_account_credentials(number, email)
         if not creds:
@@ -1265,72 +1072,34 @@ class AutoSwitchEngine:
     # -- tick -----------------------------------------------------------------
 
     def _release_live(self) -> None:
-        """Drop the LIVE lock, once. Idempotent by construction.
-
-        `stop()` does NOT route through this: it detaches `_live_lock` before
-        the wait on purpose, so a nested `stop()` (a second SIGTERM while the
-        first is still waiting) hits the `is None` early return instead of
-        entering the wait a second time.
-        """
+        """Drop the LIVE lock if held. ``stop()`` detaches it itself, so a
+        nested ``stop()`` returns at once instead of waiting a second time."""
         lock, self._live_lock = self._live_lock, None
         if lock is not None:
             lock.release()
 
     def _retry_live_promotion(self) -> None:
-        """Reclaim LIVE once the holder exits: a demotion is contention, not
-        a preference, and `__init__` decides it once.
-
-        `timeout=0`, so a still-held lock costs one failed flock per tick.
+        """Take LIVE once the holder exits: a demotion is contention, not a
+        preference. ``timeout=0``, so a held lock costs one attempt per tick.
         """
         if not self.demoted_from_live or self._stop.is_set():
             return
         lock = FileLock(self.switcher.backup_dir / LIVE_LOCK_FILENAME, timeout=0)
         try:
             if not lock.acquire():
-                # CONTENTION CLEARS A RECORDED ERRNO. The errno arm below
-                # re-arms when the cause CHANGES; without the same here, a
-                # run that started on an unwritable backup_dir and then lost
-                # only to another engine would keep reporting a filesystem
-                # fault that no longer exists.
-                if self._live_lock_error is not None:
-                    self._live_lock_error = None
-                    self._demotion_announced = False
                 return
-        except (OSError, LockError) as exc:
-            # `acquire()` creates the lock's directory and file, so an
-            # unwritable backup_dir raises, and this runs BEFORE `tick()`'s
-            # try, whose "never raises" is cli.py's 0/1/2/3 exit contract.
-            # Staying demoted one more tick is the right answer here.
-            #
-            # Recorded, so a cause that CHANGES gets said once more rather
-            # than being reported forever as whatever stopped the first
-            # attempt.
-            # `repr` carries the type and the args, so one compare sees
-            # either of them change.
-            if repr(self._live_lock_error) != repr(exc):
-                self._live_lock_error = exc
-                self._demotion_announced = False
-            return
-        # PUBLISH FIRST, THEN ASK, under `stop()`'s own lock. A check ahead of
-        # the publish cannot close the window: a `stop()` landing between them
-        # finds `_live_lock is None`, takes its idempotent early return, and
-        # this engine keeps a cross-process flock it will never release. The
-        # lock holds off another thread's `stop()`, not a signal's on this one,
-        # which may run between any two of these statements, so the flags are
-        # published before the question too. The emit stays outside the block:
-        # `stop()` is reachable from the consumer's callback.
+        except (OSError, LockError):
+            return  # this runs before tick()'s try, and tick() never raises
+        # Publish, then ask, under `stop()`'s lock: a `stop()` between the two
+        # would otherwise leave a stopped engine holding the flock. The emit
+        # stays outside, since the consumer's callback may call `stop()`.
         with self._stop_lock:
             self._live_lock = lock
             self.dry_run = False
             self.demoted_from_live = False
-            # THE FLAG, NOT THE ERRNO. `tick()` retries BEFORE it announces,
-            # so leaving this False lets `_announce_demotion` run on the very
-            # tick that promoted and emit the CONTENTION sentence right after
-            # "now LIVE". `_live_lock_error` can stay: both its readers are
-            # unreachable once the assignments above land.
+            # Or this same tick would go on to announce the demotion.
             self._demotion_announced = True
             if self._stop.is_set():
-                # A stopped engine shows as demoted and holds nothing.
                 self._release_live()
                 self.dry_run = True
                 self.demoted_from_live = True
@@ -1344,21 +1113,11 @@ class AutoSwitchEngine:
 
     def tick(self) -> TickOutcome:
         """Evaluate once: poll usage, maybe switch. Never raises."""
-        # RETRY FIRST. `_announce_demotion` sets its flag on every path, so
-        # announcing ahead of the retry makes the promotion's own clearing
-        # unreachable and the tick that succeeds emits the stale cause
-        # immediately followed by "now LIVE". Safe only because that clearing
-        # also sets the flag: without it this order announces a demotion for
-        # an engine that is now LIVE.
+        # Retry first: a promotion must not be followed by the demotion notice.
         self._retry_live_promotion()
         self._announce_demotion()
-        # Brackets the WHOLE tick, not just the switch: every mutation below
-        # belongs to the engine that started it, freshening included.
-        # ID FIRST, THEN CLEAR. A signal handler runs inside the frame it
-        # interrupts, so a SIGTERM between these two statements must not see
-        # "a tick is running" with no thread id to compare against; the other
-        # order leaves a stale id with the flag still set, which `stop()`
-        # reads as "no tick running", what it gets when none is.
+        # ID first, then clear: a signal handler runs inside the frame it
+        # interrupts and must not see a running tick with no thread id.
         self._tick_thread_id = threading.get_ident()
         self._tick_in_flight.clear()
         try:
@@ -1366,10 +1125,6 @@ class AutoSwitchEngine:
             self._persist_health_counters(self._health_account)
             return outcome
         except _EngineStopped:
-            # THE one place a mid-tick stop becomes an outcome. Every
-            # checkpoint raises rather than carrying its own copy of "emit
-            # engine-stopped, return NO_ACTION": copies drift, and a missing
-            # one reports exit 0 = SWITCHED for a stopped engine.
             self._emit(NoSwitchEvent(reason="engine-stopped"))
             return TickOutcome.NO_ACTION
         except ClaudeSwitchError as e:
@@ -1381,8 +1136,7 @@ class AutoSwitchEngine:
             )
             return TickOutcome.ERROR
         finally:
-            # And the mirror on the way out: SET first, so the window is again
-            # "flag set, id stale" rather than "flag clear, id gone".
+            # Set first on the way out, for the same reason.
             self._tick_in_flight.set()
             self._tick_thread_id = None
 
@@ -1528,15 +1282,6 @@ class AutoSwitchEngine:
         self._sleep_until_ts = None
         self._blocked_wait_long = False
         self._idle_hold_slow = False
-        if self._stop.is_set():
-            # BEFORE the mutators, not among them. `stop()` releases the LIVE
-            # lock synchronously and no caller joins the worker, so the
-            # successor may already own LIVE while this tick runs on. Below
-            # this line the tick releases quarantines, fetches live, POSTs
-            # one-time refresh grants and writes usage rows and poll plans,
-            # all for accounts it has handed over. A gate further down stops
-            # the last of those and none of the earlier ones.
-            raise _EngineStopped()
         settings = self.settings
         priority_mode = settings.strategy == "priority-consume-first"
         state = self._read_state()
@@ -1590,15 +1335,6 @@ class AutoSwitchEngine:
             "email": "",
         }
 
-        # NOT redundant with the gate inside `_collect_scheduled_usage`: that
-        # one sits at the first NETWORK fetch, and the statement above it is a
-        # `fetch=set()` read, no network, but not no WRITE. It reaches
-        # `usage_store.clear_dead_token`, which nulls `claimId`, the field
-        # `record()` fences on, so a stopped predecessor discards a
-        # successor's in-flight fetch.
-        if self._stop.is_set():
-            raise _EngineStopped()
-
         # One resolution per tick, threaded down as a parameter from here on.
         # Every gate below reads `thresholds[...]`; the map is total, so an
         # account absent from it (never sequenced, just removed) reads the
@@ -1641,14 +1377,9 @@ class AutoSwitchEngine:
         if not self._model_check_done:
             self._check_model_names(quarantined, usage)
 
-        # `include_api_key_accounts` decides whether an API-key account may be a
-        # switch TARGET. It must not decide whether the engine may LEAVE one:
-        # this gate returns before the disabled branch below, and `cswap disable`
-        # tells the user that a running auto-switch leaves a disabled account.
         if (
             self.switcher.account_kind_for(current) == "api_key"
             and not settings.include_api_key_accounts
-            and not self.switcher.is_account_disabled(current)
         ):
             self._emit(
                 NoSwitchEvent(
@@ -1674,28 +1405,7 @@ class AutoSwitchEngine:
                 else (100.0 - active_headroom) < thresholds[current]
             )
         active_entry = entries.get(current)
-        # A DISABLED ACTIVE IS NOT A LANDING SPOT. `disable` withdraws a slot
-        # from automatic selection; `switchable_account_numbers()` honours that
-        # for CANDIDATES, and this does for the slot the engine is sitting ON,
-        # which may be a metered account the user asked it to leave alone.
-        #
-        # Decided BEFORE headroom, because neither branch below can reach it: a
-        # readable low row parks on `below-threshold`, and an unreadable one
-        # spends `unhealthy_ticks`, which is a gate for TRANSIENT failure.
-        # `disabled` is read from our own sequence.json, so no retry can change
-        # it.
-        #
-        # Its own trigger name rather than "at-limit", which would also lie in
-        # `state["leftTrigger"]`. It is an escape: no cooldown, no no-return bar
-        # and no landing gate, and `_rank_candidates` ranks it as it ranks
-        # "at-limit" and "failover".
-        if self.switcher.is_account_disabled(current):
-            self._unhealthy_ticks = 0
-            self._idle_hold_since = None
-            if active_headroom is not None:
-                self._network_outage_logged = False
-            trigger = "disabled-active"
-        elif (active_headroom is None or below) and _active_reading_blind(
+        if (active_headroom is None or below) and _active_reading_blind(
             active_entry, self.clock()
         ):
             # A reading at or over its line never comes here: a crossing the
@@ -1990,8 +1700,6 @@ class AutoSwitchEngine:
             # once the count and the cooldown allow a move, so the ticks
             # spent waiting keep every peer on its own poll plan. The active
             # row is left to its own backoff.
-            if self._stop.is_set():
-                raise _EngineStopped()
             entries = self.switcher.usage_entries_by_account(
                 fetch=set(oauth_candidates)
             )
@@ -2044,8 +1752,6 @@ class AutoSwitchEngine:
             # deliberately NOT re-classified if the fresh active crossed the
             # threshold: a still-qualifying sooner target switches anyway,
             # and otherwise the next tick escalates normally and escapes.
-            if self._stop.is_set():
-                raise _EngineStopped()
             entries = self.switcher.usage_entries_by_account(
                 fetch={current, *candidates}
             )
@@ -2187,12 +1893,6 @@ class AutoSwitchEngine:
         transient_failure = False
         systemic = ""
         for num in ordered:
-            if self._stop.is_set():
-                # BETWEEN CANDIDATES, so `stop()`'s wait is bounded by the
-                # work: `_STOP_SWITCH_WAIT_S` sits below one candidate's worst
-                # case (consume lock + slot FileLock + refresh POST), and the
-                # loop runs over every candidate.
-                raise _EngineStopped()
             email = self.switcher.account_email(num)
             if trigger == "consume-first" or (priority_mode and num in oauth_candidates):
                 # The phase-2 refetch is best-effort: the collector refuses
@@ -2223,15 +1923,6 @@ class AutoSwitchEngine:
                 # quarantine writes — freshening is a mutation.
                 return self._perform(num, email, trigger, left_snapshot)
             status = self._freshen_target(num, email)
-            if self._stop.is_set():
-                # `_freshen_target` POSTs the consume-gate refresh, the one
-                # mutation here that can outlast a stop landing INSIDE it. The
-                # gate above re-fires only on the NEXT iteration, which the
-                # last candidate does not have, so it would fall through to the
-                # diagnosis block (reporting ERROR "(network?)" for a plain
-                # stop) and to `_quarantine`. Both are reached only past this
-                # point, so one check before any status branch closes them.
-                raise _EngineStopped()
             if status == "identity-conflict":
                 # The slot's credential is alive but belongs to a different
                 # account — switching onto it would silently run the wrong
@@ -2531,14 +2222,6 @@ class AutoSwitchEngine:
         barred = str(came_from)
         if "leftHeadroom" not in state:
             return True          # pre-upgrade record: genuinely no evidence
-        if state.get("leftTrigger") == "disabled-active":
-            # Re-enabling the slot is what makes it a candidate again, so the
-            # departure reason is already gone and the bar has nothing to
-            # protect against. It also cannot answer honestly below: such a
-            # departure off an unreadable active writes (None, None), and
-            # `is_failover_snapshot` keys on "failover", so the record would
-            # run the ordinary legs against a baseline that does not exist.
-            return True
         h = headroom.get(barred)
         left_headroom = state.get("leftHeadroom")
         left_recovery = state.get("leftRecoveryAt")
@@ -2911,7 +2594,7 @@ class AutoSwitchEngine:
         over_by_account = {
             num: (b.over if b is not None else None) for num, b in bindings.items()
         }
-        if trigger in ("at-limit", "failover", "disabled-active"):
+        if trigger in ("at-limit", "failover"):
             all_above = _every_candidate_above_threshold(
                 oauth_candidates, over_by_account
             )
@@ -3030,7 +2713,7 @@ class AutoSwitchEngine:
                 key = (tight, reset_ts if reset_ts is not None else float("inf"), -lh)
             else:
                 key = (-lh,)
-            if trigger in ("at-limit", "failover", "disabled-active") and not all_above:
+            if trigger in ("at-limit", "failover") and not all_above:
                 # Escapes skip the landing gate on purpose (any account with
                 # real headroom beats a dead one) but must still prefer a target
                 # that can keep working, and one below its lines first: ranking
@@ -3158,14 +2841,6 @@ class AutoSwitchEngine:
                 pick = due_candidate(disabled, pre, now)
             if pick is not None:
                 plan.add(pick)
-        # A STOPPED ENGINE ISSUES NO FETCHES, and an entry gate is not enough:
-        # `stop()` returns while a worker is parked in an emit (the exemption
-        # that keeps the TUI from deadlocking), and that worker then wakes and
-        # runs on, including the path that POSTs one-time refresh grants,
-        # spent for a successor that already owns the lock. Both network fetches
-        # in this method are gated; the `fetch=set()` read touches no network.
-        if self._stop.is_set():
-            raise _EngineStopped()
         entries = self.switcher.usage_entries_by_account(
             fetch=plan,
             # A candidate-style plan on the active slot is deliberately
@@ -3207,19 +2882,9 @@ class AutoSwitchEngine:
             pct >= window_line(label, threshold, weekly_threshold)
             for label, pct, _ in active_windows
         )
-        escalate = bool(candidates) and (
-            # A disabled active switches on ANY headroom, including one well
-            # below the band, which satisfies neither leg below: without this
-            # the choice runs on candidate rows up to CANDIDATE_MAX_INTERVAL_S
-            # old, i.e. onto an account it never fetched that tick.
-            self.switcher.is_account_disabled(current)
-            or (
-                not waiting_blind
-                and (
-                    (active_headroom is None and active_value != USAGE_TOKEN_EXPIRED)
-                    or (active_headroom is not None and near_a_line)
-                )
-            )
+        escalate = bool(candidates) and not waiting_blind and (
+            (active_headroom is None and active_value != USAGE_TOKEN_EXPIRED)
+            or (active_headroom is not None and near_a_line)
         )
         if escalate:
             escalation_fetch = {current, *candidates}
@@ -3243,8 +2908,6 @@ class AutoSwitchEngine:
                     and planned_headroom <= 0
                 ):
                     escalation_fetch.remove(num)
-            if self._stop.is_set():
-                raise _EngineStopped()   # see the note above the plan fetch
             entries = self.switcher.usage_entries_by_account(
                 fetch=escalation_fetch
             )
@@ -3260,13 +2923,8 @@ class AutoSwitchEngine:
         trigger: str,
         left: tuple[float | None, float],
     ) -> TickOutcome:
-        # ASK `_stop`, NOT `dry_run`. `stop()` sets `dry_run = True` so the
-        # badge cannot read " LIVE " for a dead engine; that is a DISPLAY
-        # fact, and reading it here as "the user asked for dry-run" makes a
-        # stopped engine take the dry-run branch and return SWITCHED, exit 0
-        # to a cron wrapper for a switch that never happened. At the top of
-        # `_perform`, not at its two call sites, because guarding call sites
-        # is how the next one gets missed.
+        # `_stop`, not `dry_run`: `stop()` sets `dry_run`, and the branch
+        # below would report SWITCHED for a switch that never happened.
         if self._stop.is_set():
             raise _EngineStopped()
         if self.dry_run:
@@ -3280,11 +2938,8 @@ class AutoSwitchEngine:
                     dry_run=True,
                 )
             )
-            # DEMOTED IS NOT DRY-RUN. `__init__` sets `dry_run` when another
-            # engine holds the LIVE lock, collapsing "show me what would
-            # happen" onto "this process is not the one that acts". A demoted
-            # `--once` returning 0 tells a cron wrapper it switched accounts
-            # while the active one is untouched. It took no action; say so.
+            # A demoted engine changed nothing, so `--once` must not exit 0;
+            # `--dry-run` asked what would happen.
             return (
                 TickOutcome.NO_ACTION
                 if self.demoted_from_live
@@ -3318,27 +2973,19 @@ class AutoSwitchEngine:
                 )
                 return TickOutcome.NO_ACTION
 
-            # A stopped engine must not act: `stop()` only asks the loop to
-            # exit, a tick in flight runs on, and every caller builds the
-            # successor right after. Tested under the state lock, so the
-            # successor cannot switch between this test and ours.
-            # ARMED BEFORE THE `_stop` TEST. A signal handler runs inside the
-            # frame it interrupts, so a SIGTERM between the two statements
-            # would see `own_tick=True, _switch_in_flight=False` and take
-            # `stop()`'s immediate-release path, freeing LIVE mid-rewrite.
-            # Arming first leaves only a "flagged but not yet switching"
-            # window, where deferring is harmless, the `finally` runs anyway.
+            # Armed before the `_stop` test: a signal between the two would
+            # otherwise free the LIVE lock mid-switch.
             self._switch_in_flight = True
             try:
+                # A stopped engine must not switch. Tested under the state
+                # lock, so a successor cannot switch between this and ours.
                 if self._stop.is_set():
                     raise _EngineStopped()
-
                 result = self.switcher.switch_to(number, json_output=True)
             finally:
                 self._switch_in_flight = False
                 if self._release_pending:
-                    # A `stop()` arrived on this thread mid-switch and deferred
-                    # its release to here. Same thread, so no lock needed.
+                    # A `stop()` on this thread mid-switch deferred to here.
                     self._release_pending = False
                     self._release_live()
             if not result or not result.get("switched"):
@@ -3373,35 +3020,12 @@ class AutoSwitchEngine:
             state["leftTrigger"] = trigger
             atomic_write_json(self.state_path, state)
 
-        warnings = list(result.get("warnings", []))
-        # A SWITCH CHANGES THE DEFAULT LOGIN AND NOTHING ELSE. A session-mode
-        # instance runs with CLAUDE_CONFIG_DIR on its own profile, so the
-        # account it authenticates as cannot be moved from out here: escaping
-        # a limit helps the NEXT session and leaves that one as blocked as it
-        # was. `_freshen_target` asks about live sessions on the slot being
-        # switched TO; this asks about the one being LEFT, which is the
-        # session that is actually stuck. The switch is still right, and
-        # the warning names what it cannot reach.
-        departing = result.get("from") or {}
-        dep_num, dep_email = departing.get("number"), departing.get("email")
-        if dep_num and dep_email:
-            try:
-                pids = self.switcher.live_session_pids_for(str(dep_num), dep_email)
-            except Exception:  # noqa: BLE001 (a warning must never fail a switch)
-                pids = []
-            if pids:
-                warnings.append(
-                    f"session-mode instance(s) still running on account "
-                    f"{dep_num}: {', '.join(str(p) for p in pids)}; a switch "
-                    f"moves the default login only, so those keep using "
-                    f"account {dep_num} until they exit and re-run `cswap run`"
-                )
         self._emit(
             SwitchEvent(
                 trigger=trigger,
                 from_ref=result.get("from"),
                 to_ref=result.get("to"),
-                warnings=warnings,
+                warnings=result.get("warnings", []),
             )
         )
         return TickOutcome.SWITCHED
@@ -3527,83 +3151,24 @@ class AutoSwitchEngine:
         return datetime.fromtimestamp(earliest, tz=timezone.utc)
 
     def _emit(self, event: AutoSwitchEvent) -> None:
-        # `human()` is what the TUI panel renders, so log and screen cannot
-        # drift. Gated live, not on a snapshot: `stop()` sets `dry_run`, and an
-        # engine demoted at start-up can take the lock on any later tick. One
-        # writer per machine -- `RotatingFileHandler` has no cross-process
-        # interlock, and a TUI demoted to dry-run still emits every tick.
-        if self.settings.decision_log and not self.dry_run:
-            if self._decisions is None:
-                self._decisions = decision_logger(self.switcher.backup_dir)
-            self._decisions.info("%s %s", event.ts, event.human())
-
-        # `_emit_in_flight` marks the one state `stop()` must not wait on: in
-        # the TUI `on_event` is `call_from_thread`, which parks the worker
-        # until the UI thread runs it, and `stop()` is called ON that thread.
-        # Worker waits for UI, UI waits for worker.
-        #
-        # FLAG FIRST, then call. Setting it afterwards leaves bytecodes in
-        # which a worker about to enter the callback looks idle to `stop()`;
-        # setting it first can only make `stop()` skip a wait it did not need,
-        # and the `finally` clears it either way.
+        # Flag first, then call, so `stop()` never reads a worker that is
+        # entering the callback as idle.
         self._emit_in_flight.set()
         try:
-            # NO STOP GATE HERE. A gate keyed on `.reason` would drop every
-            # event class that has none, including ones emitted after `_stop`
-            # is set. A stopped engine is stopped by the `_stop` checkpoints in
-            # the tick; suppressing events never makes one act, it only removes
-            # the evidence.
             self.on_event(event)
-        except Exception as exc:  # noqa: BLE001 (see below)
-            # A BROKEN PIPE IS THE CONSUMER BEING GONE, and it is RECORDED
-            # rather than raised: `--once` must keep its 0/1/2/3 exit contract
-            # through a closed pipe, and this method cannot tell that mode from
-            # the loop. `run_loop` reads the flag and stops; nothing reads it on
-            # the `--once` path, so that contract is untouched.
-            if isinstance(exc, BrokenPipeError):
-                self._consumer_gone = True
-                # AND WAKE THE SLEEP THIS WAS SET IN. `run_loop` reads the
-                # flag at the TOP, so without this the inter-tick sleep the
-                # emit happened inside runs to completion first, up to
-                # MAX_SLEEP_S holding `.auto-live.lock`, which demotes every
-                # engine started in that window. `set()` on an Event is safe
-                # from any thread and `--once` never waits on it, so the exit
-                # contract is untouched.
-                self._wake.set()
-            # A CONSUMER EXCEPTION IS NOT THE ENGINE'S FAILURE. `tick()`
-            # documents "Never raises" but its `try` covers only
-            # `_tick_inner`, so an emit from `_announce_demotion` /
-            # `_retry_live_promotion` or from the except handlers would
-            # escape it and turn `cswap auto --once --json | head -1`'s
-            # 0/1/2/3 exit into a traceback. BaseException is deliberately
-            # NOT caught: a KeyboardInterrupt inside a callback is the user
-            # asking to stop.
-            _logger.warning(f"auto-switch event consumer raised: {exc}")
         finally:
             self._emit_in_flight.clear()
 
     # -- loop -------------------------------------------------------------------
 
-    def stop(self, reason: str = "stopped") -> None:
+    def stop(self) -> None:
         """Ask ``run_loop`` to exit; wakes it from any sleep. Safe to call
         before the loop starts — the stop is never cleared, so the loop
         exits immediately (engines are single-use).
 
-        A LIVE engine's stop writes one ``<ts> auto off: <reason>`` decision-log
-        line; ``reason`` is a short caller label, never account text.
-
-        Releases the LIVE lock here, not in ``run_loop``: the TUI's dry-run /
-        LIVE toggle stops one engine and constructs the next in the same call,
-        and a lock freed only by the exiting worker thread would still be held
-        when the successor claims it, so this instance would demote itself.
-
-        But not while a switch is in flight. ``_perform`` tests ``_stop``
-        under the STATE lock and calls ``switch_to`` still holding it, which
-        is correct against a successor that respects that lock, and a
-        successor already owning LIVE reaches ``_perform`` on its own
-        schedule. ``_switch_in_flight`` closes that: the release waits on the
-        switch rather than on the state lock, which ``_perform`` already holds
-        and which callers reach through this method.
+        Frees the LIVE lock here, not in ``run_loop``, so a successor built in
+        the same call (the TUI's mode toggle) can take it. Waits up to
+        ``_STOP_SWITCH_WAIT_S`` for a tick running on another thread first.
         """
         self._stop.set()
         self._wake.set()
@@ -3611,76 +3176,39 @@ class AutoSwitchEngine:
             if self._live_lock is None:
                 return          # already released; idempotent and reentrant
             lock, self._live_lock = self._live_lock, None
-            # Once: `dry_run` is the gate and flips just below, so a deferred
-            # release re-enters with it True. Not via `_emit`/`on_event` (see
-            # the stuck-tick warning below); a failed write never strands the lock.
-            if self.settings.decision_log and not self.dry_run:
-                try:
-                    if self._decisions is None:
-                        self._decisions = decision_logger(self.switcher.backup_dir)
-                    self._decisions.info("%s auto off: %s", _now_iso(), reason)
-                except Exception as exc:  # noqa: BLE001 (the lock comes first)
-                    _logger.warning(f"auto-off decision line not written: {exc}")
-            # A STOPPED ENGINE IS NOT LIVE. `autoview` renders the badge from
-            # `not engine.dry_run`, so leaving it False makes a dead engine
-            # read " LIVE ", normally masked by `_restart_engine` replacing
-            # `_engine` at once, except when `_start_engine` raises and the
-            # screen still points at the stopped one.
+            # A stopped engine is not LIVE: the TUI badge reads `dry_run`.
             self.dry_run = True
-            # Waiting on the tick's OWN thread can never be satisfied: the
-            # flag is set by the frame this call is standing on.
+            # Waiting on the tick's own thread would never be satisfied.
             own_tick = self._tick_thread_id == threading.get_ident()
-            # `own_tick` says the wait would deadlock. It does NOT say the
-            # release is safe: a SIGTERM handler runs inside the frame it
-            # interrupts, so `own_tick` is True mid-`switch_to` too, and
-            # freeing LIVE there lets a successor claim it and switch again
-            # inside one window. Deferred rather than waited: the tick's exit
-            # path is on this same thread, a few statements later.
+            # That does not make the release safe: a SIGTERM handler interrupts
+            # `switch_to` on this very thread, so `_perform` releases it.
             if own_tick and self._switch_in_flight:
                 self._live_lock = lock
                 self._release_pending = True
                 return
-            # A tick parked in `on_event` is not doing work, and in the TUI it
-            # is parked on THIS thread, the same circular wait `own_tick`
-            # closes for SIGTERM, one thread over. SLICED because the emit gate
-            # must be re-read: a worker entering `on_event` AFTER a one-shot
-            # check parks on this very thread, and the wait can never be
-            # satisfied from then on.
+            # A tick parked in `on_event` may be waiting for this thread (the
+            # TUI). Sliced, as the worker can enter it after the first check.
             finished = own_tick or self._tick_in_flight.is_set()
             deadline = time.monotonic() + _STOP_SWITCH_WAIT_S
             while not finished and not self._emit_in_flight.is_set():
                 if time.monotonic() >= deadline:
                     break
                 finished = self._tick_in_flight.wait(_STOP_WAIT_SLICE_S)
-            if (
-                not own_tick
-                and not self._emit_in_flight.is_set()
-                and not finished
-            ):
-                # The ceiling is a deliberate trade (blocking a TUI toggle or
-                # a SIGTERM forever is worse than the race), but a silent one
-                # leaves an operator with two engines and no explanation.
-                # THE LOG as well as `_emit`: the one surface where this fires
-                # is the TUI, where `on_event` is `call_from_thread`, which
-                # Textual refuses from the app's own thread, so a message
-                # about a stuck UI thread would be delivered through it.
+            if not finished and not self._emit_in_flight.is_set():
+                # Releasing beats hanging a toggle or a SIGTERM, but say so,
+                # in the log too: the TUI refuses `on_event` from its own
+                # thread.
                 message = (
                     f"a tick did not finish within "
                     f"{_STOP_SWITCH_WAIT_S:.0f}s of stop(); releasing the LIVE "
                     "lock anyway, so two engines may act once"
                 )
                 _logger.warning(message)
-                # NOT through `_emit`: it brackets the call with
-                # `_emit_in_flight`, which is the WORKER's flag and has no
-                # refcount, so this thread's `finally` would clear it under a
-                # worker parked in `on_event`, and the next `stop()` then
-                # waits the full ceiling instead of taking the exemption.
+                # Not `_emit`: `_emit_in_flight` is the worker's flag.
                 try:
                     self.on_event(ErrorEvent(message=message, transient=True))
-                except Exception as exc:  # noqa: BLE001 (see `_emit`)
-                    _logger.warning(
-                        f"auto-switch event consumer raised: {exc}"
-                    )
+                except Exception as exc:  # noqa: BLE001 (the lock comes first)
+                    _logger.warning(f"auto-switch event consumer raised: {exc}")
             lock.release()
 
     def wake(self) -> None:
@@ -3733,8 +3261,6 @@ class AutoSwitchEngine:
         lives in the plan, and this makes the loop obey it rather than
         override it. Best-effort — the unshortened delay is always safe.
         """
-        if self._stop.is_set():
-            return delay
         try:
             current = self.switcher.current_account_number()
             if current is None:
@@ -3757,11 +3283,7 @@ class AutoSwitchEngine:
     def run_loop(self) -> int:
         """Tick forever (until :meth:`stop`); a failing tick never kills it.
 
-        `finally` marks the engine off (`dry_run = True`), drops the LIVE lock
-        and announces the exit for every path but `stop()`'s own, that one
-        already released it under `_stop_lock` and decided `dry_run`;
-        releasing here too would race it for `_live_lock` and can make it skip
-        that flip.
+        Any other way out marks the engine off and drops the LIVE lock.
         """
         try:
             # Once per loop, not per tick: a settings key nothing reads would
@@ -3769,53 +3291,40 @@ class AutoSwitchEngine:
             log_unrecognized_keys(self.switcher.backup_dir)
             while True:
                 # Clear at the top, not after the wait: a wake() racing a wait
-                # timeout is then never lost — the tick right after this
-                # clear already sees whatever settings that wake announced.
+                # timeout is then never lost: the tick right after this clear
+                # already sees whatever settings that wake announced.
                 self._wake.clear()
                 if self._stop.is_set():
                     return 0
-                if self._consumer_gone:
-                    return 0
                 try:
                     outcome = self.tick()
-                    delay = self._next_delay(outcome)
-                    if delay > self.settings.interval_seconds * 1.5:
-                        until = datetime.now(timezone.utc) + timedelta(seconds=delay)
-                        self._emit(
-                            SleepEvent(
-                                seconds=delay,
-                                until=until.isoformat(timespec="seconds").replace(
-                                    "+00:00", "Z"
-                                ),
-                            )
-                        )
                 except Exception as e:  # pragma: no cover - tick() already guards
                     self._emit(
                         ErrorEvent(message=f"{type(e).__name__}: {e}", transient=True)
                     )
-                    # Not `_next_delay(ERROR)`: that is the function that may
-                    # itself have just raised. Same +-10% jitter by hand so a
-                    # fleet-wide fault doesn't poll it in lockstep.
-                    delay = self.settings.interval_seconds * (0.9 + 0.2 * random.random())
+                    outcome = TickOutcome.ERROR
+                delay = self._next_delay(outcome)
+                if delay > self.settings.interval_seconds * 1.5:
+                    until = datetime.now(timezone.utc) + timedelta(seconds=delay)
+                    self._emit(
+                        SleepEvent(
+                            seconds=delay,
+                            until=until.isoformat(timespec="seconds").replace(
+                                "+00:00", "Z"
+                            ),
+                        )
+                    )
                 self._wake.wait(delay)
-        finally:
-            if not self._stop.is_set():
-                reason = "consumer gone" if self._consumer_gone else "unhandled error"
-                event = ErrorEvent(message=f"engine stopped: {reason}", transient=False)
-                # THE LINE FIRST, THEN THE FLIP: `_emit` logs only while
-                # `dry_run` is False, and the badge (`not engine.dry_run`)
-                # redraws on this very event. So write the line here, flip,
-                # and `_emit` writes nothing. `auto off:` stays `stop()`'s, so a
-                # crash and a requested stop read apart. A failed write never
-                # strands the lock.
-                try:
-                    if self.settings.decision_log and not self.dry_run:
-                        if self._decisions is None:
-                            self._decisions = decision_logger(self.switcher.backup_dir)
-                        self._decisions.info("%s %s", event.ts, event.human())
-                except Exception as exc:  # noqa: BLE001 (the lock comes first)
-                    _logger.warning(f"engine-stopped decision line not written: {exc}")
-                finally:
-                    self.dry_run = True
-                    self._release_live()
-                self._emit(event)
+        except BaseException as exc:
+            if not self._stop.is_set():  # `stop()` has done both itself
+                # Flipped first: the TUI redraws its badge on this very event.
+                self.dry_run = True
+                self._release_live()
+                if isinstance(exc, Exception):  # not the user's Ctrl-C
+                    self._emit(
+                        ErrorEvent(
+                            message="engine stopped: unhandled error",
+                            transient=False,
+                        )
+                    )
+            raise

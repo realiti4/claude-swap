@@ -1863,6 +1863,21 @@ class TestAutoCommand:
         assert self._run([], temp_home) == 0
         assert self.FakeEngine.instances  # loop path constructed the engine
 
+    def test_the_banner_says_dry_run_for_a_demoted_engine(
+        self, temp_home, capsys, monkeypatch
+    ):
+        # A second `cswap auto` demotes itself: the engine is dry-run while
+        # the request was not.
+        init = self.FakeEngine.__init__
+
+        def demoted(engine, *args, **kwargs):
+            init(engine, *args, **kwargs)
+            engine.dry_run = True
+
+        monkeypatch.setattr(self.FakeEngine, "__init__", demoted)
+        assert self._run([], temp_home) == 0
+        assert "(dry-run)" in capsys.readouterr().out
+
     DIALOG_VAR = "CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG"
 
     def test_loop_mode_mentions_the_account_dialog_setting(
@@ -2024,243 +2039,6 @@ class TestAutoCommand:
                 cli.main()
         assert excinfo.value.code == 1
         assert "nope" in capsys.readouterr().err  # printer.error -> stderr
-
-    def test_ctrl_c_stops_the_engine_the_way_the_banner_promises(
-        self, temp_home
-    ):
-        """The banner says "Ctrl-C to stop", so SIGINT must be handled.
-
-        `KeyboardInterrupt` is a `BaseException`, so neither `except
-        ClaudeSwitchError` nor `except Exception` in `tick()` catches it. Unhandled
-        it propagates out of `_perform` between `switch_to` and the state write:
-        the account IS switched, `lastSwitchAt` is not recorded, the LIVE lock
-        is still held, and the next engine sees no cooldown.
-
-        Asserts the HANDLER is installed rather than simulating delivery;
-        `stop()`'s own behaviour under a signal is covered on the engine side.
-        """
-        import signal as signal_mod
-
-        installed = {}
-
-        def record(sig, handler):
-            installed[sig] = handler
-
-        stopped = []
-
-        class _Engine:
-            dry_run = False
-
-            def stop(self, reason="stopped"):
-                stopped.append(reason)
-
-            def run_loop(self):
-                return 0
-
-        with patch.object(signal_mod, "signal", record), \
-                patch("claude_swap.autoswitch.AutoSwitchEngine",
-                      return_value=_Engine()), \
-                patch.object(sys, "argv", ["claude-swap", "auto"]):
-            with pytest.raises(SystemExit):
-                cli.main()
-
-        assert signal_mod.SIGINT in installed, (
-            f"handlers installed for {sorted(s.name for s in installed)}, the "
-            "banner tells the user Ctrl-C stops it and nothing handles SIGINT"
-        )
-        installed[signal_mod.SIGINT]()
-        installed[signal_mod.SIGTERM]()
-        assert stopped == ["SIGINT", "SIGTERM"], "a handler does not stop the engine"
-
-    def test_a_second_ctrl_c_aborts_rather_than_doing_nothing(
-        self, temp_home
-    ):
-        """One Ctrl-C asks; a second must be able to insist.
-
-        `stop()` is idempotent, so a second call does nothing. The handler
-        restores the default, which is the standard escalation: with a tick
-        wedged in a network call, the second signal raises KeyboardInterrupt.
-        """
-        import signal as signal_mod
-
-        installed = {}
-
-        def record(sig, handler):
-            installed[sig] = handler
-
-        class _Engine:
-            dry_run = False
-
-            def stop(self, reason="stopped"):
-                pass
-
-            def run_loop(self):
-                return 0
-
-        with patch.object(signal_mod, "signal", record), \
-                patch("claude_swap.autoswitch.AutoSwitchEngine",
-                      return_value=_Engine()), \
-                patch.object(sys, "argv", ["claude-swap", "auto"]):
-            with pytest.raises(SystemExit):
-                cli.main()
-            # Delivered INSIDE the patch, so the handler's own re-install is
-            # recorded here instead of touching the test process's signals.
-            installed[signal_mod.SIGINT]()
-
-        assert installed[signal_mod.SIGINT] is signal_mod.default_int_handler, (
-            "after the first Ctrl-C the handler is still the engine's stop(), "
-            "which is a no-op the second time, a wedged tick cannot be "
-            "interrupted at all"
-        )
-
-    def test_one_ctrl_c_says_the_loop_stopped(self, temp_home, capsys):
-        import signal as signal_mod
-
-        installed = {}
-
-        class _Engine:
-            dry_run = False
-
-            def stop(self, reason="stopped"):
-                pass
-
-            def run_loop(self):
-                installed[signal_mod.SIGINT]()
-                return 0
-
-        with patch.object(signal_mod, "signal", installed.__setitem__), \
-                patch("claude_swap.autoswitch.AutoSwitchEngine",
-                      return_value=_Engine()), \
-                patch.object(sys, "argv", ["claude-swap", "auto"]):
-            with pytest.raises(SystemExit) as excinfo:
-                cli.main()
-
-        assert excinfo.value.code == 0
-        assert "Auto-switch stopped" in capsys.readouterr().out
-
-    def test_one_ctrl_c_under_json_keeps_stdout_json_lines(
-        self, temp_home, capsys
-    ):
-        import signal as signal_mod
-
-        from claude_swap.autoswitch import ConfigWarningEvent
-
-        installed = {}
-
-        class _Engine:
-            dry_run = False
-
-            def __init__(self, switcher, settings, on_event, **kwargs):
-                self.on_event = on_event
-
-            def stop(self, reason="stopped"):
-                pass
-
-            def run_loop(self):
-                self.on_event(ConfigWarningEvent(message="x"))
-                installed[signal_mod.SIGINT]()
-                return 0
-
-        with patch.object(signal_mod, "signal", installed.__setitem__), \
-                patch("claude_swap.autoswitch.AutoSwitchEngine", _Engine), \
-                patch.object(sys, "argv", ["claude-swap", "auto", "--json"]):
-            with pytest.raises(SystemExit) as excinfo:
-                cli.main()
-
-        assert excinfo.value.code == 0
-        out, err = capsys.readouterr()
-        kinds = [json.loads(line)["event"] for line in out.splitlines()]
-        assert kinds == ["config-warning"]
-        assert "Auto-switch stopped" in err
-
-    def test_the_banner_says_dry_run_for_a_demoted_engine(
-        self, temp_home, capsys
-    ):
-        """THE ENGINE, NOT THE REQUEST.
-
-        A second `cswap auto` loses the LIVE lock and demotes itself in
-        `__init__`, so `engine.dry_run` is True while `args.dry_run` is False.
-        A stub whose `dry_run` agrees with the flag cannot tell the two
-        readings apart.
-        """
-        class _Engine:
-            dry_run = True          # demoted; no --dry-run was asked for
-
-            def stop(self, reason="stopped"):
-                pass
-
-            def run_loop(self):
-                return 0
-
-        with patch("claude_swap.autoswitch.AutoSwitchEngine",
-                   return_value=_Engine()), \
-                patch.object(sys, "argv", ["claude-swap", "auto"]):
-            with pytest.raises(SystemExit):
-                cli.main()
-
-        out = capsys.readouterr().out
-        assert "Auto-switch running" in out, "premise: the banner never printed"
-        assert "(dry-run)" in out, (
-            "the banner read the REQUEST, so a demoted engine announces "
-            f"switching over a process that will switch nothing: {out!r}"
-        )
-
-    def test_once_is_interruptible_too(self, temp_home):
-        """The handlers are installed before `--once` ticks.
-
-        `--once` takes the same `_perform` path and holds the same LIVE lock, so
-        a Ctrl-C between `switch_to` and the state write would leave the account
-        switched with no `lastSwitchAt`. Cron runs it, and a cron wrapper's
-        timeout kills with SIGTERM.
-
-        Asserts the handlers are in place WHEN THE TICK RUNS: installing them
-        after the tick would satisfy a weaker assert and close nothing.
-        """
-        import signal as signal_mod
-
-        installed = {}
-        at_tick = {}
-
-        def record(sig, handler):
-            installed[sig] = handler
-
-        class _Engine:
-            dry_run = False
-
-            def stop(self, reason="stopped"):
-                pass
-
-            def tick(self):
-                at_tick.update(installed)
-                from claude_swap.autoswitch import TickOutcome
-
-                return TickOutcome.NO_ACTION
-
-        with patch.object(signal_mod, "signal", record), \
-                patch("claude_swap.autoswitch.AutoSwitchEngine",
-                      return_value=_Engine()), \
-                patch.object(sys, "argv", ["claude-swap", "auto", "--once"]):
-            with pytest.raises(SystemExit):
-                cli.main()
-
-        missing = {signal_mod.SIGINT, signal_mod.SIGTERM} - set(at_tick)
-        assert not missing, (
-            f"`--once` ran its tick with {sorted(s.name for s in missing)} "
-            "unhandled, a signal there leaves the account switched and "
-            "lastSwitchAt unwritten"
-        )
-
-    def test_auto_flag_is_refused_where_it_does_nothing(self, capsys):
-        """`--auto` is read only by the tui branch.
-
-        Dropped in silence anywhere else, a flag that means "start switching
-        accounts" would let `cswap watch --auto` look like it worked.
-        """
-        with patch.object(sys, "argv", ["claude-swap", "watch", "--auto"]):
-            with pytest.raises(SystemExit) as excinfo:
-                cli.main()
-        assert excinfo.value.code == 2
-        assert "--auto can only be used with 'tui'" in capsys.readouterr().err
 
 
 class TestUnclaimedCommand:
@@ -3606,26 +3384,3 @@ class TestPersonAtTerminal:
         args = cli.argparse.Namespace(json=False, menubar=False)
         with patch.object(sys.stdin, "isatty", side_effect=ValueError("closed")):
             assert cli._person_at_terminal(args) is False
-
-
-class TestTuiAutoFlag:
-    """`cswap tui --auto` opens the TUI on the auto view with the engine
-    LIVE, the flag itself is the go-live consent."""
-
-    @pytest.mark.parametrize(
-        ("flags", "mouse"), [((), True), (("--no-mouse",), False)]
-    )
-    def test_tui_auto_passes_start_auto(self, monkeypatch, flags, mouse):
-        import claude_swap.cli as cli
-        called = {}
-
-        def fake_run(switcher, start="dashboard", mouse=True):
-            called.update(start=start, mouse=mouse)
-            return 0
-
-        import claude_swap.tui as tui_pkg
-        monkeypatch.setattr(tui_pkg, "run", fake_run)
-        monkeypatch.setattr("sys.argv", ["cswap", "tui", "--auto", *flags])
-        with pytest.raises(SystemExit):
-            cli.main()
-        assert called == {"start": "auto", "mouse": mouse}

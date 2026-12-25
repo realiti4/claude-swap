@@ -56,8 +56,6 @@ GLOBAL = AutoSwitchSettings().threshold  # 90.0
 
 def _fleet(temp_home, **settings_kwargs) -> EngineHarness:
     """Three seeded OAuth accounts, account 1 live and active."""
-    # The default strategy is consume-first; these tests pin the `best` ranking.
-    settings_kwargs.setdefault("strategy", "best")
     h = EngineHarness(temp_home, **settings_kwargs)
     h.seed(1, "a@example.com")
     h.seed(2, "b@example.com")
@@ -1298,7 +1296,9 @@ class TestADepartureOnTheAccountsOwnLineKeepsTheTargetLoopExits:
         # crossed here at 60%.
         live.switcher.set_account_threshold("1", 50.0)
         live.engine = live._make_engine()
-        with patch("claude_swap.session.scan_live_sessions", return_value=([4242], 0)):
+        with patch.object(
+            live.switcher, "live_session_pids_for", return_value=[4242]
+        ):
             outcome, _ = _tick(live, [self._snapshot(active=60.0)])
         assert outcome is TickOutcome.BLOCKED
         assert "no-viable-target" in _reasons(live)

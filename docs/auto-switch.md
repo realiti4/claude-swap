@@ -6,9 +6,9 @@ Reference for `cswap auto`, and for the menu bar's auto-switch, which runs the s
 
 Set with `--strategy`, or `cswap config set autoswitch.strategy`.
 
-- `best` stays put until the active account nears its limit, then moves to the account with the most quota left.
+- `best` (default) stays put until the active account nears its limit, then moves to the account with the most quota left.
 - `weekly-first` switches at the same lines as `best`, with the same landing rules and hysteresis margin, but among the accounts that qualify it lands on the one whose **weekly window resets soonest** (most quota left breaks ties), so weekly quota that would otherwise expire unused gets spent first. Its at-limit and failover escapes, and the all-over-the-lines case, rank by quota left exactly as `best` does.
-- `consume-first` (default) proactively keeps you on the account whose **weekly window resets soonest** — use-it-or-lose-it — switching to a sooner-resetting account (with room to spare) even below the threshold, so perishable weekly quota isn't wasted.
+- `consume-first` proactively keeps you on the account whose **weekly window resets soonest** — use-it-or-lose-it — switching to a sooner-resetting account (with room to spare) even below the threshold, so perishable weekly quota isn't wasted.
 - `priority-consume-first` follows your own ranking first (see *Account priority tiers* below), then the soonest weekly reset within a tier.
 
 ## Cooldown and hysteresis
@@ -33,7 +33,7 @@ One threshold compared against the busiest window forces the same number on wind
 
 ## Holding an account out of rotation
 
-To hold an account out of rotation yourself — a work account you don't want touched, one you're resting — run `cswap disable <num|email>`; `cswap enable <num|email>` puts it back. Disabled accounts are skipped by auto-switch, bare `cswap switch`, and the `best` / `next-available` strategies, but stay fully managed and remain a valid explicit `cswap switch <num|email>` target, with the caveat that a RUNNING auto-switch leaves a disabled account on its next tick, so an explicit switch onto one sticks only while auto is stopped. That move picks its target as an at-limit escape does. They show a `(disabled)` marker in `cswap list`, in the [TUI](../README.md#interactive-dashboard-tui), and in the [menu bar](../README.md#menu-bar-macos) — both of which also let you toggle the state in place (TUI: menu → *Disable / enable account…*; menu bar: *Disable / enable account*).
+To hold an account out of rotation yourself — a work account you don't want touched, one you're resting — run `cswap disable <num|email>`; `cswap enable <num|email>` puts it back. Disabled accounts are skipped by auto-switch, bare `cswap switch`, and the `best` / `next-available` strategies, but stay fully managed and remain a valid explicit `cswap switch <num|email>` target. They show a `(disabled)` marker in `cswap list`, in the [TUI](../README.md#interactive-dashboard-tui), and in the [menu bar](../README.md#menu-bar-macos) — both of which also let you toggle the state in place (TUI: menu → *Disable / enable account…*; menu bar: *Disable / enable account*).
 
 ## Per-model limits
 
@@ -82,10 +82,6 @@ For cron/systemd timers, `--once` reports the outcome in its exit code (`0` swit
 ## One live engine per machine
 
 Only one engine switches at a time, whether it is `cswap auto`, the TUI or the menu bar. A second one runs dry-run, says so, and takes over when the first exits. A `cswap auto --once` that would have switched while another engine is live changes nothing and exits `2`.
-
-## Decision log
-
-`cswap config set autoswitch.decisionLog true` writes each event of the live engine, with its reason, to `autoswitch-decisions.log` in the backup directory (rotated at 1 MB, two old files kept). It is off by default.
 
 ## Defaults
 

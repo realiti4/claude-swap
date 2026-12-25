@@ -20,8 +20,7 @@ def run(
     """Run the TUI over an existing switcher. Returns the process exit code.
 
     ``start="watch"`` (the ``cswap watch`` command) opens directly on the
-    live watch page, stacked over the dashboard. ``start="auto"``
-    (``cswap tui --auto``) opens the auto-switch view with the engine live.
+    live watch page, stacked over the dashboard.
 
     ``mouse=False`` (``--no-mouse``) never asks the terminal for mouse events,
     so clicks stay with whatever hosts the pane, such as a multiplexer's tabs.

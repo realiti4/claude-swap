@@ -19,7 +19,7 @@ from pathlib import Path
 
 import pytest
 
-from claude_swap.autoswitch import NoSwitchEvent, SwitchEvent, ConfigWarningEvent
+from claude_swap.autoswitch import ConfigWarningEvent, NoSwitchEvent, SwitchEvent
 from claude_swap.json_output import USAGE_API_KEY, USAGE_TOKEN_EXPIRED
 from claude_swap.models import AccountSnapshot, AccountsSnapshot
 from claude_swap.switcher import ClaudeAccountSwitcher
@@ -1554,8 +1554,8 @@ class _FakeEngine:
         self._stop.wait(30)
         return 0
 
-    def stop(self, reason: str = "stopped") -> None:
-        self.stopped = reason
+    def stop(self) -> None:
+        self.stopped = True
         self._stop.set()
 
     def apply_threshold(self, threshold: float) -> None:
@@ -1616,7 +1616,7 @@ class TestAutoScreen:
             await pilot.press("y")
             await settle(pilot)
             assert len(fake_engine.instances) == 2
-            assert fake_engine.instances[0].stopped == "switched to LIVE"
+            assert fake_engine.instances[0].stopped is True
             assert fake_engine.instances[1].dry_run is False
 
     async def test_back_stops_engine_and_restores_fetching(
@@ -1633,7 +1633,7 @@ class TestAutoScreen:
             from claude_swap.tui.dashboard import DashboardScreen
 
             assert isinstance(app.screen, DashboardScreen)
-            assert fake_engine.instances[0].stopped == "view closed"
+            assert fake_engine.instances[0].stopped is True
             assert app._store_only is False
 
     async def test_threshold_adjust_is_session_only(self, tmp_path, fake_engine):
@@ -1883,13 +1883,9 @@ class TestAutoScreen:
     async def test_a_promoted_engine_updates_the_badge(
         self, tmp_path, contended_fake_engine
     ):
-        """The engine PROMOTES itself mid-run, with no human action.
-
-        Nothing else re-reads `dry_run` after mount, so without the refresh in
-        `_on_engine_event` the badge keeps reading DRY-RUN over an engine that
-        is switching accounts.
-        """
-        from textual.widgets import Static
+        """Another engine holds the lock, then exits: the screen says dry-run
+        for the refused LIVE request, and LIVE once the engine promotes."""
+        from textual.widgets import RichLog, Static
 
         fake = FakeSwitcher(
             [make_account(1, active=True), make_account(2)], tmp_path
@@ -1897,66 +1893,99 @@ class TestAutoScreen:
         app = make_app(fake)
         async with app.run_test(size=(100, 40)) as pilot:
             await self._open(pilot)
-            engine = contended_fake_engine.instances[0]
+            await pilot.press("l")
+            await pilot.pause()
+            await pilot.press("y")
+            await settle(pilot)
+            engine = contended_fake_engine.instances[-1]
             badge = app.screen.query_one("#mode-badge", Static)
-            assert badge.has_class("dry"), (
-                "premise: the screen did not open demoted, so a later LIVE "
-                "badge would prove nothing"
-            )
+            log = app.screen.query_one("#event-log", RichLog)
+            assert badge.has_class("dry")
+            assert "LIVE (will" not in "".join(line.text for line in log.lines)
 
-            engine.promote()
-            assert await asyncio.to_thread(
-                engine.promotion_delivered.wait, 1.0
-            ), "premise: the engine never promoted"
+            engine.promote.set()
+            await wait_event(engine.promoted)
 
-            assert badge.has_class("live"), (
-                "the badge still reads DRY-RUN over an engine that is now "
-                "LIVE and switching accounts"
-            )
+            assert badge.has_class("live")
 
     async def test_a_dead_engine_does_not_keep_the_live_badge(
         self, tmp_path, monkeypatch
     ):
-        """The REAL engine, ending by a gone consumer, not by `stop()`.
-
-        The badge reads `not engine.dry_run` and redraws on the very event the
-        exit emits, so it only turns DRY-RUN if the engine flips before that
-        event. A fake engine preset to `dry_run=True` would prove nothing.
-        """
+        """The real engine, ending on an error rather than by `stop()`: the
+        badge redraws on the event the exit emits."""
         from textual.widgets import Static
 
         from claude_swap.autoswitch import AutoSwitchEngine, TickOutcome
-        from claude_swap.tui.app import CswapApp
-        from tests.test_autoswitch import (
-            TestABrokenPipeEndsTheLoopInsteadOfOrphaningIt as BrokenPipeTests,
-        )
 
-        go = threading.Event()
+        die = threading.Event()
 
         def tick(engine):
-            go.wait(5)
-            engine._consumer_gone = True
-            engine._wake.set()
+            die.wait(5)
             return TickOutcome.NO_ACTION
 
+        def next_delay(engine, outcome):
+            raise RuntimeError("boom")
+
         monkeypatch.setattr(AutoSwitchEngine, "tick", tick)
-        app = CswapApp(
-            FakeSwitcher([make_account(1, active=True)], tmp_path), start="auto"
-        )
+        monkeypatch.setattr(AutoSwitchEngine, "_next_delay", next_delay)
+        fake = FakeSwitcher([make_account(1, active=True)], tmp_path)
+        app = make_app(fake)
         async with app.run_test(size=(100, 40)) as pilot:
-            await pilot.pause(0)
-            BrokenPipeTests._no_waiting(app.screen._engine, monkeypatch)
+            await self._open(pilot)
+            await pilot.press("l")
+            await pilot.pause()
+            await pilot.press("y")
+            await settle(pilot)
+            engine = app.screen._engine
             badge = app.screen.query_one("#mode-badge", Static)
-            assert badge.has_class("live"), "premise: --auto starts LIVE"
+            assert badge.has_class("live")
 
-            go.set()
-            await app.workers.wait_for_complete(
-                [w for w in app.workers if w.group == "engine"]
-            )
+            die.set()
+            for _ in range(200):
+                if badge.has_class("dry"):
+                    break
+                await asyncio.sleep(0.01)
 
-            assert badge.has_class("dry"), (
-                "the engine is dead and the badge still reads LIVE"
-            )
+            assert engine.dry_run is True
+            assert badge.has_class("dry")
+
+
+class _ContendedFakeEngine:
+    """An engine that always starts demoted, as one does while another holds
+    the LIVE lock; setting ``promote`` makes it take over from its worker."""
+
+    instances: list["_ContendedFakeEngine"] = []
+
+    def __init__(self, switcher, settings, on_event, *, dry_run=False, **kwargs):
+        self.settings = settings
+        self.on_event = on_event
+        self.dry_run = True
+        self.promote = threading.Event()
+        # set once the UI has handled the promotion's event
+        self.promoted = threading.Event()
+        self._stop = threading.Event()
+        _ContendedFakeEngine.instances.append(self)
+
+    def run_loop(self) -> int:
+        while not self._stop.is_set():
+            if self.promote.wait(0.05):
+                self.promote.clear()
+                self.dry_run = False
+                self.on_event(ConfigWarningEvent(message="now LIVE"))
+                self.promoted.set()
+        return 0
+
+    def stop(self) -> None:
+        self._stop.set()
+
+
+@pytest.fixture
+def contended_fake_engine(monkeypatch):
+    _ContendedFakeEngine.instances = []
+    monkeypatch.setattr(
+        "claude_swap.tui.autoview.AutoSwitchEngine", _ContendedFakeEngine
+    )
+    return _ContendedFakeEngine
 
 
 class TestEventText:
@@ -2026,7 +2055,7 @@ class TestBareInvocation:
 
         launched = {}
 
-        def fake_run(switcher, start="dashboard", mouse=True):
+        def fake_run(switcher, mouse=True):
             launched["switcher"] = switcher
             launched["mouse"] = mouse
             return 0
@@ -2192,122 +2221,3 @@ class TestWeeklyTick:
         assert with_weekly["Fable"] == with_weekly["7d"]
         without = ticks(threshold=85.0)
         assert without["5h"] == without["7d"] == without["Fable"] == with_weekly["5h"]
-
-
-class _ContendedFakeEngine:
-    """Stands in for AutoSwitchEngine, but ALWAYS starts demoted regardless
-    of the requested ``dry_run`` -- simulating a second engine that lost the
-    LIVE lock to a holder already running. ``promote()`` then simulates
-    ``_retry_live_promotion`` succeeding once the holder exits: flips
-    ``dry_run``/``demoted_from_live`` and emits the same event kind
-    (``config-warning``) the real method does, with NO further human action
-    -- exactly what the contended-start tests pin.
-    """
-
-    instances: list["_ContendedFakeEngine"] = []
-
-    def __init__(self, switcher, settings, on_event, *, dry_run=False, **kwargs):
-        self.settings = settings
-        self.on_event = on_event
-        self.dry_run = True                 # always demoted on construction
-        self.demoted_from_live = True
-        self.stopped = False
-        self._stop = threading.Event()
-        self._promote_requested = threading.Event()
-        # set once the UI has handled the promotion event (`call_from_thread`
-        # returns after the callback ran), so a test waits on it, not a pause
-        self.promotion_delivered = threading.Event()
-        _ContendedFakeEngine.instances.append(self)
-
-    def run_loop(self) -> int:
-        # `on_event` -- like the real engine's -- must run from THIS worker
-        # thread: `_emit_from_thread` reaches it via Textual's
-        # `call_from_thread`, which raises RuntimeError (silently swallowed)
-        # when called from the app's own thread. `promote()` merely flags
-        # the request from the test's thread; the actual emit happens here,
-        # matching where the real `_retry_live_promotion` runs.
-        self.on_event(NoSwitchEvent(reason="cooldown"))
-        while not self._stop.is_set():
-            if self._promote_requested.wait(0.05):
-                self._promote_requested.clear()
-                self.dry_run = False
-                self.demoted_from_live = False
-                self.on_event(
-                    ConfigWarningEvent(
-                        message="the LIVE holder released the lock, this "
-                                "engine is now LIVE"
-                    )
-                )
-                self.promotion_delivered.set()
-        return 0
-
-    def stop(self, reason: str = "stopped") -> None:
-        self.stopped = True
-        self._stop.set()
-
-    def apply_threshold(self, threshold: float) -> None:
-        pass
-
-    def wake(self) -> None:
-        pass
-
-    def promote(self) -> None:
-        self._promote_requested.set()
-
-
-@pytest.fixture
-def contended_fake_engine(monkeypatch):
-    _ContendedFakeEngine.instances = []
-    monkeypatch.setattr(
-        "claude_swap.tui.autoview.AutoSwitchEngine", _ContendedFakeEngine
-    )
-    return _ContendedFakeEngine
-
-
-class TestTheAutoFlagIsTheOnlyRouteToLive:
-    """`cswap tui --auto` is the one thing that starts a LIVE engine.
-
-    A bare `cswap tui` lands on the dashboard, and reaching the auto view
-    from the menu watches without switching: opening a view must never
-    begin switching accounts. That the menu route starts dry-run is asserted
-    by `TestAutoScreen::test_opens_in_dry_run_and_store_only`, which drives
-    the real keypress; these two cover the flag's own halves.
-
-    No persisted setting makes a launch LIVE: one would let a single
-    confirmed "Go live" make every later launch switch accounts unasked, on
-    every machine sharing settings.json.
-    """
-
-    @pytest.mark.asyncio
-    async def test_a_bare_launch_lands_on_the_dashboard_with_no_engine(
-        self, tmp_path, fake_engine
-    ):
-        from claude_swap.tui.dashboard import DashboardScreen
-
-        fake = FakeSwitcher([make_account(1, active=True)], tmp_path)
-        app = make_app(fake)  # default start="dashboard", no --auto
-        async with app.run_test(size=(100, 40)) as pilot:
-            await settle(pilot)
-            assert isinstance(app.screen, DashboardScreen)
-            assert fake_engine.instances == [], (
-                "a bare launch constructed the auto-switch engine"
-            )
-
-    @pytest.mark.asyncio
-    async def test_the_auto_flag_opens_the_view_and_starts_live(
-        self, tmp_path, fake_engine
-    ):
-        """Both halves in one: `--auto` must SHOW the auto view (not merely
-        construct it and never push it) and the engine it starts must be LIVE."""
-        from claude_swap.tui.app import CswapApp
-        from claude_swap.tui.autoview import AutoScreen
-
-        fake = FakeSwitcher([make_account(1, active=True)], tmp_path)
-        app = CswapApp(fake, start="auto")
-        async with app.run_test(size=(100, 40)) as pilot:
-            await pilot.pause(0)  # `pause()` waits for cpu idle, about 0.1 s
-            assert isinstance(app.screen, AutoScreen)
-            assert fake_engine.instances, "no engine was constructed"
-            assert fake_engine.instances[-1].dry_run is False, (
-                "--auto did not start a LIVE engine"
-            )

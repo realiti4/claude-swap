@@ -1360,11 +1360,11 @@ Defaults live in settings.json in the backup root; flags override them.
         choices=AUTOSWITCH_STRATEGIES,
         default=None,
         help=(
-            "Target selection: 'best' (most quota left), "
+            "Target selection: 'best' (most quota left; default), "
             "'weekly-first' (switch at the threshold like best, onto the "
             "account whose weekly window resets soonest), "
             "'consume-first' (proactively use the account whose weekly window "
-            "resets soonest; default), or 'priority-consume-first' (highest account "
+            "resets soonest), or 'priority-consume-first' (highest account "
             "priority, then soonest weekly reset; only targets below all switch lines)"
         ),
     )
@@ -1403,12 +1403,6 @@ Defaults live in settings.json in the backup root; flags override them.
             line = dimmed(line)
         print(f"{stamp}  {line}", flush=True)
 
-    def _say_stopped():
-        print(
-            f"\n{dimmed('Auto-switch stopped')}",
-            file=sys.stderr if args.json else sys.stdout,
-        )
-
     try:
         switcher = ClaudeAccountSwitcher(debug=args.debug)
         if sys.platform != "win32":
@@ -1424,33 +1418,11 @@ Defaults live in settings.json in the backup root; flags override them.
             dry_run=args.dry_run,
         )
 
-        # ARMED BEFORE THE `--once` BRANCH, not after. SIGTERM (systemd stop,
-        # a cron wrapper's timeout) and SIGINT (the Ctrl-C the loop banner
-        # promises) must be handled wherever `_perform` can run, and `--once`
-        # runs it. KeyboardInterrupt is a BaseException: neither `except
-        # ClaudeSwitchError` nor `except Exception` in `tick()` catches it, so
-        # it propagates out of `_perform` between `switch_to` and the state
-        # write: the account switched, `lastSwitchAt` never recorded, the LIVE
-        # lock still held. The next engine then sees no cooldown and can
-        # switch again immediately.
-        signal.signal(signal.SIGTERM, lambda *_: engine.stop("SIGTERM"))
-        interrupted = []
-
-        def _interrupt(*_):
-            # ESCALATE. `stop()` is idempotent, so a second Ctrl-C hits its
-            # early return and does nothing, leaving a tick wedged in a
-            # network call with no way out but SIGKILL from another terminal,
-            # under a banner that says Ctrl-C stops it. Restoring the default
-            # makes the second signal raise KeyboardInterrupt.
-            signal.signal(signal.SIGINT, signal.default_int_handler)
-            interrupted.append(True)
-            engine.stop("SIGINT")
-
-        signal.signal(signal.SIGINT, _interrupt)
-
         if args.once:
             sys.exit(engine.tick().value)
 
+        # Loop mode: SIGTERM (systemd stop) exits the loop cleanly.
+        signal.signal(signal.SIGTERM, lambda *_: engine.stop())
         if not args.json:
             weekly = (
                 f", weekly {pct_label(settings.weekly_threshold)}%"
@@ -1461,11 +1433,7 @@ Defaults live in settings.json in the backup root; flags override them.
                 dimmed(
                     f"Auto-switch running: threshold {pct_label(settings.threshold)}%"
                     f"{weekly}, every {settings.interval_seconds:.0f}s"
-                    # THE ENGINE, NOT THE REQUEST. A demoted engine has
-                    # `dry_run` True while `args.dry_run` is False, and this
-                    # line then announces switching to somebody watching a
-                    # process that will switch nothing. `tui/autoview.py`
-                    # already reads it this way.
+                    # The engine, not the request: a demoted one is dry-run too.
                     f"{' (dry-run)' if engine.dry_run else ''} — Ctrl-C to stop"
                 )
             )
@@ -1483,11 +1451,7 @@ Defaults live in settings.json in the backup root; flags override them.
                     ),
                     file=sys.stderr,
                 )
-        code = engine.run_loop()
-        if interrupted:
-            # Said here, not in the handler, which may run inside a print.
-            _say_stopped()
-        sys.exit(code)
+        sys.exit(engine.run_loop())
     except ClaudeSwitchError as e:
         if args.json:
             print(json.dumps(error_envelope(e)))
@@ -1495,7 +1459,10 @@ Defaults live in settings.json in the backup root; flags override them.
             error(f"Error: {e}")
         sys.exit(1)
     except KeyboardInterrupt:
-        _say_stopped()
+        print(
+            f"\n{dimmed('Auto-switch stopped')}",
+            file=sys.stderr if args.json else sys.stdout,
+        )
         sys.exit(130)
 
 
@@ -2148,7 +2115,7 @@ Commands:
   %(prog)s export <path>              export accounts
   %(prog)s import <path>              import accounts
   %(prog)s import-usage <path>        adopt usage another machine read (list --json)
-  %(prog)s tui [--auto]               interactive dashboard (--auto: auto-switch view, LIVE)
+  %(prog)s tui                        interactive dashboard (also: bare %(prog)s)
   %(prog)s watch                      dashboard, opened on the live watch page
   %(prog)s menubar                    macOS menu bar app, kept running by launchd
   %(prog)s menubar --service-status   is it running? does it start at login?
@@ -2439,15 +2406,6 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
         action="store_true",
         help=argparse.SUPPRESS,
     )
-    # `cswap tui --auto`: open on the auto-switch view with the engine LIVE.
-    # The explicit flag is the consent the interactive path collects via the
-    # go-live modal. Not in the mutually-exclusive group: it modifies --tui.
-    parser.add_argument(
-        "--auto",
-        action="store_true",
-        dest="tui_auto",
-        help=argparse.SUPPRESS,
-    )
     group.add_argument(
         "--menubar",
         action="store_true",
@@ -2525,11 +2483,6 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
 
     if args.usable_first and not args.list:
         parser.error("--usable-first can only be used with 'list'")
-
-    # Only the tui branch consults it, so anywhere else it is refused rather
-    # than parsed and dropped.
-    if args.tui_auto and not args.tui:
-        parser.error("--auto can only be used with 'tui'")
 
     if args.json and not (args.list or args.status or args.switch or args.switch_to):
         parser.error("--json can only be used with 'list', 'status', or 'switch'")
@@ -2724,11 +2677,7 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
         elif args.tui:
             from claude_swap.tui import run as tui_run
 
-            sys.exit(tui_run(
-                switcher,
-                start="auto" if args.tui_auto else "dashboard",
-                mouse=not args.no_mouse,
-            ))
+            sys.exit(tui_run(switcher, mouse=not args.no_mouse))
         elif args.watch:
             from claude_swap.tui import run as tui_run
 

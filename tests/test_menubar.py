@@ -1063,8 +1063,6 @@ def test_auto_switch_item_shows_a_demoted_engine_as_dry_run():
     # The flag clears on a later promotion, so the item follows it live.
     engine.demoted_from_live = True
     assert menubar.auto_switch_item(True, engine) == ("Auto-switch accounts (dry run)", -1)
-    engine.demoted_from_live = False
-    assert menubar.auto_switch_item(True, engine) == ("Auto-switch accounts", 1)
 
 
 def test_engine_stop_error_is_left_to_the_engine_stopped_notice():
@@ -1075,11 +1073,11 @@ def test_engine_stop_error_is_left_to_the_engine_stopped_notice():
 
 
 def test_health_label_demoted_engine_is_dry_run_not_running():
-    # An engine that lost the live lock stays hosted but only dry-runs; the
-    # auto-switch item already says so, and "stopped" would offer a restart
-    # that returns early while an engine is hosted.
+    # "Stopped" would offer a restart that returns early while an engine is
+    # hosted, and "running" would claim switches it will not make.
     label, attention = menubar.health_label(
-        auto_enabled=True, engine_running=True, dry_run=True, usage_age=30, refresh_interval=60
+        auto_enabled=True, engine_running=True, dry_run=True, usage_age=30,
+        refresh_interval=60,
     )
     assert label == "Auto-switch dry run · usage read just now"
     assert attention is False

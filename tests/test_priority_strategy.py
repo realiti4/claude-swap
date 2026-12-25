@@ -353,7 +353,7 @@ class TestPriorityCli(PolicyCliBase):
         self._main(["priority"])
         out = capsys.readouterr().out
         assert "account-2@example.test" in out and "100" in out
-        assert load_settings(s.backup_dir).strategy == "consume-first"  # the default
+        assert load_settings(s.backup_dir).strategy == "best"
         self._main(["priority", "2", "--unset"])
         assert "priority" not in self._record(s, "2")
         before = s.sequence_file.read_bytes()

@@ -1,9 +1,9 @@
 """Live auto-switch screen: the real engine, visualized.
 
 Runs :class:`AutoSwitchEngine` in a thread worker and renders its typed
-events. Opens in **dry-run**, since opening a view must never start switching
-accounts on its own: going live is an explicit, confirmed action, or the
-``cswap tui --auto`` flag. The engine's own state file semantics (shared cooldown, quarantine list, state
+events. Opens in **dry-run** — opening a view must never start switching
+accounts on its own; going live is an explicit, confirmed action. The
+engine's own state file semantics (shared cooldown, quarantine list, state
 lock) make it safe to run alongside an external ``cswap auto``.
 
 The active account's full card sits on top (same widget as the dashboard's
@@ -75,13 +75,10 @@ class AutoScreen(Screen):
 
     app: "CswapApp"
 
-    def __init__(self, *, start_live: bool = False) -> None:
+    def __init__(self) -> None:
         super().__init__()
         self._engine: AutoSwitchEngine | None = None
         self._settings = None
-        # `cswap tui --auto` only. The engine starts LIVE without the modal
-        # because the flag IS the consent, for that launch alone.
-        self._start_live = start_live
         # Session-only threshold adjustment (t, then arrows). Never written
         # to settings.json — same memory-only precedent as the dry-run
         # toggle. ``_configured_threshold`` is the mount-time file value the
@@ -118,17 +115,11 @@ class AutoScreen(Screen):
         self._update_summary()
         self.watch(self.app, "snapshot", self._on_snapshot)
         self.watch(self.app, "theme", self._on_theme_change)
-        # ONLY `cswap tui --auto` starts LIVE. Entering the view from the
-        # menu always starts dry-run, because opening a view must never
-        # begin switching accounts, and a persisted "yes" is not consent
-        # for a launch nobody asked to be live. A setting read
-        # here would let one confirmed "Go live" make every later menu visit
-        # switch accounts unasked, on every machine sharing settings.json.
-        self._start_engine(dry_run=not self._start_live)
+        self._start_engine(dry_run=True)
 
     def on_unmount(self) -> None:
         if self._engine is not None:
-            self._engine.stop("view closed")
+            self._engine.stop()
         # A session threshold must not outlive the engine it steered: unpin
         # the poll planner and put the bar tick back on the file value.
         self.app.switcher.clear_poll_policy_inputs()
@@ -235,9 +226,7 @@ class AutoScreen(Screen):
             dry_run=dry_run,
         )
         self._engine = engine
-        # A LIVE request the engine could not honor: another LIVE engine holds
-        # the machine's lock. Report what actually started, not what was asked
-        # for, the badge reads engine.dry_run, so it is already right.
+        # A demoted engine refused a LIVE request: report what started.
         dry_run = engine.dry_run
         self.run_worker(
             engine.run_loop,
@@ -269,10 +258,7 @@ class AutoScreen(Screen):
             return
         palette = Palette.from_theme(self.app.current_theme)
         self.query_one("#event-log", RichLog).write(event_text(event, palette=palette))
-        # The engine can PROMOTE itself mid-run: a demotion is a contention
-        # answer, and the holder eventually exits. Nothing else re-reads
-        # `dry_run` after mount, so without this the badge keeps saying
-        # DRY-RUN over an engine that is switching accounts.
+        # A demoted engine can promote itself mid-run.
         self._update_badge()
         if event.kind == "switch":
             self.app.request_refresh()
@@ -300,7 +286,7 @@ class AutoScreen(Screen):
 
     def _restart_engine(self, *, dry_run: bool) -> None:
         if self._engine is not None:
-            self._engine.stop("switched to dry-run" if dry_run else "switched to LIVE")
+            self._engine.stop()
         self._start_engine(dry_run=dry_run)
 
     def _update_badge(self) -> None:

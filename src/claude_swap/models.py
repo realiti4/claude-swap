@@ -249,10 +249,7 @@ class AccountSnapshot:
     switchable: bool
     usage: UsageEntry
     alias: str = ""
-    # Held out of auto-rotation. Still an explicit `cswap switch` target, but a
-    # RUNNING engine leaves a disabled ACTIVE on its next tick, so the explicit
-    # switch holds only while auto is stopped.
-    disabled: bool = False
+    disabled: bool = False  # held out of auto-rotation (still a valid explicit target)
     #: Per-account auto-switch overrides. Appended last and defaulted, so every
     #: pre-existing construction site keeps working and yields the default.
     policy: AccountPolicy = AccountPolicy()

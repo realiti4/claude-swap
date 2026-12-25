@@ -99,11 +99,7 @@ from claude_swap.paths import (
     get_legacy_backup_root,
     migrate_legacy_backup_dir,
 )
-from claude_swap.process_detection import (
-    ClaudeSession,
-    get_running_instances,
-    scan_sessions,
-)
+from claude_swap.process_detection import ClaudeSession, get_running_instances
 from claude_swap import poll_policy
 from claude_swap.settings import (
     UsageSettings,
@@ -1108,18 +1104,6 @@ class ClaudeAccountSwitcher:
     ) -> str:
         return self._store._read_account_credentials(account_num, email, cached=cached)
 
-    def _is_new_login(
-        self, account_num: str, email: str, credentials: str
-    ) -> bool:
-        """Whether ``credentials`` is another login than the slot stores.
-        Asked before the write, so the roster's ``added`` can follow it.
-        An unreadable stored login counts as new, so a login the user stores
-        is never left barred."""
-        stored = self._read_account_credentials(account_num, email)
-        return oauth.credential_fingerprint(stored) != oauth.credential_fingerprint(
-            credentials
-        )
-
     def _write_account_credentials(
         self, account_num: str, email: str, credentials: str
     ) -> None:
@@ -1493,10 +1477,10 @@ class ClaudeAccountSwitcher:
         (email, org) and are unaffected. Usage-cache rows key on the slot
         number but carry the account identity, so a swapped row fails the
         identity check and self-heals on the next poll. Auto-switch
-        quarantine entries also key on the slot number and are not moved here:
-        the engine's next pass carries each bar to the slot its account moved
-        to, and releases one only when it cannot tell which slot that is (a
-        dead account is then caught again by freshen-before-activate).
+        quarantine entries also key on the slot number and are not moved,
+        but self-heal on the next pass: the stale entry fails its
+        email/fingerprint check and is released, and a dead account under
+        its new number is re-caught by freshen-before-activate.
 
         The whole resolve-validate-mutate span runs under the account lock
         (like switch and the usage-refresh persist). The ``sequence.json``
@@ -2729,13 +2713,8 @@ class ClaudeAccountSwitcher:
         bare ``cswap switch`` rotation, and the ``best`` / ``next-available``
         strategies all skip disabled slots. The account stays managed and is
         still a valid explicit ``cswap switch <num|email>`` target, so you can
-        park an account without losing its stored login, though with an engine
-        running that explicit switch holds only until its next tick (below).
-        Re-enabling restores it to rotation in its original sequence position.
-
-        Skipping applies to the ACTIVE slot too, not just to candidates: a
-        running engine leaves a disabled active on its next tick, under the
-        ``disabled-active`` trigger (see `AutoSwitchEngine._tick_inner`).
+        park an account without losing its stored login. Re-enabling restores
+        it to rotation in its original sequence position.
 
         Raises:
             ConfigError: no accounts are managed yet, or the email is ambiguous.
@@ -2771,9 +2750,8 @@ class ClaudeAccountSwitcher:
             active = data.get("activeAccountNumber")
             if str(active) == account_num:
                 print(dimmed(
-                    "  It is the active account; a running auto-switch will move "
-                    "off it on its next tick (trigger: disabled-active). With auto "
-                    "not running it stays live until you switch away."
+                    "  It is the active account — it stays live until you switch "
+                    "away; it just won't be an automatic switch target."
                 ))
             if not self.switchable_account_numbers():
                 warning(
@@ -4910,15 +4888,12 @@ class ClaudeAccountSwitcher:
             # only on a race.
             self._reject_identity_drift_since_verify(identity, current_config)
 
-            new_login = self._is_new_login(account_num, current_email, current_creds)
             self._write_account_credentials(account_num, current_email, current_creds)
             self._write_account_config(account_num, current_email, current_config)
             self._usage_store.clear_dead_token(
                 [account_num], {account_num: (current_email, current_org_uuid)}
             )
 
-            if new_login:
-                seq["accounts"][account_num]["added"] = get_timestamp()
             if alias is not None:
                 seq["accounts"][account_num]["alias"] = alias
 
@@ -5039,20 +5014,6 @@ class ClaudeAccountSwitcher:
         account_uuid = oauth_data.get("accountUuid", "") or ""
         organization_uuid = oauth_data.get("organizationUuid", "") or ""
         organization_name = oauth_data.get("organizationName", "") or ""
-
-        # The same login keeps its date, in its slot or moved: only a new one
-        # lifts a quarantine recorded while the login could not be read. Asked
-        # before the old slot is emptied.
-        if slot is not None:
-            holder = migrate_from or account_num
-            prior = data["accounts"].get(holder) or {}
-            if (
-                prior.get("email") == current_email
-                and prior.get("organizationUuid", "") == current_org_uuid
-                and prior.get("added")
-                and not self._is_new_login(holder, current_email, current_creds)
-            ):
-                carried["added"] = prior["added"]
 
         # Now safe to perform destructive cleanup (new account data is in memory)
         if displace_slot:
@@ -5210,7 +5171,6 @@ class ClaudeAccountSwitcher:
                 raise ConfigError(
                     f"Existing account metadata for {email} is inconsistent"
                 )
-            new_login = self._is_new_login(account_num, email, credentials)
             self._write_account_credentials(account_num, email, credentials)
             self._write_account_config(account_num, email, config)
             # A refreshed credential invalidates any dead-token quarantine on this
@@ -5220,8 +5180,6 @@ class ClaudeAccountSwitcher:
             self._usage_store.clear_dead_token(
                 [account_num], {account_num: (email, "")}
             )
-            if new_login:
-                seq["accounts"][account_num]["added"] = get_timestamp()
             seq["lastUpdated"] = get_timestamp()
             self._write_json(self.sequence_file, seq)
             kind_label = "API key" if is_api_key else "token"
@@ -5292,16 +5250,6 @@ class ClaudeAccountSwitcher:
                 carried = self._carried_settings(prior)
             if migrate_from:
                 carried.update(self._carried_settings(data["accounts"][migrate_from]))
-            # The same login keeps its date, as in ``add_account``.
-            holder = migrate_from or account_num
-            prior = data.get("accounts", {}).get(holder) or {}
-            if (
-                prior.get("email") == email
-                and prior.get("organizationUuid", "") == ""
-                and prior.get("added")
-                and not self._is_new_login(holder, email, credentials)
-            ):
-                carried["added"] = prior["added"]
 
         if displace_slot:
             d_num, d_email, d_org = displace_slot
@@ -5519,12 +5467,6 @@ class ClaudeAccountSwitcher:
                     # A failed write included: the slot holds the new login
                     # either way, and the message below says how to finish.
                     activation_error = e
-            if outcome == "updated":
-                # A sign-in is always a new login. Stamped after the
-                # credential, so a failed write never claims one.
-                data = self._get_sequence_data()
-                data["accounts"][account_num]["added"] = get_timestamp()
-                self._write_json(self.sequence_file, data)
 
         if outcome == "unmanaged":
             print(
@@ -6823,21 +6765,6 @@ class ClaudeAccountSwitcher:
                 "newer-generation check still guards the next expiry.",
                 account_num, exc_info=True,
             )
-
-    def _fingerprint_unknown_recovered(self, num: str, quarantined_at: str) -> bool:
-        """Whether a new login was stored into slot ``num`` after a
-        quarantine recorded blind, at ``quarantined_at``.
-
-        Such a bar never saw the login it was put on, so the roster's own
-        ``added`` stamp is the signal: the commands that store a login write
-        it when the login is new. Strictly after, so an add in the same second
-        as the quarantine (a slot that conflicted the moment it was added) is
-        not read as a recovery. Both stamps are fixed-width UTC ISO strings.
-        """
-        added = (
-            (self._get_sequence_data() or {}).get("accounts", {}).get(num) or {}
-        ).get("added", "")
-        return bool(added) and bool(quarantined_at) and added > quarantined_at
 
     def _static_usage_sentinel(
         self, account_info: tuple[int, str, str, str, bool, str, str]
@@ -10283,19 +10210,12 @@ class ClaudeAccountSwitcher:
         """Print the note after a successful switch, keyed to where the active
         credential write actually landed.
 
-        Claude Code usually needs no restart: it clears its cached OAuth token
-        when ``.credentials.json`` changes (file storage, effective on the next
-        message) or when the macOS Keychain cache TTL (~30s) expires. Both lines
-        are dim hints, not warnings; the Keychain line adds that a restart skips
-        the wait. The file line also covers macOS when the Keychain was
-        unavailable and the switch fell back to the file.
-
-        "Usually", not "never", which is why already-running sessions get
-        named: a rejected credential surfaces as
-        ``InvalidRequestHeaderValueError`` while BUILDING the request. With no
-        HTTP status, no client rebuild (401/403/socket errors) fires, so only a
-        restart clears it (read in the Claude Code 2.1.251 binary; seen once on
-        a session running through several switches).
+        A restart is never required: Claude Code clears its cached OAuth token when
+        ``.credentials.json`` changes (file storage — effective on the next message)
+        or when the macOS Keychain cache TTL (~30s) expires. Both lines are dim
+        hints, not warnings; the Keychain line adds that a restart skips the wait.
+        The file line also covers macOS when the Keychain was unavailable and the
+        switch fell back to the file.
         """
         backend = self._last_active_credentials_backend
         if backend is None:
@@ -10308,31 +10228,6 @@ class ClaudeAccountSwitcher:
             ))
         else:
             print(dimmed("New account is active on your next message — no restart needed."))
-        # Every live session predates a committed switch, so no timestamp is
-        # needed, only which can SHOW the symptom below; a bg/daemon has no
-        # banner. EXCLUDE rather than match "interactive" so an unknown kind
-        # still counts: an overcount is visible, a silent zero is not.
-        # (`list_accounts`' "Running instances" counts every kind on purpose.)
-        # Best-effort: the switch has committed and must not fail on a scan.
-        try:
-            # `scan_sessions`, not `get_running_instances`: the latter's
-            # `list_sessions` says of itself that it cannot tell "no live
-            # sessions" from "no readable records", which is the silent zero
-            # this comment rejects. An unreadable record counts.
-            sessions, unreadable = scan_sessions()
-            running = unreadable + sum(
-                1 for s in sessions
-                if s.kind not in ("bg", "daemon", "daemon-worker")
-            )
-        except Exception:
-            self._logger.debug("Failed to detect running instances", exc_info=True)
-            running = 0
-        if running:
-            print(dimmed(
-                f"  {running} Claude session{'s' if running > 1 else ''} "
-                "already running; restart any still saying "
-                '"Not logged in · Please run /login".'
-            ))
 
     def _quarantined_history_files(self) -> int:
         """How many collided transcripts are parked under the backup dir.
