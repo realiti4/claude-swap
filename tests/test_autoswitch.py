@@ -8425,8 +8425,11 @@ class TestADryRunWritesNoLogin:
         else:
             assert entry.sentinel == USAGE_TOKEN_EXPIRED
 
-    def test_an_unreadable_keychain_is_not_called_an_expired_login(
-        self, temp_home: Path, monkeypatch
+    @pytest.mark.parametrize(
+        "degraded", [True, False], ids=["keychain", "redirected-store"]
+    )
+    def test_an_unrenewable_login_is_not_called_expired(
+        self, temp_home: Path, monkeypatch, degraded: bool
     ):
         h = self._harness(temp_home)
         h.seed(1, "a@example.com")
@@ -8435,11 +8438,15 @@ class TestADryRunWritesNoLogin:
             "accessToken": "sk-1", "refreshToken": "rt-1",
             "expiresAt": self._EXPIRED,
         }})
-        # The Keychain read failed and the plaintext fallback answered.
+        # degraded: the Keychain read failed and the plaintext fallback answered.
         monkeypatch.setattr(
             h.switcher._store, "_read_active_credentials",
-            lambda: ActiveCredentials(stale, False, True),
+            lambda: ActiveCredentials(stale, False, degraded),
         )
+        if not degraded:
+            monkeypatch.setenv(
+                "CLAUDE_SECURESTORAGE_CONFIG_DIR", str(temp_home / ".claude")
+            )
         before = self._logins(h)
 
         with self._server() as posted:
@@ -8448,7 +8455,10 @@ class TestADryRunWritesNoLogin:
 
         assert self._logins(h) == before
         assert posted == []
-        assert entry.sentinel == USAGE_KEYCHAIN_UNAVAILABLE
+        if degraded:
+            assert entry.sentinel == USAGE_KEYCHAIN_UNAVAILABLE
+        else:
+            assert entry.last_error == "store-unmirrored"
 
     def test_a_login_no_backup_holds_is_asked_whose_it_is(
         self, temp_home: Path
