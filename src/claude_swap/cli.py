@@ -185,6 +185,13 @@ def _pin_command(argv: list[str]) -> None:
         if ensure and _is_refused_root(switcher):
             sys.exit(0)
         _guard_root(switcher)
+        # Only the package's parser takes an account to pin.
+        if getattr(args, "account", None):
+            from claude_swap import pin
+
+            if why := pin.settle_active_slot(switcher):
+                error(why)
+                sys.exit(1)
         sys.exit(command(switcher, args))
     except KeyboardInterrupt:
         print(f"\n{dimmed('Operation cancelled')}")

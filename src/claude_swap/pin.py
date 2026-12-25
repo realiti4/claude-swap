@@ -25,6 +25,8 @@ import time
 
 from claude_swap import oauth, pin_package, settings
 from claude_swap.claude_locks import proper_lockfile
+from claude_swap.locking import FileLock
+from claude_swap.models import get_timestamp
 from claude_swap.paths import get_default_global_config_path, get_global_config_path
 
 # Beside settings.json. A settings file shared between machines keeps the
@@ -127,14 +129,10 @@ def _login_names(switcher) -> dict:
     names = dict.fromkeys(reads)
     for path, read in reads.items():
         with contextlib.suppress(Exception):
-            # The recorded active slot labels a login only with one profile:
-            # `cswap add` and `switch` under either of two record it.
-            label = "", ""
-            if len(reads) == 1:
-                data = switcher._get_sequence_data()
-                row = data["accounts"].get(str(data.get("activeAccountNumber")), {})
-                label = row.get("email", ""), row.get("organizationUuid") or ""
-            email, org = read(label)
+            # No label, so only the login's ids or a matching backup answer:
+            # the recorded active slot can be another account's (`cswap add`
+            # under a second profile moves it, a freed number is taken again).
+            email, org = read(("", ""))
             names[path] = identity_for_config(
                 switcher, email, _slot_for(switcher, email, org))
     return names
@@ -409,30 +407,51 @@ def clear_pin(switcher, everywhere: bool = False) -> tuple[bool, str]:
             or (names(raw.get("oauthAccount")) and not names(login))
             for path, login in logins.items())
 
-    answer = pin_package.ask("clear_pin", switcher, everywhere)
-    if (answer and answer[0] and record(switcher) is None
-            and not left_wiring(before) and not still_named()):
-        return _forget_name(switcher) or answer
+    def untold() -> list:
+        """The configs no true name can be put into: one that cannot be read,
+        or that names the pin over a login that does not say whose it is."""
+        return [
+            str(path) for path, login in logins.items()
+            if (raw := _read(path)) is None
+            or (login is None and names(raw.get("oauthAccount")))]
+
+    # Not asked over such a config: its clear drops the record and leaves the
+    # name.
+    if not untold():
+        answer = pin_package.ask("clear_pin", switcher, everywhere)
+        if (answer and answer[0] and record(switcher) is None
+                and not left_wiring(before) and not still_named()):
+            return _forget_name(switcher) or answer
     undo_wiring(switcher, pinned=pinned, logins=logins or None)
     survivors = env_keys_survive(before)
     by_hand = left_wiring(before)
-    # The record goes last: with it kept, a second clear can finish the first.
-    if not by_hand:
+    # The record goes last, and stays while a config is left naming the pin: a
+    # second clear can then finish, and the guards that keep a login from being
+    # filed under the pinned account stay on.
+    if not by_hand and not still_named():
         try:
             _drop_record(switcher, everywhere)
             if everywhere:
                 (switcher.backup_dir / PIN_CLEARED_FILENAME).unlink(missing_ok=True)
         except Exception as e:  # noqa: BLE001 - the record is read again below
             _logger.warning("The pin record could not be removed: %s", e)
-    if survivors or (not by_hand and record(switcher)):
-        return False, (
-            "Could not remove the pin and its wiring; run `cswap pin --clear` "
-            "again")
+    again = (
+        "Could not remove the pin and its wiring; run `cswap pin --clear` again")
+    if survivors:
+        return False, again
     if by_hand:
         return False, "; ".join(
             f"{path} has no receipt to undo the cloud pin by. Delete from its "
             f"\"env\" block: {', '.join(keys)}" for path, keys in by_hand.items()
         ) + "; then run `cswap pin --clear` again"
+    if files := untold():
+        return False, (
+            f"Kept the cloud pin record: cswap cannot tell which account is "
+            f"signed in for {' and '.join(files)}. Run `cswap switch <num>` "
+            "(another account if it answers `Already on`), then "
+            "`cswap pin --clear` again")
+    if record(switcher):
+        return False, again
     if failed := _forget_name(switcher):
         return failed
     if still_named():
@@ -456,6 +475,33 @@ def _forget_name(switcher) -> tuple[bool, str] | None:
         return False, (
             f"Removed the cloud pin, but not {memo}, which brings the pinned "
             "name back at the next switch. Delete it")
+    return None
+
+
+def settle_active_slot(switcher) -> str | None:
+    """Before a first pin, record as active the slot whose login the default
+    profile holds: once the pin's name is in the config, the record stands in
+    for it. Why the account cannot be pinned yet, else None."""
+    from claude_swap.session import SessionManager  # which imports this module
+
+    # Over a standing pin the config's name is not the login's.
+    if pinned_identity(switcher) is not None:
+        return None
+    sessions = SessionManager(switcher)
+    with FileLock(switcher.lock_file):
+        if sessions._default_login_signed_out():
+            return None
+        found = sessions._default_login_account(
+            sessions._default_login_identity() or ("", ""))
+        if found is None:
+            return ("The login in use is not a managed account. Run `cswap add` "
+                    "or `cswap switch` first")
+        data = switcher._get_sequence_data()
+        slot = int(switcher._find_account_slot(data, *found))
+        if data.get("activeAccountNumber") != slot:
+            data["activeAccountNumber"] = slot
+            data["lastUpdated"] = get_timestamp()
+            switcher._write_json(switcher.sequence_file, data)
     return None
 
 

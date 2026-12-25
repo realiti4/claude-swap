@@ -5847,7 +5847,8 @@ class ClaudeAccountSwitcher:
                 f"Account-{account_num} was not removed."
             ) from e
 
-        # Before the account goes: a pin that outlives it names nobody.
+        # Before the account goes, while its stored identity is there to match
+        # a config against. A clear that cannot finish does not stop this.
         org_uuid = account_info.get("organizationUuid", "") or ""
         if pin.pinned_identity(self) == (email, org_uuid):
             try:
@@ -10534,7 +10535,7 @@ class ClaudeAccountSwitcher:
             wired = pin.wired_env_keys(self)
             try:
                 if wired or pin.pinned_identity(self):
-                    pin.clear_pin(self)
+                    warning(f"Cloud pin: {pin.clear_pin(self)[1]}")
             except Exception as e:  # noqa: BLE001 - the purge goes on
                 warning(f"Could not clear the cloud pin: {e}")
             for path, keys in pin.left_wiring(wired).items():
