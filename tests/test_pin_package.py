@@ -14,7 +14,9 @@ import pytest
 
 from claude_swap import app_bundle, launch_agent, menubar, oauth, signin, transfer
 from claude_swap import session as session_mod
+from claude_swap.credentials import ActiveCredentials
 from claude_swap.exceptions import ConfigError
+from claude_swap.json_output import USAGE_FOREIGN_CREDENTIAL
 from claude_swap.switcher import ClaudeAccountSwitcher
 
 PINNED = {
@@ -52,13 +54,17 @@ def identity(num: str) -> dict:
     }
 
 
-def login(num: str, generation: int = 1, *, ids=False, expires=None) -> str:
-    stamped = {"accountUuid": identity(num)["accountUuid"]} if ids else {}
+def login(
+    num: str, generation: int = 1, *, ids=False, expires=None, stamped=False
+) -> str:
+    extra = {"accountUuid": identity(num)["accountUuid"]} if ids else {}
+    if stamped:  # the login's own stamp, which a refresh keeps
+        extra["refreshTokenExpiresAt"] = 5_000_000_000_000 + 100_000 * int(num)
     return json.dumps({"claudeAiOauth": {
         "accessToken": f"sk-{num}-{generation}",
         "refreshToken": f"rt-{num}-{generation}",
         "expiresAt": expires or 4_000_000_000_000 + generation,
-        **stamped,
+        **extra,
     }})
 
 
@@ -123,7 +129,10 @@ def stored_config(switcher, num: str) -> str:
     return switcher._read_account_config(num, identity(num)["emailAddress"])
 
 
-def collect(switcher, refreshed: str | None = None) -> list[str]:
+def collect(
+    switcher, refreshed: str | None = None, entries: dict | None = None,
+    refused: bool = False,
+) -> list[str]:
     """One usage pass; the logins whose grant it posted."""
     posted: list[str] = []
 
@@ -132,10 +141,18 @@ def collect(switcher, refreshed: str | None = None) -> list[str]:
         return oauth.RefreshOutcome(refreshed, None if refreshed else "transient")
 
     usage = oauth.UsageOutcome({"five_hour": {"pct": 22}})
-    with patch(
+    # ``refused``: the server turns every token away, so the pass goes on to
+    # the refresh an expired login gets.
+    asked = patch(
+        "claude_swap.oauth.request_usage_data",
+        MagicMock(side_effect=urllib.error.HTTPError("", 401, "expired", {}, None)),
+    ) if refused else patch(
         "claude_swap.oauth.try_fetch_usage_for_account", return_value=usage
-    ), patch("claude_swap.oauth.try_refresh_oauth_credentials", refresh):
-        switcher._collect_usage_entries(switcher._build_accounts_info())
+    )
+    with asked, patch("claude_swap.oauth.try_refresh_oauth_credentials", refresh):
+        read = switcher._collect_usage_entries(switcher._build_accounts_info())
+    if entries is not None:
+        entries.update(read)
     return posted
 
 
@@ -474,6 +491,85 @@ def test_a_second_profiles_collect_leaves_the_default_logins_grant(
 
     assert own not in posted
     assert backup(switcher, "1") == own
+
+
+def stamp_the_backups(switcher, expires=None) -> None:
+    for num in ("1", "2", "3"):
+        switcher._write_account_credentials(
+            num, identity(num)["emailAddress"],
+            login(num, stamped=True, expires=expires),
+        )
+
+
+def rotates_after_a_second_profiles_switch(
+    switcher, monkeypatch, tmp_path, *, expired: bool
+) -> str:
+    """Pinned and live on slot 3, ``switch 2`` in a second profile (which
+    records 2), then Claude Code renews slot 3's login."""
+    remembers(monkeypatch)
+    stamp_the_backups(switcher)
+    switcher.switch_to("3", json_output=True)
+    with second_profile(monkeypatch, tmp_path):
+        switcher.switch_to("2", json_output=True)
+    if expired:
+        stamp_the_backups(switcher, expires=500)
+    rotated = login("3", 2, stamped=True, expires=1000 if expired else None)
+    switcher._write_credentials(rotated)
+    assert switcher._get_sequence_data()["activeAccountNumber"] == 2
+    return rotated
+
+
+@pytest.mark.parametrize("expired", [False, True])
+def test_the_pinned_accounts_rotated_login_stays_its_slots(
+    switcher, monkeypatch, tmp_path, expired
+):
+    rotated = rotates_after_a_second_profiles_switch(
+        switcher, monkeypatch, tmp_path, expired=expired
+    )
+    entries: dict = {}
+
+    with patch(PROFILE, profile):
+        posted = collect(switcher, entries=entries, refused=expired)
+
+    assert not [grant for grant in posted if "rt-3-1" in grant]
+    assert switcher._read_credentials() == rotated
+    assert entries["2"].sentinel != USAGE_FOREIGN_CREDENTIAL
+    if not expired:
+        assert backup(switcher, "3") == rotated
+
+
+def test_a_second_profile_leaves_the_default_logins_rotated_grant(
+    switcher, monkeypatch, tmp_path
+):
+    rotates_after_a_second_profiles_switch(
+        switcher, monkeypatch, tmp_path, expired=True
+    )
+
+    with second_profile(monkeypatch, tmp_path), patch(PROFILE, profile):
+        posted = collect(switcher, refused=True)
+
+    assert not [grant for grant in posted if "rt-3-" in grant]
+
+
+@pytest.mark.parametrize("case", ["one slot", "two slots", "degraded read"])
+def test_the_stamp_answers_only_for_one_slot_and_a_certain_read(
+    pinned, monkeypatch, case
+):
+    stamp_the_backups(pinned)
+    live = login("1", 2, stamped=True)  # slot 2 is recorded
+    pinned._write_credentials(live)
+    if case == "two slots":
+        pinned._write_account_credentials(
+            "3", PINNED["emailAddress"], login("1", 3, stamped=True)
+        )
+    if case == "degraded read":  # a fallback file behind a failed Keychain
+        monkeypatch.setattr(
+            pinned, "_read_active_credentials",
+            lambda: ActiveCredentials(live, False, True),
+        )
+
+    owner = "user1@example.com" if case == "one slot" else "user2@example.com"
+    assert pinned._live_account() == (owner, "")
 
 
 def test_a_login_the_server_confirmed_is_refreshed_under_a_pin(pinned):
