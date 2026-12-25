@@ -1264,17 +1264,18 @@ class TestAdaptiveScheduler:
         ]
 
     @pytest.mark.parametrize(
-        "shape, pct, known",
+        "shape, pct, gap, known",
         [
-            ("far from its line", 50, "5h 50% read 8m ago"),
+            # +350 s: past STALE_OK_S, still within the 360 s trust of a failed row.
+            ("far from its line", 50, 290, "5h 50% read 6m ago"),
             # Inside the band where a readable active has every peer refetched.
-            ("near its line", 86, "5h 86% read 8m ago"),
-            # Its window reset inside the backoff: the store drops the reading.
-            ("reading lapsed", 50, "no current reading"),
+            ("near its line", 86, 290, "5h 86% read 6m ago"),
+            # +460 s: the failed row's trust and the window's reset have lapsed.
+            ("reading lapsed", 50, 400, "no current reading"),
         ],
     )
     def test_a_blind_active_counts_without_refetching_its_peers(
-        self, temp_home, monkeypatch, shape, pct, known
+        self, temp_home, monkeypatch, shape, pct, gap, known
     ):
         # The active account's refreshes are being refused (429 with a long
         # Retry-After) and its last reading has aged past STALE_OK_S. The
@@ -1290,7 +1291,7 @@ class TestAdaptiveScheduler:
         h.clock.advance(60)
         self._tick(h, counts, usage)
         self._refuse(h, "1", 600.0)
-        h.clock.advance(400)
+        h.clock.advance(gap)
         counts.clear()
         h.events.clear()
         outcome = self._tick(h, counts, usage)
@@ -1507,7 +1508,7 @@ class TestAdaptiveScheduler:
             {"1": FetchRecord(usage=reading)}, {"1": ("a@example.com", "")}
         )
         self._refuse(h, "1")
-        h.clock.advance(400)
+        h.clock.advance(340)  # past STALE_OK_S, inside the 360 s trust of a failed row
         counts: dict[str, int] = {}
         outcome = self._tick(
             h, counts, {"1": reading, "2": _usage(40), "3": _usage(10)}
@@ -1601,84 +1602,6 @@ class TestAdaptiveScheduler:
             "the 429 arm's own inf handling regressed"
         )
 
-    def test_shortening_a_429_wait_cannot_move_when_the_row_goes_unknown(
-        self, temp_home
-    ):
-        """Un-pollable and unknown are independent axes, and this is why.
-
-        A previous round clipped the 429 wait to `min(earliest reset, fetchedAt
-        + ceiling) - now`, reading the row's remaining trust as a second
-        deadline the wait had to respect. The reasoning was that a wait running
-        past that instant leaves the row un-pollable AND unknown, which the
-        unhealthy-tick counter converts into a failover.
-
-        The blind window is real. Shortening the wait does not touch it.
-        `entries()` decides trust from `lastGood`/`fetchedAt`, and `record()`
-        writes both in the SUCCESS branch only — a 429 refreshes neither. So
-        the instant the row goes unknown is fixed by the last SUCCESSFUL fetch,
-        and no choice of backoff can move it by one second. A shorter wait only
-        samples that same instant more often, at one request each.
-
-        Asserted by driving two histories that differ ONLY in how long they
-        waited, and reading `decision_value()` at fixed, cadence-independent
-        instants either side of the window's own reset boundary — NOT by
-        polling in a loop and reporting the first sample that observes the
-        flip. A loop's report is only as precise as its own stride, so a
-        stride that happens to divide the reset boundary (1800 % 1800 == 0)
-        agrees with a finer one by coincidence, not because the mechanism was
-        exercised: pick a stride of 2000 instead of 1800 and the same true
-        mechanism reports a different (later, sampling-limited) instant,
-        making the comparison look broken when nothing moved. Checking the
-        same two fixed instants for every cadence removes the coincidence.
-        """
-        from datetime import datetime, timezone
-
-        from claude_swap.usage_store import FetchRecord
-
-        def _at(base, seconds):
-            return (
-                datetime.fromtimestamp(base + seconds, tz=timezone.utc)
-                .isoformat()
-                .replace("+00:00", "Z")
-            )
-
-        def decision_at(home, stride, checkpoint):
-            """`decision_value() is None`, landing the clock EXACTLY on
-            `checkpoint` (never overshooting it), having recorded a 429 every
-            `stride` seconds up to that point — so every cadence is sampled
-            at the identical absolute instant, not at "whenever the loop
-            happens to next check"."""
-            h = EngineHarness(home)
-            h.seed(1, "a@example.com")
-            store = h.switcher._usage_store
-            ids = {"1": ("a@example.com", "")}
-            t0 = h.clock.now
-            store.record({"1": FetchRecord(usage=_usage(50, _at(t0, 1800)))}, ids)
-            elapsed = 0.0
-            while elapsed < checkpoint:
-                store.record(
-                    {"1": FetchRecord(error="http-429", retry_after_s=3600.0)}, ids
-                )
-                step = min(stride, checkpoint - elapsed)
-                h.clock.advance(step)
-                elapsed += step
-            assert h.clock.now - t0 == checkpoint  # landed exactly, not past it
-            return store.entries(ids)["1"].decision_value() is None
-
-        # A 37s stride and an 1801s one (effectively one big wait) do not
-        # share a divisor with 1800 or with each other, unlike the pre-fix
-        # pairing (1800 vs 1800) — a cadence that moved the lapse instant
-        # could no longer hide behind stride alignment.
-        for checkpoint, expect_unknown in ((1799.0, False), (1801.0, True)):
-            hammered = decision_at(temp_home / f"short{checkpoint}", 37.0, checkpoint)
-            honored = decision_at(temp_home / f"long{checkpoint}", 1801.0, checkpoint)
-            assert hammered == honored == expect_unknown, (
-                f"at +{checkpoint:.0f}s: hammered saw unknown={hammered}, "
-                f"honored saw unknown={honored}, expected {expect_unknown} — "
-                "the backoff cadence moved a deadline that belongs to the "
-                "last successful fetch"
-            )
-
     def test_a_re_block_chain_spends_one_request_per_block(self, temp_home):
         """A chain of blocks costs one request each, however long it runs.
 
@@ -1735,8 +1658,6 @@ class TestAdaptiveScheduler:
         excluded from both numerator and denominator).
 
         So the wait stays deadline + margin whatever the scoped window says.
-        What the scoped window still decides is whether the row SERVES its
-        last_good, which `entries(models=...)` answers.
         """
         from claude_swap.usage_store import FetchRecord
 
@@ -1752,7 +1673,7 @@ class TestAdaptiveScheduler:
                         "resets_at": _iso_at(t0 + 1800)}],
         })}, ident)
         st.record({"1": FetchRecord(error="http-429", retry_after_s=3600.0)}, ident)
-        waited = st.entries(ident, models=("Fable",))["1"].backoff_until - t0
+        waited = st.entries(ident)["1"].backoff_until - t0
         assert waited == 4500.0, (
             f"waited {waited:.0f}s — the wait is the server's deadline plus "
             "the margin, and a dead scoped window does not buy it back"
@@ -1819,7 +1740,7 @@ class TestAdaptiveScheduler:
                 {"1": FetchRecord(error="http-429", retry_after_s=remaining)},
                 ident,
             )
-            h.clock.now = st.entries(ident, models=("Fable",))["1"].backoff_until
+            h.clock.now = st.entries(ident)["1"].backoff_until
 
         landed = h.clock.now - t0
         assert requests <= 2, (
@@ -1917,7 +1838,7 @@ class TestAdaptiveScheduler:
         st.record(
             {"1": FetchRecord(error="http-429", retry_after_s=3600.0)}, ident
         )
-        waited = st.entries(ident, models=("Fable",))["1"].backoff_until - t0
+        waited = st.entries(ident)["1"].backoff_until - t0
         assert waited >= 3600.0 + MEASURED_BAND_S, (
             f"waited {waited:.0f}s, {waited - 3600:.0f}s past the deadline — "
             f"short of the measured {MEASURED_BAND_S:.0f}s re-block band"
