@@ -878,12 +878,7 @@ class TestActiveSlotFromLogin:
     @pytest.mark.parametrize("answer, renewed", [
         (True, {}),
         (False, {"account_uuid": "uuid-1", "live_ends": 1_000}),
-        (True, {"stored_ends": "9999999999000"}),
-        (True, {"stored_ends": float("nan")}),
-    ], ids=[
-        "the-lookup-names-it", "only-its-ids-and-expired",
-        "stored-expiry-is-text", "stored-expiry-is-nan",
-    ])
+    ], ids=["the-lookup-names-it", "only-its-ids-and-expired"])
     def test_a_switch_away_keeps_the_successor_only_the_backup_holds(
         self, temp_home, sample_sequence_data, answer, renewed
     ):
@@ -923,20 +918,29 @@ class TestActiveSlotFromLogin:
 
         assert (s._read_credentials(), self._backup(s, "1")) == (live, successor)
 
-    @pytest.mark.parametrize("live, stored, foreign_by_lookup", [
-        ({"stamp": _SIGN_IN + 86_400_000}, {"stamp": _SIGN_IN}, False),
-        ({"expires_at": 9_999_999_999_500}, {}, False),
-        ({}, {"stamp": _SIGN_IN}, False),
+    _TEXT_END = {"stamp": _SIGN_IN + 300, "expires_at": "9999999999000"}
+    _NAN_END = {"stamp": _SIGN_IN + 300, "expires_at": float("nan")}
+
+    @pytest.mark.parametrize("live, stored, foreign_by_lookup, usage_pass", [
+        ({"stamp": _SIGN_IN + 86_400_000}, {"stamp": _SIGN_IN}, False, False),
+        ({"expires_at": 9_999_999_999_500}, {}, False, False),
+        ({}, {"stamp": _SIGN_IN}, False, False),
         ({"stamp": _SIGN_IN},
-         {"stamp": _SIGN_IN + 300, "account_uuid": "uuid-2"}, False),
-        ({"stamp": _SIGN_IN}, {"stamp": _SIGN_IN + 300}, True),
+         {"stamp": _SIGN_IN + 300, "account_uuid": "uuid-2"}, False, False),
+        ({"stamp": _SIGN_IN}, {"stamp": _SIGN_IN + 300}, True, False),
+        ({"stamp": _SIGN_IN}, _TEXT_END, False, False),
+        ({"stamp": _SIGN_IN}, _TEXT_END, False, True),
+        ({"stamp": _SIGN_IN}, _NAN_END, False, False),
+        ({"stamp": _SIGN_IN}, _NAN_END, False, True),
     ], ids=[
         "a-later-sign-in-that-ends-sooner", "the-live-login-ends-later",
         "a-sign-in-date-on-one-side", "another-accounts-ids",
-        "another-accounts-by-the-lookup",
+        "another-accounts-by-the-lookup", "text-expiry-switch",
+        "text-expiry-usage-pass", "nan-expiry-switch", "nan-expiry-usage-pass",
     ])
-    def test_a_switch_away_still_stores_the_live_login(
-        self, temp_home, sample_sequence_data, live, stored, foreign_by_lookup
+    def test_the_live_login_is_still_stored(
+        self, temp_home, sample_sequence_data, live, stored, foreign_by_lookup,
+        usage_pass,
     ):
         """The live login ends sooner than the stored one unless it says."""
         live = self._login("rt-live", **{"expires_at": 8_000_000_000_000} | live)
@@ -946,8 +950,14 @@ class TestActiveSlotFromLogin:
             s._probe_verdicts[s._lineage_key(
                 "1", self._EMAILS["1"], oauth.credential_fingerprint(stored)
             )] = False
-        with self._lookup(True):
-            s.switch_to("2", json_output=True)
+        with self._lookup(True), patch(
+            "claude_swap.oauth.try_fetch_usage_for_account",
+            return_value=oauth.UsageOutcome({"five_hour": {"pct": 1}}),
+        ):
+            if usage_pass:
+                s.usage_entries_by_account()
+            else:
+                s.switch_to("2", json_output=True)
 
         assert self._backup(s, "1") == live
         assert self._stash_rows(s) == []

@@ -587,31 +587,27 @@ def _is_later_copy(stored: str, live: str) -> bool:
     """Whether ``stored`` is a later copy of an account's login than ``live``:
     a later sign-in (``refreshTokenExpiresAt``, which a refresh does not
     move), else, with that date on both as one sign-in's or on neither, a
-    later access-token expiry.
+    later access-token expiry, both of them known.
 
-    A date one side lacks orders nothing and the answer is no, so the live
-    login replaces the stored one. A date that is there and is no number (text,
-    NaN) orders nothing either, and the answer is yes, so the stored copy
-    stays: the live login can be set aside, while nothing shows that the copy
-    it would overwrite is the older one.
+    A sign-in date on one side only, or a date that is no number (text, NaN),
+    orders nothing, so the answer is no and ``live`` may replace ``stored``.
     """
-    dates = []
-    for login in (stored, live):
-        data = oauth.extract_oauth_data(login) or {}
-        dates.append((data.get("refreshTokenExpiresAt"), data.get("expiresAt")))
-    for value in (*dates[0], *dates[1]):
-        if value is not None and not (
-            isinstance(value, (int, float))
-            and not isinstance(value, bool)
-            and abs(value) <= sys.float_info.max
-        ):
-            return True
-    (at, ends), (live_at, live_ends) = dates
-    if (at is None) != (live_at is None):
+    old, new = (oauth.extract_oauth_data(c) or {} for c in (stored, live))
+    try:
+        # Not float(), which reads a number out of text.
+        at, live_at, ends, live_ends = (
+            (data.get(key) or 0) + 0.0
+            for key in ("refreshTokenExpiresAt", "expiresAt")
+            for data in (old, new)
+        )
+    except (TypeError, OverflowError):
         return False
-    if at is not None and abs(at - live_at) > _LINEAGE_STAMP_JITTER_MS:
+    if bool(at) != bool(live_at):
+        return False
+    # Negated so that NaN, which fails every comparison, gets no further.
+    if not abs(at - live_at) <= _LINEAGE_STAMP_JITTER_MS:
         return at > live_at
-    return ends is not None and live_ends is not None and ends > live_ends
+    return ends > live_ends > 0
 
 
 class ClaudeAccountSwitcher:
