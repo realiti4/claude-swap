@@ -280,8 +280,7 @@ SENTINEL_NOTES = {
     USAGE_API_KEY: "API key (no quota)",
     USAGE_KEYCHAIN_UNAVAILABLE: "keychain unavailable — locked or in use; try again",
     # One sentinel, both PERMANENT_AUTH_ERRORS: `no_refresh_token` sends nothing
-    # and rotates nothing, so the note can promise neither. A static dict cannot
-    # route on the fingerprint the way `UsageStore.record` routes its log.
+    # and rotates nothing, so the note can promise neither.
     # Ends in `cswap login`: `sentinel_note` appends the slot number, and
     # `login` signs the slot in without switching to it first.
     USAGE_RELOGIN_REQUIRED: "re-login may be needed: a stored credential's refresh failed; if it persists, run: cswap login",
@@ -3450,8 +3449,8 @@ class ClaudeAccountSwitcher:
             # That POST does not cost "one retry". The generation is spent by
             # construction, so it returns invalid_grant, and the gate returns
             # before any manifest write — nothing is set aside, nothing
-            # self-heals, and at AUTH_DEAD_STRIKES=1 a live account is
-            # quarantined while its successor sits orphaned on disk.
+            # self-heals, a retry is refused the same way, and a live account
+            # is quarantined while its successor sits orphaned on disk.
             #
             # CORRUPT with no entry files falls through instead: `{}` is then
             # not a guess about a pending successor, there provably is none,
@@ -7183,8 +7182,8 @@ class ClaudeAccountSwitcher:
                 if record.sentinel is not None:
                     sentinels[num] = record.sentinel
             entries = store.entries(identities, models)
-            # A fetch that just returned invalid_grant advances the strike to the
-            # dead threshold. The pre-fetch quarantine scan above couldn't see it,
+            # A fetch that just returned invalid_grant can make the slot dead.
+            # The pre-fetch quarantine scan above couldn't see it,
             # so surface "re-login needed" in *this* pass instead of leaving the
             # slot looking merely refresh-failed until the next refresh notices.
             for num in accepted:
@@ -7288,7 +7287,8 @@ class ClaudeAccountSwitcher:
         reachable from a caller that has only a slot number — `cswap import`'s
         auto-heal, which must agree with them: the heal exists to release a
         quarantine the collectors imposed, so a different verdict means the
-        remedy the "re-login needed" message names silently does nothing.
+        remedy the "re-login may be needed" message names silently does
+        nothing.
 
         In particular the ACTIVE slot has two stored sources, and a strike may
         be bound to either (see :meth:`_entry_token_dead`). Comparing only the
@@ -7309,6 +7309,8 @@ class ClaudeAccountSwitcher:
         entry = self._usage_store.entries(ident).get(num)
         if entry is None:
             return False
+        # A login in hand waits for no second refusal: judge without the reading.
+        entry = dataclasses.replace(entry, fetched_at=None)
         is_active = num == self.current_account_number()
         # The backup is a stored source on BOTH paths — directly when idle,
         # and as _entry_token_dead's second source when active — and each
@@ -7476,9 +7478,8 @@ class ClaudeAccountSwitcher:
             # zeroes authDeadStrikes AND struckFingerprint in the PERSISTED
             # store. One momentary lock would un-quarantine a genuinely dead
             # account permanently and resume POSTing its dead grant. Holding
-            # the strike costs one pass of "re-login needed" on a row that
-            # already took AUTH_DEAD_STRIKES invalid_grants; erasing it costs
-            # the quarantine itself.
+            # the strike costs one pass of "re-login may be needed" on a row
+            # already judged dead; erasing it costs the quarantine itself.
             return True
         return bool(backup) and entry.token_dead(
             stored_fp=oauth.credential_fingerprint(backup)

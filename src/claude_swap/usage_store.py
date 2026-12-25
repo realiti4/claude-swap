@@ -28,7 +28,6 @@ batch, not one request.
 
 from __future__ import annotations
 
-import logging
 import json
 import time
 import uuid
@@ -48,8 +47,6 @@ from claude_swap.poll_policy import (
     parse_reset_ts,
 )
 from claude_swap.settings import atomic_write_json
-
-_logger = logging.getLogger("claude-swap")
 
 SCHEMA_VERSION = 2
 
@@ -226,16 +223,24 @@ RETRY_AFTER_FLOOR_CAP_S = 4500.0
 AUTH_DEAD_STRIKES = 1
 
 
-def _strike_is_suspected_race(strikes: int, fetched_at: float | None) -> bool:
+def _strike_is_suspected_race(
+    strikes: int, fetched_at: float | None, struck_fp: str | None
+) -> bool:
     """Whether to doubt this row's first strike because the row has a reading.
 
     A concurrent client can rotate a token between cswap's read and its POST,
     so one retry settles it: a success clears the count, a second strike
     condemns, a transient failure changes nothing. The reading's age does not
     matter, and an adopted reading newer than the strike says nothing about
-    this machine's login. A row with no ``fetchedAt`` gets no doubt.
+    this machine's login. A row with no ``fetchedAt`` gets no doubt. Nor does
+    a ``sha256-full:`` strike: that credential has no refresh token, so no
+    request was sent for another client to race.
     """
-    return strikes <= AUTH_DEAD_STRIKES and fetched_at is not None
+    return (
+        strikes <= AUTH_DEAD_STRIKES
+        and fetched_at is not None
+        and not (struck_fp or "").startswith("sha256-full:")
+    )
 
 
 # Fetch errors that prove the stored credential is permanently unusable (vs.
@@ -306,7 +311,7 @@ class UsageEntry:
     # passed, giving the saturated rolling-hour window time to age out.
     last_429_at: float | None = None
     # Consecutive permanent-auth failures (``invalid_grant``). At or above
-    # AUTH_DEAD_STRIKES the token is treated as dead: see ``token_dead``.
+    # AUTH_DEAD_STRIKES the token can be treated as dead: see ``token_dead``.
     auth_dead_strikes: int = 0
     # Fingerprint of the generation the strikes condemned (absent on legacy
     # rows → strikes bind unconditionally). See ``token_dead``.
@@ -384,7 +389,7 @@ class UsageEntry:
         intervening success; a row with a reading needs a second refusal (see
         ``_strike_is_suspected_race``). Such an account is quarantined: not
         fetched (see ``due_candidate`` and the collector) and surfaced as
-        "re-login needed".
+        "re-login may be needed".
 
         Strikes condemn the GENERATION that was POSTed, not the slot: when
         the caller passes the currently-stored credential's fingerprint and
@@ -395,7 +400,9 @@ class UsageEntry:
         """
         if self.auth_dead_strikes < threshold:
             return False
-        if _strike_is_suspected_race(self.auth_dead_strikes, self.fetched_at):
+        if _strike_is_suspected_race(
+            self.auth_dead_strikes, self.fetched_at, self.struck_fingerprint
+        ):
             return False
         if (
             stored_fp is not None
@@ -412,7 +419,16 @@ class UsageEntry:
         (≤ ``STALE_OK_S``, or ``trust_extended`` for deliberate staleness);
         else None (unknown). Display code reads ``last_good``/``age_s``
         directly instead — it may show older data, annotated with its age.
+
+        A struck row is unknown even while the strike is doubted: the doubt
+        keeps the slot fetchable, not a basis for a switch. That covers "token
+        expired" too, which would hold the engine on a refused active slot.
         """
+        # Imported here: json_output imports models, which imports this module.
+        from claude_swap.json_output import USAGE_TOKEN_EXPIRED
+
+        if self.auth_dead_strikes and self.sentinel in (None, USAGE_TOKEN_EXPIRED):
+            return None
         if self.sentinel is not None:
             return self.sentinel
         if (
@@ -1206,56 +1222,6 @@ class UsageStore:
                 # evidence either way and must not reset a real dead-token tally.
                 if rec.error in PERMANENT_AUTH_ERRORS:
                     row["authDeadStrikes"] = int(row.get("authDeadStrikes") or 0) + 1
-                    # Say so: this is the one place that knows the slot, the
-                    # identity and the verdict as it binds.
-                    if int(row["authDeadStrikes"]) >= AUTH_DEAD_STRIKES:
-                        _ident = identities.get(num) if identities else None
-                        # What lifts it depends on whether the bytes can rotate,
-                        # which the fingerprint tells (`sha256:` means there is
-                        # a refresh token) and `rec.error` does not.
-                        _lifted_by = (
-                            "a credential rotation clears it (automatic only "
-                            "on the active slot), so this may already be "
-                            "stale; a re-login is needed only if it persists"
-                            if (rec.struck_fp or "").startswith("sha256:")
-                            else "only a re-login replacing the stored "
-                                 "credential clears it"
-                        )
-                        # The line must match the verdict: a doubted slot is
-                        # still fetched.
-                        _doubted = _strike_is_suspected_race(
-                            int(row["authDeadStrikes"]),
-                            _num_or_none(row.get("fetchedAt")),
-                        )
-                        if _doubted:
-                            _logger.info(
-                                "Account %s (%s): a refresh answered %s, but "
-                                "the slot has a reading, so this first strike "
-                                "is DOUBTED as a race: the slot keeps being "
-                                "fetched and one retry settles it. No re-login "
-                                "is implied. Strike %s of %s.",
-                                num,
-                                (_ident[0] if _ident else "unknown"),
-                                rec.error,
-                                row["authDeadStrikes"],
-                                AUTH_DEAD_STRIKES,
-                            )
-                        else:
-                            # no_refresh_token is decided before any request,
-                            # so the line does not say the endpoint answered.
-                            _logger.warning(
-                                "Account %s (%s) is quarantined: its stored "
-                                "credential's refresh failed with %s, so it is "
-                                "not fetched and reads "
-                                "\"re-login may be needed\"; %s. Strike %s of "
-                                "%s.",
-                                num,
-                                (_ident[0] if _ident else "unknown"),
-                                rec.error,
-                                _lifted_by,
-                                row["authDeadStrikes"],
-                                AUTH_DEAD_STRIKES,
-                            )
                     # Additive field (absent/None = legacy unconditional
                     # binding). Always overwrite: a legacy writer's strike
                     # must bind unconditionally, not inherit a stale
@@ -1465,6 +1431,7 @@ def _row_eligible(
         and not _strike_is_suspected_race(
             int(row.get("authDeadStrikes") or 0),
             _num_or_none(row.get("fetchedAt")),
+            row.get("struckFingerprint"),
         )
     ):
         return False

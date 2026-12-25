@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import logging
 
 import pytest
 
@@ -1377,33 +1376,19 @@ class TestDeadTokenQuarantine:
         assert store.clear_dead_token(["1"], IDENT) == {"1"}
         assert store.record(self.OUTCOME, IDENT, claims) == set()
 
-    def test_a_credential_with_no_refresh_token_demands_a_re_login(
-        self, store, caplog
+    def test_a_credential_with_no_refresh_token_gets_no_second_try(
+        self, store, clock
     ):
-        """A BOUND strike that no rotation can lift, so the binding is not the
-        question -- rotatability is. ``no_refresh_token`` strikes too
-        (PERMANENT_AUTH_ERRORS), and ``credential_fingerprint`` falls back to a
-        full-CONTENT hash for a blob with no refresh token, which is truthy.
-        Nothing rotates those bytes: only an explicit write replaces them.
-        """
-        with caplog.at_level(logging.WARNING, logger="claude-swap"):
-            store.record({"1": FetchRecord(error="no_refresh_token",
-                                           struck_fp="sha256-full:deadbeef")},
-                         IDENT)
-        said = " ".join(r.getMessage() for r in caplog.records)
-        assert "only a re-login" in said, (
-            f"a content-hash strike was told a rotation may lift it: {said!r}"
-        )
-        assert "rotation clears it" not in said, (
-            f"a credential with no refresh token was promised a rotation: {said!r}"
-        )
-        # ARG SLOTS, not prose. Hardcoding `rec.error` renders a wrong cause
-        # forever and the sentence still reads fine; only the slot catches it.
-        slot, ident, err, remedy = caplog.records[-1].args[:4]
-        assert (slot, ident, err) == ("1", "a@x.com", "no_refresh_token"), (
-            f"the quarantine reported the wrong slot/identity/cause: "
-            f"{(slot, ident, err)!r}"
-        )
+        """No request is sent for it, so no race explains the strike, however
+        recently the row was read."""
+        store.record({"1": FetchRecord(usage=USAGE)}, IDENT)
+        store.record({"1": FetchRecord(error="no_refresh_token",
+                                       struck_fp="sha256-full:deadbeef")},
+                     IDENT)
+        clock.advance(100_000)  # past the failure backoff
+
+        assert store.entries(IDENT)["1"].token_dead()
+        assert store.reserve(["1"], IDENT, respect_plans=False) == {}
 
 
 class TestReserve:

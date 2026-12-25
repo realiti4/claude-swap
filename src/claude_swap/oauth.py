@@ -444,7 +444,7 @@ def try_refresh_oauth_credentials(
             # RFC 6749 §5.2: the verdict is the top-level ``error`` member of
             # the JSON body. A substring scan misclassifies — the marker can
             # appear inside another envelope's detail text, and a dead-token
-            # verdict at AUTH_DEAD_STRIKES=1 quarantines the slot on the
+            # verdict at AUTH_DEAD_STRIKES=1 can quarantine the slot on the
             # spot. Unparseable bodies stay transient (a misclassified
             # transient costs one retry; a misclassified permanent wrongly
             # quarantines a live token).

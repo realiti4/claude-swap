@@ -1,14 +1,18 @@
-"""A quarantine with no exit, enterable by a race.
+"""One refused refresh of a login that has a reading can be a race.
 
-`_row_eligible` refuses a struck row and `record` clears the strike only on a
-success, so a quarantined slot can never reach the fetch that would prove it
-alive. The strike can be a race artifact: a concurrent Claude Code, or another
-machine, rotating the same lineage outside every lock cswap holds.
+A concurrent Claude Code, or another machine, can rotate the same lineage
+outside every lock cswap holds, and only a fetch can prove the slot alive. So
+the row stays fetchable until a second refusal, and meanwhile gives no switch
+decision its reading.
 """
 from __future__ import annotations
 
+import json
+
 import pytest
 
+from claude_swap import oauth
+from claude_swap.autoswitch import SwitchEvent, TickOutcome
 from claude_swap.usage_store import (
     AUTH_DEAD_STRIKES,
     BACKOFF_BASE_S,
@@ -16,6 +20,7 @@ from claude_swap.usage_store import (
     UsageStore,
     _row_eligible,
 )
+from tests.test_autoswitch import EngineHarness, _usage
 
 IDENT = {"1": ("a@x.com", "")}
 
@@ -107,3 +112,77 @@ def test_a_transient_retry_does_not_erase_the_doubt(store, clock):
                          respect_plans=False), (
         "a doubted row was locked out of the fetch that would clear it"
     )
+
+
+# --- the engine decides on a doubted slot as on a refused one ---
+
+IDENTS = {"1": ("a@example.com", ""), "2": ("b@example.com", "")}
+
+
+def _two_accounts(temp_home, monkeypatch, **settings) -> EngineHarness:
+    monkeypatch.setattr("claude_swap.oauth.fetch_oauth_profile", lambda *a, **k: None)
+    h = EngineHarness(temp_home, **settings)
+    for num, (email, _org) in IDENTS.items():
+        h.seed(int(num), email, expires_at=99_999_999_999_000)
+    h.make_live("a@example.com", 1)
+    monkeypatch.setattr(h.switcher, "_live_session_pids", lambda *a: [])
+    return h
+
+
+def _record(h, num: str, **outcome) -> None:
+    h.switcher._usage_store.record({num: FetchRecord(**outcome)}, IDENTS)
+
+
+def _refuse(h, num: str) -> None:
+    creds = h.switcher.read_account_credentials(num, IDENTS[num][0])
+    _record(h, num, error="invalid_grant",
+            struck_fp=oauth.credential_fingerprint(creds))
+
+
+def test_a_doubted_slot_is_not_a_switch_target(temp_home, monkeypatch):
+    h = _two_accounts(temp_home, monkeypatch)
+    _record(h, "1", usage=_usage(95))
+    _record(h, "2", usage=_usage(10))
+    h.clock.advance(60)
+    _refuse(h, "2")
+    entries = h.switcher._usage_store.entries(IDENTS)
+    assert not entries["2"].token_dead(), "PREMISE: doubted"
+
+    assert h.tick_with_entries(entries) is not TickOutcome.SWITCHED
+    assert h.active_number() == 1
+
+
+def test_a_doubted_active_slot_with_an_expired_token_is_not_idle_held(
+    temp_home, monkeypatch
+):
+    h = _two_accounts(temp_home, monkeypatch, unhealthy_ticks=1)
+    (h.temp_home / ".claude" / ".credentials.json").write_text(json.dumps({
+        "claudeAiOauth": {"accessToken": "sk-live", "refreshToken": "rt-live",
+                          "expiresAt": 1000},
+    }))
+    _record(h, "1", usage=_usage(10))
+    _record(h, "2", usage=_usage(10))
+    h.clock.advance(10)
+    _refuse(h, "1")  # its backoff keeps this tick's fetch off the row
+    monkeypatch.setattr(
+        "claude_swap.oauth.try_fetch_usage_for_account",
+        lambda *a, **k: oauth.UsageOutcome(_usage(10)),
+    )
+
+    assert h.engine.tick() is TickOutcome.SWITCHED
+    assert h.active_number() == 2
+
+
+def test_a_doubted_active_slot_that_then_429s_fails_over(temp_home, monkeypatch):
+    h = _two_accounts(temp_home, monkeypatch, unhealthy_ticks=1)
+    _record(h, "1", usage=_usage(70))
+    h.clock.advance(400)
+    _record(h, "2", usage=_usage(10))
+    _record(h, "2", error="network")  # trusted, but no verified landing
+    _refuse(h, "1")
+    _record(h, "1", error="http-429")
+
+    outcome = h.tick_with_entries(h.switcher._usage_store.entries(IDENTS))
+
+    assert outcome is TickOutcome.SWITCHED
+    assert next(e for e in h.events if isinstance(e, SwitchEvent)).trigger == "failover"
