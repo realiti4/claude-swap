@@ -156,6 +156,26 @@ CLAUDE_CODE_MANAGED_KEYCHAIN_SERVICE = "Claude Code"
 _ACTIVE_READ_ATTEMPTS = 2
 _ACTIVE_READ_RETRY_DELAY = 0.3  # seconds between attempts
 
+# The server re-mints refreshTokenExpiresAt on every refresh of the SAME
+# lineage, with sub-second jitter, so a stamp later by less than this is a
+# rotation, not a newer login.
+LINEAGE_STAMP_JITTER_MS = 5_000
+
+
+def newer_login(a_at: "int | float | None", b_at: "int | float | None") -> bool:
+    """Whether ``a_at`` is a NEWER LOGIN than ``b_at``, not a same-lineage rotation.
+
+    Both are ``refreshTokenExpiresAt`` stamps. The server re-mints this field on
+    every refresh of the same lineage, with sub-second jitter (sign arbitrary),
+    so a stamp later by no more than ``LINEAGE_STAMP_JITTER_MS`` is that jitter,
+    not a later login. Undated on either side is no evidence.
+    """
+    return (
+        a_at is not None
+        and b_at is not None
+        and a_at - b_at > LINEAGE_STAMP_JITTER_MS
+    )
+
 # After a Keychain failure the store drops to file mode so one CLI invocation
 # can't split-brain between backends. A long-running daemon (menu bar / TUI)
 # instead re-probes this long after the last failure: far longer than any CLI
@@ -1911,10 +1931,9 @@ class CredentialStore:
     # attributed to someone other than the outgoing slot (invariant: never
     # overwrite the live store without preserving what was in it — the bytes
     # may be the only live copy of some account's refresh token). Entries are
-    # append-only base64 files with a JSON manifest carrying the
-    # classification evidence; nothing consumes them automatically — recovery
-    # is the documented `cswap login N`, and these files are
-    # forensic material for maintainers.
+    # base64 files with a JSON manifest carrying the classification evidence.
+    # The switcher drops those no login can revive or a slot already holds;
+    # `cswap login N` recovers the rest.
     #
     # Deliberately 0600 files on every platform, unlike the slot backups and
     # ``.prev``, which route to the macOS Keychain when it is in use: a failed

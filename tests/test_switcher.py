@@ -10563,12 +10563,12 @@ class TestProvenanceGuard:
         switcher, creds_store, configs_store = self._setup_two_accounts(
             temp_home, sample_sequence_data,
         )
-        backup = self._stamped("sk-1", "rt-1", 1_000, 1_700_000_000_000)
+        backup = self._stamped("sk-1", "rt-1", 1_000, 4_000_000_000_000)
         creds_store[("1", "test@example.com")] = backup
         live = json.dumps({"claudeAiOauth": {
             **tokens,
             "expiresAt": 2_000,
-            "refreshTokenExpiresAt": 1_700_000_000_700,
+            "refreshTokenExpiresAt": 4_000_000_000_700,
         }})
         patches = self._install_store_patches(
             switcher, creds_store, configs_store, {"creds": live},
@@ -11449,6 +11449,47 @@ class TestProvenanceGuard:
         assert len(entries) == 1
         assert next(iter(entries.values()))["reason"] == "unresolved"
         assert any("could not be verified" in w for w in op["warnings"])
+
+    def test_the_sweep_keeps_a_login_that_moved_after_the_lookup(
+        self, temp_home, mock_claude_config, sample_sequence_data,
+    ):
+        """The lookup resolved EARLIER bytes to slot 1, then the store moved to
+        slot 3's login. A row tagged with slot 1's identity would let the sweep
+        drop it: the only copy of slot 3's login."""
+        self._add_third_slot(sample_sequence_data)
+        switcher, creds_store, configs_store = self._setup_two_accounts(
+            temp_home, sample_sequence_data,
+        )
+
+        def login(refresh, access_expires_at, **extra):
+            return json.dumps({"claudeAiOauth": {
+                "accessToken": "sk-" + refresh, "refreshToken": refresh,
+                "expiresAt": access_expires_at,
+                "refreshTokenExpiresAt": 4_000_000_000_000, **extra}})
+
+        creds_store[("1", "test@example.com")] = login("rt-1", 600)
+        # Later than the live login, so the switch leaves slot 3's backup.
+        creds_store[("3", "account3@example.com")] = login("rt-3-stored", 1_000)
+        live_state = {"creds": login("rt-3-live", 500, accountUuid="uuid-3")}
+        patches = self._install_store_patches(
+            switcher, creds_store, configs_store, live_state,
+        )
+        try:
+            with patch.object(switcher, "list_accounts"):
+                switcher._perform_switch("2", emit_output=False, provenance={
+                    "live": login("rt-1-earlier", 400),
+                    "resolved": {"uuid": "uuid-1", "organizationUuid": "org-1"},
+                })
+            (entry_id, row), = switcher.list_unclaimed_credentials().items()
+            assert row["resolvedIdentity"] is None
+            data = switcher._get_sequence_data()
+            data["accounts"]["1"]["organizationUuid"] = "org-1"
+            switcher._write_json(switcher.sequence_file, data)
+            switcher._sweep_unclaimed_stash(live_slots={"1"})
+            assert set(switcher.list_unclaimed_credentials()) == {entry_id}
+        finally:
+            for p in patches:
+                p.stop()
 
 
 class TestSelfSwitchProvenance:
@@ -12520,6 +12561,287 @@ class TestUuidConflictClassification:
         assert any(
             "does not match a managed account" in w for w in op["warnings"]
         )
+
+
+class TestUnclaimedStashSweep:
+    """The stash sweep drops a row only on a positive verdict, and keeps
+    every other one."""
+
+    def _switcher(self, temp_home):
+        switcher = ClaudeAccountSwitcher()
+        switcher.platform = Platform.LINUX
+        switcher._setup_directories()
+        switcher._init_sequence_file()
+        return switcher
+
+    def _ms(self, days):
+        return int((time.time() + days * 86400) * 1000)
+
+    def _creds(
+        self, refresh_token, refresh_expires_at, access_expires_at=None,
+        access="sk-a",
+    ):
+        payload = {
+            "accessToken": access, "refreshToken": refresh_token,
+            "refreshTokenExpiresAt": refresh_expires_at,
+        }
+        if access_expires_at is not None:
+            payload["expiresAt"] = access_expires_at
+        return json.dumps({"claudeAiOauth": payload})
+
+    def _add_slot(self, switcher, num, creds, org="org-1", uuid=None):
+        email = f"slot{num}@example.com"
+        data = switcher._get_sequence_data()
+        data["accounts"][num] = {
+            "email": email, "organizationUuid": org,
+            "uuid": uuid or f"uuid-{num}",
+        }
+        switcher._write_json(switcher.sequence_file, data)
+        switcher._store._write_account_credentials(num, email, creds)
+
+    def _stash(self, switcher, creds, uuid=None, org="org-1", **context):
+        if uuid is not None:
+            context["resolvedIdentity"] = {"uuid": uuid, "organizationUuid": org}
+        return switcher._store._write_unclaimed_credential(
+            creds, {"reason": "foreign", **context},
+        )
+
+    def test_drops_a_row_whose_two_tokens_have_expired(self, temp_home, caplog):
+        switcher = self._switcher(temp_home)
+        entry_id = self._stash(
+            switcher, self._creds("dead-rt", self._ms(-1), self._ms(-1)),
+        )
+        with caplog.at_level(logging.INFO, logger="claude-swap"):
+            switcher._sweep_unclaimed_stash()
+        assert entry_id not in switcher.list_unclaimed_credentials()
+        assert f"{entry_id}: its refresh token has expired" in caplog.text
+
+    def test_keeps_a_row_whose_access_token_still_works(self, temp_home):
+        switcher = self._switcher(temp_home)
+        entry_id = self._stash(
+            switcher, self._creds("dead-rt", self._ms(-1), self._ms(1)),
+        )
+        switcher._sweep_unclaimed_stash()
+        assert entry_id in switcher.list_unclaimed_credentials()
+
+    def test_drops_a_credential_a_slot_already_stores(self, temp_home, caplog):
+        """The refresh token names the login: a rotated access token beside
+        it is the same credential."""
+        switcher = self._switcher(temp_home)
+        self._add_slot(
+            switcher, "3",
+            self._creds("shared-rt", self._ms(20), access="sk-stored"),
+        )
+        entry_id = self._stash(
+            switcher,
+            self._creds("shared-rt", self._ms(20), access="sk-stashed"),
+        )
+        with caplog.at_level(logging.INFO, logger="claude-swap"):
+            switcher._sweep_unclaimed_stash()
+        assert entry_id not in switcher.list_unclaimed_credentials()
+        assert f"{entry_id}: Account-3 already stores" in caplog.text
+
+    @pytest.mark.parametrize("row_org, dropped", [
+        ("org-two", False), ("org-one", True),
+    ], ids=["the-other-organizations", "the-same-organization"])
+    def test_supersedes_within_one_organization_only(
+        self, temp_home, caplog, row_org, dropped,
+    ):
+        """One account in two organizations is two slots. The stamps sit
+        within the rotation jitter, so they are one sign-in."""
+        switcher = self._switcher(temp_home)
+        stamp = self._ms(30)
+        self._add_slot(
+            switcher, "1", self._creds("one-rt", stamp + 2000, self._ms(2)),
+            org="org-one", uuid="uuid-me",
+        )
+        self._add_slot(
+            switcher, "2", self._creds("two-rt", self._ms(5), self._ms(2)),
+            org="org-two", uuid="uuid-me",
+        )
+        entry_id = self._stash(
+            switcher, self._creds("row-rt", stamp, self._ms(1)),
+            uuid="uuid-me", org=row_org,
+        )
+        with caplog.at_level(logging.INFO, logger="claude-swap"):
+            switcher._sweep_unclaimed_stash(live_slots={"1", "2"})
+        assert (entry_id not in switcher.list_unclaimed_credentials()) is dropped
+        assert ("Account-1 holds a newer generation" in caplog.text) is dropped
+
+    @pytest.mark.parametrize("row_refresh", [
+        "slot-new-rt", "row-rt",
+    ], ids=["the-same-login", "an-earlier-generation"])
+    def test_keeps_a_row_only_the_live_login_supersedes(
+        self, temp_home, row_refresh,
+    ):
+        """A collect pass hands the active slot the live login as its
+        credential. That is not a stored copy: the backup decides."""
+        switcher = self._switcher(temp_home)
+        self._add_slot(switcher, "4", self._creds("backup-rt", self._ms(5)))
+        stamp = self._ms(30)
+        entry_id = self._stash(
+            switcher, self._creds(row_refresh, stamp, self._ms(1)),
+            uuid="uuid-4",
+        )
+        live = self._creds("slot-new-rt", stamp, self._ms(2))
+        switcher._sweep_unclaimed_stash(
+            live_slots={"4"},
+            slot_creds={"4": ("slot4@example.com", live)},
+        )
+        assert entry_id in switcher.list_unclaimed_credentials()
+
+    def test_a_sweep_that_drops_nothing_reads_each_backup_once(
+        self, temp_home,
+    ):
+        """On macOS a read can be a Keychain call, and a kept row stays for
+        many passes."""
+        switcher = self._switcher(temp_home)
+        stamp = self._ms(30)
+        self._add_slot(
+            switcher, "4", self._creds("slot-rt", stamp, self._ms(1)),
+        )
+        for refresh_token in ("row-rt", "other-row-rt"):
+            self._stash(
+                switcher, self._creds(refresh_token, stamp, self._ms(2)),
+                uuid="uuid-4",
+            )
+        with patch.object(
+            switcher, "_read_account_credentials",
+            wraps=switcher._read_account_credentials,
+        ) as read:
+            switcher._sweep_unclaimed_stash(live_slots={"4"})
+        assert [c.args[0] for c in read.call_args_list] == ["4"]
+        assert len(switcher.list_unclaimed_credentials()) == 2
+
+    def test_keeps_an_earlier_sign_in_beside_a_later_one(self, temp_home):
+        """A slot with no dead-login verdict is not proven alive, so an
+        earlier sign-in of its account may be the only one that works."""
+        switcher = self._switcher(temp_home)
+        self._add_slot(
+            switcher, "4", self._creds("slot-rt", self._ms(30), self._ms(2)),
+        )
+        entry_id = self._stash(
+            switcher, self._creds("row-rt", self._ms(10), self._ms(1)),
+            uuid="uuid-4",
+        )
+        switcher._sweep_unclaimed_stash(live_slots={"4"})
+        assert entry_id in switcher.list_unclaimed_credentials()
+
+    def test_keeps_a_row_that_is_the_later_rotation(self, temp_home):
+        """``expiresAt`` orders the generations of one sign-in: the row holds
+        the only unspent refresh token."""
+        switcher = self._switcher(temp_home)
+        stamp = self._ms(30)
+        self._add_slot(
+            switcher, "4", self._creds("slot-rt", stamp, self._ms(1)),
+        )
+        entry_id = self._stash(
+            switcher, self._creds("row-rt", stamp, self._ms(2)), uuid="uuid-4",
+        )
+        switcher._sweep_unclaimed_stash(live_slots={"4"})
+        assert entry_id in switcher.list_unclaimed_credentials()
+
+    def test_keeps_a_row_whose_own_slot_is_not_live(self, temp_home):
+        """Another slot being live says nothing about the row's slot."""
+        switcher = self._switcher(temp_home)
+        stamp = self._ms(30)
+        self._add_slot(
+            switcher, "4", self._creds("slot-rt", stamp, self._ms(2)),
+        )
+        entry_id = self._stash(
+            switcher, self._creds("row-rt", stamp, self._ms(1)), uuid="uuid-4",
+        )
+        switcher._sweep_unclaimed_stash(live_slots={"5"})
+        assert entry_id in switcher.list_unclaimed_credentials()
+
+    def test_never_drops_a_consume_gate_row_as_superseded(
+        self, temp_home, caplog,
+    ):
+        """A ``consumedFp`` row is ``_adopt_stashed_successor``'s to write
+        back, and the advice to purge it would be wrong."""
+        switcher = self._switcher(temp_home)
+        stamp = self._ms(30)
+        self._add_slot(
+            switcher, "4", self._creds("slot-rt", stamp, self._ms(2)),
+        )
+        entry_id = self._stash(
+            switcher, self._creds("row-rt", stamp, self._ms(1)), uuid="uuid-4",
+            configSlot="4", consumedFp="some-prior-generation-fp",
+        )
+        with caplog.at_level(logging.WARNING, logger="claude-swap"):
+            switcher._sweep_unclaimed_stash(live_slots={"4"})
+        assert entry_id in switcher.list_unclaimed_credentials()
+        assert "kept: no slot stores them" not in caplog.text
+
+    def test_reports_the_rows_it_keeps_once(self, temp_home, caplog):
+        switcher = self._switcher(temp_home)
+        self._add_slot(switcher, "1", self._creds("slot-1-rt", self._ms(20)))
+        entry_id = self._stash(
+            switcher, self._creds("nobody-knows-rt", self._ms(20)),
+        )
+        with caplog.at_level(logging.WARNING, logger="claude-swap"):
+            switcher._sweep_unclaimed_stash()
+            switcher._sweep_unclaimed_stash()
+        assert entry_id in switcher.list_unclaimed_credentials()
+        assert caplog.text.count("1 unclaimed credential(s) kept") == 1
+
+    def test_a_failed_sweep_never_fails_the_stash(self, temp_home):
+        """A successful stash is the licence to overwrite the live store."""
+        switcher = self._switcher(temp_home)
+        with patch.object(
+            switcher, "_sweep_unclaimed_stash", side_effect=OSError("disk full"),
+        ) as sweep:
+            entry_id = switcher._stash_live_credential(
+                self._creds("fresh-rt", self._ms(20)), "foreign", "1", None,
+            )
+        sweep.assert_called_once_with()
+        assert entry_id in switcher.list_unclaimed_credentials()
+
+    def test_a_collect_pass_sweeps_with_its_live_slots(self, temp_home):
+        """A slot with a dead-login verdict is not among them."""
+        switcher = self._switcher(temp_home)
+        switcher._usage_store.record(
+            {"3": FetchRecord(error="invalid_grant")},
+            {"3": ("dead@example.com", "")},
+        )
+        live = self._creds("live-rt", self._ms(30))
+        dead = self._creds("dead-rt", self._ms(30), 1)
+        info = [
+            (2, "live@example.com", "Org", "", False, live, ""),
+            (3, "dead@example.com", "Org", "", False, dead, ""),
+        ]
+        with patch.object(switcher, "_sweep_unclaimed_stash") as sweep:
+            switcher._collect_usage_entries(info, fetch=set())
+        sweep.assert_called_once_with(
+            live_slots={"2"},
+            slot_creds={
+                "2": ("live@example.com", live),
+                "3": ("dead@example.com", dead),
+            },
+        )
+
+    def test_the_single_slot_pass_never_sweeps(self, temp_home):
+        """A one-slot map would keep rows that a full pass drops."""
+        switcher = self._switcher(temp_home)
+        with patch.object(
+            switcher, "_read_active_credentials",
+            return_value=ActiveCredentials("", False, False),
+        ), patch.object(switcher, "_sweep_unclaimed_stash") as sweep:
+            switcher._active_account_usage("1", "a@example.com", "")
+        sweep.assert_not_called()
+
+    def test_a_failed_sweep_never_fails_the_collect_pass(
+        self, temp_home, caplog,
+    ):
+        switcher = self._switcher(temp_home)
+        live = self._creds("live-rt", self._ms(30))
+        info = [(2, "live@example.com", "Org", "", False, live, "")]
+        with patch.object(
+            switcher, "_sweep_unclaimed_stash", side_effect=OSError("disk full"),
+        ), caplog.at_level(logging.WARNING, logger="claude-swap"):
+            entries = switcher._collect_usage_entries(info, fetch=set())
+        assert "2" in entries
+        assert "sweeping the unclaimed stash" in caplog.text
 
 
 class TestStashStorageHardening:

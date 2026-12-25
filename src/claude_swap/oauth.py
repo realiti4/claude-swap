@@ -307,11 +307,28 @@ def login_expiry_clock(expires_at: float, now: float | None = None) -> str:
 
 def is_oauth_token_expired(expires_at: object) -> bool:
     """Return whether an OAuth token is expired or about to expire."""
-    if not isinstance(expires_at, (int, float)):
+    if not isinstance(expires_at, (int, float)) or (
+        isinstance(expires_at, float) and not math.isfinite(expires_at)
+    ):
         return False
 
     now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
     return now_ms + OAUTH_EXPIRY_BUFFER_MS >= int(expires_at)
+
+
+def refresh_token_spent(credentials: str) -> bool:
+    """Has this credential's own refresh token expired?
+
+    Unknown is not expired: non-JSON, JSON with no ``claudeAiOauth`` object,
+    and a missing or unusable stamp all answer False.
+    """
+    expires_at = _refresh_token_expires_at_ms(credentials)
+    # Below 1e11 the number is epoch seconds, not milliseconds.
+    return (
+        expires_at is not None
+        and expires_at >= 1e11
+        and is_oauth_token_expired(expires_at)
+    )
 
 
 @dataclass(frozen=True)

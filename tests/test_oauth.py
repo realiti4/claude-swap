@@ -3094,3 +3094,21 @@ class TestLoginExpiresAtIso:
     ])
     def test_anything_but_a_positive_epoch_is_unknown(self, creds):
         assert oauth.login_expires_at_iso(creds) is None
+
+
+class TestRefreshTokenSpent:
+    """A login is past its end only on a readable millisecond stamp."""
+
+    @pytest.mark.parametrize("stamp, spent", [
+        (1_600_000_000_000, True),
+        # Epoch seconds, not milliseconds.
+        (1_600_000_000, False),
+    ], ids=["a-past-stamp", "epoch-seconds"])
+    def test_only_a_past_millisecond_stamp_is_spent(self, stamp, spent):
+        creds = json.dumps({"claudeAiOauth": {"refreshTokenExpiresAt": stamp}})
+        assert oauth.refresh_token_spent(creds) is spent
+
+
+@pytest.mark.parametrize("expires_at", [float("inf"), float("nan")])
+def test_a_non_finite_access_expiry_is_not_expired(expires_at):
+    assert oauth.is_oauth_token_expired(expires_at) is False

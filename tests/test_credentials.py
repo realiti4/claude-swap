@@ -661,3 +661,11 @@ class TestSecureStorageOverride:
         store = CredentialStore(_Host(tmp_path / "backups"))
         assert store._read_active_credentials().value == SECURE_PROFILE_CREDS
         assert seen == [keychain_service_name(str(secure))]
+
+
+def test_newer_login_is_one_past_the_rotation_jitter():
+    from claude_swap.credentials import LINEAGE_STAMP_JITTER_MS, newer_login
+
+    assert not newer_login(LINEAGE_STAMP_JITTER_MS, 0)
+    assert newer_login(LINEAGE_STAMP_JITTER_MS + 1, 0)
+    assert not newer_login(None, 0)
