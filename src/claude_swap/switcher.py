@@ -5694,24 +5694,20 @@ class ClaudeAccountSwitcher:
         if not self.sequence_file.exists():
             raise ConfigError("No accounts are managed yet")
 
-        # Ensure org fields are migrated before resolving accounts
-        self._get_sequence_data_migrated()
-
-        # The list a number was chosen from, when the address names several.
-        asked = None
+        # One read names the account. The slot must still hold it under the lock.
+        data = self._get_sequence_data_migrated() or {}
 
         # Resolve identifier
         if not identifier.isdigit():
-            is_alias = self._find_account_by_alias(identifier) is not None
+            is_alias = self._find_account_by_alias(identifier, data) is not None
             if not is_alias and not self._validate_email(identifier):
                 raise ValidationError(f"Invalid account identifier: {identifier}")
 
             # For email identifiers, handle ambiguous matches interactively.
             # Aliases are unique by construction, so they never hit this.
             if not is_alias:
-                data = self._get_sequence_data()
                 matches = [
-                    num for num, acc in (data or {}).get("accounts", {}).items()
+                    num for num, acc in data.get("accounts", {}).items()
                     if acc.get("email") == identifier
                 ]
                 if len(matches) > 1 and assume_yes:
@@ -5734,21 +5730,18 @@ class ClaudeAccountSwitcher:
                         print(dimmed("Cancelled"))
                         return
                     identifier = choice
-                    asked = data
 
-        account_num = self._resolve_account_identifier(identifier)
+        account_num = self._resolve_account_identifier(identifier, data)
         if not account_num:
             raise AccountNotFoundError(
                 f"No account found with identifier: {identifier}"
             )
 
-        data = self._get_sequence_data()
         account_info = data.get("accounts", {}).get(account_num)
 
         if not account_info:
             raise AccountNotFoundError(f"Account-{account_num} does not exist")
 
-        asked = asked or data
         email = account_info.get("email")
         active_account = data.get("activeAccountNumber")
 
@@ -5776,7 +5769,7 @@ class ClaudeAccountSwitcher:
                 return
 
         with FileLock(self.lock_file):
-            self._remove_account_locked(account_num, asked, desktop_dir, shown)
+            self._remove_account_locked(account_num, data, desktop_dir, shown)
 
     def _remove_account_locked(
         self, account_num: str, asked: dict, desktop_dir: Path, shown: dict | None

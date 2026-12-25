@@ -604,9 +604,12 @@ def test_remove_acts_on_the_row_of_its_menu_item(temp_home, monkeypatch, moved):
     if moved:
         ClaudeAccountSwitcher().swap_accounts("1", "2")
         redraw()
+    apps[0].refresh_async = MagicMock()
 
     pick(None)
 
+    # After a refusal too.
+    apps[0].refresh_async.assert_called_once_with()
     assert alerts[0].startswith("Remove account 2 (me@x.com [org-two])?")
     if moved:
         assert (
