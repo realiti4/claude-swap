@@ -29,6 +29,8 @@ classifiers = [
 
 [project.optional-dependencies]
 menubar = ["rumps>=0.4.0"]
+# A floor: older releases lack functions claude-swap calls by name.
+pin = ["cswap-pin>=0.1.446"]
 
 [project.urls]
 Homepage = "https://github.com/realiti4/claude-swap"

@@ -18,6 +18,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Literal
 
+from claude_swap import pin_package
 from claude_swap.printer import warning as print_warning
 
 OAUTH_BETA_HEADER = "oauth-2025-04-20"
@@ -130,7 +131,18 @@ def open_no_redirect(req: urllib.request.Request, timeout: float):
     own, the refresh came back as ``invalid_grant`` or with the second
     server's token, as that server answered.
     """
-    return _no_redirect_opener().open(req, timeout=timeout)
+    # The pin's proxy re-signs the API host, and only the package knows what to
+    # trust there. The token refresh goes to another host.
+    context = (
+        pin_package.ask("client_ssl_context")
+        if req.host == "api.anthropic.com"
+        else None
+    )
+    if context is None:
+        return _no_redirect_opener().open(req, timeout=timeout)
+    return urllib.request.build_opener(
+        _NoRedirect, urllib.request.HTTPSHandler(context=context)
+    ).open(req, timeout=timeout)
 
 
 def extract_access_token(credentials: str) -> str | None:

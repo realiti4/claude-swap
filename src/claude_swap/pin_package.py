@@ -15,14 +15,14 @@ if TYPE_CHECKING:
 _logger = logging.getLogger("claude-swap")
 
 
-def ask(name: str, *args):
-    """``cswap_pin.proxy.<name>(*args)``; None with no package or on failure."""
+def ask(name: str, *args, **kwargs):
+    """``cswap_pin.proxy.<name>(*args, **kwargs)``; None with no package or on failure."""
     try:
         if importlib.util.find_spec("cswap_pin") is None:
             return None
         from cswap_pin import proxy
 
-        return getattr(proxy, name)(*args)
+        return getattr(proxy, name)(*args, **kwargs)
     except (KeyboardInterrupt, SystemExit):
         raise
     except BaseException as e:

@@ -73,7 +73,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, NoReturn
 
-from claude_swap import macos_keychain, pin_package, spawn
+from claude_swap import macos_keychain, pin, pin_package, spawn
 from claude_swap.claude_locks import proper_lockfile
 from claude_swap.exceptions import (
     AccountNotFoundError,
@@ -1102,7 +1102,10 @@ class SessionManager:
         resident as a thin wrapper and mirror claude's exit code.
         """
         argv = [claude_bin, *claude_args]
-        env = pin_package.ask("launch_env", self.switcher, env) or env
+        wired = pin_package.ask("launch_env", self.switcher, env)
+        if not wired:
+            pin.undo_before_launch(self.switcher)
+        env = wired or env
         if sys.platform == "win32":
             try:
                 rc = subprocess.run(argv, env=env).returncode

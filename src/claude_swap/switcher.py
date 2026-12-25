@@ -5847,6 +5847,14 @@ class ClaudeAccountSwitcher:
                 f"Account-{account_num} was not removed."
             ) from e
 
+        # Before the account goes: a pin that outlives it names nobody.
+        org_uuid = account_info.get("organizationUuid", "") or ""
+        if pin.pinned_identity(self) == (email, org_uuid):
+            try:
+                warning(f"Cloud pin: {pin.clear_pin(self)[1]}")
+            except Exception as e:  # noqa: BLE001 - the removal goes on
+                warning(f"Cloud pin not cleared ({e}); run `cswap pin --clear`")
+
         # Remove backup files
         self._delete_account_files(account_num, email)
 
@@ -10520,6 +10528,19 @@ class ClaudeAccountSwitcher:
         # waited stops the purge here, before anything is deleted.
         with desktop.starts_held():
             desktop.ensure_none_open(self.backup_dir)
+
+            # The pin first: the receipts that undo its wiring are in the
+            # backup directory, the config that carries it is not.
+            wired = pin.wired_env_keys(self)
+            try:
+                if wired or pin.pinned_identity(self):
+                    pin.clear_pin(self)
+            except Exception as e:  # noqa: BLE001 - the purge goes on
+                warning(f"Could not clear the cloud pin: {e}")
+            for path, keys in pin.env_keys_survive(wired).items():
+                warning(
+                    f"Could not remove the cloud pin wiring. Edit {path} and "
+                    f"delete from its \"env\" block: {', '.join(keys)}")
 
             # Remove credentials. On macOS backups may be in the Keychain and/or .enc
             # files (auto-fallback), so clean both; Linux/WSL/Windows are file-only.
