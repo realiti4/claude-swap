@@ -191,6 +191,14 @@ def _all_above_margin_met(candidate_headroom: float, active_headroom: float) -> 
     return candidate_headroom >= required
 
 
+class _EngineStopped(Exception):
+    """``stop()`` landed during a tick, which gives up at its next step.
+
+    ``stop()`` only asks: the tick runs on, and the caller may have started the
+    next engine already. An exception, so that a stop is never taken for a
+    usage read that answered nothing and counted as unhealthy."""
+
+
 # Adaptive scheduling: the baseline request volume is O(1) per tick — the
 # active account plus ONE due candidate (stalest data first) — instead of
 # every account in parallel, and the per-account cadence itself (movement,
@@ -999,6 +1007,9 @@ class AutoSwitchEngine:
             outcome = self._tick_inner()
             self._persist_health_counters(self._health_account)
             return outcome
+        except _EngineStopped:
+            self._emit(NoSwitchEvent(reason="engine-stopped"))
+            return TickOutcome.NO_ACTION
         except ClaudeSwitchError as e:
             self._emit(ErrorEvent(message=str(e), transient=True))
             return TickOutcome.ERROR
@@ -1150,6 +1161,9 @@ class AutoSwitchEngine:
         self._sleep_until_ts = None
         self._blocked_wait_long = False
         self._idle_hold_slow = False
+        if self._stop.is_set():
+            # Before anything below writes state or spends a refresh grant.
+            raise _EngineStopped()
         settings = self.settings
         priority_mode = settings.strategy == "priority-consume-first"
         state = self._read_state()
@@ -1568,6 +1582,8 @@ class AutoSwitchEngine:
             # once the count and the cooldown allow a move, so the ticks
             # spent waiting keep every peer on its own poll plan. The active
             # row is left to its own backoff.
+            if self._stop.is_set():
+                raise _EngineStopped()
             entries = self.switcher.usage_entries_by_account(
                 fetch=set(oauth_candidates)
             )
@@ -1620,6 +1636,8 @@ class AutoSwitchEngine:
             # deliberately NOT re-classified if the fresh active crossed the
             # threshold: a still-qualifying sooner target switches anyway,
             # and otherwise the next tick escalates normally and escapes.
+            if self._stop.is_set():
+                raise _EngineStopped()
             entries = self.switcher.usage_entries_by_account(
                 fetch={current, *candidates}
             )
@@ -1761,6 +1779,9 @@ class AutoSwitchEngine:
         transient_failure = False
         systemic = ""
         for num in ordered:
+            if self._stop.is_set():
+                # Between candidates: each freshen can take a refresh POST.
+                raise _EngineStopped()
             email = self.switcher.account_email(num)
             if trigger == "consume-first" or (priority_mode and num in oauth_candidates):
                 # The phase-2 refetch is best-effort: the collector refuses
@@ -1791,6 +1812,14 @@ class AutoSwitchEngine:
                 # quarantine writes — freshening is a mutation.
                 return self._perform(num, email, trigger, left_snapshot)
             status = self._freshen_target(num, email)
+            if self._stop.is_set():
+                # Before the status branches: the last candidate has no next
+                # pass to notice the stop.
+                if status == "identity-conflict":
+                    # Still recorded: only this refresh can tell, and the
+                    # saved token would pass the next engine's check.
+                    self._quarantine(num, email, "identity-conflict")
+                raise _EngineStopped()
             if status == "identity-conflict":
                 # The slot's credential is alive but belongs to a different
                 # account — switching onto it would silently run the wrong
@@ -2709,6 +2738,10 @@ class AutoSwitchEngine:
                 pick = due_candidate(disabled, pre, now)
             if pick is not None:
                 plan.add(pick)
+        # A stop during the reads above ends the tick before it goes to the
+        # network.
+        if self._stop.is_set():
+            raise _EngineStopped()
         entries = self.switcher.usage_entries_by_account(
             fetch=plan,
             # A candidate-style plan on the active slot is deliberately
@@ -2776,6 +2809,8 @@ class AutoSwitchEngine:
                     and planned_headroom <= 0
                 ):
                     escalation_fetch.remove(num)
+            if self._stop.is_set():
+                raise _EngineStopped()
             entries = self.switcher.usage_entries_by_account(
                 fetch=escalation_fetch
             )
@@ -2831,6 +2866,10 @@ class AutoSwitchEngine:
                 )
                 return TickOutcome.NO_ACTION
 
+            # Last check, under the state lock, so another engine cannot
+            # switch between it and ours.
+            if self._stop.is_set():
+                raise _EngineStopped()
             result = self.switcher.switch_to(number, json_output=True)
             if not result or not result.get("switched"):
                 self._emit(
@@ -3002,7 +3041,8 @@ class AutoSwitchEngine:
     def stop(self) -> None:
         """Ask ``run_loop`` to exit; wakes it from any sleep. Safe to call
         before the loop starts — the stop is never cleared, so the loop
-        exits immediately (engines are single-use)."""
+        exits immediately (engines are single-use). A tick in progress gives up
+        at its next step; a switch already begun is completed."""
         self._stop.set()
         self._wake.set()
 
