@@ -18262,6 +18262,12 @@ class TestALoginLandsInItsOwnSlot:
         assert self._owner_backup(s) == dead
         assert s._slot_token_dead("1", "c@example.com")
 
+    def test_a_slot_with_no_strike_costs_no_credential_read(self, s):
+        with patch.object(s, "_read_account_credentials_ex") as read:
+            assert s._slot_token_dead("1", "c@example.com") is False
+
+        read.assert_not_called()
+
     def test_a_condemned_login_is_not_taken_back(self, s):
         kept = self._blob("rt-kept")
         s._write_account_credentials("1", "c@example.com", kept)

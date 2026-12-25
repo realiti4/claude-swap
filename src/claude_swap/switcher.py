@@ -559,18 +559,6 @@ def _label_token_status(source: str, credentials: str) -> str | None:
     return f"{source}: {status}"
 
 
-def _refresh_expiry(blob: str) -> "float | None":
-    """A credential's ``refreshTokenExpiresAt``, or None when it carries none.
-
-    A refresh does not extend this field, only a fresh sign-in mints a new
-    one, so it orders sign-ins and never two generations of one. A lifetime
-    shortened server-side would let an earlier sign-in outrank a later one;
-    the credential carries no sign-in time to check that against.
-    """
-    v = (oauth.extract_oauth_data(blob) or {}).get("refreshTokenExpiresAt")
-    return v if isinstance(v, (int, float)) else None
-
-
 def _fingerprint_head(fingerprint: str | None) -> str:
     """The part of a credential fingerprint that goes in a log line: "sha256:"
     and 12 hex digits, as ``oauth``'s refresh lines print it and as a row's
@@ -4310,13 +4298,15 @@ class ClaudeAccountSwitcher:
                 == oauth.credential_fingerprint(creds)
             ):
                 return True  # already there; re-writing only shifts .prev
-            # ``_refresh_expiry`` orders sign-ins, so a later one replaces even
-            # a healthy login. Equal or undated orders nothing, and the live
-            # and stored logins can differ for a moment during a switch, so a
-            # healthy slot then keeps its own, unless the live one is that
-            # sign-in renewed, which leaves the stored one spent. A dead slot
-            # refuses only an older sign-in.
-            stored_at, creds_at = _refresh_expiry(stored), _refresh_expiry(creds)
+            # ``refreshTokenExpiresAt`` orders sign-ins (a refresh does not
+            # move it, jitter aside), so a later one replaces even a healthy
+            # login. Equal or undated orders nothing, and the live and stored
+            # logins can differ for a moment during a switch, so a healthy
+            # slot then keeps its own, unless the live one is that sign-in
+            # renewed, which leaves the stored one spent. A dead slot refuses
+            # only an older sign-in.
+            stored_at = oauth._refresh_token_expires_at_ms(stored)
+            creds_at = oauth._refresh_token_expires_at_ms(creds)
             # ``stored`` is the owner's backup and ``creds`` the incoming live
             # login, so judge the backup whatever slot the live login names.
             if stored and not self._slot_token_dead(
@@ -4351,15 +4341,12 @@ class ClaudeAccountSwitcher:
                 # it spent. Another login, or a store that cannot be read,
                 # leaves it possibly the only copy, so it is written.
                 live = self._read_credentials() or ""
-                renewed_at = _refresh_expiry(live)
+                renewed_at = oauth._refresh_token_expires_at_ms(live)
                 if (
                     oauth.credential_fingerprint(live)
                     != oauth.credential_fingerprint(creds)
                     and None not in (renewed_at, creds_at)
-                    and not (
-                        newer_login(renewed_at, creds_at)
-                        or newer_login(creds_at, renewed_at)
-                    )
+                    and abs(renewed_at - creds_at) <= LINEAGE_STAMP_JITTER_MS
                 ):
                     return False
                 self._write_account_credentials(owner, owner_email, creds)
@@ -7490,6 +7477,8 @@ class ClaudeAccountSwitcher:
         entry = self._usage_store.entries(ident).get(num)
         if entry is None:
             return False
+        if entry.auth_dead_strikes == 0:
+            return False  # never dead unstruck, so skip the Keychain reads
         if is_active is None:
             is_active = num == self.current_account_number()
         # The backup is a stored source on BOTH paths — directly when idle,
