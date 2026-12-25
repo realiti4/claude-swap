@@ -32,6 +32,7 @@ References (claude-code 2.1.218 bundle): the ``uKi`` lock-options helper
 
 from __future__ import annotations
 
+import errno
 import logging
 import os
 import random
@@ -61,14 +62,14 @@ TOUCH_INTERVAL_S = 3.0
 DEFAULT_TIMEOUT_S = 9.0
 # A short back-off after an arm declines, so the retry loop cannot spin hot.
 _DECLINE_BACKOFF_S = 0.05
-# A stale-lock takeover is a stat followed by an rmdir, and two waiters that
-# both saw the same dead holder could each run it: the second rmdir then hit
+# A stale-lock takeover is a stat followed by an rmdir or rename, and two waiters
+# that both saw the same dead holder could each run it: the second one then hit
 # the first waiter's fresh lock (#420). Takeovers are serialized through this
 # sibling directory and re-check staleness inside it. Claude Code never looks
 # at it, so the lock protocol itself is unchanged.
 TAKEOVER_SUFFIX = ".takeover"
-# The takeover directory is held for one stat + rmdir; older than this, its
-# holder died mid-takeover.
+# The takeover directory is held for one stat + rmdir or rename; older than this,
+# its holder died mid-takeover.
 TAKEOVER_STALENESS_S = 5.0
 
 _logger = logging.getLogger("claude-swap")
@@ -110,11 +111,37 @@ def _nap(want: float, start: float, timeout: float) -> None:
         time.sleep(min(want, left))
 
 
-def _remove_if_still_stale(lock_dir: Path, staleness: float) -> bool:
-    """Remove ``lock_dir`` if it is still stale, under the takeover directory.
+def _clear_dead_dir(path: Path, staleness: float) -> bool:
+    """Remove a dead holder's directory, renaming it aside if it is not empty.
 
-    Returns True if this call removed it. False means another waiter is mid-
-    takeover, the lock was already gone or retaken, or it can't be removed.
+    ``rmdir`` cannot remove a directory holding a file, and no file is deleted,
+    so the whole directory moves to ``<name>.set-aside-<ns>``. The name
+    follows the ``.oauth_refresh.lock.set-aside-`` string in Claude Code 2.1.354.
+
+    Returns False, leaving the directory in place, if it is no longer older
+    than ``staleness`` when the rename is due.
+    """
+    try:
+        os.rmdir(path)
+    except OSError as e:
+        if e.errno != errno.ENOTEMPTY:
+            raise
+        # The failed rmdir sits between the caller's staleness check and the
+        # rename, so check again: a lock its holder refreshed meanwhile, or a
+        # fresh one taken at the same path, is live.
+        if time.time() - os.lstat(path).st_mtime <= staleness:
+            return False
+        aside = f"{path}.set-aside-{time.time_ns()}"
+        os.rename(path, aside)
+        _logger.warning("Dead lock %s was not empty; renamed it to %s", path, aside)
+    return True
+
+
+def _remove_if_still_stale(lock_dir: Path, staleness: float) -> bool:
+    """Clear ``lock_dir`` if it is still stale, under the takeover directory.
+
+    Returns True if this call cleared it. False means another waiter is mid-
+    takeover, the lock was already gone or retaken, or it can't be cleared.
     """
     takeover = lock_dir.with_name(lock_dir.name + TAKEOVER_SUFFIX)
     try:
@@ -123,7 +150,8 @@ def _remove_if_still_stale(lock_dir: Path, staleness: float) -> bool:
         try:
             if time.time() - os.lstat(takeover).st_mtime > TAKEOVER_STALENESS_S:
                 try:
-                    os.rmdir(takeover)  # its holder died mid-takeover
+                    # Its holder died mid-takeover.
+                    _clear_dead_dir(takeover, TAKEOVER_STALENESS_S)
                 except NotADirectoryError:
                     os.unlink(takeover)  # a file or symlink; not ours to keep
         except OSError:
@@ -136,8 +164,7 @@ def _remove_if_still_stale(lock_dir: Path, staleness: float) -> bool:
         # dead lock and taken a fresh one at the same path.
         if time.time() - os.stat(lock_dir).st_mtime <= staleness:
             return False
-        os.rmdir(lock_dir)
-        return True
+        return _clear_dead_dir(lock_dir, staleness)
     except OSError:
         return False
     finally:
