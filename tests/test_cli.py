@@ -3369,3 +3369,38 @@ class TestPersonAtTerminal:
         args = cli.argparse.Namespace(json=False, menubar=False)
         with patch.object(sys.stdin, "isatty", side_effect=ValueError("closed")):
             assert cli._person_at_terminal(args) is False
+
+
+class TestTuiAutoFlag:
+    """`cswap tui --auto` opens the TUI on the auto view with the engine
+    LIVE, the flag itself is the go-live consent."""
+
+    @pytest.mark.parametrize(
+        ("flags", "mouse"), [((), True), (("--no-mouse",), False)]
+    )
+    def test_tui_auto_passes_start_auto(self, monkeypatch, flags, mouse):
+        import claude_swap.cli as cli
+        called = {}
+
+        def fake_run(switcher, start="dashboard", mouse=True):
+            called.update(start=start, mouse=mouse)
+            return 0
+
+        import claude_swap.tui as tui_pkg
+        monkeypatch.setattr(tui_pkg, "run", fake_run)
+        monkeypatch.setattr("sys.argv", ["cswap", "tui", "--auto", *flags])
+        with pytest.raises(SystemExit):
+            cli.main()
+        assert called == {"start": "auto", "mouse": mouse}
+
+    def test_auto_flag_is_refused_where_it_does_nothing(self, capsys):
+        """`--auto` is read only by the tui branch.
+
+        Dropped in silence anywhere else, a flag that means "start switching
+        accounts" would let `cswap watch --auto` look like it worked.
+        """
+        with patch.object(sys, "argv", ["claude-swap", "watch", "--auto"]):
+            with pytest.raises(SystemExit) as excinfo:
+                cli.main()
+        assert excinfo.value.code == 2
+        assert "--auto can only be used with 'tui'" in capsys.readouterr().err
