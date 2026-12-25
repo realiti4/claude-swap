@@ -16552,6 +16552,34 @@ class TestActiveReloginRecovery:
         assert [c[0] for c in net.mock_calls] == ["profile", "usage"]
         net.profile.assert_called_once_with("at-new")
 
+    def test_new_login_is_saved_over_an_unreadable_backup(
+        self, temp_home: Path, monkeypatch
+    ):
+        old = self._cred("old", -3600)
+        s, net = self._quarantined(temp_home, monkeypatch, old)
+        # Only the ``.enc``, so that macOS has no Keychain copy to answer with.
+        s._delete_account_credentials("1", self.EMAIL)
+        s._write_backup_enc("1", self.EMAIL, old)
+        enc = s._backup_enc_path("1", self.EMAIL)
+        denied_inode, read_bytes = enc.stat().st_ino, Path.read_bytes
+
+        def deny_the_old_file(path):
+            # Injected, as root reads a mode-000 file. A rewrite is readable.
+            if path == enc and path.stat().st_ino == denied_inode:
+                raise PermissionError(13, "Permission denied")
+            return read_bytes(path)
+
+        monkeypatch.setattr(Path, "read_bytes", deny_the_old_file)
+        assert s._read_account_credentials_ex("1", self.EMAIL) == ("", True)
+
+        new = self._cred("new")
+        s._write_credentials(new)
+        entry = self._collect(s)
+
+        assert entry.sentinel is None and entry.last_good == self.USAGE
+        assert s._read_account_credentials("1", self.EMAIL) == new
+        assert not self._row(s).token_dead()
+
     def test_no_attempt_inside_the_backoff(self, temp_home: Path, monkeypatch):
         from claude_swap.json_output import USAGE_RELOGIN_REQUIRED
         old = self._cred("old", -3600)

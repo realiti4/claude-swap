@@ -7080,6 +7080,7 @@ class ClaudeAccountSwitcher:
         # (_active_login_replaced).
         relogged: set[str] = set()
         session_relogged: set[str] = set()
+        undecided: set[str] = set()
         for num in info_by_num:
             if num in sentinels:
                 continue
@@ -7088,10 +7089,14 @@ class ClaudeAccountSwitcher:
             dead = self._entry_token_dead(
                 entry, num, _i[1], _i[5], _i[4], self._active_read_degraded
             )
-            if dead:
-                if self._active_login_replaced(entry, _i):
-                    relogged.add(num)
-                elif (
+            # A new live login is tried on a None verdict too: saving it
+            # replaces an unreadable backup.
+            if dead is not False and self._active_login_replaced(entry, _i):
+                relogged.add(num)
+                if dead is None:
+                    undecided.add(num)
+            elif dead:
+                if (
                     (fetch is None or num in fetch)
                     and self._session_login_replaced(entry, _i)
                 ):
@@ -7099,7 +7104,7 @@ class ClaudeAccountSwitcher:
                 else:
                     sentinels[num] = USAGE_RELOGIN_REQUIRED
             elif dead is None:
-                # CANNOT DETERMINE: no stored source could be examined. Do
+                # CANNOT DETERMINE, and no new live login to try. Do
                 # not confirm the strike (it condemns an already-healed slot)
                 # and do not heal it below (it erases one that may still
                 # hold). No sentinel either: any sentinel here overrides
@@ -7222,8 +7227,9 @@ class ClaudeAccountSwitcher:
                 # (unreadable backup on a struck active slot), so set no
                 # sentinel; see that scan's comment for why.
         # A re-logged slot with no recorded attempt this pass (not due, in
-        # backoff, another collector's lease) is still quarantined.
-        for num in struck_ok - accepted:
+        # backoff, another collector's lease) is still quarantined, unless
+        # its verdict was None: that one stays undecided.
+        for num in struck_ok - accepted - undecided:
             sentinels[num] = USAGE_RELOGIN_REQUIRED
 
         return {
@@ -7322,8 +7328,8 @@ class ClaudeAccountSwitcher:
         ``_entry_token_dead`` can also answer ``None``: cannot determine,
         an unreadable backup on a struck active slot. The import uses it as a
         plain boolean gate ("replace" vs "already exists, use --force"),
-        so ``None`` coerces to ``False`` here, the conservative direction: an ambiguous
-        read must not silently authorize an overwrite the user never
+        so ``None`` coerces to ``False`` here, the conservative direction: an
+        ambiguous read must not silently authorize an overwrite the user never
         confirmed.
         """
         # The org uuid is part of the row identity (UsageStore._matches
@@ -7558,9 +7564,8 @@ class ClaudeAccountSwitcher:
             # condemns a slot a re-login may already have healed, which the
             # operator sees as a false "re-login needed". Answer NONE when the
             # row is struck and nothing could be examined, and let the caller
-            # decline to act. An UNSTRUCK row is never ambiguous: nothing is
-            # at stake, so it stays a plain False.
-            return None if entry.token_dead() else False
+            # decline to act.
+            return None
         # The BACKUP gets its chance BEFORE any ambiguity verdict: these bytes
         # were read successfully and are not the degraded ones, so a match here
         # CONFIRMS dead on its own. Returning None first would disarm a
@@ -7575,7 +7580,7 @@ class ClaudeAccountSwitcher:
             # Nothing CONFIRMED the strike, and the live bytes were never
             # examined (skipped above), so a non-matching backup is no evidence
             # about the generation nobody looked at.
-            return None if entry.token_dead() else False
+            return None
         if not stored and not backup:
             # NO stored source EXISTS. Both reads succeeded and both found
             # nothing, so nothing is left to disprove the strike with and
@@ -7589,7 +7594,7 @@ class ClaudeAccountSwitcher:
             # a FAILED read to "" (`active.value or ""`), but it never arrives
             # -- `_static_usage_sentinel` sentinels every empty-creds active
             # slot, and a sentinelled slot is dropped before `accepted`.
-            return entry.token_dead()
+            return True
         return False
 
     def _plans_after_fetch(
