@@ -123,6 +123,8 @@ class FakeSwitcher:
         self.fetch_sets: list[set[str] | None] = []
         self.plan_refreshes = 0
         self.desktop_notes: dict[str, str] = {}
+        #: The ``shown`` row each add-token was handed.
+        self.shown: list[dict | None] = []
 
     # -- surface the TUI consumes ------------------------------------------
 
@@ -193,7 +195,9 @@ class FakeSwitcher:
         email: str | None = None,
         slot: int | None = None,
         assume_yes: bool = False,
+        shown: dict | None = None,
     ) -> None:
+        self.shown.append(shown)
         self.calls.append(("add_token", token, email, slot, assume_yes))
         print(f"Added Account {slot or 9}")
 
@@ -1290,6 +1294,55 @@ class TestDashboard:
             await pilot.click("#add")
             await settle(pilot)
             assert ("add_token", "sk-ant-oat01-test", None, 5, True) in fake.calls
+            assert fake.shown == [{}]  # slot 5 was shown as free
+
+    async def test_add_token_overwrite_hands_over_the_row_it_named(self, tmp_path):
+        fake = FakeSwitcher(
+            [make_account(1, active=True), make_account(2)], tmp_path
+        )
+        app = make_app(fake)
+        async with app.run_test(size=(100, 40)) as pilot:
+            await settle(pilot)
+            await menu_select(pilot, "add-menu")
+            await menu_select(pilot, "add-token")
+            from textual.widgets import Input
+
+            app.screen.query_one("#token", Input).value = "sk-ant-oat01-test"
+            app.screen.query_one("#slot", Input).value = "2"
+            await pilot.click("#add")
+            await pilot.pause()
+            fake._accounts[1] = make_account(2, email="later@example.com")
+            app.snapshot = fake.accounts_snapshot()
+            await pilot.press("y")
+            await settle(pilot)
+            assert [row["email"] for row in fake.shown] == ["user2@example.com"]
+
+    async def test_add_token_with_a_slot_waits_for_the_account_list(self, tmp_path):
+        release = threading.Event()
+
+        class NoListYet(FakeSwitcher):
+            def accounts_snapshot(self, fetch: set[str] | None = None):
+                release.wait(timeout=5)
+                return super().accounts_snapshot(fetch)
+
+        fake = NoListYet([make_account(2)], tmp_path)
+        app = make_app(fake)
+        async with app.run_test(size=(100, 40)) as pilot:
+            try:
+                await menu_select(pilot, "add-menu")
+                await menu_select(pilot, "add-token")
+                from textual.widgets import Input
+
+                app.screen.query_one("#token", Input).value = "sk-ant-oat01-test"
+                app.screen.query_one("#slot", Input).value = "2"
+                await pilot.click("#add")
+                await pilot.pause()
+                said = [n.message for n in app._notifications]
+            finally:
+                release.set()
+            await settle(pilot)
+        assert any("account list is still loading" in message for message in said)
+        assert not any(call[0] == "add_token" for call in fake.calls)
 
     async def test_add_token_occupied_slot_asks_first(self, tmp_path):
         fake = FakeSwitcher(
