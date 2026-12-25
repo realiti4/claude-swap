@@ -1392,7 +1392,11 @@ class TestAdaptiveScheduler:
         assert h.active_number() == 1
 
     @pytest.mark.parametrize(
-        "case", ["window-reset", "no-reset-known", "full", "not-a-429"]
+        "case",
+        [
+            "window-reset", "no-reset-known", "full", "model-full",
+            "model-window-reset", "not-a-429",
+        ],
     )
     def test_a_spent_active_stays_when_the_old_reading_does_not_qualify(
         self, temp_home, monkeypatch, case
@@ -1407,6 +1411,18 @@ class TestAdaptiveScheduler:
             kwargs["peer"] = _usage(100, _iso_at(now + 6 * 3600))
             # Past the hour a full reading is trusted for, so it reads unknown.
             kwargs["before_refusal"] = lambda h: h.clock.advance(3600)
+        elif case.startswith("model-"):
+            pct, resets_in = (
+                (100, 6 * 3600) if case == "model-full" else (20, 300)
+            )
+            kwargs["model"] = "Fable"
+            kwargs["peer"] = {
+                **_usage(20, _iso_at(now + 6 * 3600)),
+                "scoped": [{
+                    "name": "Fable", "pct": pct,
+                    "resets_at": _iso_at(now + resets_in),
+                }],
+            }
         else:
             kwargs["error"] = "timeout"
         h, _, outcome = self._spent_active_beside_an_unread_peer(
