@@ -14,6 +14,7 @@ from claude_swap import claude_locks, cli, oauth, pin
 from claude_swap.paths import get_credentials_path
 from claude_swap.session import SessionManager
 from claude_swap.switcher import ClaudeAccountSwitcher
+from claude_swap.transfer import export_accounts, import_accounts
 from tests.test_pin_package import stand_in
 
 MARK = "_cswapPinWiredKeys"
@@ -396,7 +397,8 @@ OTHER_TERMINAL = "run `env -u CLAUDE_SECURESTORAGE_CONFIG_DIR cswap pin --clear`
 
 
 @pytest.mark.parametrize("default_login", ["1", "rotated"])
-@pytest.mark.parametrize("store", [None, "", "store"])
+# "profile" is this terminal's own ``CLAUDE_CONFIG_DIR``.
+@pytest.mark.parametrize("store", [None, "", "profile", "store"])
 def test_a_store_variable_leaves_no_login_to_be_read_for_another_profile(
         switcher, port, temp_home, monkeypatch, capsys, store, default_login):
     """Defined and empty, it selects the default profile's store for every
@@ -424,6 +426,11 @@ def test_a_store_variable_leaves_no_login_to_be_read_for_another_profile(
         sent + ["sk-other"] if store is None else sent if not store else [])
     said = capsys.readouterr().out.strip()
     assert said.endswith(OTHER_TERMINAL) is (store is not None)
+    # A value the user may have set names a store of theirs.
+    condition = "If you did not set CLAUDE_SECURESTORAGE_CONFIG_DIR yourself, "
+    assert said.endswith(condition + OTHER_TERMINAL) is (store == "store")
+    assert said.endswith("To finish, " + OTHER_TERMINAL) is (
+        store in ("", "profile"))
     assert "Start Claude Code once" not in said
 
     # The advised command: the same shell, without the variable.
@@ -525,7 +532,9 @@ def test_setting_a_first_pin_records_the_login_in_use(
     switcher._write_json(path, {"oauthAccount": who("1")})
     if case == "second profile":
         sign_in_elsewhere(switcher, monkeypatch, temp_home / "profile")
-    data = read(switcher.sequence_file) | {"activeAccountNumber": recorded}
+    # Listed already, so that only the recorded slot can change the roster.
+    data = read(switcher.sequence_file) | {
+        "activeAccountNumber": recorded, "everPinned": [["uuid-2", "org-2"]]}
     switcher._write_json(switcher.sequence_file, data)
     if case != "pinned already":
         record(switcher).write_text("{}")
@@ -608,7 +617,7 @@ def failed_first_pin(switcher, monkeypatch, capsys, fails) -> str:
 
 
 NOT_PUT_BACK = ("may still name", "/login", "cswap switch <num> --force",
-                "before another `cswap pin`")
+                "which may be older than the one in use", "before another `cswap pin`")
 
 
 def test_a_switch_during_a_first_pin_keeps_the_new_logins_name(
@@ -690,8 +699,9 @@ def test_a_name_that_cannot_be_put_back_is_said(
     assert read(path)["oauthAccount"] == who("1")
 
 
+@pytest.mark.parametrize("stuck", [False, True])
 def test_a_failed_first_pin_leaves_no_memo_of_the_name(
-        switcher, port, monkeypatch, capsys):
+        switcher, port, monkeypatch, capsys, stuck):
     record(switcher).write_text("{}")
     path = switcher._get_claude_config_path()
     switcher._write_json(path, {"oauthAccount": who("1")})
@@ -700,10 +710,14 @@ def test_a_failed_first_pin_leaves_no_memo_of_the_name(
     def remembers():
         wire(switcher, path, port())
         memo.parent.mkdir()
-        memo.write_text(json.dumps(who("2")))
+        if stuck:
+            (memo / "in-the-way").mkdir(parents=True)
+        else:
+            memo.write_text(json.dumps(who("2")))
 
     said = failed_first_pin(switcher, monkeypatch, capsys, remembers)
-    assert not memo.exists()
+    assert memo.exists() is stuck
+    assert (str(memo) in said) is stuck
     assert read(path)["oauthAccount"] == who("1")
     assert "may still name" not in said
 
@@ -717,6 +731,190 @@ def test_a_failed_pin_over_a_standing_pin_changes_nothing_here(
     assert pin_command("1") == 1
     assert path.read_bytes() == before
     assert pin.pinned_identity(switcher) is not None
+
+
+def stored(switcher, num: str) -> str:
+    """Slot ``num``'s stored login."""
+    return switcher._read_account_credentials(num, who(num)["emailAddress"])
+
+
+def pins(switcher, pinned: str):
+    """A package whose pin writes the record ``pinned`` and succeeds."""
+    def command(_switcher, _args):
+        record(switcher).write_text(pinned)
+        return 0
+
+    return command
+
+
+def once_pinned_and_cleared(
+        switcher, monkeypatch, *, live_expires=None, slot2_expires=None):
+    """``cswap pin 2`` and ``cswap pin --clear``, then slot 1's login with the
+    pin's ids still on it (a ``/login`` made under the pin), rotated past its
+    backup. The record that pins slot 2 again."""
+    pinned = record(switcher).read_text()
+    record(switcher).write_text("{}")
+    path = switcher._get_claude_config_path()
+    switcher._write_json(path, {"oauthAccount": who("1")})
+    switcher._write_account_credentials(
+        "2", who("2")["emailAddress"], json.dumps({"claudeAiOauth": {
+            "accessToken": "sk-2", "refreshToken": "rt-2",
+            "expiresAt": slot2_expires}}))
+    pinning_package(monkeypatch, pins(switcher, pinned))
+    assert pin_command("2") == 0
+    assert pin.run(switcher, None, clear=True) == 0
+    assert read(switcher.sequence_file)["activeAccountNumber"] == 1
+    sign_in(switcher, "rotated", accountUuid="uuid-2", organizationUuid="org-2",
+            expiresAt=live_expires)
+    return pinned
+
+
+def test_the_next_pin_still_records_the_login_in_use(switcher, monkeypatch):
+    pinned = once_pinned_and_cleared(switcher, monkeypatch)
+    slot2 = stored(switcher, "2")
+    pinning_package(monkeypatch, pins(switcher, pinned))
+    assert pin_command("2") == 0
+    assert read(switcher.sequence_file)["activeAccountNumber"] == 1
+    assert stored(switcher, "2") == slot2
+    assert read(switcher._get_claude_config_path())["oauthAccount"] == who("1")
+
+
+@pytest.mark.parametrize("slot2_expires", [500, 2_000, 9_999_999_999_000])
+def test_a_usage_pass_keeps_an_ever_pinned_slot_and_the_login_apart(
+        switcher, monkeypatch, slot2_expires):
+    """The login in use has expired; slot 2's stored one is older, later and
+    expired too, or still valid."""
+    once_pinned_and_cleared(
+        switcher, monkeypatch, live_expires=1_000, slot2_expires=slot2_expires)
+    live, posted = switcher._read_credentials(), []
+
+    def renew(credentials, **_kw):
+        posted.append(oauth.extract_oauth_data(credentials)["refreshToken"])
+        return oauth.RefreshOutcome(json.dumps({"claudeAiOauth": {
+            "accessToken": "sk-new", "refreshToken": "rt-new"}}), None)
+
+    monkeypatch.setattr(oauth, "try_refresh_oauth_credentials", renew)
+    monkeypatch.setattr(oauth, "try_fetch_usage_for_account",
+                        lambda *_a, **_kw: oauth.UsageOutcome({}))
+    switcher.usage_entries_by_account()
+    assert switcher._read_credentials() == live
+    assert "rt-rotated" not in posted
+    assert "rt-rotated" not in stored(switcher, "2")
+    assert read(switcher.sequence_file)["activeAccountNumber"] == 1
+    assert read(switcher._get_claude_config_path())["oauthAccount"] == who("1")
+
+
+def test_a_switch_away_without_a_lookup_keeps_an_ever_pinned_slot(
+        switcher, monkeypatch):
+    """The login in use is newer than slot 2's stored one."""
+    once_pinned_and_cleared(
+        switcher, monkeypatch, live_expires=1_000, slot2_expires=500)
+    add_third_slot(switcher)
+    slot2 = stored(switcher, "2")
+    switcher.switch_to("3")
+    assert stored(switcher, "2") == slot2
+    assert read(switcher.sequence_file)["activeAccountNumber"] == 3
+    assert read(switcher._get_claude_config_path())["oauthAccount"] == who("3")
+
+
+def test_a_failed_pin_after_a_cleared_one_names_the_login_in_use(
+        switcher, port, monkeypatch, capsys):
+    once_pinned_and_cleared(switcher, monkeypatch)
+    path = switcher._get_claude_config_path()
+    said = failed_first_pin(
+        switcher, monkeypatch, capsys, lambda: wire(switcher, path, port()))
+    assert read(path)["oauthAccount"] == who("1")
+    assert "may still name" not in said
+
+
+@pytest.mark.parametrize("when", ["first pin", "over a pin", "signed out"])
+def test_an_account_is_listed_as_pinned_before_the_package_runs(
+        switcher, monkeypatch, when):
+    if when != "over a pin":
+        record(switcher).write_text("{}")
+    switcher._write_json(
+        switcher._get_claude_config_path(), {"oauthAccount": who("1")})
+    if when == "signed out":
+        get_credentials_path().unlink()
+    seen = []
+    pinning_package(monkeypatch, lambda _s, _a: seen.append(
+        read(switcher.sequence_file).get("everPinned")) or 0)
+    assert pin_command("2") == 0
+    assert pin_command("2") == 0
+    assert seen == [[["uuid-2", "org-2"]]] * 2
+
+
+@pytest.mark.parametrize("account", ["9", "no uuid"])
+def test_nothing_is_listed_for_an_account_without_an_id(
+        switcher, monkeypatch, account):
+    if account == "no uuid":
+        account = "2"
+        data = read(switcher.sequence_file)
+        data["accounts"]["2"]["uuid"] = ""
+        switcher._write_json(switcher.sequence_file, data)
+    switcher._write_json(
+        switcher._get_claude_config_path(), {"oauthAccount": who("1")})
+    ran = []
+    pinning_package(monkeypatch, lambda _s, args: ran.append(args.account) or 0)
+    assert pin_command(account) == 0
+    assert ran == [account]
+    assert "everPinned" not in read(switcher.sequence_file)
+
+
+@pytest.mark.parametrize("listed, ids, stripped", [
+    ([["uuid-2", "org-2"]], ("uuid-2", "org-2"), True),
+    ([["uuid-2", "org-2"]], ("uuid-2", ""), True),
+    ([["uuid-2", ""]], ("uuid-2", "org-2"), True),
+    # The same person's account in another organization.
+    ([["uuid-2", "org-2"]], ("uuid-2", "org-other"), False),
+    ([["uuid-2", "org-2"]], ("uuid-1", "org-1"), False),
+    ([["uuid-1", "org-1"], ["uuid-2", "org-2"]], ("uuid-2", "org-2"), True),
+    # Not what cswap writes: read as none.
+    ("uuid-2", ("uuid-2", "org-2"), False),
+    ({"uuid-2": "org-2"}, ("uuid-2", "org-2"), False),
+    ([["uuid-2", "org-2"], 5], ("uuid-2", "org-2"), False),
+])
+def test_the_ids_of_an_account_pinned_here_say_nothing(
+        switcher, listed, ids, stripped):
+    record(switcher).write_text("{}")
+    switcher._write_json(
+        switcher.sequence_file,
+        read(switcher.sequence_file) | {"everPinned": listed})
+    login = json.dumps({"claudeAiOauth": {
+        "accessToken": "sk", "accountUuid": ids[0], "organizationUuid": ids[1]}})
+    assert (oauth.login_account_ids(
+        pin.without_pinned_ids(switcher, login)) is None) is stripped
+
+
+def test_the_list_of_pinned_accounts_outlives_the_roster_commands(
+        switcher, temp_home):
+    listed = [["uuid-9", "org-9"]]
+
+    def check():
+        assert read(switcher.sequence_file)["everPinned"] == listed
+
+    switcher._write_json(
+        switcher.sequence_file,
+        read(switcher.sequence_file) | {"everPinned": listed})
+    switcher._write_json(
+        switcher._get_claude_config_path(), {"oauthAccount": who("1")})
+    record(switcher).write_text("{}")
+    switcher.switch_to("2")
+    check()
+    switcher.swap_accounts("1", "2")
+    check()
+    switcher.move_account("1", "5")
+    check()
+    sign_in(switcher, "1", accountUuid="uuid-1", organizationUuid="org-1")
+    switcher._write_json(
+        switcher._get_claude_config_path(), {"oauthAccount": who("1")})
+    switcher.add_account()
+    check()
+    export_accounts(switcher, str(temp_home / "accounts.json"))
+    switcher.remove_account("5", assume_yes=True)
+    check()
+    import_accounts(switcher, str(temp_home / "accounts.json"))
+    check()
 
 
 def test_a_config_that_does_not_name_the_pin_gets_no_answer(
@@ -1109,7 +1307,7 @@ def test_purge_takes_the_wiring_first_and_names_what_survives(
     assert (str(path) in out and "CSWAP_PIN_PORT" in out) is left
     assert ("Could not remove the pin's wiring" in out) is left
     # The record goes with the backup directory: no second clear can follow.
-    assert "again`" not in out and "cswap pin --clear" not in out
+    assert "cswap pin --clear" not in out
     assert "Kept the cloud pin record" not in out
     # A held lock keeps the name too, whatever the login says.
     named = read(path)["oauthAccount"] == who("2")

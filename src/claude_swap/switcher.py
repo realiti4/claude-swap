@@ -4079,8 +4079,8 @@ class ClaudeAccountSwitcher:
     def _login_ids_without_pin_stamp(
         self, credentials: str
     ) -> tuple[str, str] | None:
-        """``oauth.login_account_ids``, ignoring the pinned account's ids: under
-        a pin they can be on any account's login."""
+        """``oauth.login_account_ids``, ignoring the ids of an account pinned
+        now or before: under a pin they can be on any account's login."""
         return oauth.login_account_ids(pin.without_pinned_ids(self, credentials))
 
     def _live_login_is_slots(

@@ -189,7 +189,7 @@ def _pin_command(argv: list[str]) -> None:
         if account := getattr(args, "account", None):
             from claude_swap import pin
 
-            if why := pin.settle_active_slot(switcher):
+            if why := pin.settle_active_slot(switcher, account):
                 error(why)
                 sys.exit(1)
             with pin.names_kept(switcher, account):

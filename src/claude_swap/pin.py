@@ -4,8 +4,10 @@ While it stands, ``.claude.json`` names that account whatever login is live.
 That tool also answers Claude Code's profile requests as the pinned account,
 so the ids Claude Code writes on a login (``oauth.login_account_ids``) can be
 that account's too. Neither says whose login it is. cswap's own profile
-requests are answered for the token they carry. Without the record and the
-wiring nothing here changes anything.
+requests are answered for the token they carry. Claude Code copies those ids
+on at each refresh, so an account pinned once is listed in the roster, and its
+ids say nothing from then on. Without the record, the wiring and that list
+nothing here changes anything.
 
 The tool is the optional ``cswap_pin`` package: it takes some names from here and
 wires its proxy into the ``env`` block of ``.claude.json``. The undo of that
@@ -39,6 +41,9 @@ _logger = logging.getLogger("claude-swap")
 
 # The receipt's keys: the env keys the package wrote, and what they displaced.
 _WIRE_MARK = "_cswapPinWiredKeys"
+
+# The roster's list of [accountUuid, organizationUuid], one per account pinned.
+_EVER_PINNED = "everPinned"
 
 
 def _raw_pin_record(switcher) -> tuple[str, str] | None:
@@ -527,11 +532,20 @@ def clear_pin(
             f"\"env\" block: {', '.join(keys)}" for path, keys in by_hand.items()
         ) + "; then run `cswap pin --clear` again"
     if files := untold():
-        way_out = (
-            "To finish, run `env -u CLAUDE_SECURESTORAGE_CONFIG_DIR cswap pin "
-            "--clear`" if any(map(_store_elsewhere, files)) else
-            "Start Claude Code once (it renews the login) or run "
-            "`cswap switch <num>`, then `cswap pin --clear` again")
+        if any(map(_store_elsewhere, files)):
+            # Claude Code exports the variable empty or as its own profile's
+            # directory. Any other value may be the user's own store.
+            exported = os.environ["CLAUDE_SECURESTORAGE_CONFIG_DIR"] in (
+                "", os.environ.get("CLAUDE_CONFIG_DIR"))
+            condition = ("To finish, " if exported else
+                         "If you did not set CLAUDE_SECURESTORAGE_CONFIG_DIR "
+                         "yourself, ")
+            way_out = (f"{condition}run `env -u CLAUDE_SECURESTORAGE_CONFIG_DIR "
+                       "cswap pin --clear`")
+        else:
+            way_out = (
+                "Start Claude Code once (it renews the login) or run "
+                "`cswap switch <num>`, then `cswap pin --clear` again")
         return False, (
             f"Kept the cloud pin record: cswap cannot tell which account is "
             f"signed in for {' and '.join(map(str, files))}. {way_out}")
@@ -563,30 +577,52 @@ def _forget_name(switcher) -> tuple[bool, str] | None:
     return None
 
 
-def settle_active_slot(switcher) -> str | None:
-    """Before a first pin, record as active the slot whose login the default
-    profile holds: once the pin's name is in the config, the record stands in
-    for it. Why the account cannot be pinned yet, else None."""
+def _ever_pinned(switcher) -> list:
+    """The roster's list, empty when unreadable or not what is written here."""
+    try:
+        rows = switcher._get_sequence_data()[_EVER_PINNED]
+        return [(uuid, org) for uuid, org in rows
+                if isinstance(uuid, str) and isinstance(org, str)]
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def settle_active_slot(switcher, account: str) -> str | None:
+    """Before the package pins ``account``. Over no standing pin, record as
+    active the slot whose login the default profile holds: once the pin's name
+    is in the config, the record stands in for it. Then list ``account`` as
+    pinned here. Why it cannot be pinned yet, else None."""
     from claude_swap.session import SessionManager  # which imports this module
 
-    # Over a standing pin the config's name is not the login's.
-    if pinned_identity(switcher) is not None:
-        return None
     sessions = SessionManager(switcher)
     with FileLock(switcher.lock_file):
-        if sessions._default_login_signed_out():
-            return None
-        found = sessions._default_login_account(
-            sessions._default_login_identity() or ("", ""))
-        if found is None:
-            return ("The login in use is not a managed account. Run `cswap add` "
-                    "or `cswap switch` first")
-        data = switcher._get_sequence_data()
-        slot = int(switcher._find_account_slot(data, *found))
-        if data.get("activeAccountNumber") != slot:
-            data["activeAccountNumber"] = slot
-            data["lastUpdated"] = get_timestamp()
-            switcher._write_json(switcher.sequence_file, data)
+        found = None
+        # Over a standing pin the config's name is not the login's.
+        if pinned_identity(switcher) is None and (
+                not sessions._default_login_signed_out()):
+            found = sessions._default_login_account(
+                sessions._default_login_identity() or ("", ""))
+            if found is None:
+                return ("The login in use is not a managed account. Run "
+                        "`cswap add` or `cswap switch` first")
+        # An account that cannot be resolved is the package's to refuse.
+        num = None
+        with contextlib.suppress(Exception):
+            num = switcher.resolve_account(account)[0]
+        data = switcher._get_sequence_data() or {}
+        changed = {}
+        if found:
+            slot = int(switcher._find_account_slot(data, *found))
+            if data.get("activeAccountNumber") != slot:
+                changed["activeAccountNumber"] = slot
+        row = data.get("accounts", {}).get(num, {})
+        entry = row.get("uuid"), row.get("organizationUuid") or ""
+        listed = _ever_pinned(switcher)
+        if entry[0] and entry not in listed:
+            changed[_EVER_PINNED] = [*listed, entry]
+        if changed:
+            switcher._write_json(switcher.sequence_file, data | changed | {
+                "lastUpdated": get_timestamp()})
     return None
 
 
@@ -623,11 +659,13 @@ def names_kept(switcher, account: str):
                         "account that was not pinned. Sign in again in Claude "
                         "Code (`/login`), or run `cswap switch <num> --force`, "
                         "which replaces the current login with that account's "
-                        "stored one, before another `cswap pin`",
+                        "stored one (which may be older than the one in use), "
+                        "before another `cswap pin`",
                         file=sys.stderr)
             except Exception as e:  # noqa: BLE001 - the command's own end stands
                 _logger.warning("The config's name was not put back: %s", e)
-            _forget_name(switcher)
+            if failed := _forget_name(switcher):
+                warning(failed[1], file=sys.stderr)
 
 
 def run(
@@ -676,28 +714,30 @@ def run(
 
 
 def without_pinned_ids(switcher, credentials: str) -> str:
-    """``credentials`` without the account ids, when they are the pinned one's.
+    """``credentials`` without the account ids, when they are the pinned
+    account's or those of an account pinned here before.
 
-    Another account's ids stay, and so do the pinned account's ids from its
+    Another account's ids stay, and so do such an account's ids from its
     other organization. Returns the input on any failure.
     """
     try:
         ids = oauth.login_account_ids(credentials)
         if ids is None:
             return credentials
-        pinned = pinned_identity(switcher)
-        if pinned is None:
-            return credentials
-        data = switcher._get_sequence_data() or {}
-        slot = switcher._find_account_slot(data, *pinned)
-        uuid = data.get("accounts", {}).get(slot, {}).get("uuid")
-        if not uuid:
-            # The roster cannot say. The config still can, while it names
-            # the pinned account.
-            named = switcher._get_current_identity_triple()
-            if named and named[:2] == pinned:
-                uuid = named[2]
-        if ids[0] != uuid or (ids[1] and pinned[1] and ids[1] != pinned[1]):
+        theirs = _ever_pinned(switcher)
+        if pinned := pinned_identity(switcher):
+            data = switcher._get_sequence_data() or {}
+            slot = switcher._find_account_slot(data, *pinned)
+            uuid = data.get("accounts", {}).get(slot, {}).get("uuid")
+            if not uuid:
+                # The roster cannot say. The config still can, while it names
+                # the pinned account.
+                named = switcher._get_current_identity_triple()
+                if named and named[:2] == pinned:
+                    uuid = named[2]
+            theirs.append((uuid, pinned[1]))
+        if not any(ids[0] == uuid and not (ids[1] and org and ids[1] != org)
+                   for uuid, org in theirs):
             return credentials
         payload = json.loads(credentials)
         payload["claudeAiOauth"] = {
