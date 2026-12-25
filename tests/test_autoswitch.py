@@ -8351,7 +8351,9 @@ class TestASlotFaultIsPassedOver:
         assert h.active_number() == 3
         assert "2" not in h.state().get("quarantine", {})
         skipped = next(e for e in h.events if isinstance(e, ErrorEvent))
-        assert skipped.message.startswith("Account-2 cannot be switched to: ")
+        assert skipped.message.startswith(
+            "Account-2 (acct2@example.invalid) cannot be switched to: "
+        )
         assert self.FAULTS[fault] in skipped.message
         # What the menu bar asks before it logs and notifies an event.
         assert should_surface_engine_error(skipped, {}, now=1000.0)
@@ -8396,13 +8398,23 @@ class TestASlotFaultIsPassedOver:
     ):
         h = self._harness(temp_home, seats=(1, 2))
         self._break_slot_2(h, monkeypatch, "torn-config")
+        h.seed(3, "other@example.invalid", expires_at=99_999_999_999_999)
+        h.switcher._write_account_config("3", "other@example.invalid", "{torn")
         before = self._live(h)
 
-        outcome = h.tick_with_usage({"1": _usage(100), "2": _usage(10)})
+        outcome = h.tick_with_usage(
+            {"1": _usage(100), "2": _usage(10), "3": _usage(30)}
+        )
 
         assert outcome is TickOutcome.BLOCKED
         assert (h.active_number(), self._live(h)) == (1, before)
-        assert len([e for e in h.events if isinstance(e, ErrorEvent)]) == 1
+        errors = [e for e in h.events if isinstance(e, ErrorEvent)]
+        # The menu bar drops digits when it looks for a repeat: the same fault
+        # on a second account must still reach the user.
+        surfaced: dict = {}
+        assert [
+            should_surface_engine_error(e, surfaced, now=1000.0) for e in errors
+        ] == [True, True]
         assert [e.reason for e in h.events if isinstance(e, NoSwitchEvent)] == [
             "no-viable-target",
         ]
