@@ -770,8 +770,8 @@ def setting_spec(dotted_key: str) -> SettingSpec:
 
 
 _BOOL_WORDS = {
-    "true": True, "1": True, "yes": True, "on": True,
-    "false": False, "0": False, "no": False, "off": False,
+    "true": True, "1": True, "yes": True,
+    "false": False, "0": False, "no": False,
 }
 
 
@@ -787,7 +787,7 @@ def parse_setting_value(spec: SettingSpec, raw_value: str):
         parsed = _BOOL_WORDS.get(raw_value.strip().lower())
         if parsed is None:
             raise ConfigError(
-                f"{spec.dotted} expects true or false (or 1/0, yes/no, on/off), "
+                f"{spec.dotted} expects true or false (or 1/0, yes/no), "
                 f"got '{raw_value}'"
             )
         return parsed

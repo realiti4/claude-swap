@@ -184,14 +184,6 @@ class TestConfigSetGet:
         raw = json.loads(_settings_file(capsys).read_text())
         assert raw["autoswitch"]["includeApiKeyAccounts"] is False
 
-    @pytest.mark.parametrize("word, shown", [("on", "true"), ("off", "false")])
-    def test_set_accepts_on_and_off(self, temp_home, capsys, word, shown):
-        code, out, _ = _run(
-            ["set", "autoswitch.includeApiKeyAccounts", word], capsys
-        )
-        assert code == 0
-        assert f"= {shown}" in out
-
     def test_fable_probe_alone_says_it_needs_the_header_probe(
         self, temp_home, capsys
     ):
