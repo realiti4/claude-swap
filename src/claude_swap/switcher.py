@@ -49,6 +49,7 @@ from claude_swap.json_output import (
 from claude_swap.credentials import (  # noqa: F401  (constants re-exported for migrations/tests)
     CLAUDE_CODE_KEYCHAIN_SERVICE,
     SECURITY_SERVICE,
+    _LINEAGE_STAMP_JITTER_MS,
     ActiveCredentials,
     CredentialStore,
     looks_like_api_key,
@@ -578,11 +579,6 @@ def _same_directory(left: Path, right: Path) -> bool:
         return left == right
 
 
-#: How far apart two `refreshTokenExpiresAt` values may sit and still be one
-#: login. See `_live_is_own_newer_generation`.
-_LINEAGE_STAMP_JITTER_MS = 5_000
-
-
 class ClaudeAccountSwitcher:
     """Multi-account switcher for Claude Code."""
 
@@ -650,6 +646,10 @@ class ClaudeAccountSwitcher:
         # account in a long-lived process warns afresh and distinct
         # conditions don't suppress each other's warning.
         self._provenance_warned: set[tuple[str, str, str]] = set()
+
+        # Refresh-lineage fingerprints of the logins already written to a
+        # Keychain item that was behind them (``_reseat_keychain_item``).
+        self._reseated: set[str | None] = set()
 
         # Definitive ownership verdicts for credential lineages, keyed by
         # _lineage_key (slot, caller email, stored email, org, uuid,
@@ -6002,6 +6002,10 @@ class ClaudeAccountSwitcher:
                         return FetchRecord(
                             sentinel=USAGE_FOREIGN_CREDENTIAL
                         )
+                    if self._active_verdict().item_behind:
+                        self._reseat_keychain_item(
+                            account_num, email, org_uuid, creds
+                        )
                 return FetchRecord(
                     usage=outcome.usage,
                     error=outcome.error,
@@ -6618,6 +6622,49 @@ class ClaudeAccountSwitcher:
             error=outcome.error,
             retry_after_s=outcome.retry_after_s,
         )
+
+    def _reseat_keychain_item(
+        self, account_num: str, email: str, org_uuid: str, accepted: str
+    ) -> None:
+        """Give Claude Code the login the usage endpoint just accepted, where
+        only ``.credentials.json`` holds it: Claude Code reads the Keychain
+        item first, and stays logged out on a blanked one. Never raises.
+        """
+        fingerprint = oauth.credential_fingerprint(accepted)
+        # shortcut: once per login in a process, so an item Claude Code blanks
+        # again is not rewritten on every pass. It then stays blank until
+        # another login or a restart.
+        if fingerprint in self._reseated:
+            return
+        try:
+            with (
+                FileLock(self.lock_file),
+                claude_credentials_lock(),
+                claude_config_lock(),
+            ):
+                seen = self._read_active_credentials()
+                if not (
+                    seen.item_behind
+                    and oauth.extract_oauth_data(seen.value)
+                    == oauth.extract_oauth_data(accepted)
+                    and self._live_login_is_slots(
+                        seen.value, account_num, email, org_uuid
+                    )
+                    and oauth.credential_fingerprint(
+                        self._read_account_credentials(account_num, email)
+                    )
+                    == fingerprint
+                ):
+                    return
+                self._write_credentials(seen.value)
+                self._reseated.add(fingerprint)
+        except LockError:
+            return  # holder is mid-operation; the next pass retries
+        except Exception:
+            self._logger.warning(
+                "Could not give Claude Code account %s's login from "
+                ".credentials.json.", account_num, exc_info=True,
+            )
 
     def _resync_rotated_backup(
         self, account_num: str, email: str, org_uuid: str, creds: str

@@ -34,7 +34,7 @@ from claude_swap.usage_store import FetchRecord, UsageEntry, UsageStore
 from claude_swap.macos_keychain import KeychainError
 from claude_swap.models import Platform, normalize_alias
 from claude_swap.paths import get_backup_root, get_credentials_path
-from claude_swap.session import mark_session_stale
+from claude_swap.session import SessionManager, mark_session_stale
 from claude_swap.settings import set_setting, settings_path
 from claude_swap.credentials import ActiveCredentials
 from claude_swap.switcher import (
@@ -18164,3 +18164,290 @@ class TestStoredConfigNamesItsOwnSlot:
         assert switcher._config_naming_slot(
             "{torn", "1", "one@example.com"
         ) == "{torn"
+
+
+class TestLoginOnlyInTheCredentialsFile:
+    """macOS: a refresh can land only in ``.credentials.json`` while the
+    Keychain item keeps the spent pair, or has both tokens blanked once
+    another session was refused on it."""
+
+    _FUTURE = 9999999999000
+    _E1, _E2 = "a@example.com", "b@example.com"
+    _KEY = ("Claude Code-credentials", macos_keychain.keychain_account_name())
+
+    @staticmethod
+    def _login(
+        rt, at, exp, signed_in=_FUTURE, uuid="uuid-1", ids=True, **siblings
+    ):
+        body = {"accessToken": at, "refreshToken": rt, "expiresAt": exp,
+                "refreshTokenExpiresAt": signed_in}
+        if ids:
+            body["accountUuid"] = uuid
+        return json.dumps({"claudeAiOauth": body, **siblings})
+
+    @property
+    def _old(self):
+        return self._login("rt-old", "sk-old", 1_000_000_000_000)
+
+    @property
+    def _new(self):
+        return self._login("rt-new", "sk-new", self._FUTURE)
+
+    @property
+    def _blank(self):
+        return self._login("", "", 0)
+
+    def _config(self, email, uuid):
+        return json.dumps(
+            {"oauthAccount": {"emailAddress": email, "accountUuid": uuid}}
+        )
+
+    def _world(self, home, kc, *, item, file, backup):
+        s = ClaudeAccountSwitcher()
+        s.platform = Platform.MACOS
+        s._setup_directories()
+        s._write_json(s.sequence_file, {
+            "activeAccountNumber": 1,
+            "lastUpdated": "2024-01-01T00:00:00Z",
+            "sequence": [1, 2],
+            "accounts": {
+                num: {"email": email, "uuid": f"uuid-{num}",
+                      "added": "2024-01-01T00:00:00Z"}
+                for num, email in (("1", self._E1), ("2", self._E2))
+            },
+        })
+        (home / ".claude.json").write_text(self._config(self._E1, "uuid-1"))
+        two = self._login("rt-two", "sk-two", self._FUTURE, uuid="uuid-2")
+        for num, email, login in (
+            ("1", self._E1, backup), ("2", self._E2, two)
+        ):
+            s._write_account_credentials(num, email, login)
+            s._write_account_config(
+                num, email, self._config(email, f"uuid-{num}")
+            )
+        kc.data[self._KEY] = item
+        (home / ".claude" / ".credentials.json").write_bytes(
+            file if isinstance(file, bytes) else file.encode()
+        )
+        return s
+
+    def _held(self, kc):
+        """The refresh token in the item Claude Code reads first."""
+        return json.loads(kc.data[self._KEY])["claudeAiOauth"]["refreshToken"]
+
+    def _stored(self, s):
+        backup = s._read_account_credentials("1", self._E1)
+        return json.loads(backup)["claudeAiOauth"]["refreshToken"]
+
+    def _pass(self, s):
+        """The active slot's fetch, as a collect pass makes it."""
+        active = s._read_active_credentials()
+        s._record_active_verdict(active)
+        return s._fetch_active_usage("1", self._E1, active.value)
+
+    @contextlib.contextmanager
+    def _server(self, usage=None, during=None, profile=None):
+        """The endpoints: usage accepts, the token endpoint records the POST."""
+        def fetch(*args, **kwargs):
+            if during is not None:
+                during()
+            return usage or oauth.UsageOutcome({"five_hour": {"pct": 10}})
+
+        refused = oauth.RefreshOutcome(None, "invalid_grant")
+        with patch("claude_swap.oauth.try_fetch_usage_for_account",
+                   side_effect=fetch), \
+             patch("claude_swap.oauth.fetch_oauth_profile",
+                   return_value=profile), \
+             patch("claude_swap.oauth.try_refresh_oauth_credentials",
+                   return_value=refused) as post:
+            yield post
+
+    @pytest.mark.parametrize("backup", ["_old", "_new"])
+    def test_a_pass_gives_claude_code_the_login_of_the_file(
+        self, temp_home, block_real_keychain, backup
+    ):
+        kc = block_real_keychain
+        s = self._world(temp_home, kc, item=self._blank, file=self._new,
+                        backup=getattr(self, backup))
+        with self._server(profile={"uuid": "uuid-1", "email": self._E1,
+                                   "organizationUuid": None}) as post:
+            s.usage_entries_by_account()
+        assert self._held(kc) == "rt-new"
+        post.assert_not_called()
+
+    @pytest.mark.parametrize("backup", ["_old", "_new"])
+    def test_a_switch_away_and_back_keeps_the_login_of_the_file(
+        self, temp_home, block_real_keychain, backup
+    ):
+        kc = block_real_keychain
+        s = self._world(temp_home, kc, item=self._blank, file=self._new,
+                        backup=getattr(self, backup))
+        with self._server():
+            s.switch_to("2", json_output=True)
+            assert self._stored(s) == "rt-new"
+            s.switch_to("1", json_output=True)
+        assert self._held(kc) == "rt-new"
+
+    def test_an_older_item_of_the_same_sign_in_is_not_refreshed(
+        self, temp_home, block_real_keychain
+    ):
+        s = self._world(temp_home, block_real_keychain, item=self._old,
+                        file=self._new, backup=self._old)
+        with self._server() as post:
+            entries = s.usage_entries_by_account()
+        post.assert_not_called()
+        assert entries["1"].last_good == {"five_hour": {"pct": 10}}
+
+    def test_the_items_other_keys_survive(
+        self, temp_home, block_real_keychain
+    ):
+        kc = block_real_keychain
+        item = self._login("", "", 0, mcpOAuth={"server": "live"})
+        file = self._login("rt-new", "sk-new", self._FUTURE,
+                           mcpOAuth={"server": "stale"})
+        s = self._world(temp_home, kc, item=item, file=file, backup=self._new)
+        with self._server():
+            s.usage_entries_by_account()
+        written = json.loads(kc.data[self._KEY])
+        assert written["mcpOAuth"] == {"server": "live"}
+        assert written["claudeAiOauth"]["refreshToken"] == "rt-new"
+
+    def test_the_file_of_the_same_sign_in_within_the_jitter_is_read(
+        self, temp_home, block_real_keychain
+    ):
+        file = self._login("rt-new", "sk-new", self._FUTURE,
+                           signed_in=self._FUTURE - 3000)
+        s = self._world(temp_home, block_real_keychain, item=self._old,
+                        file=file, backup=self._old)
+        active = s._read_active_credentials()
+        assert oauth.extract_access_token(active.value) == "sk-new"
+        assert active.item_behind == self._old
+
+    @pytest.mark.parametrize(("item", "file"), [
+        pytest.param(
+            ("rt-old", "sk-old", 1_000_000_000_000),
+            ("rt-new", "sk-new", _FUTURE, _FUTURE - 60_000),
+            id="another-sign-in",
+        ),
+        pytest.param(
+            ("", "", 0), ("rt-new", "sk-new", 1_000_000_000_000),
+            id="blank-item-expired-file",
+        ),
+        pytest.param(
+            ("", "", 0), ("rt-new", "sk-new", None),
+            id="blank-item-file-of-unknown-expiry",
+        ),
+        pytest.param(
+            ("", "", 0), ("", "sk-new", _FUTURE), id="file-without-a-pair",
+        ),
+        pytest.param(
+            ("rt-old", "sk-old", 1_000_000_000_000, 0),
+            ("rt-new", "sk-new", _FUTURE, 0),
+            id="sign-in-date-of-0",
+        ),
+        pytest.param(
+            ("rt-old", "sk-old", 1_000_000_000_000, 1_900_000_000),
+            ("rt-new", "sk-new", _FUTURE, 1_900_000_000),
+            id="sign-in-date-in-seconds",
+        ),
+        pytest.param(
+            ("rt-old", "sk-old", _FUTURE),
+            ("rt-new", "sk-new", 1_000_000_000_000),
+            id="older-file",
+        ),
+    ])
+    def test_the_item_stays(
+        self, temp_home, block_real_keychain, item, file
+    ):
+        item = self._login(*item)
+        s = self._world(temp_home, block_real_keychain, item=item,
+                        file=self._login(*file), backup=self._old)
+        assert s._read_active_credentials() == ActiveCredentials(item, False)
+
+    @pytest.mark.parametrize("file", [b"{torn", b"\xff", b"[]"])
+    def test_an_unreadable_file_keeps_the_item(
+        self, temp_home, block_real_keychain, file
+    ):
+        s = self._world(temp_home, block_real_keychain, item=self._blank,
+                        file=file, backup=self._old)
+        assert s._read_active_credentials().value == self._blank
+
+    def test_an_item_without_a_login_object_stays(
+        self, temp_home, block_real_keychain
+    ):
+        item = json.dumps({"mcpOAuth": {}})
+        s = self._world(temp_home, block_real_keychain, item=item,
+                        file=self._new, backup=self._old)
+        assert s._read_active_credentials().value == item
+
+    def test_a_switch_keeps_the_backup_beside_an_expired_file(
+        self, temp_home, block_real_keychain
+    ):
+        stale = self._login("rt-stale", "sk-stale", 1_000_000_000_000)
+        s = self._world(temp_home, block_real_keychain, item=self._blank,
+                        file=stale, backup=self._new)
+        with self._server():
+            s.switch_to("2", json_output=True)
+        assert self._stored(s) == "rt-new"
+
+    def test_cswap_run_still_sees_a_blanked_default_login_as_signed_out(
+        self, temp_home, block_real_keychain
+    ):
+        s = self._world(temp_home, block_real_keychain, item=self._blank,
+                        file=self._new, backup=self._new)
+        assert SessionManager(s)._default_login_signed_out()
+
+    def test_an_item_blanked_again_is_not_rewritten(
+        self, temp_home, block_real_keychain
+    ):
+        kc = block_real_keychain
+        s = self._world(temp_home, kc, item=self._blank, file=self._new,
+                        backup=self._new)
+        with self._server():
+            self._pass(s)
+            assert self._held(kc) == "rt-new"
+            kc.data[self._KEY] = self._blank
+            (temp_home / ".claude" / ".credentials.json").write_text(self._new)
+            self._pass(s)
+        assert kc.data[self._KEY] == self._blank
+
+    @pytest.mark.parametrize("case", [
+        "usage-refused", "backup-of-another-lineage", "file-moved",
+        "another-account",
+    ])
+    def test_the_item_is_not_written(
+        self, temp_home, block_real_keychain, case
+    ):
+        kc = block_real_keychain
+        login = self._login("rt-new", "sk-new", self._FUTURE, ids=False)
+        s = self._world(
+            temp_home, kc, item=self._blank, file=login,
+            backup=self._old if case == "backup-of-another-lineage" else login,
+        )
+        usage = during = None
+        if case == "usage-refused":
+            usage = oauth.UsageOutcome(None, error="http-500")
+        elif case == "file-moved":
+            moved = self._login("rt-new", "sk-moved", self._FUTURE, ids=False)
+            during = lambda: (
+                temp_home / ".claude" / ".credentials.json"
+            ).write_text(moved)
+        elif case == "another-account":
+            during = lambda: (temp_home / ".claude.json").write_text(
+                self._config(self._E2, "uuid-2")
+            )
+        with self._server(usage=usage, during=during):
+            self._pass(s)
+        assert kc.data[self._KEY] == self._blank
+
+    def test_a_failed_write_does_not_fail_the_pass(
+        self, temp_home, block_real_keychain
+    ):
+        s = self._world(temp_home, block_real_keychain, item=self._blank,
+                        file=self._new, backup=self._new)
+        with self._server(), patch.object(
+            s, "_write_credentials", side_effect=OSError("disk full")
+        ) as write:
+            record = self._pass(s)
+        write.assert_called_once()
+        assert record.usage == {"five_hour": {"pct": 10}}
