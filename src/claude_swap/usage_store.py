@@ -978,8 +978,8 @@ class UsageStore:
             # At nextPollAt the entry is due (strict <, as in due_candidate),
             # but a tick can be minutes away: its staleness stays scheduler-
             # chosen until the poll was attempted or one poll interval has
-            # passed (at least POST_429_MIN_INTERVAL_S, the longest tick), so a
-            # declined row does not hold off the unknown-path takeover. A live
+            # passed (at least POST_429_MIN_INTERVAL_S), so a declined row does
+            # not hold off the unknown-path takeover. A live
             # claim keeps the trust bridge up: when another collector just won
             # the fetch, this reader must not flip trusted → unknown (and e.g.
             # count an unhealthy tick) for the seconds the result is in flight.

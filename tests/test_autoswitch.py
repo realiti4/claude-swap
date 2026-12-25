@@ -2126,7 +2126,7 @@ class TestAdaptiveScheduler:
         # locked refresh (the fix's whole point); when it fails transiently
         # (network down), the row enters a failure backoff and subsequent
         # ticks surface the expired sentinel statically → idle-hold, with no
-        # candidate slot spent.
+        # candidate polled.
         (h.temp_home / ".claude" / ".credentials.json").write_text(json.dumps({
             "claudeAiOauth": {
                 "accessToken": "sk-live", "refreshToken": "rt-live",
@@ -2147,7 +2147,7 @@ class TestAdaptiveScheduler:
             counts.clear()
             # Backoff established → the next tick polls nothing at all: the
             # active row is gated, the sentinel surfaces statically, and no
-            # candidate slot is spent.
+            # candidate is polled.
             assert self._tick(h, counts, usage) is TickOutcome.NO_ACTION
         assert counts == {}
         reasons = [e.reason for e in h.events if isinstance(e, NoSwitchEvent)]
@@ -2174,7 +2174,7 @@ class TestAdaptiveScheduler:
         for _ in range(3):
             self._tick(h, counts, usage)
             h.clock.advance(60)
-        # The alternate slot always went to account 3; 2 is dead weight.
+        # Account 3 was polled; 2 is quarantined and never is.
         assert "2" not in counts
         assert counts["3"] >= 1
 
@@ -2185,7 +2185,7 @@ class TestAdaptiveScheduler:
         h.switcher.set_account_disabled("3", True)
         usage = {"1": _usage(50), "2": _usage(10), "3": _usage(20)}
         counts: dict[str, int] = {}
-        # t0: switchable candidate 2 takes priority for the alternate slot.
+        # t0: a switchable candidate is due, so no disabled account is polled.
         self._tick(h, counts, usage)
         assert counts == {"1": 1, "2": 1}
         # t60: candidate 2 is not due yet, so disabled account 3 is polled
@@ -2280,9 +2280,9 @@ class TestAdaptiveScheduler:
             "2": _usage7(10, 10, _R_LATER),
             "3": _usage7(10, 10, _R_LATEST),
         }
-        self._tick(h, counts, view_a)          # t0: fetches 1, 2
+        self._tick(h, counts, view_a)          # t0: fetches all three
         h.clock.advance(60)
-        self._tick(h, counts, view_a)          # t60: fetches 3
+        self._tick(h, counts, view_a)          # t60: nobody due
         assert counts == {"1": 1, "2": 1, "3": 1}
         # #2 enters a Retry-After backoff; its stored entry ages past the
         # serve TTL (180s) while staying inside decision trust (300s).
