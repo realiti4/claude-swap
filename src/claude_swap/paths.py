@@ -238,6 +238,7 @@ def migrate_legacy_backup_dir(target: Path) -> bool:
         with FileLock(flag.with_suffix(".lock")):
             # Another start may have moved the folder since it was seen.
             if not legacy.exists():
+                flag.unlink(missing_ok=True)
                 return False
             if flag.exists():
                 # Prior run was interrupted before completion. Discard any

@@ -7,7 +7,6 @@ cswap will read the wrong files and misattribute accounts (see issue #16).
 
 from __future__ import annotations
 
-import contextlib
 import os
 import shutil
 import threading
@@ -256,12 +255,10 @@ class TestMigrateLegacyBackupDir:
             return answer
 
         monkeypatch.setattr(Path, "exists", exists)
-        result = None
-        with contextlib.suppress(MigrationError):
-            result = migrate_legacy_backup_dir(target)
 
+        assert migrate_legacy_backup_dir(target) is False
         assert (target / "sequence.json").read_text() == "{}"
-        assert result is False
+        assert not (target.parent / f".{target.name}.migrating").exists()
 
     def test_second_start_waits_for_a_slow_move(
         self, isolated_home: Path, monkeypatch: pytest.MonkeyPatch
