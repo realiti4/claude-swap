@@ -1239,7 +1239,8 @@ class UsageStore:
             if rec.error is None:
                 usage, held = rec.usage, []
                 # Hold once: a stamped row's next success is believed as is,
-                # so a vendor's early reset never reads full for days.
+                # so without an import (`adopt`) in between a vendor's early
+                # reset never reads full for days.
                 if not row.get("suspectDrop"):
                     usage, held = _hold_suspect_drops(
                         row.get("lastGood"), rec.usage, now
