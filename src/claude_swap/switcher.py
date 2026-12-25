@@ -5855,6 +5855,8 @@ class ClaudeAccountSwitcher:
                 warning(f"Cloud pin: {pin.clear_pin(self)[1]}")
             except Exception as e:  # noqa: BLE001 - the removal goes on
                 warning(f"Cloud pin not cleared ({e}); run `cswap pin --clear`")
+            # The clear wrote the roster: the write below must build on that.
+            data = self._get_sequence_data()
 
         # Remove backup files
         self._delete_account_files(account_num, email)
@@ -6630,13 +6632,15 @@ class ClaudeAccountSwitcher:
                                         working, current
                                     )
                                 # The config names the pinned account whoever
-                                # signed in: this may be another's login.
+                                # signed in: this may be another's login. So
+                                # may one whose ids say nothing.
                                 held = oauth.extract_oauth_data(current) or {}
                                 if (
-                                    pin.pinned_identity(self) == (email, org_uuid)
-                                    and held.get("refreshToken")
+                                    held.get("refreshToken")
                                     and oauth.credential_fingerprint(current) not in (
                                         backup_fp, oauth.credential_fingerprint(refresh_input))
+                                    and (pin.pinned_identity(self) == (email, org_uuid)
+                                         or pin.without_pinned_ids(self, current) != current)
                                 ):
                                     try:
                                         self._stash_live_credential(

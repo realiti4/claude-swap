@@ -5,9 +5,9 @@ That tool also answers Claude Code's profile requests as the pinned account,
 so the ids Claude Code writes on a login (``oauth.login_account_ids``) can be
 that account's too. Neither says whose login it is. cswap's own profile
 requests are answered for the token they carry. Claude Code copies those ids
-on at each refresh, so an account pinned once is listed in the roster, and its
-ids say nothing from then on. Without the record, the wiring and that list
-nothing here changes anything.
+on at each refresh, so the roster lists each account cswap pins or unpins here,
+and that account's ids say nothing from then on. Without the record, the wiring
+and that list nothing here changes anything.
 
 The tool is the optional ``cswap_pin`` package: it takes some names from here and
 wires its proxy into the ``env`` block of ``.claude.json``. The undo of that
@@ -472,6 +472,16 @@ def clear_pin(
     ``purging``: the record is deleted next, so no message may count on it."""
     record = _raw_pin_record if everywhere else _pinned_email_now
     pinned = record(switcher)
+    # A record can come from elsewhere than `cswap pin` here, and its account's
+    # ids stay on logins after it: list it while the record still says which.
+    if pinned and not purging:
+        try:
+            with FileLock(switcher.lock_file):
+                data = switcher._get_sequence_data() or {}
+                _list_as_pinned(
+                    switcher, switcher._find_account_slot(data, *pinned))
+        except Exception as e:  # noqa: BLE001 - the clear goes on
+            _logger.warning("The pinned account was not listed: %s", e)
     before = wired_env_keys(switcher)
     names = _names(switcher, pinned) if pinned else None
     logins = _login_names(switcher) if pinned else {}
@@ -572,8 +582,8 @@ def _forget_name(switcher) -> tuple[bool, str] | None:
     except OSError as e:
         _logger.warning("%s could not be removed: %s", memo, e)
         return False, (
-            f"Removed the cloud pin, but not {memo}, which brings the pinned "
-            "name back at the next switch. Delete it")
+            f"Could not remove {memo}, which brings the pinned name back at "
+            "the next switch. Delete it")
     return None
 
 
@@ -587,42 +597,51 @@ def _ever_pinned(switcher) -> list:
         return []
 
 
+def _list_as_pinned(switcher, num: str | None) -> dict | None:
+    """Put account ``num`` on the roster's list of accounts pinned here, under
+    the roster lock the caller holds. The roster as it was, when this wrote."""
+    data = switcher._get_sequence_data() or {}
+    row = data.get("accounts", {}).get(num, {})
+    entry = row.get("uuid"), row.get("organizationUuid") or ""
+    listed = _ever_pinned(switcher)
+    if not entry[0] or entry in listed:
+        return None
+    switcher._write_json(switcher.sequence_file, data | {
+        _EVER_PINNED: [*listed, entry], "lastUpdated": get_timestamp()})
+    return data
+
+
 def settle_active_slot(switcher, account: str) -> str | None:
-    """Before the package pins ``account``. Over no standing pin, record as
-    active the slot whose login the default profile holds: once the pin's name
-    is in the config, the record stands in for it. Then list ``account`` as
-    pinned here. Why it cannot be pinned yet, else None."""
+    """Before the package pins ``account``: list it as pinned here. Then, over
+    no standing pin, record as active the slot whose login the default profile
+    holds: once the pin's name is in the config, the record stands in for it.
+    Why it cannot be pinned yet, else None."""
     from claude_swap.session import SessionManager  # which imports this module
 
     sessions = SessionManager(switcher)
     with FileLock(switcher.lock_file):
-        found = None
+        # An account that cannot be resolved is the package's to refuse.
+        num = None
+        with contextlib.suppress(Exception):
+            num = switcher.resolve_account(account)[0]
+        # Listed before the login is judged, which can carry this account's ids.
+        unlisted = _list_as_pinned(switcher, num)
         # Over a standing pin the config's name is not the login's.
         if pinned_identity(switcher) is None and (
                 not sessions._default_login_signed_out()):
             found = sessions._default_login_account(
                 sessions._default_login_identity() or ("", ""))
             if found is None:
+                if unlisted:  # a refused pin writes nothing
+                    switcher._write_json(switcher.sequence_file, unlisted)
                 return ("The login in use is not a managed account. Run "
                         "`cswap add` or `cswap switch` first")
-        # An account that cannot be resolved is the package's to refuse.
-        num = None
-        with contextlib.suppress(Exception):
-            num = switcher.resolve_account(account)[0]
-        data = switcher._get_sequence_data() or {}
-        changed = {}
-        if found:
+            data = switcher._get_sequence_data()
             slot = int(switcher._find_account_slot(data, *found))
             if data.get("activeAccountNumber") != slot:
-                changed["activeAccountNumber"] = slot
-        row = data.get("accounts", {}).get(num, {})
-        entry = row.get("uuid"), row.get("organizationUuid") or ""
-        listed = _ever_pinned(switcher)
-        if entry[0] and entry not in listed:
-            changed[_EVER_PINNED] = [*listed, entry]
-        if changed:
-            switcher._write_json(switcher.sequence_file, data | changed | {
-                "lastUpdated": get_timestamp()})
+                switcher._write_json(switcher.sequence_file, data | {
+                    "activeAccountNumber": slot,
+                    "lastUpdated": get_timestamp()})
     return None
 
 
