@@ -4836,13 +4836,36 @@ class ClaudeAccountSwitcher:
         record = data.get("accounts", {}).get(str(account_num), {})
         return "api_key" if record.get("kind") == "api_key" else "oauth"
 
+    def _read_config_to_store(self, email: str) -> tuple[str, dict]:
+        """The ``.claude.json`` text an add is about to store, and it parsed.
+
+        Refuses text that holds no account, splice or not: written over a
+        slot's backup it leaves that slot unswitchable.
+        """
+        try:
+            text = self._get_claude_config_path().read_text(encoding="utf-8")
+            data = json.loads(text)
+        except FileNotFoundError:
+            raise ConfigError("Claude config file not found")
+        except PermissionError:
+            raise ConfigError("Permission denied reading Claude config")
+        except ValueError:
+            data = None
+        if not (isinstance(data, dict)
+                and isinstance(data.get("oauthAccount"), dict)):
+            raise ConfigError(
+                f"The Claude config could not be read while {email} was being "
+                f"verified. Nothing was changed. Run the command again."
+            )
+        return text, data
+
     def _reject_identity_drift_since_verify(
-        self, verified: tuple[str, str, str], config: str
+        self, verified: tuple[str, str, str], config: dict
     ) -> None:
         """Refuse when the active identity moved during the ownership check.
 
-        ``config`` is the ``.claude.json`` text about to be stored: judging
-        those bytes, not a read of its own, leaves no gap between the two.
+        ``config`` is the ``.claude.json`` text about to be stored, parsed:
+        judging it, not a read of its own, leaves no gap between the two.
 
         ``add_account`` verifies a credential over the network and then reads
         ``.claude.json`` again for the bytes it stores. A ``/login`` landing in
@@ -4852,16 +4875,7 @@ class ClaudeAccountSwitcher:
         door. BOTH write paths need this: ``slot=None`` on a registered account
         is the branch the menu bar, the TUI and a bare ``--add-account`` take.
         """
-        try:
-            data = json.loads(config)
-        except ValueError:
-            data = None
-        if not isinstance(data, dict):
-            raise ConfigError(
-                f"The Claude config could not be read while {verified[0]} was "
-                f"being verified. Nothing was changed. Run the command again."
-            )
-        now = self._identity_triple_of(data)
+        now = self._identity_triple_of(config)
         if now == verified:
             return
         # A PIN GIVES THIS FIELD A SECOND WRITER. The switch splices the pinned
@@ -5476,13 +5490,7 @@ class ClaudeAccountSwitcher:
             )
             self._reject_credential_drift_since_verify(current_creds)
 
-            config_path = self._get_claude_config_path()
-            try:
-                current_config = config_path.read_text(encoding="utf-8")
-            except FileNotFoundError:
-                raise ConfigError("Claude config file not found")
-            except PermissionError:
-                raise ConfigError("Permission denied reading Claude config")
+            current_config, config_data = self._read_config_to_store(current_email)
 
             # THE TRIPLE THAT WAS READ, never a rebuild from the unpacked
             # names. A sibling change overwrites two of them with an un-spliced
@@ -5491,7 +5499,7 @@ class ClaudeAccountSwitcher:
             # what the file says, never match, and refuse every time instead of
             # only on a race.
             if not spliced:
-                self._reject_identity_drift_since_verify(identity, current_config)
+                self._reject_identity_drift_since_verify(identity, config_data)
 
             self._write_account_credentials(
                 account_num, current_email, current_creds
@@ -5615,26 +5623,17 @@ class ClaudeAccountSwitcher:
         )
         self._reject_credential_drift_since_verify(current_creds)
 
-        config_path = self._get_claude_config_path()
-        try:
-            current_config = config_path.read_text(encoding="utf-8")
-        except FileNotFoundError:
-            raise ConfigError("Claude config file not found")
-        except PermissionError:
-            raise ConfigError("Permission denied reading Claude config")
+        current_config, config_data = self._read_config_to_store(current_email)
 
         # Under a splice it names the pin: nothing to compare with.
         if not spliced:
-            self._reject_identity_drift_since_verify(identity, current_config)
+            self._reject_identity_drift_since_verify(identity, config_data)
 
-        oauth_data = json.loads(current_config)["oauthAccount"]
-        account_uuid = oauth_data.get("accountUuid", "") or ""
-        organization_uuid = oauth_data.get("organizationUuid", "") or ""
-        organization_name = oauth_data.get("organizationName", "") or ""
-        if spliced:
-            # Under a splice those three name the pin; the login is the triple.
-            account_uuid, organization_uuid = current_account_uuid, current_org_uuid
-            organization_name = ""
+        # The text can name the pin and still pass, so only one naming the
+        # verified login adds to the row.
+        organization_name = (
+            config_data["oauthAccount"].get("organizationName", "") or ""
+            if self._identity_triple_of(config_data) == identity else "")
 
         # Now safe to perform destructive cleanup (new account data is in memory)
         if displace_slot:
@@ -5668,15 +5667,15 @@ class ClaudeAccountSwitcher:
             account_num, current_email, current_creds
         )
         self._usage_store.clear_dead_token(
-            [account_num], {account_num: (current_email, organization_uuid)}
+            [account_num], {account_num: (current_email, current_org_uuid)}
         )
 
         # Update sequence.json
         data = self._get_sequence_data()
         data["accounts"][account_num] = {
             "email": current_email,
-            "uuid": account_uuid,
-            "organizationUuid": organization_uuid,
+            "uuid": current_account_uuid,
+            "organizationUuid": current_org_uuid,
             "organizationName": organization_name,
             "added": get_timestamp(),
         }
@@ -5697,8 +5696,8 @@ class ClaudeAccountSwitcher:
             account_num, current_email,
             self._config_naming_slot(current_config, account_num, current_email),
         )
-        tag = self._get_display_tag(current_email, organization_name, organization_uuid)
-        self._logger.info(f"Added account {account_num}: {current_email} (org: {organization_uuid or 'personal'})")
+        tag = self._get_display_tag(current_email, organization_name, current_org_uuid)
+        self._logger.info(f"Added account {account_num}: {current_email} (org: {current_org_uuid or 'personal'})")
         if migrate_from:
             print(f"{dimmed(f'Moved from slot {migrate_from} → {slot}')}")
         print(f"{accent('Added')} Account {account_num}: {current_email} {muted(f'[{tag}]')}")

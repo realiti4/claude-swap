@@ -9013,7 +9013,7 @@ class TestAddAccountWillNotRecordASplicedIdentity:
         from claude_swap import switcher as _sw
 
         src = inspect.getsource(_sw.ClaudeAccountSwitcher.add_account)
-        cap = src.find('oauth_data.get("accountUuid"')
+        cap = src.find('config_data["oauthAccount"]')
         assert cap != -1, "the identity capture moved; this guard is blind"
         guard = src[:cap]
         assert "pin --clear" in guard, (
@@ -12406,6 +12406,101 @@ class TestAddAccountUnderASpliceRegistersTheLogin:
         assert (named.get("emailAddress"), named.get("accountUuid"),
                 named.get("organizationUuid")) == ("b@example.com", "u-2", "o-2")
 
+    _LIVE = json.dumps({"claudeAiOauth": {
+        "accessToken": "sk-live", "refreshToken": "rt-live",
+        "expiresAt": 99_999_999_999_999}})
+
+    def _pinned_store(self, roster, email, org):
+        """A real store holding ``roster``, its pin record naming (email, org)."""
+        from claude_swap import settings as _s
+        from claude_swap.switcher import ClaudeAccountSwitcher
+
+        sw = ClaudeAccountSwitcher()
+        sw._setup_directories()
+        sw._write_json(sw.sequence_file, roster)
+        sp = _s.settings_path(sw.backup_dir)
+        cur = _s._read_raw(sp) if sp.exists() else {}
+        cur["remoteControl"] = {"pinnedEmail": email,
+                                "pinnedOrganizationUuid": org}
+        sp.write_text(json.dumps(cur))
+        sw._write_credentials(self._LIVE)
+        return sw
+
+    def test_a_config_swinging_to_the_pin_during_the_lookup_keeps_the_logins_ids(
+        self, temp_home, mock_claude_config, sample_sequence_data
+    ):
+        """The config names the login when the add starts and the pin by the
+        time the server has answered. The row is still the login's."""
+        accs = sample_sequence_data["accounts"]
+        accs["1"].update(email="test@example.com", uuid="test-uuid-1234")
+        accs["2"].update(email="pin@example.com", uuid="u-pin",
+                         organizationUuid="o-pin")
+        sw = self._pinned_store(sample_sequence_data, "pin@example.com", "o-pin")
+        sw._write_account_credentials("1", "test@example.com", self._LIVE)
+
+        def swing(*_a, **_k):
+            mock_claude_config.write_text(json.dumps({"oauthAccount": {
+                "emailAddress": "pin@example.com", "accountUuid": "u-pin",
+                "organizationUuid": "o-pin", "organizationName": "Pin Org"}}))
+            return {"uuid": "test-uuid-1234", "email": "test@example.com",
+                    "organizationUuid": ""}
+
+        with _patch("claude_swap.oauth.fetch_oauth_profile", side_effect=swing):
+            sw.add_account(slot=1)
+
+        row = sw._get_sequence_data()["accounts"]["1"]
+        assert (row["email"], row["uuid"], row["organizationUuid"],
+                row["organizationName"]) == (
+            "test@example.com", "test-uuid-1234", "", "")
+
+    @pytest.mark.parametrize("unreadable", [
+        '{"oauthAccount": {"emailAddr', '{"numStartups": 1}',
+    ], ids=["torn", "no-oauthAccount"])
+    @pytest.mark.parametrize("has_slot", [False, True], ids=["create", "in-place"])
+    def test_an_unreadable_config_under_a_splice_writes_no_slot(
+        self, temp_home, mock_claude_config, sample_sequence_data,
+        has_slot, unreadable,
+    ):
+        """A splice skips the drift comparison, not the check that the text
+        about to be stored is a config at all."""
+        from claude_swap.exceptions import ConfigError
+
+        accs = sample_sequence_data["accounts"]
+        accs["1"].update(email="test@example.com", uuid="test-uuid-1234")
+        accs["2"].update(email="b@example.com", uuid="u-2", organizationUuid="o-2")
+        # Filled already, so the add's org-field migration changes nothing.
+        for row in accs.values():
+            row.setdefault("organizationUuid", "")
+            row.setdefault("organizationName", "")
+        if not has_slot:
+            del accs["2"]
+            sample_sequence_data["sequence"] = [1]
+        sw = self._pinned_store(sample_sequence_data, "test@example.com", "")
+        if has_slot:
+            sw._write_account_credentials("2", "b@example.com", self._LIVE.replace(
+                "rt-live", "rt-old"))
+            sw._write_account_config("2", "b@example.com", json.dumps(
+                {"oauthAccount": {"emailAddress": "b@example.com",
+                                  "organizationUuid": "o-2"}}))
+
+        def slot_2():
+            return (sw._read_account_config("2", "b@example.com"),
+                    sw._read_account_credentials("2", "b@example.com"),
+                    sw._get_sequence_data())
+
+        before = slot_2()
+
+        def tear(*_a, **_k):
+            mock_claude_config.write_text(unreadable)
+            return {"uuid": "u-2", "email": "b@example.com",
+                    "organizationUuid": "o-2"}
+
+        with _patch("claude_swap.oauth.fetch_oauth_profile", side_effect=tear), \
+                pytest.raises(ConfigError, match="could not be read"):
+            sw.add_account()
+
+        assert slot_2() == before
+
 
 class TestAddAccountUnderAWitnessGapRegistersTheLogin:
     """`cswap add` after CONTEXT.md's documented re-login repair: `/login` as
@@ -12542,7 +12637,7 @@ class TestAPinSwingIsNotALoginInFlight:
         monkeypatch.setattr(_pin, "identity_move_is_not_a_login",
                             lambda *_a, **_k: True)
         try:
-            s._reject_identity_drift_since_verify(verified, "{}")
+            s._reject_identity_drift_since_verify(verified, {})
         except ConfigError as exc:
             pytest.fail(
                 "add_account refused a move the pin package reports as benign: "
@@ -12561,7 +12656,7 @@ class TestAPinSwingIsNotALoginInFlight:
         other = ("b@example.com", "org-2", "uuid-2")
         s = self._switcher([other])
         with pytest.raises(ConfigError, match="active account changed"):
-            s._reject_identity_drift_since_verify(verified, "{}")
+            s._reject_identity_drift_since_verify(verified, {})
 
     def test_the_softener_has_a_production_caller(self):
         """The structural half: a helper nothing calls is a helper that does not
