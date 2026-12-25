@@ -1328,7 +1328,6 @@ class SessionManager:
             # another `cswap run` may have bootstrapped while we waited.
             if is_session_stale(session_dir) and profile_is_quiescent(session_dir):
                 self.switcher._invalidate_session_credentials(account_num, email)
-                clear_session_stale(session_dir)
             if self._is_session_valid(session_dir, email, org_uuid):
                 # Valid, but possibly not on the generation WE just paid for.
                 # The consume above runs outside this lock (it POSTs), so a
@@ -1493,6 +1492,8 @@ class SessionManager:
         existing["hasCompletedOnboarding"] = True
         existing.setdefault("theme", config_data.get("theme") or "dark")
         atomic_write_text(config_path, json.dumps(existing, indent=2))
+        # Seeded: a mark left now would drop what the session rotates next.
+        clear_session_stale(session_dir)
 
         self._logger.info(
             f"Bootstrapped session profile for account {account_num} at {session_dir}"

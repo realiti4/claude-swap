@@ -887,7 +887,7 @@ class AutoSwitchEngine:
         Returns ``"ok"``, ``"invalid_grant"`` (dead lineage — quarantine),
         ``"identity-conflict"`` (alive but authenticates as a different
         account — quarantine, do not activate), ``"transient"`` (network
-        trouble — try again next tick), ``"skip-live-session"``,
+        trouble, try again next tick), ``"skip-live-session"``,
         ``"skip-live-login"`` (the live login already holds this slot's
         grant) or ``"profile-unreadable"`` (the slot's session profile cannot
         be read, so the switch would be refused). Only ever touches the slot's

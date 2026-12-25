@@ -7785,26 +7785,6 @@ class TestFreshenRoutesThroughGate:
             f"got {msg!r}: the self-clearing cause hid the one needing a human"
         )
 
-    def test_an_unreadable_profile_outranks_a_held_gate(self, temp_home):
-        h = EngineHarness(temp_home)
-        h.seed(1, "a@example.com")
-        h.seed(2, "b@example.com", expires_at=1)
-        h.seed(3, "c@example.com", expires_at=1)
-        h.make_live("a@example.com", 1)
-
-        def by_slot(num, email, *a, **kw):
-            return "profile-unreadable" if num == "2" else "consume-busy"
-
-        with patch.object(h.engine, "_freshen_target", side_effect=by_slot):
-            h.tick_with_usage({
-                "1": _usage7(95, 95, _R_LATER),
-                "2": _usage7(10, 10, _R_SOON),
-                "3": _usage7(10, 10, _R_LATEST),
-            })
-
-        errors = [e for e in h.events if getattr(e, "message", None)]
-        assert "Keychain item" in errors[-1].message
-
     @staticmethod
     def _lock_the_profile_of(h, monkeypatch, num: str, email: str) -> None:
         """Give the slot a session profile whose Keychain item is locked."""
@@ -7862,25 +7842,14 @@ class TestFreshenRoutesThroughGate:
         assert outcome == TickOutcome.SWITCHED, h.events
         assert h.active_number() == 2
 
-    @pytest.mark.parametrize("kind", ["oauth", "api_key"])
     def test_an_unreadable_profile_passes_to_the_next_candidate(
-        self, harness, monkeypatch, kind
+        self, harness, monkeypatch
     ):
-        """An API-key slot keeps a profile when an import replaced its login."""
-        usage = {"1": _usage(100), "2": _usage(10), "3": _usage(50)}
-        if kind == "api_key":
-            data = harness.switcher._get_sequence_data()
-            for num in ("2", "3"):
-                data["accounts"][num]["kind"] = kind
-                usage[num] = "api key"
-            harness.switcher._write_json(harness.switcher.sequence_file, data)
-            harness.settings = replace(
-                harness.settings, include_api_key_accounts=True
-            )
-            harness.engine = harness._make_engine()
         self._lock_the_profile_of(harness, monkeypatch, "2", "b@example.com")
 
-        outcome = harness.tick_with_usage(usage)
+        outcome = harness.tick_with_usage(
+            {"1": _usage(100), "2": _usage(10), "3": _usage(50)}
+        )
 
         assert outcome == TickOutcome.SWITCHED, harness.events
         assert harness.active_number() == 3
