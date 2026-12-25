@@ -14656,30 +14656,36 @@ class TestConsumeGate:
         assert s._read_account_credentials(
             "1", "test@example.com") == self._AHEAD
 
-    @pytest.mark.parametrize("reply_token, meanwhile, item_unreadable", [
-        ("rt-old", _OLD, False),
-        ("rt-new", _AHEAD, False),
-        ("rt-new", _OLD, True),
-    ], ids=["token-kept", "another-login", "item-unreadable"])
+    @pytest.mark.parametrize("reply_token, meanwhile, item_unreadable, live", [
+        ("rt-old", _OLD, False, False),
+        ("rt-new", _AHEAD, False, False),
+        ("rt-new", _OLD, True, False),
+        ("rt-new", _OLD, False, True),
+    ], ids=["token-kept", "another-login", "item-unreadable", "live-session"])
     def test_a_profile_not_known_to_hold_a_spent_grant_is_not_marked(
         self, temp_home: Path, sample_sequence_data: dict, monkeypatch,
-        reply_token: str, meanwhile: str, item_unreadable: bool,
+        reply_token: str, meanwhile: str, item_unreadable: bool, live: bool,
     ):
         """The slot misses the successor, but the reply kept the refresh
-        token, the profile got another login while the POST was out, or its
-        Keychain item cannot be read and may hold a newer one than the seed."""
+        token, the profile got another login while the POST was out, its
+        Keychain item cannot be read and may hold a newer one than the seed,
+        or a session started on it while the POST was out."""
         from claude_swap.session import is_session_stale
+        from tests.test_session import make_live
         s = self._switcher(sample_sequence_data)
         s._write_account_credentials("1", "test@example.com", self._OLD)
         sdir = self._profile_holding(s, self._OLD)
         monkeypatch.setattr(s, "_write_account_credentials",
                             MagicMock(side_effect=OSError("disk full")))
-        if item_unreadable:
-            monkeypatch.setattr(Platform, "detect", lambda: Platform.MACOS)
-            monkeypatch.setattr(macos_keychain, "get_password", _raise_locked)
 
         def mock_refresh(credentials, **kw):
             self._profile_holding(s, meanwhile)
+            if live:
+                make_live(sdir)
+            if item_unreadable:
+                monkeypatch.setattr(Platform, "detect", lambda: Platform.MACOS)
+                monkeypatch.setattr(
+                    macos_keychain, "get_password", _raise_locked)
             return oauth.RefreshOutcome(
                 self._NEW.replace("rt-new", reply_token), None)
 
