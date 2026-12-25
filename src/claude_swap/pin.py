@@ -578,8 +578,8 @@ def clear_pin(
                        "cswap pin --clear`")
         else:
             outside = "" if get_global_config_path() in files else _OUTSIDE_PROFILE
-            # A `cswap run` shell refuses a switch.
-            switch = "" if switcher._in_session_shell() else (
+            # A `cswap run` shell refuses a switch, unless run `outside` it.
+            switch = "" if not outside and switcher._in_session_shell() else (
                 f" or run `{outside}cswap switch <num> --force` (it replaces the "
                 "login with that account's stored one)")
             way_out = (

@@ -290,25 +290,30 @@ def test_a_login_that_says_nothing_keeps_the_record_until_it_can_be_told(
     assert not memo.exists()
 
 
+@pytest.mark.parametrize("own", [False, True])
 @pytest.mark.parametrize("session", [False, True])
 def test_a_clear_sends_the_forced_switch_to_the_default_profile(
-        switcher, port, temp_home, monkeypatch, capsys, session):
-    """This terminal reads another profile, and the refused login is the
-    default one's. A ``cswap run`` shell is not told to switch."""
+        switcher, port, temp_home, monkeypatch, capsys, session, own):
+    """This terminal reads another profile. The refused login is the default
+    one's, or that profile's own, which a ``cswap run`` shell cannot switch."""
     path = switcher._get_claude_config_path()
-    wire(switcher, path, port())
-    sign_in(switcher, "rotated")
     profile = (switcher.backup_dir / "sessions" / "2" if session
                else temp_home / "profile")
-    sign_in_elsewhere(switcher, monkeypatch, profile)
+    sign_in(switcher, "1" if own else "rotated")
+    sign_in_elsewhere(
+        switcher, monkeypatch, profile, "rotated" if own else "3")
+    wire(switcher, profile / ".claude.json" if own else path, port())
     server(monkeypatch, {})
 
     assert pin.run(switcher, None, clear=True) == 1
     said = capsys.readouterr().out
-    assert "`env -u CLAUDE_CONFIG_DIR claude`" in said
-    assert ("`env -u CLAUDE_CONFIG_DIR cswap switch <num> --force`"
-            in said) is not session
-    assert ("cswap switch" in said) is not session
+    outside = "" if own else "env -u CLAUDE_CONFIG_DIR "
+    switch = not (session and own)
+    assert f"`{outside}claude`" in said
+    assert (f"`{outside}cswap switch <num> --force`" in said) is switch
+    assert ("cswap switch" in said) is switch
+    if own:
+        return
 
     with monkeypatch.context() as unset:
         unset.delenv("CLAUDE_CONFIG_DIR")
