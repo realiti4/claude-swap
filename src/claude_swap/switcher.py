@@ -4421,9 +4421,7 @@ class ClaudeAccountSwitcher:
         )
 
 
-    def _reject_credential_drift_since_verify(
-        self, verified: str, now: str | None = None
-    ) -> None:
+    def _reject_credential_drift_since_verify(self, verified: str) -> None:
         """Refuse when the credential store rotated during the ownership check.
 
         The identity guard sees a ``/login`` because that moves
@@ -4439,11 +4437,10 @@ class ClaudeAccountSwitcher:
 
         Unreadable is UNVERIFIABLE, not a refusal: this can only ever add a
         refusal, and a store that cannot be re-read is the fail-open case the
-        ownership guard already treats that way. ``now`` is compared in place
-        of a fresh read when the caller already holds the bytes it will store.
+        ownership guard already treats that way.
         """
         try:
-            now = now or self._read_capture_credentials()
+            now = self._read_capture_credentials()
         except Exception:  # noqa: BLE001 -- unreadable is unverifiable
             return
         if not now:
@@ -4907,7 +4904,7 @@ class ClaudeAccountSwitcher:
                         f"Alias '{alias}' is already used by account {conflict}"
                     )
 
-            current_creds = self._read_capture_credentials()
+            current_creds = asked or self._read_capture_credentials()
             if current_creds is None:
                 raise CredentialReadError("Failed to read credentials for current account")
             if not current_creds:
@@ -4918,8 +4915,6 @@ class ClaudeAccountSwitcher:
                 current_account_uuid,
             )
             self._reject_credential_drift_since_verify(current_creds)
-            if asked:
-                self._reject_credential_drift_since_verify(asked, current_creds)
 
             config_path = self._get_claude_config_path()
             try:
@@ -5041,7 +5036,7 @@ class ClaudeAccountSwitcher:
                 )
 
         # Read new account credentials BEFORE any destructive operations
-        current_creds = self._read_capture_credentials()
+        current_creds = asked or self._read_capture_credentials()
         if current_creds is None:
             raise CredentialReadError("Failed to read credentials for current account")
         if not current_creds:
@@ -5051,8 +5046,6 @@ class ClaudeAccountSwitcher:
             current_creds, current_email, current_org_uuid, current_account_uuid
         )
         self._reject_credential_drift_since_verify(current_creds)
-        if asked:
-            self._reject_credential_drift_since_verify(asked, current_creds)
 
         config_path = self._get_claude_config_path()
         try:
