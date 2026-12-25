@@ -290,20 +290,25 @@ def test_a_login_that_says_nothing_keeps_the_record_until_it_can_be_told(
     assert not memo.exists()
 
 
+@pytest.mark.parametrize("session", [False, True])
 def test_a_clear_sends_the_forced_switch_to_the_default_profile(
-        switcher, port, temp_home, monkeypatch, capsys):
+        switcher, port, temp_home, monkeypatch, capsys, session):
     """This terminal reads another profile, and the refused login is the
-    default one's."""
+    default one's. A ``cswap run`` shell is not told to switch."""
     path = switcher._get_claude_config_path()
     wire(switcher, path, port())
     sign_in(switcher, "rotated")
-    sign_in_elsewhere(switcher, monkeypatch, temp_home / "profile")
+    profile = (switcher.backup_dir / "sessions" / "2" if session
+               else temp_home / "profile")
+    sign_in_elsewhere(switcher, monkeypatch, profile)
     server(monkeypatch, {})
 
     assert pin.run(switcher, None, clear=True) == 1
     said = capsys.readouterr().out
-    for command in ("claude", "cswap switch <num> --force"):
-        assert f"`env -u CLAUDE_CONFIG_DIR {command}`" in said
+    assert "`env -u CLAUDE_CONFIG_DIR claude`" in said
+    assert ("`env -u CLAUDE_CONFIG_DIR cswap switch <num> --force`"
+            in said) is not session
+    assert ("cswap switch" in said) is not session
 
     with monkeypatch.context() as unset:
         unset.delenv("CLAUDE_CONFIG_DIR")
@@ -952,6 +957,7 @@ def test_a_first_pin_that_cannot_tell_the_login_is_refused_until_a_new_sign_in(
     said = capsys.readouterr()
     assert "cannot tell" in said.out + said.err
     assert "`/login`" in said.out + said.err
+    assert "stored one (which may be older)" in said.out + said.err
     assert switcher.sequence_file.read_bytes() == before
     assert ran == []
 

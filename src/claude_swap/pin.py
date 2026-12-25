@@ -578,10 +578,13 @@ def clear_pin(
                        "cswap pin --clear`")
         else:
             outside = "" if get_global_config_path() in files else _OUTSIDE_PROFILE
+            # A `cswap run` shell refuses a switch.
+            switch = "" if switcher._in_session_shell() else (
+                f" or run `{outside}cswap switch <num> --force` (it replaces the "
+                "login with that account's stored one)")
             way_out = (
-                f"Start Claude Code once (`{outside}claude` renews the login) or "
-                f"run `{outside}cswap switch <num> --force` (it replaces the login "
-                "with that account's stored one), then `cswap pin --clear` again")
+                f"Start Claude Code once (`{outside}claude` renews the login)"
+                f"{switch}, then `cswap pin --clear` again")
         return False, (
             f"Kept the cloud pin record: cswap cannot tell which account is "
             f"signed in for {' and '.join(map(str, files))}. {way_out}")
@@ -672,7 +675,7 @@ def _slot_in_use(switcher, sessions) -> tuple[str | None, str | None]:
                 "cswap cannot tell which account the default profile is signed "
                 f"in to. Sign in there again (`{outside}claude`, then `/login`) "
                 f"or run `{outside}cswap switch <num> --force`, which replaces "
-                "that login with the account's stored one")
+                "that login with the account's stored one (which may be older)")
         if fits is False:
             slot = None
     if slot is None:
