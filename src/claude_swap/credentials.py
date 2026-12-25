@@ -2170,9 +2170,15 @@ class CredentialStore:
     ) -> dict[str, dict]:
         """Manifest entries by id, including orphaned entry files (no metadata).
 
-        ``rows`` is a manifest the caller has already read.
+        A row that is no object carries no metadata either. ``rows`` is a
+        manifest the caller has already read.
         """
-        entries = dict(self._read_stash_manifest() if rows is None else rows)
+        if rows is None:
+            rows = self._read_stash_manifest()
+        entries = {
+            entry_id: row if isinstance(row, dict) else {"createdAt": None}
+            for entry_id, row in rows.items()
+        }
         try:
             for path in self._host.credentials_dir.glob(".unclaimed-*.enc"):
                 entry_id = path.name[len(".unclaimed-"):-len(".enc")]

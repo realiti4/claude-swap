@@ -9464,9 +9464,6 @@ class ClaudeAccountSwitcher:
             creds, unreadable = self._store._read_unclaimed_credential(entry_id)
             if not creds and not unreadable:
                 continue  # gone or undecodable: no login here to report
-            if not isinstance(row, dict):
-                kept_ids.add(entry_id)  # the wrong SHAPE gets no verdict
-                continue
             # Unreadable arrives here with no verdict to act on, and no verdict
             # is KEEP.
             fp = oauth.credential_fingerprint(creds)

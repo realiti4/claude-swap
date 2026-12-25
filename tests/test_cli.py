@@ -2055,6 +2055,14 @@ class TestUnclaimedCommand:
         assert "consume-gate-persist-lock-failed" in out
         assert "2" in out
 
+    def test_a_row_that_is_no_object_lists_as_orphaned(self, temp_home, capsys):
+        switcher, entry_id = self._stashed(temp_home)
+        switcher._store._write_stash_manifest({entry_id: "no object"})
+        with patch("os.geteuid", return_value=1000, create=True):
+            cli._unclaimed_command([])
+        out = capsys.readouterr().out
+        assert f"{entry_id}  slot ?  orphaned (no manifest row)" in out
+
     def test_purge_removes_bytes_and_row(self, temp_home, capsys):
         switcher, entry_id = self._stashed(temp_home)
         with patch("os.geteuid", return_value=1000, create=True):
