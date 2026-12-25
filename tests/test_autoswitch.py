@@ -2088,6 +2088,27 @@ class TestAdaptiveScheduler:
         assert self._tick(h, counts, usage) is TickOutcome.BLOCKED
         assert counts["2"] == 2
 
+    def test_escalation_reads_a_spent_account_whose_reset_has_passed(
+        self, temp_home, monkeypatch
+    ):
+        h = self._harness(temp_home, monkeypatch)
+        reset = _iso_at(h.clock.now - 5)
+        usage = {"1": _usage(80), "2": _usage(100, reset), "3": _usage(20)}
+        counts: dict[str, int] = {}
+        self._tick(h, counts, usage)
+        h.clock.advance(200)  # past the serve TTL, well short of the plan
+        self._tick(h, counts, usage)
+        assert counts["2"] == 2
+
+        # A wider plan (repeated 429s) still holds past the reset.
+        h.switcher._usage_store.set_poll_plan(
+            {"2": (h.clock.now + 1800.0, 1800.0)},
+            {"2": ("b@example.com", "")},
+        )
+        h.clock.advance(200)
+        self._tick(h, counts, usage)
+        assert counts["2"] == 2
+
     def test_exhausted_candidate_keeps_a_bounded_poll_plan(
         self, temp_home, monkeypatch
     ):

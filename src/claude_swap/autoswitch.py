@@ -723,14 +723,15 @@ def _parked_exhausted(
     entry: UsageEntry | None, value: dict | str | None, models: Sequence[str],
     now: float,
 ) -> bool:
-    """Whether a spent account is parked on its exhausted-cadence plan. It
-    cannot be a target, so a read that ignores plans (escalation, the
-    ``active-stale`` landing) would only spend its request budget. A plan due
-    within ``RESET_SLACK_S`` counts as due, so that the ten-minute wake of a
-    spent fleet reads a plan that jitter put just after it."""
-    headroom = oauth.account_headroom(
-        value if isinstance(value, dict) else None, models
-    )
+    """Whether a spent account is parked on its exhausted-cadence plan. Until
+    its reset it cannot be a target, so a read that ignores plans (escalation,
+    the ``active-stale`` landing) would only spend its request budget. A wider
+    plan (a recent 429) is kept past the reset too. A plan due within
+    ``RESET_SLACK_S`` counts as due, so that the ten-minute wake of a spent
+    fleet reads a plan that jitter put just after it."""
+    usage = value if isinstance(value, dict) else None
+    headroom = oauth.account_headroom(usage, models)
+    reset_ts = _limiting_reset_ts(usage, models)
     return (
         entry is not None
         and entry.next_poll_at is not None
@@ -738,6 +739,11 @@ def _parked_exhausted(
         and (entry.poll_interval_s or 0.0) >= poll_policy.EXHAUSTED_INTERVAL_S
         and headroom is not None
         and headroom <= 0
+        and (
+            reset_ts is None
+            or now < reset_ts
+            or entry.poll_interval_s > poll_policy.EXHAUSTED_INTERVAL_S
+        )
     )
 
 
@@ -2649,7 +2655,8 @@ class AutoSwitchEngine:
         it is due — poll_policy's urgent mode is what tightens that cadence
         near the band) plus ONE due candidate (the one with the stalest data
         — never-fetched first, then oldest fetch); everyone else is served
-        from the usage store. Phase B refetches ALL candidates and recomputes
+        from the usage store. Phase B refetches the active account and ALL
+        candidates, less those parked at their limit, and recomputes
         before any switch decision when a switch could be near: one of the
         active account's windows within ``ESCALATION_MARGIN_PCT`` of its own
         switch line, or active usage unknown (failover must not run on stale
@@ -2784,10 +2791,10 @@ class AutoSwitchEngine:
         if escalate:
             escalation_fetch = {current, *candidates}
             # Escalation may beat ordinary candidate plans to obtain a fresh
-            # switch decision, but a decision-trusted exhausted row cannot be
-            # a target. Preserve any plan at or beyond the all-exhausted wake
-            # cadence (``plan_after_fetch`` plans an exhausted row at exactly
-            # that) instead of refetching that token.
+            # switch decision, but a decision-trusted exhausted row short of
+            # its reset cannot be a target. Preserve any plan at or beyond the
+            # all-exhausted wake cadence (``plan_after_fetch`` plans an
+            # exhausted row at that or wider) instead of refetching that token.
             for num in tuple(escalation_fetch):
                 if _parked_exhausted(
                     entries.get(num), usage.get(num), self._models, now
