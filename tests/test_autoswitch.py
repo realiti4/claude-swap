@@ -2877,17 +2877,36 @@ class TestFreshening:
         [warning] = sw.warnings
         assert f"PID {os.getpid()}" in warning and "Account-1" in warning
 
-    def test_a_session_signed_in_to_another_account_is_not_named(self, temp_home):
+    @pytest.mark.parametrize(
+        "signed_in",
+        [
+            {"emailAddress": "c@example.com"},
+            {"emailAddress": "a@example.com", "organizationUuid": "org-other"},
+        ],
+        ids=["other-email", "other-organization"],
+    )
+    def test_a_session_signed_in_to_another_account_is_not_named(
+        self, temp_home, signed_in
+    ):
         """After `/login` inside the session, it is not on the account left."""
         h, profile = self._live_run_session_on_slot_1(temp_home)
+        data = h.switcher._get_sequence_data()
+        data["accounts"]["1"]["organizationUuid"] = "org-1"
+        h.switcher._write_json(h.switcher.sequence_file, data)
+        # The default login names the same organization, so it is still slot 1.
+        (temp_home / ".claude.json").write_text(json.dumps({"oauthAccount": {
+            "emailAddress": "a@example.com", "accountUuid": "uuid-1",
+            "organizationUuid": "org-1",
+        }}))
         (profile / ".claude.json").write_text(
-            json.dumps({"oauthAccount": {"emailAddress": "c@example.com"}})
+            json.dumps({"oauthAccount": signed_in})
         )
 
         outcome = h.tick_with_usage({"1": _usage(100), "2": _usage(10)})
 
         assert outcome is TickOutcome.SWITCHED
         [sw] = [e for e in h.events if isinstance(e, SwitchEvent)]
+        assert sw.from_ref["number"] == 1
         assert sw.warnings == []
 
     def test_a_failed_session_scan_does_not_undo_a_done_switch(self, temp_home):
