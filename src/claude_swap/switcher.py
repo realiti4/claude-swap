@@ -3005,6 +3005,7 @@ class ClaudeAccountSwitcher:
         from claude_swap.session import (
             is_session_stale,
             mark_session_stale,
+            read_config_dir_credentials,
             read_session_credentials,
             session_dir_for,
             session_identity_drifted,
@@ -3102,7 +3103,14 @@ class ClaudeAccountSwitcher:
                 spent_profile = None
                 if not self._live_session_pids(account_num, email):
                     sdir = session_dir_for(self.backup_dir, account_num, email)
-                    profile = read_session_credentials(sdir)
+                    try:
+                        profile = read_config_dir_credentials(
+                            str(sdir), strict_keychain=True
+                        )
+                        markable = sdir
+                    except CredentialReadError:
+                        # A mark has `cswap run` delete an item that may be newer.
+                        profile, markable = read_session_credentials(sdir), None
                     prof_oauth = (
                         oauth.extract_oauth_data(profile) if profile else None
                     )
@@ -3142,7 +3150,7 @@ class ClaudeAccountSwitcher:
                         and oauth.credential_fingerprint(profile)
                         == oauth.credential_fingerprint(refresh_input)
                     ):
-                        spent_profile = sdir
+                        spent_profile = markable
                 consumed_fp = oauth.credential_fingerprint(refresh_input)
         except LockError:
             # Nothing consumed yet — a holder (switch, collector, CC) owns

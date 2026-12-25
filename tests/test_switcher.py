@@ -14634,6 +14634,26 @@ class TestConsumeGate:
             "nothing keeps `cswap run` from reusing it"
         )
 
+    def test_a_profile_with_an_unreadable_item_is_not_marked_stale(
+        self, temp_home: Path, sample_sequence_data: dict, monkeypatch,
+    ):
+        """The item may hold a newer login than a seed level with the backup,
+        and a mark has the next `cswap run` delete it."""
+        from claude_swap.session import is_session_stale
+        s = self._switcher(sample_sequence_data)
+        s._write_account_credentials("1", "test@example.com", self._OLD)
+        sdir = self._profile_holding(s, self._OLD)
+        monkeypatch.setattr(Platform, "detect", lambda: Platform.MACOS)
+        monkeypatch.setattr(macos_keychain, "get_password", _raise_locked)
+
+        with patch("claude_swap.oauth.try_refresh_oauth_credentials",
+                   return_value=oauth.RefreshOutcome(None, "transient")) as post, \
+             patch.object(s, "_live_session_pids", return_value=[]):
+            s.consume_backup_grant("1", "test@example.com", self._OLD)
+
+        post.assert_called_once()
+        assert not is_session_stale(sdir)
+
     def _gate_one(self, s):
         with patch(
             "claude_swap.oauth.try_refresh_oauth_credentials",
