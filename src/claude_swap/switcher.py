@@ -4338,13 +4338,10 @@ class ClaudeAccountSwitcher:
             }
         fingerprint = oauth.credential_fingerprint(live)
 
-        def backup_of(num: str) -> str:
-            return self._read_account_credentials(
+        def holds(num: str) -> bool:
+            backup = self._read_account_credentials(
                 num, accounts[num].get("email", ""), cached=cached
             )
-
-        def holds(num: str) -> bool:
-            backup = backup_of(num)
             return bool(backup) and (
                 backup == live
                 or oauth.credential_fingerprint(backup) == fingerprint
@@ -4363,14 +4360,15 @@ class ClaudeAccountSwitcher:
         if len(holders) == 1:
             return holders[0], active
         if not ids and not holders:
-            live_oauth = oauth.extract_oauth_data(live)
             # The labelled slot is the answer below either way, and asking
-            # about it reads every other backup afresh on each display pass.
-            for num in accounts:
-                if num != label_slot and self._live_is_own_newer_generation(
-                    num, live_oauth, backup_of(num), data
-                ):
-                    return num, active
+            # about it reads every other backup afresh on each display pass,
+            # as a match on another slot does.
+            named = self._slot_the_stamps_name(
+                data, oauth.extract_oauth_data(live),
+                skip=label_slot, cached=cached,
+            )
+            if named is not None:
+                return named, active
         return (None if label_slot in ruled_out else label_slot), active
 
     def _account_exists(self, email: str, organization_uuid: str) -> bool:
@@ -8932,13 +8930,15 @@ class ClaudeAccountSwitcher:
           routine refresh-token rotations). Also a rotated API key
           live in an API-key slot, which has no OAuth lineage to resolve,
           when no other slot stores it and the slot is not ``disputed``.
-        - ``"foreign"``        — uuid-positively *another* managed slot's
-          (``foreign_slot``), which holds a different lineage: resolved by
-          the profile endpoint, or named by the login's own account ids when
-          the endpoint gave no answer. Backing it up here would destroy this
-          slot's only refresh token (issue #117's poisoning). Preserved in a
-          safety copy, never written into any slot: identity proves
-          ownership, not generation freshness.
+        - ``"foreign"``        — *another* managed slot's (``foreign_slot``),
+          which holds a different lineage: resolved by the profile endpoint,
+          or, when the endpoint gave no answer, named by the login's own
+          account ids or, for a login without ids, by the stamps. Backing it
+          up here would destroy this slot's only refresh token (issue #117's
+          poisoning). Preserved in a safety copy, never written into this
+          slot. Identity proves ownership, not generation freshness, so
+          :meth:`_rescue_foreign_successor` decides whether the owner's
+          backup takes it.
         - ``"foreign-synced"`` — another slot's stored backup already holds
           this exact lineage (for a bare API key, these exact bytes): either
           the identity resolved to that slot, or it could not be resolved
@@ -8991,9 +8991,9 @@ class ClaudeAccountSwitcher:
           drift. Preserved in a safety stash and written into no slot, since
           the live bytes can be another slot's refresh token. Returned only
           when no other slot's stored backup holds the lineage either, and
-          the login carries no account ids that say otherwise. Also an API
-          key no slot stores while the slot is ``disputed``, whatever the
-          slot's kind: nothing says which account it is new to.
+          neither the login's account ids nor the stamps say otherwise. Also
+          an API key no slot stores while the slot is ``disputed``, whatever
+          the slot's kind: nothing says which account it is new to.
         """
         kind, foreign_slot = self._attribute_live_credential(
             current_account, current_email, original_creds, provenance, data,
@@ -9179,7 +9179,9 @@ class ClaudeAccountSwitcher:
         this slot records no uuid, gets :meth:`_verdict_without_identity`.
         Only a login that no other slot stores, and that the ids do not rule
         this slot out for, can be ``"own-rotated"`` on
-        :meth:`_live_is_own_newer_generation`.
+        :meth:`_live_is_own_newer_generation`. One without ids that fails
+        that test here and passes it for another slot is that slot's
+        ``"foreign"``.
         """
         ids = oauth.login_account_ids(original_creds)
         owner = self._slot_for_login_ids(data, *ids) if ids else None
@@ -9205,6 +9207,12 @@ class ClaudeAccountSwitcher:
             current_account, live_oauth, backup, data
         ):
             return ("own-rotated", None)
+        if not ids:
+            named = self._slot_the_stamps_name(
+                data, live_oauth, skip=current_account
+            )
+            if named is not None:
+                return ("foreign", named)
         return (kind, slot)
 
     def _verdict_without_identity(
@@ -9304,9 +9312,10 @@ class ClaudeAccountSwitcher:
         """Advance the owning slot's backup when the displaced live credential
         is its newer generation. Returns whether the backup was written.
 
-        The ``"foreign"`` verdict is uuid-positive ownership by
-        ``foreign_slot``, and that slot's stored lineage differs (otherwise it
-        would be ``"foreign-synced"``). Ownership alone never licenses a
+        The ``"foreign"`` verdict says the login is ``foreign_slot``'s, by its
+        account ids or, without ids, by the stamps, and that slot's stored
+        lineage differs (otherwise it would be ``"foreign-synced"``).
+        Ownership alone never licenses a
         write — the live bytes could be an older generation, or another
         machine's (#117). The generation ordering used elsewhere
         (``expiresAt`` moves forward on every refresh and every login)
@@ -9441,7 +9450,8 @@ class ClaudeAccountSwitcher:
         data: dict,
     ) -> bool:
         """Whether the stamps show the live login to be this slot's newer
-        generation. It reads bytes only, for when the lookup gave no answer.
+        generation. It reads bytes only, for when no identity lookup answered
+        or none was made.
 
         A refresh does not move ``refreshTokenExpiresAt``, so a live value
         within ``_LINEAGE_STAMP_JITTER_MS`` of the slot's backup marks the
@@ -9488,6 +9498,31 @@ class ClaudeAccountSwitcher:
             if other_at and not abs(live_at - other_at) > _LINEAGE_STAMP_JITTER_MS:
                 return False
         return True
+
+    def _slot_the_stamps_name(
+        self,
+        data: dict,
+        live_oauth: dict | None,
+        *,
+        skip: str | None,
+        cached: bool = False,
+    ) -> str | None:
+        """The slot other than ``skip`` for which
+        :meth:`_live_is_own_newer_generation` holds. None at once, with no
+        backup read, for a login without a login stamp."""
+        if not live_oauth or not live_oauth.get("refreshTokenExpiresAt"):
+            return None
+        for num, account in data.get("accounts", {}).items():
+            if num != skip and self._live_is_own_newer_generation(
+                num,
+                live_oauth,
+                self._read_account_credentials(
+                    num, account.get("email", ""), cached=cached
+                ),
+                data,
+            ):
+                return num
+        return None
 
     def _perform_switch(
         self,

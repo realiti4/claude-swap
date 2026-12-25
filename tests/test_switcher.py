@@ -754,7 +754,7 @@ class TestActiveSlotFromLogin:
 
     # -- switching ----------------------------------------------------------
 
-    @pytest.mark.parametrize("evidence", ["ids", "stored-copy"])
+    @pytest.mark.parametrize("evidence", ["ids", "stored-copy", "stamps"])
     def test_switch_to_the_labelled_slot_is_a_real_switch(
         self, temp_home, sample_sequence_data, evidence
     ):
@@ -762,14 +762,16 @@ class TestActiveSlotFromLogin:
         1's stored login is activated, and slot 1's backup is not touched on
         the way."""
         stored = {
-            "1": self._login("rt-1", expires_at=1_000),
-            "2": self._login("rt-2", expires_at=1_000),
+            "1": self._login("rt-1", expires_at=1_000, stamp=self._LINE_1),
+            "2": self._login("rt-2", expires_at=1_000, stamp=self._LINE_2),
         }
-        live = (
-            self._login("rt-2-renewed", "uuid-2", expires_at=2_000)
-            if evidence == "ids"
-            else self._login("rt-2", expires_at=2_000, access="at-newer")
-        )
+        live = {
+            "ids": self._login("rt-2-renewed", "uuid-2", expires_at=2_000),
+            "stored-copy": self._login("rt-2", expires_at=2_000, access="at-newer"),
+            "stamps": self._login(
+                "rt-2-renewed", expires_at=2_000, stamp=self._LINE_2 + 300
+            ),
+        }[evidence]
         s = self._switcher(sample_sequence_data, live, backups=stored)
         result = s.switch_to("1", json_output=True)
         assert result["switched"] is True
@@ -777,22 +779,27 @@ class TestActiveSlotFromLogin:
         assert self._backup(s, "1") == stored["1"]
         # Slot 2's backup moves on to the newer login only when it holds an
         # older one; a backup of the same lineage is left as it is.
-        assert self._backup(s, "2") == (live if evidence == "ids" else stored["2"])
+        assert self._backup(s, "2") == (
+            stored["2"] if evidence == "stored-copy" else live
+        )
         assert oauth.credential_fingerprint(
             s._read_credentials()
         ) == oauth.credential_fingerprint(stored["1"])
         assert s.current_account_number() == "1"
 
-    @pytest.mark.parametrize("evidence", ["ids", "stored-copy"])
+    @pytest.mark.parametrize("evidence", ["ids", "stored-copy", "stamps"])
     def test_switch_to_the_logins_own_slot_is_already_there(
         self, temp_home, sample_sequence_data, evidence
     ):
-        stored = {"1": self._login("rt-1"), "2": self._login("rt-2")}
-        live = (
-            self._login("rt-2-renewed", "uuid-2")
-            if evidence == "ids"
-            else self._login("rt-2", access="at-newer")
-        )
+        stored = {
+            "1": self._login("rt-1", stamp=self._LINE_1),
+            "2": self._login("rt-2", expires_at=500, stamp=self._LINE_2),
+        }
+        live = {
+            "ids": self._login("rt-2-renewed", "uuid-2"),
+            "stored-copy": self._login("rt-2", access="at-newer"),
+            "stamps": self._login("rt-2-renewed", stamp=self._LINE_2 + 300),
+        }[evidence]
         s = self._switcher(sample_sequence_data, live, backups=stored)
         result = s.switch_to("2", json_output=True)
         assert result["switched"] is False
@@ -849,16 +856,14 @@ class TestActiveSlotFromLogin:
     ):
         """Claude Code's renewal is a new refresh token with the same login
         stamp, held by no backup. Under a config naming slot 1 it is still
-        read as slot 2's, and slot 1's backup is not written."""
+        read as slot 2's."""
         live = self._login("rt-2-renewed", stamp=self._LINE_2 + 300)
         s = self._switcher(sample_sequence_data, live, backups={
             "1": self._login("rt-1", stamp=self._LINE_1),
             "2": self._login("rt-2", expires_at=500, stamp=self._LINE_2),
         })
-        slot_1 = self._backup(s, "1")
 
         assert s.current_account_number() == "2"
-        assert self._backup(s, "1") == slot_1
 
     @pytest.mark.parametrize(
         "stamp, expires_at, slot_1_stamp, slot_2_stamp",
@@ -880,6 +885,29 @@ class TestActiveSlotFromLogin:
         })
 
         assert s.current_account_number() == "1"
+
+    def test_ids_outrank_the_stamps(self, temp_home, sample_sequence_data):
+        """Slot 2's stamp and a later expiry, but the ids are of an account no
+        slot has."""
+        live = self._login("rt-x", "uuid-elsewhere", stamp=self._LINE_2 + 300)
+        s = self._switcher(sample_sequence_data, live, backups={
+            "2": self._login("rt-2", expires_at=500, stamp=self._LINE_2),
+        })
+
+        assert s.current_account_number() is None
+
+    def test_switch_does_not_ask_the_stamps_about_a_login_with_ids(
+        self, temp_home, sample_sequence_data
+    ):
+        """Slot 1 records no uuid to hold the ids against, so they rule out
+        slot 2 alone. Its stamp does not bring it back."""
+        del sample_sequence_data["accounts"]["1"]["uuid"]
+        live = self._login("rt-x", "uuid-elsewhere", stamp=self._LINE_2 + 300)
+        stored = self._login("rt-2", expires_at=500, stamp=self._LINE_2)
+        s = self._switcher(sample_sequence_data, live, backups={"2": stored})
+
+        assert s.switch_to("2", json_output=True)["switched"] is True
+        assert self._backup(s, "2") == stored
 
 
 class TestPlatformDetection:
