@@ -7746,6 +7746,21 @@ class TestFreshenRoutesThroughGate:
             status = harness.engine._freshen_target("2", "b@example.com")
         assert status == "store-unmirrored"
 
+    @pytest.mark.parametrize(
+        "kind", ["live-store-unreadable", "live-store-current"]
+    )
+    def test_a_live_store_refusal_keeps_its_own_kind(self, temp_home, kind):
+        from claude_swap import oauth as oauth_mod
+
+        harness = EngineHarness(temp_home)
+        harness.seed(2, "b@example.com", expires_at=1)
+        with patch.object(
+            harness.switcher, "consume_backup_grant",
+            return_value=oauth_mod.RefreshOutcome(None, kind),
+        ):
+            status = harness.engine._freshen_target("2", "b@example.com")
+        assert status == kind
+
     def test_an_actionable_cause_is_not_hidden_by_a_self_clearing_one(
         self, temp_home
     ):

@@ -529,6 +529,26 @@ class TestBootstrap:
         assert (session_dir / ".credentials.json").read_text() == CREDS
         assert "Could not refresh" in capsys.readouterr().out
 
+    def test_a_session_is_not_seeded_from_the_live_accounts_older_grant(
+        self, manager, seeded_switcher, auth_status_tracks_seed, monkeypatch,
+    ):
+        """The live login is this account's on another refresh token, so the
+        launch stops before the profile is seeded."""
+        monkeypatch.setattr(
+            ClaudeAccountSwitcher, "consume_backup_grant",
+            lambda self, num, email, snap: oauth.RefreshOutcome(
+                None, "live-store-current"
+            ),
+        )
+        session_dir = session_dir_for(
+            seeded_switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
+        )
+
+        with pytest.raises(SessionError, match="second Claude Code"):
+            manager.setup_session("2", share=False)
+
+        assert not (session_dir / ".credentials.json").exists()
+
     def test_a_session_is_not_seeded_from_the_live_login(
         self, manager, seeded_switcher, auth_status_tracks_seed, monkeypatch
     ):

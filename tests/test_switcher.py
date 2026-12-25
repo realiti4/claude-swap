@@ -14091,9 +14091,108 @@ class TestConsumeGate:
             result = s.consume_backup_grant("1", "test@example.com", self._OLD)
 
         post.assert_not_called()
-        assert result.error == "transient"
+        # Not `transient`: that is not a deterministic kind, so the collector
+        # would spend a 401 on it and autoswitch would say "(network?)".
+        assert result.error == "live-store-unreadable"
         assert result.credentials is None
         assert s._read_account_credentials("1", "test@example.com") == self._OLD
+
+    def test_gate_defers_on_a_half_written_live_login(
+        self, temp_home: Path, sample_sequence_data: dict
+    ):
+        """A credentials file caught mid-write shows no refresh token, and the
+        one it is about to hold can be the stored grant itself."""
+        from claude_swap.paths import get_credentials_path, get_global_config_path
+
+        s = self._switcher(sample_sequence_data)
+        s._write_account_credentials("1", "test@example.com", self._OLD)
+        get_global_config_path().write_text(json.dumps({
+            "oauthAccount": {"emailAddress": "test@example.com"},
+        }))
+        get_credentials_path().parent.mkdir(parents=True, exist_ok=True)
+        get_credentials_path().write_text(self._OLD[:40])
+
+        post, result = self._gate_one(s)
+
+        post.assert_not_called()
+        assert result.error == "live-store-unreadable"
+        assert s._read_account_credentials("1", "test@example.com") == self._OLD
+
+    @staticmethod
+    def _label(temp_home: Path, email: str) -> None:
+        (temp_home / ".claude.json").write_text(json.dumps(
+            {"oauthAccount": {"emailAddress": email}}))
+
+    @staticmethod
+    def _live(account_uuid: str | None = None) -> str:
+        data = {"accessToken": "sk-live", "refreshToken": "rt-live",
+                "expiresAt": 1000}
+        if account_uuid:
+            data["accountUuid"] = account_uuid
+        return json.dumps({"claudeAiOauth": data})
+
+    def _gate_one(self, s):
+        with patch(
+            "claude_swap.oauth.try_refresh_oauth_credentials",
+            return_value=oauth.RefreshOutcome(self._NEW, None),
+        ) as post:
+            return post, s.consume_backup_grant(
+                "1", "test@example.com", self._OLD)
+
+    @pytest.mark.parametrize(
+        "label, live_uuid",
+        [("account2@example.com", "uuid-1"), ("test@example.com", None)],
+        ids=["ids-name-it-under-another-label", "no-ids-the-label-names-it"],
+    )
+    def test_the_live_account_is_not_refreshed_on_a_rotated_login(
+        self, temp_home: Path, sample_sequence_data: dict, label, live_uuid,
+    ):
+        """The live login is this account's on another refresh token than the
+        backup. The ids it carries say whose it is, and the config's label
+        only when it carries none."""
+        s = self._switcher(sample_sequence_data)
+        s._write_account_credentials("1", "test@example.com", self._OLD)
+        s._write_credentials(self._live(live_uuid))
+        self._label(temp_home, label)
+
+        post, result = self._gate_one(s)
+
+        post.assert_not_called()
+        assert result.credentials is None
+        assert result.error == "live-store-current"
+        assert s._read_account_credentials("1", "test@example.com") == self._OLD
+
+    def test_a_login_another_slots_backup_holds_is_not_the_labelled_slots(
+        self, temp_home: Path, sample_sequence_data: dict
+    ):
+        """A live login without ids is the account whose stored backup holds
+        it, whatever the config names."""
+        s = self._switcher(sample_sequence_data)
+        s._write_account_credentials("1", "test@example.com", self._OLD)
+        s._write_account_credentials("2", "account2@example.com", self._live())
+        s._write_credentials(self._live())
+        self._label(temp_home, "test@example.com")
+
+        post, result = self._gate_one(s)
+
+        post.assert_called_once()
+        assert result.error is None
+
+    def test_an_unreadable_live_identity_refuses_rather_than_posts(
+        self, temp_home: Path, sample_sequence_data: dict
+    ):
+        """A live login without ids is this account's or not by the config's
+        label alone, and an unreadable ``.claude.json`` says neither."""
+        s = self._switcher(sample_sequence_data)
+        s._write_account_credentials("1", "test@example.com", self._OLD)
+        s._write_credentials(self._live())
+        (temp_home / ".claude.json").write_text("not json")
+
+        post, result = self._gate_one(s)
+
+        post.assert_not_called()
+        assert result.credentials is None
+        assert result.error == "live-store-unreadable"
 
     def test_gate_prefers_newer_session_profile_lineage(
         self, temp_home: Path, sample_sequence_data: dict
