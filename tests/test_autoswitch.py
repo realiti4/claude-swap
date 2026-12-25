@@ -2952,6 +2952,57 @@ class TestQuarantineLifecycle:
         assert set(q) == {"2", "3"}, (
             f"each bar must follow its account to the other slot: {list(q)}"
         )
+        assert q["2"]["email"] == "c@example.com"
+        assert q["3"]["email"] == "b@example.com"
+
+    def test_the_same_decision_made_twice_keeps_the_carried_bar(self, harness):
+        """Two engines (loop and ``--once``) can read one state and both act."""
+        harness.engine._quarantine("2", "b@example.com", "identity-conflict")
+        harness.engine._quarantine("3", "c@example.com", "identity-conflict")
+        harness.switcher.swap_accounts("2", "3")
+        harness.switcher.remove_account("2", assume_yes=True)
+
+        stale = harness.engine._read_state()
+        harness.engine._release_recovered_quarantines(stale)
+        harness.engine._release_recovered_quarantines(stale)
+
+        q = harness.state().get("quarantine") or {}
+        assert {n: e["email"] for n, e in q.items()} == {"3": "b@example.com"}
+
+    def test_a_legacy_record_is_released_not_carried(self, harness):
+        """A record with no organization names an address, not an account."""
+        _seed_org_twin(harness, 4, "b@example.com", "org-acme")
+        harness.engine._quarantine("2", "b@example.com", "identity-conflict")
+        harness.engine._mutate_state(
+            lambda s: s["quarantine"]["2"].pop("organizationUuid")
+        )
+        harness.switcher.remove_account("2", assume_yes=True)
+        harness.events.clear()
+
+        harness.tick_with_usage({"1": _usage(95), "3": _usage(0), "4": _usage(100)})
+
+        assert [(e.number, e.reason) for e in harness.events
+                if isinstance(e, UnquarantineEvent)] == [("2", "account-replaced")]
+        assert not harness.state().get("quarantine")
+
+    def test_a_bar_on_a_pre_org_row_survives_the_org_backfill(self, harness):
+        data = harness.switcher._get_sequence_data()
+        del data["accounts"]["2"]["organizationUuid"]
+        harness.switcher._write_json(harness.switcher.sequence_file, data)
+        harness.switcher._write_account_config(
+            "2",
+            "b@example.com",
+            json.dumps({"oauthAccount": {
+                "emailAddress": "b@example.com",
+                "organizationUuid": "org-acme",
+            }}),
+        )
+
+        harness.engine._quarantine("2", "b@example.com", "identity-conflict")
+        harness.switcher._get_sequence_data_migrated()
+        harness.tick_with_usage({"1": _usage(95), "2": _usage(0), "3": _usage(0)})
+
+        assert "2" in (harness.state().get("quarantine") or {})
 
     def test_a_release_does_not_eat_a_bar_carried_onto_the_same_slot(
         self, harness

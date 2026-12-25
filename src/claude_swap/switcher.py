@@ -1479,8 +1479,9 @@ class ClaudeAccountSwitcher:
         identity check and self-heals on the next poll. Auto-switch
         quarantine entries also key on the slot number and are not moved here:
         the engine's next pass carries each bar to the slot its account moved
-        to, and releases one only when it cannot tell which slot that is (a
-        dead account is then caught again by freshen-before-activate).
+        to. It releases a bar when no slot, or more than one, can be named as
+        its account's (a dead account is then caught again by
+        freshen-before-activate), or when the stored login has changed.
 
         The whole resolve-validate-mutate span runs under the account lock
         (like switch and the usage-refresh persist). The ``sequence.json``
