@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import socket
 import sys
 from contextlib import nullcontext
@@ -18,7 +19,7 @@ from claude_swap.paths import get_credentials_path
 from claude_swap.session import SessionManager
 from claude_swap.switcher import ClaudeAccountSwitcher
 from claude_swap.transfer import export_accounts, import_accounts
-from tests.test_pin_package import stand_in
+from tests.test_pin_package import launched_env, stand_in
 
 MARK = "_cswapPinWiredKeys"
 USERS_PROXY = {"HTTPS_PROXY": "http://proxy.example.com:3128"}
@@ -312,6 +313,7 @@ def test_a_clear_sends_the_forced_switch_to_the_default_profile(
     assert f"`{outside}claude`" in said
     assert (f"`{outside}cswap switch <num> --force`" in said) is switch
     assert ("cswap switch" in said) is switch
+    assert ("stored one (which may be older)" in said) is switch
     if own:
         return
 
@@ -644,11 +646,12 @@ def test_a_first_pin_that_does_not_start_leaves_the_configs_their_names(
     assert read(switcher.sequence_file)["activeAccountNumber"] == 1
 
 
-def failed_first_pin(switcher, monkeypatch, capsys, fails) -> str:
+def failed_first_pin(
+        switcher, monkeypatch, capsys, fails, *, on_windows=False) -> str:
     """``cswap pin 2`` over a package that runs ``fails`` and returns 1.
     What it wrote to stderr."""
     pinning_package(monkeypatch, lambda _s, _a: fails() or 1)
-    assert pin_command("2") == 1
+    assert pin_command("2", on_windows=on_windows) == 1
     return capsys.readouterr().err
 
 
@@ -751,7 +754,8 @@ def test_a_failed_first_pin_leaves_no_memo_of_the_name(
         else:
             memo.write_text(json.dumps(who("2")))
 
-    said = failed_first_pin(switcher, monkeypatch, capsys, remembers)
+    said = failed_first_pin(
+        switcher, monkeypatch, capsys, remembers, on_windows=not stuck)
     assert memo.exists() is stuck
     assert (str(memo) in said) is stuck
     # No pin was set, so none was removed.
@@ -766,7 +770,7 @@ def test_a_failed_pin_over_a_standing_pin_changes_nothing_here(
     wire(switcher, path, port())
     before = path.read_bytes()
     pinning_package(monkeypatch, lambda _s, _a: 1)
-    assert pin_command("1") == 1
+    assert pin_command("1", on_windows=True) == 1
     assert path.read_bytes() == before
     assert pin.pinned_identity(switcher) is not None
 
@@ -1052,7 +1056,7 @@ def test_a_refused_pin_lists_nothing(switcher, monkeypatch):
         "emailAddress": "someone@example.org", "accountUuid": "uuid-s"}})
     before = read(switcher.sequence_file)
     pinning_package(monkeypatch, lambda _s, _a: 0)
-    assert pin_command("2") == 1
+    assert pin_command("2", on_windows=True) == 1
     assert read(switcher.sequence_file) == before
 
 
@@ -1143,7 +1147,8 @@ def test_a_failed_pin_after_a_cleared_one_names_the_login_in_use(
     once_pinned_and_cleared(switcher, monkeypatch, set_by, stamped=True)
     path = switcher._get_claude_config_path()
     said = failed_first_pin(
-        switcher, monkeypatch, capsys, lambda: wire(switcher, path, port()))
+        switcher, monkeypatch, capsys, lambda: wire(switcher, path, port()),
+        on_windows=set_by == "the record alone")
     assert read(path)["oauthAccount"] == who("1")
     assert "may still name" not in said
 
@@ -1501,7 +1506,13 @@ def test_state_is_the_packages_verdict_else_one_word(switcher, monkeypatch, caps
     assert capsys.readouterr().out == ("OK\n" if answer else "NOT-OK\n")
 
 
-def pin_command(*argv: str) -> int:
+def pin_command(*argv: str, on_windows: bool = False) -> int:
+    """``cswap pin``'s exit code. Windows answers ``--ensure`` and refuses the
+    rest, so a test is skipped there unless ``on_windows`` says that the
+    refusal satisfies it."""
+    # os.name, not sys.platform, which the "windows" case of `unusable` patches.
+    if os.name == "nt" and not on_windows and "--ensure" not in argv:
+        pytest.skip("`cswap pin` is not available on Windows")
     with patch.object(sys, "argv", ["cswap", "pin", *argv]), \
             pytest.raises(SystemExit) as exit_:
         cli.main()
@@ -1522,7 +1533,7 @@ def unusable(request, switcher, monkeypatch) -> str:
 def test_without_a_usable_package_only_the_undo_answers(unusable, switcher, port, capsys):
     path = switcher._get_claude_config_path()
     wire(switcher, path, port())
-    assert pin_command("2") == 1
+    assert pin_command("2", on_windows=unusable == "windows") == 1
     said = capsys.readouterr()
     assert {"absent": "claude-swap[pin]", "broken": "not usable",
             "windows": "not available on Windows"}[unusable] in said.out + said.err
@@ -1592,8 +1603,8 @@ def test_a_launch_the_package_did_not_route_undoes_a_dead_wiring(switcher, port,
     wire(switcher, path, port())
     stand_in(monkeypatch, launch_env=lambda _s, env: (
         env if answer == "as given" else answer))
-    with patch("os.execvpe", side_effect=SystemExit(0)), pytest.raises(SystemExit):
-        SessionManager(switcher)._exec("claude", [], {"PATH": "/bin"})
+    launched_env(monkeypatch, lambda: SessionManager(switcher)._exec(
+        "claude", [], {"PATH": "/bin"}))
     routed = answer == {"A": "b"}
     assert ("CSWAP_PIN_PORT" in read(path)["env"]) is routed
 

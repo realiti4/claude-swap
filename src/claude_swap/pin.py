@@ -580,8 +580,8 @@ def clear_pin(
             outside = "" if get_global_config_path() in files else _OUTSIDE_PROFILE
             # A `cswap run` shell refuses a switch, unless run `outside` it.
             switch = "" if not outside and switcher._in_session_shell() else (
-                f" or run `{outside}cswap switch <num> --force` (it replaces the "
-                "login with that account's stored one)")
+                f" or run `{outside}cswap switch <num> --force`, which replaces "
+                "the login with that account's stored one (which may be older)")
             way_out = (
                 f"Start Claude Code once (`{outside}claude` renews the login)"
                 f"{switch}, then `cswap pin --clear` again")
