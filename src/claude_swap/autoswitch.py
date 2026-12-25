@@ -1772,7 +1772,10 @@ class AutoSwitchEngine:
                 # but an unusable active account must not be stranded by one
                 # stale candidate when a lower-ranked fresh target can take over.
                 entry = entries.get(num)
-                if entry is None or not entry.fresh(self.clock()):
+                now = self.clock()
+                # A held reading counts too: nothing here may refetch it, and
+                # the store trusts it until the hold ends.
+                if entry is None or not (entry.fresh(now) or entry.held(now)):
                     self._emit(
                         NoSwitchEvent(
                             reason="stale-usage",
@@ -2637,8 +2640,9 @@ class AutoSwitchEngine:
         escalation band, so it instead decides *provisionally* on the stored
         snapshot and, only when a switch would fire, re-runs an escalated
         collection and re-verifies the choice in ``_tick_inner`` (two-phase
-        commit), plus a per-target ``UsageEntry.fresh`` gate before
-        performing.
+        commit), plus a per-target ``UsageEntry.fresh`` gate (or a live hold
+        from ``cswap import-usage``, which stands in for freshness while it
+        lasts) before performing.
 
         Stalest-first needs no rotation cursor: it reads the persisted store,
         so the loop and cron-driven ``--once`` runs schedule identically.

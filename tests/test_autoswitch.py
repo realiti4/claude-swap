@@ -2310,6 +2310,45 @@ class TestAdaptiveScheduler:
         sw = next(e for e in h.events if isinstance(e, SwitchEvent))
         assert sw.trigger == "consume-first"
 
+    def test_consume_first_held_target_switches_though_stale_by_ttl(
+        self, temp_home, monkeypatch
+    ):
+        """A target whose reading was adopted with a hold (`cswap
+        import-usage`) is switched to after it ages past ``SERVE_TTL_S``,
+        with no refetch."""
+        h = self._harness(temp_home, monkeypatch, strategy="consume-first")
+        counts: dict[str, int] = {}
+        # Populate the store while the active account resets soonest (holds).
+        view_a = {
+            "1": _usage7(50, 20, _R_SOON),
+            "2": _usage7(10, 10, _R_LATER),
+            "3": _usage7(10, 10, _R_LATEST),
+        }
+        self._tick(h, counts, view_a)          # t0: fetches 1, 2
+        h.clock.advance(60)
+        self._tick(h, counts, view_a)          # t60: fetches 3
+        assert counts == {"1": 1, "2": 1, "3": 1}
+        # #2's reading arrives from another machine, 30s old (newer than the
+        # t0 fetch, so `adopt` takes it) and held for 480s.
+        adopted = h.switcher._usage_store.adopt(
+            {"2": (_usage7(10, 10, _R_LATER), 30.0)},
+            {"2": ("b@example.com", "")},
+            hold_s=480.0,
+        )
+        assert adopted == {"2"}
+        h.clock.advance(181)                   # t241: #2 is 211s old, held
+        h.events.clear()
+        # The active refetch now reports the LATEST reset, so #2 is the pick.
+        view_b = {
+            "1": _usage7(50, 20, _R_LATEST),
+            "2": _usage7(10, 10, _R_LATER),
+            "3": _usage7(10, 10, _R_LATEST),
+        }
+        outcome = self._tick(h, counts, view_b)
+        assert outcome is TickOutcome.SWITCHED
+        assert h.active_number() == 2
+        assert counts["2"] == 1                # the hold kept every refetch off
+
     def test_sentinel_slot_does_not_starve_the_other_alternates(
         self, temp_home, monkeypatch
     ):
