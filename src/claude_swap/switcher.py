@@ -1635,9 +1635,8 @@ class ClaudeAccountSwitcher:
             # write below overwrites the other account's material. Park
             # durable copies first: a failure mid-write can then never leave a
             # credential existing only in this process's memory. Kept outside
-            # the try because it can fail with nothing mutated, so there is
-            # nothing to roll back: no profile has moved and the swap has
-            # written no key.
+            # the try because it can fail with nothing to roll back: no profile
+            # has moved, and each key still holds its own slot's login.
             staging = self._stage_overlap_material(
                 {num_a: (creds_a, config_a), num_b: (creds_b, config_b)}
             )
