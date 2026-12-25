@@ -4291,7 +4291,11 @@ class ClaudeAccountSwitcher:
            when they fit one slot;
         2. the stored backup that holds the login's lineage: the labelled
            slot's if it does, else another slot's if exactly one does;
-        3. the label.
+        3. for a login without ids that no backup holds, as a renewal by
+           Claude Code leaves it, another slot whose login the stamps show
+           it to be a newer generation of
+           (:meth:`_live_is_own_newer_generation`);
+        4. the label.
 
         A slot the ids rule out is never the answer, whatever its backup or
         the label says. The answer is None when that leaves no slot: the
@@ -4334,10 +4338,13 @@ class ClaudeAccountSwitcher:
             }
         fingerprint = oauth.credential_fingerprint(live)
 
-        def holds(num: str) -> bool:
-            backup = self._read_account_credentials(
+        def backup_of(num: str) -> str:
+            return self._read_account_credentials(
                 num, accounts[num].get("email", ""), cached=cached
             )
+
+        def holds(num: str) -> bool:
+            backup = backup_of(num)
             return bool(backup) and (
                 backup == live
                 or oauth.credential_fingerprint(backup) == fingerprint
@@ -4355,6 +4362,15 @@ class ClaudeAccountSwitcher:
         ]
         if len(holders) == 1:
             return holders[0], active
+        if not ids and not holders:
+            live_oauth = oauth.extract_oauth_data(live)
+            # The labelled slot is the answer below either way, and asking
+            # about it reads every other backup afresh on each display pass.
+            for num in accounts:
+                if num != label_slot and self._live_is_own_newer_generation(
+                    num, live_oauth, backup_of(num), data
+                ):
+                    return num, active
         return (None if label_slot in ruled_out else label_slot), active
 
     def _account_exists(self, email: str, organization_uuid: str) -> bool:

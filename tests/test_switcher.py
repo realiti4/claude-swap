@@ -358,6 +358,9 @@ class TestActiveSlotFromLogin:
         "2": "account2@example.com",
         "3": "account3@example.com",
     }
+    #: Login stamps (``refreshTokenExpiresAt``) of two sign-ins, far apart.
+    _LINE_1 = 9_000_000_000_000
+    _LINE_2 = _LINE_1 - 86_400_000
 
     @staticmethod
     def _login(
@@ -365,6 +368,7 @@ class TestActiveSlotFromLogin:
         account_uuid: str | None = None,
         expires_at: int = 9_999_999_999_000,
         access: str | None = None,
+        stamp: int | None = None,
     ) -> str:
         blob: dict = {
             "accessToken": access or f"at-{refresh}",
@@ -373,6 +377,8 @@ class TestActiveSlotFromLogin:
         }
         if account_uuid is not None:
             blob["accountUuid"] = account_uuid
+        if stamp is not None:
+            blob["refreshTokenExpiresAt"] = stamp
         return json.dumps({"claudeAiOauth": blob})
 
     def _config(self, num: str) -> dict:
@@ -835,6 +841,45 @@ class TestActiveSlotFromLogin:
 
     def test_empty_data_is_no_match(self):
         assert ClaudeAccountSwitcher._find_account_slot({}, "user@example.com", "") is None
+
+    # -- a renewed login without ids --------------------------------------
+
+    def test_renewed_idless_login_is_its_own_slots_not_the_labelled_one(
+        self, temp_home, sample_sequence_data
+    ):
+        """Claude Code's renewal is a new refresh token with the same login
+        stamp, held by no backup. Under a config naming slot 1 it is still
+        read as slot 2's, and slot 1's backup is not written."""
+        live = self._login("rt-2-renewed", stamp=self._LINE_2 + 300)
+        s = self._switcher(sample_sequence_data, live, backups={
+            "1": self._login("rt-1", stamp=self._LINE_1),
+            "2": self._login("rt-2", expires_at=500, stamp=self._LINE_2),
+        })
+        slot_1 = self._backup(s, "1")
+
+        assert s.current_account_number() == "2"
+        assert self._backup(s, "1") == slot_1
+
+    @pytest.mark.parametrize(
+        "stamp, expires_at, slot_1_stamp, slot_2_stamp",
+        [
+            (_LINE_2 + 300, 9_999_999_999_000, _LINE_2 + 100, _LINE_2),
+            (_LINE_2 + 300, 500, _LINE_1, _LINE_2),
+            (None, 9_999_999_999_000, _LINE_1, None),
+        ],
+        ids=["stamp-shared", "not-a-later-generation", "no-stamp"],
+    )
+    def test_stamps_that_name_no_slot_leave_the_config_in_charge(
+        self, temp_home, sample_sequence_data,
+        stamp, expires_at, slot_1_stamp, slot_2_stamp,
+    ):
+        live = self._login("rt-2-renewed", expires_at=expires_at, stamp=stamp)
+        s = self._switcher(sample_sequence_data, live, backups={
+            "1": self._login("rt-1", expires_at=500, stamp=slot_1_stamp),
+            "2": self._login("rt-2", expires_at=500, stamp=slot_2_stamp),
+        })
+
+        assert s.current_account_number() == "1"
 
 
 class TestPlatformDetection:
