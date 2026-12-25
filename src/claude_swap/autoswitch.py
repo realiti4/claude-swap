@@ -1212,11 +1212,14 @@ class AutoSwitchEngine:
         # Cadence follows the same snapshot, and does so BEFORE collection is
         # planned below — see `_refresh_poll_policy_inputs`.
         self._refresh_poll_policy_inputs(thresholds)
+        # One read, so the tick cannot choose among rows it did not refresh.
+        active_disabled = self.switcher.is_account_disabled(current)
         entries, usage, headroom = self._collect_scheduled_usage(
             current,
             quarantined,
             threshold=thresholds[current],
             weekly_threshold=settings.weekly_threshold,
+            active_disabled=active_disabled,
         )
         self._emit(
             PollEvent(
@@ -1252,7 +1255,7 @@ class AutoSwitchEngine:
         if (
             self.switcher.account_kind_for(current) == "api_key"
             and not settings.include_api_key_accounts
-            and not self.switcher.is_account_disabled(current)
+            and not active_disabled
         ):
             self._emit(
                 NoSwitchEvent(
@@ -1293,7 +1296,7 @@ class AutoSwitchEngine:
         # `state["leftTrigger"]`. It is an escape: no cooldown, no no-return bar
         # and no landing gate, and `_rank_candidates` ranks it as it ranks
         # "at-limit" and "failover".
-        if self.switcher.is_account_disabled(current):
+        if active_disabled:
             self._unhealthy_ticks = 0
             self._idle_hold_since = None
             if active_headroom is not None:
@@ -2649,6 +2652,7 @@ class AutoSwitchEngine:
         *,
         threshold: float | None = None,
         weekly_threshold: float | None = None,
+        active_disabled: bool = False,
     ) -> tuple[dict, dict[str, dict | str | None], dict[str, float | None]]:
         """Two-phase usage collection with an O(1) baseline.
 
@@ -2663,7 +2667,7 @@ class AutoSwitchEngine:
         candidate data). Not while the active account is blind below its
         lines (``_active_reading_blind``): its reading cannot move, and the
         tick reads the landings itself once it may leave. A disabled active
-        account always refetches them, since it is left on this tick.
+        account always refetches them, since it may be left on this tick.
         At-limit, proactive, and ordinary unknown-usage failover selection
         never runs on the pre-escalation snapshot — those triggers imply the
         escalation condition (the deliberate exception: an owned-and-expired
@@ -2790,7 +2794,7 @@ class AutoSwitchEngine:
             # below the band, which satisfies neither leg below: without this
             # the choice runs on candidate rows up to CANDIDATE_MAX_INTERVAL_S
             # old, i.e. onto an account it never fetched that tick.
-            self.switcher.is_account_disabled(current)
+            active_disabled
             or (
                 not waiting_blind
                 and (

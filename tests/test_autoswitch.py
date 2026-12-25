@@ -8312,6 +8312,17 @@ class TestDisabledActiveAccount:
         )
         assert harness.active_number() == 3, "must land on the best candidate"
 
+    def test_disabled_active_bypasses_cooldown(self, harness):
+        harness.engine._mutate_state(
+            lambda s: s.update(lastSwitchAt=harness.clock() - 10)
+        )
+        harness.switcher.set_account_disabled("1", True)
+        outcome = harness.tick_with_usage({
+            "1": _usage(50), "2": _usage(40), "3": _usage(10),
+        })
+        assert outcome is TickOutcome.SWITCHED
+        assert harness.active_number() == 3
+
     def test_disabled_active_does_not_route_through_the_transient_gate(self, harness):
         """Disabled AND no readable window.
 
@@ -8351,7 +8362,8 @@ class TestDisableMessageMatchesTheEngine:
     """`cswap disable` must not promise what the engine does not do.
 
     "It stays live until you switch away" holds only while no engine runs:
-    a running one leaves a disabled active account on its next tick.
+    a running one leaves a disabled active account on its next tick when
+    another account can take over.
     """
 
     def test_disabling_the_active_slot_does_not_promise_it_stays(
@@ -8372,6 +8384,9 @@ class TestDisableMessageMatchesTheEngine:
         )
         assert "next tick" in out, (
             "must say WHEN, or 'auto will move' reads as someday:\n" + out
+        )
+        assert "if another account can take over" in out, (
+            "with no usable peer the engine stays:\n" + out
         )
 
 
