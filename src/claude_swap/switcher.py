@@ -6576,8 +6576,8 @@ class ClaudeAccountSwitcher:
                                     live_write = self._prepare_credentials_for_activation(
                                         working, current
                                     )
-                                # The pinned account's name is on every login,
-                                # so another account's may be here.
+                                # The config names the pinned account whoever
+                                # signed in: this may be another's login.
                                 held = oauth.extract_oauth_data(current) or {}
                                 if (
                                     pin.pinned_identity(self) == (email, org_uuid)
@@ -6589,8 +6589,8 @@ class ClaudeAccountSwitcher:
                                         self._stash_live_credential(
                                             current, "pinned-slot", account_num, None)
                                     except Exception:
-                                        # With no backup copy the successor must
-                                        # still reach the live store.
+                                        # A successor the slot's backup lacks
+                                        # must still reach the live store.
                                         if backup_ok:
                                             raise
                                 self._write_credentials(live_write)  # active store — CC reads this
