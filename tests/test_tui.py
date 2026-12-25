@@ -449,7 +449,7 @@ class TestSnapshotSource:
 
     def _stamped(self, tmp_path):
         """A source over a macOS-shaped scratch HOME: a login keychain file, the
-        plaintext credentials file, the state dirs, and a clock the test moves."""
+        plaintext credentials file, the backup root, and a clock the test moves."""
         home = Path.home()
         files = [
             home / "Library" / "Keychains" / "login.keychain-db",
@@ -458,22 +458,23 @@ class TestSnapshotSource:
         for path in files:
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(b"x")
-        (tmp_path / "cache").mkdir()
         clock = [1000.0]
         fake = FakeSwitcher([make_account(1, active=True)], tmp_path)
         source = tui_data.SnapshotSource(fake, clock=lambda: clock[0])
         return fake, source, clock, {"keychain": files[0], "plaintext": files[1],
-                                     "state": tmp_path / "cache"}
+                                     "state": tmp_path}
 
     def test_store_only_polls_inside_the_floor_read_the_store_once(self, tmp_path):
         fake, source, clock, _ = self._stamped(tmp_path)
-        first = source.take(store_only=True)
+        fake._accounts = [make_account(1, active=True, entry=make_usage_at(990.0))]
+        source.take(store_only=True)
         for _ in range(9):  # nine more 3 s polls, all inside 30 s
             clock[0] += 3.0
             polled = source.take(store_only=True)
         assert fake.fetch_sets == [set()]
         # The reused snapshot is as of now, not of the read.
-        assert polled.taken_at == 1027.0 and first.taken_at != polled.taken_at
+        assert polled.taken_at == 1027.0
+        assert polled.accounts[0].usage.age_s == 37.0
 
     def test_an_invalidate_during_a_take_is_not_lost(self, tmp_path):
         fake, source, _, _ = self._stamped(tmp_path)
@@ -510,6 +511,7 @@ class TestSnapshotSource:
         (lambda h, c, s: _bump(h["plaintext"]), {"store_only": True}),
         (lambda h, c, s: _bump(h["state"]), {"store_only": True}),
         (lambda h, c, s: c.__setitem__(0, c[0] + 30.0), {"store_only": True}),
+        (lambda h, c, s: c.__setitem__(0, c[0] - 1.0), {"store_only": True}),  # went back
         (lambda h, c, s: s.invalidate(), {"store_only": True}),  # the TUI forces one
         (lambda h, c, s: None, {"store_only": True, "full": True}),
         (lambda h, c, s: None, {}),  # a fetch-eligible pass is never skipped
