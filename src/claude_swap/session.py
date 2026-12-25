@@ -1316,7 +1316,7 @@ class SessionManager:
                     "unreadable, or a list (.unclaimed-manifest.json) that is "
                     "damaged: `cswap unclaimed` lists the entries, and `cswap "
                     "unclaimed --purge ID` removes one and drops the login "
-                    "saved in it."
+                    "saved in it. One purge is enough to clear a damaged list."
                 )
             if outcome.error is not None:
                 warning(
