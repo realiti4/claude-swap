@@ -11464,7 +11464,7 @@ class TestProvenanceGuard:
         def login(refresh, access_expires_at, **extra):
             return json.dumps({"claudeAiOauth": {
                 "accessToken": "sk-" + refresh, "refreshToken": refresh,
-                "expiresAt": access_expires_at,
+                "expiresAt": 10**12 + access_expires_at,
                 "refreshTokenExpiresAt": 4_000_000_000_000, **extra}})
 
         creds_store[("1", "test@example.com")] = login("rt-1", 600)
@@ -12624,6 +12624,24 @@ class TestUnclaimedStashSweep:
         switcher._sweep_unclaimed_stash()
         assert entry_id in switcher.list_unclaimed_credentials()
 
+    @pytest.mark.parametrize("access_expiry", [
+        1_700_000_000, float("inf"),
+    ], ids=["epoch-seconds", "infinite"])
+    def test_keeps_a_spent_row_whose_access_expiry_is_no_evidence(
+        self, temp_home, access_expiry,
+    ):
+        """The sweep goes on to the expired row sorted after it."""
+        switcher = self._switcher(temp_home)
+        for entry_id, expiry in (
+            ("a-odd", access_expiry), ("b-expired", self._ms(-1)),
+        ):
+            self._orphan(switcher, entry_id, self._creds(
+                entry_id, self._ms(-1), expiry,
+            ))
+        switcher._store._write_stash_manifest({"a-odd": {}, "b-expired": {}})
+        switcher._sweep_unclaimed_stash()
+        assert set(switcher.list_unclaimed_credentials()) == {"a-odd"}
+
     def test_drops_a_credential_a_slot_already_stores(self, temp_home, caplog):
         """The refresh token names the login: a rotated access token beside
         it is the same credential."""
@@ -12741,10 +12759,18 @@ class TestUnclaimedStashSweep:
         switcher._sweep_unclaimed_stash(live_slots={"4"})
         assert entry_id in switcher.list_unclaimed_credentials()
 
-    def test_keeps_a_row_beside_a_slot_with_no_refresh_token(self, temp_home):
+    @pytest.mark.parametrize("refresh, access", [
+        ("", "sk-a"), ("slot-rt", ""),
+    ], ids=["no-refresh-token", "no-access-token"])
+    def test_keeps_a_row_beside_a_slot_without_a_token_pair(
+        self, temp_home, refresh, access,
+    ):
         switcher = self._switcher(temp_home)
         stamp = self._ms(30)
-        self._add_slot(switcher, "4", self._creds("", stamp, self._ms(2)))
+        self._add_slot(
+            switcher, "4",
+            self._creds(refresh, stamp, self._ms(2), access=access),
+        )
         entry_id = self._stash(
             switcher, self._creds("row-rt", stamp, self._ms(1)), uuid="uuid-4",
         )
