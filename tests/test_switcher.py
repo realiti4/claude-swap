@@ -12741,6 +12741,16 @@ class TestUnclaimedStashSweep:
         switcher._sweep_unclaimed_stash(live_slots={"4"})
         assert entry_id in switcher.list_unclaimed_credentials()
 
+    def test_keeps_a_row_beside_a_slot_with_no_refresh_token(self, temp_home):
+        switcher = self._switcher(temp_home)
+        stamp = self._ms(30)
+        self._add_slot(switcher, "4", self._creds("", stamp, self._ms(2)))
+        entry_id = self._stash(
+            switcher, self._creds("row-rt", stamp, self._ms(1)), uuid="uuid-4",
+        )
+        switcher._sweep_unclaimed_stash(live_slots={"4"})
+        assert entry_id in switcher.list_unclaimed_credentials()
+
     def test_keeps_a_row_whose_own_slot_is_not_live(self, temp_home):
         """Another slot being live says nothing about the row's slot."""
         switcher = self._switcher(temp_home)
@@ -12836,14 +12846,31 @@ class TestUnclaimedStashSweep:
         switcher._sweep_unclaimed_stash(live_slots={"4"})
         assert entry_id in switcher.list_unclaimed_credentials()
 
-    def test_keeps_a_row_beside_a_slot_with_no_finite_expiry(self, temp_home):
+    @pytest.mark.parametrize("row_expiry, slot_expiry", [
+        (1, float("inf")),
+        (0, 2),
+        (True, 2),
+        (float("-inf"), 2),
+        (1_700_000_000, 2),
+    ], ids=[
+        "an-infinite-slot", "a-zero-row", "a-bool-row", "a-minus-infinity-row",
+        "an-epoch-seconds-row",
+    ])
+    def test_keeps_a_row_when_an_access_expiry_is_no_evidence(
+        self, temp_home, row_expiry, slot_expiry,
+    ):
+        """An integer expiry here is days from now."""
         switcher = self._switcher(temp_home)
         stamp = self._ms(30)
+        row_expiry, slot_expiry = (
+            self._ms(e) if type(e) is int and 0 < e < 10 else e
+            for e in (row_expiry, slot_expiry)
+        )
         self._add_slot(
-            switcher, "4", self._creds("slot-rt", stamp, float("inf")),
+            switcher, "4", self._creds("slot-rt", stamp, slot_expiry),
         )
         entry_id = self._stash(
-            switcher, self._creds("row-rt", stamp, self._ms(1)), uuid="uuid-4",
+            switcher, self._creds("row-rt", stamp, row_expiry), uuid="uuid-4",
         )
         switcher._sweep_unclaimed_stash(live_slots={"4"})
         assert entry_id in switcher.list_unclaimed_credentials()
@@ -12864,8 +12891,9 @@ class TestUnclaimedStashSweep:
         "no object", {"resolvedIdentity": {"uuid": 5}},
     ], ids=["a-row-that-is-no-object", "a-uuid-that-is-no-string"])
     def test_a_malformed_row_does_not_stop_the_others(
-        self, temp_home, bad_row,
+        self, temp_home, caplog, bad_row,
     ):
+        """It is kept, and reported like any other kept row."""
         switcher = self._switcher(temp_home)
         for entry_id, days in (("a-bad", 1), ("b-expired", -1)):
             self._orphan(switcher, entry_id, self._creds(
@@ -12874,8 +12902,10 @@ class TestUnclaimedStashSweep:
         switcher._store._write_stash_manifest(
             {"a-bad": bad_row, "b-expired": {}},
         )
-        switcher._collect_usage_entries([], fetch=set())
+        with caplog.at_level(logging.WARNING, logger="claude-swap"):
+            switcher._collect_usage_entries([], fetch=set())
         assert set(switcher.list_unclaimed_credentials()) == {"a-bad"}
+        assert "1 unclaimed credential(s) kept" in caplog.text
 
     def test_does_not_report_a_row_whose_bytes_are_gone(
         self, temp_home, caplog,

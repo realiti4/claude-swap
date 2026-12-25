@@ -9388,9 +9388,10 @@ class ClaudeAccountSwitcher:
         not repeat itself.
         """
         # A drop rewrites the manifest: a corrupt one would come back empty.
-        if self._store._read_stash_manifest_ex()[1] != "ok":
+        rows, verdict = self._store._read_stash_manifest_ex()
+        if verdict != "ok":
             return
-        entries = self._store._list_unclaimed_credentials()
+        entries = self._store._list_unclaimed_credentials(rows)
         if not entries:
             return
         live_slots = live_slots or set()
@@ -9406,16 +9407,16 @@ class ClaudeAccountSwitcher:
             # sign-in, so the row is the later rotation and the only unspent
             # refresh grant, unless the SLOT's `expiresAt` is strictly later
             # (an exact tie is unordered).
-            row_exp = (oauth.extract_oauth_data(row) or {}).get("expiresAt")
-            slot_exp = (oauth.extract_oauth_data(held) or {}).get("expiresAt")
-            # NUMBERS ONLY: the row's bytes are foreign by construction, so a
-            # non-numeric `expiresAt` on either side, or an infinite one in the
-            # slot, reaches no verdict.
-            return (
-                _same_sign_in(_refresh_expiry(row), _refresh_expiry(held))
-                and isinstance(row_exp, (int, float))
-                and isinstance(slot_exp, (int, float))
-                and row_exp < slot_exp <= sys.float_info.max
+            row_exp = oauth.access_token_expiry_ms(row)
+            slot_exp = oauth.access_token_expiry_ms(held)
+            slot = oauth.extract_oauth_data(held) or {}
+            return bool(
+                slot.get("accessToken")
+                and slot.get("refreshToken")
+                and _same_sign_in(_refresh_expiry(row), _refresh_expiry(held))
+                and row_exp is not None
+                and slot_exp is not None
+                and row_exp < slot_exp
             )
 
         def _slot_fingerprints() -> "tuple[dict[str, tuple[str, str]], dict[tuple[str, str], tuple[str, str]]]":
@@ -9460,18 +9461,19 @@ class ClaudeAccountSwitcher:
         kept_ids: set[str] = set()
         for entry_id in sorted(entries):
             row = entries[entry_id]
-            if not isinstance(row, dict):
-                continue  # a manifest row of the wrong SHAPE gets no verdict
             creds, unreadable = self._store._read_unclaimed_credential(entry_id)
             if not creds and not unreadable:
                 continue  # gone or undecodable: no login here to report
+            if not isinstance(row, dict):
+                kept_ids.add(entry_id)  # the wrong SHAPE gets no verdict
+                continue
             # Unreadable arrives here with no verdict to act on, and no verdict
             # is KEEP.
             fp = oauth.credential_fingerprint(creds)
             if (
                 oauth.refresh_token_spent(creds)
                 and oauth.is_oauth_token_expired(
-                    (oauth.extract_oauth_data(creds) or {}).get("expiresAt")
+                    oauth.access_token_expiry_ms(creds)
                 )
             ):
                 # The shared predicate carries the access-token buffer, so a

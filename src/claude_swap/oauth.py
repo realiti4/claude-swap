@@ -308,20 +308,31 @@ def login_expiry_clock(expires_at: float, now: float | None = None) -> str:
 
 def is_oauth_token_expired(expires_at: object) -> bool:
     """Return whether an OAuth token is expired or about to expire."""
-    if not isinstance(expires_at, (int, float)) or (
-        isinstance(expires_at, float) and not math.isfinite(expires_at)
-    ):
+    if not isinstance(expires_at, (int, float)):
         return False
 
     now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
     return now_ms + OAUTH_EXPIRY_BUFFER_MS >= int(expires_at)
 
 
+def _millisecond_stamp(value: object) -> float | None:
+    """A login's expiry stamp where it is evidence, else None."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    # Below 1e11 the number is epoch seconds. Compared, not converted: an
+    # integer past float range raises in float().
+    return float(value) if 1e11 <= value <= sys.float_info.max else None
+
+
+def access_token_expiry_ms(credentials: str) -> float | None:
+    """``expiresAt`` where it says when the access token ends, else None."""
+    data = extract_oauth_data(credentials) or {}
+    return _millisecond_stamp(data.get("expiresAt"))
+
+
 def refresh_token_expiry_ms(credentials: str) -> float | None:
     """``refreshTokenExpiresAt`` where it says when the login ends, else None."""
-    expires_at = _refresh_token_expires_at_ms(credentials)
-    # Below 1e11 the number is epoch seconds, not milliseconds.
-    return expires_at if expires_at is not None and expires_at >= 1e11 else None
+    return _millisecond_stamp(_refresh_token_expires_at_ms(credentials))
 
 
 def refresh_token_spent(credentials: str) -> bool:

@@ -2165,9 +2165,14 @@ class CredentialStore:
         self._mutate_stash_manifest(lambda entries: entries.update({entry_id: row}))
         return entry_id
 
-    def _list_unclaimed_credentials(self) -> dict[str, dict]:
-        """Manifest entries by id, including orphaned entry files (no metadata)."""
-        entries = dict(self._read_stash_manifest())
+    def _list_unclaimed_credentials(
+        self, rows: dict | None = None
+    ) -> dict[str, dict]:
+        """Manifest entries by id, including orphaned entry files (no metadata).
+
+        ``rows`` is a manifest the caller has already read.
+        """
+        entries = dict(self._read_stash_manifest() if rows is None else rows)
         try:
             for path in self._host.credentials_dir.glob(".unclaimed-*.enc"):
                 entry_id = path.name[len(".unclaimed-"):-len(".enc")]
