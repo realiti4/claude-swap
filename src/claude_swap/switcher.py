@@ -4096,6 +4096,9 @@ class ClaudeAccountSwitcher:
         The config decides (``_live_identity_matches``) when the ids settle
         nothing: a login without them, an empty or non-OAuth store, a slot
         with no recorded uuid.
+
+        It records the pinned account's slot as the active one once the stored
+        lineage proves the login, so a failed live write can still be restored.
         """
         ids = self._login_ids_without_pin_stamp(live)
         if ids:
@@ -4106,9 +4109,8 @@ class ClaudeAccountSwitcher:
             account = data.get("accounts", {}).get(str(account_num), {})
             if self._login_ids_fit_slot(account, *ids) is False:
                 return False
-        # The config names the pinned account whoever is signed in, so for that
-        # slot cswap's own record of the active one has to agree with it, or
-        # the live login has to be the lineage the slot holds.
+        # The config names the pinned account whoever is signed in, so that
+        # slot also needs cswap's record of it, or the lineage it holds.
         if pin.pinned_identity(self) == (email, org_uuid):
             data = self._get_sequence_data() or {}
             if str(data.get("activeAccountNumber")) != str(account_num):
@@ -4116,6 +4118,10 @@ class ClaudeAccountSwitcher:
                 fingerprint = oauth.credential_fingerprint(held)
                 if not fingerprint or oauth.credential_fingerprint(live) != fingerprint:
                     return False
+                if self._live_identity_matches(email, org_uuid):
+                    data["activeAccountNumber"] = int(account_num)
+                    data["lastUpdated"] = get_timestamp()
+                    self._write_json(self.sequence_file, data)
         return self._live_identity_matches(email, org_uuid)
 
     def _is_default_login_from_another_profile(

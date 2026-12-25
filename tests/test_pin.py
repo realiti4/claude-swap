@@ -1,7 +1,5 @@
-"""The pin record: the Claude config names a pinned account (B) while the
-live login may be another account's. Slot 1 is A (recorded active), slot 2
-is B (pinned, named by the config), slot 3 is C.
-"""
+"""The Claude config names the pinned account (B, slot 2), whoever is live.
+Slot 1 is A (recorded active), slot 3 is C."""
 
 from __future__ import annotations
 
@@ -198,15 +196,13 @@ def test_what_a_command_does_with_the_live_login(
 def test_add_refuses_what_changed_after_the_server_named_it(
     pinned_machine, monkeypatch, moves, slot
 ):
-    """The server then goes silent, so nothing else could tell a new token is
-    not A's."""
+    """The server then goes silent: nothing else can tell a new token is not A's."""
     def name_once(token):
         monkeypatch.setattr(LOOKUP, lambda _: None)
         if moves == "config":
             pinned_machine.name_in_config("c")
         else:
-            new = login("c") if moves == "login" else ""
-            pinned_machine.s._write_credentials(new)
+            pinned_machine.s._write_credentials(login("c") if moves == "login" else "")
         return profile_of(token)
 
     monkeypatch.setattr(LOOKUP, name_once)
@@ -224,11 +220,8 @@ def test_add_refuses_a_login_the_server_does_not_name(
 ):
     """A reply with no organization block is not a personal account. An
     expired login gets no reply however often it is asked."""
-    monkeypatch.setattr(
-        LOOKUP,
-        lambda token: None
-        if missing == "the reply" else {**profile_of(token), missing: None},
-    )
+    monkeypatch.setattr(LOOKUP, lambda token: None if missing == "the reply"
+                        else {**profile_of(token), missing: None})
     before = pinned_machine.stored()
 
     with pytest.raises(ClaudeSwitchError, match="pinned account") as refused:
@@ -272,34 +265,27 @@ def test_one_address_in_two_organizations(pinned_machine, monkeypatch):
     assert stored["2"]["refreshToken"] == "rt-b-1"
 
 
-def test_a_stamped_login_is_still_its_own_accounts(pinned_machine):
-    s = pinned_machine.s
-    s._write_credentials(login("a", "held", "b"))
-
-    assert s.live_login_account(s._get_current_account()) == ("a@example.com", "org-a")
-
-
 @pytest.mark.parametrize("recorded, cell, ids, broken, kept", [
     (1, "a lapsed", "b", "", "rt-a-3"),
     (2, "b lapsed", None, "", "rt-b-1"),
     (2, "a lapsed", None, "", "rt-b-1"),
     (2, "a lapsed", "b", "", "rt-b-1"),
-    (1, "b own", None, "", "rt-b-2"),
+    (1, "b own", None, "live", "rt-b-2"),
+    (1, "b own", None, "roster", "rt-b-1"),
+    (1, "b own", None, "relabel", "rt-b-1"),
     (2, "a lapsed", None, "copy", "rt-a-3"),
     (2, "a lapsed", None, "copy backup", "rt-b-2"),
 ])
 def test_what_a_usage_collect_does_with_an_expired_live_login(
     pinned_machine, monkeypatch, recorded, cell, ids, broken, kept
 ):
-    """The config names B whoever is live. The login is replaced only when B is
-    what cswap put there or B's backup holds it, and another lineage is copied
-    aside first. A failed copy keeps it, unless the renewed one is nowhere."""
-    for name, reply in (
-        ("try_fetch_usage_for_account", oauth.UsageOutcome(None)),
-        ("try_refresh_oauth_credentials",
-         oauth.RefreshOutcome(login("b", "renewed"), None)),
-    ):
-        monkeypatch.setattr(oauth, name, Mock(return_value=reply))
+    """The config names B whoever is live. Only what cswap put there or B's backup
+    holds is replaced, another lineage copied aside first. A failed copy keeps it
+    unless the renewed login is nowhere. A login the backup proves records B."""
+    usage = oauth.UsageOutcome(None)
+    renewed = oauth.RefreshOutcome(login("b", "renewed"), None)
+    monkeypatch.setattr(oauth, "try_fetch_usage_for_account", Mock(return_value=usage))
+    monkeypatch.setattr(oauth, "try_refresh_oauth_credentials", Mock(return_value=renewed))
     pinned_machine.change_roster(lambda d: d.update(activeAccountNumber=recorded))
     s = pinned_machine.s
     if "backup" in broken:
@@ -308,9 +294,16 @@ def test_what_a_usage_collect_does_with_an_expired_live_login(
     if "copy" in broken:
         monkeypatch.setattr(
             s._store, "_write_unclaimed_credential", Mock(side_effect=OSError))
+    if broken == "roster":
+        monkeypatch.setattr(s, "_write_json", Mock(side_effect=OSError))
+    if broken == "relabel":
+        pinned_machine.name_in_config("c")
     live = login(*cell.split(), ids)
     s._write_credentials(live)
-
+    if broken == "live":
+        monkeypatch.setattr(s, "_write_credentials", Mock(side_effect=OSError))
+        s._fetch_active_usage("2", "b@example.com", live, "org-b")
+        s = ClaudeAccountSwitcher()  # the next pass, in another process
     s._fetch_active_usage("2", "b@example.com", live, "org-b")
 
     assert json.loads(s._read_credentials())["claudeAiOauth"]["refreshToken"] == kept
@@ -319,11 +312,15 @@ def test_what_a_usage_collect_does_with_an_expired_live_login(
         token in s._store._read_unclaimed_credential(entry)[0]
         for entry in s.list_unclaimed_credentials()
     )
-    assert aside is (recorded == 2 and not broken)
+    assert aside is (broken == "live" or (recorded == 2 and not broken))
+    active = s._get_sequence_data()["activeAccountNumber"]
+    assert active == (2 if kept == "rt-b-2" else recorded)
 
 
-def test_a_session_profile_adopted_into_its_backup(pinned_machine, monkeypatch):
+def test_a_stamp_on_a_login_is_not_its_identity(pinned_machine, monkeypatch):
     s = pinned_machine.s
+    s._write_credentials(login("a", "held", "b"))
+    assert s.live_login_account(s._get_current_account()) == ("a@example.com", "org-a")
     monkeypatch.setattr("claude_swap.session.profile_is_quiescent", lambda _: True)
     monkeypatch.setattr("claude_swap.session.read_session_identity", lambda _: {})
     profile = login("a", "renewed", "b")
