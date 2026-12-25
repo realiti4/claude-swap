@@ -7784,7 +7784,7 @@ class TestFreshenRoutesThroughGate:
             f"got {msg!r}: the self-clearing cause hid the one needing a human"
         )
 
-    def test_a_grant_refused_at_the_post_is_not_reported_as_network_trouble(
+    def test_a_login_of_another_account_outranks_a_busy_slot(
         self, temp_home
     ):
         """A ``foreign-lineage`` refusal needs a login, so the tick names it
