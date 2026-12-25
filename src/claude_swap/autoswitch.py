@@ -719,6 +719,26 @@ def _reading_verified(entry: UsageEntry | None, now: float) -> bool:
     )
 
 
+def _parked_exhausted(
+    entry: UsageEntry | None, value: dict | str | None, models: Sequence[str],
+    now: float,
+) -> bool:
+    """Whether a spent account is parked on its exhausted-cadence plan. It
+    cannot be a target, so a read that ignores plans (escalation, the
+    ``active-stale`` landing) would only spend its request budget."""
+    headroom = oauth.account_headroom(
+        value if isinstance(value, dict) else None, models
+    )
+    return (
+        entry is not None
+        and entry.next_poll_at is not None
+        and now < entry.next_poll_at
+        and (entry.poll_interval_s or 0.0) >= poll_policy.EXHAUSTED_INTERVAL_S
+        and headroom is not None
+        and headroom <= 0
+    )
+
+
 def _blind_detail(binding: BindingWindow | None, entry: UsageEntry | None) -> str:
     """What the engine last knew of an active account that is
     ``_active_reading_blind``, for the events that explain a hold or a move."""
@@ -1569,7 +1589,12 @@ class AutoSwitchEngine:
             # spent waiting keep every peer on its own poll plan. The active
             # row is left to its own backoff.
             entries = self.switcher.usage_entries_by_account(
-                fetch=set(oauth_candidates)
+                fetch={
+                    n for n in oauth_candidates
+                    if not _parked_exhausted(
+                        entries.get(n), usage.get(n), self._models, self.clock()
+                    )
+                }
             )
             if not _active_reading_blind(entries.get(current), self.clock()):
                 # Another surface read the active account while this tick
@@ -2758,22 +2783,12 @@ class AutoSwitchEngine:
             escalation_fetch = {current, *candidates}
             # Escalation may beat ordinary candidate plans to obtain a fresh
             # switch decision, but a decision-trusted exhausted row cannot be
-            # a target. Preserve any wider post-429 plan instead of refetching
-            # that token at the bounded all-exhausted wake cadence.
+            # a target. Preserve any plan at or beyond the all-exhausted wake
+            # cadence (``plan_after_fetch`` plans an exhausted row at exactly
+            # that) instead of refetching that token.
             for num in tuple(escalation_fetch):
-                entry = entries.get(num)
-                value = usage.get(num)
-                planned_headroom = oauth.account_headroom(
-                    value if isinstance(value, dict) else None, self._models
-                )
-                if (
-                    entry is not None
-                    and entry.next_poll_at is not None
-                    and now < entry.next_poll_at
-                    and (entry.poll_interval_s or 0.0)
-                    > poll_policy.EXHAUSTED_INTERVAL_S
-                    and planned_headroom is not None
-                    and planned_headroom <= 0
+                if _parked_exhausted(
+                    entries.get(num), usage.get(num), self._models, now
                 ):
                     escalation_fetch.remove(num)
             entries = self.switcher.usage_entries_by_account(
