@@ -3895,8 +3895,9 @@ class ClaudeAccountSwitcher:
         self, account_num: str, email: str, org_uuid: str, action: str
     ) -> None:
         """Advance a slot's backup to its session profile's generation before
-        swap or move relocates that backup. The caller holds ``self.lock_file``
-        and has passed ``_ensure_no_live_session`` for the slot.
+        swap, move or add relocates or replaces that backup. The caller holds
+        ``self.lock_file`` and has passed ``_ensure_no_live_session`` for the
+        slot.
 
         Swap and move carry the BACKUP to the new slot key. The profile's
         hashed Keychain item cannot follow (its service name hashes the old
@@ -3918,7 +3919,7 @@ class ClaudeAccountSwitcher:
                 "credential has rotated past the stored backup, and it could "
                 "not be adopted into the backup: the profile's identity file "
                 "(.claude.json) could not be read, or a Claude instance started "
-                "against it just now. Relocating the backup would carry a "
+                "against it just now. Going on would carry a "
                 "consumed generation and lose the fresh one. Re-login inside "
                 f"the profile ('cswap run {account_num}', then /login) so its "
                 f"identity is rewritten, then retry {action}."
@@ -5403,9 +5404,20 @@ class ClaudeAccountSwitcher:
         slot, ``migrate_from`` the account's old slot. Nothing of either is
         removed until the roster names the new slot: a failure before that
         puts back what stood under the new slot's key, unless the key was
-        already this account's.
+        already this account's. An occupant whose e-mail differs from the new
+        one only in letter case is refused.
         """
         email = record["email"]
+        # One file name where the file system ignores case, so removing the
+        # occupant's files would remove the new ones.
+        if displaced and displaced[1] != email \
+                and displaced[1].casefold() == email.casefold():
+            raise ConfigError(
+                f"Slot {num} holds {displaced[1]}, which differs from {email} only "
+                "in letter case, so the two can share their files. Nothing was "
+                f"changed. Remove that account first (`cswap remove {num}`), then "
+                "run this again."
+            )
         leaving = []  # (slot, email) of each account that loses its slot
         if displaced:
             leaving.append(displaced[:2])
@@ -5419,15 +5431,23 @@ class ClaudeAccountSwitcher:
         if shared_key:
             self._adopt_before_relocation(*displaced, "the operation")
 
-        previous, unreadable = self._read_account_credentials_ex(num, email)
+        before = data["accounts"].get(num)
+        # The account's own slot is never put back, so nothing of it is read.
+        own_slot = before is not None and not displaced
+        previous, unreadable, previous_config = "", False, ""
+        if not own_slot:
+            previous, unreadable = self._read_account_credentials_ex(num, email)
+            try:
+                previous_config = self._read_account_config(num, email)
+            except (OSError, UnicodeDecodeError):
+                # Under any other key it is a leftover that no account names.
+                unreadable = unreadable or shared_key
         if unreadable and shared_key:
             raise ConfigError(
-                f"Account-{num}'s stored credential could not be read "
+                f"Account-{num}'s stored credential or config could not be read "
                 "(keychain unavailable?), so it could not be put back if this "
                 "add failed. Nothing was changed."
             )
-        previous_config = self._read_account_config(num, email)
-        before = data["accounts"].get(num)
 
         for old_num, _ in leaving:
             data["accounts"].pop(old_num, None)
@@ -5463,7 +5483,7 @@ class ClaudeAccountSwitcher:
                     )
             # An account's own slot keeps the new login: the write has dropped
             # or staled a session's rotated one, so the old backup may be spent.
-            if not keep_new and (displaced or not before):
+            if not keep_new and not own_slot:
                 self._restore_slot_key(
                     num, email, previous, unreadable, previous_config,
                     listed=(row or {}).get("email") == email,
@@ -5522,8 +5542,9 @@ class ClaudeAccountSwitcher:
         listed: bool,
     ) -> None:
         """Best-effort: put a slot key's backups back to what they were before
-        a failed add. ``unreadable`` means what the key held is unknown,
-        ``listed`` that the account list still has this email in the slot."""
+        a failed add. ``unreadable`` means what the key's credential held is
+        unknown, so the failed add's login stays and the warning says so.
+        ``listed`` means the account list still has this email in the slot."""
         try:
             if not unreadable and self._read_account_credentials(num, email) != credentials:
                 if credentials:
@@ -5537,6 +5558,12 @@ class ClaudeAccountSwitcher:
                     self._write_account_config(num, email, config)
             else:
                 self._delete_config_backup(num, email)
+            if unreadable:
+                # Not deleted: it may be the login the key held before.
+                raise CredentialReadError(
+                    "its credential was unreadable before the add, so the new "
+                    "login was left in place"
+                )
         except Exception as e:
             self._logger.error(f"Could not restore slot {num} ({email}): {e}")
             if listed:

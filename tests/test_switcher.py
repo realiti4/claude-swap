@@ -7435,6 +7435,13 @@ def _running(slot: str, pids: list[int]):
     return patch("claude_swap.session.scan_live_sessions", scan)
 
 
+def _spoil_config(switcher, num: str, email: str) -> Path:
+    """Leave a config backup that cannot be decoded under the slot key."""
+    path = switcher.configs_dir / f".claude-config-{num}-{email}.json"
+    path.write_bytes(b"\xff")
+    return path
+
+
 class TestAddSlotDeletesNothingEarly:
     """Both add commands remove what was there only once the new slot stands."""
 
@@ -7601,6 +7608,71 @@ class TestAddSlotDeletesNothingEarly:
         kept = switcher._store._read_previous_backup("2", "a@x.com")
         assert oauth.extract_access_token(kept) == "at-b"
         assert "cswap login 2" in capsys.readouterr().out
+
+    def test_an_occupant_that_differs_only_in_letter_case_is_refused(
+        self, temp_home
+    ):
+        # Their backup file names are one file where the file system ignores case.
+        switcher = _managing({"1": ("a", "a@x.com", ""), "2": ("b", "B@x.com", "")})
+        before = _state(switcher)
+
+        with pytest.raises(ConfigError, match="only in letter case"):
+            switcher.add_account_from_token(
+                "tok-c", "b@x.com", slot=2, assume_yes=True
+            )
+
+        assert _state(switcher) == before
+
+    def test_a_refresh_of_its_own_slot_replaces_an_undecodable_config(
+        self, temp_home
+    ):
+        switcher = _move_onto(temp_home, "another-email")  # a@x.com holds slot 1
+        _spoil_config(switcher, "1", "a@x.com")
+
+        switcher.add_account(slot=1)
+
+        assert _tokens(switcher) == {"1": "at-a2", "2": "at-b"}
+
+    def test_a_same_email_occupant_with_an_undecodable_config_is_refused(
+        self, temp_home
+    ):
+        switcher = _move_onto(temp_home, "same-email")
+        config = _spoil_config(switcher, "2", "a@x.com")
+        before = switcher._get_sequence_data(), _tokens(switcher)
+
+        with pytest.raises(ConfigError, match="could not be read"):
+            switcher.add_account(slot=2, assume_yes=True)
+
+        assert (switcher._get_sequence_data(), _tokens(switcher)) == before
+        assert config.read_bytes() == b"\xff"
+
+    def test_an_undecodable_leftover_config_does_not_stop_an_add(self, temp_home):
+        switcher = _managing(_TWO)
+        _spoil_config(switcher, "5", "c@x.com")  # no account names it
+        _sign_in(temp_home, "c", "c@x.com")
+
+        switcher.add_account(slot=5)
+
+        assert _tokens(switcher)["5"] == "at-c"
+
+    def test_a_failed_add_over_an_unread_key_says_a_backup_stayed(
+        self, temp_home, capsys
+    ):
+        switcher = _managing(_TWO)
+        _sign_in(temp_home, "c", "c@x.com")
+        read = switcher._read_account_credentials_ex
+
+        def locked(num, email, **kwargs):
+            return ("", True) if num == "5" else read(num, email, **kwargs)
+
+        with patch.object(switcher, "_read_account_credentials_ex", locked), \
+             patch.object(switcher, "_write_json", side_effect=OSError("full")), \
+             pytest.raises(OSError, match="^full$"):
+            switcher.add_account(slot=5)
+
+        assert "backup of slot 5 could not be removed" in capsys.readouterr().out
+        assert switcher._read_account_credentials("5", "c@x.com")
+        assert switcher._read_account_config("5", "c@x.com") == ""
 
 
 class TestAddAfterTheListIsWritten:
