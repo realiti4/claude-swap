@@ -22,7 +22,7 @@ from claude_swap.json_output import (
     usage_to_json,
 )
 from claude_swap.credentials import ActiveCredentials
-from claude_swap.models import Platform
+from claude_swap.models import AccountPolicy, Platform
 from claude_swap.switcher import ClaudeAccountSwitcher
 
 
@@ -836,6 +836,38 @@ class TestAccountRowDisabled:
     def test_disabled_absent_by_default(self):
         row = account_row(1, "a@example.com", "", "", False, None)
         assert "disabled" not in row
+
+
+class TestAccountRowPriority:
+    """The additive ``priority`` field on --list rows."""
+
+    def test_a_set_priority_adds_only_that_key(self):
+        base = account_row(1, "a@example.com", "", "", False, None)
+        row = account_row(
+            1, "a@example.com", "", "", False, None,
+            policy=AccountPolicy(priority=20),
+        )
+        assert row == {**base, "priority": 20}
+
+    def test_the_default_priority_emits_no_key(self):
+        row = account_row(
+            1, "a@example.com", "", "", False, None,
+            policy=AccountPolicy(priority=0),
+        )
+        assert "priority" not in row
+
+    def test_a_row_without_a_policy_is_unchanged(self):
+        row = account_row(1, "a@example.com", "", "", False, None)
+        assert json.dumps(row) == json.dumps({
+            "number": 1,
+            "email": "a@example.com",
+            "organizationName": "",
+            "organizationUuid": "",
+            "isOrganization": False,
+            "active": False,
+            "usageStatus": "unavailable",
+            "usage": None,
+        })
 
 
 class TestUsageFromJson:
