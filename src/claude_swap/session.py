@@ -1310,10 +1310,13 @@ class SessionManager:
                 raise SessionError(
                     f"Account-{account_num}: the stored login may be spent: a "
                     "login set aside by an earlier refresh may be waiting, and "
-                    "it cannot be read. Make the file readable, then retry. "
-                    "`cswap unclaimed` lists the entries. `cswap unclaimed "
-                    "--purge ID` removes one that stays unreadable, and drops "
-                    "the login saved in it."
+                    "that login or the list of them cannot be read. Make the "
+                    f".unclaimed-* files in {self.switcher.credentials_dir} "
+                    "readable, then retry. Only for a login that stays "
+                    "unreadable, or a list (.unclaimed-manifest.json) that is "
+                    "damaged: `cswap unclaimed` lists the entries, and `cswap "
+                    "unclaimed --purge ID` removes one and drops the login "
+                    "saved in it."
                 )
             if outcome.error is not None:
                 warning(
