@@ -35,6 +35,7 @@ from claude_swap.json_output import (
     USAGE_TOKEN_EXPIRED,
     error_envelope,
 )
+from claude_swap.menubar import should_surface_engine_error
 from claude_swap.usage_store import BACKOFF_CAP_S, FetchRecord, UsageEntry
 from claude_swap.models import Platform
 from claude_swap.settings import AutoSwitchSettings, settings_path
@@ -8349,10 +8350,11 @@ class TestASlotFaultIsPassedOver:
 
         assert h.active_number() == 3
         assert "2" not in h.state().get("quarantine", {})
-        skipped = next(e for e in h.events if isinstance(e, NoSwitchEvent))
-        assert skipped.reason == "target-unusable"
-        assert skipped.detail.startswith("Account-2")
-        assert self.FAULTS[fault] in skipped.detail
+        skipped = next(e for e in h.events if isinstance(e, ErrorEvent))
+        assert skipped.message.startswith("Account-2 cannot be switched to: ")
+        assert self.FAULTS[fault] in skipped.message
+        # What the menu bar asks before it logs and notifies an event.
+        assert should_surface_engine_error(skipped, {}, now=1000.0)
 
     def test_a_torn_config_leaves_no_stash_row(self, temp_home, monkeypatch):
         # The live login is not slot 1's stored one and carries nothing that
@@ -8375,6 +8377,20 @@ class TestASlotFaultIsPassedOver:
         assert h.active_number() == 4
         assert len(h.switcher.list_unclaimed_credentials()) == 1
 
+    def test_an_unreadable_login_leaves_no_stash_row(
+        self, temp_home, monkeypatch
+    ):
+        h = self._harness(temp_home, seats=(1, 2))
+        (temp_home / ".claude" / ".credentials.json").write_text(json.dumps({
+            "claudeAiOauth": {"accessToken": "sk-live", "refreshToken": "rt-live"},
+        }))
+        self._break_slot_2(h, monkeypatch, "backup-unreadable")
+
+        with pytest.raises(TargetSlotError, match=self.FAULTS["backup-unreadable"]):
+            h.switcher.switch_to("2", json_output=True)
+
+        assert not h.switcher.list_unclaimed_credentials()
+
     def test_no_usable_candidate_blocks_without_spinning(
         self, temp_home, monkeypatch
     ):
@@ -8386,8 +8402,9 @@ class TestASlotFaultIsPassedOver:
 
         assert outcome is TickOutcome.BLOCKED
         assert (h.active_number(), self._live(h)) == (1, before)
+        assert len([e for e in h.events if isinstance(e, ErrorEvent)]) == 1
         assert [e.reason for e in h.events if isinstance(e, NoSwitchEvent)] == [
-            "target-unusable", "no-viable-target",
+            "no-viable-target",
         ]
         # The ordinary cadence, jitter aside, not a retry at once.
         assert h.engine._next_delay(outcome) >= 0.9 * h.settings.interval_seconds

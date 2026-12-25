@@ -9701,17 +9701,6 @@ class ClaudeAccountSwitcher:
                 )
 
             try:
-                # A torn target config is refused before the outgoing login is
-                # handled, or that login's stash row stays behind. Not on a
-                # switch to the current slot: step 1 rewrites its config.
-                if target_account != current_account:
-                    try:
-                        self._parsed_target_config(target_account, target_email)
-                    except TargetSlotError:
-                        # A target with no usable login is named for that first.
-                        self._read_target_credentials(target_account, target_email)
-                        raise
-
                 # Step 1: Backup current account. ~/.claude.json names the
                 # outgoing slot; only the classification says who
                 # owns the live bytes (issue #117: an external write here
@@ -9725,6 +9714,18 @@ class ClaudeAccountSwitcher:
                     provenance, data,
                     disputed=candidate_slot != str(active_account),
                 )
+                # An unusable target is refused before the outgoing login is
+                # handled, or that login's stash row stays behind. Not on a
+                # switch to the current slot: step 1 rewrites its config. A
+                # live login that is the target's own may refill its stored
+                # one, so that one is read after step 1.
+                target_creds = None
+                if target_account != current_account:
+                    if target_account != foreign_slot:
+                        target_creds = self._read_target_credentials(
+                            target_account, target_email
+                        )
+                    self._parsed_target_config(target_account, target_email)
                 if foreign_slot is not None:
                     # The login being left is that slot's, whichever account
                     # the config names.
@@ -9929,9 +9930,10 @@ class ClaudeAccountSwitcher:
                     self._logger.info(f"Backed up account {current_account}")
 
                 # Step 2: Retrieve target account
-                target_creds = self._read_target_credentials(
-                    target_account, target_email
-                )
+                if target_creds is None:
+                    target_creds = self._read_target_credentials(
+                        target_account, target_email
+                    )
                 # Parsed before the live login is written: a torn one costs no
                 # write and no rollback.
                 target_config_data, oauth_section = self._parsed_target_config(

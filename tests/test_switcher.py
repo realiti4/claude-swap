@@ -9724,18 +9724,23 @@ class TestProvenanceGuard:
             for w in op["warnings"]
         )
 
+    @pytest.mark.parametrize("stored", [
+        json.dumps({
+            "mcpOAuth": {"some-server|abc123": {"serverName": "some-server"}},
+        }),
+        "",
+    ], ids=["mcp-only", "empty"])
     def test_backup_holding_no_login_is_still_advanced(
-        self, temp_home, mock_claude_config, sample_sequence_data,
+        self, temp_home, mock_claude_config, sample_sequence_data, stored,
     ):
         """The other side of that rule: a backup with no login in it (the
-        MCP-only blob #383's overwrite leaves behind) has nothing to lose."""
+        MCP-only blob #383's overwrite leaves behind, or nothing at all) has
+        nothing to lose."""
         switcher, creds_store, configs_store = self._setup_two_accounts(
             temp_home, sample_sequence_data,
         )
         creds_store[("1", "test@example.com")] = self._A1_BACKUP
-        creds_store[("2", "account2@example.com")] = json.dumps({
-            "mcpOAuth": {"some-server|abc123": {"serverName": "some-server"}},
-        })
+        creds_store[("2", "account2@example.com")] = stored
         live = self._oauth("sk-2-live", "rt-2-live", 2_000)
         live_state = {"creds": live}
         patches = self._install_store_patches(

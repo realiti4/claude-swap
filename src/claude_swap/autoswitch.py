@@ -1824,9 +1824,7 @@ class AutoSwitchEngine:
                 return self._perform(num, email, trigger, left_snapshot)
             except TargetSlotError as exc:
                 self._emit(
-                    NoSwitchEvent(
-                        reason="target-unusable", detail=f"Account-{num}: {exc}"
-                    )
+                    ErrorEvent(message=f"Account-{num} cannot be switched to: {exc}")
                 )
 
         if systemic or transient_failure:
