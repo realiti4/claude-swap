@@ -1053,8 +1053,12 @@ def test_format_title_attention_prefix():
     assert not menubar.format_title("loc@papaya.asia", _USAGE, settings).startswith("⚠")
 
 
+@pytest.mark.parametrize(
+    "item, arg, method",
+    [("_make_switch_to", 2, "switch_to"), ("_switch", "best", "switch")],
+)
 def test_the_menu_does_not_say_it_switched_when_nothing_was_activated(
-    monkeypatch, tmp_path
+    monkeypatch, tmp_path, item, arg, method
 ):
     rumps = MagicMock()
     apps = []
@@ -1076,14 +1080,19 @@ def test_the_menu_does_not_say_it_switched_when_nothing_was_activated(
     switcher = MagicMock()
     switcher.backup_dir = tmp_path
     switcher._get_claude_config_path.return_value = tmp_path / ".claude.json"
-    switcher.switch_to.return_value = {
+    getattr(switcher, method).return_value = {
         "switched": False, "message": "Account-2 was rejected",
     }
 
     menubar.run(switcher)
-    apps[0]._make_switch_to(2)(None)
+    callback = getattr(apps[0], item)(arg)
+    callback(None)
 
     rumps.notification.assert_not_called()
     rumps.alert.assert_called_once_with(
         title="claude-swap", message="Account-2 was rejected"
     )
+
+    getattr(switcher, method).return_value = {"switched": True}
+    callback(None)
+    rumps.notification.assert_called_once()

@@ -1276,24 +1276,26 @@ def run(switcher) -> int:
                 "Switch takes effect within ~30s — restart Claude Code to apply immediately.",
             )
 
+        def _run_switch(self, switch, *args, **kwargs):
+            """Run a switch, which can also return without switching."""
+            result: dict = {}
+            if self._guard(lambda: result.update(
+                switch(*args, json_output=True, **kwargs)
+            )):
+                if result["switched"]:
+                    self._notify_switched()
+                else:
+                    rumps.alert(title="claude-swap", message=result["message"])
+                self.refresh_async()
+
         def _make_switch_to(self, num):
             def cb(_sender):
-                result: dict = {}
-                if self._guard(lambda: result.update(
-                    self.switcher.switch_to(str(num), json_output=True)
-                )):
-                    if result["switched"]:
-                        self._notify_switched()
-                    else:
-                        rumps.alert(title="claude-swap", message=result["message"])
-                    self.refresh_async()
+                self._run_switch(self.switcher.switch_to, str(num))
             return cb
 
         def _switch(self, strategy):
             def cb(_sender):
-                if self._guard(lambda: self.switcher.switch(strategy=strategy)):
-                    self._notify_switched()
-                    self.refresh_async()
+                self._run_switch(self.switcher.switch, strategy=strategy)
             return cb
 
         def _make_remove(self, num):
