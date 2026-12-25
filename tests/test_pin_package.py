@@ -572,6 +572,21 @@ def test_the_stamp_answers_only_for_one_slot_and_a_certain_read(
     assert pinned._live_account() == (owner, "")
 
 
+def test_ids_against_the_stamp_leave_the_record_to_answer(pinned):
+    # The package alone names the pin, so its ids on another login stay.
+    stamp_the_backups(pinned)
+    live = json.loads(login("2", 2, stamped=True))
+    live["claudeAiOauth"].update(
+        accountUuid=PINNED["accountUuid"], organizationUuid="org-pin"
+    )
+    pinned._write_credentials(json.dumps(live))
+    data = pinned._get_sequence_data()
+    data["activeAccountNumber"] = None
+    pinned._write_json(pinned.sequence_file, data)
+
+    assert pinned._live_account() is None
+
+
 def test_a_login_the_server_confirmed_is_refreshed_under_a_pin(pinned):
     live = login("2", 2, expires=1000)
     pinned._write_account_credentials(

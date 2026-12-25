@@ -4080,14 +4080,19 @@ class ClaudeAccountSwitcher:
         ``login`` reads the login of the store that config belongs to.
 
         A switch writes the pinned account's name whichever login it installs,
-        so under that name the login's stamp answers (:meth:`_login_stamp_slot`),
-        else the recorded active slot. None when neither is in the roster.
+        so under that name the login's stamp answers (:meth:`_login_stamp_slot`)
+        unless its ids name another slot, else the recorded active slot. None
+        when neither is in the roster.
         """
         if named is None or not self._pin_named(named):
             return named
         data = self._get_sequence_data() or {}
-        slot = self._login_stamp_slot(oauth.extract_oauth_data(login() or ""), data)
-        slot = slot or str(data.get("activeAccountNumber"))
+        live = login() or ""
+        slot = self._login_stamp_slot(oauth.extract_oauth_data(live), data)
+        ids = self._login_ids_without_pin_stamp(live)
+        owner = self._slot_for_login_ids(data, *ids) if ids else None
+        if not slot or owner not in (None, slot):
+            slot = str(data.get("activeAccountNumber"))
         record = data.get("accounts", {}).get(slot)
         if record is None:
             return None
@@ -9701,21 +9706,17 @@ class ClaudeAccountSwitcher:
             "or run from a normal shell."
         )
 
-    def _login_stamp_slot(
-        self, login: dict | None, data: dict, only: tuple = ()
-    ) -> str | None:
+    def _login_stamp_slot(self, login, data: dict, only: tuple = ()) -> str | None:
         """The one slot whose backup carries this login's
         ``refreshTokenExpiresAt`` (a refresh keeps it), or None. ``only``: a
         slot and its backup; the others are read only if it matches."""
-
         def stamp(found: dict | None) -> float | None:
             try:
                 return float((found or {}).get("refreshTokenExpiresAt") or 0)
             except (TypeError, ValueError, OverflowError):
                 return None
 
-        live_at = stamp(login)
-        if not live_at:
+        if not (live_at := stamp(login)):
             return None
         accounts, held = data.get("accounts", {}), []
         for num in dict.fromkeys([*only[:1], *accounts]):
@@ -9763,9 +9764,8 @@ class ClaudeAccountSwitcher:
         # Negated so that NaN, which fails every comparison, refuses.
         if not (live_exp > own_exp):
             return False
-        return self._login_stamp_slot(
-            live_oauth, data, (current_account, backup)
-        ) == current_account
+        only = (current_account, backup)
+        return self._login_stamp_slot(live_oauth, data, only) == current_account
 
     def _perform_switch(
         self,
