@@ -1076,6 +1076,26 @@ class TestDashboard:
             assert isinstance(app.screen, DashboardScreen)  # popped back
             assert app.snapshot.active_number == "2"
 
+    async def test_a_switch_that_logged_out_says_a_login_is_needed(self, tmp_path):
+        class Landing(FakeSwitcher):
+            def switch_to(self, identifier, json_output=False, force=False):
+                payload = super().switch_to(identifier, json_output, force)
+                payload["needsLogin"] = True
+                payload["message"] = "no stored login; run /login"
+                return payload
+
+        app = make_app(Landing(
+            [make_account(1, active=True), make_account(2)], tmp_path
+        ))
+        async with app.run_test(size=(100, 32), notifications=True) as pilot:
+            await settle(pilot)
+            app.do_switch("2")
+            await settle(pilot)
+            from textual.widgets._toast import Toast
+
+            shown = [str(toast.render()) for toast in app.screen.query(Toast)]
+            assert any("/login" in text for text in shown), shown
+
     async def test_switch_screen_escape_backs_out(self, tmp_path):
         fake = FakeSwitcher(
             [make_account(1, active=True), make_account(2)], tmp_path

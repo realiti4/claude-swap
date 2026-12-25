@@ -333,6 +333,20 @@ def menu_note(note: str, limit: int = MENU_NOTE_LIMIT) -> str:
     return state
 
 
+def switch_notification(payload: dict | None = None) -> tuple[str, str]:
+    """``(title, body)`` for the notification a completed switch posts.
+
+    A ``needsLogin`` landing leaves the machine logged out, so the
+    propagation note would promise an account that never arrives.
+    """
+    if (payload or {}).get("needsLogin"):
+        return "Logged out", str(payload.get("message"))
+    return (
+        "Account switched",
+        "Switch takes effect within ~30s — restart Claude Code to apply immediately.",
+    )
+
+
 def _set_tooltip(item, text: str) -> None:
     """Attach ``text`` as the row's hover tooltip; NSMenuItem carries one natively."""
     ns_item = getattr(item, "_menuitem", None)
@@ -1269,17 +1283,16 @@ def run(switcher) -> int:
                 rumps.alert(title="claude-swap", message=str(e))
                 return False
 
-        def _notify_switched(self):
-            rumps.notification(
-                "claude-swap",
-                "Account switched",
-                "Switch takes effect within ~30s — restart Claude Code to apply immediately.",
-            )
+        def _notify_switched(self, payload: dict | None = None):
+            rumps.notification("claude-swap", *switch_notification(payload))
 
         def _make_switch_to(self, num):
             def cb(_sender):
-                if self._guard(lambda: self.switcher.switch_to(str(num))):
-                    self._notify_switched()
+                payload: dict = {}
+                if self._guard(lambda: payload.update(
+                    self.switcher.switch_to(str(num), json_output=True) or {}
+                )):
+                    self._notify_switched(payload)
                     self.refresh_async()
             return cb
 

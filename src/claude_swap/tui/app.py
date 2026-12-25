@@ -277,7 +277,16 @@ class CswapApp(App):
             if payload.get("switched"):
                 to = payload.get("to") or {}
                 target = to.get("email") or f"account {to.get('number')}"
-                self.notify(f"Switched to {target}", title="Switch")
+                if payload.get("needsLogin"):
+                    # Logged out: "Switched to <email>" reads like a working
+                    # account, and only the message names `/login`.
+                    self.notify(
+                        str(payload.get("message")),
+                        title="Switch",
+                        severity="warning",
+                    )
+                else:
+                    self.notify(f"Switched to {target}", title="Switch")
             else:
                 reason = str(payload.get("reason") or "no switch performed")
                 self.notify(reason, title="No switch", severity="warning")

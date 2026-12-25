@@ -966,6 +966,21 @@ def test_health_label_running():
     assert attention is False
 
 
+def test_a_plain_switch_reports_the_propagation_delay():
+    title, body = menubar.switch_notification({"switched": True})
+    assert title == "Account switched"
+    assert "30s" in body
+
+
+def test_a_logged_out_landing_is_not_reported_as_a_working_switch():
+    title, body = menubar.switch_notification({
+        "switched": True, "needsLogin": True,
+        "message": "Switched to Account-2: no stored login; run /login",
+    })
+    assert title == "Logged out"
+    assert "/login" in body and "30s" not in body
+
+
 def test_health_label_enabled_but_not_running_needs_attention():
     # The state that used to look healthy: the toggle on, no engine behind it.
     label, attention = menubar.health_label(
