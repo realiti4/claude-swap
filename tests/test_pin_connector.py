@@ -290,6 +290,28 @@ def test_a_login_that_says_nothing_keeps_the_record_until_it_can_be_told(
     assert not memo.exists()
 
 
+def test_a_clear_sends_the_forced_switch_to_the_default_profile(
+        switcher, port, temp_home, monkeypatch, capsys):
+    """This terminal reads another profile, and the refused login is the
+    default one's."""
+    path = switcher._get_claude_config_path()
+    wire(switcher, path, port())
+    sign_in(switcher, "rotated")
+    sign_in_elsewhere(switcher, monkeypatch, temp_home / "profile")
+    server(monkeypatch, {})
+
+    assert pin.run(switcher, None, clear=True) == 1
+    said = capsys.readouterr().out
+    for command in ("claude", "cswap switch <num> --force"):
+        assert f"`env -u CLAUDE_CONFIG_DIR {command}`" in said
+
+    with monkeypatch.context() as unset:
+        unset.delenv("CLAUDE_CONFIG_DIR")
+        switcher.switch_to("1", force=True)
+    assert pin.run(switcher, None, clear=True) == 0
+    assert read(path)["oauthAccount"] == who("1")
+
+
 @pytest.mark.parametrize("package", [False, True])
 @pytest.mark.parametrize("answer, named", [
     # The slot's stored config, which holds more than the answer does.
@@ -943,6 +965,47 @@ def test_a_first_pin_that_cannot_tell_the_login_is_refused_until_a_new_sign_in(
     assert ran == [1]
 
 
+@pytest.mark.parametrize("elsewhere", [False, True])
+def test_the_forced_switch_ends_a_refusal_the_packages_memo_holds_up(
+        switcher, temp_home, monkeypatch, capsys, elsewhere):
+    """A clear on another host left the memo here, so signing in again is
+    still read as the recorded slot's."""
+    pinned = record(switcher).read_text()
+    record(switcher).write_text("{}")
+    switcher._write_json(
+        switcher._get_claude_config_path(), {"oauthAccount": who("2")})
+    memo = switcher.backup_dir / "pin-proxy" / "pin-identity.json"
+    memo.parent.mkdir()
+    memo.write_text(json.dumps(who("2")))
+    sign_in(switcher, "new", **COPIED)
+    live, slot1 = switcher._read_credentials(), stored(switcher, "1")
+    stand_in(
+        monkeypatch, command_args=pin_args, command=pins(switcher, pinned),
+        remembered_pin_identity=lambda _certdir: (
+            read(memo) if memo.exists() else None))
+    if elsewhere:
+        monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(temp_home / "profile"))
+
+    assert pin_command("2") == 1
+    said = capsys.readouterr()
+    way_out = "cswap switch <num> --force"
+    if elsewhere:
+        way_out = f"env -u CLAUDE_CONFIG_DIR {way_out}"
+    for named in ("cannot tell", "default profile", "`/login`", way_out):
+        assert named in said.out + said.err
+    assert ("env -u" in said.out + said.err) is elsewhere
+
+    with monkeypatch.context() as unset:
+        unset.delenv("CLAUDE_CONFIG_DIR", raising=False)
+        switcher.switch_to("2", force=True)
+        assert stored(switcher, "1") == slot1
+        assert live in [
+            switcher._store._read_unclaimed_credential(entry)[0]
+            for entry in switcher.list_unclaimed_credentials()]
+    assert pin_command("2") == 0
+    assert read(switcher.sequence_file)["activeAccountNumber"] == 2
+
+
 def test_a_stamp_does_not_name_a_slot_the_ids_rule_out(
         switcher, monkeypatch, capsys):
     copied_ids_under_slot_1(switcher, listed=True, recorded=2)
@@ -1512,14 +1575,16 @@ def test_ensure_is_silent_whatever_fails(switcher, monkeypatch, capsys, fault):
     assert capsys.readouterr() == ("", "")
 
 
-@pytest.mark.parametrize("answer", [None, {"A": "b"}])
+@pytest.mark.parametrize("answer", [None, "as given", {"A": "b"}])
 def test_a_launch_the_package_did_not_route_undoes_a_dead_wiring(switcher, port, monkeypatch, answer):
     path = switcher._get_claude_config_path()
     wire(switcher, path, port())
-    stand_in(monkeypatch, launch_env=lambda _s, env: answer)
+    stand_in(monkeypatch, launch_env=lambda _s, env: (
+        env if answer == "as given" else answer))
     with patch("os.execvpe", side_effect=SystemExit(0)), pytest.raises(SystemExit):
-        SessionManager(switcher)._exec("claude", [], {})
-    assert ("CSWAP_PIN_PORT" in read(path)["env"]) is (answer is not None)
+        SessionManager(switcher)._exec("claude", [], {"PATH": "/bin"})
+    routed = answer == {"A": "b"}
+    assert ("CSWAP_PIN_PORT" in read(path)["env"]) is routed
 
 
 @pytest.mark.parametrize("org", ["org-2", "org-other"])

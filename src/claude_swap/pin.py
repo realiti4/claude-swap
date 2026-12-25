@@ -45,6 +45,9 @@ _WIRE_MARK = "_cswapPinWiredKeys"
 # The roster's list of [accountUuid, organizationUuid], one per account pinned.
 _EVER_PINNED = "everPinned"
 
+# Before a command printed for the default profile, from a terminal on another.
+_OUTSIDE_PROFILE = "env -u CLAUDE_CONFIG_DIR "
+
 
 def _raw_pin_record(switcher) -> tuple[str, str] | None:
     """The record, cleared on this host or not, the local overlay applied."""
@@ -574,10 +577,11 @@ def clear_pin(
             way_out = (f"{condition}run `env -u CLAUDE_SECURESTORAGE_CONFIG_DIR "
                        "cswap pin --clear`")
         else:
+            outside = "" if get_global_config_path() in files else _OUTSIDE_PROFILE
             way_out = (
-                "Start Claude Code once (it renews the login) or run "
-                "`cswap switch <num> --force` (it replaces the login with that "
-                "account's stored one), then `cswap pin --clear` again")
+                f"Start Claude Code once (`{outside}claude` renews the login) or "
+                f"run `{outside}cswap switch <num> --force` (it replaces the login "
+                "with that account's stored one), then `cswap pin --clear` again")
         return False, (
             f"Kept the cloud pin record: cswap cannot tell which account is "
             f"signed in for {' and '.join(map(str, files))}. {way_out}")
@@ -663,8 +667,12 @@ def _slot_in_use(switcher, sessions) -> tuple[str | None, str | None]:
         # another host's, or the ids copied under a pin. Neither is preferred.
         if fits is not True and (
                 switcher._login_ids_without_pin_stamp(login) is None):
-            return None, ("cswap cannot tell which account is signed in. Sign "
-                          "in again in Claude Code (`/login`)")
+            outside = _OUTSIDE_PROFILE if preset else ""
+            return None, (
+                "cswap cannot tell which account the default profile is signed "
+                f"in to. Sign in there again (`{outside}claude`, then `/login`) "
+                f"or run `{outside}cswap switch <num> --force`, which replaces "
+                "that login with the account's stored one")
         if fits is False:
             slot = None
     if slot is None:
