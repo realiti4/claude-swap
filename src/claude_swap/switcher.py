@@ -279,7 +279,12 @@ SENTINEL_NOTES = {
     USAGE_FOREIGN_CREDENTIAL: "live credential belongs to another account — a switch repairs it",
     USAGE_API_KEY: "API key (no quota)",
     USAGE_KEYCHAIN_UNAVAILABLE: "keychain unavailable — locked or in use; try again",
-    USAGE_RELOGIN_REQUIRED: "re-login needed — refresh token dead; run: cswap login",
+    # One sentinel, both PERMANENT_AUTH_ERRORS: `no_refresh_token` sends nothing
+    # and rotates nothing, so the note can promise neither. A static dict cannot
+    # route on the fingerprint the way `UsageStore.record` routes its log.
+    # Ends in `cswap login`: `sentinel_note` appends the slot number, and
+    # `login` signs the slot in without switching to it first.
+    USAGE_RELOGIN_REQUIRED: "re-login may be needed: a stored credential's refresh failed; if it persists, run: cswap login",
 }
 
 

@@ -298,7 +298,7 @@ def test_format_account_label_quarantined_row_already_says_it():
         2, "loc@papaya.asia", menubar.SENTINEL_NOTES[USAGE_RELOGIN_REQUIRED],
         now=now, login_expires_at=now - 60, quarantined=True,
     )
-    assert label == "2  loc@papaya.asia  re-login needed"
+    assert label == "2  loc@papaya.asia  re-login may be needed"
 
 
 def test_format_account_label_usage_unavailable_still_carries_the_note():
@@ -871,7 +871,7 @@ def test_menu_note_keeps_the_state_and_drops_the_remedy():
 
     note = menubar.SENTINEL_NOTES[USAGE_RELOGIN_REQUIRED]
     assert "cswap login" in note, "premise: the note carries a remedy"
-    assert menubar.menu_note(note) == "re-login needed"
+    assert menubar.menu_note(note) == "re-login may be needed"
 
 
 def test_the_relogin_tooltip_names_the_account_to_sign_in_again():
@@ -882,7 +882,7 @@ def test_the_relogin_tooltip_names_the_account_to_sign_in_again():
         UsageEntry(sentinel=USAGE_RELOGIN_REQUIRED), 4
     )
     assert note.endswith("run: cswap login 4")
-    assert menubar.menu_note(note) == "re-login needed"
+    assert menubar.menu_note(note) == "re-login may be needed"
 
 
 def test_the_login_command_runs_cswap_login_and_only_that(tmp_path):
@@ -926,7 +926,7 @@ def test_account_row_shows_the_sentinel_state_not_the_remedy():
     label = menubar.format_account_label(
         2, "b@x.com", menubar.SENTINEL_NOTES[USAGE_RELOGIN_REQUIRED]
     )
-    assert label.endswith("re-login needed")
+    assert label.endswith("re-login may be needed")
     assert "cswap login" not in label
 
 

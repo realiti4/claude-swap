@@ -320,14 +320,14 @@ def health_label(
 def menu_note(note: str, limit: int = MENU_NOTE_LIMIT) -> str:
     """The state half of a sentinel note, sized for a menu row.
 
-    ``SENTINEL_NOTES`` carry a remedy after an em dash ("re-login needed —
-    refresh token dead; run: cswap login"), which
+    ``SENTINEL_NOTES`` carry a remedy after a dash or a colon, which
     ``cswap list`` has the width for. A menu is as wide as its widest row, so
     one expired account otherwise doubles the menu and pushes every other
     row's numbers to the far edge. The row keeps the state; the full note
     travels as the row's tooltip (see ``rebuild_menu``).
     """
     state = note.split(" — ", 1)[0].strip()
+    state = state.split(": ", 1)[0]
     if len(state) > limit:
         state = state[: limit - 1].rstrip() + "…"
     return state
