@@ -1090,9 +1090,10 @@ class UsageStore:
 
         ``struck_ok`` names slots the dead-token gate does not hold back: the
         caller has found a login for them other than the struck generation
-        and will save it before it fetches. Every other gate still applies,
-        so the attempt is paced like any fetch, and the strike itself is left
-        for the outcome to clear.
+        and will save it before it fetches. A no-plan row's day-long plan does
+        not hold such a slot either (the new login may carry a plan). Every
+        other gate still applies, so backoff paces the attempts, and the strike
+        itself is left for the outcome to clear.
         """
         nums = list(nums)
         if not nums:
@@ -1434,6 +1435,8 @@ def _row_eligible(
     fetched_at = _num_or_none(row.get("fetchedAt"))
     stale = fetched_at is None or (now - fetched_at) > SERVE_TTL_S
     next_poll_at = _num_or_none(row.get("nextPollAt"))
+    if struck_ok and row.get("lastError") == NO_PLAN_ERROR:
+        next_poll_at = None  # a new login may carry a plan: the old one is void
     poll_due = next_poll_at is not None and now >= next_poll_at
     if (
         row.get("lastError") == NO_PLAN_ERROR

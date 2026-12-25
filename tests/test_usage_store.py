@@ -15,6 +15,7 @@ from claude_swap.poll_policy import (
 )
 from claude_swap.switcher import ClaudeAccountSwitcher
 from claude_swap.usage_store import (
+    AUTH_DEAD_STRIKES,
     BACKOFF_BASE_S,
     BACKOFF_CAP_S,
     CLAIM_TTL_S,
@@ -2091,6 +2092,19 @@ class TestNoPlanSlot:
         store.clear_dead_token(["1"], IDENT)
         assert store.entries(IDENT)["1"].next_poll_at is None
         assert set(store.reserve(["1"], IDENT, respect_plans=True)) == {"1"}
+
+    def test_a_replacement_login_is_tried_before_the_day_is_out(self, store, clock):
+        store.record({"1": FetchRecord(error=NO_PLAN_ERROR)}, IDENT)
+        for _ in range(AUTH_DEAD_STRIKES):
+            store.record({"1": FetchRecord(error="invalid_grant")}, IDENT)
+        clock.advance(BACKOFF_CAP_S + 1)
+        for mode in (
+            {"respect_plans": True},
+            {"respect_plans": False, "repair_overslept": True},
+        ):
+            assert store.reserve(["1"], IDENT, **mode) == {}
+            assert set(store.reserve(["1"], IDENT, struck_ok={"1"}, **mode)) == {"1"}
+            clock.advance(CLAIM_TTL_S + 1)
 
     def test_a_replan_never_pulls_a_no_plan_row_earlier(self, store, clock):
         # A slot that once read fine and then lapsed to no plan carries a
