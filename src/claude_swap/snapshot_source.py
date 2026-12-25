@@ -96,6 +96,8 @@ class SnapshotSource:
         if acc.usage.sentinel is not None:
             return acc
 
+        # A changed fingerprint means the login was replaced, so the label
+        # drops though no new fetch has landed (e.g. a 429 backoff).
         if (
             prev.usage.sentinel == USAGE_TOKEN_EXPIRED
             and fetched == prev_fetched

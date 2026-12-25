@@ -263,13 +263,8 @@ class AccountSnapshot:
     login_expires_at: float | None = None
     # Fingerprint (oauth.access_token_fingerprint) of the access token in the
     # credential this snapshot read: the live login for the active slot, the
-    # stored copy (maybe from the display read cache) for an idle one. While
-    # the usage reading's fetch time is unchanged, e.g. in a 429 backoff, a
-    # "token expired" sentinel is carried forward only if this is unchanged;
-    # a different one means that login has been replaced, so the label drops.
-    # An idle slot with a live `cswap run` session is judged by the session's
-    # own token, which this does not follow: its label stays until the next
-    # successful fetch.
+    # stored copy for an idle one, also while the usage fetch goes by the own
+    # token of a live `cswap run` session.
     access_token_fp: str | None = None
 
     @property
