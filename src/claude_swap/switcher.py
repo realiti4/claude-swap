@@ -2834,6 +2834,16 @@ class ClaudeAccountSwitcher:
         """Public wrapper: PIDs of live ``cswap run`` sessions for a slot."""
         return self._live_session_pids(account_num, email)
 
+    def session_profile_unreadable(self, account_num: str, email: str) -> bool:
+        """Whether a switch to this slot would be refused because its session
+        profile's Keychain item cannot be read."""
+        org_uuid = self.account_identity(account_num)["organizationUuid"]
+        try:
+            self._read_slot_profile(account_num, email, org_uuid)
+        except CredentialReadError:
+            return True
+        return False
+
     def persist_backup_credentials(
         self, account_num: str, email: str, credentials: str
     ) -> None:

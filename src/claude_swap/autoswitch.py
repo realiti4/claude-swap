@@ -89,10 +89,10 @@ _logger = logging.getLogger("claude-swap")
 # invalid_client stay until somebody unsets an env var or fixes a client
 # registration, and stash-unreadable until they unlock a keychain, fix a mode,
 # or purge the row; consume-busy is gone by the next pass. profile-unreadable
-# can be a single Keychain timeout, so it ranks just above consume-busy.
-# stash-unreadable is per-SLOT rather than global, which costs nothing here:
-# this message is only ever emitted when NO candidate freshened, so naming the
-# real cause of the only slot that had one beats "(network?)".
+# can clear by itself, so it ranks just above consume-busy. stash-unreadable
+# and profile-unreadable are per-SLOT rather than global, which costs nothing
+# here: this message is only ever emitted when NO candidate freshened, so
+# naming the real cause of a slot that had one beats "(network?)".
 _SYSTEMIC_MESSAGES = {
     "store-unmirrored": "CLAUDE_SECURESTORAGE_CONFIG_DIR is set — unset it or "
                         "run cswap from a normal shell",
@@ -887,13 +887,19 @@ class AutoSwitchEngine:
         Returns ``"ok"``, ``"invalid_grant"`` (dead lineage — quarantine),
         ``"identity-conflict"`` (alive but authenticates as a different
         account — quarantine, do not activate), ``"transient"`` (network
-        trouble — try again next tick), ``"skip-live-session"`` or
+        trouble — try again next tick), ``"skip-live-session"``,
         ``"skip-live-login"`` (the live login already holds this slot's
-        grant). Only ever touches the slot's *backup* store; the active
-        credential belongs to Claude Code.
+        grant) or ``"profile-unreadable"`` (the slot's session profile cannot
+        be read, so the switch would be refused). Only ever touches the slot's
+        *backup* store; the active credential belongs to Claude Code.
         """
+
+        def ok_unless_the_switch_refuses() -> str:
+            unreadable = self.switcher.session_profile_unreadable(number, email)
+            return "profile-unreadable" if unreadable else "ok"
+
         if self.switcher.account_kind_for(number) == "api_key":
-            return "ok"  # API keys don't expire/refresh
+            return ok_unless_the_switch_refuses()  # API keys don't expire/refresh
         if self.switcher.live_session_pids_for(number, email):
             # A live `cswap run` session owns this account's token in its own
             # profile. Auto-activating it as the default login too would put
@@ -915,7 +921,7 @@ class AutoSwitchEngine:
             and now_ms + FRESHEN_BUFFER_MS >= expires_at
         )
         if not near_expiry:
-            return "ok"
+            return ok_unless_the_switch_refuses()
         # The consume gate serializes every backup-rt POST (the recovery
         # branch in `_fetch_active_usage` is a second call site, under the
         # same per-slot consume lock):

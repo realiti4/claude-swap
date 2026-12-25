@@ -12,7 +12,8 @@ from unittest.mock import patch
 
 import pytest
 
-from claude_swap import oauth, poll_policy
+from claude_swap import macos_keychain, oauth, poll_policy
+from claude_swap import session as session_mod
 from claude_swap.autoswitch import (
     IDLE_HOLD_MAX_S,
     NO_RESET_FALLBACK_S,
@@ -7803,6 +7804,68 @@ class TestFreshenRoutesThroughGate:
 
         errors = [e for e in h.events if getattr(e, "message", None)]
         assert "Keychain item" in errors[-1].message
+
+    @staticmethod
+    def _lock_the_profile_of(h, monkeypatch, num: str, email: str) -> None:
+        """Give the slot a session profile whose Keychain item is locked."""
+        monkeypatch.setattr(
+            Platform, "detect", classmethod(lambda cls: Platform.MACOS)
+        )
+        monkeypatch.setattr(session_mod, "_STRICT_KEYCHAIN_RETRY_DELAY", 0)
+        session_dir = session_mod.session_dir_for(
+            h.switcher.backup_dir, num, email
+        )
+        session_dir.mkdir(parents=True)
+        item = session_mod.keychain_service_name(session_dir)
+        read = macos_keychain.get_password
+
+        def get_password(service: str, account: str) -> str | None:
+            if service == item:
+                raise macos_keychain.KeychainError("keychain is locked")
+            return read(service, account)
+
+        monkeypatch.setattr(macos_keychain, "get_password", get_password)
+
+    @pytest.mark.parametrize("kind", ["oauth", "api_key"])
+    def test_an_unreadable_profile_passes_to_the_next_candidate(
+        self, harness, monkeypatch, kind
+    ):
+        """An API-key slot keeps a profile when an import replaced its login."""
+        usage = {"1": _usage(100), "2": _usage(10), "3": _usage(50)}
+        if kind == "api_key":
+            data = harness.switcher._get_sequence_data()
+            for num in ("2", "3"):
+                data["accounts"][num]["kind"] = kind
+                usage[num] = "api key"
+            harness.switcher._write_json(harness.switcher.sequence_file, data)
+            harness.settings = replace(
+                harness.settings, include_api_key_accounts=True
+            )
+            harness.engine = harness._make_engine()
+        self._lock_the_profile_of(harness, monkeypatch, "2", "b@example.com")
+
+        outcome = harness.tick_with_usage(usage)
+
+        assert outcome == TickOutcome.SWITCHED, harness.events
+        assert harness.active_number() == 3
+
+    def test_an_unreadable_profile_with_no_other_candidate_is_reported(
+        self, temp_home, monkeypatch
+    ):
+        h = EngineHarness(temp_home)
+        h.seed(1, "a@example.com")
+        h.seed(2, "b@example.com")
+        h.make_live("a@example.com", 1)
+        self._lock_the_profile_of(h, monkeypatch, "2", "b@example.com")
+
+        outcome = h.tick_with_usage({"1": _usage(100), "2": _usage(10)})
+
+        assert outcome == TickOutcome.ERROR
+        assert h.active_number() == 1
+        errors = [e for e in h.events if isinstance(e, ErrorEvent)]
+        assert errors[-1].message.startswith(
+            "could not freshen: a session profile's Keychain item"
+        ), errors[-1].message
 
     def test_a_real_transient_still_reads_transient(self, temp_home):
         from claude_swap import oauth as oauth_mod
