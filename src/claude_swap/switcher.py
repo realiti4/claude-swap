@@ -3397,17 +3397,17 @@ class ClaudeAccountSwitcher:
         re-POSTs a generation this pass already consumed.
 
         The two costs differ by an order of magnitude. Losing a retire leaves
-        one stale row: a pass drops it when its login file is gone, else
-        `cswap unclaimed --purge`. Losing the adoption discards a live
-        credential already written to the store. So: log and continue.
+        one stale row: a later pass drops it, or `cswap unclaimed --purge` does
+        if it stays listed. Losing the adoption discards a live credential
+        already written to the store. So: log and continue.
         """
         try:
             self._store._remove_unclaimed_credential(entry_id)
         except Exception:
             self._logger.warning(
                 "Could not retire account %s's stash entry %s; the row stays. "
-                "A pass drops it when its login file is gone, else "
-                "`cswap unclaimed --purge`.",
+                "If a later pass does not drop it, `cswap unclaimed --purge` "
+                "does.",
                 account_num, entry_id, exc_info=True,
             )
 

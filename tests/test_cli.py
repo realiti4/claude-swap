@@ -2100,12 +2100,15 @@ class TestUnclaimedCommand:
 
     def test_purge_deletes_nothing_while_the_list_is_locked(self, temp_home):
         switcher, entry_id = self._stashed(temp_home)
+        manifest = switcher._store._stash_manifest_path()
+        entry = switcher._store._stash_entry_path(entry_id)
+        before = manifest.read_bytes(), entry.read_bytes()
         with patch("claude_swap.locking.FileLock.acquire", return_value=False), \
              patch("os.geteuid", return_value=1000, create=True), \
              pytest.raises(SystemExit) as exc:
             cli._unclaimed_command(["--purge", entry_id])
         assert exc.value.code == 1
-        assert switcher._store._stash_entry_path(entry_id).exists()
+        assert (manifest.read_bytes(), entry.read_bytes()) == before
 
     def test_dispatched_from_main(self, temp_home):
         with patch("claude_swap.cli._unclaimed_command") as fn, \

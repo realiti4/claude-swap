@@ -15721,10 +15721,10 @@ class TestGateUltraReviewFixes:
         """The retire is housekeeping; the adoption is the credential.
 
         ``_adopt_stashed_successor`` writes the backup and only THEN retires
-        the stash row. The row's bytes are already unlinked at that point, so
-        a raise out of the retire escapes a slot that has ALREADY been
-        advanced: the caller is told the adoption failed while the store says
-        it succeeded, and re-POSTs a generation this pass just consumed.
+        the stash row, so a raise out of the retire escapes a slot that has
+        ALREADY been advanced: the caller is told the adoption failed while
+        the store says it succeeded, and re-POSTs a generation this pass just
+        consumed.
 
         Any ``OSError`` from the manifest's ``atomic_write_json`` triggers it
         (full disk, read-only mount) — no lock contention required.
@@ -15832,7 +15832,7 @@ class TestGateUltraReviewFixes:
     ):
         """A row whose bytes are gone can never be adopted by anyone.
 
-        This is the state a failed retire leaves behind:
+        This is the state a failed rewrite leaves behind:
         ``_remove_unclaimed_credential`` unlinks the bytes BEFORE rewriting
         the manifest, so an ``OSError`` from that rewrite orphans a row whose
         credential no longer exists. The adoption also moved the slot off the
