@@ -449,7 +449,8 @@ class TestSnapshotSource:
 
     def _stamped(self, tmp_path):
         """A source over a macOS-shaped scratch HOME: a login keychain file, the
-        plaintext credentials file, the backup root, and a clock the test moves."""
+        plaintext credentials file, the backup root with its state directories,
+        and a clock the test moves."""
         home = Path.home()
         files = [
             home / "Library" / "Keychains" / "login.keychain-db",
@@ -458,11 +459,15 @@ class TestSnapshotSource:
         for path in files:
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(b"x")
+        dirs = [tmp_path / "cache", tmp_path / "credentials"]
+        for path in dirs:
+            path.mkdir()
         clock = [1000.0]
         fake = FakeSwitcher([make_account(1, active=True)], tmp_path)
         source = tui_data.SnapshotSource(fake, clock=lambda: clock[0])
         return fake, source, clock, {"keychain": files[0], "plaintext": files[1],
-                                     "state": tmp_path}
+                                     "state": tmp_path, "cache": dirs[0],
+                                     "credentials": dirs[1]}
 
     def test_store_only_polls_inside_the_floor_read_the_store_once(self, tmp_path):
         fake, source, clock, _ = self._stamped(tmp_path)
@@ -510,6 +515,9 @@ class TestSnapshotSource:
         (lambda h, c, s: _bump(h["keychain"]), {"store_only": True}),
         (lambda h, c, s: _bump(h["plaintext"]), {"store_only": True}),
         (lambda h, c, s: _bump(h["state"]), {"store_only": True}),
+        # a file replaced inside one of these does not move the root
+        (lambda h, c, s: _bump(h["cache"]), {"store_only": True}),
+        (lambda h, c, s: _bump(h["credentials"]), {"store_only": True}),
         (lambda h, c, s: c.__setitem__(0, c[0] + 30.0), {"store_only": True}),
         (lambda h, c, s: c.__setitem__(0, c[0] - 1.0), {"store_only": True}),  # went back
         (lambda h, c, s: s.invalidate(), {"store_only": True}),  # the TUI forces one
