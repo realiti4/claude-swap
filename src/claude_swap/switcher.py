@@ -7089,9 +7089,11 @@ class ClaudeAccountSwitcher:
                 continue
             entry = entries[num]
             _i = info_by_num[num]
-            # A replaced generation heals a strike whether or not it is doubted.
+            # Asked without the reading, as a replaced generation heals a
+            # strike doubted or not. Asked once: a heal costs a backup read.
             unread = dataclasses.replace(entry, fetched_at=None)
-            if self._entry_token_dead(entry, num, _i[1], _i[5], _i[4]):
+            held = self._entry_token_dead(unread, num, _i[1], _i[5], _i[4])
+            if held and entry.token_dead():
                 if self._active_login_replaced(entry, _i):
                     relogged.add(num)
                 elif (
@@ -7101,9 +7103,7 @@ class ClaudeAccountSwitcher:
                     session_relogged.add(num)
                 else:
                     sentinels[num] = USAGE_RELOGIN_REQUIRED
-            elif unread.token_dead() and not self._entry_token_dead(
-                unread, num, _i[1], _i[5], _i[4]
-            ):
+            elif unread.token_dead() and not held:
                 # Struck, but no stored source still matches the condemned
                 # generation — the fingerprint healed the verdict.
                 # Clear the stale strike ROW too: fetch eligibility
