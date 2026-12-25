@@ -1106,7 +1106,7 @@ class AutoSwitchEngine:
                 return
         self._emit(
             ConfigWarningEvent(
-                message="the LIVE holder released the lock: this engine is "
+                message="the LIVE auto-switch lock is free: this engine is "
                         "now LIVE"
             )
         )
@@ -3316,15 +3316,19 @@ class AutoSwitchEngine:
                     )
                 self._wake.wait(delay)
         except BaseException as exc:
-            if not self._stop.is_set():  # `stop()` has done both itself
-                # Flipped first: the TUI redraws its badge on this very event.
-                self.dry_run = True
-                self._release_live()
-                if isinstance(exc, Exception):  # not the user's Ctrl-C
-                    self._emit(
-                        ErrorEvent(
-                            message="engine stopped: unhandled error",
-                            transient=False,
-                        )
+            # Under `stop()`'s lock, so both cannot detach the LIVE lock at once.
+            with self._stop_lock:
+                stopped = self._stop.is_set()  # `stop()` does both itself
+                if not stopped:
+                    # Flipped first: the TUI redraws its badge on the event below.
+                    self.dry_run = True
+                    self._release_live()
+            # Not for the user's Ctrl-C.
+            if not stopped and isinstance(exc, Exception):
+                self._emit(
+                    ErrorEvent(
+                        message="engine stopped: unhandled error",
+                        transient=False,
                     )
+                )
             raise

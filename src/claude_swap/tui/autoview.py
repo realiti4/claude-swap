@@ -266,7 +266,8 @@ class AutoScreen(Screen):
     def action_toggle_live(self) -> None:
         if self._engine is None:
             return
-        if self._engine.dry_run:
+        # A demoted engine has asked for LIVE already: the key withdraws that.
+        if self._engine.dry_run and not self._engine.demoted_from_live:
             self.app.push_screen(
                 ConfirmModal(
                     "Go live? claude-swap will switch your active account "

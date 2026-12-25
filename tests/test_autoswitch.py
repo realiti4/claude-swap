@@ -8388,6 +8388,22 @@ class TestLiveLock:
         said = [e.message for e in harness.events if isinstance(e, ConfigWarningEvent)]
         assert len(said) == 1 and "now LIVE" in said[0], said
 
+    def test_a_promotion_after_a_lock_error_names_no_holder(self, harness):
+        harness.engine.stop()
+        with patch.object(
+            harness.switcher, "usage_entries_by_account", return_value={}
+        ):
+            with patch(
+                "claude_swap.locking.FileLock.acquire",
+                side_effect=OSError(13, "Permission denied"),
+            ):
+                engine = harness._make_engine()
+                engine.tick()
+            engine.tick()  # the lock file can be written again
+        assert not engine.dry_run
+        said = [e.message for e in harness.events if isinstance(e, ConfigWarningEvent)]
+        assert "now LIVE" in said[-1] and "holder" not in said[-1], said
+
     def test_a_stopped_demoted_engine_makes_no_lock_attempt(self, harness):
         # An attempt could win, and a successor's would then lose to it.
         second = harness._make_engine()

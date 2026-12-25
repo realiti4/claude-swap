@@ -1543,6 +1543,7 @@ class _FakeEngine:
         self.settings = settings
         self.on_event = on_event
         self.dry_run = dry_run
+        self.demoted_from_live = False
         self.stopped = False
         self.applied_thresholds: list[float] = []
         self.wakes = 0
@@ -1949,6 +1950,46 @@ class TestAutoScreen:
             assert engine.dry_run is True
             assert badge.has_class("dry")
 
+    async def test_the_key_withdraws_a_waiting_live_request(
+        self, tmp_path, monkeypatch
+    ):
+        """The real engine, demoted by a held lock: the key returns it to a
+        plain dry run, which does not take over when the lock comes free."""
+        from textual.widgets import Static
+
+        from claude_swap.autoswitch import (
+            LIVE_LOCK_FILENAME,
+            AutoSwitchEngine,
+            TickOutcome,
+        )
+        from claude_swap.locking import FileLock
+        from claude_swap.tui.modals import ConfirmModal
+
+        monkeypatch.setattr(
+            AutoSwitchEngine, "tick", lambda engine: TickOutcome.NO_ACTION
+        )
+        fake = FakeSwitcher([make_account(1, active=True)], tmp_path)
+        holder = FileLock(fake.backup_dir / LIVE_LOCK_FILENAME, timeout=0)
+        assert holder.acquire()
+        app = make_app(fake)
+        async with app.run_test(size=(100, 40)) as pilot:
+            await self._open(pilot)
+            await pilot.press("l")
+            await pilot.pause()
+            await pilot.press("y")
+            await settle(pilot)
+            assert app.screen._engine.demoted_from_live
+
+            await pilot.press("l")
+            await pilot.pause()
+
+            assert not isinstance(app.screen, ConfirmModal)
+            engine = app.screen._engine
+            holder.release()
+            engine._retry_live_promotion()
+            assert engine.dry_run and not engine.demoted_from_live
+            assert app.screen.query_one("#mode-badge", Static).has_class("dry")
+
 
 class _ContendedFakeEngine:
     """An engine that always starts demoted, as one does while another holds
@@ -1960,6 +2001,7 @@ class _ContendedFakeEngine:
         self.settings = settings
         self.on_event = on_event
         self.dry_run = True
+        self.demoted_from_live = not dry_run
         self.promote = threading.Event()
         # set once the UI has handled the promotion's event
         self.promoted = threading.Event()
@@ -1970,7 +2012,7 @@ class _ContendedFakeEngine:
         while not self._stop.is_set():
             if self.promote.wait(0.05):
                 self.promote.clear()
-                self.dry_run = False
+                self.dry_run = self.demoted_from_live = False
                 self.on_event(ConfigWarningEvent(message="now LIVE"))
                 self.promoted.set()
         return 0
