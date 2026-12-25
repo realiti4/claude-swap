@@ -1482,7 +1482,7 @@ class SessionManager:
             while kept.exists():
                 n += 1
                 kept = config_path.with_name(f".claude.json.unreadable.{n}")
-            keeping = f"{config_path} could not be read and is kept as {kept}"
+            keeping = f"{config_path} could not be used and is kept as {kept}"
             try:
                 raw = config_path.read_bytes()
             except OSError:

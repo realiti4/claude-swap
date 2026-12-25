@@ -911,7 +911,8 @@ class TestBootstrap:
         assert merged["oauthAccount"]["emailAddress"] == ACCOUNT_EMAIL
 
     @pytest.mark.skipif(
-        sys.platform == "win32", reason="a mode cannot deny a read on Windows"
+        sys.platform == "win32" or os.geteuid() == 0,
+        reason="needs POSIX permission semantics (non-root)",
     )
     @pytest.mark.parametrize("rename", ["works", "fails"])
     def test_a_config_that_cannot_be_read_is_kept_before_it_is_replaced(
@@ -948,10 +949,9 @@ class TestBootstrap:
         untouched.chmod(0o600)
         assert untouched.read_text() == '{"projects": {"/work": {}}}'
 
-    @pytest.mark.skipif(
-        sys.platform == "win32", reason="a mode cannot deny a read on Windows"
+    @pytest.mark.parametrize(
+        "fault", ["not-json", "unreadable", "undecodable", "list"]
     )
-    @pytest.mark.parametrize("fault", ["not-json", "unreadable"])
     def test_a_config_kept_earlier_is_not_replaced(
         self, manager, seeded_switcher, auth_status_tracks_seed, caplog, fault,
     ):
@@ -962,9 +962,12 @@ class TestBootstrap:
         earlier = [".claude.json.unreadable", ".claude.json.unreadable.1"]
         for name in earlier:
             (session_dir / name).write_text(name)
+        broken = {"undecodable": b"\xff\xfe{}", "list": b"[1]"}.get(fault, b"{broken")
         config = session_dir / ".claude.json"
-        config.write_text("{broken")
+        config.write_bytes(broken)
         if fault == "unreadable":
+            if sys.platform == "win32" or os.geteuid() == 0:
+                pytest.skip("needs POSIX permission semantics (non-root)")
             config.chmod(0)
 
         with caplog.at_level(logging.WARNING, logger="claude-swap"):
@@ -974,7 +977,7 @@ class TestBootstrap:
             assert (session_dir / name).read_text() == name
         kept = session_dir / ".claude.json.unreadable.2"
         kept.chmod(0o600)
-        assert kept.read_text() == "{broken"
+        assert kept.read_bytes() == broken
         assert str(kept) in caplog.text
 
     def test_a_broken_config_that_cannot_be_copied_is_not_replaced(
@@ -994,7 +997,9 @@ class TestBootstrap:
         def refuse(path, data):
             raise OSError(28, "No space left on device")
 
-        monkeypatch.setattr(session_mod, "atomic_write_bytes", refuse)
+        monkeypatch.setattr(
+            session_mod, "atomic_write_bytes", refuse, raising=False
+        )
         with pytest.raises(SessionError, match="move it away, then retry"):
             manager.setup_session("2", share=False)
 
