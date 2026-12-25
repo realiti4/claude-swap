@@ -8098,6 +8098,37 @@ class TestUsageAwareSwitch:
 
         assert s._get_sequence_data()["activeAccountNumber"] == 2
 
+    def test_next_available_skips_a_spent_account_whose_checks_keep_failing(
+        self, temp_home: Path
+    ):
+        s = self._setup(temp_home)
+        emails = {"1": "a@example.com", "2": "b@example.com", "3": "c@example.com"}
+        for num, email in emails.items():
+            self._seed(s, int(num), email)
+        self._make_live(temp_home, "a@example.com", 1)
+        identities = {num: (email, "") for num, email in emails.items()}
+        spent = self._usage(100)
+        spent["five_hour"]["resets_at"] = (
+            datetime.now(timezone.utc) + timedelta(hours=1)
+        ).isoformat()
+        store = s._usage_store
+        then = time.time() - 600
+        store.clock = lambda: then
+        store.record({"2": FetchRecord(usage=spent)}, identities)
+        store.record(
+            {"2": FetchRecord(error="http-429", retry_after_s=3600.0)}, identities
+        )
+        store.clock = time.time
+        store.record(
+            {n: FetchRecord(usage=self._usage(20)) for n in ("1", "3")}, identities
+        )
+
+        with patch.object(s, "_run_usage_fetches", return_value={}), \
+             patch.object(s, "list_accounts"):
+            s.switch(strategy="next-available")
+
+        assert s._get_sequence_data()["activeAccountNumber"] == 3
+
     def test_next_available_anchors_on_live_account_under_drift(
         self, temp_home: Path
     ):

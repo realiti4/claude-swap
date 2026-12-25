@@ -139,7 +139,7 @@ class TestExtendedTrust:
         ("http-429", {"retry_after_s": 480.0}),
         ("timeout", {}),
     ])
-    def test_a_failed_reading_is_trusted_only_up_to_the_poll_period(
+    def test_a_failed_reading_with_room_is_trusted_only_up_to_the_poll_period(
         self, store, clock, error, kwargs
     ):
         # A window reset far in the future does not extend it.
@@ -162,17 +162,35 @@ class TestExtendedTrust:
         clock.advance(250)
         assert store.entries(IDENT)["1"].decision_value() is None
 
-    def test_trust_ceiling_wins_over_non_429_failure_state(self, store, clock):
-        # A non-429 failure (timeout/network) past the general ceiling reads as
-        # unknown: such an error is no evidence the last_good still holds, so
-        # the unknown-path machinery must take back over.
+    def test_a_poll_plan_does_not_extend_trust_past_the_ceiling(self, store, clock):
         store.record({"1": FetchRecord(usage=USAGE)}, IDENT)
-        store.record({"1": FetchRecord(error="timeout")}, IDENT)
-        clock.advance(TRUST_MAX_AGE_S + 1)
-        store.record({"1": FetchRecord(error="timeout")}, IDENT)
-        entry = store.entries(IDENT)["1"]
-        assert entry.consecutive_failures == 2
-        assert entry.decision_value() is None
+        store.set_poll_plan(
+            {"1": (clock.now + 2 * TRUST_MAX_AGE_S, TRUST_MAX_AGE_S)}, IDENT
+        )
+        clock.advance(TRUST_MAX_AGE_S)
+        assert store.entries(IDENT)["1"].decision_value() == USAGE
+        clock.advance(1)
+        assert store.entries(IDENT)["1"].decision_value() is None
+
+    @pytest.mark.parametrize("error", ["http-429", "timeout"])
+    @pytest.mark.parametrize("reset_ahead, trusted_for", [
+        (1800.0, 1799.0),
+        (100_000.0, TRUST_MAX_AGE_S),
+        (None, TRUST_MAX_AGE_S),
+    ])
+    def test_a_failed_reading_at_its_limit_is_trusted_until_reset_or_ceiling(
+        self, store, clock, error, reset_ahead, trusted_for
+    ):
+        usage = self._usage_resetting_at(clock, reset_ahead or 100_000.0)
+        usage["five_hour"]["pct"] = 100.0
+        if reset_ahead is None:
+            del usage["five_hour"]["resets_at"]
+        store.record({"1": FetchRecord(usage=usage)}, IDENT)
+        store.record({"1": FetchRecord(error=error)}, IDENT)
+        clock.advance(trusted_for)
+        assert store.entries(IDENT)["1"].decision_value() == usage
+        clock.advance(1)
+        assert store.entries(IDENT)["1"].decision_value() is None
 
     def _usage_resetting_at(self, clock, seconds_ahead):
         from datetime import datetime, timezone
@@ -186,6 +204,7 @@ class TestExtendedTrust:
             "five_hour": {"pct": 25.0, "resets_at": iso},
             "seven_day": {"pct": 10.0, "resets_at": iso},
         }
+
 
 class TestBackoff:
     def test_exponential_backoff(self, store, clock):
@@ -394,19 +413,17 @@ class TestBackoff:
                 f"ask {ask} -> wait {wait}, expected {expected}"
             )
 
-    def test_each_arm_is_bounded_by_the_ceiling_its_own_trust_uses(self):
-        """A non-429 park must never outlast TRUST_MAX_AGE_S, its own ceiling.
+    def test_a_non_429_park_is_bounded_at_trust_max_age(self):
+        """A non-429 park never outlasts TRUST_MAX_AGE_S.
 
-        Pins the park duration against the constants `_failure_backoff_s` is
-        built from, not against decision trust, which caps a failed row at
-        `poll_policy.POST_429_MIN_INTERVAL_S` on both arms.
+        Pins the park duration against the constant `_failure_backoff_s` is
+        built from, not against decision trust, which `entries()` decides.
         """
         for ask in (3601.0, 4500.0, 7200.0, 86_400.0, float("inf")):
             wait = usage_store._failure_backoff_s(1, ask, rate_limited=False)
             assert wait <= usage_store.TRUST_MAX_AGE_S, (
-                f"non-429 ask {ask} produced a {wait}s park, past its own "
-                f"trust ceiling {usage_store.TRUST_MAX_AGE_S}s — blind for "
-                f"{wait - usage_store.TRUST_MAX_AGE_S:.0f}s"
+                f"non-429 ask {ask} produced a {wait}s park, past "
+                f"TRUST_MAX_AGE_S ({usage_store.TRUST_MAX_AGE_S}s)"
             )
 
     def test_the_floor_cap_is_the_measured_block_plus_the_margin(self):
@@ -446,6 +463,7 @@ class TestBackoff:
         # the block is exactly that long — honored as the floor, with no margin
         # added: 300 is under BACKOFF_CAP_S, where our own curve governs.
         assert usage_store._failure_backoff_s(1, 300.0) == pytest.approx(300.0)
+
 
 class TestIdentityGuard:
     def test_slot_reuse_hides_old_usage(self, store):

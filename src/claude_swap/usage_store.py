@@ -87,7 +87,8 @@ def _live_claim(
 # `cswap import-usage` hold) extends decision trust past STALE_OK_S, but never
 # past this ceiling, so an account with nothing scheduled reads as unknown and
 # the unknown-path machinery takes over. A row whose last poll FAILED, and is
-# not held, stops at poll_policy.POST_429_MIN_INTERVAL_S.
+# not held, stops at poll_policy.POST_429_MIN_INTERVAL_S unless it reads at a
+# limit not yet reset.
 TRUST_MAX_AGE_S = 3600.0
 
 # Failure backoff when the server sent no Retry-After: 30s · 2^(n-1), capped.
@@ -287,8 +288,8 @@ class UsageEntry:
     rejected_fingerprint: str | None = None
     # Staleness past STALE_OK_S is still decision-trusted when it is
     # *deliberate*: a scheduled cadence, a live fetch lease or a hold, capped at
-    # TRUST_MAX_AGE_S. A failed, unheld row sets this only up to the poll period
-    # (POST_429_MIN_INTERVAL_S). Computed by UsageStore.entries().
+    # TRUST_MAX_AGE_S. A failed, unheld row below its limits sets this only up to
+    # the poll period (POST_429_MIN_INTERVAL_S). Computed by UsageStore.entries().
     trust_extended: bool = False
     # Appended to preserve positional compatibility for the older read-model
     # fields while exposing whether a fetch lease is currently live.
@@ -574,10 +575,10 @@ def _failure_backoff_s(
     if retry_after_s > BACKOFF_CAP_S and rate_limited:
         # THE MARGIN IS 429-ONLY: it was measured on usage-endpoint blocks,
         # where a probe at the stated deadline often re-blocks (see
-        # RETRY_AFTER_MARGIN_S). A failed row is decision-trusted only for
-        # poll_policy.POST_429_MIN_INTERVAL_S past its last success, so this
-        # wait leaves it unknown for most of its length; fewer requests are
-        # worth that.
+        # RETRY_AFTER_MARGIN_S). A failed row below its limits is trusted only
+        # for poll_policy.POST_429_MIN_INTERVAL_S past its last success, so
+        # this wait leaves it unknown for most of its length; fewer requests
+        # are worth that.
         asked = retry_after_s + RETRY_AFTER_MARGIN_S
     # PARK BOUND: every ask is capped, 429 or not, since any HTTP error can
     # carry Retry-After (an edge proxy's 503 does) and `inf` would park the row
@@ -679,14 +680,16 @@ class UsageStore:
             # from clearing the failure.
             held = held_until is not None and now < held_until
             # An unheld row whose last attempt failed (429 included) is trusted
-            # only POST_429_MIN_INTERVAL_S past its last success, whatever its
-            # windows' resets say.
+            # only POST_429_MIN_INTERVAL_S past its last success, unless it reads
+            # at a limit: usage only rises within a window, so "spent" holds
+            # until the reset while "has room" does not.
+            within_ceiling = age_s is not None and age_s <= TRUST_MAX_AGE_S
             if consecutive_failures > 0 and not held:
-                trust_extended = (
-                    age_s is not None and age_s <= POST_429_MIN_INTERVAL_S
+                trust_extended = within_ceiling and (
+                    age_s <= POST_429_MIN_INTERVAL_S
+                    or oauth.account_availability(last_good, now).state == "blocked"
                 )
             else:
-                within_ceiling = age_s is not None and age_s <= TRUST_MAX_AGE_S
                 trust_extended = within_ceiling and (
                     (next_poll_at is not None and now < next_poll_at)
                     or live_claim

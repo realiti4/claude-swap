@@ -1539,33 +1539,15 @@ class TestAdaptiveScheduler:
             "below-threshold"
         ]
 
-    def test_a_non_429_ask_is_bounded_at_its_own_trust_ceiling(
+    def test_a_non_429_ask_is_bounded_at_trust_max_age(
         self, temp_home, monkeypatch
     ):
-        """A non-429 ask passes through untouched below its own trust ceiling,
-        and is bounded AT it above — never left to park a row past the point
-        `entries()` already reads it unknown.
+        """A non-429 ask passes through untouched below `TRUST_MAX_AGE_S` and
+        is bounded at it above: any HTTP error can carry Retry-After (an edge
+        proxy's 503 does), and `inf` would park the row for good.
 
-        This test used to assert the opposite (`other == ask` at every ask up
-        to 20000, i.e. no bound at all — `test_a_non_429_ask_passes_through_
-        uncapped`). That was wrong: `_classify_usage_error` (oauth.py) parses
-        Retry-After for ANY HTTPError code, not just 429, and the usage
-        endpoint sits behind Cloudflare, which routinely emits Retry-After on
-        503s. A `503 Retry-After: 86400` parked a row 24h with no bound at
-        all — reproduced end-to-end (PR #197).
-
-        A LATER FIX bounded it at `RETRY_AFTER_FLOOR_CAP_S` (4500) —
-        reasoning "one ceiling for how long any ask can park a row" — but
-        that is the 429 arm's ceiling, not this one's: `entries()` reads a
-        non-429 row unknown once `TRUST_MAX_AGE_S` (3600) elapses past the
-        last success, so a non-429 ask between 3600 and 4500 parked the row
-        past its own trust for up to 900s (a regression against
-        upstream/main introduced by this PR). The bound is now
-        `TRUST_MAX_AGE_S`, the ceiling this arm's trust actually uses.
-
-        Asks below the ceiling are asserted with `==`, not `<=`, so a
-        reintroduced blanket clamp to something shorter still fails this
-        test.
+        Asks below the bound are asserted with `==`, so a shorter blanket clamp
+        still fails this test.
         """
         from claude_swap.usage_store import TRUST_MAX_AGE_S, _failure_backoff_s
 
@@ -1573,15 +1555,14 @@ class TestAdaptiveScheduler:
             other = _failure_backoff_s(1, ask, rate_limited=False)
             assert other == ask, (
                 f"non-429 ask={ask:.0f} backs off {other:.0f}s — an ask below "
-                "the trust ceiling must pass through untouched"
+                "TRUST_MAX_AGE_S must pass through untouched"
             )
 
         for ask in (3601.0, 4500.0, 7200.0, 10_000.0, 20_000.0, 86_400.0, float("inf")):
             other = _failure_backoff_s(1, ask, rate_limited=False)
             assert other == TRUST_MAX_AGE_S, (
                 f"non-429 ask={ask} backs off {other}s, not the "
-                f"{TRUST_MAX_AGE_S:.0f}s trust ceiling — a non-429 Retry-After "
-                "can park a row past its own trust again"
+                f"{TRUST_MAX_AGE_S:.0f}s bound"
             )
 
         # `float("inf")` and an overflow literal parse to the same IEEE inf
@@ -1847,19 +1828,11 @@ class TestAdaptiveScheduler:
     def test_a_re_block_chain_does_not_shorten_its_own_waits(self, temp_home):
         """Every block waits deadline + margin, however deep into the chain.
 
-        A previous round rewrote this to `max(min(4500, trust_left), floor)`,
-        on the reasoning that the row's own trust shrinks as the chain runs and
-        a wait past it buys no data. The shrinking is real; acting on it is
-        what was wrong. The stored trust is not a second deadline the wait must
-        respect — see
-        `test_shortening_a_429_wait_cannot_move_when_the_row_goes_unknown` —
-        and clipping to it only drops later waits onto (or short of) the
-        server's deadline, which is the 21-of-36 re-block band this PR exists
-        to clear (re-measured 2026-08-03).
-
-        So the invariant is a constant again. The five-hour window here resets
-        at +16000 and the ceiling would bind at +7200, both well inside the
-        chain: a wait that honors neither is the point.
+        The row's trust ending is not a second deadline the wait must respect:
+        only a success moves `fetchedAt`, and clipping to it drops later waits
+        onto (or short of) the server's deadline, where a probe often
+        re-blocks. The five-hour window here resets at +16000, inside the
+        chain.
         """
         from claude_swap.usage_store import FetchRecord
 
@@ -1910,8 +1883,7 @@ class TestAdaptiveScheduler:
 
         The ask is chosen strictly between `TRUST_MAX_AGE_S` (3600) and
         `RETRY_AFTER_FLOOR_CAP_S` (4500). Above `TRUST_MAX_AGE_S`, the
-        correct non-429 wiring clips the wait to `TRUST_MAX_AGE_S` (its own
-        trust ceiling, so a non-429 park never outlasts it). The buggy
+        correct non-429 wiring clips the wait to `TRUST_MAX_AGE_S`. The buggy
         wiring (defaulting to `rate_limited=True`) takes the 429-only margin
         instead: `min(ask + 900, RETRY_AFTER_FLOOR_CAP_S)`
         = 4500 for any ask at or above 3600. The two provably disagree (3600
@@ -1941,7 +1913,7 @@ class TestAdaptiveScheduler:
         entry = st.entries(ident)["1"]
         waited = entry.backoff_until - t1
         assert waited == TRUST_MAX_AGE_S, (
-            f"a non-429 backed off {waited:.0f}s, not its own trust ceiling "
+            f"a non-429 backed off {waited:.0f}s, not TRUST_MAX_AGE_S "
             f"{TRUST_MAX_AGE_S:.0f}s — it took the 429-only margin at the "
             "record() call site"
         )
@@ -2307,7 +2279,8 @@ class TestActiveStaleLanding:
     ) -> UsageEntry:
         """The active account: read ``age`` seconds ago, refused since.
         ``trusted`` is whether the store still serves that reading; it stops
-        once the reading is older than ``POST_429_MIN_INTERVAL_S``."""
+        once a reading below its limits is older than
+        ``POST_429_MIN_INTERVAL_S``."""
         return UsageEntry(
             last_good=value, fetched_at=now - age, age_s=age,
             consecutive_failures=3, last_error="http-429",
