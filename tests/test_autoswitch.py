@@ -7784,6 +7784,34 @@ class TestFreshenRoutesThroughGate:
             f"got {msg!r}: the self-clearing cause hid the one needing a human"
         )
 
+    def test_a_grant_refused_at_the_post_is_not_reported_as_network_trouble(
+        self, temp_home
+    ):
+        """A ``foreign-lineage`` refusal needs a login, so the tick names it
+        over another slot's self-clearing ``consume-busy``."""
+        h = EngineHarness(temp_home)
+        h.seed(1, "a@example.com")
+        h.seed(2, "b@example.com", expires_at=1)
+        h.seed(3, "c@example.com", expires_at=1)
+        h.make_live("a@example.com", 1)
+
+        def by_slot(num, *a):
+            return oauth.RefreshOutcome(
+                None, "foreign-lineage" if num == "2" else "consume-busy"
+            )
+
+        with patch.object(
+            h.switcher, "consume_backup_grant", side_effect=by_slot
+        ):
+            h.tick_with_usage({
+                "1": _usage7(95, 95, _R_LATER),   # active, over threshold
+                "2": _usage7(10, 10, _R_SOON),
+                "3": _usage7(10, 10, _R_LATEST),
+            })
+
+        msg = [e for e in h.events if getattr(e, "message", None)][-1].message
+        assert "confirmed another account's" in msg, f"got {msg!r}"
+
     def test_a_real_transient_still_reads_transient(self, temp_home):
         from claude_swap import oauth as oauth_mod
 
