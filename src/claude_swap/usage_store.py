@@ -28,6 +28,7 @@ batch, not one request.
 
 from __future__ import annotations
 
+import logging
 import json
 import time
 import uuid
@@ -47,6 +48,8 @@ from claude_swap.poll_policy import (
     parse_reset_ts,
 )
 from claude_swap.settings import atomic_write_json
+
+_logger = logging.getLogger("claude-swap")
 
 SCHEMA_VERSION = 2
 
@@ -507,6 +510,79 @@ def _earliest_reset(last_good: dict | None, models: tuple[str, ...] = ()) -> flo
         if (ts := parse_reset_ts(resets_at)) is not None
     ]
     return min(resets) if resets else None
+
+
+# A success whose window reads this many points below the prior reading while
+# that window's own reset is still ahead contradicts it (`record`).
+SUSPECT_DROP_PCT = 25.0
+# A 7d fall under this many points is rounding or jitter, not a reset.
+SEVEN_FALL_PCT = 1.0
+
+
+def _seven_pct(reading: dict) -> float | None:
+    window = reading.get("seven_day")
+    return _num_or_none(window.get("pct")) if isinstance(window, dict) else None
+
+
+def _hold_suspect_drops(
+    prior: object, new: object, now: float
+) -> tuple[object, list[tuple]]:
+    """``new`` with each window that contradicts ``prior`` replaced by its prior
+    entry, and the ``(label, prior_entry, new_entry)`` replaced.
+
+    A drop while the prior window's reset is still ahead cannot be a reset, so
+    it is held once; a window now absent or non-numeric counts as 0%. A scoped
+    drop beside a 7d that fell unheld is a real reset, so a scoped window the
+    reading carries is then taken (an omitted one is still held).
+    """
+    if not isinstance(prior, dict) or not isinstance(new, dict):
+        return new, []
+    held: list[tuple] = []
+
+    def check(label: object, old: object, cur: object, corroborated: bool = False) -> object:
+        if not isinstance(old, dict):
+            return cur
+        was = old.get("pct")
+        now_pct = cur.get("pct") if isinstance(cur, dict) else None
+        ts = parse_reset_ts(old.get("resets_at"))
+        # A window the reading omits or leaves non-numeric counts as 0%.
+        if (
+            not (corroborated and isinstance(now_pct, (int, float)))
+            and isinstance(was, (int, float))
+            and ts is not None
+            and now < ts
+            and was - (now_pct if isinstance(now_pct, (int, float)) else 0.0)
+            >= SUSPECT_DROP_PCT
+        ):
+            held.append((label, old, cur if isinstance(cur, dict) else {}))
+            return old
+        return cur
+
+    out = dict(new)
+    for key in ("five_hour", "seven_day"):
+        if (cur := check(key, prior.get(key), new.get(key))) is not None:
+            out[key] = cur
+    old7, new7 = _seven_pct(prior), _seven_pct(new)
+    seven_fell = (
+        old7 is not None and new7 is not None and old7 - new7 >= SEVEN_FALL_PCT
+    )
+    exempt = seven_fell and not any(h[0] == "seven_day" for h in held)
+    old_scoped, new_scoped = prior.get("scoped"), new.get("scoped")
+    old_scoped = old_scoped if isinstance(old_scoped, list) else []
+    new_scoped = new_scoped if isinstance(new_scoped, list) else []
+    by_name = {s.get("name"): s for s in old_scoped if isinstance(s, dict)}
+    kept = [
+        check(s.get("name"), by_name.get(s.get("name")), s, exempt)
+        if isinstance(s, dict)
+        else s
+        for s in new_scoped
+    ]
+    seen = {s.get("name") for s in new_scoped if isinstance(s, dict)}
+    # A prior window the new list omits comes back (`check` returns it only if held).
+    kept += [o for n, o in by_name.items() if n not in seen and check(n, o, None) is o]
+    if kept:
+        out["scoped"] = kept
+    return out, held
 
 
 def _rate_limited_trust_ok(
@@ -1159,7 +1235,28 @@ class UsageStore:
                 return
             row["lastAttemptAt"] = now
             if rec.error is None:
-                row["lastGood"] = rec.usage
+                usage, held = rec.usage, []
+                # Hold once: a stamped row's next success is believed as is,
+                # so a vendor's early reset never reads full for days.
+                if not row.get("suspectDrop"):
+                    usage, held = _hold_suspect_drops(
+                        row.get("lastGood"), rec.usage, now
+                    )
+                row["suspectDrop"] = bool(held)
+                if held:
+                    _logger.info(
+                        "Account %s: this reading contradicts the prior one "
+                        "with the prior reset still ahead, so the prior is "
+                        "kept for one fetch: %s",
+                        num,
+                        "; ".join(
+                            f"{label} {old.get('pct')}% (resets "
+                            f"{old.get('resets_at')}) -> {cur.get('pct')}% "
+                            f"(resets {cur.get('resets_at')})"
+                            for label, old, cur in held
+                        ),
+                    )
+                row["lastGood"] = usage
                 row["fetchedAt"] = now
                 # Replace the old, possibly due plan in the outcome transaction
                 # so no collector can slip into a record→replan gap.
