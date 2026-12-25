@@ -1109,24 +1109,31 @@ class ClaudeAccountSwitcher:
     def _log_ignored_degraded_login(
         self, account_num: str, email: str, creds: str
     ) -> None:
-        """Log that the live login, which differs from this slot's backup, is
-        not saved because the read of it was degraded. Once per login in this
-        process: every pass sees the same one until the Keychain answers.
+        """Log that a live login which differs from this slot's backup, or
+        cannot be compared with it, is not saved because the read of it was
+        degraded. Once per login in this process: every pass sees the same one
+        until the Keychain answers.
 
         The display cache is enough for a log line and spares a failing
-        Keychain another read; a backup that cannot be read counts as
-        different.
+        Keychain another read.
         """
         fingerprint = oauth.credential_fingerprint(creds)
         if fingerprint in self._ignored_logins:
             return
-        backup = self._read_account_credentials(account_num, email, cached=True)
-        if fingerprint == oauth.credential_fingerprint(backup):
+        # A failed Keychain read would time this pin out and serve the leftover item.
+        if self._store._residual_verdict is False:
+            backup, unreadable = "", True
+        else:
+            backup, unreadable = self._read_account_credentials_ex(
+                account_num, email, cached=True
+            )
+        if not unreadable and fingerprint == oauth.credential_fingerprint(backup):
             return
         self._ignored_logins.add(fingerprint)
         self._logger.info(
-            "login: account %s, %s ignored: degraded read",
+            "login: account %s, %s not saved: degraded read%s",
             account_num, _fingerprint_head(fingerprint),
+            " (could not be compared with the backup)" if unreadable else "",
         )
 
     def _write_account_credentials(

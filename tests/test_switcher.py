@@ -16311,8 +16311,8 @@ class TestActiveSlotStrikeParity:
         self, temp_home: Path, mock_claude_config: Path,
         sample_sequence_data: dict, caplog, differs_from_backup: bool,
     ):
-        """The "ignored: degraded read" line must not fire every
-        pass -- only when the live credential actually differs from the
+        """The "not saved: degraded read" line must not fire every
+        pass, only when the live credential actually differs from the
         slot's own backup; the steady state (live already matches it) is
         not a detected login and must produce no line."""
         import logging
@@ -16336,12 +16336,53 @@ class TestActiveSlotStrikeParity:
             s._fetch_active_usage("2", "b@example.com", live)
         lines = [
             r.getMessage() for r in caplog.records
-            if "ignored: degraded read" in r.getMessage()
+            if "not saved: degraded read" in r.getMessage()
         ]
         if differs_from_backup:
             assert len(lines) == 1, f"expected one line, got {lines}"
+            assert "could not be compared" not in lines[0]
         else:
             assert lines == [], f"expected no line in the steady state, got {lines}"
+
+    @pytest.mark.parametrize("state", ["cooldown", "unverified_pin"])
+    def test_degraded_read_says_when_the_backup_could_not_be_compared(
+        self, temp_home: Path, mock_claude_config: Path,
+        sample_sequence_data: dict, block_real_keychain, monkeypatch, caplog,
+        state: str,
+    ):
+        """A Keychain-only backup equal to the live login cannot be read while
+        the Keychain is backed off or file mode is pinned unverified. The line
+        says so, and no `security` call is made for it."""
+        sample_sequence_data["accounts"]["2"]["email"] = "b@example.com"
+        s = ClaudeAccountSwitcher()
+        s.platform = Platform.MACOS
+        s._setup_directories()
+        s._write_json(s.sequence_file, sample_sequence_data)
+        live = json.dumps({"claudeAiOauth": {
+            "accessToken": "sk-live", "refreshToken": "rt-live",
+            "expiresAt": 9999999999000}})
+        block_real_keychain.data[
+            (SECURITY_SERVICE, s._store._backup_username("2", "b@example.com"))
+        ] = live
+        if state == "cooldown":
+            s._keychain_usable_cache = False
+            s._keychain_disabled_until = time.monotonic() + 100
+        else:
+            s._store._pin_file_mode(residual_cleared=False)
+        s._record_active_verdict(ActiveCredentials("", False, True))
+        get_password = MagicMock(side_effect=KeychainError("locked"))
+        monkeypatch.setattr(macos_keychain, "get_password", get_password)
+
+        with caplog.at_level(logging.INFO, logger="claude-swap"):
+            s._log_ignored_degraded_login("2", "b@example.com", live)
+
+        lines = [
+            r.getMessage() for r in caplog.records
+            if "not saved: degraded read" in r.getMessage()
+        ]
+        assert len(lines) == 1, lines
+        assert "could not be compared" in lines[0]
+        get_password.assert_not_called()
 
     @pytest.mark.parametrize("degraded", [True, False])
     def test_an_expired_login_held_off_the_fetch_is_logged_only_when_degraded(
@@ -16370,7 +16411,7 @@ class TestActiveSlotStrikeParity:
 
         lines = [
             r.getMessage() for r in caplog.records
-            if "ignored: degraded read" in r.getMessage()
+            if "not saved: degraded read" in r.getMessage()
         ]
         assert len(lines) == (1 if degraded else 0), lines
         assert not any("sk-live" in line or "rt-live" in line for line in lines)
