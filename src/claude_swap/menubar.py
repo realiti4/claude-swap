@@ -334,16 +334,12 @@ def menu_note(note: str, limit: int = MENU_NOTE_LIMIT) -> str:
 
 
 def switch_notification(payload: dict | None = None) -> tuple[str, str]:
-    """``(title, body)`` for the notification a completed switch posts.
-
-    A ``needsLogin`` landing leaves the machine logged out, so the
-    propagation note would promise an account that never arrives.
-    """
+    """``(title, body)`` to post: a ``needsLogin`` switch logged out."""
     if (payload or {}).get("needsLogin"):
         return "Logged out", str(payload.get("message"))
     return (
         "Account switched",
-        "Switch takes effect within ~30s — restart Claude Code to apply immediately.",
+        "Switch takes effect within ~30s: restart Claude Code to apply immediately.",
     )
 
 

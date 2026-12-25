@@ -899,11 +899,8 @@ class CredentialStore:
         return ""
 
     def _read_managed_keys(self) -> tuple[list[str], bool]:
-        """Every managed API key :meth:`_clear_managed_key` would remove, and
-        whether one of its places could not be read.
-
-        The Keychain item is asked whatever the profile and the routing state,
-        as the clear deletes it whatever they are.
+        """Every key :meth:`_clear_managed_key` would remove, whatever the
+        profile, and whether one of its places could not be read.
         """
         keys: list[str] = []
         unreadable = False
@@ -1124,9 +1121,7 @@ class CredentialStore:
         matters: a stale ``primaryApiKey`` surviving alongside a freshly
         activated OAuth credential is a live cross-account key that bills
         per token while it lies, and a caller/log reader must be able to
-        tell "nothing to clear" from "could not check".
-
-        Returns False when a key may survive, an unreadable config included.
+        tell "nothing to clear" from "could not check". False: a key may remain.
         """
         cleared = True
         if self._host.platform == Platform.MACOS:
@@ -1163,8 +1158,7 @@ class CredentialStore:
         ``.credentials.json`` stops Claude Code from falling back to a stale OAuth
         login over the just-activated API key.
 
-        Returns the Keychain delete's verdict: under a pinned file mode no
-        later read asks the Keychain.
+        Returns the Keychain delete's verdict.
 
         WE remove the file here, so its absence says nothing about Claude Code
         having moved the credential to the Keychain — the premise
