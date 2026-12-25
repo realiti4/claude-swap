@@ -2049,7 +2049,8 @@ class TestAdaptiveScheduler:
         self, temp_home, monkeypatch
     ):
         h = self._harness(temp_home, monkeypatch)
-        usage = {"1": _usage(80), "2": _usage(100), "3": _usage(20)}
+        reset = _iso_at(h.clock.now + 86400)
+        usage = {"1": _usage(80), "2": _usage(100, reset), "3": _usage(20)}
         counts: dict[str, int] = {}
         self._tick(h, counts, usage)
         h.clock.advance(300)  # five minutes short of the spent plan
@@ -2060,7 +2061,7 @@ class TestAdaptiveScheduler:
         assert counts["2"] == 2
 
         # The active account at its own limit is left on its plan too.
-        usage["1"] = usage["3"] = _usage(100)
+        usage["1"] = usage["3"] = _usage(100, reset)
         h.clock.advance(700)
         assert self._tick(h, counts, usage) is TickOutcome.BLOCKED
         read = dict(counts)
