@@ -4294,7 +4294,8 @@ class ClaudeAccountSwitcher:
         3. for a login without ids that no backup holds, as a renewal by
            Claude Code leaves it, another slot whose login the stamps show
            it to be a newer generation of
-           (:meth:`_live_is_own_newer_generation`);
+           (:meth:`_live_is_own_newer_generation`), unless a lookup in this
+           process ruled that slot out;
         4. the label.
 
         A slot the ids rule out is never the answer, whatever its backup or
@@ -9180,7 +9181,7 @@ class ClaudeAccountSwitcher:
         this slot out for, can be ``"own-rotated"`` on
         :meth:`_live_is_own_newer_generation`. One without ids that fails
         that test here and passes it for another slot is that slot's
-        ``"foreign"``.
+        ``"foreign"``, unless a lookup in this process ruled that slot out.
         """
         ids = oauth.login_account_ids(original_creds)
         owner = self._slot_for_login_ids(data, *ids) if ids else None
@@ -9321,10 +9322,10 @@ class ClaudeAccountSwitcher:
         token was issued after the stored one, the stored refresh token is the
         consumed predecessor, and keeping it strands the slot
         (``invalid_grant`` on its next refresh) while its only valid successor
-        sits in the safety copy.
-        That is the shape a rotation under a stale ``~/.claude.json`` label
-        produces (#489): Claude Code rotated the slot's token while the config
-        named another slot, so no collect pass could attribute it.
+        sits in the safety copy. That is the shape a rotation under a stale
+        ``~/.claude.json`` label produces (#489): Claude Code rotated the
+        slot's token while the config named another slot, so no collect pass
+        could attribute it.
 
         Strictly newer and a full token pair only; equal, older, unreadable or
         partial leaves the backup as it was, and so does a stored login with
