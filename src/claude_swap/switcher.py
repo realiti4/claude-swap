@@ -5757,7 +5757,9 @@ class ClaudeAccountSwitcher:
             strays = []
         return rows, strays
 
-    def _build_accounts_info(self) -> list[tuple[int, str, str, str, bool, str, str]]:
+    def _build_accounts_info(
+        self, data: dict | None = None
+    ) -> list[tuple[int, str, str, str, bool, str, str]]:
         """Build per-account (num, email, org_name, org_uuid, is_active, creds, alias).
 
         Shared by list_accounts and the usage-aware switch helpers so the active
@@ -5765,8 +5767,13 @@ class ClaudeAccountSwitcher:
         active slot is the one whose login the live store holds
         (:meth:`_active_slot`), and its credentials are that read of the live
         store; every other slot reads its backup copy.
+
+        ``data`` is a roster the caller has read with
+        ``_get_sequence_data_migrated``, so that it can take each account's
+        settings from the same read that named the account; None reads it here.
         """
-        data = self._get_sequence_data_migrated() or {}
+        if data is None:
+            data = self._get_sequence_data_migrated() or {}
         current_identity = self._get_current_account()
 
         active_num = None
@@ -7662,15 +7669,21 @@ class ClaudeAccountSwitcher:
 
     def _build_list_payload(
         self,
+        roster: dict,
         accounts_info: list[tuple[int, str, str, str, bool, str, str]],
         entries: dict[str, UsageEntry],
         plans: dict[str, dict] | None = None,
         usable_first: bool = False,
     ) -> dict:
-        """Build the ``--list --json`` payload from gathered account + usage data."""
+        """Build the ``--list --json`` payload from gathered account + usage data.
+
+        ``roster`` is the read of ``sequence.json`` that ``accounts_info`` was
+        built from. Each row's settings come from it, so a swap, remove or
+        login during the usage pass cannot pair one account's settings with
+        another account's row.
+        """
         active_num: int | None = None
         accounts = []
-        seq_data = self._get_sequence_data() or {}
         now = self._usage_store.clock()
         availability = self._availability_by_slot(accounts_info, entries)
         if usable_first:
@@ -7695,8 +7708,8 @@ class ClaudeAccountSwitcher:
                         entry.backoff_until if entry.in_backoff(now) else None
                     ),
                     alias=alias,
-                    disabled=self._disabled_from_data(seq_data, str(num)),
-                    policy=self._policy_from_data(seq_data, str(num)),
+                    disabled=self._disabled_from_data(roster, str(num)),
+                    policy=self._policy_from_data(roster, str(num)),
                     login_expires_at=oauth.login_expires_at_iso(creds),
                     subscription_plan=(plans or {}).get(str(num)),
                     usable_at=availability[str(num)].resets_at,
@@ -7755,13 +7768,14 @@ class ClaudeAccountSwitcher:
             self._first_run_setup()
             return None
 
-        accounts_info = self._build_accounts_info()
+        roster = self._get_sequence_data_migrated() or {}
+        accounts_info = self._build_accounts_info(roster)
         entries = self._collect_usage_entries(accounts_info, fetch=fetch)
         plans = self._plans_for_pass(accounts_info, fetch)
 
         if json_output:
             return self._build_list_payload(
-                accounts_info, entries, plans, usable_first=usable_first
+                roster, accounts_info, entries, plans, usable_first=usable_first
             )
 
         availability: dict[str, oauth.Availability] = {}

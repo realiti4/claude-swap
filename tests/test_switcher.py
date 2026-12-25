@@ -10549,13 +10549,17 @@ class TestLockstepUsageDetection:
             "1": self._entry(25.0, "2026-07-10T12:00:00Z", 60.0, "2026-07-14T00:00:00Z"),
             "2": self._entry(25.0, "2026-07-10T12:00:00Z", 60.0, "2026-07-14T00:00:00Z"),
         }
-        payload = switcher._build_list_payload(self._info(), lockstep)
+        payload = switcher._build_list_payload(
+            switcher._get_sequence_data(), self._info(), lockstep
+        )
         assert len(payload["lockstepUsageWarnings"]) == 1
         clean = {
             "1": self._entry(25.0, "2026-07-10T12:00:00Z", 60.0, "2026-07-14T00:00:00Z"),
             "2": self._entry(30.0, "2026-07-10T13:00:00Z", 10.0, "2026-07-15T00:00:00Z"),
         }
-        payload = switcher._build_list_payload(self._info(), clean)
+        payload = switcher._build_list_payload(
+            switcher._get_sequence_data(), self._info(), clean
+        )
         assert "lockstepUsageWarnings" not in payload
 
 
