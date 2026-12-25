@@ -14656,21 +14656,27 @@ class TestConsumeGate:
         assert s._read_account_credentials(
             "1", "test@example.com") == self._AHEAD
 
-    @pytest.mark.parametrize("reply_token, meanwhile", [
-        ("rt-old", _OLD), ("rt-new", _AHEAD),
-    ], ids=["token-kept", "another-login"])
+    @pytest.mark.parametrize("reply_token, meanwhile, item_unreadable", [
+        ("rt-old", _OLD, False),
+        ("rt-new", _AHEAD, False),
+        ("rt-new", _OLD, True),
+    ], ids=["token-kept", "another-login", "item-unreadable"])
     def test_a_profile_not_known_to_hold_a_spent_grant_is_not_marked(
         self, temp_home: Path, sample_sequence_data: dict, monkeypatch,
-        reply_token: str, meanwhile: str,
+        reply_token: str, meanwhile: str, item_unreadable: bool,
     ):
         """The slot misses the successor, but the reply kept the refresh
-        token, or the profile got another login while the POST was out."""
+        token, the profile got another login while the POST was out, or its
+        Keychain item cannot be read and may hold a newer one than the seed."""
         from claude_swap.session import is_session_stale
         s = self._switcher(sample_sequence_data)
         s._write_account_credentials("1", "test@example.com", self._OLD)
         sdir = self._profile_holding(s, self._OLD)
         monkeypatch.setattr(s, "_write_account_credentials",
                             MagicMock(side_effect=OSError("disk full")))
+        if item_unreadable:
+            monkeypatch.setattr(Platform, "detect", lambda: Platform.MACOS)
+            monkeypatch.setattr(macos_keychain, "get_password", _raise_locked)
 
         def mock_refresh(credentials, **kw):
             self._profile_holding(s, meanwhile)

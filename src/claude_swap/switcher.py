@@ -3006,6 +3006,7 @@ class ClaudeAccountSwitcher:
             is_session_stale,
             mark_session_stale,
             profile_is_quiescent,
+            read_config_dir_credentials,
             read_session_credentials,
             session_dir_for,
             session_identity_drifted,
@@ -3490,7 +3491,9 @@ class ClaudeAccountSwitcher:
                         != consumed_fp
                         and profile_is_quiescent(sdir)
                         and oauth.credential_fingerprint(
-                            read_session_credentials(sdir)
+                            read_config_dir_credentials(
+                                str(sdir), strict_keychain=True
+                            )
                         ) == consumed_fp
                         and not mark_session_stale(sdir)
                     )
