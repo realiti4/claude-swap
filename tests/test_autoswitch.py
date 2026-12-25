@@ -8284,3 +8284,71 @@ class TestHeaderProbeReadings:
         })
         assert outcome is TickOutcome.SWITCHED
         assert h.active_number() == 3
+
+
+@pytest.fixture
+def no_usage_fetch(harness, monkeypatch):
+    """A tick that is not handed its usage would fetch every seeded account for real."""
+    monkeypatch.setattr(harness.switcher, "_run_usage_fetches", lambda *a, **k: {})
+
+
+class TestARaisingConsumer:
+    """`on_event` belongs to the frontend: an error from it ends no tick."""
+
+    @pytest.mark.usefixtures("no_usage_fetch")
+    def test_a_raising_consumer_does_not_escape_the_tick(self, harness):
+        """`tick()` documents "Never raises" and its try covers only
+        `_tick_inner`.
+
+        An emit from the except handlers (outside it) is caught in `_emit`, so
+        a closed pipe cannot turn `cswap auto --once`'s 0/1/2/3 exit into a
+        traceback.
+        """
+        engine = harness.engine
+        engine.on_event = lambda ev: (_ for _ in ()).throw(
+            BrokenPipeError("consumer went away")
+        )
+        engine.tick()                     # must not raise
+
+    def test_an_unrelated_consumer_error_does_not_end_it(self, harness):
+        """THE CONTROL. Stopping on any consumer error would turn a TUI
+        callback bug into a dead auto-switch engine, which is what the swallow
+        exists to prevent. Asserted on the FLAG, because ending the loop here
+        needs `stop()` and that would pass either way."""
+        engine = harness.engine
+        engine.on_event = lambda ev: (_ for _ in ()).throw(ValueError("a bug"))
+        engine._emit(ConfigWarningEvent(message="x"))
+        assert engine._consumer_gone is False
+
+    @pytest.mark.usefixtures("no_usage_fetch")
+    def test_the_loop_stops_within_the_tick_the_pipe_died_in(
+        self, harness, monkeypatch
+    ):
+        """The flag is read at the TOP of the loop, so the sleep it is set in
+        runs to completion first, up to `MAX_SLEEP_S`, unless `_emit` sets
+        `_wake`."""
+        engine = harness.engine
+        slept: list[float] = []
+        waits: list = []
+
+        real_wait = engine._wake.wait
+
+        def recording_wait(timeout=None):
+            # A loop that fails to end never returns: bound it.
+            waits.append(timeout)
+            assert len(waits) < 5, "the loop did not end"
+            # FAITHFUL TO `Event.wait`: a wait that returns because the event is
+            # SET is not a sleep. Replacing it outright makes `set()` unobservable.
+            if engine._wake.is_set():
+                return real_wait(0)
+            slept.append(timeout or 0.0)
+            return real_wait(0)
+
+        monkeypatch.setattr(engine._wake, "wait", recording_wait)
+        engine.on_event = lambda ev: (_ for _ in ()).throw(BrokenPipeError())
+
+        assert engine.run_loop() == 0
+        assert engine._consumer_gone is True
+        assert slept == [] or max(slept) == 0.0, (
+            f"the loop slept {max(slept):.1f}s after the consumer was gone"
+        )

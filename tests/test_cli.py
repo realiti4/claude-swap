@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import subprocess
@@ -1858,6 +1859,23 @@ class TestAutoCommand:
 
         self.FakeEngine.tick_outcome = TickOutcome.BLOCKED
         assert self._run(["--once"], temp_home) == 3
+
+    def test_a_closed_stdout_pipe_keeps_the_exit_code(self, temp_home, monkeypatch):
+        from claude_swap.autoswitch import NoSwitchEvent, TickOutcome
+
+        def tick(engine):
+            # The engine drops its consumer's error; the text stays buffered.
+            with contextlib.suppress(OSError):
+                engine.on_event(NoSwitchEvent(reason="below-threshold"))
+            return TickOutcome.NO_ACTION
+
+        monkeypatch.setattr(self.FakeEngine, "tick", tick)
+        read_fd, write_fd = os.pipe()
+        os.close(read_fd)
+        with os.fdopen(write_fd, "w") as stdout:
+            monkeypatch.setattr(sys, "stdout", stdout)
+            assert self._run(["--once", "--json"], temp_home) == 2
+            stdout.flush()  # Python does this again at exit
 
     def test_loop_mode_returns_loop_exit(self, temp_home):
         assert self._run([], temp_home) == 0

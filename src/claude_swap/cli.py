@@ -1403,6 +1403,14 @@ Defaults live in settings.json in the backup root; flags override them.
             line = dimmed(line)
         print(f"{stamp}  {line}", flush=True)
 
+    def exit_auto(code: int) -> None:
+        # Text a failed write left buffered would make Python's exit flush exit 120.
+        try:
+            print(end="", flush=True)
+        except OSError:
+            os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        sys.exit(code)
+
     try:
         switcher = ClaudeAccountSwitcher(debug=args.debug)
         if sys.platform != "win32":
@@ -1419,7 +1427,7 @@ Defaults live in settings.json in the backup root; flags override them.
         )
 
         if args.once:
-            sys.exit(engine.tick().value)
+            exit_auto(engine.tick().value)
 
         # Loop mode: SIGTERM (systemd stop) exits the loop cleanly.
         signal.signal(signal.SIGTERM, lambda *_: engine.stop())
@@ -1450,7 +1458,7 @@ Defaults live in settings.json in the backup root; flags override them.
                     ),
                     file=sys.stderr,
                 )
-        sys.exit(engine.run_loop())
+        exit_auto(engine.run_loop())
     except ClaudeSwitchError as e:
         if args.json:
             print(json.dumps(error_envelope(e)))

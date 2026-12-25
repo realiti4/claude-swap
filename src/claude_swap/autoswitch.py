@@ -733,9 +733,10 @@ def _blind_detail(binding: BindingWindow | None, entry: UsageEntry | None) -> st
 class AutoSwitchEngine:
     """Threshold-policy auto-switcher over a :class:`ClaudeAccountSwitcher`.
 
-    ``on_event`` receives every :class:`AutoSwitchEvent`; exceptions it raises
-    are not caught (a broken frontend should fail loudly in tests). ``clock``
-    is wall time (persisted cooldown timestamps must survive processes).
+    ``on_event`` receives every :class:`AutoSwitchEvent`. An ``Exception`` it
+    raises is logged and dropped, so a broken frontend cannot fail a tick, and
+    a ``BrokenPipeError`` also ends ``run_loop``. ``clock`` is wall time
+    (persisted cooldown timestamps must survive processes).
     """
 
     def __init__(
@@ -795,6 +796,10 @@ class AutoSwitchEngine:
         # warned) on the first tick where every relevant account has readable
         # usage — adaptive polling legitimately leaves gaps before that.
         self._model_check_done = not self._models
+        # Set by `_emit` when a consumer's pipe is gone; only `run_loop` reads
+        # it. `--once` never reaches that loop, which is why the emit records
+        # rather than raises.
+        self._consumer_gone = False
 
     # -- state file ---------------------------------------------------------
 
@@ -2995,7 +3000,22 @@ class AutoSwitchEngine:
         return datetime.fromtimestamp(earliest, tz=timezone.utc)
 
     def _emit(self, event: AutoSwitchEvent) -> None:
-        self.on_event(event)
+        try:
+            self.on_event(event)
+        except Exception as exc:  # noqa: BLE001 (see below)
+            # A BROKEN PIPE IS THE CONSUMER BEING GONE, and it is RECORDED
+            # rather than raised: `--once` must keep its 0/1/2/3 exit contract,
+            # and this method cannot tell that mode from the loop.
+            if isinstance(exc, BrokenPipeError):
+                self._consumer_gone = True
+                # Wake the sleep this emit was made in: `run_loop` reads the
+                # flag at the top, after the wait.
+                self._wake.set()
+            # A CONSUMER EXCEPTION IS NOT THE ENGINE'S FAILURE, and `tick()`
+            # documents "Never raises". BaseException is deliberately NOT
+            # caught: a KeyboardInterrupt inside a callback is the user asking
+            # to stop.
+            _logger.warning(f"auto-switch event consumer raised: {exc}")
 
     # -- loop -------------------------------------------------------------------
 
@@ -3086,6 +3106,8 @@ class AutoSwitchEngine:
             # already sees whatever settings that wake announced.
             self._wake.clear()
             if self._stop.is_set():
+                return 0
+            if self._consumer_gone:
                 return 0
             try:
                 outcome = self.tick()
