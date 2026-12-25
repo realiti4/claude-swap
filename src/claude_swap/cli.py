@@ -11,7 +11,12 @@ import sys
 from datetime import datetime, timezone
 
 from claude_swap import __version__, paths, printer
-from claude_swap.exceptions import ClaudeSwitchError, ConfigError, SessionError
+from claude_swap.exceptions import (
+    ClaudeSwitchError,
+    ConfigError,
+    CredentialReadError,
+    SessionError,
+)
 from claude_swap.json_output import error_envelope
 from claude_swap.models import (
     ACCOUNT_PRIORITY_MAX,
@@ -745,7 +750,14 @@ def _unclaimed_command(argv: list[str]) -> None:
             if args.purge not in entries:
                 error(f"Error: no unclaimed entry {args.purge}")
                 sys.exit(1)
-            switcher._store._remove_unclaimed_credential(args.purge)
+            try:
+                switcher._store._remove_unclaimed_credential(args.purge)
+            except CredentialReadError:
+                error(
+                    "Error: the list of stashed logins (.unclaimed-manifest.json) "
+                    "cannot be read, so nothing was deleted."
+                )
+                sys.exit(1)
             print(f"{accent('Purged')} {args.purge}")
             return
 

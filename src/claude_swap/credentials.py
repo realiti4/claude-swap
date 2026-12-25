@@ -2197,11 +2197,19 @@ class CredentialStore:
             return "", False
 
     def _remove_unclaimed_credential(self, entry_id: str) -> None:
-        """Delete a stash entry (bytes + manifest row) after it was adopted."""
-        try:
-            self._stash_entry_path(entry_id).unlink(missing_ok=True)
-        except OSError as e:
-            self._host._logger.warning(
-                f"Failed to remove unclaimed credential {entry_id}: {e}"
-            )
-        self._mutate_stash_manifest(lambda entries: entries.pop(entry_id, None))
+        """Delete a stash entry (bytes + manifest row).
+
+        The file goes only once the list is locked and read, so a failure there
+        deletes nothing.
+        """
+
+        def drop(entries: dict) -> None:
+            try:
+                self._stash_entry_path(entry_id).unlink(missing_ok=True)
+            except OSError as e:
+                self._host._logger.warning(
+                    f"Failed to remove unclaimed credential {entry_id}: {e}"
+                )
+            entries.pop(entry_id, None)
+
+        self._mutate_stash_manifest(drop)
