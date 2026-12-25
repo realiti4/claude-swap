@@ -978,6 +978,9 @@ def _backup_prev(path: Path, data: dict) -> None:
 def atomic_write_json(path: Path, data: dict) -> None:
     """Atomically write JSON with the backup dir's 0600/0700 modes.
 
+    For settings.json and settings.local.json, and no other file, the previous
+    bytes are first kept as ``.prev``, best-effort (``_backup_prev``).
+
     Shared by settings.json and the autoswitch state file (and any future
     machine-local state files beside them).
 
