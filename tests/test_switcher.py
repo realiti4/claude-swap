@@ -17157,12 +17157,8 @@ class TestUnreadableBackupIsNotAbsent:
         """A transient Keychain read must not manufacture a dead verdict
         for a row that was never struck.
 
-        The ``unreadable`` branch's own comment justifies holding a strike
-        because the row "already took AUTH_DEAD_STRIKES invalid_grants" —
-        but the code returns ``True`` unconditionally, with no check that
-        any strike actually exists. A healthy active account (zero
-        ``auth_dead_strikes``) whose backup read merely times out must not
-        be reported as "re-login needed".
+        A healthy active account (zero ``auth_dead_strikes``) whose backup
+        read merely times out must not be reported as "re-login needed".
         """
         s = self._macos_switcher(sample_sequence_data, email="b@example.com")
         live = json.dumps({
@@ -17218,15 +17214,12 @@ class TestUnreadableBackupIsNotAbsent:
         self, temp_home: Path, mock_claude_config: Path,
         sample_sequence_data: dict, monkeypatch, block_real_keychain,
     ):
-        """The ACTIVE half of the same question, which has the opposite
-        safe default from the collectors'.
+        """The ACTIVE half of the same question.
 
         On an active slot ``_slot_token_dead`` delegates to
-        ``_entry_token_dead``, whose backup read is the SECOND source. There,
-        an unreadable backup must HOLD the strike (C-2: erasing it zeroes the
-        persisted quarantine). Here the same True means "replace this slot's
-        credential without --force". So the import's own read has to answer
-        before the delegation, or fixing C-2 re-opens C-3 on the active path.
+        ``_entry_token_dead``, whose backup read is the SECOND source. On an
+        unreadable backup that rule answers None (cannot determine), and the
+        import must read it as "not dead".
         """
         s = self._macos_switcher(sample_sequence_data, email="b@example.com")
         live = json.dumps({
@@ -17256,8 +17249,8 @@ class TestUnreadableBackupIsNotAbsent:
 
         monkeypatch.setattr(macos_keychain, "get_password", _raise_locked)
         assert not s._slot_token_dead("1", "b@example.com"), (
-            "the active path delegates to the collectors' rule, which holds "
-            "an unprovable strike — correct there, destructive here"
+            "the active path delegates to the collectors' rule, which answers "
+            "None on an unreadable backup: the import must read it as not dead"
         )
 
     # -- C-2: `.value or ""` collapses a read ERROR into ABSENT -----------
