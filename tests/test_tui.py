@@ -764,8 +764,8 @@ class TestMiniAccountText:
         assert ("[acme]" in mini) is show
 
 
-    def test_window_reads_the_same_as_the_auto_views_chip(self):
-        """One account must not read two ways on two screens."""
+    def test_mini_row_words_a_window_as_window_chip_label_does(self):
+        """The compact row draws a window with ``window_chip_label``'s text."""
         from claude_swap.tui import data
         from claude_swap.tui.widgets import mini_account_text
 

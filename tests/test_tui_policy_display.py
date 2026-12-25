@@ -7,7 +7,7 @@ to be visible where the operator already looks, on both account render paths:
 * ``mini_account_text`` — the one-line minimized row for every other account.
 
 Both render paths show the threshold override on the account row, and an
-account carrying no policy renders byte-identically to before, on both paths —
+account carrying no policy renders its card header byte-identically to before,
 asserted against goldens captured from the pre-change engine. The auto screen's
 "Next best" list ranks each account against its own line, as the engine does.
 
@@ -36,7 +36,7 @@ from tests.test_tui import (
     settle,
 )
 
-# Goldens captured from the unmodified engine at
+# Card header goldens captured from the unmodified engine at
 # 4f6c6ac6f303bd910d51bf5bf2fb36d553f4f37f60a50e438291d4feb5cadfbe, rendered
 # through the same ``make_account`` fixture used below.  Only the header row and
 # the whole mini row are pinned as literals: the card's bar rows carry a wall

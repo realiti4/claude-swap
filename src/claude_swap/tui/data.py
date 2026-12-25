@@ -168,8 +168,8 @@ def window_chip_label(window: dict, label: str, now: float) -> str:
     what it is worth. A window with no figure (a refused probe) and no known
     reset reads as its bare label.
 
-    A countdown has one width, so the figure after it lands on the same column
-    across rows: ``{h}h{mm}m`` under ten hours, ``{d}d{hh}h`` from there.
+    A countdown has one width whatever is left, so the figure after it does not
+    move while it runs: ``{h}h{mm}m`` under ten hours, ``{d}d{hh}h`` from there.
     """
     remaining = _seconds_to_reset(window, now)
     if remaining is None:
