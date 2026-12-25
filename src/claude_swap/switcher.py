@@ -5130,12 +5130,25 @@ class ClaudeAccountSwitcher:
 
         # Synthesize a placeholder email when one isn't provided. These tokens
         # have no real email metadata, so requiring users to invent one is
-        # noise; the slot number gives every default account a unique key.
+        # noise. A swap or move leaves such an address on another slot, and
+        # that does not make the two tokens one account.
         if not email:
-            if slot is None:
+            given = slot is not None
+            if not given:
                 slot = self._get_next_account_number()
             label = "api-key" if is_api_key else "setup-token"
-            email = f"{label}-{slot}{TOKEN_PLACEHOLDER_DOMAIN}"
+            roster = self._get_sequence_data() or {}
+            while True:
+                email = f"{label}-{slot}{TOKEN_PLACEHOLDER_DOMAIN}"
+                other = self._find_account_slot(roster, email, "")
+                if other in (None, str(slot)):
+                    break
+                if given:
+                    raise ClaudeSwitchError(
+                        f"Slot {other} already uses the address {email}; "
+                        "give an email (--email) to name this token."
+                    )
+                slot += 1
 
         # Don't silently overwrite/convert an existing account of the other kind:
         # identity is matched on (email, org) only, so an api-key and an OAuth
