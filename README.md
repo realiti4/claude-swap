@@ -408,8 +408,6 @@ Every payload carries a `schemaVersion` (currently `1`); on a handled error stdo
 
 </details>
 
-Add `--read-only` to `list` or `status` to refresh nothing, save nothing and ask nothing.
-
 `cswap auto --json` emits an event *stream* instead — one JSON object per line (`{"schemaVersion":1,"event":"switch","ts":…, …}` with kinds like `poll`, `switch`, `no-switch`, `account-quarantined`, `all-exhausted`, `error`). The contract is additive: new kinds and fields may appear, so scripts should ignore unknown ones.
 
 Every optional field (usage age, last-known usage, fetch errors, pace, login expiry, …) is listed in [docs/json-output.md](https://github.com/realiti4/claude-swap/blob/main/docs/json-output.md).

@@ -955,7 +955,6 @@ def run(switcher) -> int:
             email = current[0] if current else None
             if email and email != self._config_email:
                 self._config_email = email
-                self._snapshot_source.invalidate()  # no stamp covers this file
                 self.refresh_async()
 
         # ---- auto-switch engine ----------------------------------------------

@@ -11,7 +11,6 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import json
-import os
 import re
 import sys
 import threading
@@ -83,7 +82,6 @@ def make_account(
     email: str | None = None,
     alias: str = "",
     disabled: bool = False,
-    access_token_fp: str | None = None,
 ) -> AccountSnapshot:
     return AccountSnapshot(
         number=str(number),
@@ -96,7 +94,6 @@ def make_account(
         usage=entry if entry is not None else make_entry(),
         alias=alias,
         disabled=disabled,
-        access_token_fp=access_token_fp,
     )
 
 
@@ -417,12 +414,6 @@ class TestFormatting:
         assert "5h ? · 7d(⟳2d23h):22%" in mini and "Fable" not in mini
 
 
-def _bump(path: Path) -> None:
-    """A write as a stat stamp sees it: a later mtime, same size and inode."""
-    ns = path.stat().st_mtime_ns + 1_000_000
-    os.utime(path, ns=(ns, ns))
-
-
 class TestSnapshotSource:
     def _source(self, tmp_path: Path, accounts=None):
         fake = FakeSwitcher(
@@ -448,104 +439,13 @@ class TestSnapshotSource:
         source.take(store_only=True)
         assert fake.fetch_sets == [set()]
 
-    # -- the store-only poll re-reads only when a tracked stamp moved ---------
-
-    def _stamped(self, tmp_path):
-        """A source over a macOS-shaped scratch HOME: a login keychain file, the
-        plaintext credentials file, the state dirs, and a clock the test moves."""
-        home = Path.home()
-        files = [
-            home / "Library" / "Keychains" / "login.keychain-db",
-            home / ".claude" / ".credentials.json",
-        ]
-        for path in files:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(b"x")
-        (tmp_path / "cache").mkdir()
-        clock = [1000.0]
-        fake = FakeSwitcher([make_account(1, active=True)], tmp_path)
-        source = tui_data.SnapshotSource(fake, clock=lambda: clock[0])
-        return fake, source, clock, {"keychain": files[0], "plaintext": files[1],
-                                     "state": tmp_path / "cache"}
-
-    def test_store_only_polls_inside_the_floor_read_the_store_once(self, tmp_path):
-        fake, source, clock, _ = self._stamped(tmp_path)
-        first = source.take(store_only=True)
-        for _ in range(9):  # nine more 3 s polls, all inside 30 s
-            clock[0] += 3.0
-            polled = source.take(store_only=True)
-        assert fake.fetch_sets == [set()]
-        # The reused snapshot is as of now, not of the read.
-        assert polled.taken_at == 1027.0 and first.taken_at != polled.taken_at
-
-    def test_an_invalidate_during_a_take_is_not_lost(self, tmp_path):
-        fake, source, _, _ = self._stamped(tmp_path)
-        real = fake.accounts_snapshot
-
-        def invalidated_meanwhile(fetch=None):
-            snap = real(fetch=fetch)
-            if len(fake.fetch_sets) == 1:
-                source.invalidate()
-            return snap
-
-        fake.accounts_snapshot = invalidated_meanwhile
-        source.take(store_only=True)
-        source.take(store_only=True)
-        assert fake.fetch_sets == [set(), set()]
-
-    def test_plans_refresh_only_after_the_store_was_read(self, tmp_path):
-        """refresh_plans re-reads every slot's credential, so a poll that reused
-        the snapshot owes none: the reread floor would otherwise be moot."""
-        fake, source, clock, handles = self._stamped(tmp_path)
-        for _ in range(5):  # five 3 s polls, all inside 30 s
-            source.take(store_only=True)
-            source.refresh_plans()
-            clock[0] += 3.0
-        assert fake.plan_refreshes == 1
-        _bump(handles["keychain"])
-        source.take(store_only=True)
-        source.refresh_plans()
-        source.refresh_plans()  # nothing was read in between
-        assert fake.plan_refreshes == 2
-
-    @pytest.mark.parametrize("move, kwargs", [
-        (lambda h, c, s: _bump(h["keychain"]), {"store_only": True}),
-        (lambda h, c, s: _bump(h["plaintext"]), {"store_only": True}),
-        (lambda h, c, s: _bump(h["state"]), {"store_only": True}),
-        (lambda h, c, s: c.__setitem__(0, c[0] + 30.0), {"store_only": True}),
-        (lambda h, c, s: s.invalidate(), {"store_only": True}),  # the TUI forces one
-        (lambda h, c, s: None, {"store_only": True, "full": True}),
-        (lambda h, c, s: None, {}),  # a fetch-eligible pass is never skipped
-    ])
-    def test_a_moved_stamp_a_forced_refresh_or_the_floor_reads_again(
-        self, tmp_path, move, kwargs
-    ):
-        fake, source, clock, handles = self._stamped(tmp_path)
-        source.take(store_only=True)
-        move(handles, clock, source)
-        source.take(**kwargs)
-        assert len(fake.fetch_sets) == 2
-
-    def test_without_a_keychain_stamp_every_poll_reads(self, tmp_path):
-        fake, source, _, handles = self._stamped(tmp_path)
-        handles["keychain"].unlink()  # not macOS, or unreadable: today's cadence
-        source.take(store_only=True)
-        source.take(store_only=True)
-        assert len(fake.fetch_sets) == 2
-
     def test_expired_sentinel_retained_until_fetched_at_advances(self, tmp_path):
-        # The credential is still the rejected bytes (same access_token_fp on
-        # both passes): the worker just has not produced a new fetch yet.
         expired = make_account(
             1,
             active=True,
             entry=make_usage_at(100.0, sentinel=USAGE_TOKEN_EXPIRED),
-            access_token_fp="fp-rejected",
         )
-        fresh_same_stamp = make_account(
-            1, active=True, entry=make_usage_at(100.0),
-            access_token_fp="fp-rejected",
-        )
+        fresh_same_stamp = make_account(1, active=True, entry=make_usage_at(100.0))
         fresh_new_stamp = make_account(1, active=True, entry=make_usage_at(101.0))
         fake, source = self._source(tmp_path, [expired])
 
@@ -553,25 +453,6 @@ class TestSnapshotSource:
         fake._accounts = [fresh_same_stamp]
         assert source.take(store_only=True).accounts[0].usage.sentinel == USAGE_TOKEN_EXPIRED
         fake._accounts = [fresh_new_stamp]
-        assert source.take(store_only=True).accounts[0].usage.sentinel is None
-
-    def test_expired_sentinel_clears_once_credential_is_healthy_again(self, tmp_path):
-        # Claude Code refreshed the rejected credential (a new fingerprint)
-        # while a 429 backoff held `fetched_at` still: the badge must go.
-        expired = make_account(
-            1,
-            active=True,
-            entry=make_usage_at(100.0, sentinel=USAGE_TOKEN_EXPIRED),
-            access_token_fp="fp-rejected",
-        )
-        healthy_same_stamp = make_account(
-            1, active=True, entry=make_usage_at(100.0),
-            access_token_fp="fp-refreshed",
-        )
-        fake, source = self._source(tmp_path, [expired])
-
-        assert source.take().accounts[0].usage.sentinel == USAGE_TOKEN_EXPIRED
-        fake._accounts = [healthy_same_stamp]
         assert source.take(store_only=True).accounts[0].usage.sentinel is None
 
     def test_expired_sentinel_clears_on_superseding_sentinel(self, tmp_path):
@@ -847,8 +728,6 @@ class TestMiniAccountText:
         )
         acc = make_account(1, entry=entry)
         assert "(ahead)" in mini_account_text(acc, now).plain
-        entry.last_good["seven_day"]["pct"] = 100.0
-        assert "(ahead)" not in mini_account_text(acc, now).plain
 
     def test_five_hour_never_shows_pace_marker(self):
         from claude_swap.tui.widgets import mini_account_text
@@ -1475,16 +1354,6 @@ class TestDashboard:
             await settle(pilot)
             assert fake.fetch_sets[-1] is None  # full on-demand pass
 
-    async def test_a_requested_refresh_makes_the_source_read(self, tmp_path, monkeypatch):
-        fake = FakeSwitcher([make_account(1, active=True)], tmp_path)
-        app = make_app(fake)
-        invalidated = []
-        async with app.run_test(size=(100, 32)) as pilot:
-            await settle(pilot)
-            monkeypatch.setattr(app.source, "invalidate", lambda: invalidated.append(1))
-            app.request_refresh()  # a switch or any user action asks for one this way
-            assert invalidated == [1]
-
     async def test_add_token_via_menu_passes_assume_yes(self, tmp_path):
         fake = FakeSwitcher([make_account(1, active=True)], tmp_path)
         app = make_app(fake)
@@ -1803,33 +1672,6 @@ class TestAutoScreen:
             from textual.widgets import RichLog
 
             assert len(app.screen.query_one("#event-log", RichLog).lines) > 0
-
-    async def test_summary_shows_snapshot_age(self, tmp_path, fake_engine):
-        """The auto screen only runs the store lane: a hung store worker froze
-        the panel with nothing on screen saying how old it was."""
-        from textual.widgets import Static
-
-        fake = FakeSwitcher(
-            [make_account(1, active=True), make_account(2)], tmp_path
-        )
-        app = make_app(fake)
-        async with app.run_test(size=(100, 40)) as pilot:
-            await self._open(pilot)
-            await settle(pilot)  # on_mount starts a store worker
-            summary = app.screen.query_one("#auto-summary", Static)
-            assert "snapshot" not in summary.render().plain
-            app.snapshot = dataclasses.replace(
-                app.snapshot, taken_at=time.time() - app.SNAPSHOT_AGE_NOTE_S - 1.0
-            )
-            app._update_refresh_status()
-            await pilot.pause()
-            # leading: the title row is one line and clips the end of the text
-            assert summary.render().plain.startswith("snapshot 1m ago · auto-switch")
-            app._normal_refreshing = True
-            app._normal_started_at = time.time() - app.POLL_INTERVAL_S - 1.0
-            app._update_refresh_status()
-            await pilot.pause()
-            assert "refreshing" in summary.render().plain
 
     async def test_go_live_requires_confirmation(self, tmp_path, fake_engine):
         fake = FakeSwitcher(

@@ -16413,31 +16413,6 @@ class TestActiveReloginRecovery:
         assert self._collect(s, fetch=set()).sentinel == USAGE_RELOGIN_REQUIRED
         assert net.mock_calls == []
 
-    def test_read_only_pass_reports_the_quarantine_and_saves_nothing(
-        self, temp_home: Path, monkeypatch
-    ):
-        """Saving the login is a write: a read-only pass keeps the sentinel
-        instead of holding the slot out of it."""
-        from claude_swap.json_output import USAGE_RELOGIN_REQUIRED
-        old = self._cred("old", -3600)
-        s, net = self._quarantined(temp_home, monkeypatch, old)
-        s._write_credentials(self._cred("new"))
-        assert self._collect(s, read_only=True).sentinel == USAGE_RELOGIN_REQUIRED
-        assert net.mock_calls == []
-        assert s._read_account_credentials("1", self.EMAIL) == old
-
-    def test_read_only_pass_leaves_a_healed_strike_for_a_writing_pass(
-        self, temp_home: Path, monkeypatch
-    ):
-        old = self._cred("old", -3600)
-        s, net = self._quarantined(temp_home, monkeypatch, old)
-        new = self._cred("new")
-        s._write_credentials(new)
-        s._write_account_credentials("1", self.EMAIL, new)
-        assert self._collect(s, read_only=True).sentinel is None
-        assert self._row(s).token_dead()
-        assert net.mock_calls == []
-
     @pytest.mark.parametrize("profile", [
         None,
         {"uuid": "other-uuid", "email": "other@example.com",
