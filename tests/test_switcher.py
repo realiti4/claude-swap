@@ -40,6 +40,7 @@ from claude_swap.paths import get_backup_root, get_credentials_path
 from claude_swap.session import mark_session_stale
 from claude_swap.settings import set_setting, settings_path
 from claude_swap.credentials import ActiveCredentials
+from claude_swap.process_detection import ClaudeSession
 from claude_swap.switcher import (
     CLAUDE_CODE_KEYCHAIN_SERVICE,
     ClaudeAccountSwitcher,
@@ -7407,6 +7408,318 @@ def _state(switcher) -> tuple:
         _tokens(switcher),
         {num: switcher._read_account_config(num, rows[num][0]) for num in rows},
     )
+
+
+_OCCUPANTS = {"another-email": ("b@x.com", ""), "same-email": ("a@x.com", "org-two")}
+
+
+def _move_onto(temp_home, occupant: str) -> ClaudeAccountSwitcher:
+    """a@x.com in slot 1, signed in again, about to move onto slot 2."""
+    switcher = _managing(
+        {"1": ("a", "a@x.com", ""), "2": ("b", *_OCCUPANTS[occupant])}
+    )
+    _sign_in(temp_home, "a2", "a@x.com")
+    return switcher
+
+
+def _running(slot: str, pids: list[int]):
+    """Find ``pids`` running in slot ``slot``'s session profile, and nothing in
+    any other."""
+
+    def scan(session_dir):
+        found = pids if session_dir.name.startswith(f"{slot}-") else []
+        return [
+            ClaudeSession(pid, "", "", 0, "interactive", "cli") for pid in found
+        ], 0
+
+    return patch("claude_swap.session.scan_live_sessions", scan)
+
+
+class TestAddSlotDeletesNothingEarly:
+    """Both add commands remove what was there only once the new slot stands."""
+
+    def test_a_live_session_on_the_old_slot_leaves_the_occupant(self, temp_home):
+        switcher = _move_onto(temp_home, "another-email")
+        before = _state(switcher)
+
+        with _running("1", [4242]), \
+             pytest.raises(SessionError, match="live session-mode"):
+            switcher.add_account(slot=2, assume_yes=True)
+
+        assert _state(switcher) == before
+
+    def test_a_refused_cleanup_logs_only_the_first_line_of_the_refusal(
+        self, temp_home, caplog
+    ):
+        switcher = _move_onto(temp_home, "same-email")
+        published = []
+        write_json = switcher._write_json
+
+        def write(path, data):
+            write_json(path, data)
+            published.append(True)
+
+        def refuse_after_publishing(num, email, action):
+            if published:
+                raise SessionError("A session is live.\nPID 1: a private title")
+
+        with patch.object(switcher, "_write_json", write), patch.object(
+            switcher, "_ensure_no_live_session", refuse_after_publishing
+        ):
+            switcher.add_account(slot=2, assume_yes=True)
+
+        lines = [
+            r.getMessage() for r in caplog.records
+            if r.getMessage().startswith("Stale backup left")
+        ]
+        assert lines
+        assert all(line.endswith("): A session is live.") for line in lines)
+
+    @pytest.mark.parametrize("occupant", list(_OCCUPANTS))
+    def test_a_failed_list_write_leaves_both_slots_as_they_were(
+        self, temp_home, occupant
+    ):
+        switcher = _move_onto(temp_home, occupant)
+        before = _state(switcher)
+
+        with patch.object(switcher, "_write_json", side_effect=OSError("full")), \
+             pytest.raises(OSError):
+            switcher.add_account(slot=2, assume_yes=True)
+
+        assert _state(switcher) == before
+
+    def test_a_failed_add_into_a_free_slot_leaves_no_files(self, temp_home):
+        switcher = _managing(_TWO)
+        _sign_in(temp_home, "c", "c@x.com")
+
+        with patch.object(switcher, "_write_json", side_effect=OSError("full")), \
+             pytest.raises(OSError):
+            switcher.add_account(slot=5)
+
+        assert switcher._read_account_credentials("5", "c@x.com") == ""
+        assert switcher._read_account_config("5", "c@x.com") == ""
+
+    def test_a_failed_add_token_keeps_the_occupant(self, temp_home):
+        switcher = _managing(_TWO)
+        before = _state(switcher)
+
+        with patch.object(switcher, "_write_json", side_effect=OSError("full")), \
+             pytest.raises(OSError):
+            switcher.add_account_from_token(
+                "tok-c", "c@x.com", slot=2, assume_yes=True
+            )
+
+        assert _state(switcher) == before
+
+    def test_a_failed_add_token_keeps_the_old_slot(self, temp_home):
+        switcher = _managing(_TWO)
+        before = _state(switcher)
+
+        with patch.object(switcher, "_write_json", side_effect=OSError("full")), \
+             pytest.raises(OSError):
+            switcher.add_account_from_token("tok-a", "a@x.com", slot=5)
+
+        assert _state(switcher) == before
+
+    def test_nothing_of_a_same_email_occupant_stays_under_the_new_login(
+        self, temp_home
+    ):
+        switcher = _move_onto(temp_home, "same-email")
+        profile = switcher._session_dir("2", "a@x.com")
+        profile.mkdir(parents=True)
+
+        switcher.add_account(slot=2, assume_yes=True)
+
+        assert _rows(switcher) == {"2": ("a@x.com", "")}
+        assert _tokens(switcher) == {"2": "at-a2"}
+        assert switcher._store._read_previous_backup("2", "a@x.com") == ""
+        assert not profile.exists()
+        assert switcher._read_account_config("1", "a@x.com") == ""
+
+    def test_an_occupant_whose_login_cannot_be_kept_aside_is_not_overwritten(
+        self, temp_home
+    ):
+        switcher = _move_onto(temp_home, "same-email")
+        before = _state(switcher)
+        read = switcher._read_account_credentials_ex
+
+        def locked(num, email, **kwargs):
+            return ("", True) if num == "2" else read(num, email, **kwargs)
+
+        with patch.object(switcher, "_read_account_credentials_ex", locked), \
+             pytest.raises(ConfigError, match="could not be read"):
+            switcher.add_account(slot=2, assume_yes=True)
+
+        assert _state(switcher) == before
+
+    def test_a_same_email_occupant_keeps_the_login_its_session_rotated(
+        self, temp_home
+    ):
+        switcher = _move_onto(temp_home, "same-email")
+        profile = switcher._session_dir("2", "a@x.com")
+        profile.mkdir(parents=True)
+        (profile / ".credentials.json").write_text(json.dumps({"claudeAiOauth": {
+            "accessToken": "at-b2", "refreshToken": "rt-b2",
+            "expiresAt": int(time.time() * 1000) + 3_600_000,
+        }}))
+        (profile / ".claude.json").write_text(_login_config("a@x.com", "org-two"))
+
+        with patch.object(switcher, "_write_json", side_effect=OSError("full")), \
+             pytest.raises(OSError):
+            switcher.add_account(slot=2, assume_yes=True)
+
+        assert _tokens(switcher) == {"1": "at-a", "2": "at-b2"}
+
+    def test_a_failed_refresh_of_its_own_slot_keeps_the_new_login(
+        self, temp_home
+    ):
+        switcher = _move_onto(temp_home, "same-email")  # a@x.com holds slot 1
+
+        with patch.object(switcher, "_write_json", side_effect=OSError("full")), \
+             pytest.raises(OSError):
+            switcher.add_account(slot=1)
+
+        assert _tokens(switcher) == {"1": "at-a2", "2": "at-b"}
+
+    def test_a_restore_that_fails_too_keeps_the_occupant_aside_and_says_so(
+        self, temp_home, capsys
+    ):
+        switcher = _move_onto(temp_home, "same-email")
+        write, writes = switcher._write_account_credentials, []
+
+        def only_the_first(*args):
+            writes.append(True)
+            if len(writes) > 1:
+                raise OSError("still full")
+            write(*args)
+
+        with patch.object(switcher, "_write_account_credentials", only_the_first), \
+             patch.object(switcher, "_write_json", side_effect=OSError("full")), \
+             pytest.raises(OSError, match="^full$"):
+            switcher.add_account(slot=2, assume_yes=True)
+
+        kept = switcher._store._read_previous_backup("2", "a@x.com")
+        assert oauth.extract_access_token(kept) == "at-b"
+        assert "cswap login 2" in capsys.readouterr().out
+
+
+class TestAddAfterTheListIsWritten:
+    """A failure past the point where the account list names the new slot."""
+
+    @pytest.mark.parametrize("readable", [True, False], ids=["read", "unreadable"])
+    def test_an_interrupted_list_write_keeps_the_new_login(
+        self, temp_home, capsys, readable
+    ):
+        switcher = _move_onto(temp_home, "same-email")
+        write, read = switcher._write_json, switcher._get_sequence_data
+        written = []
+
+        def write_then_interrupt(path, data):
+            write(path, data)
+            if path == switcher.sequence_file:
+                written.append(True)
+                raise KeyboardInterrupt
+
+        def read_back():
+            if written and not readable:
+                raise ConfigError("unreadable")
+            return read()
+
+        with patch.object(switcher, "_write_json", write_then_interrupt), \
+             patch.object(switcher, "_get_sequence_data", read_back), \
+             patch.object(switcher._logger, "error") as logged, \
+             pytest.raises(KeyboardInterrupt):
+            switcher.add_account(slot=2, assume_yes=True)
+
+        out = capsys.readouterr().out
+        assert _rows(switcher) == {"2": ("a@x.com", "")}
+        assert _tokens(switcher) == {"2": "at-a2"}
+        assert logged.called is not readable
+        assert ("check which account slot 2 names" in out) is not readable
+
+    def test_a_failure_before_the_list_write_restores_without_reading_it(
+        self, temp_home
+    ):
+        switcher = _move_onto(temp_home, "same-email")
+        before = _state(switcher)
+        write, read = switcher._write_account_config, switcher._get_sequence_data
+        failed = []
+
+        def full_once(*args):
+            if not failed:
+                failed.append(True)
+                raise OSError("full")
+            write(*args)
+
+        def read_back():
+            if failed:
+                raise ConfigError("unreadable")
+            return read()
+
+        with patch.object(switcher, "_write_account_config", full_once), \
+             patch.object(switcher, "_get_sequence_data", read_back), \
+             pytest.raises(OSError, match="^full$"):
+            switcher.add_account(slot=2, assume_yes=True)
+
+        assert _state(switcher) == before
+
+    def test_a_session_started_during_the_add_keeps_its_profile(self, temp_home):
+        switcher = _move_onto(temp_home, "same-email")
+        profile = switcher._session_dir("2", "a@x.com")
+        profile.mkdir(parents=True)
+        write, live = switcher._write_json, []
+
+        def write_then_start(path, data):
+            write(path, data)
+            live.append(4242)
+
+        with patch.object(switcher, "_write_json", write_then_start), \
+             _running("2", live):
+            switcher.add_account(slot=2, assume_yes=True)
+
+        assert profile.exists()
+        assert _tokens(switcher) == {"2": "at-a2"}
+
+    @pytest.mark.parametrize("failing", ["_prune_mappings", "clear_dead_token"])
+    def test_a_cleanup_that_fails_does_not_fail_the_add(
+        self, temp_home, capsys, failing
+    ):
+        switcher = _move_onto(temp_home, "another-email")
+        switcher._usage_store.record(
+            {"2": FetchRecord(error="invalid_grant")}, {"2": ("a@x.com", "")}
+        )
+        owner = switcher if failing == "_prune_mappings" else switcher._usage_store
+
+        with patch.object(owner, failing, side_effect=LockError("busy")):
+            switcher.add_account(slot=2, assume_yes=True)
+
+        out = capsys.readouterr().out
+        assert "Added" in out
+        assert out.count("re-login needed") == (failing == "clear_dead_token")
+
+    def test_a_slot_listed_for_another_email_gets_no_sign_in_advice(
+        self, temp_home, capsys
+    ):
+        switcher = _move_onto(temp_home, "another-email")
+        read, failed = switcher._read_account_credentials, []
+
+        def full(*_args):
+            failed.append(True)
+            raise OSError("full")
+
+        def read_back(*args, **kwargs):
+            if failed:
+                raise OSError("still full")
+            return read(*args, **kwargs)
+
+        with patch.object(switcher, "_write_json", full), \
+             patch.object(switcher, "_read_account_credentials", read_back), \
+             pytest.raises(OSError, match="^full$"):
+            switcher.add_account(slot=2, assume_yes=True)
+
+        out = capsys.readouterr().out
+        assert "cswap login 2" not in out
+        assert "backup of slot 2 could not be removed" in out
 
 
 class TestQuestionGoneStale:

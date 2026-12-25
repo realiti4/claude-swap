@@ -1222,8 +1222,10 @@ class ClaudeAccountSwitcher:
     def _delete_account_files(self, account_num: str, email: str) -> None:
         """Delete all backup files for an account (credentials + config).
 
-        Single chokepoint for every path that removes or displaces a slot
-        (remove_account, add_account/add_token slot overwrite & migration):
+        The delete for every path that removes or displaces a slot
+        (remove_account, add_account/add_token slot overwrite & migration,
+        which call it once the account list no longer names what left; a key
+        the new login took over is cleared in :meth:`_store_slot` instead):
         refuses while a session-mode claude is live against the slot, and
         removes the slot's session profile alongside the backups so a stale
         profile can never outlive its account.
@@ -5072,8 +5074,8 @@ class ClaudeAccountSwitcher:
                     existing.get("organizationUuid", "") or "",
                 )
 
-        # Capture the settings the user put on the slot before the destructive
-        # cleanup below deletes the old record (same account moving slots, or
+        # Capture the settings the user put on the slot before _store_slot
+        # replaces the old record (same account moving slots, or
         # refreshing in place). The alias, the disabled flag and the per-account
         # threshold and priority belong to the account, not to the login being
         # refreshed, so losing them here would silently return a parked account
@@ -5102,36 +5104,7 @@ class ClaudeAccountSwitcher:
         organization_uuid = oauth_data.get("organizationUuid", "") or ""
         organization_name = oauth_data.get("organizationName", "") or ""
 
-        # Now safe to perform destructive cleanup (new account data is in memory)
-        if displace_slot:
-            d_num, d_email, d_org = displace_slot
-            self._delete_account_files(d_num, d_email)
-            data = self._get_sequence_data()
-            if int(d_num) in data["sequence"]:
-                data["sequence"].remove(int(d_num))
-            del data["accounts"][d_num]
-            self._write_json(self.sequence_file, data)
-            self._prune_mappings(d_email, d_org)
-
-        if migrate_from:
-            data = self._get_sequence_data()
-            old_email = data["accounts"][migrate_from].get("email", "")
-            self._delete_account_files(migrate_from, old_email)
-            if int(migrate_from) in data["sequence"]:
-                data["sequence"].remove(int(migrate_from))
-            del data["accounts"][migrate_from]
-            self._write_json(self.sequence_file, data)
-
-        # Store backups
-        self._write_account_credentials(account_num, current_email, current_creds)
-        self._write_account_config(account_num, current_email, current_config)
-        self._usage_store.clear_dead_token(
-            [account_num], {account_num: (current_email, organization_uuid)}
-        )
-
-        # Update sequence.json
-        data = self._get_sequence_data()
-        data["accounts"][account_num] = {
+        record = {
             "email": current_email,
             "uuid": account_uuid,
             "organizationUuid": organization_uuid,
@@ -5140,14 +5113,12 @@ class ClaudeAccountSwitcher:
         }
         if alias is not None:
             carried["alias"] = alias  # an explicit --alias wins over the carried one
-        data["accounts"][account_num].update(carried)
-        if int(account_num) not in data["sequence"]:
-            data["sequence"].append(int(account_num))
-            data["sequence"].sort()
+        record.update(carried)
         data["activeAccountNumber"] = int(account_num)
-        data["lastUpdated"] = get_timestamp()
-
-        self._write_json(self.sequence_file, data)
+        self._store_slot(
+            data, account_num, record, current_creds, current_config,
+            displace_slot, migrate_from,
+        )
         tag = self._get_display_tag(current_email, organization_name, organization_uuid)
         self._logger.info(f"Added account {account_num}: {current_email} (org: {organization_uuid or 'personal'})")
         if migrate_from:
@@ -5391,34 +5362,6 @@ class ClaudeAccountSwitcher:
             if migrate_from:
                 carried.update(self._carried_settings(data["accounts"][migrate_from]))
 
-        if displace_slot:
-            d_num, d_email, d_org = displace_slot
-            self._delete_account_files(d_num, d_email)
-            data = self._get_sequence_data()
-            if int(d_num) in data["sequence"]:
-                data["sequence"].remove(int(d_num))
-            del data["accounts"][d_num]
-            self._write_json(self.sequence_file, data)
-            self._prune_mappings(d_email, d_org)
-
-        if migrate_from:
-            data = self._get_sequence_data()
-            old_email = data["accounts"][migrate_from].get("email", "")
-            self._delete_account_files(migrate_from, old_email)
-            if int(migrate_from) in data["sequence"]:
-                data["sequence"].remove(int(migrate_from))
-            del data["accounts"][migrate_from]
-            self._write_json(self.sequence_file, data)
-
-        self._write_account_credentials(account_num, email, credentials)
-        self._write_account_config(account_num, email, config)
-        # Reusing/overwriting a slot with a fresh credential lifts any dead-token
-        # quarantine carried by that slot's prior lineage (mirrors ``add_account``).
-        self._usage_store.clear_dead_token(
-            [account_num], {account_num: (email, "")}
-        )
-
-        data = self._get_sequence_data()
         record = {
             "email": email,
             "uuid": "",
@@ -5429,13 +5372,10 @@ class ClaudeAccountSwitcher:
         if is_api_key:
             record["kind"] = "api_key"
         record.update(carried)
-        data["accounts"][account_num] = record
-        if int(account_num) not in data["sequence"]:
-            data["sequence"].append(int(account_num))
-            data["sequence"].sort()
-        data["lastUpdated"] = get_timestamp()
-
-        self._write_json(self.sequence_file, data)
+        self._store_slot(
+            data, account_num, record, credentials, config,
+            displace_slot, migrate_from,
+        )
         source_label = "API key" if is_api_key else "token"
         self._logger.info(f"Added account {account_num} from {source_label}: {email}")
         if migrate_from:
@@ -5444,6 +5384,171 @@ class ClaudeAccountSwitcher:
             f"{accent('Added')} Account {account_num}: {email} "
             f"{muted('[personal]')} {muted(f'(from {source_label})')}"
         )
+
+    def _store_slot(
+        self,
+        data: dict,
+        num: str,
+        record: dict,
+        credentials: str,
+        config: str,
+        displaced: tuple[str, str, str] | None,
+        migrate_from: str | None,
+    ) -> None:
+        """Put an account into slot ``num``, then drop what that replaces. The
+        caller holds ``self.lock_file``.
+
+        ``data`` is the account list read under that lock, ``displaced`` the
+        ``(num, email, organizationUuid)`` of another account that holds the
+        slot, ``migrate_from`` the account's old slot. Nothing of either is
+        removed until the roster names the new slot: a failure before that
+        puts back what stood under the new slot's key, unless the key was
+        already this account's.
+        """
+        email = record["email"]
+        leaving = []  # (slot, email) of each account that loses its slot
+        if displaced:
+            leaving.append(displaced[:2])
+        if migrate_from:
+            leaving.append((migrate_from, data["accounts"][migrate_from]["email"]))
+        for old_num, old_email in leaving:
+            self._ensure_no_live_session(old_num, old_email, "the operation")
+        # Backups are keyed by (slot, email): an occupant with the same email
+        # in another organization has the new login's key.
+        shared_key = displaced is not None and displaced[1] == email
+        if shared_key:
+            self._adopt_before_relocation(*displaced, "the operation")
+
+        previous, unreadable = self._read_account_credentials_ex(num, email)
+        if unreadable and shared_key:
+            raise ConfigError(
+                f"Account-{num}'s stored credential could not be read "
+                "(keychain unavailable?), so it could not be put back if this "
+                "add failed. Nothing was changed."
+            )
+        previous_config = self._read_account_config(num, email)
+        before = data["accounts"].get(num)
+
+        for old_num, _ in leaving:
+            data["accounts"].pop(old_num, None)
+        gone = {int(old_num) for old_num, _ in leaving}
+        data["sequence"] = sorted(set(data["sequence"]) - gone | {int(num)})
+        data["accounts"][num] = record
+        data["lastUpdated"] = get_timestamp()
+        publishing = False
+        try:
+            self._write_account_credentials(num, email, credentials)
+            self._write_account_config(num, email, config)
+            publishing = True
+            self._write_json(self.sequence_file, data)
+        except BaseException:
+            # Until the list write starts, the list cannot name the new login.
+            # An interrupt can land after it has, and then the new files must
+            # stay. So must they when the list cannot be read back.
+            row, keep_new = before, False
+            if publishing:
+                try:
+                    row = (self._get_sequence_data() or {}).get("accounts", {}).get(num)
+                    keep_new = row == record
+                except Exception as e:
+                    keep_new = True
+                    self._logger.error(
+                        f"Account list unreadable after a failed add, so slot "
+                        f"{num} keeps the new login's files: {e}"
+                    )
+                    warning(
+                        "The add failed and the account list could not be read "
+                        f"back, so check which account slot {num} names before "
+                        "you use it."
+                    )
+            # An account's own slot keeps the new login: the write has dropped
+            # or staled a session's rotated one, so the old backup may be spent.
+            if not keep_new and (displaced or not before):
+                self._restore_slot_key(
+                    num, email, previous, unreadable, previous_config,
+                    listed=(row or {}).get("email") == email,
+                )
+            raise
+
+        # The roster no longer names what left, so a file that stays behind is
+        # a stale one, never a wrong read.
+        for old_num, old_email in leaving:
+            try:
+                if (old_num, old_email) == (num, email):
+                    # The files are the new login's now.
+                    self._store.delete_previous_backup(num, email)
+                    # `run` reuses a profile without the lock.
+                    self._ensure_no_live_session(num, email, "the operation")
+                    self._delete_session_profile(num, email)
+                else:
+                    self._delete_account_files(old_num, old_email)
+            except Exception as e:
+                # A refusal can go on past its first line about what is running.
+                why = str(e).partition("\n")[0]
+                self._logger.error(
+                    f"Stale backup left under old key {old_num} ({old_email}): {why}"
+                )
+        if displaced:
+            try:
+                self._prune_mappings(displaced[1], displaced[2])
+            except Exception as e:
+                self._logger.error(
+                    f"Directory mappings of {displaced[1]} not removed: {e}"
+                )
+        try:
+            self._usage_store.clear_dead_token(
+                [num], {num: (email, record["organizationUuid"])}
+            )
+        except Exception as e:
+            self._logger.error(f"Could not clear slot {num}'s re-login mark: {e}")
+            try:
+                marked = self._slot_token_dead(num, email)
+            except Exception:
+                marked = False
+            if marked:
+                warning(
+                    f"Account-{num} ({email}) still reads \"re-login needed\": "
+                    "the mark could not be cleared. Run this command again."
+                )
+
+    def _restore_slot_key(
+        self,
+        num: str,
+        email: str,
+        credentials: str,
+        unreadable: bool,
+        config: str,
+        *,
+        listed: bool,
+    ) -> None:
+        """Best-effort: put a slot key's backups back to what they were before
+        a failed add. ``unreadable`` means what the key held is unknown,
+        ``listed`` that the account list still has this email in the slot."""
+        try:
+            if not unreadable and self._read_account_credentials(num, email) != credentials:
+                if credentials:
+                    self._write_account_credentials(num, email, credentials)
+                    # The write kept the failed add's login as the previous one.
+                    self._store.delete_previous_backup(num, email)
+                else:
+                    self._delete_account_credentials(num, email)
+            if config:
+                if self._read_account_config(num, email) != config:
+                    self._write_account_config(num, email, config)
+            else:
+                self._delete_config_backup(num, email)
+        except Exception as e:
+            self._logger.error(f"Could not restore slot {num} ({email}): {e}")
+            if listed:
+                warning(
+                    f"Account-{num} ({email}) may hold the login of the failed "
+                    f"add; sign in to it again with `cswap login {num}`."
+                )
+            else:
+                warning(
+                    "The add failed, and a leftover backup of slot "
+                    f"{num} could not be removed."
+                )
 
     #: Printed whenever a sign-in came back as an account other than the one
     #: wanted.
