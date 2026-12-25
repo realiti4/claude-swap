@@ -52,7 +52,6 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import ClassVar
 
-
 from claude_swap import oauth, poll_policy
 from claude_swap.exceptions import ClaudeSwitchError
 from claude_swap.json_output import SCHEMA_VERSION, USAGE_TOKEN_EXPIRED
@@ -83,23 +82,26 @@ STATE_SCHEMA_VERSION = 1
 
 _logger = logging.getLogger("claude-swap")
 
-# Systemic freshen refusals. The tick reports one and this order is the
-# precedence, so a cause needing a person is not hidden by one that clears
-# itself. store-unmirrored and invalid_client are the same for every candidate,
-# the other three are per slot; the message is only emitted when NO candidate
-# freshened, so a slot's cause still beats "(network?)". store-unmirrored and
-# invalid_client last until somebody unsets an env var or fixes a client
-# registration, stash-unreadable until they unlock a keychain, fix a mode, or
-# purge the row, foreign-lineage until the slot gets a new login; consume-busy
-# is gone by the next pass. The remedy texts come from `oauth.ERROR_NOTES`.
-_SYSTEMIC_KINDS = (
-    "store-unmirrored",
-    "invalid_client",
-    "stash-unreadable",
-    "foreign-lineage",
-    "consume-busy",
-)
-_SYSTEMIC_MESSAGES = {k: oauth.ERROR_NOTES[k] for k in _SYSTEMIC_KINDS}
+# Systemic freshen refusals, MOST ACTIONABLE FIRST. Deterministic conditions
+# that every candidate hits identically, so the tick reports one of them —
+# and the order decides which, because reporting the wrong one is how a cause
+# needing a human hides behind one that clears itself. store-unmirrored and
+# invalid_client stay until somebody unsets an env var or fixes a client
+# registration, and stash-unreadable until they unlock a keychain, fix a mode,
+# or purge the row; consume-busy is gone by the next pass. stash-unreadable is
+# the one that is per-SLOT rather than global, which costs nothing here: this
+# message is only ever emitted when NO candidate freshened, so naming the real
+# cause of the only slot that had one beats "(network?)".
+_SYSTEMIC_MESSAGES = {
+    "store-unmirrored": "CLAUDE_SECURESTORAGE_CONFIG_DIR is set — unset it or "
+                        "run cswap from a normal shell",
+    "invalid_client": "cswap's OAuth client was rejected — systemic, not this "
+                      "account",
+    "stash-unreadable": "a stashed successor is unreadable — unlock the "
+                        "keychain or fix the file, then retry; "
+                        "`cswap unclaimed` inspects it",
+    "consume-busy": "another cswap surface holds the slot — retries next pass",
+}
 # Insertion order IS the precedence order, so the remedy and its rank cannot
 # drift apart.
 _SYSTEMIC_STATUSES = tuple(_SYSTEMIC_MESSAGES)
@@ -1803,9 +1805,14 @@ class AutoSwitchEngine:
                 transient_failure = True
                 continue
             if status in _SYSTEMIC_STATUSES:
-                # ONE cause is reported: the highest-ranked among the
-                # candidates, not the last one's. `consume-busy` clears itself
-                # on the next pass while the others need a person.
+                # ONE cause is reported, so it must be the one worth acting
+                # on. Assigning unconditionally made it the LAST candidate's,
+                # and `consume-busy` clears itself on the next pass while the
+                # other two need a human — unset an env var, chase a rejected
+                # client_id. So a busy slot sorting after an unmirrored one
+                # named the harmless cause and hid the real one: exactly the
+                # "reads as intermittent, nothing names it" trap these kinds
+                # were split out of "transient" to escape.
                 if not systemic or _SYSTEMIC_STATUSES.index(
                     status
                 ) < _SYSTEMIC_STATUSES.index(systemic):

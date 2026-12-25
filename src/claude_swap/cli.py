@@ -364,14 +364,16 @@ def _run_launch(args: argparse.Namespace, tail: list[str]) -> None:
                 "email), or map this directory with `cswap map <NUM|EMAIL>`."
             )
         if email is not None:
-            manager._warn(
+            warning(
                 f"Mapped account {email} no longer exists — "
                 "launching the default account."
             )
         else:
-            manager._note(
-                f"No account mapped for {os.getcwd()} — "
-                "launching the default account."
+            print(
+                dimmed(
+                    f"No account mapped for {os.getcwd()} — "
+                    "launching the default account."
+                )
             )
         manager.exec_default(tail)
     except ClaudeSwitchError as e:
