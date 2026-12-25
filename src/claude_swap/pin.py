@@ -140,8 +140,13 @@ def _live_login_for_config(switcher) -> dict | None:
 def _names(switcher, pinned: tuple[str, str]):
     """A test of whether an ``oauthAccount`` names ``pinned``, in the words a
     write of it uses: a stored config's organization can differ from the
-    record's."""
-    own = identity_for_config(switcher, pinned[0], _slot_for(switcher, *pinned))
+    record's. False for every account when the record fits no slot and several
+    hold its address: it cannot say which of them it means."""
+    slot = _slot_for(switcher, *pinned)
+    rows = (switcher._get_sequence_data() or {}).get("accounts", {}).values()
+    if slot is None and sum(r.get("email") == pinned[0] for r in rows) > 1:
+        return lambda _account: False
+    own = identity_for_config(switcher, pinned[0], slot)
     own = own or {"emailAddress": pinned[0], "organizationUuid": pinned[1]}
 
     def key(account) -> tuple[str, str]:

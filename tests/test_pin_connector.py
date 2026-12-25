@@ -175,6 +175,21 @@ def test_the_record_goes_from_where_it_is_and_a_shared_one_stays(switcher, temp_
     assert (pin._raw_pin_record(switcher) is not None) is (kind == "shared")
 
 
+def test_a_record_that_fits_two_slots_leaves_the_name_alone(switcher):
+    """One address in two slots, and a record naming neither organization."""
+    address = who("2")["emailAddress"]
+    data = read(switcher.sequence_file)
+    data["accounts"]["1"]["email"] = address
+    switcher._write_json(switcher.sequence_file, data)
+    record(switcher).write_text(
+        json.dumps({"remoteControl": {"pinnedEmail": address}}))
+    path = switcher._get_claude_config_path()
+    signed_in = {"emailAddress": address, "accountUuid": "uuid-elsewhere"}
+    switcher._write_json(path, {"oauthAccount": signed_in})
+    pin.run(switcher, None, clear=True)
+    assert read(path)["oauthAccount"] == signed_in
+
+
 def test_a_clear_the_package_only_reports_done_is_finished_here(switcher, port, monkeypatch):
     path = switcher._get_claude_config_path()
     wire(switcher, path, port())
