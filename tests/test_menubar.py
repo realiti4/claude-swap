@@ -13,6 +13,7 @@ import json
 import plistlib
 import sys
 from pathlib import Path
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -590,6 +591,50 @@ def test_adapt_snapshot_shape_and_active_selection():
 
 def test_adapt_snapshot_empty():
     assert menubar._adapt_snapshot(_FakeSnap([])) == menubar.EMPTY_SNAPSHOT
+
+
+def test_a_newly_named_account_invalidates_the_snapshot_before_the_refresh(
+    tmp_path, monkeypatch
+):
+    """The config file naming another account is not among the stamps the
+    snapshot source watches, so the refresh it starts has to say so."""
+    apps = []
+
+    class App:
+        def __init__(self, *args, **kwargs):
+            self.menu = MagicMock()
+
+        def run(self):
+            apps.append(self)
+
+    rumps = MagicMock()
+    rumps.App = App
+    monkeypatch.setitem(sys.modules, "rumps", rumps)
+    monkeypatch.setitem(sys.modules, "AppKit", MagicMock())
+    monkeypatch.setattr("claude_swap.app_bundle.maybe_reexec", lambda _dir: None)
+    monkeypatch.setattr("claude_swap.app_bundle.in_bundle", lambda: True)
+    monkeypatch.setattr(menubar.launch_agent, "write_worker_stamp", lambda _dir: None)
+    monkeypatch.setattr(menubar, "framework_build_warning", lambda: None)
+    source = MagicMock()
+    monkeypatch.setattr(
+        "claude_swap.snapshot_source.SnapshotSource", lambda _switcher: source
+    )
+    monkeypatch.setattr(menubar.threading, "Thread", MagicMock())  # no worker
+    config = tmp_path / ".claude.json"
+    config.write_text("{}")
+    switcher = MagicMock()
+    switcher.backup_dir = tmp_path
+    switcher._get_claude_config_path.return_value = config
+    switcher._get_current_account.return_value = ("b@example.com", "")
+
+    menubar.run(switcher)
+    app = apps[0]
+    order = MagicMock()
+    order.attach_mock(source.invalidate, "invalidate")
+    app.refresh_async = order.refresh
+    app._refreshing = False
+    app._detect_active_change()
+    assert [c[0] for c in order.mock_calls] == ["invalidate", "refresh"]
 
 
 def test_take_worker_snapshot_bypasses_store_only_on_explicit_refresh():
