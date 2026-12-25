@@ -510,12 +510,13 @@ def format_title(
     segments: list[str] = []
     if settings.show_account_name:
         segments.append(alias if alias else _local_part(active_email))
-    if isinstance(active_usage, dict) and isinstance(active_usage.get("rejected"), dict):
+    refused = isinstance(active_usage, dict) and isinstance(active_usage.get("rejected"), dict)
+    if refused:
         segments.append("rejected (!)")
-    # An idle 5h comes back when the title would have no other figure.
+    # An idle 5h comes back when the title would have no other figure and no (!).
     segments += _title_figures(
         oauth.display_usage(active_usage), settings, now
-    ) or _title_figures(active_usage, settings, now)
+    ) or ([] if refused else _title_figures(active_usage, settings, now))
     if not segments:
         return icon
     return f"{icon} " + " · ".join(segments)

@@ -149,6 +149,7 @@ def test_an_idle_5h_stays_beside_a_7d_that_has_no_figure():
 
 _FABLE = [{"name": "Fable", "pct": 20.0}]
 _SPEND = {"used": 1.0, "limit": 10.0, "pct": 10.0}
+_REFUSED = {"retry_after_s": None, "resets_at": None}
 
 
 @pytest.mark.parametrize(
@@ -157,9 +158,11 @@ _SPEND = {"used": 1.0, "limit": 10.0, "pct": 10.0}
         ("both", {"spend": _SPEND}, "⇄ 5h 0%"),
         ("both", {"seven_day": {"pct": None}, "scoped": _FABLE}, "⇄ 5h 0%"),
         ("5h", {"seven_day": {"pct": 12.0}}, "⇄ 0%"),
+        ("both", {"rejected": _REFUSED}, "⇄ rejected (!)"),
+        ("5h", {"rejected": _REFUSED, "seven_day": {"pct": 100.0}}, "⇄ rejected (!)"),
     ],
 )
-def test_the_title_keeps_an_idle_5h_that_is_its_only_figure(title_pct, others, title):
+def test_the_title_draws_an_idle_5h_only_with_nothing_else_to_show(title_pct, others, title):
     settings = menubar.MenuBarSettings(show_account_name=False, title_pct=title_pct)
     got = {"five_hour": {"pct": 0.0}, **others}
     assert menubar.format_title("a@x.com", got, settings) == title

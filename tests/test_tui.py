@@ -899,6 +899,31 @@ class TestDashboard:
             panel = app.screen.query_one(AccountsPanel).render().plain
             assert "5h 0% · 7d ?" in panel.split("user2@example.com", 1)[1]
 
+    @pytest.mark.parametrize(
+        "extra, mark",
+        [
+            ({"scoped": [{"name": "Fable", "pct": 100.0}]}, "Fable (!)"),
+            ({"rejected": {"retry_after_s": None, "resets_at": None}}, "rejected (!)"),
+        ],
+    )
+    async def test_one_line_row_shows_a_mark_and_no_idle_5h(
+        self, tmp_path, extra, mark
+    ):
+        entry = make_entry(0.0, None)
+        entry.last_good.update(extra)
+        fake = FakeSwitcher(
+            [make_account(1, active=True), make_account(2, entry=entry)], tmp_path
+        )
+        app = make_app(fake)
+        async with app.run_test(size=(100, 32)) as pilot:
+            await settle(pilot)
+            from claude_swap.tui.widgets import AccountsPanel
+
+            panel = app.screen.query_one(AccountsPanel).render().plain
+            row = panel.split("user2@example.com", 1)[1]
+            assert mark in row
+            assert "5h" not in row
+
     async def test_active_card_skips_absent_window_and_shows_scoped(self, tmp_path):
         fake = FakeSwitcher(
             [
