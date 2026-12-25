@@ -13,14 +13,20 @@ import json
 import plistlib
 import sys
 from pathlib import Path
+from unittest.mock import MagicMock
 
 import pytest
 
-from claude_swap import menubar, oauth
+from claude_swap import app_bundle, menubar, oauth
 from claude_swap.autoswitch import ErrorEvent
 from claude_swap.exceptions import ClaudeSwitchError
 from claude_swap.menubar import ENGINE_ERROR_REPEAT_S, should_surface_engine_error
-from claude_swap.switcher import USAGE_API_KEY, USAGE_RELOGIN_REQUIRED
+from claude_swap.switcher import (
+    USAGE_API_KEY,
+    USAGE_RELOGIN_REQUIRED,
+    ClaudeAccountSwitcher,
+)
+from tests.test_switcher import _TWO_ORGS, _managing, _rows
 
 
 # --- notification identity -----------------------------------------------------
@@ -543,11 +549,74 @@ class _FakeAcct:
         self.alias = alias
         self.disabled = disabled
         self.login_expires_at = login_expires_at
+        self.row = {"email": email}
 
 
 class _FakeSnap:
     def __init__(self, accounts):
         self.accounts = accounts
+
+
+@pytest.mark.parametrize("moved", [True, False], ids=["moved", "unchanged"])
+def test_remove_acts_on_the_row_of_its_menu_item(temp_home, monkeypatch, moved):
+    """The snapshot is replaced under a drawn menu: the slot holds another
+    account by the pick, and a third while the dialog is open."""
+    switcher = _managing(_TWO_ORGS)
+    apps, alerts = [], []
+
+    class App:
+        def __init__(self, *_args, **_kwargs):
+            self.menu = MagicMock()
+
+        def run(self):
+            apps.append(self)
+
+    def redraw():
+        apps[0].snapshot = menubar._adapt_snapshot(
+            switcher.accounts_snapshot(fetch=set())
+        )
+
+    def alert(title=None, message="", **_kwargs):
+        alerts.append(message)
+        if moved and title == "Remove account":
+            ClaudeAccountSwitcher().add_account_from_token(
+                "tok-c", "c@x.com", slot=2, assume_yes=True
+            )
+            redraw()
+        return 1
+
+    rumps = MagicMock(App=App, alert=alert)
+    rumps.rumps.NSApp = object()
+    monkeypatch.setitem(sys.modules, "rumps", rumps)
+    monkeypatch.setitem(sys.modules, "AppKit", MagicMock())
+    monkeypatch.setattr(app_bundle, "maybe_reexec", lambda _dir: None)
+    monkeypatch.setattr(app_bundle, "in_bundle", lambda: True)
+    monkeypatch.setattr(menubar, "threading", MagicMock())  # no refresh worker
+    menubar.run(switcher)
+    redraw()
+    rumps.MenuItem.reset_mock()
+    apps[0]._remove_menu(rumps)
+    pick = next(
+        item.kwargs["callback"]
+        for item in rumps.MenuItem.call_args_list
+        if item.args[0].startswith("2  ")
+    )
+    if moved:
+        ClaudeAccountSwitcher().swap_accounts("1", "2")
+        redraw()
+
+    pick(None)
+
+    assert alerts[0].startswith("Remove account 2 (me@x.com [org-two])?")
+    if moved:
+        assert (
+            "Slot 2 now holds c@x.com [personal]; it held me@x.com [org-two]"
+            in alerts[-1]
+        )
+        assert sorted(_rows(switcher)) == ["1", "2"]
+    else:
+        assert len(alerts) == 1
+        assert sorted(_rows(switcher)) == ["1"]
 
 
 def test_account_display_usage_sentinel_note_last_good_or_none():

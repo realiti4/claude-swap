@@ -37,7 +37,8 @@ class ConfirmModal(ModalScreen[bool]):
     def compose(self) -> ComposeResult:
         with Vertical(classes="modal-box"):
             yield Label(self._title, classes="modal-title")
-            yield Static(self._message, classes="modal-body")
+            # Plain text: an organization tag in brackets is not markup.
+            yield Static(self._message, classes="modal-body", markup=False)
             with Horizontal(classes="modal-buttons"):
                 yield Button(self._yes_label, id="yes")
                 yield Button("Cancel", id="no")
