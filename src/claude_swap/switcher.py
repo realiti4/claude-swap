@@ -9473,7 +9473,9 @@ class ClaudeAccountSwitcher:
         - ``(True, False, None)``: accepted, possibly after a refresh that
           the gate has stored.
         - ``(False, True, None)``: dead, and already struck.
-        - ``(None, False, None)``: no answer, or nothing to ask about.
+        - ``(None, False, None)``: no answer, nothing to ask about, or a 401
+          on a login that a running Claude Code holds (the live login, or a
+          ``cswap run`` session on the slot).
         - ``(None, True, stash_state)``: rejected, but not proven dead, so
           nothing is struck and it must not be activated. ``stash_state`` is
           ``None`` when nothing was posted, ``True`` when the successor was
@@ -9489,8 +9491,13 @@ class ClaudeAccountSwitcher:
         live = oauth.probe_oauth_profile_live(access_token)
         if live is not False:
             return live, False, None  # accepted, or no verdict
-        # A real 401 from here on: every return below is `proven_401=True`.
+        # A running Claude Code renews a grant it holds: a refresh here would
+        # replace the token under it and sign it out.
+        if self._live_session_pids(num, email):
+            return None, False, None
         outcome = self.consume_backup_grant(num, email, creds)
+        if outcome.error == "live-login":
+            return None, False, None
         if outcome.error is None and outcome.credentials:
             reprobe_oauth = oauth.extract_oauth_data(outcome.credentials) or {}
             reprobe_token = reprobe_oauth.get("accessToken")

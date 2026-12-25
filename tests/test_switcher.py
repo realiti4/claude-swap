@@ -34,6 +34,7 @@ from claude_swap.usage_store import FetchRecord, UsageEntry, UsageStore
 from claude_swap.macos_keychain import KeychainError
 from claude_swap.models import Platform, normalize_alias
 from claude_swap.paths import get_backup_root, get_credentials_path
+from claude_swap.process_detection import ClaudeSession
 from claude_swap.session import mark_session_stale
 from claude_swap.settings import set_setting, settings_path
 from claude_swap.credentials import ActiveCredentials
@@ -18365,6 +18366,41 @@ class TestSwitchTargetLivenessGuard:
         assert result["reason"] == "target-credential-dead"
         assert self._live(temp_home) == before
         assert self._struck(s)
+
+    def test_a_401_on_a_login_a_session_holds_is_not_refreshed(
+        self, temp_home: Path
+    ):
+        """A refresh would replace the token under the running session."""
+        s = self._two(temp_home)
+        refresh = MagicMock(return_value=self.DEAD)
+        session = ClaudeSession(123, "s", "/srv/app", 0, "interactive", "cli")
+        with patch(
+            "claude_swap.session.scan_live_sessions", return_value=([session], 0)
+        ), patch(self.PROBE, return_value=False), patch(self.REFRESH, refresh):
+            result = s.switch_to("2", json_output=True)
+
+        refresh.assert_not_called()
+        assert result["switched"] is True
+        assert "live session-mode Claude instance" in result["warnings"][0]
+        assert not self._struck(s)
+
+    def test_force_on_the_active_slot_survives_a_401_on_the_live_grant(
+        self, temp_home: Path
+    ):
+        """The live login holds the grant, so renewing it is Claude Code's."""
+        s = self._two(temp_home)
+        expired = json.dumps({"claudeAiOauth": {
+            "accessToken": "sk-1", "refreshToken": "rt-1", "expiresAt": 1,
+        }})
+        s._write_account_credentials("1", "a@example.com", expired)
+        (temp_home / ".claude" / ".credentials.json").write_text(expired)
+        refresh = MagicMock(return_value=self.DEAD)
+        with patch(self.PROBE, return_value=False), patch(self.REFRESH, refresh):
+            result = s.switch_to("1", json_output=True, force=True)
+
+        refresh.assert_not_called()
+        assert result["reason"] == "activated"
+        assert not s._slot_token_dead("1", "a@example.com")
 
     def test_the_same_token_back_is_not_struck(self, temp_home: Path):
         s = self._two(temp_home)
