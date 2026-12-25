@@ -1374,7 +1374,6 @@ class UsageStore:
             if stored is None or fetched_at > stored:
                 row["lastGood"] = usage
                 row["fetchedAt"] = fetched_at
-                row["suspectDrop"] = False  # it was about the reading replaced
                 stored = fetched_at
                 adopted.add(num)
                 deadline = _rejection_deadline(usage, now)

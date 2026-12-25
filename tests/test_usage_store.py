@@ -2081,21 +2081,6 @@ class TestSuspectDrop:
             store.record({"1": FetchRecord(usage=reading)}, IDENT)
             assert store.entries(IDENT)["1"].decision_value() == reading
 
-    def test_an_adopted_reading_is_checked_against_like_a_fetched_one(
-        self, store, clock
-    ):
-        high = self._reading(clock, 0.0, 100.0, 100.0)
-        low = self._reading(clock, 0.0, 0.0, 0.0)
-        store.record({"1": FetchRecord(usage=high)}, IDENT)
-        clock.advance(80.0)
-        store.record({"1": FetchRecord(usage=low)}, IDENT)  # held, stamped
-        clock.advance(80.0)
-        store.adopt({"1": (high, 0.0)}, IDENT)
-        clock.advance(80.0)
-        store.record({"1": FetchRecord(usage=low)}, IDENT)
-        kept = store.entries(IDENT)["1"].decision_value()
-        assert kept["seven_day"] == high["seven_day"]
-
     def test_a_far_lower_window_with_its_reset_ahead_is_held_once(
         self, store, clock, caplog
     ):
@@ -2152,6 +2137,8 @@ class TestSuspectDrop:
         new = self._reading(clock, 0.0, 0.0, 0.0)
         store.record({"1": FetchRecord(usage=new)}, IDENT)
         assert self._stamp(store) is True
+        clock.advance(80.0)
+        store.record({"1": FetchRecord(error="http-429")}, IDENT)
         clock.advance(80.0)
         store.record({"1": FetchRecord(usage=new)}, IDENT)
         assert store.entries(IDENT)["1"].decision_value() == new
