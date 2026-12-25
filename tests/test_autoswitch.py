@@ -2068,6 +2068,26 @@ class TestAdaptiveScheduler:
         assert self._tick(h, counts, usage) is TickOutcome.BLOCKED
         assert counts == read
 
+    def test_all_exhausted_wake_reads_a_plan_due_just_after_it(
+        self, temp_home, monkeypatch
+    ):
+        h = self._harness(temp_home, monkeypatch)
+        reset = _iso_at(h.clock.now + 86400)
+        usage = {num: _usage(100, reset) for num in ("1", "2", "3")}
+        counts: dict[str, int] = {}
+        outcome = self._tick(h, counts, usage)
+        wake = h.engine._next_delay(outcome)
+        assert wake == poll_policy.EXHAUSTED_INTERVAL_S
+
+        # Poll jitter can put a plan a little past that wake.
+        h.switcher._usage_store.set_poll_plan(
+            {"2": (h.clock.now + wake + 30.0, poll_policy.EXHAUSTED_INTERVAL_S)},
+            {"2": ("b@example.com", "")},
+        )
+        h.clock.advance(wake)
+        assert self._tick(h, counts, usage) is TickOutcome.BLOCKED
+        assert counts["2"] == 2
+
     def test_exhausted_candidate_keeps_a_bounded_poll_plan(
         self, temp_home, monkeypatch
     ):
