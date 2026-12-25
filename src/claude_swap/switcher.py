@@ -586,7 +586,18 @@ _LINEAGE_STAMP_JITTER_MS = 5_000
 class ClaudeAccountSwitcher:
     """Multi-account switcher for Claude Code."""
 
-    def __init__(self, debug: bool = False, interactive: bool = False):
+    def __init__(
+        self,
+        debug: bool = False,
+        interactive: bool = False,
+        # Skips the data migrations; the legacy backup directory still moves,
+        # since without the move there is no store to read. A store whose
+        # Keychain migration is still pending shows those slots without
+        # credentials until an ordinary run. A usage pass of a read-only
+        # switcher also renews and saves no login.
+        read_only: bool = False,
+    ):
+        self._read_only = read_only
         self.home = Path.home()
         self.platform = Platform.detect()
         self.backup_dir = get_backup_root()
@@ -680,7 +691,8 @@ class ClaudeAccountSwitcher:
         # aborts construction. No-op on fresh installs / once recorded.
         from claude_swap.migrations import run_migrations
 
-        run_migrations(self)
+        if not read_only:
+            run_migrations(self)
 
     def _is_running_in_container(self) -> bool:
         """Check if running inside a container."""
@@ -2859,7 +2871,7 @@ class ClaudeAccountSwitcher:
         not get the predecessor's uuid stamped on it). Caller must NOT hold
         ``self.lock_file``.
         """
-        if not uuid:
+        if not uuid or self._read_only:
             return
         with FileLock(self.lock_file):
             data = self._get_sequence_data() or {}
@@ -4734,8 +4746,9 @@ class ClaudeAccountSwitcher:
             f"Use account number instead (e.g., cswap --switch-to 1)."
         )
 
-    def _get_sequence_data_migrated(self) -> dict | None:
-        """Get sequence data, ensuring org-field migration has run."""
+    def _get_sequence_data_migrated(self, *, save: bool = True) -> dict | None:
+        """Get sequence data, ensuring org-field migration has run. With
+        ``save=False`` the missing fields are filled in the answer only."""
         data = self._get_sequence_data()
         if not data:
             return data
@@ -4744,20 +4757,20 @@ class ClaudeAccountSwitcher:
             for acc in data.get("accounts", {}).values()
         )
         if needs_migration:
-            self._migrate_org_fields()
-            data = self._get_sequence_data()  # Re-read after migration
+            data = self._migrate_org_fields(save=save)
         return data
 
-    def _migrate_org_fields(self) -> None:
+    def _migrate_org_fields(self, *, save: bool = True) -> dict | None:
         """Backfill organizationUuid/Name for accounts added before org support.
 
         For the currently active account, reads org info from the live config
         (which is authoritative). For inactive accounts, falls back to backup
-        configs. Writes updated fields back to sequence.json.
+        configs. Writes updated fields back to sequence.json unless ``save``
+        is False, and returns the filled data.
         """
         data = self._get_sequence_data()
         if not data:
-            return
+            return data
 
         # Read live config for the currently active account
         live_email = ""
@@ -4805,9 +4818,10 @@ class ClaudeAccountSwitcher:
                 account["organizationName"] = ""
             updated = True
 
-        if updated:
+        if updated and save:
             data["lastUpdated"] = get_timestamp()
             self._write_json(self.sequence_file, data)
+        return data
 
     def add_account(
         self,
@@ -5850,7 +5864,7 @@ class ClaudeAccountSwitcher:
         (:meth:`_active_slot`), and its credentials are that read of the live
         store; every other slot reads its backup copy.
         """
-        data = self._get_sequence_data_migrated() or {}
+        data = self._get_sequence_data_migrated(save=not self._read_only) or {}
         current_identity = self._get_current_account()
 
         active_num = None
@@ -6019,6 +6033,9 @@ class ClaudeAccountSwitcher:
             force_refresh = FetchRecord(
                 error=outcome.error, retry_after_s=outcome.retry_after_s,
             )
+
+        if self._read_only:
+            return _defer(force_refresh)  # all below renews or restores
 
         # Expired (or server-rejected). Before any recovery that would
         # CONSUME a refresh token: a degraded read (the OAuth Keychain
@@ -6715,6 +6732,8 @@ class ClaudeAccountSwitcher:
                         )
                     return
                 self._provenance_warned.discard((account_num, email, "resync"))
+            if self._read_only:
+                return
             with (
                 FileLock(self.lock_file),
                 claude_credentials_lock(),
@@ -6858,7 +6877,7 @@ class ClaudeAccountSwitcher:
             )
             session_creds = None
             has_live_session = False
-        if session_creds and not has_live_session:
+        if session_creds and not has_live_session and not self._read_only:
             # The session has exited, so its family is nobody's to rotate but
             # the store's: adopt the profile head into the backup (which is a
             # consumed generation until then) and take the idle path below,
@@ -6904,8 +6923,10 @@ class ClaudeAccountSwitcher:
                     str(num), email, session_creds, rejected_fp, last_usage
                 )
 
-        if has_live_session or self._is_default_login_from_another_profile(
-            email, org_uuid
+        if (
+            self._read_only
+            or has_live_session
+            or self._is_default_login_from_another_profile(email, org_uuid)
         ):
             # No profile credential to read (wiped under the session, or
             # unreadable): the backup copy serves read-only, and once the
@@ -7086,10 +7107,13 @@ class ClaudeAccountSwitcher:
             entry = entries[num]
             _i = info_by_num[num]
             if self._entry_token_dead(entry, num, _i[1], _i[5], _i[4]):
-                if self._active_login_replaced(entry, _i):
+                # A read-only switcher saves no new sign-in, so it makes no
+                # attempt either: a failed one would start the row's backoff.
+                if not self._read_only and self._active_login_replaced(entry, _i):
                     relogged.add(num)
                 elif (
-                    (fetch is None or num in fetch)
+                    not self._read_only
+                    and (fetch is None or num in fetch)
                     and self._session_login_replaced(entry, _i)
                 ):
                     session_relogged.add(num)

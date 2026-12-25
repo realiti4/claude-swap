@@ -1371,7 +1371,8 @@ Defaults live in settings.json in the backup root; flags override them.
     parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="Evaluate and report, but never switch or write state",
+        help="Evaluate and report, but never switch and never change a login "
+        "or the account list",
     )
     parser.add_argument(
         "--debug",
@@ -1404,7 +1405,8 @@ Defaults live in settings.json in the backup root; flags override them.
         print(f"{stamp}  {line}", flush=True)
 
     try:
-        switcher = ClaudeAccountSwitcher(debug=args.debug)
+        # read_only: a dry run runs no migration either.
+        switcher = ClaudeAccountSwitcher(debug=args.debug, read_only=args.dry_run)
         if sys.platform != "win32":
             if os.geteuid() == 0 and not switcher._is_running_in_container():
                 error("Error: Do not run this script as root (unless running in a container)")
