@@ -86,17 +86,20 @@ def port():
         sock.close()
 
 
+PROXY_KEYS = ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"]
+
+
 def wire(switcher, path, port: int) -> None:
     """Write what the package writes into a config, and its receipt."""
-    proxy = f"http://127.0.0.1:{port}"
-    env = {"HTTPS_PROXY": proxy, "https_proxy": proxy,
-           "CSWAP_PIN_PORT": str(port), "KEEP": "1"}
-    switcher._write_json(path, {"oauthAccount": who("2"), "env": env})
+    wired = dict.fromkeys(PROXY_KEYS, f"http://127.0.0.1:{port}") | {
+        "NODE_EXTRA_CA_CERTS": str(switcher.backup_dir / "pin-proxy" / "ca.pem"),
+        "CSWAP_PIN_PORT": str(port)}
+    switcher._write_json(
+        path, {"oauthAccount": who("2"), "env": wired | {"KEEP": "1"}})
     receipt = pin._receipt(switcher, path)
     receipt.parent.mkdir(parents=True, exist_ok=True)
-    switcher._write_json(receipt, {
-        MARK: ["HTTPS_PROXY", "https_proxy", "CSWAP_PIN_PORT"],
-        f"{MARK}Saved": USERS_PROXY})
+    switcher._write_json(
+        receipt, {MARK: list(wired), f"{MARK}Saved": USERS_PROXY})
 
 
 def assert_undone(path) -> None:
@@ -122,22 +125,45 @@ def test_a_serving_port_is_left_alone(switcher, port, verb):
     assert path.read_bytes() == before
 
 
-def sign_in_elsewhere(switcher, monkeypatch, profile) -> None:
-    """This terminal reads ``profile``, whose login is a third slot."""
+def sign_in(switcher, num: str, **ids) -> None:
+    """The login of the profile this terminal reads becomes ``num``'s."""
+    switcher._write_credentials(json.dumps({"claudeAiOauth": {
+        "accessToken": f"sk-{num}", "refreshToken": f"rt-{num}", **ids}}))
+
+
+def sign_in_elsewhere(switcher, monkeypatch, profile, signed_in="3") -> None:
+    """Add a third slot, then read ``profile``, signed in as ``signed_in``.
+    ``cswap add`` under a second profile records its slot as the active one."""
     email = who("3")["emailAddress"]
-    login = json.dumps({"claudeAiOauth": {
-        "accessToken": "sk-3", "refreshToken": "rt-3"}})
-    switcher._write_account_credentials("3", email, login)
+    switcher._write_account_credentials("3", email, json.dumps({"claudeAiOauth": {
+        "accessToken": "sk-3", "refreshToken": "rt-3"}}))
     switcher._write_account_config(
         "3", email, json.dumps({"oauthAccount": who("3")}))
     data = read(switcher.sequence_file)
     data["accounts"]["3"] = {
         "email": email, "uuid": "uuid-3", "organizationUuid": "org-3"}
     data["sequence"].append(3)
+    data["activeAccountNumber"] = 3
     switcher._write_json(switcher.sequence_file, data)
     profile.mkdir(parents=True)
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(profile))
-    switcher._write_credentials(login)
+    sign_in(switcher, signed_in)
+
+
+def one_answer_package(switcher, monkeypatch, *paths) -> None:
+    """A package that writes the one answer it is given into each of ``paths``
+    without looking, then drops the wiring and the record."""
+    def clear_pin(switcher, everywhere=False):
+        answer = pin._live_login_for_config(switcher)
+        for path in paths:
+            raw = read(path) | {"env": {**USERS_PROXY, "KEEP": "1"}}
+            if answer:
+                raw["oauthAccount"] = answer
+            switcher._write_json(path, raw)
+        record(switcher).unlink()
+        return True, "done"
+
+    stand_in(monkeypatch, clear_pin=clear_pin)
 
 
 def test_of_two_configs_only_the_dead_one_is_undone(switcher, port, temp_home, monkeypatch):
@@ -154,35 +180,98 @@ def test_of_two_configs_only_the_dead_one_is_undone(switcher, port, temp_home, m
 
 @pytest.mark.parametrize("verb, package", [
     ("clear", False), ("ensure", False), ("clear", True)])
-@pytest.mark.parametrize("session", [False, True])
+@pytest.mark.parametrize("session, signed_in", [
+    (False, "3"), (False, "nobody"), (True, "3"), (True, "2")])
 def test_each_config_takes_the_name_of_its_own_login(
-        switcher, port, temp_home, monkeypatch, verb, package, session):
-    """The default config names the recorded slot, a second profile's names
-    its own login, and a session profile's keeps the name it has."""
+        switcher, port, temp_home, monkeypatch, capsys, verb, package, session,
+        signed_in):
+    """A second profile or a session profile, with the pin on slot 2. A login
+    that nothing names leaves its config as it is."""
     default = switcher._get_claude_config_path()
     profile = (switcher.backup_dir / "sessions" / "2" if session
                else temp_home / "profile")
-    sign_in_elsewhere(switcher, monkeypatch, profile)
-    for path in (default, profile / ".claude.json"):
+    sign_in_elsewhere(switcher, monkeypatch, profile, signed_in)
+    paths = default, profile / ".claude.json"
+    for path in paths:
         wire(switcher, path, port())
-
-    def clear_pin(switcher, everywhere=False):
-        # The package takes one answer and may write it into both configs.
-        answer = pin._live_login_for_config(switcher)
-        for path in (default, profile / ".claude.json"):
-            raw = read(path) | {"env": {**USERS_PROXY, "KEEP": "1"}}
-            if answer:
-                raw["oauthAccount"] = answer
-            switcher._write_json(path, raw)
-        record(switcher).unlink()
-        return True, "done"
-
     if package:
-        stand_in(monkeypatch, clear_pin=clear_pin)
+        one_answer_package(switcher, monkeypatch, *paths)
     assert pin.run(switcher, None, **{verb: True}) == 0
     assert read(default)["oauthAccount"] == who("1")
-    assert read(profile / ".claude.json")["oauthAccount"] == who(
-        "2" if session else "3")
+    assert read(paths[1])["oauthAccount"] == who(
+        "2" if signed_in == "nobody" else signed_in)
+    assert ("still names it" in capsys.readouterr().out) is (
+        signed_in == "nobody" and verb == "clear")
+
+
+def test_a_config_that_does_not_name_the_pin_gets_no_answer(
+        switcher, port, monkeypatch):
+    """A sign-in that no slot knows: the recorded slot is not its name."""
+    path = switcher._get_claude_config_path()
+    wire(switcher, path, port())
+    stranger = {"emailAddress": "someone@example.org", "accountUuid": "uuid-s"}
+    switcher._write_json(path, read(path) | {"oauthAccount": stranger})
+    sign_in(switcher, "s")
+    one_answer_package(switcher, monkeypatch, path)
+    assert pin.run(switcher, None, clear=True) == 0
+    assert read(path)["oauthAccount"] == stranger
+
+
+def test_the_logins_are_read_before_the_package_drops_the_record(
+        switcher, port, monkeypatch):
+    """Slot 1's login with the pin's ids on it, which only the record can tell
+    from the pinned account's own."""
+    path = switcher._get_claude_config_path()
+    wire(switcher, path, port())
+    sign_in(switcher, "1", accountUuid="uuid-2", organizationUuid="org-2")
+    stand_in(monkeypatch,
+             clear_pin=lambda _s, _e=False: (record(switcher).unlink(), "done"))
+    assert pin.run(switcher, None, clear=True) == 0
+    assert_undone(path)
+
+
+@pytest.mark.parametrize("recorded, uuids", [(None, True), (9, True), (1, False)])
+def test_a_login_names_its_config_whatever_the_roster_records(
+        switcher, recorded, uuids):
+    """No recorded slot, a recorded slot that is gone, and accounts without an
+    account uuid."""
+    data = read(switcher.sequence_file)
+    data["activeAccountNumber"] = recorded
+    if not uuids:
+        for num, row in data["accounts"].items():
+            row["uuid"] = ""
+            stored = who(num)
+            del stored["accountUuid"]
+            switcher._write_account_config(
+                num, row["email"], json.dumps({"oauthAccount": stored}))
+    switcher._write_json(switcher.sequence_file, data)
+    path = switcher._get_claude_config_path()
+    switcher._write_json(path, {"oauthAccount": who("2")})
+    pin.run(switcher, None, clear=True)
+    assert read(path)["oauthAccount"]["emailAddress"] == who("1")["emailAddress"]
+
+
+@pytest.mark.parametrize("how", ["package", "undo", "wiring left", "stuck"])
+def test_a_clear_removes_the_packages_memo_of_the_pinned_name(
+        switcher, port, monkeypatch, capsys, how):
+    """A switch writes that name back for as long as the file is there."""
+    path = switcher._get_claude_config_path()
+    wire(switcher, path, port())
+    memo = switcher.backup_dir / "pin-proxy" / "pin-identity.json"
+    memo.parent.mkdir()
+    if how == "stuck":
+        (memo / "in-the-way").mkdir(parents=True)
+    else:
+        memo.write_text(json.dumps(who("2")))
+    if how == "wiring left":
+        pin._receipt(switcher, path).unlink()
+    if how == "package":
+        one_answer_package(switcher, monkeypatch, path)
+
+    ok = how in ("package", "undo")
+    assert pin.run(switcher, None, clear=True) == (0 if ok else 1)
+    assert memo.exists() is not ok
+    assert (str(memo) in capsys.readouterr().out) is (how == "stuck")
 
 
 @pytest.mark.parametrize("stored_org, here, renamed", [
@@ -191,6 +280,8 @@ def test_each_config_takes_the_name_of_its_own_login(
     # One person's accounts in two organizations share a uuid.
     ("org-2", {**who("2"), "organizationUuid": "org-other"}, False),
     ("org-2", {**who("2"), "accountUuid": "uuid-elsewhere"}, False),
+    # The same person's personal account, which is a slot of its own.
+    ("org-2", {**who("2"), "organizationUuid": ""}, False),
 ])
 def test_the_account_id_decides_whose_name_a_config_carries(
         switcher, stored_org, here, renamed):
@@ -199,6 +290,12 @@ def test_the_account_id_decides_whose_name_a_config_carries(
         del stored["organizationUuid"]
     switcher._write_account_config(
         "2", stored["emailAddress"], json.dumps({"oauthAccount": stored}))
+    if here["organizationUuid"] == "":
+        data = read(switcher.sequence_file)
+        data["accounts"]["3"] = {
+            "email": here["emailAddress"], "uuid": here["accountUuid"],
+            "organizationUuid": ""}
+        switcher._write_json(switcher.sequence_file, data)
     path = switcher._get_claude_config_path()
     switcher._write_json(path, {"oauthAccount": here})
     pin.run(switcher, None, clear=True)
@@ -211,15 +308,18 @@ def test_the_account_id_decides_whose_name_a_config_carries(
     "http://127.0.0.1:{port}0",
 ])
 @pytest.mark.parametrize("verb", ["clear", "ensure"])
-def test_a_proxy_pointed_elsewhere_since_the_wiring_stays(switcher, port, verb, theirs):
+@pytest.mark.parametrize("key", PROXY_KEYS)
+def test_a_proxy_pointed_elsewhere_since_the_wiring_stays(
+        switcher, port, verb, theirs, key):
     path = switcher._get_claude_config_path()
     dead = port()
     wire(switcher, path, dead)
     raw = read(path)
-    raw["env"]["HTTPS_PROXY"] = theirs.format(port=dead)
+    raw["env"][key] = theirs.format(port=dead)
     switcher._write_json(path, raw)
     assert pin.run(switcher, None, **{verb: True}) == 0
-    assert read(path)["env"] == {"HTTPS_PROXY": theirs.format(port=dead), "KEEP": "1"}
+    assert read(path)["env"] == {
+        **USERS_PROXY, key: theirs.format(port=dead), "KEEP": "1"}
 
 
 @pytest.mark.parametrize("recorded", [True, False])
@@ -246,6 +346,7 @@ def test_a_port_without_a_receipt_is_named_and_never_called_cleared(
     for named in (str(path), "HTTPS_PROXY", "https_proxy", "CSWAP_PIN_PORT"):
         assert named in said
     assert str(dead) not in said and "127.0.0.1" not in said
+    assert said.strip().endswith("then run `cswap pin --clear` again")
     assert read(path)["env"] == env
     assert (pin._raw_pin_record(switcher) is not None) is recorded
 
@@ -403,7 +504,7 @@ def test_without_a_usable_package_only_the_undo_answers(unusable, switcher, port
     ("uv", False, "uv tool install --force"),
     ("pipx", False, "pipx install --force"),
     (None, False, "pip install"),
-    ("uv", True, "uv tool install --force"),
+    ("uv", True, "uv tool install --force --reinstall"),
     ("pipx", True, "pipx install --force"),
     (None, True, "pip install --force-reinstall"),
 ])

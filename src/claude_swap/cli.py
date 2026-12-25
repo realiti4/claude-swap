@@ -114,12 +114,15 @@ def _translate_subcommand(argv: list[str]) -> list[str]:
 
 def _install_pin(*, broken: bool = False) -> str:
     """The command that adds the ``pin`` extra to an install that is already
-    there, which uv and pipx leave alone without ``--force``."""
+    there, which uv and pipx leave alone without ``--force``. A damaged package
+    that satisfies the requirement is replaced only by a reinstall."""
     from claude_swap.update_check import _detect_install_method
 
-    command = {"uv": "uv tool install --force", "pipx": "pipx install --force"}.get(
-        _detect_install_method() or "",
-        "pip install --force-reinstall" if broken else "pip install")
+    command = {
+        "uv": "uv tool install --force" + (" --reinstall" if broken else ""),
+        "pipx": "pipx install --force",
+    }.get(_detect_install_method() or "",
+          "pip install" + (" --force-reinstall" if broken else ""))
     return f"{command} 'claude-swap[pin]'"
 
 
