@@ -365,6 +365,13 @@ def _usable_in(avail: oauth.Availability | None, now: float) -> str | None:
     return oauth.format_countdown(avail.resets_ts - now)
 
 
+def _with_own_line(layout: BarLayout | None, policy: AccountPolicy) -> BarLayout | None:
+    """``layout`` with one account's own switch threshold, where it has one."""
+    if layout is None or policy.threshold is None:
+        return layout
+    return dataclasses.replace(layout, threshold=policy.threshold)
+
+
 def _usage_entry_lines(
     entry: UsageEntry,
     login_expires_at: float | None = None,
@@ -7945,7 +7952,8 @@ class ClaudeAccountSwitcher:
                     markers += f" {muted(f'· usable in {usable_in}')}"
                 print(f"  {num}: {label}{tag}{markers}")
             login_expires_at = oauth.login_expires_at_epoch(creds)
-            for line in _usage_entry_lines(entries[str(num)], login_expires_at, num, layout):
+            own = _with_own_line(layout, self._policy_from_data(seq_data, str(num)))
+            for line in _usage_entry_lines(entries[str(num)], login_expires_at, num, own):
                 print(f"     {line}")
 
             if show_token_status:
@@ -8016,7 +8024,8 @@ class ClaudeAccountSwitcher:
         login expiry). None, for the plain layout, when stdout is not a
         terminal (``list_view``) or when the widest row would not fit the
         window even with the shortest bar. The ticks mark the switch lines
-        poll planning uses."""
+        poll planning uses, until ``_with_own_line`` puts an account's own
+        threshold in."""
         from claude_swap import printer
 
         if not printer.stdout_is_terminal():
@@ -8165,7 +8174,10 @@ class ClaudeAccountSwitcher:
             entry, login_expires_at = self._active_account_usage(
                 account_num, email, org_uuid, live
             )
-            layout = self._bar_layout(indent=2, blocks=[(entry, login_expires_at)])
+            layout = _with_own_line(
+                self._bar_layout(indent=2, blocks=[(entry, login_expires_at)]),
+                self._policy_from_data(data, account_num),
+            )
             for line in _usage_entry_lines(entry, login_expires_at, account_num, layout):
                 print(f"  {line}")
         elif self._find_account_slot(data, current_email, current_org_uuid):
