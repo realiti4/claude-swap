@@ -3075,9 +3075,8 @@ class ClaudeAccountSwitcher:
                         profile
                         # A marked profile's credentials are presumed stale
                         # (backup changed under the live session, e.g. a
-                        # deliberate re-add/import, or a Keychain item stayed
-                        # when its login was dropped): never let it supersede
-                        # the backup.
+                        # deliberate re-add/import, or its login could not be
+                        # dropped): never let it supersede the backup.
                         and not is_session_stale(sdir)
                         and not session_identity_drifted(sdir, email, org_uuid)
                     ):
@@ -3794,9 +3793,9 @@ class ClaudeAccountSwitcher:
 
         Three shapes answer None outright: a profile that an in-session
         /login re-pointed at another account (a different family, not a
-        newer generation of this one); a profile flagged stale (its login is
-        retired, under a live session or with a Keychain item left behind,
-        and cswap has already decided it re-bootstraps); and anything
+        newer generation of this one); a profile flagged stale (retired under
+        a live session, or its login could not be dropped, and cswap has
+        already decided it re-bootstraps); and anything
         unreadable, because a read error is not evidence of drift. An
         unreadable identity file is the one exception:
         like ``session_identity_drifted`` it reads as "not drift" here, so

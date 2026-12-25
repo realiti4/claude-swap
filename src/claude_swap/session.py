@@ -150,9 +150,9 @@ QUARANTINE_DIRNAME = "history-conflicts"
 
 # Deferred-invalidation marker: the backup moved to a login the profile does
 # not hold while a session was live (we never pull credentials out from under
-# a running claude), or a Keychain item the profile is read through was left
-# behind when its login was dropped. Either way it must be re-bootstrapped on
-# the next non-live `cswap run` even if it still passes the local reuse check.
+# a running claude), or the profile's login could not be dropped. Either way it
+# must be re-bootstrapped on the next non-live `cswap run` even if it still
+# passes the local reuse check.
 STALE_MARKER = ".cswap-stale-credentials"
 
 # The user-scope MCP key mirrored from the default profile's .claude.json.
@@ -1204,9 +1204,9 @@ class SessionManager:
         session_dir = session_dir_for(self.switcher.backup_dir, account_num, email)
 
         # Deferred invalidation: backup credentials changed while this profile
-        # was live, or a Keychain item stayed when its login was dropped, so
-        # its credentials are presumed stale even if they still pass the local
-        # reuse check. Honored only when no session is live:
+        # was live, or its login could not be dropped, so its credentials are
+        # presumed stale even if they still pass the local reuse check.
+        # Honored only when no session is live:
         # a second `cswap run` joining a live session must not invalidate
         # under the running claude (the marker survives for later).
         stale = is_session_stale(session_dir) and profile_is_quiescent(session_dir)
@@ -1558,12 +1558,13 @@ class SessionManager:
 
     @staticmethod
     def _unreadable_backup_error(account_num: str) -> SessionError:
-        # The switch path's message; same reason not to send the user to a
-        # re-add over a locked Keychain.
+        # An unreadable login is not a missing one: never send the user to a
+        # re-add over it.
         return SessionError(
-            f"Account-{account_num}'s backup is in the macOS Keychain "
-            f"but it is unreadable right now (locked or no GUI "
-            f"session). Retry from a GUI terminal; do not re-add."
+            f"Account-{account_num}'s stored login cannot be read right now. "
+            "If the macOS Keychain is locked or there is no GUI session, retry "
+            "from a GUI terminal. If its credential file cannot be read, fix "
+            "access to the file and retry. Do not re-add."
         )
 
     @staticmethod

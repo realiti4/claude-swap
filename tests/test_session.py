@@ -729,7 +729,7 @@ class TestBootstrap:
             lambda *a: next(answers, None) or read(*a),
         )
 
-        with pytest.raises(SessionError, match="backup is in the macOS Keychain"):
+        with pytest.raises(SessionError, match="stored login cannot be read"):
             manager.setup_session("2", share=False)
 
         assert session_mod.read_session_credentials(session_dir) == ROTATED_CREDS
