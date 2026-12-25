@@ -29,7 +29,12 @@ from claude_swap.autoswitch import (
     UnquarantineEvent,
     pct_label,
 )
-from claude_swap.json_output import USAGE_FOREIGN_CREDENTIAL, USAGE_TOKEN_EXPIRED
+from claude_swap.exceptions import TargetSlotError
+from claude_swap.json_output import (
+    USAGE_FOREIGN_CREDENTIAL,
+    USAGE_TOKEN_EXPIRED,
+    error_envelope,
+)
 from claude_swap.usage_store import BACKOFF_CAP_S, FetchRecord, UsageEntry
 from claude_swap.models import Platform
 from claude_swap.settings import AutoSwitchSettings, settings_path
@@ -8284,3 +8289,141 @@ class TestHeaderProbeReadings:
         })
         assert outcome is TickOutcome.SWITCHED
         assert h.active_number() == 3
+
+
+class TestASlotFaultIsPassedOver:
+    """`switch_to` can refuse one target for a fact about that slot alone, before
+    anything reaches the live login: the tick takes the next candidate."""
+
+    FAULTS = {
+        "torn-config": "Invalid backup config",
+        "no-oauth-account": "Invalid oauthAccount in backup",
+        "profile-ahead": "has a session profile whose credential has rotated past",
+        "backup-unreadable": "backup is in the macOS Keychain",
+    }
+
+    @staticmethod
+    def _harness(temp_home, seats=(1, 2, 3)) -> EngineHarness:
+        h = EngineHarness(temp_home)
+        for n in seats:
+            h.seed(n, f"acct{n}@example.invalid", expires_at=99_999_999_999_999)
+        h.make_live("acct1@example.invalid", 1)
+        return h
+
+    @staticmethod
+    def _break_slot_2(h, monkeypatch, fault) -> None:
+        def for_slot_2(name, answer):
+            real = getattr(h.switcher, name)
+            monkeypatch.setattr(
+                h.switcher, name,
+                lambda num, *a, **k: (
+                    answer() if num == "2" else real(num, *a, **k)
+                ),
+            )
+
+        if fault == "profile-ahead":
+            # The profile rotated past the backup and its adoption is undecidable.
+            for_slot_2("_adopt_session_credential", lambda: None)
+            for_slot_2("_session_profile_ahead", lambda: "{}")
+        elif fault == "backup-unreadable":
+            for_slot_2("_read_account_credentials_ex", lambda: ("", True))
+        else:
+            config = "{torn" if fault == "torn-config" else "{}"
+            h.switcher._write_account_config(
+                "2", "acct2@example.invalid", config
+            )
+
+    @staticmethod
+    def _live(h) -> str:
+        return (h.temp_home / ".claude" / ".credentials.json").read_text()
+
+    @pytest.mark.parametrize("fault", [
+        "torn-config", "no-oauth-account", "profile-ahead",
+    ])
+    def test_the_next_candidate_is_landed_on(self, temp_home, monkeypatch, fault):
+        h = self._harness(temp_home)
+        self._break_slot_2(h, monkeypatch, fault)
+
+        usage = {"1": _usage(96), "2": _usage(5), "3": _usage(30)}
+        assert h.tick_with_usage(usage) is TickOutcome.SWITCHED
+
+        assert h.active_number() == 3
+        assert "2" not in h.state().get("quarantine", {})
+        skipped = next(e for e in h.events if isinstance(e, NoSwitchEvent))
+        assert skipped.reason == "target-unusable"
+        assert skipped.detail.startswith("Account-2")
+        assert self.FAULTS[fault] in skipped.detail
+
+    def test_a_torn_config_leaves_no_stash_row(self, temp_home, monkeypatch):
+        # The live login is not slot 1's stored one and carries nothing that
+        # says whose it is, so a switch away keeps it in the stash: once, for
+        # the target it lands on.
+        h = self._harness(temp_home, seats=(1, 2, 3, 4))
+        (temp_home / ".claude" / ".credentials.json").write_text(json.dumps({
+            "claudeAiOauth": {"accessToken": "sk-live", "refreshToken": "rt-live"},
+        }))
+        for num in ("2", "3"):
+            h.switcher._write_account_config(
+                num, f"acct{num}@example.invalid", "{torn"
+            )
+        usage = {
+            "1": _usage(96), "2": _usage(5), "3": _usage(10), "4": _usage(30),
+        }
+
+        assert h.tick_with_usage(usage) is TickOutcome.SWITCHED
+
+        assert h.active_number() == 4
+        assert len(h.switcher.list_unclaimed_credentials()) == 1
+
+    def test_no_usable_candidate_blocks_without_spinning(
+        self, temp_home, monkeypatch
+    ):
+        h = self._harness(temp_home, seats=(1, 2))
+        self._break_slot_2(h, monkeypatch, "torn-config")
+        before = self._live(h)
+
+        outcome = h.tick_with_usage({"1": _usage(100), "2": _usage(10)})
+
+        assert outcome is TickOutcome.BLOCKED
+        assert (h.active_number(), self._live(h)) == (1, before)
+        assert [e.reason for e in h.events if isinstance(e, NoSwitchEvent)] == [
+            "target-unusable", "no-viable-target",
+        ]
+        # The ordinary cadence, jitter aside, not a retry at once.
+        assert h.engine._next_delay(outcome) >= 0.9 * h.settings.interval_seconds
+
+    def test_a_rolled_back_switch_still_ends_the_tick(
+        self, temp_home, monkeypatch
+    ):
+        h = self._harness(temp_home)
+        config_path = h.switcher._get_claude_config_path()
+        write_json = h.switcher._write_json
+
+        def fail_the_live_config(path, data):
+            if path == config_path:
+                raise OSError("disk full")
+            write_json(path, data)
+
+        monkeypatch.setattr(h.switcher, "_write_json", fail_the_live_config)
+        usage = {"1": _usage(100), "2": _usage(10), "3": _usage(30)}
+
+        assert h.tick_with_usage(usage) is TickOutcome.ERROR
+
+        assert h.active_number() == 1
+        error = next(e for e in h.events if isinstance(e, ErrorEvent))
+        assert "rolled back" in error.message
+        assert not [e for e in h.events if isinstance(e, NoSwitchEvent)]
+
+    @pytest.mark.parametrize("fault", ["torn-config", "backup-unreadable"])
+    def test_a_hand_switch_still_raises_it_as_a_switch_error(
+        self, temp_home, monkeypatch, fault
+    ):
+        h = self._harness(temp_home)
+        self._break_slot_2(h, monkeypatch, fault)
+        before = self._live(h)
+
+        with pytest.raises(TargetSlotError, match=self.FAULTS[fault]) as raised:
+            h.switcher.switch_to("2", json_output=True)
+
+        assert error_envelope(raised.value)["error"]["type"] == "SwitchError"
+        assert self._live(h) == before
