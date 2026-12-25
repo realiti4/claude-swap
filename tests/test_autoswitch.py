@@ -7791,6 +7791,7 @@ class TestFreshenRoutesThroughGate:
         # and still lose to consume-busy exactly like store-unmirrored did.
         for actionable, needle in (
             ("lineage-condemned", "condemned as"),
+            ("foreign-lineage", "confirmed another account's"),
             ("identity-unreadable", "could not be read"),
             ("profile-unreadable", "Keychain item"),
         ):
@@ -7893,6 +7894,22 @@ class TestFreshenRoutesThroughGate:
             f"got {status!r}: a condemned lineage read as network trouble"
         )
         assert status == "lineage-condemned"
+
+    def test_a_grant_refused_at_the_post_is_not_reported_as_network_trouble(
+        self, temp_home
+    ):
+        """The same finding can arrive at the POST itself, as
+        ``foreign-lineage``."""
+        harness = EngineHarness(temp_home)
+        harness.seed(2, "b@example.com", expires_at=1)
+
+        with patch.object(
+            harness.switcher, "consume_backup_grant",
+            return_value=oauth.RefreshOutcome(None, "foreign-lineage"),
+        ):
+            status = harness.engine._freshen_target("2", "b@example.com")
+
+        assert status == "foreign-lineage"
 
 
 

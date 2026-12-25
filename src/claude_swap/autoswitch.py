@@ -107,6 +107,9 @@ _SYSTEMIC_MESSAGES = {
                         "back; fix the storage failure, then retry",
     "lineage-condemned": "the slot's stored credential was condemned as "
                         "another account's — `cswap add` replaces it",
+    "foreign-lineage": "this slot's stored login is confirmed another "
+                        "account's: log in to this slot's account, then run "
+                        "`cswap add --slot` with its number",
     "identity-unreadable": "the slot's session profile identity could not "
                         "be read — a login rewrites it, or `cswap add` "
                         "replaces the stored credential",
