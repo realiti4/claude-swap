@@ -887,7 +887,10 @@ class TestBootstrap:
         )
         before = creds.read_bytes(), config.read_bytes()
 
-        with pytest.raises(SessionError, match=rf"PID {os.getpid()}\b"):
+        with pytest.raises(
+            SessionError,
+            match=rf"signed in to another account .*\(PID {os.getpid()}\)",
+        ):
             manager.setup_session("2", share=False)
 
         assert (creds.read_bytes(), config.read_bytes()) == before
@@ -897,6 +900,26 @@ class TestBootstrap:
 
         assert creds.read_text() == ROTATED_CREDS
         assert read_session_identity(session_dir) == (ACCOUNT_EMAIL, ORG_UUID)
+
+    def test_a_live_profile_on_its_own_account_with_no_login_is_seeded(
+        self, manager, seeded_switcher, auth_status_tracks_seed, refresh_rotates,
+        monkeypatch,
+    ):
+        """A running session does not stop the seed of a profile that names
+        the slot's account and holds no login."""
+        # A refusal would look up the session's host with `ps`.
+        monkeypatch.setattr(
+            session_mod, "session_hosts", lambda s: [SessionHost()] * len(s)
+        )
+        session_dir = session_dir_for(
+            seeded_switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
+        )
+        make_live(session_dir)
+        (session_dir / ".claude.json").write_text(CONFIG)
+
+        manager.setup_session("2", share=False)
+
+        assert (session_dir / ".credentials.json").read_text() == ROTATED_CREDS
 
     def test_new_login_stored_while_a_session_ran_replaces_its_later_refresh(
         self, manager, seeded_switcher, auth_status_tracks_seed, token_endpoint
