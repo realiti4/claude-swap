@@ -7069,12 +7069,12 @@ class ClaudeAccountSwitcher:
         is persisted (``_persist_poll_plans``), making every surface inherit
         the same plan. A failed fetch only updates the entry's error/backoff
         fields, so the last-good measurement keeps being served
-        (stale-on-error). ``read_only=True`` still runs the dead-token and
-        expired-credential SCANS below (both pure reads, so a quarantined or
-        expired slot still reports its sentinel), but skips every WRITE: no
-        login adopt, no stale-strike clear, no reserve claim, no fetch --
-        nothing is adopted and no refresh grant is consumed.
+        (stale-on-error). ``read_only`` serves the store as it is, with the
+        dead-login and expired-token sentinels: nothing is claimed, fetched
+        or saved.
         """
+        if read_only:
+            fetch = set()  # an empty set claims no slot, so nothing is fetched
         store = self._usage_store
         identities = {
             str(num): (email, org_uuid or "")
@@ -7105,11 +7105,10 @@ class ClaudeAccountSwitcher:
             entry = entries[num]
             _i = info_by_num[num]
             if self._entry_token_dead(entry, num, _i[1], _i[5], _i[4]):
-                if not read_only and self._active_login_replaced(entry, _i):
+                if self._active_login_replaced(entry, _i):
                     relogged.add(num)
                 elif (
-                    not read_only
-                    and (fetch is None or num in fetch)
+                    (fetch is None or num in fetch)
                     and self._session_login_replaced(entry, _i)
                 ):
                     session_relogged.add(num)
@@ -7128,33 +7127,6 @@ class ClaudeAccountSwitcher:
                     [num], {num: identities[num]}, claims={}
                 )
                 entries = store.entries(identities, models)
-
-        now = store.clock()
-        if read_only:
-            # An expired ACTIVE credential gets the same read-only treatment:
-            # a pure read (no reserve claim, no fetch path runs to surface it
-            # otherwise), so it must be checked here rather than left to the
-            # claims-gated loop below, which read-only never reaches.
-            for num, info in info_by_num.items():
-                if num in sentinels or not info[4]:  # info[4] = is_active
-                    continue
-                if entries[num].held(now):
-                    # Held for another machine's reading: that reading, not
-                    # this token's expiry, is what the row reports. Agrees
-                    # with the write-capable path's own held exemption below.
-                    continue
-                active_oauth = oauth.extract_oauth_data(info[5])
-                if active_oauth and oauth.is_oauth_token_expired(
-                    active_oauth.get("expiresAt")
-                ):
-                    sentinels[num] = USAGE_TOKEN_EXPIRED
-            # Skip the reserve claim and the fetch pool:
-            # read-only means the store is served as-is, so no login is
-            # adopted and no refresh grant is consumed.
-            return {
-                num: with_sentinel(entries[num], sentinels.get(num))
-                for num in info_by_num
-            }
         requested = [
             num
             for num in info_by_num
@@ -7188,6 +7160,7 @@ class ClaudeAccountSwitcher:
         # state so the auto engine idle-holds instead of counting the gap
         # toward a spurious failover (Finding 2). When the gate lifts, the
         # fetch path refreshes the token and the sentinel clears itself.
+        now = store.clock()
         for num, info in info_by_num.items():
             if num in sentinels or not info[4]:  # info[4] = is_active
                 continue

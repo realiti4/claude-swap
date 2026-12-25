@@ -607,9 +607,10 @@ class TestStatusJson:
         }})
         info = (1, "owner@example.com", "", "", True, expired, "")
 
-        entries = sw._collect_usage_entries([info], fetch=set(), read_only=True)
+        entries = sw._collect_usage_entries([info], read_only=True)
 
         assert entries["1"].sentinel == USAGE_TOKEN_EXPIRED
+        assert entries["1"].last_attempt_at is None  # no fetch was claimed
 
 
 # --------------------------------------------------------------------------- #
