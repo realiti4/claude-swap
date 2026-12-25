@@ -92,6 +92,8 @@ Read next: the module docstrings of `usage_store.py`, `poll_policy.py` and `snap
 4. replaces `oauthAccount` in the live `.claude.json`, leaving the rest of the file alone;
 5. records the new active slot in `sequence.json`.
 
+A target with no stored login has nothing to write: on a switch a person named, the live login is stashed and cleared instead, and `/login` fills the slot (`_switch_to_empty_slot`).
+
 A failure rolls the earlier steps back. Everything under the locks is local I/O; the identity lookup that step 1 needs is fetched before the locks are taken.
 
 Read next: the module docstring of `claude_locks.py`, and the docstring of `_classify_outgoing_credential`.

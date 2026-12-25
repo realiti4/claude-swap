@@ -700,7 +700,10 @@ class CredentialStore:
         one: the unsuffixed item, for a user who has never logged in with the
         variable set. See :func:`_active_oauth_keychain_services`. Returns
         ``(value, failed)`` as :meth:`_read_active_oauth_keychain` does.
+        Off macOS there is no Keychain.
         """
+        if self._host.platform != Platform.MACOS:
+            return None, False
         for service in _active_oauth_keychain_services()[1:]:
             value, failed = self._read_one_oauth_keychain(service)
             if value:
@@ -895,6 +898,34 @@ class CredentialStore:
                 return key
         return ""
 
+    def _read_managed_keys(self) -> tuple[list[str], bool]:
+        """Every managed API key :meth:`_clear_managed_key` would remove, and
+        whether one of its places could not be read.
+
+        The Keychain item is asked whatever the profile and the routing state,
+        as the clear deletes it whatever they are.
+        """
+        keys: list[str] = []
+        unreadable = False
+        if self._host.platform == Platform.MACOS:
+            try:
+                value = macos_keychain.get_password(
+                    CLAUDE_CODE_MANAGED_KEYCHAIN_SERVICE,
+                    macos_keychain.keychain_account_name(),
+                )
+            except macos_keychain.KEYCHAIN_ERRORS as e:
+                self._host._logger.warning(f"Managed-key Keychain read failed: {e}")
+                unreadable = True
+            else:
+                if value:
+                    keys.append(value)
+        cfg = self._read_global_config()
+        if cfg is None:
+            unreadable = unreadable or get_global_config_path().exists()
+        elif isinstance(cfg.get("primaryApiKey"), str) and cfg["primaryApiKey"]:
+            keys.append(cfg["primaryApiKey"])
+        return keys, unreadable
+
     def _read_global_config(self) -> dict | None:
         """Read and parse ``~/.claude.json``, or None when absent/unreadable."""
         path = get_global_config_path()
@@ -1075,7 +1106,7 @@ class CredentialStore:
             "keychain" if wrote_to_keychain else "file"
         )
 
-    def _clear_managed_key(self) -> None:
+    def _clear_managed_key(self) -> bool:
         """Clear any active managed API key (Claude Code ``removeApiKey`` semantics).
 
         Deletes the macOS Keychain "Claude Code" item (best-effort) and drops
@@ -1094,7 +1125,10 @@ class CredentialStore:
         activated OAuth credential is a live cross-account key that bills
         per token while it lies, and a caller/log reader must be able to
         tell "nothing to clear" from "could not check".
+
+        Returns False when a key may survive, an unreadable config included.
         """
+        cleared = True
         if self._host.platform == Platform.MACOS:
             try:
                 macos_keychain.delete_password(
@@ -1102,7 +1136,7 @@ class CredentialStore:
                     macos_keychain.keychain_account_name(),
                 )
             except Exception:
-                pass  # best-effort; a down Keychain can't be cleaned now
+                cleared = False  # best-effort; a down Keychain can't be cleaned
         cfg = self._read_global_config()
         if cfg is None and get_global_config_path().exists():
             self._host._logger.warning(
@@ -1110,7 +1144,7 @@ class CredentialStore:
                 "but could not be read (unreadable, not absent) — leaving "
                 "it in place rather than overwriting it unread"
             )
-            return
+            return False
         if cfg is not None and cfg.get("primaryApiKey") is not None:
             def _drop(c: dict) -> None:
                 c.pop("primaryApiKey", None)
@@ -1119,13 +1153,18 @@ class CredentialStore:
                 self._update_global_config(_drop)
             except Exception as e:
                 self._host._logger.warning(f"Failed to clear primaryApiKey: {e}")
+                cleared = False
+        return cleared
 
-    def _clear_oauth_credential(self) -> None:
+    def _clear_oauth_credential(self) -> bool:
         """Clear the active OAuth credential — Keychain item and plaintext file.
 
         Best-effort: a down Keychain or missing file is fine. Removing
         ``.credentials.json`` stops Claude Code from falling back to a stale OAuth
         login over the just-activated API key.
+
+        Returns the Keychain delete's verdict: under a pinned file mode no
+        later read asks the Keychain.
 
         WE remove the file here, so its absence says nothing about Claude Code
         having moved the credential to the Keychain — the premise
@@ -1133,13 +1172,14 @@ class CredentialStore:
         """
         with self._pin_lock:
             self._pinned_to_oauth_file = False
-        self._delete_active_keychain_entry()
+        cleared = self._delete_active_keychain_entry()
         cred_file = get_credentials_path()
         try:
             if cred_file.exists():
                 cred_file.unlink()
         except OSError as e:
             self._host._logger.warning(f"Failed to remove credentials file: {e}")
+        return cleared
 
     def _write_oauth_credentials(self, credentials: str) -> None:
         """Write Claude Code's active OAuth credentials.

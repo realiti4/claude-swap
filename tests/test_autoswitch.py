@@ -330,6 +330,26 @@ class TestDecisionTable:
         assert switch.to_ref == {"number": 3, "email": "c@example.com"}
         assert harness.state()["lastSwitchTo"] == "3"
 
+    def test_a_target_whose_login_vanished_is_not_landed_on(self, harness):
+        """A person may land on an empty slot; the engine may not."""
+        switcher = harness.switcher
+        live = harness.temp_home / ".claude" / ".credentials.json"
+        before = live.read_text()
+        switch_to = switcher.switch_to
+
+        def vanished(number, **kwargs):
+            switcher._delete_account_credentials(number, "c@example.com")
+            return switch_to(number, **kwargs)
+
+        with patch.object(switcher, "switch_to", vanished):
+            outcome = harness.tick_with_usage({
+                "1": _usage(95), "2": _usage(40), "3": _usage(20),
+            })
+
+        assert outcome is TickOutcome.ERROR
+        assert live.read_text() == before
+        assert harness.active_number() == 1
+
     def test_no_active_account(self, temp_home):
         h = EngineHarness(temp_home)
         assert h.engine.tick() is TickOutcome.NO_ACTION

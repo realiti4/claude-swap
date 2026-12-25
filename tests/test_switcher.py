@@ -33,7 +33,11 @@ from claude_swap.exceptions import (
 from claude_swap.usage_store import FetchRecord, UsageEntry, UsageStore
 from claude_swap.macos_keychain import KeychainError
 from claude_swap.models import Platform, normalize_alias
-from claude_swap.paths import get_backup_root, get_credentials_path
+from claude_swap.paths import (
+    get_backup_root,
+    get_credentials_path,
+    get_global_config_path,
+)
 from claude_swap.session import mark_session_stale
 from claude_swap.settings import set_setting, settings_path
 from claude_swap.credentials import ActiveCredentials
@@ -2660,7 +2664,8 @@ class TestListAccountsUsage:
             switcher.list_accounts()
 
         output = capsys.readouterr().out
-        assert "no credentials" in output
+        assert "no stored login" in output
+        assert "switch here" in output
 
     def test_list_never_writes_live_while_claude_code_running(
         self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict
@@ -7738,31 +7743,6 @@ class TestSwitchSkipsBrokenSlots:
         data = s._get_sequence_data()
         assert data["activeAccountNumber"] == 1
 
-    def test_switch_to_missing_credentials_actionable_error(self, temp_home: Path):
-        """switch_to a broken target raises with the new credentials message."""
-        from claude_swap.exceptions import SwitchError
-
-        s = self._setup(temp_home)
-        self._seed(s, 1, "a@example.com")
-        self._seed(s, 2, "b@example.com", creds=False)
-
-        live_creds = json.dumps({
-            "claudeAiOauth": {
-                "accessToken": "sk-live-1",
-                "refreshToken": "rt-live-1",
-            },
-        })
-        (temp_home / ".claude" / ".credentials.json").write_text(live_creds)
-        (temp_home / ".claude.json").write_text(json.dumps({
-            "oauthAccount": {
-                "emailAddress": "a@example.com",
-                "accountUuid": "uuid-1",
-            },
-        }))
-
-        with pytest.raises(SwitchError, match="has no stored credentials"):
-            s.switch_to("2")
-
     def test_switch_to_missing_config_actionable_error(self, temp_home: Path):
         """switch_to a target with creds but no config raises a distinct error."""
         from claude_swap.exceptions import SwitchError
@@ -12787,6 +12767,7 @@ class TestSwitchRemoveGatesAcceptAlias:
             switcher.switch_to("dev")
         perform.assert_called_once_with(
             "2", emit_output=True, force_activate=False, provenance=None,
+            land_on_empty=True,
         )
 
     def test_switch_to_unknown_alias_raises_account_not_found_not_validation(
@@ -18164,3 +18145,510 @@ class TestStoredConfigNamesItsOwnSlot:
         assert switcher._config_naming_slot(
             "{torn", "1", "one@example.com"
         ) == "{torn"
+
+
+_LIVE_LOGIN = json.dumps({"claudeAiOauth": {
+    "accessToken": "sk-1-live", "refreshToken": "rt-1-live",
+}})
+
+
+def _empty_slot_world(
+    temp_home: Path, *, live: bool = True, key: str | None = None,
+) -> ClaudeAccountSwitcher:
+    """Slot 1 is live, slot 2 has no stored login or config, slot 3 has both."""
+    s = TestSwitchSkipsBrokenSlots._setup(None, temp_home)
+    seed = TestSwitchSkipsBrokenSlots._seed
+    seed(None, s, 1, "a@example.com")
+    seed(None, s, 2, "b@example.com", creds=False, config=False)
+    seed(None, s, 3, "c@example.com")
+    s._write_account_credentials("1", "a@example.com", _LIVE_LOGIN)
+    if live:
+        get_credentials_path().write_text(_LIVE_LOGIN)
+        config = {"oauthAccount": {
+            "emailAddress": "a@example.com", "accountUuid": "uuid-1",
+        }}
+        if key is not None:
+            config["primaryApiKey"] = key
+        get_global_config_path().write_text(json.dumps(config))
+    return s
+
+
+def _live_state(s) -> tuple:
+    return (
+        get_credentials_path().read_text(),
+        get_global_config_path().read_text(),
+        s._get_sequence_data()["activeAccountNumber"],
+    )
+
+
+def _stashed(s) -> dict:
+    return {
+        (row or {})["reason"]: s._store._read_unclaimed_credential(entry)[0]
+        for entry, row in s._store._list_unclaimed_credentials().items()
+    }
+
+
+def _active_slots(s) -> list:
+    return [row[0] for row in s._build_accounts_info() if row[4]]
+
+
+def _deny_unlink_of_the_login():
+    real = Path.unlink
+
+    def unlink(path, *args, **kwargs):
+        if path == get_credentials_path():
+            raise OSError(30, "Read-only file system")
+        return real(path, *args, **kwargs)
+
+    return patch.object(Path, "unlink", unlink)
+
+
+class TestALandingOnAnEmptySlot:
+    """A switch a person names lands on a slot with no stored login, logged out."""
+
+    def test_the_login_is_kept_and_the_slot_reads_as_active(self, temp_home: Path):
+        s = _empty_slot_world(temp_home)
+
+        result = s.switch_to("2", json_output=True)
+
+        assert result["switched"] is True
+        assert result["needsLogin"] is True
+        assert result["reason"] == "switched-needs-login"
+        assert "/login" in result["message"]
+        assert any("logged out" in w for w in result["warnings"])
+        assert not get_credentials_path().exists()
+        assert "oauthAccount" not in json.loads(get_global_config_path().read_text())
+        assert s._get_sequence_data()["activeAccountNumber"] == 2
+        assert s._read_account_credentials("1", "a@example.com") == _LIVE_LOGIN
+        assert _stashed(s)["displaced-by-empty-slot"] == _LIVE_LOGIN
+        assert _active_slots(s) == [2]
+        # No login is named live, so the engine stays put.
+        assert s.current_account_number() is None
+
+    def test_the_human_switch_says_it_landed_logged_out(
+        self, temp_home: Path, capsys
+    ):
+        s = _empty_slot_world(temp_home)
+
+        s.switch_to("2")
+
+        out = capsys.readouterr().out
+        assert "Account-2" in out and "/login" in out
+
+    def test_a_machine_with_no_login_lands_and_the_way_out_is_open(
+        self, temp_home: Path
+    ):
+        s = _empty_slot_world(temp_home, live=False)
+
+        assert s.switch_to("2", json_output=True)["needsLogin"] is True
+        assert s.switch_to("3", json_output=True)["switched"] is True
+
+        assert s._get_sequence_data()["activeAccountNumber"] == 3
+        assert s.current_account_number() == "3"
+
+    def test_a_plain_logout_leaves_a_stored_login_to_its_backup(
+        self, temp_home: Path
+    ):
+        s = _empty_slot_world(temp_home, live=False)
+
+        rows = s._build_accounts_info()
+
+        assert not [row for row in rows if row[4]]
+        assert rows[0][5]
+
+    def test_a_login_that_cannot_be_read_is_not_an_absent_one(
+        self, temp_home: Path
+    ):
+        s = _empty_slot_world(temp_home, live=False)
+        real = s._read_account_credentials_ex
+
+        def locked(num, email, **kwargs):
+            return ("", True) if num == "1" else real(num, email, **kwargs)
+
+        with patch.object(s, "_read_account_credentials_ex", locked), \
+             patch.object(s, "_read_account_credentials", return_value=""):
+            assert _active_slots(s) == []
+
+    def test_an_unmanaged_live_login_is_stashed(self, temp_home: Path):
+        s = _empty_slot_world(temp_home)
+        get_global_config_path().write_text(json.dumps({
+            "oauthAccount": {
+                "emailAddress": "stranger@example.com",
+                "accountUuid": "uuid-stranger",
+            },
+        }))
+
+        assert s.switch_to("2", json_output=True)["needsLogin"] is True
+
+        assert _stashed(s)["displaced-by-empty-slot"] == _LIVE_LOGIN
+
+    def test_a_managed_key_is_stashed_and_cleared(self, temp_home: Path):
+        s = _empty_slot_world(temp_home, key="a-managed-key")
+
+        s.switch_to("2", json_output=True)
+
+        assert _stashed(s)["displaced-managed-key"] == "a-managed-key"
+        assert not s._store._read_active_credentials().value
+
+    def test_the_warnings_already_earned_survive(self, temp_home: Path):
+        s = _empty_slot_world(temp_home)
+
+        result = s._switch_to_empty_slot(
+            "2", "b@example.com", {"number": 1}, {"number": 2},
+            s._get_sequence_data(), False, warnings_out=["run: cswap add"],
+        )
+
+        assert result["warnings"][0] == "run: cswap add"
+
+    @pytest.mark.parametrize("call", [
+        lambda s: s.switch(json_output=True),
+        lambda s: s.switch_to("2", json_output=True, land_on_empty=False),
+    ], ids=["rotation", "switch_to-refusing"])
+    def test_a_login_that_vanished_after_the_choice_is_refused(
+        self, temp_home: Path, call,
+    ):
+        s = _empty_slot_world(temp_home)
+        TestSwitchSkipsBrokenSlots._seed(None, s, 2, "b@example.com")
+        perform = s._perform_switch
+
+        def vanished(*args, **kwargs):
+            s._delete_account_credentials("2", "b@example.com")
+            return perform(*args, **kwargs)
+
+        before = _live_state(s)
+        with patch.object(s, "_perform_switch", vanished), pytest.raises(
+            SwitchError, match="has no stored credentials"
+        ):
+            call(s)
+
+        assert _live_state(s) == before
+
+
+class TestALandingThatFailsLeavesWhatWasThere:
+    """The live login is cleared last, so whatever fails before that leaves
+    the login, the config and the roster as they were."""
+
+    @staticmethod
+    def _refused(s, match: str, *, force: bool = False, raised=ClaudeSwitchError):
+        before = _live_state(s)
+        with pytest.raises(raised, match=match):
+            s.switch_to("2", json_output=True, force=force)
+        assert _live_state(s) == before
+
+    @pytest.mark.parametrize("read", [
+        ActiveCredentials(None, False, False),
+        ActiveCredentials(_LIVE_LOGIN, False, True),
+    ], ids=["unreadable", "degraded"])
+    def test_a_live_login_that_cannot_be_kept_is_not_cleared(
+        self, temp_home: Path, read,
+    ):
+        s = _empty_slot_world(temp_home)
+
+        with patch.object(
+            s._store, "_read_active_credentials", return_value=read
+        ), pytest.raises(CredentialReadError):
+            s._switch_to_empty_slot(
+                "2", "b@example.com", {"number": 1}, {"number": 2},
+                s._get_sequence_data(),
+            )
+
+        assert get_credentials_path().read_text() == _LIVE_LOGIN
+
+    def test_an_unreadable_config_refuses(self, temp_home: Path):
+        s = _empty_slot_world(temp_home)
+        get_global_config_path().write_text('{"torn"')
+
+        self._refused(s, "is unreadable, so landing", force=True)
+        assert _stashed(s) == {}
+
+    def test_an_unreadable_managed_key_refuses(self, temp_home: Path):
+        s = _empty_slot_world(temp_home)
+        s.platform = Platform.MACOS
+        real = macos_keychain.get_password
+
+        def denied(service, account):
+            if service == "Claude Code":
+                raise KeychainError("denied")
+            return real(service, account)
+
+        s._store._keychain_usable_cache = False
+        with patch.object(macos_keychain, "get_password", denied):
+            self._refused(s, "managed API key", force=True)
+        assert _stashed(s) == {}
+
+    def test_a_login_that_cannot_be_stashed_refuses(self, temp_home: Path):
+        s = _empty_slot_world(temp_home, key="a-managed-key")
+
+        def full_disk(credentials, meta):
+            raise OSError(28, "No space left on device")
+
+        with patch.object(s._store, "_write_unclaimed_credential", full_disk):
+            self._refused(s, "No space", force=True, raised=OSError)
+
+    def test_force_on_the_active_slot_keeps_the_only_login(self, temp_home: Path):
+        s = _empty_slot_world(temp_home)
+        s._delete_account_credentials("1", "a@example.com")
+        before = _live_state(s)
+
+        with pytest.raises(SwitchError, match="Already on"):
+            s.switch_to("1", json_output=True, force=True)
+
+        assert _live_state(s) == before
+
+    @pytest.mark.parametrize("failing", ["config", "roster"])
+    def test_a_failed_write_leaves_the_login_and_the_config(
+        self, temp_home: Path, failing: str,
+    ):
+        s = _empty_slot_world(temp_home)
+        real = s._write_json
+
+        def full_disk(path, data):
+            config = path == get_global_config_path() and "oauthAccount" not in data
+            roster = data.get("activeAccountNumber") == 2
+            if (failing == "config" and config) or (failing == "roster" and roster):
+                raise OSError(28, "No space left on device")
+            real(path, data)
+
+        with patch.object(s, "_write_json", full_disk):
+            self._refused(s, "login was not touched")
+
+    @pytest.mark.parametrize("key", [None, ""], ids=["login", "config-edited"])
+    def test_a_clear_that_clears_nothing_undoes_the_writes(
+        self, temp_home: Path, key,
+    ):
+        """The managed-key clear also takes an empty ``primaryApiKey`` out of
+        the config this call wrote, which is still this call's own text."""
+        s = _empty_slot_world(temp_home, key=key)
+        config = json.loads(get_global_config_path().read_text())
+
+        with _deny_unlink_of_the_login(), pytest.raises(
+            SwitchError, match="nothing was switched"
+        ) as refused:
+            s.switch_to("2", json_output=True)
+
+        assert "Could not restore" not in str(refused.value)
+        assert json.loads(get_global_config_path().read_text()) == config
+        assert get_credentials_path().read_text() == _LIVE_LOGIN
+        assert s._get_sequence_data()["activeAccountNumber"] == 1
+
+    def test_a_partly_done_clear_says_where_the_login_is(self, temp_home: Path):
+        s = _empty_slot_world(temp_home, key="a-managed-key")
+
+        with patch.object(
+            s._store, "_clear_managed_key", return_value=False
+        ), pytest.raises(SwitchError, match="partly cleared.*cswap unclaimed"):
+            s.switch_to("2", json_output=True)
+
+        assert not get_credentials_path().exists()
+        assert s._get_sequence_data()["activeAccountNumber"] == 2
+        assert _stashed(s)["displaced-by-empty-slot"] == _LIVE_LOGIN
+
+    @pytest.mark.parametrize("survivor", [
+        "Claude Code-credentials", "Claude Code",
+    ], ids=["login", "managed-key"])
+    def test_a_survivor_under_a_pinned_file_mode_is_not_a_cleared_slot(
+        self, temp_home: Path, block_real_keychain, monkeypatch, survivor: str,
+    ):
+        """No later read asks the Keychain, so the deletes' verdicts count."""
+        s = _empty_slot_world(temp_home)
+        s.platform = Platform.MACOS
+        item = (survivor, macos_keychain.keychain_account_name())
+        block_real_keychain.data[item] = "sk-ant-api03-survivor"
+        delete = macos_keychain.delete_password
+
+        def denied(service, account):
+            if service == survivor:
+                raise KeychainError("denied")
+            delete(service, account)
+
+        monkeypatch.setattr(macos_keychain, "delete_password", denied)
+        s._store._pin_file_mode(residual_cleared=True)
+
+        with pytest.raises(SwitchError, match="partly cleared"):
+            s.switch_to("2", json_output=True)
+
+        assert item in block_real_keychain.data
+
+    @pytest.mark.parametrize("meanwhile, raised, message", [
+        ("another-login", SwitchError, "changed during the switch"),
+        ("unreadable", SwitchError, "could not be read again"),
+        ("interrupt", KeyboardInterrupt, None),
+    ])
+    def test_an_exit_before_the_clear_undoes_the_writes(
+        self, temp_home: Path, meanwhile: str, raised: type, message: str,
+    ):
+        s = _empty_slot_world(temp_home)
+        _, config, active = _live_state(s)
+        newer = json.dumps({"claudeAiOauth": {
+            "accessToken": "sk-new", "refreshToken": "rt-new",
+        }})
+        write = s._write_json
+        read = s._store._read_active_credentials
+        landed = []
+
+        def writing(path, data):
+            write(path, data)
+            if path != s.sequence_file:
+                return
+            landed.append(1)
+            if meanwhile == "another-login":
+                get_credentials_path().write_text(newer)
+            elif meanwhile == "interrupt":
+                raise KeyboardInterrupt
+
+        def reading():
+            if landed and meanwhile == "unreadable":
+                return ActiveCredentials(_LIVE_LOGIN, True, True)
+            return read()
+
+        with patch.object(s, "_write_json", writing), patch.object(
+            s._store, "_read_active_credentials", reading
+        ), pytest.raises(raised, match=message):
+            s.switch_to("2", json_output=True, force=True)
+
+        live = newer if meanwhile == "another-login" else _LIVE_LOGIN
+        assert _live_state(s) == (live, config, active)
+
+    def test_a_config_written_meanwhile_is_not_rolled_back(self, temp_home: Path):
+        s = _empty_slot_world(temp_home)
+        theirs = b'{"oauthAccount": {"emailAddress": "n@example.com"}}'
+        write = s._write_json
+
+        def writing(path, data):
+            write(path, data)
+            if path == s.sequence_file:
+                get_credentials_path().write_text("{}")
+                get_global_config_path().write_bytes(theirs)
+
+        with patch.object(s, "_write_json", writing), pytest.raises(
+            SwitchError, match="Could not restore .claude.json"
+        ):
+            s.switch_to("2", json_output=True, force=True)
+
+        assert get_global_config_path().read_bytes() == theirs
+        assert s._get_sequence_data()["activeAccountNumber"] == 1
+
+
+class TestALandingAgreesWithTheReadAboutTheFallbackItem:
+    """``CLAUDE_CONFIG_DIR`` naming the default profile adds the unsuffixed
+    Keychain item, which the clear does not remove."""
+
+    @staticmethod
+    def _world(temp_home: Path, monkeypatch, keychain, unsuffixed: str | None):
+        from claude_swap.session import keychain_service_name
+
+        monkeypatch.delenv("CLAUDE_SECURESTORAGE_CONFIG_DIR", raising=False)
+        monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(temp_home / ".claude"))
+        s = _empty_slot_world(temp_home, live=False)
+        s.platform = Platform.MACOS
+        for num, email in ((1, "a@example.com"), (3, "c@example.com")):
+            TestSwitchSkipsBrokenSlots._seed(None, s, num, email)
+        s._write_account_credentials("1", "a@example.com", _LIVE_LOGIN)
+        get_global_config_path().write_text(json.dumps({
+            "oauthAccount": {
+                "emailAddress": "a@example.com", "accountUuid": "uuid-1",
+            },
+        }))
+        account = macos_keychain.keychain_account_name()
+        hashed = keychain_service_name(str(temp_home / ".claude"))
+        keychain.data[(hashed, account)] = _LIVE_LOGIN
+        if unsuffixed:
+            keychain.data[(CLAUDE_CODE_KEYCHAIN_SERVICE, account)] = unsuffixed
+        return s
+
+    @pytest.mark.parametrize("unreadable", [False, True], ids=["login", "unreadable"])
+    def test_an_item_that_would_still_be_read_refuses(
+        self, temp_home: Path, monkeypatch, block_real_keychain, unreadable: bool,
+    ):
+        s = self._world(temp_home, monkeypatch, block_real_keychain, _LIVE_LOGIN)
+        real = macos_keychain.get_password
+
+        def denied(service, account):
+            if unreadable and service == CLAUDE_CODE_KEYCHAIN_SERVICE:
+                raise KeychainError("denied")
+            return real(service, account)
+
+        monkeypatch.setattr(macos_keychain, "get_password", denied)
+        monkeypatch.setattr("claude_swap.credentials._ACTIVE_READ_RETRY_DELAY", 0)
+        before = dict(block_real_keychain.data)
+
+        with pytest.raises(SwitchError, match="Nothing was changed"):
+            s.switch_to("2", json_output=True)
+
+        assert block_real_keychain.data == before
+        assert s._get_sequence_data()["activeAccountNumber"] == 1
+        assert _stashed(s) == {}
+
+    def test_an_absent_item_lands(
+        self, temp_home: Path, monkeypatch, block_real_keychain
+    ):
+        s = self._world(temp_home, monkeypatch, block_real_keychain, None)
+
+        assert s.switch_to("2", json_output=True)["needsLogin"] is True
+        assert s._store._read_active_credentials().value == ""
+
+    def test_off_macos_the_landing_never_asks_the_keychain(
+        self, temp_home: Path, monkeypatch, block_real_keychain
+    ):
+        """With no ``security`` binary an ask reads as unreadable."""
+        s = self._world(temp_home, monkeypatch, block_real_keychain, None)
+        s.platform = Platform.LINUX
+        get_credentials_path().write_text(_LIVE_LOGIN)
+
+        def no_security(service, account):
+            raise FileNotFoundError("security")
+
+        monkeypatch.setattr(macos_keychain, "get_password", no_security)
+        monkeypatch.setattr("claude_swap.credentials._ACTIVE_READ_RETRY_DELAY", 0)
+
+        assert s.switch_to("2", json_output=True)["needsLogin"] is True
+
+
+class TestALoginAfterALandingFillsTheSlot:
+    """``/login`` in Claude Code after a landing, then one usage pass."""
+
+    _NEW = json.dumps({"claudeAiOauth": {
+        "accessToken": "sk-new", "refreshToken": "rt-new",
+        "expiresAt": 9999999999000,
+    }})
+
+    def _land_and_sign_in(self, temp_home: Path, num: int, email: str):
+        s = _empty_slot_world(temp_home)
+        s.switch_to("2", json_output=True)
+        get_credentials_path().write_text(self._NEW)
+        config = json.loads(get_global_config_path().read_text())
+        config["oauthAccount"] = {
+            "emailAddress": email, "accountUuid": f"uuid-{num}",
+        }
+        get_global_config_path().write_text(json.dumps(config))
+        profile = {
+            "uuid": f"uuid-{num}", "email": email, "organizationUuid": None,
+        }
+        with patch("claude_swap.oauth.fetch_oauth_profile",
+                   return_value=profile), \
+             patch("claude_swap.oauth.try_fetch_usage_for_account",
+                   return_value=oauth.UsageOutcome({"five_hour": {"pct": 3}})):
+            s._usage_by_account()
+        return s
+
+    def test_the_slots_account_is_stored_and_the_slot_can_be_switched_to(
+        self, temp_home: Path
+    ):
+        s = self._land_and_sign_in(temp_home, 2, "b@example.com")
+
+        assert s._read_account_credentials("2", "b@example.com") == self._NEW
+        # The usage pass stores the login alone; leaving the slot adds its config.
+        assert not s._read_account_config("2", "b@example.com")
+        s.switch_to("3", json_output=True)
+        assert s._account_is_switchable("2")
+        back = s.switch_to("2", json_output=True)
+        assert back["switched"] is True and "needsLogin" not in back
+
+    def test_another_managed_account_does_not_go_into_this_slot(
+        self, temp_home: Path
+    ):
+        s = self._land_and_sign_in(temp_home, 3, "c@example.com")
+
+        assert s._read_account_credentials("2", "b@example.com") == ""
+        assert s._read_account_credentials("3", "c@example.com") == self._NEW
+        assert _active_slots(s) == [3]

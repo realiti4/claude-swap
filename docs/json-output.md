@@ -7,6 +7,7 @@
 - Every payload carries a `schemaVersion` (currently `1`).
 - On a handled error stdout is `{"schemaVersion":1,"error":{...}}` with a non-zero exit code.
 - `--switch`/`--switch-to` report `{"switched": true|false, "from": …, "to": …, "reason": …}`.
+- A switch to a slot with no stored login adds `"needsLogin": true` (reason `switched-needs-login`): Claude Code is logged out until `/login`.
 
 ## Usage windows
 

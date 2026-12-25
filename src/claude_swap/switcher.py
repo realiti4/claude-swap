@@ -280,6 +280,9 @@ SENTINEL_NOTES = {
     USAGE_API_KEY: "API key (no quota)",
     USAGE_KEYCHAIN_UNAVAILABLE: "keychain unavailable — locked or in use; try again",
     USAGE_RELOGIN_REQUIRED: "re-login needed — refresh token dead; run: cswap login",
+    # Names the fix too: `/login` writes to the active account, so switching
+    # first is the step people miss.
+    USAGE_NO_CREDENTIALS: "no stored login; switch here, then log in with Claude Code (`cswap add` if it doesn't stick)",
 }
 
 
@@ -5857,6 +5860,15 @@ class ClaudeAccountSwitcher:
         active: ActiveCredentials | None = None
         if current_identity is not None:
             active_num, active = self._active_slot(data, current_identity)
+        elif (roster_active := data.get("activeAccountNumber")) is not None:
+            # No live identity and no stored login for the roster's slot: a
+            # landing on an empty slot, which is active though logged out. With
+            # a stored login, or one that cannot be read, no row is marked.
+            record = data.get("accounts", {}).get(str(roster_active)) or {}
+            if self._read_account_credentials_ex(
+                str(roster_active), record.get("email", "")
+            ) == ("", False):
+                active_num = str(roster_active)
 
         accounts_info: list[tuple[int, str, str, str, bool, str, str]] = []
         # Reset each build; set below only when the active slot's OAuth Keychain
@@ -8216,7 +8228,7 @@ class ClaudeAccountSwitcher:
         else:
             reason = "already-active"
             message = f"Already on Account-{to_ref['number']} ({to_ref['email']})"
-        return {
+        result = {
             "schemaVersion": SCHEMA_VERSION,
             "switched": switched,
             "from": from_ref,
@@ -8226,6 +8238,15 @@ class ClaudeAccountSwitcher:
             "message": message,
             "warnings": (extra_warnings or []) + op["warnings"],
         }
+        if op.get("needsLogin"):
+            # Logged out on purpose: callers must not report a plain success.
+            result["needsLogin"] = True
+            result["reason"] = "switched-needs-login"
+            result["message"] = (
+                f"Switched to Account-{to_ref['number']} ({to_ref['email']}): "
+                "no stored login; run /login"
+            )
+        return result
 
     def _switch_noop(
         self,
@@ -8656,13 +8677,20 @@ class ClaudeAccountSwitcher:
         )
 
     def switch_to(
-        self, identifier: str, json_output: bool = False, force: bool = False
+        self,
+        identifier: str,
+        json_output: bool = False,
+        force: bool = False,
+        land_on_empty: bool = True,
     ) -> dict | None:
         """Switch to specific account.
 
         ``force`` activates the target's stored credentials directly, skipping
         both the already-active no-op guard and the backup-current step —
         the recovery path for a live login gone stale (e.g. after --import).
+
+        A target with no stored login is switched to logged out, awaiting
+        `/login`; a caller nobody asked passes ``land_on_empty=False``.
         """
         if not self.sequence_file.exists():
             raise ConfigError("No accounts are managed yet")
@@ -8766,6 +8794,7 @@ class ClaudeAccountSwitcher:
             emit_output=not json_output,
             force_activate=force,
             provenance=provenance,
+            land_on_empty=land_on_empty,
         )
         result = self._switch_result_from_op(op, "direct") if json_output else None
         # A forced self-activation really rewrote the live credentials from the
@@ -9356,8 +9385,227 @@ class ClaudeAccountSwitcher:
             )
             return False
 
-    def _read_target_credentials(self, account_num: str, email: str) -> str:
+    def _switch_to_empty_slot(
+        self,
+        target_account: str,
+        target_email: str,
+        from_ref: dict | None,
+        to_ref: dict,
+        data: dict,
+        emit_output: bool = False,
+        warnings_out: list[str] | None = None,
+    ) -> dict:
+        """Land on a slot that has no stored login, logged out.
+
+        `/login` writes to the active account, so filling such a slot means
+        being on it first. The live login is cleared, or the slot would serve
+        the previous account's token.
+
+        In this order: everything that can refuse, the stash of every login the
+        clear removes (the caller may have no rollback), the config and roster
+        writes, and the clear last. So a failure leaves the login, the config
+        and the roster as they were, except a clear that is only partly done:
+        nothing writes a login back, and the error says where it is kept.
+        """
+        if from_ref == to_ref:
+            # `--force` on a slot with no stored login. Clearing the live one
+            # would cost a login and reach nothing.
+            raise SwitchError(
+                f"Already on Account-{target_account} ({target_email}), and "
+                f"it has no stored login to restore from. Run /login in "
+                f"Claude Code, then: cswap add --slot {target_account}"
+            )
+        active = self._store._read_active_credentials()
+        live = active.value
+        # `""` is nothing there; `None` is a login that cannot be read; a
+        # degraded read may be an older generation than the one the clear
+        # deletes. Neither of the last two can be stashed.
+        if live is None or active.degraded:
+            raise CredentialReadError(
+                "The live credential may exist but cannot be read, so it "
+                "cannot be preserved before this slot's logged-out landing "
+                "clears it, and it may be the only copy. Nothing was changed. "
+                "Fix what is blocking the read (a locked Keychain, permissions "
+                f"on {get_credentials_path()}) and retry."
+            )
+        cfg_path = get_global_config_path()
+        if cfg_path.exists() and self._store._read_global_config() is None:
+            raise SwitchError(
+                f"{cfg_path.name} is unreadable, so landing on an empty slot "
+                "cannot clear the previous account from it. Nothing was "
+                "changed. Repair the file and retry."
+            )
+        keys, unreadable = self._store._read_managed_keys()
+        if unreadable:
+            raise CredentialReadError(
+                "A managed API key may be stored that cannot be read, so it "
+                "cannot be preserved before this slot's logged-out landing "
+                "clears it. Nothing was changed. Unlock the Keychain and retry."
+            )
+        # The clear removes this environment's item, never the fallback one (a
+        # claude started without CLAUDE_CONFIG_DIR): with a login there, or
+        # unreadable, the slot would not read as logged out.
+        other, unreadable = self._store._read_fallback_oauth_keychain()
+        if other or unreadable:
+            raise SwitchError(
+                "CLAUDE_CONFIG_DIR names the default profile, and the "
+                "unsuffixed Keychain item (the login of a claude started "
+                "without it) holds a login or could not be checked. cswap "
+                "does not remove that item, so this slot would not read "
+                "as logged out. Nothing was changed. If that item is the "
+                "login you use, unset CLAUDE_CONFIG_DIR; if it is another "
+                "login, log it out; if it could not be checked, unlock the "
+                "Keychain. Then retry."
+            )
+        previous = str((from_ref or {}).get("number") or "unmanaged")
+        if live:
+            self._stash_live_credential(
+                live, "displaced-by-empty-slot", previous, None
+            )
+        for key in keys:
+            if key != live:  # a managed key beside the login
+                self._stash_live_credential(
+                    key, "displaced-managed-key", previous, None
+                )
+
+        old_config = (
+            cfg_path.read_text(encoding="utf-8") if cfg_path.exists() else None
+        )
+        old_roster = self.sequence_file.read_text(encoding="utf-8")
+
+        def _undo() -> str:
+            """Restore by rename; names what could not be restored.
+
+            ``written`` holds, per file, the text before and the texts this
+            call can leave over it (None: restore whatever is there now,
+            which cswap's lock makes safe for the roster). A config another
+            writer changed since is left to it.
+            """
+            failed = []
+            for path, old, ours in written:
+                try:
+                    if ours is not None:
+                        now = path.read_text(encoding="utf-8")
+                        if now == old:
+                            continue
+                        if now not in ours:
+                            failed.append(f"{path.name} (changed since)")
+                            continue
+                    atomic_write_text(path, old)
+                except (OSError, ValueError) as e:  # ValueError: undecodable
+                    failed.append(f"{path.name} ({e})")
+            return ", ".join(failed)
+
+        kept = (
+            "The previous login is kept: in its account's stored backup, or "
+            "else in the stash (`cswap unclaimed`)."
+        )
+        # Each file is listed before its write, so an interrupt inside the
+        # write is undone too.
+        written: list[tuple[Path, str, tuple[str, ...] | None]] = []
+        try:
+            try:
+                if old_config is not None:
+                    existing = self._read_json(cfg_path)
+                    if isinstance(existing, dict) and existing.pop(
+                        "oauthAccount", None
+                    ):
+                        # As written, and as the managed-key clear rewrites it.
+                        keyless = {
+                            k: v for k, v in existing.items()
+                            if k != "primaryApiKey"
+                        }
+                        written.append((cfg_path, old_config, (
+                            json.dumps(existing, indent=2),
+                            json.dumps(keyless, indent=2),
+                        )))
+                        self._write_json(cfg_path, existing)
+                data["activeAccountNumber"] = int(target_account)
+                data["lastUpdated"] = get_timestamp()
+                written.append((self.sequence_file, old_roster, None))
+                self._write_json(self.sequence_file, data)
+            except (ClaudeSwitchError, OSError) as e:
+                raise SwitchError(
+                    f"Could not switch to Account-{target_account}: {e}. The "
+                    "live login was not touched."
+                ) from e
+
+            before = self._store._read_active_credentials()
+            if before.value is None or before.degraded:
+                raise SwitchError(
+                    "The live login could not be read again before clearing "
+                    "it, so it was left in place and nothing was switched. "
+                    "Unlock the Keychain or fix the credentials file and retry."
+                )
+            if before.value != live:
+                # A `/login` landed meanwhile. Clearing would delete it.
+                raise SwitchError(
+                    "The live login changed during the switch and was left in "
+                    f"place; nothing was switched. {kept}"
+                )
+        except BaseException as e:
+            failed = _undo()
+            if failed and isinstance(e, SwitchError):
+                raise SwitchError(f"{e} Could not restore {failed}.") from e
+            if failed:
+                self._logger.error("Could not restore %s", failed)
+            raise
+        gone = self._store._clear_oauth_credential()
+        # Both, and both verdicts: a managed key left live keeps billing.
+        gone = self._store._clear_managed_key() and gone
+        # A read alone misses a survivor under a pinned file mode, where the
+        # Keychain is not asked; the deletes' verdicts cover that.
+        post = self._store._read_active_credentials()
+        if post.value != "" or post.keychain_unavailable or not gone:
+            keys_left, unread = self._store._read_managed_keys()
+            if (
+                post.value == live
+                and not post.degraded
+                and not unread
+                and set(keys) <= set(keys_left)
+            ):
+                failed = _undo()
+                raise SwitchError(
+                    "The live login could not be cleared, so nothing was "
+                    "switched; it is still live. Resolve what is holding it (a "
+                    "locked Keychain, a read-only home) and retry."
+                    + (f" Could not restore {failed}. {kept}" if failed else "")
+                )
+            raise SwitchError(
+                "The live login could only be partly cleared, and is not "
+                f"written back. {kept} Account-{target_account} is now the "
+                "active slot. Resolve what is holding the rest (a locked "
+                "Keychain, a read-only home), or switch to another account."
+            )
+        self._logger.info(
+            f"Switched to empty account {target_account} ({target_email}): "
+            "logged out, awaiting login"
+        )
+        note = (
+            f"Account-{target_account} has no stored credentials: you are now "
+            "logged out. Run /login in Claude Code; the backup seeds itself on "
+            "the next usage poll. (`cswap add` if it doesn't: seeding needs a "
+            "reachable network and a non-degraded read.)"
+        )
+        # This return skips `_perform_switch`'s own output.
+        if emit_output:
+            print(f"{accent('Switched to')} Account-{target_account} ({target_email})")
+            warning(note)
+        return {
+            "from": from_ref,
+            "to": to_ref,
+            "needsLogin": True,
+            # Appended: the classifier's warnings about the login left behind
+            # must reach the JSON callers too.
+            "warnings": [*(warnings_out or []), note],
+        }
+
+    def _read_target_credentials(
+        self, account_num: str, email: str, *, allow_empty: bool = False
+    ) -> str:
         """The switch target's stored credential, or a SwitchError naming why.
+        ``allow_empty`` returns "" for a login that is absent, for
+        :meth:`_switch_to_empty_slot`; an unreadable one still raises.
 
         One helper because `_perform_switch` reads the target twice — the
         direct-activation branch (fresh machine, post-import, --force) and
@@ -9381,6 +9629,8 @@ class ClaudeAccountSwitcher:
                 f"but it is unreadable right now (locked or no GUI "
                 f"session). Retry from a GUI terminal; do not re-add."
             )
+        if allow_empty:
+            return ""
         raise SwitchError(
             f"Account-{account_num} has no stored credentials. "
             f"Re-add with: cswap --add-account --slot {account_num}"
@@ -9479,6 +9729,7 @@ class ClaudeAccountSwitcher:
         emit_output: bool = True,
         force_activate: bool = False,
         provenance: dict | None = None,
+        land_on_empty: bool = False,
     ) -> dict:
         """Perform the actual account switch with transaction support.
 
@@ -9493,6 +9744,9 @@ class ClaudeAccountSwitcher:
         managed live login exists: the stored backup is written over the live
         credentials without backing the live ones up first (post-import recovery
         when the live login is stale).
+
+        ``land_on_empty`` lets a target with no stored login be switched to,
+        logged out (:meth:`_switch_to_empty_slot`); without it that is refused.
 
         The post-switch display runs after the lock releases so that persist
         callbacks inside list_accounts() can re-acquire it.
@@ -9631,7 +9885,7 @@ class ClaudeAccountSwitcher:
                 return self._activate_stored_login(
                     data, target_account, current_identity, current_account,
                     force_activate=force_activate, emit_output=emit_output,
-                    warnings_out=warnings_out,
+                    warnings_out=warnings_out, land_on_empty=land_on_empty,
                 )
 
             # The slot's stored email, not the config's: the override above
@@ -9899,8 +10153,13 @@ class ClaudeAccountSwitcher:
 
                 # Step 2: Retrieve target account
                 target_creds = self._read_target_credentials(
-                    target_account, target_email
+                    target_account, target_email, allow_empty=land_on_empty
                 )
+                if not target_creds:
+                    return self._switch_to_empty_slot(
+                        target_account, target_email, from_ref, to_ref, data,
+                        emit_output, warnings_out,
+                    )
                 target_config = self._read_account_config(target_account, target_email)
 
                 if not target_config:
@@ -10004,6 +10263,7 @@ class ClaudeAccountSwitcher:
         force_activate: bool,
         emit_output: bool,
         warnings_out: list[str],
+        land_on_empty: bool = False,
     ) -> dict:
         """Write a slot's stored login over the live one, without first
         backing the live one up into a slot.
@@ -10031,8 +10291,13 @@ class ClaudeAccountSwitcher:
         else:
             from_ref = account_ref(int(current_account), current_identity[0])
         target_creds = self._read_target_credentials(
-            target_account, target_email
+            target_account, target_email, allow_empty=land_on_empty
         )
+        if not target_creds:
+            return self._switch_to_empty_slot(
+                target_account, target_email, from_ref, to_ref, data,
+                emit_output, warnings_out,
+            )
         target_config = self._read_account_config(target_account, target_email)
         if not target_config:
             raise SwitchError(
