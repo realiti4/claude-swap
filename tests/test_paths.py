@@ -324,6 +324,8 @@ class TestMigrateLegacyBackupDir:
         (legacy / "read-only").write_text("legacy")
         (legacy / "read-only").chmod(0o444)
         (legacy / "link").symlink_to("sequence.json")
+        (legacy / "sub").mkdir()
+        (legacy / "dir-link").symlink_to("sub")
 
         target = isolated_home / ".local" / "share" / "claude-swap"
         target.mkdir(parents=True)
@@ -331,6 +333,7 @@ class TestMigrateLegacyBackupDir:
         (target / "read-only").write_text("cut")
         (target / "read-only").chmod(0o444)
         (target / "link").symlink_to("sequence.json.old")
+        (target / "dir-link").symlink_to("sub.old")
         (target / "only-in-target").write_text("kept")
         flag = target.parent / f".{target.name}.migrating"
         flag.touch()
@@ -341,7 +344,23 @@ class TestMigrateLegacyBackupDir:
         assert (target / "sequence.json").read_text() == '{"src": "legacy"}'
         assert (target / "read-only").read_text() == "legacy"
         assert os.readlink(target / "link") == "sequence.json"
+        assert os.readlink(target / "dir-link") == "sub"
         assert (target / "only-in-target").read_text() == "kept"
+
+    def test_resume_refuses_a_target_inside_legacy(self, isolated_home: Path):
+        """A data home inside the old folder: deleting that takes the target too."""
+        legacy = isolated_home / LEGACY_BACKUP_DIRNAME
+        target = legacy / "claude-swap"
+        target.mkdir(parents=True)
+        (legacy / "login").write_text("legacy")
+        (target / "login").write_text("target")
+        migration_flag_for(target).touch()
+
+        with pytest.raises(MigrationError):
+            migrate_legacy_backup_dir(target)
+
+        assert (legacy / "login").read_text() == "legacy"
+        assert (target / "login").read_text() == "target"
 
     def test_interrupted_delete_of_legacy_loses_no_login(
         self, isolated_home: Path, monkeypatch: pytest.MonkeyPatch
