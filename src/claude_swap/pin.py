@@ -533,11 +533,11 @@ def clear_pin(
         ) + "; then run `cswap pin --clear` again"
     if files := untold():
         if any(map(_store_elsewhere, files)):
-            # Claude Code exports the variable empty or as its own profile's
-            # directory. Any other value may be the user's own store.
-            exported = os.environ["CLAUDE_SECURESTORAGE_CONFIG_DIR"] in (
+            # An empty value, or this terminal's own config directory, names
+            # no store of the user's. Any other may.
+            plain = os.environ["CLAUDE_SECURESTORAGE_CONFIG_DIR"] in (
                 "", os.environ.get("CLAUDE_CONFIG_DIR"))
-            condition = ("To finish, " if exported else
+            condition = ("To finish, " if plain else
                          "If you did not set CLAUDE_SECURESTORAGE_CONFIG_DIR "
                          "yourself, ")
             way_out = (f"{condition}run `env -u CLAUDE_SECURESTORAGE_CONFIG_DIR "
