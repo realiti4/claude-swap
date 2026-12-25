@@ -76,10 +76,6 @@ SYSTEM_SETTINGS_HINT = (
     "System Settings → General → Login Items & Extensions → Allow in the Background"
 )
 
-# `sfltool dumpbtm` lists every background item with its disposition; it is
-# the only non-root view of the System Settings switch and takes ~2 s.
-_BTM_DUMP_TIMEOUT_SECONDS = 15.0
-
 # launchd's default PATH is /usr/bin:/bin:/usr/sbin:/sbin, which covers
 # `security` (Keychain reads) but not a Homebrew or ~/.local/bin `claude`. The
 # menu bar shells out to detect running sessions, so seed a PATH that finds it.
@@ -420,62 +416,15 @@ def _launchd_disabled(label: str = LABEL, uid: int | None = None) -> bool:
     return False
 
 
-def _btm_record_disallowed(dump: str, label: str) -> bool:
-    """Whether ``sfltool dumpbtm`` output lists ``label`` as switched off.
-
-    Records are blocks headed `` #N:``; each has a ``Disposition: [..]`` line
-    before its ``Identifier:`` line, which BTM spells as ``<type>.<label>``
-    (``8.com.cswap.menubar`` for a user agent). ``disallowed`` in the
-    disposition is the "Allow in the Background" switch in the off position;
-    an item the user left alone reads ``allowed``.
-    """
-    matches = disallowed = False
-    for raw in dump.splitlines():
-        line = raw.strip()
-        if line.startswith("#") and line.endswith(":"):
-            if matches and disallowed:
-                return True
-            matches = disallowed = False
-        elif line.startswith("Identifier:"):
-            identifier = line.split(":", 1)[1].strip()
-            matches = identifier == label or identifier.endswith("." + label)
-        elif line.startswith("Disposition:") and "[" in line:
-            flags = line.split("[", 1)[1].split("]", 1)[0]
-            disallowed = "disallowed" in [flag.strip() for flag in flags.split(",")]
-    return matches and disallowed
-
-
-def _btm_disallowed(label: str = LABEL) -> bool:
-    """Whether the user switched the item off under Login Items & Extensions.
-
-    That switch is recorded by backgroundtaskmanagementd, not in launchd's
-    disabled list, and it governs the start at login only: a manual
-    ``launchctl bootstrap`` from the user's own session still goes through
-    (verified on macOS 27). A dump that cannot be read — older releases want
-    root for it — counts as "not switched off".
-    """
-    try:
-        proc = subprocess.run(
-            ["sfltool", "dumpbtm"],
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=_BTM_DUMP_TIMEOUT_SECONDS,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return False
-    if proc.returncode != 0:
-        return False
-    return _btm_record_disallowed(proc.stdout, label)
-
-
 def switched_off_in_system_settings(label: str = LABEL, uid: int | None = None) -> bool:
-    """Whether the user turned the service off, in either place macOS offers.
+    """Whether launchd's override list has the service switched off.
 
-    Slow (about two seconds, see :func:`_btm_disallowed`), so callers ask only
-    when the answer changes what they say: before a start, and for status.
+    Background Task Management keeps its own record of the Login Items switch,
+    but reading it (``sfltool dumpbtm``) needs an administrator: from a user's
+    session, macOS puts a password dialog on the screen. A status read must
+    never do that, so only launchd is asked.
     """
-    return _launchd_disabled(label, uid) or _btm_disallowed(label)
+    return _launchd_disabled(label, uid)
 
 
 def _job_state(
@@ -535,7 +484,7 @@ def status(
     ``~/Library/LaunchAgents``"; the first name predates the second and is kept
     for callers that read it. ``session_plist`` is set while Start at login is
     off, ``configured`` is true when either plist exists, and ``switched_off``
-    reports the System Settings switch (a slow read, see
+    is launchd's view of the switch (see
     :func:`switched_off_in_system_settings`).
     """
     from claude_swap.update_check import describe_identity, install_identity
@@ -681,8 +630,8 @@ def ensure(
     if pid is not None and not repaired and not restart and not stale_build:
         action = "already-running"
     else:
-        # Asked only when something is about to start: the read takes ~2 s and
-        # a running service has nothing new to say about the login start.
+        # Asked only when something is about to start: a running service has
+        # nothing new to say about the login start.
         switched_off = switched_off_in_system_settings(label, uid)
         action = "restarted" if pid is not None else ("first-setup" if first_setup else "started")
         if repaired or not loaded:
