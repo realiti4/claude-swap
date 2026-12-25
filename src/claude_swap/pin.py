@@ -18,6 +18,7 @@ import contextlib
 import hashlib
 import json
 import logging
+import os
 import re
 import socket
 import sys
@@ -151,6 +152,43 @@ def _live_login_for_config(switcher) -> dict | None:
     if here not in named or any(logins[p] != logins[here] for p in named):
         return None
     return logins[here]
+
+
+def _own_token(switcher, path) -> str | None:
+    """The access token of the profile ``path`` belongs to, from the store
+    `_login_names` reads for it; None where that read cannot be trusted."""
+    # Claude Code then reads its login from another store (`_active_slot`).
+    if os.environ.get("CLAUDE_SECURESTORAGE_CONFIG_DIR"):
+        return None
+    preset = None
+    if path != get_global_config_path():
+        preset = os.environ.pop("CLAUDE_CONFIG_DIR", None)
+    try:
+        active = switcher._read_active_credentials()
+    except Exception:  # noqa: BLE001
+        return None
+    finally:
+        if preset is not None:
+            os.environ["CLAUDE_CONFIG_DIR"] = preset
+    if active.keychain_unavailable or active.degraded or not active.value:
+        return None
+    return oauth.extract_access_token(active.value)
+
+
+def _server_name(switcher, token: str) -> dict | None:
+    """The ``oauthAccount`` of the account the server says ``token`` is for.
+    None without an answer that has an address and an organization (it always
+    has an account uuid). Sends a request, so never called under a lock."""
+    said = oauth.fetch_oauth_profile(token)
+    if not said or not said["email"] or said["organizationUuid"] is None:
+        return None
+    email, org = said["email"], said["organizationUuid"]
+    slot = _slot_for(switcher, email, org)
+    stored = identity_for_config(switcher, email, slot) if slot else None
+    if stored and stored.get("accountUuid") == said["uuid"]:
+        return stored
+    return {"emailAddress": email, "accountUuid": said["uuid"],
+            "organizationUuid": org}
 
 
 def _names(switcher, pinned: tuple[str, str]):
@@ -303,7 +341,7 @@ def _dead_ports(ports: set, timeout: float) -> set:
 def undo_wiring(
     switcher, *, dead_only: bool = False, connect_timeout: float = 2.0,
     lock_timeout: float | None = None, pinned: tuple[str, str] | None = None,
-    logins: dict | None = None,
+    logins: dict | None = None, asked: dict | None = None,
 ) -> dict | None:
     """Put each wired config back as it was before the package wired it, and
     give a config that names the pinned account its own login's name again.
@@ -311,8 +349,10 @@ def undo_wiring(
     ``dead_only`` leaves a wiring whose port answers, or cannot be read.
     ``lock_timeout`` is the total wait for the config locks. ``pinned`` and
     ``logins`` (`_login_names`) were read before the record was dropped, while
-    it still told the pinned account's ids from a login's own. None when there
-    was nothing to do, else what `env_keys_survive` says."""
+    it still told the pinned account's ids from a login's own. ``asked`` is
+    ``{config path: access token}`` for the names the server gave: where the
+    login has changed since, nothing is named and ``logins`` gets None. None
+    when there was nothing to do, else what `env_keys_survive` says."""
     found = wired_env_keys(switcher)
     ports: dict = {}
     if dead_only:
@@ -339,6 +379,9 @@ def undo_wiring(
                 wiring = _wiring(switcher, path, raw)
                 new = dict(raw)
                 login = logins.get(path)
+                if asked and path in asked and (
+                        _own_token(switcher, path) != asked[path]):
+                    login = logins[path] = None
                 if login and names(new.get("oauthAccount")):
                     new["oauthAccount"] = login
                 if wiring:
@@ -393,7 +436,8 @@ def clear_pin(switcher, everywhere: bool = False) -> tuple[bool, str]:
     """Remove the pin and its wiring. ``(ok, message)``.
 
     The package's answer stands when the files show the work done. Else the
-    undo here finishes it, and the files decide the message."""
+    undo here finishes it, and the files decide the message. A login that does
+    not say whose it is, under the pin's name, is put to the server."""
     record = _raw_pin_record if everywhere else _pinned_email_now
     pinned = record(switcher)
     before = wired_env_keys(switcher)
@@ -411,18 +455,25 @@ def clear_pin(switcher, everywhere: bool = False) -> tuple[bool, str]:
         """The configs no true name can be put into: one that cannot be read,
         or that names the pin over a login that does not say whose it is."""
         return [
-            str(path) for path, login in logins.items()
+            path for path, login in logins.items()
             if (raw := _read(path)) is None
             or (login is None and names(raw.get("oauthAccount")))]
 
-    # Not asked over such a config: its clear drops the record and leaves the
-    # name.
-    if not untold():
+    asked = {}
+    # The package is not asked over such a config, even once the server has
+    # named it: its clear drops the record and cannot write that name.
+    if unknown := untold():
+        for path in unknown:
+            if _read(path) is None or not (token := _own_token(switcher, path)):
+                continue
+            if name := _server_name(switcher, token):
+                logins[path], asked[path] = name, token
+    else:
         answer = pin_package.ask("clear_pin", switcher, everywhere)
         if (answer and answer[0] and record(switcher) is None
                 and not left_wiring(before) and not still_named()):
             return _forget_name(switcher) or answer
-    undo_wiring(switcher, pinned=pinned, logins=logins or None)
+    undo_wiring(switcher, pinned=pinned, logins=logins or None, asked=asked)
     survivors = env_keys_survive(before)
     by_hand = left_wiring(before)
     # The record goes last, and stays while a config is left naming the pin: a
@@ -447,8 +498,8 @@ def clear_pin(switcher, everywhere: bool = False) -> tuple[bool, str]:
     if files := untold():
         return False, (
             f"Kept the cloud pin record: cswap cannot tell which account is "
-            f"signed in for {' and '.join(files)}. Run `cswap switch <num>` "
-            "(another account if it answers `Already on`), then "
+            f"signed in for {' and '.join(map(str, files))}. Start Claude Code "
+            "once (it renews the login) or run `cswap switch <num>`, then "
             "`cswap pin --clear` again")
     if record(switcher):
         return False, again

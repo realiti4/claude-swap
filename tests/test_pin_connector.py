@@ -221,11 +221,34 @@ def remembering_package(switcher, monkeypatch, *paths) -> list:
     return asked
 
 
+def says(num: str) -> dict:
+    """The server's profile of ``num``'s login."""
+    return {"uuid": f"uuid-{num}", "email": f"user{num}@example.com",
+            "organizationUuid": f"org-{num}"}
+
+
+def server(monkeypatch, answers: dict) -> list:
+    """``answers`` is ``{access token: profile}``; any other token gets no
+    answer. Returns the tokens asked about."""
+    asked = []
+    monkeypatch.setattr(
+        oauth, "fetch_oauth_profile",
+        lambda token: asked.append(token) or answers.get(token))
+    return asked
+
+
+NO_ANSWER_TEXT = (
+    "cannot tell", "Start Claude Code once", "cswap switch <num>",
+    "cswap pin --clear")
+
+
+@pytest.mark.parametrize("way", ["switch", "renewed"])
 @pytest.mark.parametrize("package", [False, True])
-def test_a_login_that_says_nothing_keeps_the_record_until_a_switch(
-        switcher, port, temp_home, monkeypatch, capsys, package):
-    """One profile. A second one left slot 3 recorded as active, and slot 1's
-    login, without ids, has been rotated past its backup."""
+def test_a_login_that_says_nothing_keeps_the_record_until_it_can_be_told(
+        switcher, port, temp_home, monkeypatch, capsys, package, way):
+    """One profile. A second one left slot 3 recorded as active, slot 1's
+    login, without ids, has been rotated past its backup, and no answer
+    comes."""
     path = switcher._get_claude_config_path()
     sign_in_elsewhere(switcher, monkeypatch, temp_home / "profile")
     monkeypatch.delenv("CLAUDE_CONFIG_DIR")
@@ -233,22 +256,170 @@ def test_a_login_that_says_nothing_keeps_the_record_until_a_switch(
     wire(switcher, path, port())
     memo = switcher.backup_dir / "pin-proxy" / "pin-identity.json"
     asked = remembering_package(switcher, monkeypatch, path) if package else []
+    server(monkeypatch, {})
 
     assert pin.run(switcher, None, clear=True) == 1
     said = capsys.readouterr().out
-    assert str(path) in said and "cannot tell" in said
-    assert "cswap switch <num>" in said and "cswap pin --clear" in said
+    for named in (str(path), *NO_ANSWER_TEXT):
+        assert named in said
+    assert "Already on" not in said
     assert read(path)["oauthAccount"] == who("2")
     assert read(path)["env"] == {**USERS_PROXY, "KEEP": "1"}
     assert pin.pinned_identity(switcher) is not None
     assert memo.exists() is package
     assert asked == []
 
-    switcher.switch_to("1")
+    if way == "switch":
+        switcher.switch_to("1")
+    else:
+        sign_in(switcher, "renewed")
+        server(monkeypatch, {"sk-renewed": says("1")})
     assert pin.run(switcher, None, clear=True) == 0
     assert read(path)["oauthAccount"] == who("1")
     assert pin._raw_pin_record(switcher) is None
     assert not memo.exists()
+
+
+@pytest.mark.parametrize("package", [False, True])
+@pytest.mark.parametrize("answer, named", [
+    # The slot's stored config, which holds more than the answer does.
+    (says("1"), {**who("1"), "organizationName": "One"}),
+    # No slot's account.
+    (says("9"), who("9")),
+    # A slot's address, now another account's.
+    ({**says("1"), "uuid": "uuid-new"}, {**who("1"), "accountUuid": "uuid-new"}),
+])
+def test_a_clear_takes_the_servers_word_for_a_login_that_does_not_say(
+        switcher, port, monkeypatch, package, answer, named):
+    path = switcher._get_claude_config_path()
+    switcher._write_account_config("1", "user1@example.com", json.dumps(
+        {"oauthAccount": {**who("1"), "organizationName": "One"}}))
+    wire(switcher, path, port())
+    sign_in(switcher, "rotated")
+    ran = remembering_package(switcher, monkeypatch, path) if package else []
+    memo = switcher.backup_dir / "pin-proxy" / "pin-identity.json"
+    memo.parent.mkdir(exist_ok=True)
+    memo.write_text(json.dumps(who("2")))
+    asked = server(monkeypatch, {"sk-rotated": answer})
+
+    assert pin.run(switcher, None, clear=True) == 0
+    assert read(path)["oauthAccount"] == named
+    assert read(path)["env"] == {**USERS_PROXY, "KEEP": "1"}
+    assert pin._raw_pin_record(switcher) is None
+    assert not memo.exists()
+    assert asked == ["sk-rotated"]
+    assert ran == []
+
+
+def test_the_pinned_accounts_own_rotated_login_finishes_a_clear(
+        switcher, port, monkeypatch):
+    path = switcher._get_claude_config_path()
+    wire(switcher, path, port())
+    sign_in(switcher, "2new")
+    server(monkeypatch, {"sk-2new": says("2")})
+    assert pin.run(switcher, None, clear=True) == 0
+    assert read(path)["oauthAccount"] == who("2")
+    assert pin._raw_pin_record(switcher) is None
+
+
+@pytest.mark.parametrize("package", [False, True])
+@pytest.mark.parametrize("session", [False, True])
+def test_two_configs_that_do_not_say_each_get_their_own_answer(
+        switcher, port, temp_home, monkeypatch, package, session):
+    default = switcher._get_claude_config_path()
+    sign_in(switcher, "rotated")
+    profile = (switcher.backup_dir / "sessions" / "2" if session
+               else temp_home / "profile")
+    sign_in_elsewhere(switcher, monkeypatch, profile, "other")
+    paths = default, profile / ".claude.json"
+    for path in paths:
+        wire(switcher, path, port())
+    if package:
+        one_answer_package(switcher, monkeypatch, *paths)
+    asked = server(
+        monkeypatch, {"sk-rotated": says("1"), "sk-other": says("3")})
+
+    assert pin.run(switcher, None, clear=True) == 0
+    assert [read(path)["oauthAccount"] for path in paths] == [who("1"), who("3")]
+    assert pin._raw_pin_record(switcher) is None
+    assert sorted(asked) == ["sk-other", "sk-rotated"]
+
+
+@pytest.mark.parametrize("answer", [
+    {**says("1"), "email": None}, {**says("1"), "email": ""},
+    {**says("1"), "organizationUuid": None},
+])
+def test_an_answer_that_proves_nothing_names_nobody(
+        switcher, port, monkeypatch, capsys, answer):
+    path = switcher._get_claude_config_path()
+    wire(switcher, path, port())
+    sign_in(switcher, "rotated")
+    asked = server(monkeypatch, {"sk-rotated": answer})
+    assert pin.run(switcher, None, clear=True) == 1
+    said = capsys.readouterr().out
+    for named in NO_ANSWER_TEXT:
+        assert named in said
+    assert asked == ["sk-rotated"]
+    assert read(path)["oauthAccount"] == who("2")
+    assert pin.pinned_identity(switcher) is not None
+
+
+# The pinned account's answer writes nothing new, and is void all the same.
+@pytest.mark.parametrize("answered", ["1", "2"])
+def test_a_sign_in_after_the_answer_voids_it(
+        switcher, port, monkeypatch, capsys, answered):
+    path = switcher._get_claude_config_path()
+    wire(switcher, path, port())
+    sign_in(switcher, "rotated")
+    asked = []
+
+    def fetch(token):
+        asked.append(token)
+        sign_in(switcher, "later")
+        return says(answered)
+
+    monkeypatch.setattr(oauth, "fetch_oauth_profile", fetch)
+    assert pin.run(switcher, None, clear=True) == 1
+    assert "cannot tell" in capsys.readouterr().out
+    assert asked == ["sk-rotated"]
+    assert read(path)["oauthAccount"] == who("2")
+    assert pin.pinned_identity(switcher) is not None
+
+
+@pytest.mark.parametrize("verb, case", [
+    ("clear", "the login says"),
+    ("clear", "no pin"),
+    ("clear", "another name"),
+    ("clear", "another credential store"),
+    # A fallback file behind a locked Keychain can hold an older login.
+    ("clear", "a stale read"),
+    ("ensure", "rotated"),
+    ("ensure", "the package heals"),
+    ("heal_only", "rotated"),
+    ("heal_only", "the package heals"),
+])
+def test_no_request_is_sent(
+        switcher, port, temp_home, monkeypatch, verb, case):
+    path = switcher._get_claude_config_path()
+    wire(switcher, path, port())
+    if case != "the login says":
+        sign_in(switcher, "rotated")
+    if case == "no pin":
+        record(switcher).unlink()
+    if case == "another name":
+        switcher._write_json(path, read(path) | {"oauthAccount": who("9")})
+    if case == "another credential store":
+        monkeypatch.setenv(
+            "CLAUDE_SECURESTORAGE_CONFIG_DIR", str(temp_home / "store"))
+    if case == "a stale read":
+        stale = switcher._read_active_credentials()._replace(degraded=True)
+        monkeypatch.setattr(switcher, "_read_active_credentials", lambda: stale)
+    if case == "the package heals":
+        stand_in(monkeypatch, heal_pin=lambda _s, **_kw: (
+            pin._live_login_for_config(switcher) is not None, "x"))
+    asked = server(monkeypatch, {"sk-rotated": says("1")})
+    pin.run(switcher, None, **{verb: True})
+    assert asked == []
 
 
 def test_a_name_that_could_not_be_written_after_the_record_went_is_said(
