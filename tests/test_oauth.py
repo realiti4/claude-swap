@@ -1138,8 +1138,15 @@ class TestTryRefreshOAuthCredentials:
             ({"access_token": "new-access", "expires_in": "soon"}, "new-access"),
             # An int too large for a float must not raise past the save.
             ({"access_token": "new-access", "expires_in": 10**400}, "new-access"),
+            # No real lifetime is this long: it must not stamp the login good.
+            ({"access_token": "new-access", "expires_in": 5e11}, "new-access"),
         ],
-        ids=["no-access-token", "non-numeric-expires-in", "huge-int-expires-in"],
+        ids=[
+            "no-access-token",
+            "non-numeric-expires-in",
+            "huge-int-expires-in",
+            "too-long-expires-in",
+        ],
     )
     def test_malformed_200_body_still_keeps_the_new_refresh_token(
         self, fields, access_token
@@ -1161,18 +1168,33 @@ class TestTryRefreshOAuthCredentials:
             (120_000, {}, True),
             (3_600_000, {}, False),
             (-60_000, {"access_token": "new-access", "expires_in": -3600}, True),
+            (None, {}, True),
+            ("soon", {}, True),
         ],
-        ids=["passed", "about-to-pass", "hours-ahead", "negative-lifetime"],
+        ids=[
+            "passed",
+            "about-to-pass",
+            "hours-ahead",
+            "negative-lifetime",
+            "no-old-expiry",
+            "string-old-expiry",
+        ],
     )
     def test_a_kept_refresh_token_is_stored_newer(
         self, old_in_ms, fields, reads_expired
     ):
         """The higher ``expiresAt`` marks the newer login, so the stored value
-        must sort after the one it replaces. It reads as expired where that one
-        had passed or was about to."""
-        old_ms = int(datetime.now(timezone.utc).timestamp() * 1000) + old_in_ms
+        must sort after a number it replaces. It reads as expired where that
+        one had passed or was about to, or where there was no number."""
         creds = json.loads(self._make_credentials())
-        creds["claudeAiOauth"]["expiresAt"] = old_ms
+        stored = creds["claudeAiOauth"]
+        if old_in_ms is None:
+            del stored["expiresAt"]
+        elif isinstance(old_in_ms, str):
+            stored["expiresAt"] = old_in_ms
+        else:
+            now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
+            stored["expiresAt"] = now_ms + old_in_ms
 
         # A ``scope`` that is no string leaves the stored scopes.
         outcome = self._answered_200(
@@ -1182,8 +1204,10 @@ class TestTryRefreshOAuthCredentials:
 
         assert outcome.error is None
         rotated = json.loads(outcome.credentials)["claudeAiOauth"]
-        assert rotated["scopes"] == creds["claudeAiOauth"]["scopes"]
-        assert rotated["expiresAt"] > old_ms
+        assert rotated["refreshToken"] == "new-refresh"
+        assert rotated["scopes"] == stored["scopes"]
+        if isinstance(old_in_ms, int):
+            assert rotated["expiresAt"] > stored["expiresAt"]
         assert oauth.is_oauth_token_expired(rotated["expiresAt"]) is reads_expired
 
     @pytest.mark.parametrize(
