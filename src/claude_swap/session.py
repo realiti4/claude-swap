@@ -1300,6 +1300,12 @@ class SessionManager:
                 # keeps the "continuing with the stored credentials" warning
                 # below from preceding it.
                 raise self._live_login_error(account_num)
+            if outcome.error == "foreign-lineage":
+                raise SessionError(
+                    f"Account-{account_num} ({email}): the stored login is "
+                    "another account's, so no session can start from it. Log in "
+                    f"as {email} and run: cswap add --slot {account_num}"
+                )
             if outcome.error is not None:
                 warning(
                     f"Could not refresh the token for Account-{account_num}; "

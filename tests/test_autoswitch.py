@@ -3456,7 +3456,13 @@ class TestTokenIdentity:
         q = harness.state().get("quarantine", {})
         assert q.get("2", {}).get("reason") == "invalid_grant"
         # The safety copy was not consumed, and the switch landed elsewhere.
-        assert len(harness.switcher.list_unclaimed_credentials()) == 1
+        # The outgoing login carries slot 1's own ids, so the switch backs it
+        # up into slot 1 (own-rotated) and stashes nothing of its own.
+        entries = harness.switcher.list_unclaimed_credentials()
+        assert len(entries) == 1
+        assert "rt-live" in harness.switcher._read_account_credentials(
+            "1", "a@example.com"
+        )
         assert outcome is TickOutcome.SWITCHED
         assert harness.active_number() == 3
 

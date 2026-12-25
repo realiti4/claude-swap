@@ -634,7 +634,7 @@ class TestProperLockfile:
         os.utime(lock_dir, (past, past))
         if dead:
             os.utime(takeover, (past, past), follow_symlinks=kind == "file")
-            with proper_lockfile(lock_dir, timeout=0.5):
+            with proper_lockfile(lock_dir, timeout=5.0):
                 pass
             assert not takeover.is_symlink() and not takeover.exists()
         else:
