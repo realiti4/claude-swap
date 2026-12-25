@@ -7,7 +7,10 @@ cswap will read the wrong files and misattribute accounts (see issue #16).
 
 from __future__ import annotations
 
+import contextlib
 import os
+import shutil
+import threading
 from pathlib import Path
 from unittest.mock import patch
 
@@ -227,6 +230,97 @@ class TestMigrateLegacyBackupDir:
         target = isolated_home / ".local" / "share" / "claude-swap"
         assert migrate_legacy_backup_dir(target) is False
         assert not target.exists()
+        assert not (target.parent / f".{target.name}.lock").exists()
+
+    def test_move_finished_by_another_start_is_left_alone(
+        self, isolated_home: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """The old folder was there when asked and is moved right after, while
+        the other process's flag is still on disk.
+        """
+        legacy = isolated_home / LEGACY_BACKUP_DIRNAME
+        legacy.mkdir()
+        (legacy / "sequence.json").write_text("{}")
+        target = isolated_home / ".local" / "share" / "claude-swap"
+        target.parent.mkdir(parents=True)
+        real_exists = Path.exists
+        other_start_ran = False
+
+        def exists(path: Path, **kwargs) -> bool:
+            nonlocal other_start_ran
+            answer = real_exists(path, **kwargs)
+            if path == legacy and not other_start_ran:
+                other_start_ran = True
+                (target.parent / f".{target.name}.migrating").touch()
+                shutil.move(legacy, target)
+            return answer
+
+        monkeypatch.setattr(Path, "exists", exists)
+        result = None
+        with contextlib.suppress(MigrationError):
+            result = migrate_legacy_backup_dir(target)
+
+        assert (target / "sequence.json").read_text() == "{}"
+        assert result is False
+
+    def test_second_start_waits_for_a_slow_move(
+        self, isolated_home: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """A move across file systems copies before it deletes the old folder."""
+        legacy = isolated_home / LEGACY_BACKUP_DIRNAME
+        legacy.mkdir()
+        (legacy / "sequence.json").write_text("{}")
+        target = isolated_home / ".local" / "share" / "claude-swap"
+        copied, finish = threading.Event(), threading.Event()
+        moves = []
+
+        def slow_move(src: Path, dst: Path) -> None:
+            moves.append(src)
+            shutil.copytree(src, dst)
+            copied.set()
+            finish.wait(5)
+            shutil.rmtree(src)
+
+        monkeypatch.setattr("claude_swap.paths.shutil.move", slow_move)
+        results = {}
+
+        def start(name: str) -> None:
+            results[name] = migrate_legacy_backup_dir(target)
+
+        first = threading.Thread(target=start, args=("first",), daemon=True)
+        second = threading.Thread(target=start, args=("second",), daemon=True)
+        first.start()
+        assert copied.wait(5)
+        second.start()
+        second.join(0.5)
+        assert second.is_alive()
+        assert len(moves) == 1
+        finish.set()
+        first.join(5)
+        second.join(5)
+
+        assert results == {"first": True, "second": False}
+        assert (target / "sequence.json").read_text() == "{}"
+
+    def test_flag_removed_by_a_third_start_during_the_move(
+        self, isolated_home: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        legacy = isolated_home / LEGACY_BACKUP_DIRNAME
+        legacy.mkdir()
+        (legacy / "sequence.json").write_text("{}")
+        target = isolated_home / ".local" / "share" / "claude-swap"
+        real_move = shutil.move
+        third = []
+
+        def move_then_third_start(src: Path, dst: Path) -> None:
+            real_move(src, dst)
+            third.append(migrate_legacy_backup_dir(target))
+
+        monkeypatch.setattr("claude_swap.paths.shutil.move", move_then_third_start)
+
+        assert migrate_legacy_backup_dir(target) is True
+        assert third == [False]
+        assert (target / "sequence.json").read_text() == "{}"
 
     def test_target_equals_legacy_is_noop(self, isolated_home: Path):
         # macOS/Windows: backup_root == legacy. Migration must not touch it.
