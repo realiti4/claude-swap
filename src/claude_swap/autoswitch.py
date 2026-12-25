@@ -593,6 +593,49 @@ def _binding_recovery_ts(
     return ts if ts is not None and ts > now else float("inf")
 
 
+def read_state_file(path: Path) -> dict:
+    """The engine's state file, without its lock: {} when it is missing or
+    garbled. The engine and the screens read it through this one function."""
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+        return {}
+    return raw if isinstance(raw, dict) else {}
+
+
+def _binding_at(
+    value: dict | str | None,
+    settings: AutoSwitchSettings,
+    models: Sequence[str],
+    line: float,
+) -> BindingWindow | None:
+    """The window binding one account under ``settings``' lines on the window
+    set ``models`` (see ``lines.binding_window``), or None when it reports no
+    window. ``line`` is the account's effective threshold. A module function,
+    so the static ranking pass needs no engine instance."""
+    return binding_window(
+        oauth.relevant_windows(value if isinstance(value, dict) else None, models),
+        line,
+        settings.weekly_threshold,
+        scale=settings.threshold,
+    )
+
+
+def _room_at(
+    value: dict | str | None,
+    settings: AutoSwitchSettings,
+    models: Sequence[str],
+    line: float,
+) -> float | None:
+    """Points left before one account's nearest line (see ``lines.line_room``),
+    or None when it reports no window. Same inputs as ``_binding_at``."""
+    return line_room(
+        oauth.relevant_windows(value if isinstance(value, dict) else None, models),
+        line,
+        settings.weekly_threshold,
+    )
+
+
 class ThresholdMap(dict):
     """Effective switch threshold per account number — total by construction.
 
@@ -802,11 +845,7 @@ class AutoSwitchEngine:
         return FileLock(self.state_path.parent / ".autoswitch_state.lock")
 
     def _read_state(self) -> dict:
-        try:
-            raw = json.loads(self.state_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError, UnicodeDecodeError):
-            return {}
-        return raw if isinstance(raw, dict) else {}
+        return read_state_file(self.state_path)
 
     def _mutate_state(self, mutator: Callable[[dict], None]) -> dict:
         """Read-modify-write the state file under its lock; returns new state.
@@ -1525,7 +1564,7 @@ class AutoSwitchEngine:
                     usage=kw["usage"], headroom=kw["headroom"],
                     current=current, active_enabled=current in switchable,
                     settings=settings, now=kw["now"], thresholds=thresholds,
-                    policies=policies,
+                    policies=policies, models=self._models,
                 )
             # Recomputed per snapshot, never once per tick: the consume-first
             # two-phase commit replaces `headroom` and `active_headroom` and
@@ -1641,7 +1680,8 @@ class AutoSwitchEngine:
             )
 
         priority_active_ready = priority_mode and current in switchable and self._priority_ready(
-            usage.get(current), headroom.get(current), settings, thresholds[current]
+            usage.get(current), headroom.get(current), settings, thresholds[current],
+            self._models,
         )
         if (
             not ordered and api_key_candidates
@@ -2254,23 +2294,25 @@ class AutoSwitchEngine:
             < was - RECOVERY_HYSTERESIS_S
         )
 
+    @staticmethod
     def _priority_ready(
-        self, value: dict | str | None, headroom: float | None,
-        settings: AutoSwitchSettings, threshold: float,
+        value: dict | str | None, headroom: float | None,
+        settings: AutoSwitchSettings, threshold: float, models: Sequence[str],
     ) -> bool:
         """Priority rotation never lands at or above any configured line."""
-        binding = self._binding(value, settings, threshold)
+        binding = _binding_at(value, settings, models, threshold)
         return (
             headroom is not None and headroom > 0
             and binding is not None and not binding.over
         )
 
+    @staticmethod
     def _rank_priority_candidates(
-        self, *, oauth_candidates: list[str],
+        *, oauth_candidates: list[str],
         usage: dict[str, dict | str | None], headroom: dict[str, float | None],
         current: str, active_enabled: bool, settings: AutoSwitchSettings,
         now: float, thresholds: Mapping[str, float],
-        policies: Mapping[str, AccountPolicy],
+        policies: Mapping[str, AccountPolicy], models: Sequence[str],
     ) -> tuple[list[str], bool, float | None]:
         """Highest usable tier, then earliest weekly reset, with stable ties.
 
@@ -2285,15 +2327,17 @@ class AutoSwitchEngine:
             return (-policies.get(num, AccountPolicy()).priority,
                     reset if reset is not None else float("inf"))
 
+        ready = AutoSwitchEngine._priority_ready
         active_key = (
             key(current)
-            if active_enabled and self._priority_ready(
-                usage.get(current), headroom.get(current), settings, thresholds[current]
+            if active_enabled and ready(
+                usage.get(current), headroom.get(current), settings,
+                thresholds[current], models,
             ) else None
         )
         ordered = [
             num for num in oauth_candidates
-            if self._priority_ready(usage.get(num), headroom.get(num), settings, thresholds[num])
+            if ready(usage.get(num), headroom.get(num), settings, thresholds[num], models)
             and (active_key is None or key(num) < active_key)
         ]
         ordered.sort(key=key)  # Sequence order breaks candidate ties.
@@ -2367,9 +2411,15 @@ class AutoSwitchEngine:
         ranked.sort(key=lambda t: t[0])
         return [num for _, num in ranked]
 
-    def _rank_candidates(
-        self,
+    def _rank_candidates(self, **kw) -> tuple[list[str], bool, float | None]:
+        """``_rank_candidates_pass`` on the engine's own windows: the entry
+        point every tick caller uses."""
+        return self._rank_candidates_pass(models=self._models, **kw)
+
+    @staticmethod
+    def _rank_candidates_pass(
         *,
+        models: Sequence[str],
         trigger: str,
         consume_first: bool,
         oauth_candidates: list[str],
@@ -2384,14 +2434,18 @@ class AutoSwitchEngine:
         # for every account, so a caller without per-account context behaves
         # exactly as this function did before per-account thresholds existed.
         thresholds: Mapping[str, float] | None = None,
+        reasons: dict[str, str] | None = None,
     ) -> tuple[list[str], bool, float | None]:
         """Filter and rank OAuth candidates for this tick's trigger.
 
-        Returns ``(ordered, any_known, active_reset_ts)``. Pure — no emits,
-        no state writes — so the consume-first two-phase commit can run it
-        twice per tick: on the stored snapshot to decide provisionally, then
-        on the escalated refetch to re-verify before switching.
+        Returns ``(ordered, any_known, active_reset_ts)``. ``reasons``, when
+        given, receives a short cause per refused candidate. Static and pure
+        (no emits, no state writes), so the consume-first two-phase commit can
+        run it twice per tick (on the stored snapshot to decide provisionally,
+        then on the escalated refetch to re-verify before switching), and a
+        screen reaches it as ``rank_candidates_pass`` with no engine instance.
         """
+        reasons = {} if reasons is None else reasons
         if thresholds is None:
             thresholds = ThresholdMap({}, settings.threshold)
         # weekly-first is `best` with consume-first's ranking: the same
@@ -2408,7 +2462,7 @@ class AutoSwitchEngine:
         # consume-first phase-2 refetch hands in fresh `usage`, so nothing the
         # trigger computed is reused here.
         bindings = {
-            num: self._binding(usage.get(num), settings, thresholds[num])
+            num: _binding_at(usage.get(num), settings, models, thresholds[num])
             for num in (*oauth_candidates, current)
         }
         active_binding = bindings[current]
@@ -2477,18 +2531,21 @@ class AutoSwitchEngine:
             # Most raw headroom, the binding window's reset breaking an exact
             # tie: the all-above key, and a consume-first escape's below its
             # room bar.
-            return (-h, _binding_recovery_ts(usage.get(num), self._models, now))
+            return (-h, _binding_recovery_ts(usage.get(num), models, now))
 
         qualifying: list[tuple[tuple, str]] = []
         any_known = False
         for num in oauth_candidates:
             h = headroom.get(num)
             if h is None:
+                reasons[num] = "usage unreadable"
                 continue
             any_known = True          # it EXISTS and is readable either way
             if h <= 0:
+                reasons[num] = "at its limit"
                 continue  # itself at its limit — never a target
             if num == no_return:
+                reasons[num] = "just left"
                 continue  # the account we just left; see _no_return_account
             binding = bindings[num]
             # Policy headroom against the candidate's own lines, and whether
@@ -2498,7 +2555,7 @@ class AutoSwitchEngine:
             # Points left before the candidate reaches the nearest of its own
             # lines, each window in its own points (`lines.line_room`); the
             # single line against raw `h` when it reports no window.
-            room = self._room(usage.get(num), settings, thresholds[num])
+            room = _room_at(usage.get(num), settings, models, thresholds[num])
             if room is None:
                 room = thresholds[num] - (100.0 - h)
             over = (
@@ -2517,6 +2574,7 @@ class AutoSwitchEngine:
                 # failover are escapes that skip this whole block — any account
                 # with real headroom beats a blocked or dead one.
                 if over and not all_above:
+                    reasons[num] = "over the switch threshold"
                     continue
                 if all_above:
                     # Checked before the strategies, because with nothing under
@@ -2529,6 +2587,7 @@ class AutoSwitchEngine:
                     # while the key sorted on room, two different axes, and
                     # left consume-first users with no anti-flap guard at all.)
                     if not _all_above_margin_met(h, active_headroom or 0.0):
+                        reasons[num] = "headroom margin too small"
                         continue
                 elif consume_first:
                     # Purely proactive on reset ordering: below the threshold,
@@ -2540,6 +2599,11 @@ class AutoSwitchEngine:
                         or active_reset_ts is None
                         or reset_ts >= active_reset_ts
                     ):
+                        reasons[num] = (
+                            "weekly reset unknown"
+                            if reset_ts is None or active_reset_ts is None
+                            else "weekly reset not sooner"
+                        )
                         continue
                     # ...and only with room to spend it: at least the hysteresis
                     # margin under every one of its lines. The move is
@@ -2548,6 +2612,7 @@ class AutoSwitchEngine:
                     # and runs out (measured: 5h 85% under a 90 line, landed on,
                     # 92/93/99% held by cooldown, the session limit hit at 100%).
                     if trigger == "consume-first" and room < settings.hysteresis_pct:
+                        reasons[num] = "too little room under its line"
                         continue
                 elif active_headroom is not None:
                     # best: the candidate must beat the active account by the
@@ -2557,6 +2622,7 @@ class AutoSwitchEngine:
                     # beats a 5h 95% active under 85 — raw headroom (7 vs 5)
                     # would park on the account about to hit its limit.
                     if lh - active_lh < settings.hysteresis_pct:
+                        reasons[num] = "headroom margin too small"
                         continue
             if all_above:
                 # Every trigger, escapes included: at-limit and failover skip
@@ -2885,14 +2951,7 @@ class AutoSwitchEngine:
         only ``self._models`` and the ``settings`` it is handed, never
         ``self.settings``: a tick snapshots its settings once, and the ranking
         helpers are exercised directly on bare engines."""
-        return binding_window(
-            oauth.relevant_windows(
-                value if isinstance(value, dict) else None, self._models
-            ),
-            line,
-            settings.weekly_threshold,
-            scale=settings.threshold,
-        )
+        return _binding_at(value, settings, self._models, line)
 
     def _room(
         self, value: dict | str | None, settings: AutoSwitchSettings, line: float
@@ -2900,13 +2959,7 @@ class AutoSwitchEngine:
         """Points left before this account's nearest line under the tick's
         lines (see ``lines.line_room``), or None when it reports no window.
         Same inputs as ``_binding``."""
-        return line_room(
-            oauth.relevant_windows(
-                value if isinstance(value, dict) else None, self._models
-            ),
-            line,
-            settings.weekly_threshold,
-        )
+        return _room_at(value, settings, self._models, line)
 
     def _in_cooldown(self, state: dict) -> bool:
         last = state.get("lastSwitchAt")
@@ -3106,3 +3159,49 @@ class AutoSwitchEngine:
                     )
                 )
             self._wake.wait(delay)
+
+
+# Module-level names for the static passes: a screen that only wants a ranking
+# needs no engine instance.
+rank_candidates_pass = AutoSwitchEngine._rank_candidates_pass
+rank_priority_candidates = AutoSwitchEngine._rank_priority_candidates
+
+
+def _engine_rules(models: Sequence[str]) -> AutoSwitchEngine:
+    """A stand-in for the engine rules a screen runs: they read ``_models``
+    and write, lock and request nothing."""
+    engine = AutoSwitchEngine.__new__(AutoSwitchEngine)
+    engine._models = tuple(models)
+    return engine
+
+
+def no_return_bar(
+    *,
+    models: Sequence[str],
+    trigger: str,
+    state: dict,
+    usage: dict[str, dict | str | None],
+    headroom: dict[str, float | None],
+    current: str,
+    active_headroom: float | None,
+    settings: AutoSwitchSettings,
+    now: float,
+    thresholds: Mapping[str, float],
+    entries: Mapping[str, UsageEntry],
+) -> tuple[str | None, bool]:
+    """``(barred, recovered)`` as a tick's ranking has them, for a screen."""
+    engine = _engine_rules(models)
+    recovered = engine._left_account_recovered(
+        state, usage, headroom, active_headroom, settings, now, current,
+        thresholds=thresholds, entries=entries,
+    )
+    barred = engine._no_return_account(
+        trigger, state, headroom, active_headroom, recovered, settings, current,
+        usage=usage, thresholds=thresholds,
+    )
+    return barred, recovered
+
+
+def rank_verified_landings(*, models: Sequence[str], **kw) -> list[str]:
+    """Where an ``active-stale`` move may land, for a screen."""
+    return _engine_rules(models)._rank_verified_landings(**kw)

@@ -1874,6 +1874,92 @@ class TestAutoScreen:
                 "user2@example.com"
             )
 
+    async def _panel(
+        self, tmp_path, strategy: str, accounts: list, quarantined: tuple = ()
+    ) -> list[str]:
+        """The 'Next best' panel's lines."""
+        from textual.widgets import Static
+
+        (tmp_path / "settings.json").write_text(json.dumps({
+            "schemaVersion": 1, "autoswitch": {"strategy": strategy},
+        }))
+        (tmp_path / "autoswitch_state.json").write_text(json.dumps({
+            "quarantine": {n: {"reason": "invalid_grant"} for n in quarantined},
+        }))
+        app = make_app(FakeSwitcher(accounts, tmp_path))
+        async with app.run_test(size=(100, 40)) as pilot:
+            await self._open(pilot)
+            await settle(pilot)
+            return app.screen.query_one("#candidates", Static).render().plain.split("\n")
+
+    async def test_candidates_list_the_ranked_first_then_why_not(
+        self, tmp_path, fake_engine
+    ):
+        def entry(pct5: float, days: float) -> UsageEntry:
+            entry = make_entry(pct5, 10.0)
+            entry.last_good["seven_day"]["resets_at"] = _iso_in(days * 86400)
+            return entry
+
+        lines = await self._panel(
+            tmp_path, "weekly-first",
+            [
+                make_account(1, active=True, entry=entry(95.0, 5)),
+                make_account(2, entry=entry(10.0, 4)),  # most room
+                make_account(3, entry=entry(40.0, 1)),  # soonest reset
+                make_account(4, entry=entry(100.0, 2)),
+                make_account(5, entry=entry(5.0, 1)),
+                make_account(6, entry=entry(5.0, 1), disabled=True),
+            ],
+            quarantined=("5",),
+        )
+
+        assert lines[0] == "Next best"
+        assert [line.split()[1] for line in lines[1:]] == [
+            f"user{n}@example.com" for n in (3, 2, 5, 6, 4)
+        ]
+        assert lines[1].endswith("40% used")
+        assert lines[3].endswith("· quarantined")
+        assert lines[4].endswith("· auto-swap off")
+        assert lines[5].endswith("· at its limit")
+
+    @pytest.mark.parametrize(
+        ("strategy", "order"), [("best", (3, 2)), ("weekly-first", (2, 3))]
+    )
+    async def test_candidates_below_the_line_say_the_engine_stays(
+        self, tmp_path, fake_engine, strategy, order
+    ):
+        def entry(pct5: float, days: float) -> UsageEntry:
+            entry = make_entry(pct5, 10.0)
+            entry.last_good["seven_day"]["resets_at"] = _iso_in(days * 86400)
+            return entry
+
+        lines = await self._panel(
+            tmp_path, strategy,
+            [
+                make_account(1, active=True, entry=entry(20.0, 3)),
+                make_account(2, entry=entry(60.0, 1)),
+                make_account(3, entry=entry(10.0, 5), disabled=True),
+            ],
+        )
+
+        assert lines[1] == "  active account below its line: staying"
+        assert [line.split()[1] for line in lines[2:]] == [
+            f"user{n}@example.com" for n in order
+        ]
+        assert all(line.endswith("% used") for line in lines[2:]), lines
+
+    async def test_candidates_say_when_none_qualifies(self, tmp_path, fake_engine):
+        lines = await self._panel(
+            tmp_path, "best",
+            [
+                make_account(1, active=True, entry=make_entry(95.0, 10.0)),
+                make_account(2, entry=make_entry(100.0, 10.0)),
+            ],
+        )
+
+        assert lines[1] == "  no candidate qualifies"
+        assert lines[2].endswith("· at its limit")
+
 
 class TestEventText:
     def test_switch_event_styling_and_content(self):
