@@ -1772,19 +1772,14 @@ class AutoSwitchEngine:
                 # but an unusable active account must not be stranded by one
                 # stale candidate when a lower-ranked fresh target can take over.
                 entry = entries.get(num)
-                now = self.clock()
-                # A held reading (`UsageStore.adopt`) is usable here too: the
-                # hold is what refuses `reserve()` the refetch in the first
-                # place, and adopt()'s own docstring promises it stays
-                # decision-trusted while the hold lasts.
-                if entry is None or not (entry.fresh(now) or entry.held(now)):
+                if entry is None or not entry.fresh(self.clock()):
                     self._emit(
                         NoSwitchEvent(
                             reason="stale-usage",
                             detail=(
                                 f"account {num} usage could not be refreshed "
-                                "this tick (backoff, a hold, or a concurrent "
-                                "poller); retrying"
+                                "this tick (backoff or a concurrent poller); "
+                                "retrying"
                             ),
                         )
                     )
@@ -2643,9 +2638,8 @@ class AutoSwitchEngine:
         escalation band, so it instead decides *provisionally* on the stored
         snapshot and, only when a switch would fire, re-runs an escalated
         collection and re-verifies the choice in ``_tick_inner`` (two-phase
-        commit), plus a per-target ``UsageEntry.fresh`` gate (or a live hold
-        from ``cswap import-usage``, which stands in for freshness while it
-        lasts) before performing.
+        commit), plus a per-target ``UsageEntry.fresh`` gate before
+        performing.
 
         Stalest-first needs no rotation cursor: it reads the persisted store,
         so the loop and cron-driven ``--once`` runs schedule identically.
@@ -3056,13 +3050,6 @@ class AutoSwitchEngine:
     def _respect_poll_plan(self, delay: float) -> float:
         """Shorten a normal-cadence sleep to the store's own next-poll time.
 
-        The soonest plan wins: the active account's, or that of a candidate
-        ``due_candidates`` could still pick, since a candidate's reset wake
-        sits on its own row. A row that cannot be fetched keeps a frozen, past
-        plan that would pin every sleep at the floor, so it casts no vote. The
-        active row always votes; with no current account ``tick()`` fetches
-        nothing, so nothing does.
-
         The planner tightens the active row to URGENT_INTERVAL_S while it
         burns toward the threshold, but the loop always slept
         ``interval_seconds`` — so the plan ran late. Measured mid-episode: the
@@ -3076,36 +3063,16 @@ class AutoSwitchEngine:
             current = self.switcher.current_account_number()
             if current is None:
                 return delay
-            now = self.clock()
-            state = self._read_state()
-            quarantined = set(
-                state.get("quarantine", {})
-                if isinstance(state.get("quarantine"), dict)
-                else {}
-            )
-            votable = set(self.switcher.switchable_account_numbers()) - quarantined
-            votable.add(current)
-            entries = self.switcher.usage_entries_by_account(fetch=set())
-            due_ats = [
-                entry.next_poll_at
-                for num, entry in entries.items()
-                if entry.next_poll_at is not None
-                and num in votable
-                and (
-                    num == current
-                    or not (
-                        entry.sentinel
-                        or entry.in_backoff(now)
-                        or entry.held(now)
-                        or entry.token_dead()
-                        or entry.attempts_in_window
-                        >= poll_policy.ATTEMPTS_PER_HOUR_MAX
-                    )
-                )
-            ]
-            if not due_ats:
+            entry = self.switcher.usage_entries_by_account(fetch=set()).get(current)
+            # At its hourly cap the row cannot be fetched, so its past plan
+            # would hold every sleep at the floor.
+            if (
+                entry is None
+                or entry.next_poll_at is None
+                or entry.attempts_in_window >= poll_policy.ATTEMPTS_PER_HOUR_MAX
+            ):
                 return delay
-            due_in = min(due_ats) - now
+            due_in = entry.next_poll_at - self.clock()
             # Clamp the DEADLINE, not the result. max(min(delay, due_in), U)
             # raises a delay that was ALREADY below U: at the configurable
             # floor of 15s it turns a 13.5s jittered sleep into 60s, and at

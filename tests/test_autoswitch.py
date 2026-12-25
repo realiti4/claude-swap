@@ -991,8 +991,8 @@ class TestIdleHold:
 
 
 class TestAdaptiveScheduler:
-    """End-to-end through the real store: O(1) baseline, escalations,
-    skip-to-reset, movement-based cadence."""
+    """End-to-end through the real store: every due alternate polled,
+    escalations, skip-to-reset, movement-based cadence."""
 
     @pytest.fixture(autouse=True)
     def _no_profile_probe(self):
@@ -2232,7 +2232,7 @@ class TestAdaptiveScheduler:
         self, temp_home, monkeypatch
     ):
         """Flat-traffic guard: a below-threshold consume-first tick that ends
-        in a hold (no switch would fire) keeps the O(1) baseline — the
+        in a hold (no switch would fire) polls only what is due: the
         phase-2 escalation is reserved for ticks that would actually switch.
         The fetch-set spy also catches an accidental all-candidates request
         that reserve() would have served from the store without HTTP."""
@@ -2319,12 +2319,9 @@ class TestAdaptiveScheduler:
         self, temp_home, monkeypatch
     ):
         """A live session's refused credential makes #2 a fetch-path sentinel
-        every tick (stamped, no request). A sentinel record moves none of
-        the staleness the picker used to key on, so #2 was the stalest due
-        row forever and #3 never got the one alternate poll per tick. The
-        picker keys on the last attempt instead, which reserve() stamps on
-        every claim, so the no-op pick rotates to the back of the queue and
-        the healthy alternate is polled when due."""
+        every tick (stamped, no request). A sentinel record moves neither its
+        measurement nor its plan, so #2 stays due. Every due alternate is
+        polled in one pass, so the healthy alternate is polled when due."""
         import time
 
         h = self._harness(temp_home, monkeypatch)
@@ -2379,55 +2376,6 @@ class TestAdaptiveScheduler:
         # so a rotated credential is noticed on the next tick, not minutes later.
         # Every due alternate is polled in one pass, so t0 fetches #3 too.
         assert fetch_sets[:3] == [{"1", "2", "3"}, {"2"}, {"2"}]  # t0, t60, t120
-
-    def test_consume_first_held_target_switches_though_stale_by_ttl(
-        self, temp_home, monkeypatch
-    ):
-        """A target reading adopted from another machine (`cswap
-        import-usage`) stays decision-trusted while its hold lasts, but its
-        own freshness (``SERVE_TTL_S``, 180s) ages out well before the hold
-        does, and ``_row_eligible`` also refuses to refetch a held row, so
-        the phase-2 refetch can never freshen it either. The freshness gate
-        must accept a held reading too, or a held target past 180s old is
-        refused as stale-usage for as long as the hold lasts."""
-        h = self._harness(temp_home, monkeypatch, strategy="consume-first")
-        counts: dict[str, int] = {}
-        # Populate the store while the active account resets soonest (holds).
-        view_a = {
-            "1": _usage7(50, 20, _R_SOON),
-            "2": _usage7(10, 10, _R_LATER),
-            "3": _usage7(10, 10, _R_LATEST),
-        }
-        self._tick(h, counts, view_a)          # t0: fetches all three
-        h.clock.advance(60)
-        self._tick(h, counts, view_a)          # t60: nobody due
-        assert counts == {"1": 1, "2": 1, "3": 1}
-        # #2's reading is adopted from another machine: 30s old at hand-over
-        # (fresher than #2's own t0 fetch, so `adopt` actually replaces it),
-        # held for 480s more. By the time phase 2 re-checks it below, it has
-        # aged past SERVE_TTL_S (180s) on its own.
-        adopted = h.switcher._usage_store.adopt(
-            {"2": (_usage7(10, 10, _R_LATER), 30.0)},
-            {"2": ("b@example.com", "")},
-            hold_s=480.0,
-        )
-        assert adopted == {"2"}  # premise: this is an ADOPTED reading
-        h.clock.advance(181)                   # active's plan is due again
-        h.events.clear()
-        # The active refetch now reports the LATEST reset, so stored #2
-        # (adopted, held, stale by TTL) is the provisional pick. Phase 2
-        # cannot freshen it (`_row_eligible` refuses a held row), so it must
-        # be usable on the hold alone.
-        view_b = {
-            "1": _usage7(50, 20, _R_LATEST),
-            "2": _usage7(10, 10, _R_LATER),
-            "3": _usage7(10, 10, _R_LATEST),
-        }
-        outcome = self._tick(h, counts, view_b)
-        assert outcome is TickOutcome.SWITCHED
-        assert h.active_number() == 2
-        reasons = [e.reason for e in h.events if isinstance(e, NoSwitchEvent)]
-        assert "stale-usage" not in reasons
 
 
 
@@ -3228,9 +3176,8 @@ class TestLoopObeysThePollPlan:
     the account sat over the threshold until the engine was restarted by hand.
     """
 
-    def _plan(self, harness, *, due_in: float, num: str | None = None) -> None:
-        if num is None:
-            num = harness.engine.switcher.current_account_number()
+    def _plan(self, harness, *, due_in: float) -> None:
+        num = harness.engine.switcher.current_account_number()
         real = harness.engine.switcher.usage_entries_by_account
 
         def patched(fetch=frozenset(), **kw):
@@ -3278,52 +3225,28 @@ class TestLoopObeysThePollPlan:
         delay = harness.engine._next_delay(TickOutcome.NO_ACTION)
         assert 0.9 * 60 <= delay <= 1.1 * 60
 
-    def test_a_candidates_sooner_plan_shortens_the_sleep(self, harness):
-        """A reset-driven wake is written to a CANDIDATE's own row
-        (`plan_after_fetch`), not only the active account's: the loop must
-        wake for it instead of oversleeping to the active row's cadence."""
+    def test_a_capped_active_row_never_pins_the_floor(self, harness):
+        """At its hourly cap the row cannot be fetched, so its past plan stays
+        put and must not hold every sleep at the floor."""
         harness.engine.settings = replace(
             harness.engine.settings, interval_seconds=360.0
         )
-        current = harness.engine.switcher.current_account_number()
-        candidate = "2" if current != "2" else "3"
-        self._plan(harness, due_in=60.0, num=candidate)
-        assert harness.engine._next_delay(TickOutcome.NO_ACTION) == 60.0
-
-    def test_a_capped_candidates_frozen_plan_never_pins_the_floor(
-        self, harness
-    ):
-        """A row already at its hourly ATTEMPTS_PER_HOUR_MAX cap is the same
-        "cannot be fetched this pass" shape `due_candidate` already refuses
-        (`reserve()` would refuse it too), so it must not vote here either, or
-        an overdue-but-capped row pins the sleep at the floor for as long as
-        its attempt window stays full."""
-        harness.engine.settings = replace(
-            harness.engine.settings, interval_seconds=360.0
-        )
-        current = harness.engine.switcher.current_account_number()
-        capped = "2" if current != "2" else "3"
         path = harness.switcher._usage_store.path
         path.parent.mkdir(parents=True, exist_ok=True)
         now = harness.clock.now
         path.write_text(json.dumps({
             "schemaVersion": 2,
             "accounts": {
-                capped: {
-                    "email": f"{'b' if capped == '2' else 'c'}@example.com",
+                "1": {
+                    "email": "a@example.com",
                     "organizationUuid": "",
                     "attempts": [now - 10.0] * poll_policy.ATTEMPTS_PER_HOUR_MAX,
-                    "fetchedAt": now - 1000.0,
                     "nextPollAt": now - 500.0,
-                    "lastGood": {"five_hour": {"pct": 10.0}},
                 }
             },
         }))
         delay = harness.engine._next_delay(TickOutcome.NO_ACTION)
-        assert 0.9 * 360 <= delay <= 1.1 * 360, (
-            f"a capped row's overdue plan pinned the sleep at {delay}, not "
-            f"the configured 360s cadence"
-        )
+        assert 0.9 * 360 <= delay <= 1.1 * 360
 
 
 class TestSessionThreshold:

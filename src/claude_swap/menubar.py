@@ -806,10 +806,10 @@ def run(switcher) -> int:
             self.switcher = switcher
             self.settings = MenuBarSettings.load(settings_path)
             # The supported paced read path: per refresh it fetches only the
-            # active account plus (at most once per freshness window) one stale
-            # alternate, so an open menu costs O(1) requests per window instead
-            # of a full pass per tick — which kept every token at its per-account
-            # rate-limit edge. Reused across refreshes to hold its pacing state.
+            # accounts that are due (stale and past their poll plan), instead
+            # of a full pass per tick, which would keep every token at its
+            # per-account rate-limit edge. Reused across refreshes to hold its
+            # pacing state.
             self._snapshot_source = SnapshotSource(switcher)
             self.snapshot = dict(EMPTY_SNAPSHOT)
             self._dirty = False

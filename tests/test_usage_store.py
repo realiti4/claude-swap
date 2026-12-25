@@ -1172,7 +1172,7 @@ class TestPollPlan:
 
 
 class TestDueCandidate:
-    """The auto engine's one-alternate-per-tick candidate pick."""
+    """Which alternates are due, and in what order: the engine polls every one."""
 
     NOW = 1_000_000.0
 
