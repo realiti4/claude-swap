@@ -25,7 +25,7 @@ import shlex
 import sys
 import threading
 import time
-from dataclasses import asdict, dataclass, fields
+from dataclasses import asdict, dataclass, fields, replace
 from datetime import datetime
 from pathlib import Path
 from typing import ClassVar
@@ -553,9 +553,11 @@ def should_surface_engine_error(event, surfaced: dict, now: float) -> bool:
     message = getattr(event, "message", None)
     if not message:
         return False
-    # Digits stripped so a message carrying a changing id, count or time is
-    # still one error, and stale entries pruned so the table stays bounded.
-    key = re.sub(r"\d+", "#", message)
+    # Only the first line, because the lines after it can describe running
+    # sessions, whose status and age change from one tick to the next. Digits
+    # stripped so a message carrying a changing id, count or time is still one
+    # error, and stale entries pruned so the table stays bounded.
+    key = re.sub(r"\d+", "#", message.split("\n", 1)[0])
     for k in [k for k, t in surfaced.items() if now - t >= ENGINE_ERROR_REPEAT_S]:
         del surfaced[k]
     if key in surfaced:
@@ -1030,7 +1032,13 @@ def run(switcher) -> int:
                     if should_surface_engine_error(
                         ev, self._engine_errors_surfaced, time.monotonic()
                     ):
-                        self.switcher._logger.warning("auto-switch %s", ev.human())
+                        # The first line: the lines after it can describe
+                        # running sessions, titles included, which the log
+                        # file keeps.
+                        headline = ev.message.split("\n", 1)[0]
+                        self.switcher._logger.warning(
+                            "auto-switch %s", replace(ev, message=headline).human()
+                        )
                         rumps.notification("claude-swap", "Auto-switch error", ev.human())
                 elif ev.kind == "engine-stopped":
                     # The thread behind the hosted engine ended without us

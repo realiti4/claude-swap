@@ -17,6 +17,7 @@ Each account row has a `usage` object with `fiveHour` and `sevenDay` windows (`p
 - A per-model `scoped` window carries `probeAfter` (ISO-8601) when a setup-token's Fable probe (`usage.fableProbe`) found it used up: the row is kept as read, and Fable is not asked again before that time.
 - Usage is served from a per-account cache: when the usage API is briefly unreachable, the last-known numbers are shown instead of nothing (the human view heads them with their age and the failure, e.g. `last read 6m ago (timeout)`).
 - A window's `pct` is the figure as last read. Once its `resetsAt` has passed, that figure describes the window that ended; the human views print `?` for it, and the JSON is unchanged.
+- `resetsAt` is not stable to the second. The usage API returns it with sub-second jitter, so two reads of the same window differ (`2026-12-10T06:00:00.327962+00:00` and `2026-12-10T05:59:59.557971+00:00`), and a reading taken from the rate-limit headers is in whole seconds. To tell whether two readings belong to the same window, compare the parsed instants with a few seconds of tolerance rather than the strings; cswap allows 5 seconds when it makes the same comparison.
 
 ## Optional row fields
 
@@ -53,3 +54,13 @@ The two projections stay `--json`-only, since a linear projection is too rough t
 ## `cswap auto --json`
 
 `cswap auto --json` emits an event stream instead: one JSON object per line (`{"schemaVersion":1,"event":"switch","ts":…, …}`) with kinds like `poll`, `switch`, `no-switch`, `account-quarantined`, `all-exhausted`, `error`. The contract is additive: new kinds and fields may appear, so scripts should ignore unknown ones.
+
+## `cswap tokens --json`
+
+`{"schemaVersion": 1, "hours": …, "totals": {…}, "prompts": […]}`. `totals` maps an account number (`"?"` when unknown) to `sent`, `received`, `calls`, `prompts`, `cacheRead`, `uncertainCalls` and `uncertainSent`. Each entry of `prompts`, oldest first, has `ts` (when it was sent, as a UTC ISO time like `2026-12-01T09:30:00Z`), `account`, `accounts`, `project` (folder name only), `calls`, `sent`, `received`, `cacheRead`, `peakContext` and `models` (model id → calls). No prompt or reply text is included.
+
+Tokens are credited per API request, to the account that was active when the request was *sent* (a request in flight during a switch stays with the old account). `account` is the account that served a prompt's first request. `accounts` maps every account that paid for any of its requests to `calls`, `sent` and `received`. It has more than one key only when a switch happened while the prompt was being answered. In `totals`, such a prompt counts once in `prompts` under each of its accounts. Each API response is counted once, even when a resumed or forked session copies it into another transcript.
+
+Known limitation: crediting by send time assumes a running Claude Code uses the new login from its first request after a switch. cswap's README says that holds on Linux and Windows (the credentials file is re-read when it changes) and that macOS caches the Keychain login for about 30 seconds. The transcripts do not record which login a request used, so this is not checked. It does not always hold: a running VS Code extension has been measured keeping its old login for hours (issue #612), and where the server's usage percentage disagrees with these figures, the server is right. `uncertainCalls` and `uncertainSent` count the requests sent within 60 seconds after a switch, whose account depends on that assumption; a longer gap like that one is not caught.
+
+Accounts are keyed by slot number. `cswap move`, `swap` and `remove` renumber slots, so requests sent before one of them are listed under whichever account holds that number now.
