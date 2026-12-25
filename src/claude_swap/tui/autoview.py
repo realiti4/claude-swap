@@ -114,6 +114,7 @@ class AutoScreen(Screen):
         self.app.weekly_threshold_pct = self._settings.weekly_threshold
         self._update_summary()
         self.watch(self.app, "snapshot", self._on_snapshot)
+        self.watch(self.app, "refresh_status", self._on_refresh_status)
         self.watch(self.app, "theme", self._on_theme_change)
         self._start_engine(dry_run=True)
 
@@ -200,6 +201,9 @@ class AutoScreen(Screen):
     def _update_summary(self) -> None:
         palette = Palette.from_theme(self.app.current_theme)
         text = Text()
+        # Leading: #auto-title-row is one line and clips the end of the text.
+        if self.app.refresh_status:
+            text.append(f"{self.app.refresh_status} · ", style=palette.sev_warn)
         text.append("auto-switch · ")
         text.append(
             f"threshold {pct_label(self._settings.threshold)}%",
@@ -295,6 +299,9 @@ class AutoScreen(Screen):
             badge.set_classes("dry")
 
     # -- candidates -----------------------------------------------------------
+
+    def _on_refresh_status(self, _status: str) -> None:
+        self._update_summary()
 
     def _on_snapshot(self, snap: AccountsSnapshot | None) -> None:
         if snap is None:
