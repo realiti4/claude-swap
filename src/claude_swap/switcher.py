@@ -10221,10 +10221,10 @@ class ClaudeAccountSwitcher:
         the wait. The file line also covers macOS when the Keychain was
         unavailable and the switch fell back to the file.
 
-        "Usually", not "never", which is why already-running sessions get
-        named: a rejected credential surfaces as
-        ``InvalidRequestHeaderValueError`` while BUILDING the request. With no
-        HTTP status, no client rebuild (401/403/socket errors) fires, so only a
+        "Usually", not "never", which is why running sessions are counted: a
+        credential error raised while the request is being built
+        (``InvalidRequestHeaderValueError``) has no HTTP status, so the client is
+        not rebuilt as it is after a 401, a 403 or a socket error, and only a
         restart clears it.
         """
         backend = self._last_active_credentials_backend
@@ -10253,8 +10253,8 @@ class ClaudeAccountSwitcher:
         if running:
             print(dimmed(
                 f"  {running} Claude session{'s' if running > 1 else ''} "
-                "already running; restart any still saying "
-                '"Not logged in · Please run /login".'
+                "already running; restart any that still says "
+                '"Not logged in · Please run /login" after your next message.'
             ))
 
     def _quarantined_history_files(self) -> int:

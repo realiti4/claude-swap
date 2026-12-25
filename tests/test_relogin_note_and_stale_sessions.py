@@ -85,3 +85,4 @@ def test_an_unreadable_session_record_is_not_counted(temp_home, monkeypatch, cap
     out = capsys.readouterr().out
 
     assert "1 Claude session already running" in out, out
+    assert "after your next message" in out, out
