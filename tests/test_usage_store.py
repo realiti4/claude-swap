@@ -2057,6 +2057,45 @@ class TestSuspectDrop:
         row = json.loads(store.path.read_text(encoding="utf-8"))["accounts"]["1"]
         return row.get("suspectDrop")
 
+    @pytest.mark.parametrize(
+        "lower, held", [(26.0, False), (25.0, True)], ids=["24 points", "25 points"]
+    )
+    def test_a_drop_is_held_from_25_points(self, store, clock, lower, held):
+        prior = self._reading(clock, 0.0, 50.0, 10.0)
+        store.record({"1": FetchRecord(usage=prior)}, IDENT)
+        clock.advance(80.0)
+        new = self._reading(clock, 0.0, lower, 10.0)
+        store.record({"1": FetchRecord(usage=new)}, IDENT)
+        kept = store.entries(IDENT)["1"].decision_value()["seven_day"]
+        assert kept == (prior if held else new)["seven_day"]
+
+    def test_a_scoped_row_whose_name_is_no_string_is_stored_not_compared(
+        self, store, clock
+    ):
+        good = self._reading(clock, 0.0, 10.0, 10.0)
+        store.record({"1": FetchRecord(usage=good)}, IDENT)
+        bad = json.loads(json.dumps(good))
+        bad["scoped"][0]["name"] = ["Fable"]
+        for reading in (bad, good):  # over a good prior, then as the prior
+            clock.advance(80.0)
+            store.record({"1": FetchRecord(usage=reading)}, IDENT)
+            assert store.entries(IDENT)["1"].decision_value() == reading
+
+    def test_an_adopted_reading_is_checked_against_like_a_fetched_one(
+        self, store, clock
+    ):
+        high = self._reading(clock, 0.0, 100.0, 100.0)
+        low = self._reading(clock, 0.0, 0.0, 0.0)
+        store.record({"1": FetchRecord(usage=high)}, IDENT)
+        clock.advance(80.0)
+        store.record({"1": FetchRecord(usage=low)}, IDENT)  # held, stamped
+        clock.advance(80.0)
+        store.adopt({"1": (high, 0.0)}, IDENT)
+        clock.advance(80.0)
+        store.record({"1": FetchRecord(usage=low)}, IDENT)
+        kept = store.entries(IDENT)["1"].decision_value()
+        assert kept["seven_day"] == high["seven_day"]
+
     def test_a_far_lower_window_with_its_reset_ahead_is_held_once(
         self, store, clock, caplog
     ):

@@ -28,8 +28,8 @@ batch, not one request.
 
 from __future__ import annotations
 
-import logging
 import json
+import logging
 import time
 import uuid
 from collections.abc import Callable, Iterable
@@ -570,14 +570,16 @@ def _hold_suspect_drops(
     old_scoped, new_scoped = prior.get("scoped"), new.get("scoped")
     old_scoped = old_scoped if isinstance(old_scoped, list) else []
     new_scoped = new_scoped if isinstance(new_scoped, list) else []
-    by_name = {s.get("name"): s for s in old_scoped if isinstance(s, dict)}
+    # Only a string name can be matched, as in `oauth.relevant_windows`.
+    def named(s: object) -> bool:
+        return isinstance(s, dict) and isinstance(s.get("name"), str)
+
+    by_name = {s["name"]: s for s in old_scoped if named(s)}
     kept = [
-        check(s.get("name"), by_name.get(s.get("name")), s, exempt)
-        if isinstance(s, dict)
-        else s
+        check(s["name"], by_name.get(s["name"]), s, exempt) if named(s) else s
         for s in new_scoped
     ]
-    seen = {s.get("name") for s in new_scoped if isinstance(s, dict)}
+    seen = {s["name"] for s in new_scoped if named(s)}
     # A prior window the new list omits comes back (`check` returns it only if held).
     kept += [o for n, o in by_name.items() if n not in seen and check(n, o, None) is o]
     if kept:
@@ -1372,6 +1374,7 @@ class UsageStore:
             if stored is None or fetched_at > stored:
                 row["lastGood"] = usage
                 row["fetchedAt"] = fetched_at
+                row["suspectDrop"] = False  # it was about the reading replaced
                 stored = fetched_at
                 adopted.add(num)
                 deadline = _rejection_deadline(usage, now)
