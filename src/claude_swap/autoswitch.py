@@ -936,13 +936,16 @@ class AutoSwitchEngine:
         outcome = self.switcher.consume_backup_grant(number, email, creds)
         # A token set aside (an error beside the reply's account) is judged
         # now: the pass that adopts it gets no account to judge.
-        self._set_aside = None
-        if outcome.error and outcome.token_account:
-            # From the outcome, not a read: the store may be unreadable.
-            self._set_aside = {
+        # Fingerprints come from the outcome, not a read: the store may be
+        # unreadable.
+        self._set_aside = (
+            {
                 "refreshTokenFingerprint": outcome.consumed_fp,
                 "setAsideFingerprint": _refresh_fingerprint(outcome.credentials),
             }
+            if outcome.error and outcome.token_account
+            else None
+        )
         if self._note_token_identity(number, outcome.token_account):
             # The slot's credential, stored or still to be adopted,
             # authenticates as a *different* account: activating it would put
