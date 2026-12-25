@@ -87,7 +87,7 @@ Or let claude-swap auto-pick by remaining quota — `cswap switch --strategy bes
 
 ### Automatic switching
 
-Let claude-swap watch your usage and switch for you. When the active account's 5-hour or 7-day window reaches the threshold (default 90%), it switches to the account with the most quota left — before you hit the limit, and safe to run while Claude Code is working:
+Let claude-swap watch your usage and switch for you. It keeps you on the account whose weekly window resets soonest among those with room to spare, and when the active account's 5-hour or 7-day window reaches the threshold (default 90%), it moves on before you hit the limit. `--strategy best` switches only at the threshold, to the account with the most quota left. It is safe to run while Claude Code is working:
 
 ```bash
 cswap auto                           # foreground loop, polls every 60s
@@ -108,9 +108,9 @@ Claude Code may pause an open session after an account switch. If you want it to
 
 | Strategy | Switches | Lands on |
 |---|---|---|
-| `best` (default) | when the active account reaches its threshold | the account with the most quota left |
+| `best` | when the active account reaches its threshold | the account with the most quota left |
 | `weekly-first` | same as `best` | the account whose weekly window resets soonest |
-| `consume-first` | at the threshold, and earlier whenever an account that resets sooner has room | the account whose weekly window resets soonest |
+| `consume-first` (default) | at the threshold, and earlier whenever an account that resets sooner has room | the account whose weekly window resets soonest |
 | `priority-consume-first` | whenever a higher-tier account is usable | your highest tier (`cswap priority`), then the soonest weekly reset |
 
 The weekly ones exist because weekly quota left unused at its reset is lost.

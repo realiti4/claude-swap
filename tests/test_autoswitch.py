@@ -311,6 +311,7 @@ class TestEngineHarnessIsolation:
 
 class TestDecisionTable:
     def test_below_threshold_is_no_action(self, harness):
+        harness.engine.settings = replace(harness.engine.settings, strategy="best")
         outcome = harness.tick_with_usage({
             "1": _usage(50), "2": _usage(10), "3": _usage(10),
         })
@@ -343,6 +344,7 @@ class TestDecisionTable:
         # Failing the margin is NOT exhaustion: no all-exhausted event, no
         # reset-sleep — the next tick must stay at normal cadence so the
         # at-limit escape isn't missed when the active account tops out.
+        harness.engine.settings = replace(harness.engine.settings, strategy="best")
         outcome = harness.tick_with_usage({
             "1": _usage(95), "2": _usage(86), "3": _usage(88),
         })
@@ -375,7 +377,9 @@ class TestDecisionTable:
         # and would re-trigger on the very next tick — blocked. The 79% peer
         # keeps this out of the every-account-above escape, which drops the
         # landing rule, and misses the 15-point margin itself.
-        h = EngineHarness(temp_home, threshold=80.0, hysteresis_pct=15.0)
+        h = EngineHarness(
+            temp_home, threshold=80.0, hysteresis_pct=15.0, strategy="best"
+        )
         h.seed(1, "a@example.com")
         h.seed(2, "b@example.com")
         h.seed(3, "c@example.com")
@@ -392,7 +396,7 @@ class TestDecisionTable:
         # Cooldown disabled so only the gate itself prevents flapping: after
         # 99→89 the roles reverse, and the old account (99%) can never beat
         # the new active (89%) — the move is one-way.
-        h = EngineHarness(temp_home, cooldown_seconds=0.0)
+        h = EngineHarness(temp_home, cooldown_seconds=0.0, strategy="best")
         h.seed(1, "a@example.com")
         h.seed(2, "b@example.com")
         h.make_live("a@example.com", 1)
@@ -1311,7 +1315,7 @@ class TestAdaptiveScheduler:
         # #208 as reported: line 85, the active account's last reading 58%,
         # then every refresh 429s while the account keeps being used. The
         # frozen 58% must not keep answering "below the line".
-        h = self._harness(temp_home, monkeypatch, threshold=85.0)
+        h = self._harness(temp_home, monkeypatch, threshold=85.0, strategy="best")
         usage = {"1": _usage(58), "2": _usage(10), "3": _usage(20)}
         counts: dict[str, int] = {}
         self._tick(h, counts, usage)
@@ -1476,7 +1480,7 @@ class TestAdaptiveScheduler:
     def test_a_refresh_that_gets_through_clears_the_count(
         self, temp_home, monkeypatch
     ):
-        h = self._harness(temp_home, monkeypatch)
+        h = self._harness(temp_home, monkeypatch, strategy="best")
         usage = {"1": _usage(50), "2": _usage(10), "3": _usage(20)}
         counts: dict[str, int] = {}
         self._tick(h, counts, usage)
@@ -1521,7 +1525,7 @@ class TestAdaptiveScheduler:
     ):
         # A single 429 on a reading younger than STALE_OK_S changes nothing:
         # the reading is as recent as any trusted one.
-        h = self._harness(temp_home, monkeypatch)
+        h = self._harness(temp_home, monkeypatch, strategy="best")
         usage = {"1": _usage(50), "2": _usage(10), "3": _usage(20)}
         counts: dict[str, int] = {}
         self._tick(h, counts, usage)
@@ -2322,7 +2326,7 @@ class TestAdaptiveScheduler:
         the healthy alternate is polled when due."""
         import time
 
-        h = self._harness(temp_home, monkeypatch)
+        h = self._harness(temp_home, monkeypatch, strategy="best")
         session_creds = json.dumps({
             "claudeAiOauth": {
                 "accessToken": "sk-session-2",
@@ -3289,7 +3293,7 @@ class TestPctLabel:
         assert "switch at 99.9%" in poll.human()
 
     def test_below_threshold_detail_shows_fractional_threshold(self, temp_home):
-        h = EngineHarness(temp_home, threshold=99.9)
+        h = EngineHarness(temp_home, threshold=99.9, strategy="best")
         h.seed(1, "a@example.com")
         h.seed(2, "b@example.com")
         h.make_live("a@example.com", 1)
@@ -3304,7 +3308,7 @@ class TestPctLabel:
     ):
         # utilization 99.85 with threshold 99.9: .0f on the left side used
         # to render the logically impossible "100% < 99.9%".
-        h = EngineHarness(temp_home, threshold=99.9)
+        h = EngineHarness(temp_home, threshold=99.9, strategy="best")
         h.seed(1, "a@example.com")
         h.seed(2, "b@example.com")
         h.make_live("a@example.com", 1)
@@ -3597,7 +3601,7 @@ class TestModelAwareSwitch:
 
     def test_without_model_setting_the_same_usage_holds(self, temp_home):
         # Default engine ignores scoped windows → #1 reads 5% used, no switch.
-        h = self._seed(temp_home)
+        h = self._seed(temp_home, strategy="best")
         outcome = h.tick_with_usage({
             "1": _model_usage(5, 100),
             "2": _model_usage(5, 30),
@@ -4041,9 +4045,9 @@ class TestConsumeFirstStrategy:
         assert h.active_number() == 3
 
     def test_best_strategy_unaffected_below_threshold(self, temp_home):
-        # Regression: default (best) still holds below threshold even when a
-        # peer resets sooner — consume-first behavior must be opt-in.
-        h = EngineHarness(temp_home)  # strategy defaults to "best"
+        # An explicit "best" holds below threshold even when a peer resets
+        # sooner: consume-first ranking never leaks in.
+        h = EngineHarness(temp_home, strategy="best")
         h.seed(1, "a@example.com")
         h.seed(2, "b@example.com")
         h.make_live("a@example.com", 1)
@@ -7850,7 +7854,10 @@ class TestWeeklyThreshold:
     _EMAILS = {1: "a@example.com", 2: "b@example.com", 3: "c@example.com"}
 
     def _harness(self, temp_home, accounts=(1, 2), **settings_kwargs):
-        kwargs = dict(threshold=85.0, weekly_threshold=97.0, hysteresis_pct=10.0)
+        # These cases judge the `best` landing rules.
+        kwargs = dict(
+            strategy="best", threshold=85.0, weekly_threshold=97.0, hysteresis_pct=10.0
+        )
         kwargs.update(settings_kwargs)
         h = EngineHarness(temp_home, **kwargs)
         for num in accounts:
@@ -8235,6 +8242,7 @@ class TestHeaderProbeReadings:
 
     def test_weekly_only_active_reading_does_not_fail_over(self, harness):
         # No 5h header (Ultra): the 7d reading decides, not unknown three ticks.
+        harness.engine.settings = replace(harness.engine.settings, strategy="best")
         for _ in range(3):
             outcome = harness.tick_with_usage({
                 "1": _header_usage(seven_day={"pct": 50.0}),

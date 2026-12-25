@@ -1607,6 +1607,8 @@ class TestAutoScreen:
             from claude_swap.tui.modals import ConfirmModal
 
             assert isinstance(app.screen, ConfirmModal)
+            body = app.screen.query_one(".modal-body").render().plain
+            assert "as your auto-switch settings say" in body
             await pilot.press("y")
             await settle(pilot)
             assert len(fake_engine.instances) == 2
