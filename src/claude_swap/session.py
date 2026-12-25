@@ -1206,7 +1206,7 @@ class SessionManager:
         # Deferred invalidation: backup credentials changed while this profile
         # was live, or a Keychain item stayed when its login was dropped, so
         # its credentials are presumed stale even if they still pass the local
-        # reuse check. Honored only when no session is live —
+        # reuse check. Honored only when no session is live:
         # a second `cswap run` joining a live session must not invalidate
         # under the running claude (the marker survives for later).
         stale = is_session_stale(session_dir) and profile_is_quiescent(session_dir)
