@@ -1304,7 +1304,7 @@ class SessionManager:
                 raise SessionError(
                     f"Account-{account_num}: the live login is this account's "
                     "on another refresh token, so a session would be a second "
-                    "Claude Code holding the account's older grant. Start "
+                    "Claude Code holding another grant of the account. Start "
                     "claude normally to use this account. To store its login "
                     f"here, log in as {email} and run: cswap add --slot "
                     f"{account_num}"

@@ -14091,7 +14091,7 @@ class TestConsumeGate:
             result = s.consume_backup_grant("1", "test@example.com", self._OLD)
 
         post.assert_not_called()
-        # Not `transient`, which is only shown as `refresh-failed`.
+        # Not `transient`: shown as `refresh-failed` or "(network?)".
         assert result.error == "live-store-unreadable"
         assert result.credentials is None
         assert s._read_account_credentials("1", "test@example.com") == self._OLD

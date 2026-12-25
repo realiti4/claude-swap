@@ -252,8 +252,8 @@ ERROR_NOTES = {
     ),
     "live-store-current": (
         "Claude Code renews this account's live login and the stored one is "
-        "older: log in to this account in Claude Code, then run `cswap add "
-        "--slot` with its number"
+        "on another refresh token: log in to this account in Claude Code, "
+        "then run `cswap add --slot` with its number"
     ),
     "foreign-lineage": (
         "this slot's stored login is confirmed another account's: log in to "
@@ -3117,13 +3117,14 @@ class ClaudeAccountSwitcher:
                 # A grant of the account Claude Code is signed in to is its
                 # to renew, since this gate saves a successor to the slot's
                 # backup only. POSTing the grant the live store holds leaves
-                # it on a spent refresh token. POSTing an older grant of the
-                # same account risks the token endpoint's reuse detection
-                # revoking the live one with it.
+                # it on a spent refresh token. Another grant of the same
+                # account may be an older one, and POSTing that risks the token
+                # endpoint's reuse detection revoking the live one with it.
                 live = self._read_live_login()
                 if live is None:
                     # Same rule as an unreadable backup above. Not
-                    # ``transient``, which is only shown as ``refresh-failed``.
+                    # ``transient``, which the usage collector shows as
+                    # ``refresh-failed`` and the auto engine as "(network?)".
                     self._logger.info(
                         "Live credential unreadable; deferring account "
                         "%s's backup refresh to the next pass.", account_num,

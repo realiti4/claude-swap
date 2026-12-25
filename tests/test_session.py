@@ -529,7 +529,7 @@ class TestBootstrap:
         assert (session_dir / ".credentials.json").read_text() == CREDS
         assert "Could not refresh" in capsys.readouterr().out
 
-    def test_a_session_is_not_seeded_from_the_live_accounts_older_grant(
+    def test_a_session_is_not_seeded_from_the_live_accounts_other_grant(
         self, manager, seeded_switcher, auth_status_tracks_seed, monkeypatch,
     ):
         """The live login is this account's on another refresh token, so the

@@ -104,9 +104,10 @@ _SYSTEMIC_MESSAGES = {
                         "its account, could not be read; unlock the keychain "
                         "or fix the file, then retry",
     "live-store-current": "Claude Code renews a candidate account's live "
-                        "login and the stored one is older: log in to that "
-                        "account in Claude Code, then run `cswap add --slot` "
-                        "with its number",
+                        "login and the stored one is on another refresh token: "
+                        "log in to that account in Claude Code, then run "
+                        "`cswap add --slot` with its number (`cswap list` "
+                        "shows which account it is)",
     "consume-busy": "another cswap surface holds the slot — retries next pass",
 }
 # Insertion order IS the precedence order, so the remedy and its rank cannot
