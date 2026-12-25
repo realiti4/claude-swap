@@ -58,8 +58,8 @@ def with_policy(acc, **kwargs):
     """Attach an ``AccountPolicy`` to a snapshot from ``tests.test_tui``.
 
     ``make_account`` predates the policy field and takes no ``policy=``
-    argument; ``test_tui.py`` is upstream's and stays byte-unchanged, so the
-    snapshot is rebuilt here instead of the helper being widened.
+    argument, so the snapshot is rebuilt here instead of the helper being
+    widened.
     """
     return dataclasses.replace(acc, policy=AccountPolicy(**kwargs))
 
