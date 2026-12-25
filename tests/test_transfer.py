@@ -1761,7 +1761,10 @@ class TestImportClearsDeadTokenQuarantine:
         import_accounts(s, str(out), force=False)
 
         err = capsys.readouterr().err
-        assert "Replaced bob@example.com (slot 2 was quarantined: refresh token dead)" in err
+        assert (
+            "Replaced bob@example.com (slot 2: the last refresh of its stored "
+            "login was refused)"
+        ) in err
         assert "1 replaced (dead token)" in err
         entry = s._usage_store.entries(ident)["2"]
         assert not entry.token_dead()
@@ -1922,7 +1925,7 @@ class TestImportClearsDeadTokenQuarantine:
         import_accounts(s, str(out), force=False)
 
         err = capsys.readouterr().err
-        assert "was quarantined: refresh token dead" in err, (
+        assert "the last refresh of its stored login was refused" in err, (
             "the import compared the strike only against the backup, so an "
             "active slot struck on its live generation is never healed"
         )

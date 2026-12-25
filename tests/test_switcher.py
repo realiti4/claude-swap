@@ -16911,8 +16911,7 @@ class TestUnreadableBackupIsNotAbsent:
         ``_entry_token_dead``'s second-source check reads the active slot's
         backup with the plain reader, so an unreadable backup is
         ``bool("") is False`` and the strike is dropped.
-        ``_collect_usage_entries`` then takes its
-        ``elif entry.auth_dead_strikes and entry.token_dead():`` branch and
+        ``_collect_usage_entries`` then reads the strike as healed and
         calls ``clear_dead_token``, which zeroes ``authDeadStrikes`` AND
         ``struckFingerprint`` in the PERSISTED store. A genuinely dead
         account is un-quarantined by one momentary lock and never says
@@ -17001,8 +17000,8 @@ class TestUnreadableBackupIsNotAbsent:
         ``_slot_token_dead``'s ``stored`` read is plain. Unreadable → ``""``
         → ``credential_fingerprint("")`` is None → ``token_dead`` skips the
         binding check entirely (``stored_fp is not None and …``) → True.
-        ``import_accounts`` then takes the "quarantined: refresh token dead"
-        branch and REPLACES the slot's credential without ``--force``.
+        ``import_accounts`` then takes the dead-slot branch and REPLACES the
+        slot's credential without ``--force``.
         """
         s = self._macos_switcher(sample_sequence_data, email="b@example.com")
         # The strike is bound to a generation the slot no longer stores, so
