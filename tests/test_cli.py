@@ -1803,6 +1803,13 @@ class TestJsonOutputCli:
         assert captured.err == ""  # nothing on stderr in JSON mode
 
 
+def _closed_pipe():
+    """A text stream on a pipe nobody reads, line-buffered like stderr."""
+    read_fd, write_fd = os.pipe()
+    os.close(read_fd)
+    return os.fdopen(write_fd, "w", buffering=1)
+
+
 class TestAutoCommand:
     """`cswap auto` pre-dispatch: parsing, settings merge, exit codes, JSONL."""
 
@@ -1860,22 +1867,50 @@ class TestAutoCommand:
         self.FakeEngine.tick_outcome = TickOutcome.BLOCKED
         assert self._run(["--once"], temp_home) == 3
 
-    def test_a_closed_stdout_pipe_keeps_the_exit_code(self, temp_home, monkeypatch):
+    @pytest.mark.parametrize(
+        "argv, code",
+        [(["--once", "--json"], 2), ([], 0)],
+        ids=["once", "loop"],
+    )
+    def test_closed_output_pipes_keep_the_exit_code(
+        self, temp_home, monkeypatch, argv, code
+    ):
         from claude_swap.autoswitch import NoSwitchEvent, TickOutcome
 
-        def tick(engine):
+        def emit(engine):
             # The engine drops its consumer's error; the text stays buffered.
             with contextlib.suppress(OSError):
                 engine.on_event(NoSwitchEvent(reason="below-threshold"))
+
+        def tick(engine):
+            emit(engine)
             return TickOutcome.NO_ACTION
 
+        def run_loop(engine):
+            emit(engine)
+            return 0
+
         monkeypatch.setattr(self.FakeEngine, "tick", tick)
-        read_fd, write_fd = os.pipe()
-        os.close(read_fd)
-        with os.fdopen(write_fd, "w") as stdout:
+        monkeypatch.setattr(self.FakeEngine, "run_loop", run_loop)
+        monkeypatch.delenv(self.DIALOG_VAR, raising=False)  # the note is due
+        with _closed_pipe() as stdout, _closed_pipe() as stderr:
             monkeypatch.setattr(sys, "stdout", stdout)
-            assert self._run(["--once", "--json"], temp_home) == 2
+            monkeypatch.setattr(sys, "stderr", stderr)
+            assert self._run(argv, temp_home) == code
             stdout.flush()  # Python does this again at exit
+            stderr.flush()
+
+    def test_ctrl_c_with_a_closed_stdout_pipe_exits_130(
+        self, temp_home, monkeypatch
+    ):
+        def run_loop(engine):
+            raise KeyboardInterrupt
+
+        monkeypatch.setattr(self.FakeEngine, "run_loop", run_loop)
+        with _closed_pipe() as stdout:
+            monkeypatch.setattr(sys, "stdout", stdout)
+            assert self._run([], temp_home) == 130
+            stdout.flush()
 
     def test_loop_mode_returns_loop_exit(self, temp_home):
         assert self._run([], temp_home) == 0
