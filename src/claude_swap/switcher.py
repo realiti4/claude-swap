@@ -674,6 +674,12 @@ class ClaudeAccountSwitcher:
         # _SESSION_LOGIN_RECHECK_S. In-memory only.
         self._session_login_checks: dict[tuple[str, str], tuple[float, bool]] = {}
 
+        # The recorded active slot, once this process has seen its login live,
+        # and the slot whose login _restore_active_login last put back (the
+        # auto-switch engine clears it at the start of a tick).
+        self._seen_active_live: str | None = None
+        self._restored_login_to: str | None = None
+
         # Run any pending one-time data migrations (e.g. relocating Windows
         # backup credentials out of Credential Manager into files). Imported
         # lazily to avoid a circular import, and self-contained so it never
@@ -5876,6 +5882,9 @@ class ClaudeAccountSwitcher:
                     active = self._read_active_credentials()
                 creds = active.value or ""
                 self._record_active_verdict(active)
+                recorded = str(data.get("activeAccountNumber"))
+                if creds and not active.degraded and str(num) == recorded:
+                    self._seen_active_live = recorded
             else:
                 # Display read cache: this value feeds sentinels, token-status
                 # lines and the usage GET. Nothing writes or POSTs it — the
@@ -6653,6 +6662,9 @@ class ClaudeAccountSwitcher:
         Best-effort: any failure (lock contention, read error, identity
         moved, oracle unreachable) just leaves the backup stale — the
         recovery branch consumes nothing it cannot attribute. Never raises.
+
+        A backup that already holds the login leads to
+        :meth:`_restore_active_login`.
         """
         try:
             creds_oauth = oauth.extract_oauth_data(creds)
@@ -6667,6 +6679,7 @@ class ClaudeAccountSwitcher:
                 oauth.credential_fingerprint(creds)
                 == oauth.credential_fingerprint(backup)
             ):
+                self._restore_active_login()
                 return  # same lineage — nothing drifted
             fp = oauth.credential_fingerprint(creds) or ""
             verdict = self._probe_verdicts.get(
@@ -6765,6 +6778,88 @@ class ClaudeAccountSwitcher:
                 "newer-generation check still guards the next expiry.",
                 account_num, exc_info=True,
             )
+
+    def _restore_active_login(self) -> None:
+        """Put the recorded active account's login back after a ``/login`` as
+        another managed account, whose slot already stores that login.
+
+        Only in a process that has seen the recorded account live: the list can
+        name an old account for months. The write stands on what is read under
+        the locks. A refusal or a held lock is not remembered; a later pass
+        asks again.
+        """
+        data = self._get_sequence_data() or {}
+        a_num = str(data.get("activeAccountNumber"))
+        identity = self._get_current_account()
+        if a_num != self._seen_active_live or identity is None:
+            return
+        if self._find_account_slot(data, *identity) in (None, a_num):
+            return
+        try:
+            # A `cswap run` shell's live store is the session's own profile.
+            self._refuse_session_shell()
+        except SwitchError:
+            return
+        try:
+            with (
+                FileLock(
+                    self.credentials_dir / f".consume-{a_num}.lock", timeout=0
+                ),
+                FileLock(self.lock_file),
+                claude_credentials_lock(),
+                claude_config_lock(),
+            ):
+                data = self._get_sequence_data() or {}
+                identity = self._get_current_account()
+                if str(data.get("activeAccountNumber")) != a_num or not identity:
+                    return
+                d_num = self._find_account_slot(data, *identity)
+                if d_num in (None, a_num):
+                    return
+                # The login and the config must both name D, and D's backup
+                # must hold the login: writing over it then loses nothing.
+                live_slot, read = self._active_slot(data, identity, cached=False)
+                if (
+                    live_slot != d_num or read is None or not read.value
+                    or read.degraded or read.keychain_unavailable
+                ):
+                    return
+                d_backup = self._read_account_credentials(d_num, identity[0])
+                if oauth.credential_fingerprint(
+                    d_backup
+                ) != oauth.credential_fingerprint(read.value):
+                    return
+                account = data["accounts"][a_num]
+                email = account["email"]
+                backup = self._read_account_credentials(a_num, email)
+                stored = oauth.extract_oauth_data(backup) or {}
+                expires_at = stored.get("expiresAt")
+                ids = oauth.login_account_ids(backup)
+                if (
+                    not stored.get("accessToken")
+                    or not stored.get("refreshToken")
+                    or not isinstance(expires_at, (int, float))
+                    or not math.isfinite(expires_at)
+                    or oauth.is_oauth_token_expired(expires_at)
+                    or (ids and self._login_ids_fit_slot(account, *ids) is False)
+                    or self._slot_token_dead(a_num, email)
+                    or self._confirmed_foreign(
+                        a_num, email, oauth.credential_fingerprint(backup) or ""
+                    )
+                ):
+                    return
+                self._activate_stored_login(
+                    data, a_num, identity, d_num, force_activate=False,
+                    emit_output=False, warnings_out=[], stored_login=read.value,
+                )
+        except LockError:
+            return
+        except Exception:
+            self._logger.warning(
+                "Putting account %s's login back failed", a_num, exc_info=True
+            )
+            return
+        self._restored_login_to = a_num
 
     def _static_usage_sentinel(
         self, account_info: tuple[int, str, str, str, bool, str, str]
@@ -10004,16 +10099,19 @@ class ClaudeAccountSwitcher:
         force_activate: bool,
         emit_output: bool,
         warnings_out: list[str],
+        stored_login: str | None = None,
     ) -> dict:
         """Write a slot's stored login over the live one, without first
         backing the live one up into a slot.
 
         The direct activation of ``_perform_switch``, which says when it is
-        taken. The caller holds cswap's lock and Claude Code's credential and
-        config locks, and passes what it read under them: the roster, the
-        live identity and the slot that identity has, if any. The live
-        credential this replaces is kept in a safety copy, and a failure
-        part-way restores the live store.
+        taken, and the write of :meth:`_restore_active_login`. The caller
+        holds cswap's lock and Claude Code's credential and config locks, and
+        passes what it read under them: the roster, the live identity and the
+        slot that identity has, if any. The live credential this replaces is
+        kept in a safety copy, except ``stored_login``, which the caller
+        found in its own slot's backup. A failure part-way restores the live
+        store.
 
         Returns what ``_perform_switch`` returns.
         """
@@ -10084,7 +10182,7 @@ class ClaudeAccountSwitcher:
         # login actually being the fresher generation. A failed stash
         # aborts, except under --force where the user explicitly
         # asked for the overwrite.
-        if rollback_creds and rollback_creds != target_creds:
+        if rollback_creds and rollback_creds not in (target_creds, stored_login):
             try:
                 self._stash_live_credential(
                     rollback_creds,
@@ -10183,7 +10281,12 @@ class ClaudeAccountSwitcher:
                     )
             raise
 
-        if force_activate and current_identity is not None:
+        if stored_login is not None:
+            self._logger.info(
+                f"Restored account {target_account}'s login after a sign-in "
+                f"as account {current_account}"
+            )
+        elif force_activate and current_identity is not None:
             self._logger.info(
                 f"Activated account {target_account} "
                 "(forced, backup of current login skipped)"

@@ -18164,3 +18164,332 @@ class TestStoredConfigNamesItsOwnSlot:
         assert switcher._config_naming_slot(
             "{torn", "1", "one@example.com"
         ) == "{torn"
+
+
+class TestLoginRestore:
+    """A ``/login`` as another managed account (D, slot 1) is kept for D, and
+    the recorded active account (A, slot 2) comes back."""
+
+    A = ("2", "b@example.com", "o-2", "u-2")
+    D = ("1", "c@example.com", "o-1", "u-1")
+
+    @staticmethod
+    def _creds(name: str, expires_at=9_999_999_999_000, ids: dict | None = None,
+               **top) -> str:
+        return json.dumps({"claudeAiOauth": {
+            "accessToken": f"at-{name}", "refreshToken": f"rt-{name}",
+            "expiresAt": expires_at, **(ids or {}),
+        }, **top})
+
+    @staticmethod
+    def _config(account) -> str:
+        _num, email, org, uuid = account
+        return json.dumps({"oauthAccount": {
+            "emailAddress": email, "accountUuid": uuid, "organizationUuid": org,
+        }})
+
+    def _switcher(self, sample_sequence_data) -> ClaudeAccountSwitcher:
+        """A recorded and live, D storing an older login."""
+        for num, email, org, uuid in (self.A, self.D):
+            sample_sequence_data["accounts"][num].update(
+                email=email, uuid=uuid, organizationUuid=org
+            )
+        sample_sequence_data["activeAccountNumber"] = 2
+        s = ClaudeAccountSwitcher()
+        s.platform = Platform.LINUX
+        s._setup_directories()
+        s._write_json(s.sequence_file, sample_sequence_data)
+        for account, name in ((self.A, "a"), (self.D, "d-old")):
+            s._write_account_credentials(*account[:2], self._creds(name))
+            s._write_account_config(*account[:2], self._config(account))
+        self._sign_in(s, self.A, self._creds("a"))
+        return s
+
+    def _sign_in(self, s, account, creds: str) -> None:
+        """What a ``/login`` leaves: the live login and the config's account."""
+        s._write_credentials(creds)
+        s._get_claude_config_path().write_text(self._config(account))
+
+    def _stored(self, s, **login_parts) -> str:
+        """A process that saw A live, then D's login, already stored for D."""
+        s._build_accounts_info()
+        login = self._creds("d", **login_parts)
+        self._sign_in(s, self.D, login)
+        s._write_account_credentials(*self.D[:2], login)
+        return login
+
+    @staticmethod
+    def _live(s) -> tuple[str, str]:
+        """(live refresh token, account the config names)."""
+        config = json.loads(s._get_claude_config_path().read_text())
+        return (
+            oauth.extract_oauth_data(s._read_credentials())["refreshToken"],
+            config["oauthAccount"]["emailAddress"],
+        )
+
+    @staticmethod
+    def _stash(s) -> list[str]:
+        return [
+            s._store._read_unclaimed_credential(entry)[0]
+            for entry in s._store._list_unclaimed_credentials()
+        ]
+
+    def test_settle_restores_the_active_account(
+        self, temp_home: Path, sample_sequence_data: dict
+    ):
+        """Through usage passes: one stores D's login, the next puts A back."""
+        s = self._switcher(sample_sequence_data)
+        now = [1_000.0]
+        s._usage_store.clock = lambda: now[0]
+        login = self._creds("d")
+
+        def usage_pass() -> None:
+            now[0] += 10_000
+            s.usage_entries_by_account()
+
+        with patch(
+            "claude_swap.oauth.try_fetch_usage_for_account",
+            return_value=oauth.UsageOutcome({"five_hour": {"pct": 3}}),
+        ), patch(
+            "claude_swap.oauth.fetch_oauth_profile",
+            return_value={
+                "uuid": "u-1", "email": self.D[1], "organizationUuid": "o-1",
+            },
+        ):
+            usage_pass()
+            self._sign_in(s, self.D, login)
+            usage_pass()
+            assert self._live(s) == ("rt-d", self.D[1])
+            assert s._read_account_credentials(*self.D[:2]) == login
+            usage_pass()
+
+        assert self._live(s) == ("rt-a", self.A[1])
+        assert s._read_account_credentials(*self.D[:2]) == login
+        assert s._get_sequence_data()["activeAccountNumber"] == 2
+        assert self._stash(s) == []
+
+    def test_a_login_into_the_active_account_itself_is_not_a_candidate(
+        self, temp_home: Path, sample_sequence_data: dict
+    ):
+        s = self._switcher(sample_sequence_data)
+        s._build_accounts_info()
+        login = self._creds("a-again")
+        self._sign_in(s, self.A, login)
+        s._write_account_credentials(*self.A[:2], login)
+
+        s._restore_active_login()
+
+        assert self._live(s) == ("rt-a-again", self.A[1])
+        assert s._restored_login_to is None
+
+    def test_settle_keeps_a_live_mcpOAuth_key(
+        self, temp_home: Path, sample_sequence_data: dict
+    ):
+        s = self._switcher(sample_sequence_data)
+        mcp = {"server": {"refreshToken": "keep-me"}}
+        self._stored(s, mcpOAuth=mcp)
+
+        s._restore_active_login()
+
+        assert self._live(s) == ("rt-a", self.A[1])
+        assert json.loads(s._read_credentials())["mcpOAuth"] == mcp
+
+    def test_the_resync_no_drift_return_triggers_the_settle(
+        self, temp_home: Path, sample_sequence_data: dict
+    ):
+        s = self._switcher(sample_sequence_data)
+        login = self._stored(s)
+
+        s._resync_rotated_backup(*self.D[:3], login)
+
+        assert self._live(s) == ("rt-a", self.A[1])
+        assert s._restored_login_to == "2"
+
+    def test_a_login_landing_during_the_restore_is_set_aside(
+        self, temp_home: Path, sample_sequence_data: dict, monkeypatch
+    ):
+        s = self._switcher(sample_sequence_data)
+        self._stored(s)
+        later = self._creds("later")
+        read_target = s._read_target_credentials
+
+        def sign_in_again(*args):
+            s._write_credentials(later)
+            return read_target(*args)
+
+        monkeypatch.setattr(s, "_read_target_credentials", sign_in_again)
+
+        s._restore_active_login()
+
+        assert self._live(s) == ("rt-a", self.A[1])
+        assert self._stash(s) == [later]
+
+    @pytest.mark.parametrize("condition", [
+        "quarantined", "foreign", "another_accounts_ids", "inside_margin",
+        "non_finite", "consume_locked", "settled_meanwhile",
+        "d_backup_changed_meanwhile", "d_backup_unreadable",
+        "backup_unreadable", "degraded_live",
+    ])
+    def test_a_refused_restore_never_writes_over_live(
+        self, temp_home: Path, sample_sequence_data: dict, monkeypatch,
+        condition: str,
+    ):
+        from claude_swap.locking import FileLock
+
+        s = self._switcher(sample_sequence_data)
+        login = self._stored(s)
+        held = None
+        read_backup = s._read_account_credentials
+
+        def unreadable(account):
+            return lambda num, email, **kw: (
+                "" if num == account[0] else read_backup(num, email, **kw)
+            )
+
+        if condition == "quarantined":
+            monkeypatch.setattr(
+                s, "_slot_token_dead", lambda num, email: num == "2"
+            )
+        elif condition == "foreign":
+            fingerprint = oauth.credential_fingerprint(self._creds("a"))
+            s._probe_verdicts[
+                s._lineage_key(*self.A[:2], fingerprint)
+            ] = False
+        elif condition == "another_accounts_ids":
+            s._write_account_credentials(*self.A[:2], self._creds(
+                "a", ids={"accountUuid": "u-1", "organizationUuid": "o-1"}
+            ))
+        elif condition in ("inside_margin", "non_finite"):
+            s._write_account_credentials(*self.A[:2], self._creds(
+                "a",
+                expires_at=int((time.time() + 60) * 1000)
+                if condition == "inside_margin" else float("nan"),
+            ))
+        elif condition == "consume_locked":
+            held = FileLock(s.credentials_dir / ".consume-2.lock")
+            assert held.acquire(timeout=0)
+        elif condition == "settled_meanwhile":
+            # A switch lands between the first look and the lock.
+            read_roster = s._get_sequence_data
+            reads = []
+
+            def moved_on():
+                data = read_roster()
+                reads.append(1)
+                if len(reads) > 1:
+                    data["activeAccountNumber"] = 1
+                return data
+
+            monkeypatch.setattr(s, "_get_sequence_data", moved_on)
+        elif condition == "d_backup_changed_meanwhile":
+            s._write_account_credentials(*self.D[:2], self._creds("other"))
+        elif condition == "d_backup_unreadable":
+            monkeypatch.setattr(
+                s, "_read_account_credentials", unreadable(self.D)
+            )
+        elif condition == "backup_unreadable":
+            monkeypatch.setattr(
+                s, "_read_account_credentials", unreadable(self.A)
+            )
+        elif condition == "degraded_live":
+            monkeypatch.setattr(
+                s, "_read_active_credentials",
+                lambda: ActiveCredentials(login, False, True),
+            )
+
+        try:
+            s._restore_active_login()
+        finally:
+            if held is not None:
+                held.release()
+
+        assert get_credentials_path().read_text() == login
+        assert s._get_claude_config_path().read_text() == self._config(self.D)
+        assert s._restored_login_to is None
+
+
+class TestARestoreThatFailsOrMustNotRun:
+    A = TestLoginRestore.A
+    D = TestLoginRestore.D
+    _creds = staticmethod(TestLoginRestore._creds)
+    _config = staticmethod(TestLoginRestore._config)
+    _live = staticmethod(TestLoginRestore._live)
+    _switcher = TestLoginRestore._switcher
+    _sign_in = TestLoginRestore._sign_in
+    _stored = TestLoginRestore._stored
+
+    def test_the_config_is_rolled_back_by_rename(
+        self, temp_home: Path, sample_sequence_data: dict, monkeypatch
+    ):
+        """An in-place rollback on a full disk would cut the config short."""
+        s = self._switcher(sample_sequence_data)
+        login = self._stored(s)
+        config = s._get_claude_config_path()
+        before = config.read_text()
+        real_write_json = s._write_json
+        real_write_text = Path.write_text
+
+        def no_roster_write(path, data):
+            if path == s.sequence_file:
+                raise OSError(28, "No space left on device")
+            return real_write_json(path, data)
+
+        def full_disk(path, data, *args, **kwargs):
+            if path == config:
+                real_write_text(path, "")
+                raise OSError(28, "No space left on device")
+            return real_write_text(path, data, *args, **kwargs)
+
+        monkeypatch.setattr(s, "_write_json", no_roster_write)
+        monkeypatch.setattr(Path, "write_text", full_disk)
+
+        s._restore_active_login()
+
+        assert config.read_text() == before
+        assert s._read_credentials() == login
+        assert s._restored_login_to is None
+
+    def test_a_run_session_shell_is_never_restored_into(
+        self, temp_home: Path, sample_sequence_data: dict, monkeypatch
+    ):
+        """The live store there is the session's own profile."""
+        s = self._switcher(sample_sequence_data)
+        login = self._stored(s)
+        profile = s.backup_dir / "sessions" / "account-1-c@example.com"
+        profile.mkdir(parents=True)
+        monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(profile))
+        self._sign_in(s, self.D, login)
+
+        s._restore_active_login()
+
+        assert (profile / ".credentials.json").read_text() == login
+
+    def test_a_list_that_names_an_old_account(
+        self, temp_home: Path, sample_sequence_data: dict
+    ):
+        """This process only ever saw D live, however long the list has named
+        A, so nothing moves."""
+        s = self._switcher(sample_sequence_data)
+        login = self._creds("d")
+        self._sign_in(s, self.D, login)
+        s._write_account_credentials(*self.D[:2], login)
+
+        for _ in range(2):
+            s._build_accounts_info()
+            s._resync_rotated_backup(*self.D[:3], login)
+        s._restore_active_login()
+
+        assert self._live(s) == ("rt-d", self.D[1])
+
+    def test_a_one_shot_process(
+        self, temp_home: Path, sample_sequence_data: dict
+    ):
+        """Another process saw A live; this one starts after the ``/login``."""
+        self._stored(self._switcher(sample_sequence_data))
+        command = ClaudeAccountSwitcher()
+        command.platform = Platform.LINUX
+
+        command._build_accounts_info()
+        command._restore_active_login()
+
+        assert self._live(command) == ("rt-d", self.D[1])

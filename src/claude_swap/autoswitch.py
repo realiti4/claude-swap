@@ -1146,10 +1146,29 @@ class AutoSwitchEngine:
             return
         self._mutate_state(store)
 
+    def _login_restored(self) -> bool:
+        """Whether a usage pass put the recorded account's login back since
+        the tick began, and if so say it. What the tick read before is about
+        the login that was replaced."""
+        number = self.switcher._restored_login_to
+        if number is None:
+            return False
+        self._emit(
+            NoSwitchEvent(
+                reason="login-restored",
+                detail=(
+                    "a sign-in as another managed account was undone: "
+                    f"Account-{number} is the live login again"
+                ),
+            )
+        )
+        return True
+
     def _tick_inner(self) -> TickOutcome:
         self._sleep_until_ts = None
         self._blocked_wait_long = False
         self._idle_hold_slow = False
+        self.switcher._restored_login_to = None
         settings = self.settings
         priority_mode = settings.strategy == "priority-consume-first"
         state = self._read_state()
@@ -1218,6 +1237,8 @@ class AutoSwitchEngine:
             threshold=thresholds[current],
             weekly_threshold=settings.weekly_threshold,
         )
+        if self._login_restored():
+            return TickOutcome.NO_ACTION
         self._emit(
             PollEvent(
                 active=active_ref,
@@ -1758,6 +1779,9 @@ class AutoSwitchEngine:
                 scale=settings.threshold,
             ),
         )
+        # A later usage pass of this tick can have restored it too.
+        if self._login_restored():
+            return TickOutcome.NO_ACTION
         transient_failure = False
         systemic = ""
         for num in ordered:

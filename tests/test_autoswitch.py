@@ -8284,3 +8284,67 @@ class TestHeaderProbeReadings:
         })
         assert outcome is TickOutcome.SWITCHED
         assert h.active_number() == 3
+
+
+class TestSettleWiring:
+    """A usage pass can put the recorded account's login back in the middle of
+    a tick, which then decides nothing."""
+
+    def test_tick_bails_when_the_collect_pass_itself_moves_the_identity(
+        self, temp_home: Path
+    ):
+        h = EngineHarness(temp_home)
+        for num, email in ((1, "a@example.com"), (2, "b@example.com"),
+                           (3, "c@example.com")):
+            h.seed(num, email, expires_at=9_999_999_999_000)
+        # Account 2's login is live and stored; this process saw account 1.
+        login = h.switcher._read_account_credentials("2", "b@example.com")
+        h.switcher._write_credentials(login)
+        (h.temp_home / ".claude.json").write_text(json.dumps({
+            "oauthAccount": {"emailAddress": "b@example.com",
+                             "accountUuid": "uuid-2"},
+        }))
+        h.switcher._seen_active_live = "1"
+        entries = {
+            num: _entry_for(_usage(pct), h.clock.now)
+            for num, pct in (("1", 10), ("2", 100), ("3", 5))
+        }
+
+        def collect(*args, **kwargs):
+            h.switcher._restore_active_login()
+            return entries
+
+        with patch.object(
+            h.switcher, "usage_entries_by_account", side_effect=collect
+        ), patch.object(h.engine, "_perform") as perform:
+            outcome = h.engine.tick()
+
+        perform.assert_not_called()
+        assert outcome is TickOutcome.NO_ACTION
+        assert [(e.kind, e.reason) for e in h.events] == [
+            ("no-switch", "login-restored")
+        ]
+        assert h.switcher.current_account_number() == "1"
+
+    def test_a_restore_late_in_the_tick_holds_that_tick_only(
+        self, harness: EngineHarness
+    ):
+        """A later pass of the same tick can restore too. One made between two
+        ticks holds neither."""
+        usage = {"1": _usage(100), "2": _usage(5), "3": _usage(50)}
+        switchable = harness.switcher.switchable_account_numbers
+
+        def restored_meanwhile():
+            harness.switcher._restored_login_to = "1"
+            return switchable()
+
+        with patch.object(
+            harness.switcher, "switchable_account_numbers",
+            side_effect=restored_meanwhile,
+        ), patch.object(harness.engine, "_perform") as perform:
+            assert harness.tick_with_usage(usage) is TickOutcome.NO_ACTION
+        perform.assert_not_called()
+        assert harness.events[-1].reason == "login-restored"
+
+        harness.switcher._restored_login_to = "1"
+        assert harness.tick_with_usage(usage) is TickOutcome.SWITCHED
