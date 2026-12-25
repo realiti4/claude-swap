@@ -232,6 +232,14 @@ class TestSaveSettings:
         assert (live / "settings.json.prev").read_bytes() == old_bytes
         assert not (repo / "settings.json.prev").exists()
 
+    def test_another_file_gets_no_prev(self, tmp_path: Path):
+        state = tmp_path / "autoswitch_state.json"
+
+        atomic_write_json(state, {"n": 1})
+        atomic_write_json(state, {"n": 2})
+
+        assert not state.with_name("autoswitch_state.json.prev").exists()
+
 
 class TestUiSettings:
     def test_missing_file_defaults_to_auto(self, tmp_path: Path):
@@ -755,9 +763,9 @@ class TestAtomicWriteThroughSymlink:
 
         atomic_write_json(link, {"x": 1})
 
-        # First the `.prev` copy's temp, beside the link like `.prev` itself.
         assert seen == [str(live), str(repo)], (
-            f"tmp must land beside the target, got {seen}"
+            "expected the .prev copy's temp beside the link, then the write's "
+            f"temp beside the target, got {seen}"
         )
 
     @pytest.mark.skipif(sys.platform == "win32", reason="POSIX modes")
