@@ -131,11 +131,15 @@ def test_the_decisions_log_keeps_only_the_first_line_of_a_message(tmp_path: Path
     """A refusal names the sessions in the way on lines of their own, titles
     included, and this log holds one line per decision."""
     logger = decision_logger(tmp_path)
+    old_umask = os.umask(0o022)
     try:
         logger.info("%s %s", "ts", 'a live session.\n  PID 7  "a private title"')
         log = (tmp_path / "autoswitch-decisions.log").read_text()
         assert log.splitlines() == ["ts a live session."]
+        if os.name == "posix":
+            assert _mode(tmp_path / "autoswitch-decisions.log") == 0o600
     finally:
+        os.umask(old_umask)
         _close(logger)
 
 

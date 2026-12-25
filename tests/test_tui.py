@@ -1612,6 +1612,9 @@ class TestAutoScreen:
             assert len(fake_engine.instances) == 2
             assert fake_engine.instances[0].stopped == "switched to LIVE"
             assert fake_engine.instances[1].dry_run is False
+            await pilot.press("l")
+            await settle(pilot)
+            assert fake_engine.instances[1].stopped == "switched to dry-run"
 
     async def test_back_stops_engine_and_restores_fetching(
         self, tmp_path, fake_engine

@@ -8316,9 +8316,7 @@ class TestDecisionLog:
         # cache, and `%(asctime)s` is naive LOCAL.
         assert line.startswith(f"{ev.ts} "), f"want {ev.ts!r}, got {line[:40]!r}"
         assert "cooldown" in line
-        # No parent, so nothing reaches the root chain -- swapping the direct
-        # `Logger(...)` back to `getLogger` would spill every tick into
-        # claude-swap.log, and this is what says so.
+        # `getLogger` here would send every tick to claude-swap.log.
         assert "cooldown" not in caplog.text
 
     @pytest.mark.parametrize(
