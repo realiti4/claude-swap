@@ -776,6 +776,9 @@ class AutoSwitchEngine:
         # from the TUI should show a fresh decision now, not next interval).
         self._wake = threading.Event()
         self._unhealthy_ticks = 0
+        # From the last gate call in `_freshen_target`: the record's two
+        # fingerprints when the new token was set aside, else None.
+        self._set_aside: dict[str, str | None] | None = None
         # Set once the network cause of an expired active token is logged;
         # cleared when the outage ends so the next one is logged again.
         self._network_outage_logged = False
@@ -824,16 +827,24 @@ class AutoSwitchEngine:
 
     # -- quarantine -----------------------------------------------------------
 
-    def _quarantine(self, number: str, email: str, reason: str) -> None:
-        creds = self.switcher.read_account_credentials(number, email)
-        fingerprint = _refresh_fingerprint(creds) if creds else None
+    def _quarantine(
+        self,
+        number: str,
+        email: str,
+        reason: str,
+        fingerprints: dict[str, str | None] | None = None,
+    ) -> None:
+        if fingerprints is None:
+            creds = self.switcher.read_account_credentials(number, email)
+            fingerprint = _refresh_fingerprint(creds) if creds else None
+            fingerprints = {"refreshTokenFingerprint": fingerprint}
 
         def add(state: dict) -> None:
             state.setdefault("quarantine", {})[number] = {
                 "email": email,
                 "reason": reason,
                 "at": _now_iso(),
-                "refreshTokenFingerprint": fingerprint,
+                **fingerprints,
             }
 
         self._mutate_state(add)
@@ -842,9 +853,9 @@ class AutoSwitchEngine:
     def _release_recovered_quarantines(self, state: dict) -> dict:
         """Drop quarantine entries whose credential was replaced since.
 
-        A changed refresh-token fingerprint (or a removed/re-added slot) means
-        the user re-logged in and re-captured the account — the dead lineage
-        is gone, so it re-enters rotation.
+        A refresh-token fingerprint that matches none of the recorded ones (or
+        a removed/re-added slot) means the user re-logged in and re-captured
+        the account — the dead lineage is gone, so it re-enters rotation.
         """
         quarantine = state.get("quarantine")
         if not isinstance(quarantine, dict) or not quarantine:
@@ -859,7 +870,8 @@ class AutoSwitchEngine:
                 continue
             creds = self.switcher.read_account_credentials(number, email_now)
             fingerprint = _refresh_fingerprint(creds) if creds else None
-            if fingerprint != entry.get("refreshTokenFingerprint"):
+            recorded = entry.get("refreshTokenFingerprint")
+            if fingerprint not in (recorded, entry.get("setAsideFingerprint", recorded)):
                 to_release.append((number, email_now, "credentials-replaced"))
         if not to_release:
             return state
@@ -883,7 +895,8 @@ class AutoSwitchEngine:
 
         Returns ``"ok"``, ``"invalid_grant"`` (dead lineage — quarantine),
         ``"identity-conflict"`` (alive but authenticates as a different
-        account — quarantine, do not activate), ``"transient"`` (network
+        account — quarantine, do not activate; also when the gate could only
+        set the new token aside), ``"transient"`` (network
         trouble — try again next tick), ``"skip-live-session"`` or
         ``"skip-live-login"`` (the live login already holds this slot's
         grant). Only ever touches the slot's *backup* store; the active
@@ -921,16 +934,25 @@ class AutoSwitchEngine:
         # via fingerprint CAS — so a freshen racing the collector (or a
         # sibling surface) can no longer double-consume one grant.
         outcome = self.switcher.consume_backup_grant(number, email, creds)
+        # A token set aside (an error beside the reply's account) is judged
+        # now: the pass that adopts it gets no account to judge.
+        self._set_aside = None
+        if outcome.error and outcome.token_account:
+            # From the outcome, not a read: the store may be unreadable.
+            self._set_aside = {
+                "refreshTokenFingerprint": outcome.consumed_fp,
+                "setAsideFingerprint": _refresh_fingerprint(outcome.credentials),
+            }
+        if self._note_token_identity(number, outcome.token_account):
+            # The slot's credential, stored or still to be adopted,
+            # authenticates as a *different* account — activating it would put
+            # the user on the wrong account with every gauge reading normal.
+            # Not a viable target; the caller quarantines it (released
+            # automatically once the credential is replaced by a re-add).
+            return "identity-conflict"
         if outcome.error is None and outcome.credentials:
             # The gate already persisted the successor (or adopted a racing
             # writer's newer lineage) under its own lock.
-            if self._note_token_identity(number, outcome.token_account):
-                # The slot's stored credential authenticates as a *different*
-                # account — activating it would put the user on the wrong
-                # account with every gauge reading normal. Not a viable
-                # target; the caller quarantines it (released automatically
-                # once the credential is replaced by a re-add).
-                return "identity-conflict"
             return "ok"
         if outcome.error in ("invalid_grant", "no_refresh_token"):
             return "invalid_grant"
@@ -969,8 +991,8 @@ class AutoSwitchEngine:
 
         ``_parse_token_account`` already enforces a strict boundary, but this
         identity is opportunistic — re-check types here so malformed data can
-        never break the freshen that carried it (the successor credential is
-        already persisted by the time this runs).
+        never break the freshen that carried it (the grant is already consumed
+        by the time this runs).
         """
         if not isinstance(token_account, dict):
             return False
@@ -1792,11 +1814,11 @@ class AutoSwitchEngine:
                 return self._perform(num, email, trigger, left_snapshot)
             status = self._freshen_target(num, email)
             if status == "identity-conflict":
-                # The slot's credential is alive but belongs to a different
-                # account — switching onto it would silently run the wrong
-                # account. Quarantine (auto-released once a re-add replaces
-                # the credential).
-                self._quarantine(num, email, "identity-conflict")
+                # The slot's login is alive (stored, or set aside for it) but
+                # belongs to a different account — switching onto it would
+                # silently run the wrong account. Quarantine (auto-released
+                # once a re-add replaces the credential).
+                self._quarantine(num, email, "identity-conflict", self._set_aside)
                 continue
             if status == "invalid_grant":
                 self._quarantine(num, email, "invalid_grant")

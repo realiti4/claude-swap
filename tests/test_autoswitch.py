@@ -3561,6 +3561,90 @@ class TestTokenIdentity:
             "2", "b@example.com"
         ) == fresh
 
+    # A reply that names another account than slot 2, and the usage that
+    # leaves slot 2 as the only account to switch to.
+    _OTHER_ACCOUNT = oauth.RefreshOutcome(
+        json.dumps({"claudeAiOauth": {
+            "accessToken": "sk-2f", "refreshToken": "rt-2f",
+            "expiresAt": 99_999_999_999_000,
+        }}),
+        None,
+        {"uuid": "uuid-somebody-else", "email": "z@example.com",
+         "organizationUuid": ""},
+    )
+    _ONLY_2 = {"1": _usage(95), "2": _usage(10), "3": _usage(100)}
+
+    def test_set_aside_token_of_another_account_is_never_activated(self, harness):
+        """The save fails, so the gate sets the new token aside and a later
+        pass adopts it. The reply already named another account: the slot is
+        quarantined at once, and stays so when the token reaches the slot."""
+        harness.seed(2, "b@example.com", expires_at=0)
+        write = harness.switcher._write_account_credentials
+        failed = []
+
+        def fail_once(num, email, creds):
+            if num == "2" and not failed:
+                failed.append(num)
+                raise OSError("disk full")
+            write(num, email, creds)
+
+        def stored() -> str:
+            return harness.switcher.read_account_credentials("2", "b@example.com")
+
+        with patch(
+            "claude_swap.autoswitch.oauth.try_refresh_oauth_credentials",
+            return_value=self._OTHER_ACCOUNT,
+        ), patch.object(
+            harness.switcher, "_write_account_credentials", side_effect=fail_once,
+        ):
+            harness.tick_with_usage(self._ONLY_2)
+            harness.tick_with_usage(self._ONLY_2)
+            assert harness.active_number() == 1
+            # What a usage listing does: the gate adopts the set-aside token.
+            harness.switcher.consume_backup_grant("2", "b@example.com", stored())
+            assert stored() == self._OTHER_ACCOUNT.credentials
+            harness.tick_with_usage(self._ONLY_2)
+        assert harness.active_number() == 1
+        assert harness.state()["quarantine"]["2"]["reason"] == "identity-conflict"
+
+        # A new sign-in stored in the slot still releases it.
+        write("2", "b@example.com", json.dumps({
+            "claudeAiOauth": {"accessToken": "sk-2b", "refreshToken": "rt-2b"},
+        }))
+        harness.tick_with_usage(self._ONLY_2)
+        assert "2" not in harness.state()["quarantine"]
+
+    def test_set_aside_quarantine_holds_after_an_unreadable_store(self, harness):
+        """The store cannot be read when the gate saves. The record must name
+        the login the slot holds, or the quarantine ends once it reads again."""
+        harness.seed(2, "b@example.com", expires_at=0)
+        store = harness.switcher._store
+        read = store._read_account_credentials
+        locked = []
+
+        def locked_read(num, email, failed=None, **kwargs):
+            if num == "2" and locked:
+                if failed is not None:
+                    failed.append(True)
+                return ""
+            return read(num, email, failed, **kwargs)
+
+        def refresh(_creds, **_kwargs):
+            locked.append(True)
+            return self._OTHER_ACCOUNT
+
+        with patch(
+            "claude_swap.autoswitch.oauth.try_refresh_oauth_credentials",
+            side_effect=refresh,
+        ), patch.object(
+            store, "_read_account_credentials", side_effect=locked_read,
+        ):
+            harness.tick_with_usage(self._ONLY_2)
+            locked.clear()
+            harness.tick_with_usage(self._ONLY_2)
+        assert harness.active_number() == 1
+        assert harness.state()["quarantine"]["2"]["reason"] == "identity-conflict"
+
 
 def _model_usage(five_h: float, fable: float) -> dict:
     """Usage with a low 5h/7d but a per-model (Fable) weekly window."""
