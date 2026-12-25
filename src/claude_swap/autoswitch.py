@@ -125,8 +125,8 @@ NO_RESET_FALLBACK_S = 300.0
 # falls back to normal unhealthy counting.
 IDLE_HOLD_MAX_S = 30 * 60.0
 
-# How long an unanswered identity lookup for a set-aside login waits before
-# the same token is sent again.
+# How long an identity lookup that settled nothing for a set-aside login waits
+# before the same token is sent again.
 PROFILE_RETRY_S = 10 * 60.0
 
 # Margin on the reset axis for the no-return bar's release
@@ -784,7 +784,7 @@ class AutoSwitchEngine:
         # cleared when the outage ends so the next one is logged again.
         self._network_outage_logged = False
         self._health_account: str | None = None
-        # Slot -> (access token, when) of its last unanswered identity lookup.
+        # Slot -> (access token, when) of an identity lookup not yet settled.
         self._unanswered: dict[str, tuple[str, float]] = {}
         # Both set per tick: a known-reset sleep target, and whether a BLOCKED
         # outcome is static enough (truly exhausted / no candidates) to wait
@@ -917,7 +917,8 @@ class AutoSwitchEngine:
             # An API-key slot holds a bare key. Anything else is not a login.
             return self.switcher.account_kind_for(number) == "api_key" or None
         if not data.get("refreshToken"):
-            return True  # no renewal makes such a login: a person stored it
+            # A person stored it: no renewal makes one. Both empty is no login.
+            return True if data.get("accessToken") else None
         ids = oauth.login_account_ids(creds)
         if ids:
             account, org = ids
@@ -937,11 +938,16 @@ class AutoSwitchEngine:
         asked, at = self._unanswered.get(number, (None, 0.0))
         if token == asked and 0 <= self.clock() - at < PROFILE_RETRY_S:
             return None
+        # Forgotten only once the answer settles it: no answer, a partial one
+        # and a failed uuid record all wait.
+        self._unanswered[number] = (token, self.clock())
         profile = oauth.fetch_oauth_profile(token)
         if profile is None:
-            self._unanswered[number] = (token, self.clock())
             return None
-        return self.switcher._resolved_matches_slot_identity(number, profile)
+        verdict = self.switcher._resolved_matches_slot_identity(number, profile)
+        if verdict is not None:
+            del self._unanswered[number]
+        return verdict
 
     # -- freshening -----------------------------------------------------------
 

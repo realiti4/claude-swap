@@ -2959,6 +2959,8 @@ class TestQuarantineLifecycle:
               "accountUuid": "uuid-2"}, True),
             # No renewal makes a login without a refresh token.
             ({"accessToken": "a"}, True),
+            # Both tokens emptied: no login at all.
+            ({"accessToken": "", "refreshToken": ""}, False),
             # Expired and naming nobody: nothing to ask with.
             ({"accessToken": "a", "refreshToken": "r", "expiresAt": 0}, False),
             # No login read.
@@ -3009,11 +3011,17 @@ class TestQuarantineLifecycle:
         assert profile.call_args_list == [call("sk-new")]
         assert not any(isinstance(e, ErrorEvent) for e in harness.events)
 
-    def test_unanswered_lookup_waits_before_asking_again(self, harness):
+    @pytest.mark.parametrize(
+        "answer",
+        # No answer, and one too partial for a slot with no recorded uuid.
+        [None, {"uuid": "uuid-2", "email": None, "organizationUuid": None}],
+    )
+    def test_unanswered_lookup_waits_before_asking_again(self, harness, answer):
+        self._record_slot_2(harness, uuid="")
         harness.engine._quarantine("2", "b@example.com", "identity-conflict")
         self._store_login(harness, "new")
         with patch(
-            "claude_swap.oauth.fetch_oauth_profile", return_value=None
+            "claude_swap.oauth.fetch_oauth_profile", return_value=answer
         ) as profile:
             self._tick_beside_2(harness, active_pct=10)
             harness.clock.advance(599)
@@ -3025,6 +3033,10 @@ class TestQuarantineLifecycle:
             self._store_login(harness, "newer")
             self._tick_beside_2(harness, active_pct=10)
             assert profile.call_args_list[2:] == [call("sk-newer")]
+            # A clock set back does not hold the lookup.
+            harness.clock.advance(-3600)
+            self._tick_beside_2(harness, active_pct=10)
+            assert profile.call_args_list[2:] == [call("sk-newer")] * 2
 
     def test_failed_uuid_backfill_keeps_the_slot_out(self, harness):
         # A slot with no recorded uuid records the one the lookup names.
@@ -3040,6 +3052,7 @@ class TestQuarantineLifecycle:
             side_effect=LockError("held"),
         ) as backfill:
             outcome = self._tick_beside_2(harness, active_pct=10)
+            self._tick_beside_2(harness, active_pct=10)
         backfill.assert_called_once()
         assert outcome is not TickOutcome.ERROR
         assert "2" in harness.state()["quarantine"]
