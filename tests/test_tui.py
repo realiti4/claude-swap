@@ -713,7 +713,7 @@ class TestMiniAccountText:
             age_s=0.0,
         )
         text = mini_account_text(make_account(1, entry=entry), now).plain
-        assert text.endswith("5h:20% · 7d:30% · rejected (!)")
+        assert text.endswith("5h(⟳?):20% · 7d(⟳?):30% · rejected (!)")
         entry.last_good["rejected"]["resets_at"] = _iso_in(3600)
         assert "rejected(⟳" in mini_account_text(make_account(1, entry=entry), now).plain
 
@@ -790,7 +790,7 @@ class TestMiniAccountText:
         acc = make_account(
             1, entry=UsageEntry(last_good=last_good, fetched_at=now, age_s=0.0)
         )
-        assert "5h(⟳1h):42%" in mini_account_text(acc, now).plain
+        assert "5h(⟳1h00m):42%" in mini_account_text(acc, now).plain
 
 
 class TestOrgTagSetting:
@@ -1995,6 +1995,51 @@ class TestAutoScreen:
                 shown = usage(best, n, "example.com  ")
                 assert re.fullmatch(chips, shown), shown
                 assert usage(panel, n, "example.com   ") == shown
+
+    async def test_compact_rows_mark_an_unknown_reset_and_hold_one_width(
+        self, tmp_path, fake_engine
+    ):
+        """A reset nobody reported reads ``⟳?``, a passed one ``now``, and a
+        countdown has one width, on the dashboard rows and in "Next best"."""
+        def account(number: int, five: float, seven: float | None):
+            entry = make_entry()
+            entry.last_good["five_hour"]["resets_at"] = _iso_in(five)
+            if seven is None:
+                del entry.last_good["seven_day"]["resets_at"]
+            else:
+                entry.last_good["seven_day"]["resets_at"] = _iso_in(seven)
+            return make_account(number, entry=entry)
+
+        refused = account(4, 45 * 60 + 30, 3600 + 30)
+        refused.usage.last_good["rejected"] = {"resets_at": _iso_in(-60)}
+        fake = FakeSwitcher(
+            [
+                make_account(1, active=True),
+                account(2, 9 * 3600 + 59 * 60 + 30, None),
+                account(3, 10 * 3600 + 30, 3 * 86400 + 30),
+                refused,
+            ],
+            tmp_path,
+        )
+        app = make_app(fake)
+        async with app.run_test(size=(160, 50)) as pilot:
+            await settle(pilot)
+            from textual.widgets import Static
+
+            from claude_swap.tui.widgets import AccountsPanel
+
+            panel = app.screen.query_one(AccountsPanel).render().plain
+            await self._open(pilot)
+            best = app.screen.query_one("#candidates", Static).render().plain
+            for text in (panel, best):
+                rows = {
+                    n: next(ln for ln in text.splitlines() if f"user{n}@" in ln)
+                    for n in (2, 3, 4)
+                }
+                assert "5h(⟳9h59m):25% · 7d(⟳?):10%" in rows[2], rows[2]
+                assert "5h(⟳0d10h):25% · 7d(⟳3d00h):10%" in rows[3], rows[3]
+                assert "5h(⟳0h45m):25% · 7d(⟳1h00m):10%" in rows[4], rows[4]
+                assert "rejected(⟳now) (!)" in rows[4], rows[4]
 
     async def test_candidates_show_resets_spend_and_a_scoped_binding_window(
         self, tmp_path, fake_engine

@@ -358,7 +358,7 @@ def usage_summary_text(
     line: float | None = None,
 ) -> Text:
     """An account's usage on one line, as every compact row draws it:
-    ``5h(⟳2h28m):42% · 7d(⟳3d):63% · Fable(⟳3d) (!) · $$ 95% · …``.
+    ``5h(⟳2h28m):42% · 7d(⟳3d00h):63% · Fable(⟳3d00h) (!) · $$ 95% · …``.
 
     A window without a current figure (none reported, or its reset has passed)
     reads ``?``. A per-model window is drawn when it is at its limit, when its
@@ -440,7 +440,7 @@ def mini_account_text(
 ) -> Text:
     """One minimized line for an inactive account.
 
-    ``2  work@acme.dev  [personal]   5h(⟳2h28m):92% · 7d(⟳3d):63%``: the
+    ``2  work@acme.dev  [personal]   5h(⟳2h28m):92% · 7d(⟳3d00h):63%``: the
     usage as ``usage_summary_text`` draws it, or the sentinel's label.
     ``login`` is the form of the ``· re-login in …`` note that ends the row
     while the login is due (see ``LOGIN_FORMS``).
