@@ -1912,6 +1912,23 @@ class TestAutoCommand:
             assert self._run([], temp_home) == 130
             stdout.flush()
 
+    @pytest.mark.parametrize(
+        "argv", [["--once", "--json"], ["--once"]], ids=["once-json", "once"]
+    )
+    def test_switcher_error_with_closed_output_pipes_exits_1(
+        self, temp_home, monkeypatch, argv
+    ):
+        from claude_swap.exceptions import ConfigError
+
+        with _closed_pipe() as stdout, _closed_pipe() as stderr:
+            monkeypatch.setattr(sys, "stdout", stdout)
+            monkeypatch.setattr(sys, "stderr", stderr)
+            with patch("claude_swap.cli.ClaudeAccountSwitcher",
+                       side_effect=ConfigError("nope")):
+                assert self._run(argv, temp_home) == 1
+            stdout.flush()  # Python does this again at exit
+            stderr.flush()
+
     def test_loop_mode_returns_loop_exit(self, temp_home):
         assert self._run([], temp_home) == 0
         assert self.FakeEngine.instances  # loop path constructed the engine
