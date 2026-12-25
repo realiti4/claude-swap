@@ -19,7 +19,11 @@ import pytest
 
 from claude_swap import macos_keychain
 from claude_swap import oauth
-from claude_swap.json_output import USAGE_FOREIGN_CREDENTIAL, USAGE_TOKEN_EXPIRED
+from claude_swap.json_output import (
+    USAGE_FOREIGN_CREDENTIAL,
+    USAGE_RELOGIN_REQUIRED,
+    USAGE_TOKEN_EXPIRED,
+)
 from claude_swap.exceptions import (
     AccountNotFoundError,
     ClaudeSwitchError,
@@ -17968,6 +17972,54 @@ class TestSessionProfileQuarantineRecovery:
         assert s._usage_store.entries(self._ident())["2"].token_dead()
         net.usage.assert_not_called()
         net.refresh.assert_not_called()
+
+    def test_spent_session_profile_is_not_adopted_and_the_strike_stays(
+        self, temp_home: Path, monkeypatch
+    ):
+        """A profile whose refresh token is past its end mints nothing:
+        adopting it would clear a quarantine that is accurate."""
+        old = self._cred("old", -3600)
+        s, net = self._quarantined_idle_slot(temp_home, monkeypatch, old)
+        spent = self._cred_with(
+            self._cred("spent", 7200),
+            refreshTokenExpiresAt=int((time.time() - 60) * 1000),
+        )
+        assert oauth.refresh_token_spent(spent)
+        self._seed_session(s, spent)
+
+        entries = s._collect_usage_entries(s._build_accounts_info(), fetch={"2"})
+        assert entries["2"].sentinel == USAGE_RELOGIN_REQUIRED
+        assert s._read_account_credentials("2", self.EMAIL) == old
+        assert s._usage_store.entries(self._ident())["2"].token_dead()
+        net.refresh.assert_not_called()
+
+    def test_session_profile_naming_another_slot_is_not_adopted(
+        self, temp_home: Path, monkeypatch
+    ):
+        """The profile's .claude.json names this slot, but the credential's own
+        ids name slot 1: it is another account's login and is not written
+        under this slot's key."""
+        old = self._cred("old", -3600)
+        s, net = self._quarantined_idle_slot(temp_home, monkeypatch, old)
+        foreign = self._cred_with(
+            self._cred("foreign", 7200),
+            accountUuid="active-uuid", organizationUuid="active-org",
+        )
+        assert oauth.login_account_ids(foreign) == ("active-uuid", "active-org")
+        self._seed_session(s, foreign)
+
+        entries = s._collect_usage_entries(s._build_accounts_info(), fetch={"2"})
+        assert entries["2"].sentinel == USAGE_RELOGIN_REQUIRED
+        assert s._read_account_credentials("2", self.EMAIL) == old
+        assert s._usage_store.entries(self._ident())["2"].token_dead()
+        net.refresh.assert_not_called()
+
+    @staticmethod
+    def _cred_with(creds: str, **fields) -> str:
+        """``creds`` with extra ``claudeAiOauth`` fields (ids, refresh expiry)."""
+        data = json.loads(creds)
+        data["claudeAiOauth"].update(fields)
+        return json.dumps(data)
 
 
 class TestStoredConfigNamesItsOwnSlot:

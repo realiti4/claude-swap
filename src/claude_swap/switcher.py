@@ -3880,6 +3880,17 @@ class ClaudeAccountSwitcher:
             stored_fp=oauth.credential_fingerprint(profile)
         ):
             return False
+        if entry is not None:
+            # A spent grant heals nothing and would clear an accurate
+            # quarantine; ids naming another slot are another account's login.
+            if oauth.refresh_token_spent(profile):
+                return False
+            ids = oauth.login_account_ids(profile)
+            owner = ids and self._slot_for_login_ids(
+                self._get_sequence_data() or {}, *ids
+            )
+            if owner and owner != account_num:
+                return False
         if read_session_identity(session_dir) is None:
             return None
         self._store._write_account_credentials(account_num, email, profile)

@@ -24,7 +24,7 @@ from claude_swap.fsutil import atomic_write_text, read_text_with_retry
 from claude_swap.json_output import SCHEMA_VERSION as JSON_SCHEMA_VERSION
 from claude_swap.json_output import usage_from_json
 from claude_swap.models import Platform, get_timestamp, normalize_alias
-from claude_swap.oauth import credential_fingerprint
+from claude_swap.oauth import credential_fingerprint, refresh_token_spent
 
 if TYPE_CHECKING:
     from claude_swap.switcher import ClaudeAccountSwitcher
@@ -546,7 +546,10 @@ def import_accounts(
                     and credential_fingerprint(entry["creds_text"])
                     == row.struck_fingerprint
                 )
-            elif switcher._slot_token_dead(existing_slot, entry["email"]):
+            elif (
+                switcher._slot_token_dead(existing_slot, entry["email"])
+                and not refresh_token_spent(entry["creds_text"])
+            ):
                 # Narrow auto-heal (issue #136): a plain import replaces a
                 # slot iff its identity-matched usage row is quarantined as
                 # refresh-token-dead. The verdict normally postdates the
@@ -556,11 +559,23 @@ def import_accounts(
                 # guarded — a stale row for a different account returns an
                 # empty entry — so healthy slots still require --force. Never
                 # triggered by the live store's "no credentials" state, which
-                # isn't attributable to the backup.
+                # isn't attributable to the backup. A spent bundle is refused:
+                # the clear below would lift an accurate quarantine. It falls
+                # to the skip; --force overrides.
                 outcome = "replaced"
             else:
+                # `--force` is the documented escape, but for a spent bundle it
+                # stores bytes that mint nothing and lifts an accurate
+                # quarantine, so the skip says which half is stale.
+                expired_note = (
+                    "; its own refresh token has expired, so --force would "
+                    "store a credential that mints nothing; re-export where "
+                    "that account is still logged in"
+                    if refresh_token_spent(entry["creds_text"]) else ""
+                )
                 _eprint(
-                    f"Skipped {entry['email']} (already exists, use --force)"
+                    f"Skipped {entry['email']} (already exists, use "
+                    f"--force){expired_note}"
                 )
                 skipped += 1
                 # Even when skipped, the envelope's active account exists
