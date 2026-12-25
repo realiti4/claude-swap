@@ -103,7 +103,7 @@ _SYSTEMIC_MESSAGES = {
     "foreign-lineage": "this slot's stored login is confirmed another "
                         "account's: log in to this slot's account, then run "
                         "`cswap add --slot` with its number",
-    "consume-busy":"another cswap surface holds the slot — retries next pass",
+    "consume-busy": "another cswap surface holds the slot — retries next pass",
 }
 # Insertion order IS the precedence order, so the remedy and its rank cannot
 # drift apart.
