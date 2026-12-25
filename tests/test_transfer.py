@@ -290,6 +290,15 @@ def _export_alone(
     return out
 
 
+def _is_held(s: ClaudeAccountSwitcher) -> bool:
+    """Whether the account lock is taken."""
+    lock = FileLock(s.lock_file)
+    free = lock.acquire(timeout=0)
+    if free:
+        lock.release()
+    return not free
+
+
 class TestImportUnderTheLock:
     """import reads, decides and writes each account in one locked step."""
 
@@ -311,15 +320,8 @@ class TestImportUnderTheLock:
             target=import_accounts, args=(_linux_switcher(temp_home), carol)
         )
 
-        def is_held() -> bool:
-            lock = FileLock(s.lock_file)
-            free = lock.acquire(timeout=0)
-            if free:
-                lock.release()
-            return not free
-
         def creds(*args):
-            held.append(is_held())
+            held.append(_is_held(s))
             if other.ident is None:
                 other.start()
                 other.join(1)  # done by then, unless it waits for the lock
@@ -327,7 +329,7 @@ class TestImportUnderTheLock:
 
         def roster(path, data):
             if path == s.sequence_file:
-                held.append(is_held())
+                held.append(_is_held(s))
             write_json(path, data)
 
         with patch.object(s, "_write_account_credentials", creds), \
@@ -340,6 +342,24 @@ class TestImportUnderTheLock:
             "alice@example.com", "bob@example.com", "carol@example.com",
         ]
         assert held and all(held)
+
+    def test_the_active_account_is_seeded_under_the_lock(self, temp_home: Path):
+        s = _linux_switcher(temp_home)
+        alice = _export_alone(s, temp_home, 1, "alice@example.com")
+        s.sequence_file.unlink()  # removal keeps the active number
+        write_json = s._write_json
+        held = []
+
+        def roster(path, data):
+            if path == s.sequence_file:
+                held.append(_is_held(s))
+            write_json(path, data)
+
+        with patch.object(s, "_write_json", roster):
+            import_accounts(s, alice)
+
+        assert held == [True, True]  # the account, then the seeding
+        assert s._get_sequence_data()["activeAccountNumber"] == 1
 
     def test_an_account_added_while_a_clean_home_is_set_up_is_kept(
         self, temp_home: Path
