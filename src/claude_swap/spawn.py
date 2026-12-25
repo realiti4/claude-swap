@@ -81,9 +81,9 @@ def run(cmd: Sequence[str], **kwargs: Any) -> subprocess.CompletedProcess[Any]:
             cmd = [executable, *cmd[1:]]
             kwargs["close_fds"] = False
     result = subprocess.run(cmd, **kwargs)
-    # A terminal Ctrl-C signals the helper too, and `cswap auto` outlives the
-    # first one. A second run is safe: every helper a tick calls is repeatable.
-    if result.returncode == -signal.SIGINT:
+    # A terminal's Ctrl-C (SIGINT), or a `timeout` or service stop (SIGTERM), hits
+    # the helper too, and `cswap auto` outlives it. A tick's helpers can rerun.
+    if result.returncode in (-signal.SIGINT, -signal.SIGTERM):
         result = subprocess.run(cmd, **kwargs)
     return result
 

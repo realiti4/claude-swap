@@ -1829,7 +1829,8 @@ class TestAutoCommand:
             pass
 
     @pytest.fixture(autouse=True)
-    def _fresh_fake(self):
+    def _fresh_fake(self, monkeypatch):
+        monkeypatch.setattr(os, "geteuid", lambda: 1000, raising=False)
         self.FakeEngine.instances = []
         self.FakeEngine.tick_outcome = None
 

@@ -127,9 +127,10 @@ class TestDecision:
         assert recorder == [(ARGV, {"capture_output": True})]
 
 
-def test_a_helper_killed_by_sigint_is_run_once_more(monkeypatch):
+@pytest.mark.parametrize("sig", [signal.SIGINT, signal.SIGTERM], ids=["sigint", "sigterm"])
+def test_a_helper_killed_by_sigint_or_sigterm_is_run_once_more(monkeypatch, sig):
     calls = []
-    codes = iter([-signal.SIGINT, 0])
+    codes = iter([-sig, 0])
 
     def fake(cmd, **kwargs):
         calls.append((cmd, kwargs))
