@@ -5220,7 +5220,7 @@ class ClaudeAccountSwitcher:
         if slot is not None:
             if slot < 1:
                 raise ConfigError("Slot number must be >= 1")
-            asked = self._get_sequence_data()
+            asked = self._sequence_data_still_there()
             existing = asked.get("accounts", {}).get(str(slot))
             if existing is not None and not (
                 existing.get("email") == email

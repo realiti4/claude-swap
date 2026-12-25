@@ -7156,7 +7156,7 @@ class TestAccountListUnderTheLock:
         assert _rows(switcher) == {"2": ("b@x.com", ""), "3": ("c@x.com", "")}
         assert _tokens(switcher) == {"2": "at-b", "3": "at-c"}
 
-    def test_add_slot_refuses_an_account_added_during_the_question(
+    def test_add_token_refuses_an_account_added_during_the_question(
         self, temp_home
     ):
         switcher = _managing(_TWO)
@@ -7185,9 +7185,9 @@ class TestAccountListUnderTheLock:
         assert switcher._get_sequence_data() == meanwhile
         assert "Slot 4 now holds c@x.com" in refusal
 
-    @pytest.mark.parametrize("command", ["add-token", "add-token-slot"])
+    @pytest.mark.parametrize("slot", [None, 2])
     def test_the_lock_is_free_while_asking_and_held_while_writing(
-        self, temp_home, command
+        self, temp_home, slot
     ):
         switcher = _managing(_TWO_ORGS)
         data = switcher._get_sequence_data()
@@ -7207,16 +7207,10 @@ class TestAccountListUnderTheLock:
 
         with patch("builtins.input", answer), \
              patch.object(switcher, "_write_json", write):
-            {
-                "add-token": lambda: switcher.add_account_from_token(
-                    "tok-d", "d@x.com"
-                ),
-                "add-token-slot": lambda: switcher.add_account_from_token(
-                    "tok-d", "d@x.com", slot=2
-                ),
-            }[command]()
+            switcher.add_account_from_token("tok-d", "d@x.com", slot=slot)
 
-        assert all(free_while_asking)
+        # Slot 2 is taken, so only naming it asks.
+        assert free_while_asking == ([] if slot is None else [True])
         assert held_while_writing and all(held_while_writing)
         assert _rows(switcher)["1"] == ("me@x.com", "org-one")
 
@@ -7312,7 +7306,21 @@ class TestQuestionGoneStale:
              pytest.raises(ConfigError, match="account list was removed"):
             switcher.add_account_from_token("tok-d", "d@x.com", slot=2)
 
-    def test_add_slot_refuses_when_its_own_slot_was_emptied_meanwhile(
+    def test_add_token_refuses_an_account_list_removed_before_the_question(
+        self, temp_home
+    ):
+        switcher = _managing(_TWO)
+        migrate = switcher._migrate_org_fields
+
+        def migrate_then_remove():
+            migrate()
+            switcher.sequence_file.unlink()
+
+        with patch.object(switcher, "_migrate_org_fields", migrate_then_remove), \
+             pytest.raises(ConfigError, match="account list was removed"):
+            switcher.add_account_from_token("tok-d", "d@x.com", slot=2)
+
+    def test_add_token_refuses_when_its_own_slot_was_emptied_meanwhile(
         self, temp_home
     ):
         switcher = _managing(_TWO)
@@ -7328,7 +7336,7 @@ class TestQuestionGoneStale:
         assert _rows(switcher) == {"2": ("b@x.com", "")}
         assert _tokens(switcher) == {"2": "at-b"}
 
-    def test_add_refuses_another_account_id_in_the_slot_naming_both(
+    def test_add_token_refuses_another_account_id_in_the_slot_naming_both(
         self, temp_home
     ):
         switcher = _managing(_TWO)
@@ -7347,7 +7355,7 @@ class TestQuestionGoneStale:
         assert "account id uuid-b@x.com" in str(refused.value)
         assert _tokens(switcher) == {"1": "at-a", "2": "at-b"}
 
-    def test_add_refusal_tells_two_organizations_of_one_name_apart(
+    def test_add_token_refusal_tells_two_organizations_of_one_name_apart(
         self, temp_home
     ):
         switcher = _managing(_TWO_ORGS)
