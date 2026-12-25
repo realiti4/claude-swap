@@ -1425,7 +1425,7 @@ class AutoSwitchEngine:
         if trigger == "active-stale" and not oauth_candidates:
             # No OAuth peer to measure: staying, as "nothing to do", whether
             # or not the store still serves the last reading, so the outcome
-            # does not change when that reading's window resets. An API-key
+            # does not change when that reading's trust ends. An API-key
             # account is the last resort for an account that must be left,
             # which this is not.
             return self._stay_blind(active_binding, active_entry)

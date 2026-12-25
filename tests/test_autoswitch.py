@@ -1361,11 +1361,11 @@ class TestAdaptiveScheduler:
     def test_a_window_reset_during_the_backoff_still_needs_a_measured_account(
         self, temp_home, monkeypatch
     ):
-        # The active account's window resets inside the 429's backoff, so the
-        # store stops trusting its reading and the account reads as unknown.
-        # The refusal is the same one: the engine still leaves only for a
-        # measured account with room, never onto the 98% peer the failover
-        # escape would take.
+        # The active account's reading is past the poll period, so the store
+        # stops trusting it and the account reads as unknown (its window has
+        # reset too). The refusal is the same one: the engine still leaves only
+        # for a measured account with room, never onto the 98% peer the
+        # failover escape would take.
         h = self._harness(temp_home, monkeypatch, accounts=2)
         usage = {
             "1": _usage(50, _iso_at(h.clock.now + 600)),
@@ -2303,7 +2303,7 @@ class TestActiveStaleLanding:
 
     @staticmethod
     def _blind(
-        value: dict, now: float, age: float = 900.0, trusted: bool = True
+        value: dict, now: float, age: float = 360.0, trusted: bool = True
     ) -> UsageEntry:
         """The active account: read ``age`` seconds ago, refused since.
         ``trusted`` is whether the store still serves that reading; it stops
@@ -2365,7 +2365,7 @@ class TestActiveStaleLanding:
             hold = [e for e in h.events if isinstance(e, NoSwitchEvent)]
             assert [e.reason for e in hold] == ["no-verified-target"]
             assert hold[0].detail == (
-                "5h 70% read 15m ago, usage refresh rate-limited; staying: "
+                "5h 70% read 6m ago, usage refresh rate-limited; staying: "
                 "no other account has a recent reading with room to spare"
             )
 
@@ -2373,7 +2373,7 @@ class TestActiveStaleLanding:
         h = self._harness(temp_home, accounts=3)
         now = h.clock.now
         outcome = h.tick_with_entries({
-            "1": self._blind(_usage(70), now, age=360.0),
+            "1": self._blind(_usage(70), now),
             "2": self._read(_usage(40), now),
             "3": self._read(_usage(20), now),
         })
@@ -2386,7 +2386,7 @@ class TestActiveStaleLanding:
         h = self._harness(temp_home, accounts=3, strategy="consume-first")
         now = h.clock.now
         outcome = h.tick_with_entries({
-            "1": self._blind(_usage7(20, 20, _R_SOON), now, age=360.0),
+            "1": self._blind(_usage7(20, 20, _R_SOON), now),
             "2": self._read(_usage7(10, 10, _R_LATEST), now),
             "3": self._read(_usage7(40, 40, _R_LATER), now),
         })
@@ -2400,7 +2400,7 @@ class TestActiveStaleLanding:
         h.switcher.set_account_priority("3", 100)
         now = h.clock.now
         outcome = h.tick_with_entries({
-            "1": self._blind(_usage7(20, 20, _R_SOON), now, age=360.0),
+            "1": self._blind(_usage7(20, 20, _R_SOON), now),
             "2": self._read(_usage7(10, 10, _R_SOON), now),
             "3": self._read(_usage7(40, 40, _R_LATER), now),
         })
@@ -2436,7 +2436,7 @@ class TestActiveStaleLanding:
         h.switcher._write_json(h.switcher.sequence_file, data)
         now = h.clock.now
         outcome = h.tick_with_entries({
-            "1": self._blind(_usage(70), now, age=360.0),
+            "1": self._blind(_usage(70), now),
             "2": UsageEntry(sentinel="api key"),
         })
         assert outcome is TickOutcome.NO_ACTION
@@ -2446,36 +2446,37 @@ class TestActiveStaleLanding:
         self, temp_home
     ):
         # Account 1 was left on a frozen 70% and is still refused when
-        # account 2 crosses its line. That 70% is the number nobody trusted,
-        # so it is no landing for an ordinary move. The escape at the limit
-        # keeps its rule: any account with quota beats a spent one.
+        # account 2 crosses its line. By then the store no longer trusts that
+        # 70%, so there is nothing to compare account 2 with: the engine stays
+        # on it, at its limit too.
         h = self._harness(temp_home)
         now = h.clock.now
         assert h.tick_with_entries({
-            "1": self._blind(_usage(70), now, age=360.0),
+            "1": self._blind(_usage(70), now),
             "2": self._read(_usage(10), now),
         }) is TickOutcome.SWITCHED
         h.clock.advance(400)  # past the cooldown
         h.events.clear()
         now = h.clock.now
         outcome = h.tick_with_entries({
-            "1": self._blind(_usage(70), now, age=1300.0),
+            "1": self._blind(_usage(70), now, age=1300.0, trusted=False),
             "2": self._read(_usage(91), now),
         })
         assert outcome is TickOutcome.BLOCKED
         assert h.active_number() == 2
         assert [e.reason for e in h.events if isinstance(e, NoSwitchEvent)] == [
-            "no-qualifying-candidate"
+            "no-comparison"
         ]
+        h.events.clear()
         outcome = h.tick_with_entries({
-            "1": self._blind(_usage(70), now, age=1300.0),
+            "1": self._blind(_usage(70), now, age=1300.0, trusted=False),
             "2": self._read(_usage(100), now),
         })
-        assert outcome is TickOutcome.SWITCHED
-        assert h.active_number() == 1
-        assert [
-            e.trigger for e in h.events if isinstance(e, SwitchEvent)
-        ] == ["at-limit"]
+        assert outcome is TickOutcome.BLOCKED
+        assert h.active_number() == 2
+        assert [e.reason for e in h.events if isinstance(e, NoSwitchEvent)] == [
+            "no-comparison"
+        ]
 
     def test_a_refresh_landing_while_the_peers_are_read_cancels_the_move(
         self, temp_home
@@ -2486,7 +2487,7 @@ class TestActiveStaleLanding:
         h = self._harness(temp_home)
         now = h.clock.now
         before = {
-            "1": self._blind(_usage(70), now, age=360.0),
+            "1": self._blind(_usage(70), now),
             "2": self._read(_usage(10), now),
         }
         after = {**before, "1": self._read(_usage(12), now)}
@@ -2515,7 +2516,7 @@ class TestActiveStaleLanding:
         h = self._harness(temp_home)
         now = h.clock.now
         assert h.tick_with_entries({
-            "1": self._blind(_usage(70), now, age=360.0),
+            "1": self._blind(_usage(70), now),
             "2": self._read(_usage(10), now),
         }) is TickOutcome.SWITCHED
         h.clock.advance(400)  # past the cooldown
