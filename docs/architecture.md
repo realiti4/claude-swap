@@ -90,7 +90,7 @@ Read next: the module docstrings of `usage_store.py`, `poll_policy.py` and `snap
 1. backs up the outgoing login into its slot, after `_classify_outgoing_credential` decides whether the live credential really belongs to that slot;
 2. reads the target slot's backup;
 3. writes the target credential to the live store;
-4. replaces `oauthAccount` in the live `.claude.json`, leaving the rest of the file alone. It writes the target's, or the pinned account's when `cswap_pin` remembers one, and then that name says nothing about whose login is live (`_label_slot`);
+4. replaces `oauthAccount` in the live `.claude.json`, leaving the rest of the file alone. It writes the target's, or the pinned account's when `cswap_pin` remembers one. A pinned account's name, from `cswap_pin` or from the pin record in the settings, says nothing about whose login is live (`_live_account`);
 5. records the new active slot in `sequence.json`.
 
 A failure rolls the earlier steps back. Everything under the locks is local I/O; the identity lookup that step 1 needs is fetched before the locks are taken.

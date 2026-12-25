@@ -38,3 +38,13 @@ def pinned_identity(switcher: ClaudeAccountSwitcher) -> dict | None:
     if isinstance(identity, dict) and identity.get("emailAddress"):
         return identity
     return None
+
+
+def launch_env(switcher: ClaudeAccountSwitcher, env: dict) -> dict:
+    """``env``, or the environment the package wants claude started with."""
+    answer = ask("launch_env", switcher, env)
+    if answer and isinstance(answer, dict) and all(
+        isinstance(part, str) for item in answer.items() for part in item
+    ):
+        return answer
+    return env

@@ -1015,12 +1015,19 @@ class SessionManager:
         The login is read from the default profile, whatever
         ``CLAUDE_CONFIG_DIR`` says, like ``_default_login_signed_out``.
         """
+        if labelled is None:
+            return None
         preset = os.environ.pop("CLAUDE_CONFIG_DIR", None)
         try:
-            return self.switcher.live_login_account(labelled)
+            data = self.switcher._get_sequence_data() or {}
+            slot, _, confirmed = self.switcher._default_login_slot(data, labelled)
         finally:
             if preset is not None:
                 os.environ["CLAUDE_CONFIG_DIR"] = preset
+        if slot is None or confirmed is False:
+            return None
+        account = data.get("accounts", {}).get(slot, {})
+        return account.get("email", ""), account.get("organizationUuid", "") or ""
 
     def _default_login_signed_out(self) -> bool:
         """True only when the default login certainly holds no usable token.
@@ -1102,10 +1109,10 @@ class SessionManager:
         resident as a thin wrapper and mirror claude's exit code.
         """
         argv = [claude_bin, *claude_args]
-        wired = pin_package.ask("launch_env", self.switcher, env)
-        if not wired:
+        wired = pin_package.launch_env(self.switcher, env)
+        if wired is env:  # not routed: a dead wiring would still apply at boot
             pin.undo_before_launch(self.switcher)
-        env = wired or env
+        env = wired
         if sys.platform == "win32":
             try:
                 rc = subprocess.run(argv, env=env).returncode
