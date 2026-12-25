@@ -7,10 +7,9 @@ that account's too. Neither says whose login it is. cswap's own profile
 requests are answered for the token they carry. Without the record and the
 wiring nothing here changes anything.
 
-The tool is the optional ``cswap_pin`` package. It takes some of the names here
-from claude-swap, and it wires its proxy into the ``env`` block of
-``.claude.json``. The undo of that wiring asks the package for nothing: the case
-to undo it in is the package being broken or gone.
+The tool is the optional ``cswap_pin`` package: it takes some names from here and
+wires its proxy into the ``env`` block of ``.claude.json``. The undo of that
+wiring asks it for nothing, since it may be broken or gone.
 """
 
 from __future__ import annotations
@@ -19,10 +18,12 @@ import contextlib
 import hashlib
 import json
 import logging
+import os
 import re
 import socket
 import sys
 import time
+from pathlib import Path
 
 from claude_swap import oauth, pin_package, settings
 from claude_swap.claude_locks import proper_lockfile
@@ -39,8 +40,7 @@ _WIRE_MARK = "_cswapPinWiredKeys"
 
 
 def _raw_pin_record(switcher) -> tuple[str, str] | None:
-    """The record, whether or not this host cleared it. Read as every setting
-    is, ``settings.local.json`` over ``settings.json``."""
+    """The record, cleared on this host or not, the local overlay applied."""
     path = settings.settings_path(switcher.backup_dir)
     section = settings._read_raw(path).get("remoteControl")
     if not isinstance(section, dict):
@@ -92,12 +92,9 @@ def _slot_for(switcher, email: str | None, org_uuid: str | None) -> str | None:
 def identity_for_config(
     switcher, email: str | None = None, num: str | None = None
 ) -> dict | None:
-    """The ``oauthAccount`` that names ``email``, by default the pinned
-    account. None on any doubt, which leaves the config's field alone.
-
-    From the slot's stored config, else from the roster: a slot added from a
-    token has no account uuid in its config.
-    """
+    """The ``oauthAccount`` naming ``email``, by default the pinned account: the
+    slot's stored config, else the roster, since a slot added from a token has
+    no account uuid in its config. None on any doubt, which changes nothing."""
     try:
         if email is None:
             email, org_uuid = pinned_identity(switcher)
@@ -110,11 +107,8 @@ def identity_for_config(
         row = switcher._get_sequence_data()["accounts"][num]
         if not row.get("uuid"):
             return stored or None
-        named = {
-            "emailAddress": email,
-            "organizationUuid": row.get("organizationUuid") or "",
-            "accountUuid": row["uuid"],
-        }
+        named = {"emailAddress": email, "accountUuid": row["uuid"],
+                 "organizationUuid": row.get("organizationUuid") or ""}
         # Left out when unknown, so that Claude Code fills it in.
         if row.get("organizationName"):
             named["organizationName"] = row["organizationName"]
@@ -123,25 +117,53 @@ def identity_for_config(
         return None
 
 
-def _live_login_for_config(switcher) -> dict | None:
-    """The ``oauthAccount`` of the login that is live, for a config that stops
-    naming the pinned account. The recorded active slot stands in where the
-    login cannot say, as the config's name is the pin's."""
+def _login_identity(switcher, *, live: bool) -> dict | None:
+    """The ``oauthAccount`` of the recorded active slot, which is the default
+    profile's login, or with ``live`` of this terminal's."""
     try:
         data = switcher._get_sequence_data() or {}
-        recorded = data["accounts"][str(data.get("activeAccountNumber"))]
-        identity = recorded["email"], recorded.get("organizationUuid") or ""
-        slot = switcher._active_slot(data, identity, cached=False)[0]
+        slot = str(data.get("activeAccountNumber"))
+        if live:
+            recorded = data["accounts"][slot]
+            identity = recorded["email"], recorded.get("organizationUuid") or ""
+            slot = switcher._active_slot(data, identity, cached=False)[0]
         return identity_for_config(switcher, data["accounts"][slot]["email"], slot)
     except Exception:  # noqa: BLE001
         return None
 
 
+def _login_names(switcher) -> dict:
+    """``{config path: the oauthAccount it takes once it stops naming the pin}``,
+    None where unknown. A ``cswap run`` profile's config keeps its true name."""
+    here, default = get_global_config_path(), get_default_global_config_path()
+    cfg_dir = os.environ.get("CLAUDE_CONFIG_DIR")
+    sessions = (switcher.backup_dir / "sessions").resolve()
+    names = {}
+    if not (cfg_dir and Path(cfg_dir).resolve().is_relative_to(sessions)):
+        names[here] = _login_identity(switcher, live=True)
+    if default != here:
+        names[default] = _login_identity(switcher, live=False)
+    return names
+
+
+def _live_login_for_config(switcher) -> dict | None:
+    """The one ``oauthAccount`` the package may write into both configs. None
+    where one cannot be right for both: `clear_pin` then names each itself."""
+    names = _login_names(switcher)
+    here, default = get_global_config_path(), get_default_global_config_path()
+    if here not in names:
+        return None
+    pinned = _raw_pin_record(switcher)
+    if (default != here and pinned and names[default] != names[here]
+            and _names(switcher, pinned)((_read(default) or {}).get("oauthAccount"))):
+        return None
+    return names[here]
+
+
 def _names(switcher, pinned: tuple[str, str]):
-    """A test of whether an ``oauthAccount`` names ``pinned``, in the words a
-    write of it uses: a stored config's organization can differ from the
-    record's. False for every account when the record fits no slot and several
-    hold its address: it cannot say which of them it means."""
+    """A test of whether an ``oauthAccount`` names ``pinned``, as a write of it
+    would. Never, when the record fits no slot and several hold its address: it
+    cannot say which of them it means."""
     slot = _slot_for(switcher, *pinned)
     rows = (switcher._get_sequence_data() or {}).get("accounts", {}).values()
     if slot is None and sum(r.get("email") == pinned[0] for r in rows) > 1:
@@ -149,19 +171,28 @@ def _names(switcher, pinned: tuple[str, str]):
     own = identity_for_config(switcher, pinned[0], slot)
     own = own or {"emailAddress": pinned[0], "organizationUuid": pinned[1]}
 
-    def key(account) -> tuple[str, str]:
-        return _config_address(account), account.get("organizationUuid") or ""
+    def names(account) -> bool:
+        if not isinstance(account, dict) or (
+                _config_address(account) != _config_address(own)):
+            return False
+        here, there = (a.get("organizationUuid") or "" for a in (account, own))
+        ids = account.get("accountUuid"), own.get("accountUuid")
+        if not all(ids):
+            return here == there
+        # One person's accounts in two organizations share a uuid.
+        return ids[0] == ids[1] and (not here or not there or here == there)
 
-    return lambda account: isinstance(account, dict) and key(account) == key(own)
+    return names
 
 
-# -- the wiring, and its undo -------------------------------------------------
+def _config_names_the_pin(switcher, current, pinned: tuple[str, str]) -> bool:
+    """`_names`, in the call the package makes."""
+    return _names(switcher, pinned)(current)
 
 
 def _configs() -> dict:
     """Both global configs: this terminal's and the default profile's."""
-    return dict.fromkeys(
-        (get_global_config_path(), get_default_global_config_path()))
+    return dict.fromkeys((get_global_config_path(), get_default_global_config_path()))
 
 
 def _read(path) -> dict | None:
@@ -178,19 +209,20 @@ def _read(path) -> dict | None:
 
 
 def _receipt(switcher, config_path):
-    """One per config: a shared one would put one config's displaced values
-    into the other."""
+    """One per config, so that neither gets the other's displaced values."""
     key = hashlib.sha256(str(config_path).encode("utf-8")).hexdigest()[:16]
     return switcher.backup_dir / "pin-wiring" / f"{key}.json"
 
 
-def _wiring(switcher, path, raw: dict) -> tuple[list[str], dict] | None:
-    """``(env keys the package wrote, what they displaced)``, from the config's
-    receipt or, from an older package, from the config itself.
+def _on_port(value, port) -> bool:
+    """Whether an env value leads to ``port`` on this machine."""
+    return bool(re.search(rf"127\.0\.0\.1:{re.escape(f'{port}')}(?!\d)", f"{value}"))
 
-    None without ``CSWAP_PIN_PORT`` in the env block: a receipt can outlive its
-    wiring, and the keys it names may since hold the user's own proxy.
-    """
+
+def _wiring(switcher, path, raw: dict) -> tuple[list[str], dict] | None:
+    """``(env keys the package wrote, what they displaced)``, from the receipt
+    or, from an older package, the config. None without ``CSWAP_PIN_PORT``: a
+    receipt can outlive its wiring, and its keys may hold the user's proxy."""
     env = raw.get("env")
     if not isinstance(env, dict) or "CSWAP_PIN_PORT" not in env:
         return None
@@ -202,8 +234,30 @@ def _wiring(switcher, path, raw: dict) -> tuple[list[str], dict] | None:
             # A displaced block with the pin's own port is not the user's.
             if not isinstance(saved, dict) or "CSWAP_PIN_PORT" in saved:
                 saved = {}
-            return [k for k in keys if isinstance(k, str)], saved
+            # A proxy pointed elsewhere since is the user's: it stays, and
+            # what the wiring displaced does not come back over it.
+            theirs = {k for k in ("HTTPS_PROXY", "https_proxy")
+                      if not _on_port(env.get(k, ""), env["CSWAP_PIN_PORT"])}
+            return ([k for k in keys if isinstance(k, str) and k not in theirs],
+                    {k: v for k, v in saved.items() if k not in theirs})
     return None
+
+
+def _port_keys() -> dict:
+    """``{config path: env keys that lead to the pin}`` for each config whose env
+    block names its port, receipt or none."""
+    envs = {path: (_read(path) or {}).get("env") for path in _configs()}
+    return {
+        path: [k for k, v in env.items()
+               if k == "CSWAP_PIN_PORT" or _on_port(v, env["CSWAP_PIN_PORT"])
+               or (k == "NODE_EXTRA_CA_CERTS" and "pin-proxy" in str(v))]
+        for path, env in envs.items()
+        if isinstance(env, dict) and "CSWAP_PIN_PORT" in env}
+
+
+def left_wiring(before: dict) -> dict:
+    """``before``'s survivors, and each config still naming the pin's port."""
+    return _port_keys() | env_keys_survive(before)
 
 
 def wired_env_keys(switcher) -> dict:
@@ -252,15 +306,15 @@ def _dead_ports(ports: set, timeout: float) -> set:
 
 def undo_wiring(
     switcher, *, dead_only: bool = False, connect_timeout: float = 2.0,
-    lock_timeout: float | None = None,
+    lock_timeout: float | None = None, pinned: tuple[str, str] | None = None,
 ) -> dict | None:
     """Put each wired config back as it was before the package wired it, and
-    give a config that names the pinned account the live login's name again.
+    give a config that names the pinned account its own login's name again.
 
     ``dead_only`` leaves a wiring whose port answers, or cannot be read.
-    ``lock_timeout`` is the total wait for the config locks. Returns None when
-    there was nothing to do, else what `env_keys_survive` says.
-    """
+    ``lock_timeout`` is the total wait for the config locks, ``pinned`` the
+    record read before it was dropped. None when there was nothing to do, else
+    what `env_keys_survive` says."""
     found = wired_env_keys(switcher)
     ports: dict = {}
     if dead_only:
@@ -269,12 +323,11 @@ def undo_wiring(
         found = {path: w for path, w in found.items() if ports[path] in dead}
         if not found:
             return None
-    pinned = _raw_pin_record(switcher)
+    pinned = pinned or _raw_pin_record(switcher)
     if not found and pinned is None:
         return None
-    live = names = None
-    if pinned:
-        names, live = _names(switcher, pinned), _live_login_for_config(switcher)
+    names = _names(switcher, pinned) if pinned else None
+    logins = _login_names(switcher) if pinned else {}
     deadline = None if lock_timeout is None else time.monotonic() + lock_timeout
     for path in found if dead_only else _configs():
         try:
@@ -286,8 +339,9 @@ def undo_wiring(
                     continue
                 wiring = _wiring(switcher, path, raw)
                 new = dict(raw)
-                if live and names(new.get("oauthAccount")):
-                    new["oauthAccount"] = live
+                login = logins.get(path)
+                if login and names(new.get("oauthAccount")):
+                    new["oauthAccount"] = login
                 if wiring:
                     keys, saved = wiring
                     env = {k: v for k, v in raw["env"].items() if k not in keys}
@@ -310,17 +364,15 @@ def undo_wiring(
 
 
 def undo_before_launch(switcher) -> None:
-    """Undo a wiring whose proxy is gone, on a launch's budget. Never raises:
-    a launch must not fail on the pin."""
+    """Undo a dead wiring on a launch's budget. A launch never fails on it."""
     with contextlib.suppress(Exception):
         undo_wiring(switcher, dead_only=True, connect_timeout=0.2,
                     lock_timeout=0.5)
 
 
 def _drop_record(switcher, everywhere: bool) -> None:
-    """Remove the two pin keys. A symlinked settings.json is one record for
-    every host linking it, so unless ``everywhere`` it stays and this host
-    opts out with the marker."""
+    """Remove the two pin keys. A symlinked settings.json is every linking
+    host's record, so unless ``everywhere`` this host only opts out of it."""
     if _raw_pin_record(switcher) is None:
         return
     path = settings.settings_path(switcher.backup_dir)
@@ -341,33 +393,45 @@ def _drop_record(switcher, everywhere: bool) -> None:
 def clear_pin(switcher, everywhere: bool = False) -> tuple[bool, str]:
     """Remove the pin and its wiring. ``(ok, message)``.
 
-    The package's ``clear_pin`` does it. Its answer stands when it reports a
-    failure, or when the files show the record and the wired keys gone.
-    """
+    The package's answer stands when the files show the work done. Else the
+    undo here finishes it, and the files decide the message."""
     record = _raw_pin_record if everywhere else _pinned_email_now
     pinned = record(switcher)
     before = wired_env_keys(switcher)
     names = _names(switcher, pinned) if pinned else None
+    logins = _login_names(switcher) if pinned else {}
+
+    def still_named() -> bool:
+        """A config that would still be renamed. An unreadable one counts."""
+        return any(
+            (raw := _read(path)) is None
+            or (names(raw.get("oauthAccount")) and not names(login))
+            for path, login in logins.items())
+
     answer = pin_package.ask("clear_pin", switcher, everywhere)
-    if answer and (not answer[0] or (
-            record(switcher) is None and not env_keys_survive(before))):
+    if (answer and answer[0] and record(switcher) is None
+            and not left_wiring(before) and not still_named()):
         return answer
-    undo_wiring(switcher)
+    undo_wiring(switcher, pinned=pinned)
     survivors = env_keys_survive(before)
+    by_hand = left_wiring(before)
     # The record goes last: with it kept, a second clear can finish the first.
-    if not survivors:
+    if not by_hand:
         try:
             _drop_record(switcher, everywhere)
             if everywhere:
                 (switcher.backup_dir / PIN_CLEARED_FILENAME).unlink(missing_ok=True)
         except Exception as e:  # noqa: BLE001 - the record is read again below
             _logger.warning("The pin record could not be removed: %s", e)
-    if survivors or record(switcher):
+    if survivors or (not by_hand and record(switcher)):
         return False, (
             "Could not remove the pin and its wiring; run `cswap pin --clear` "
             "again")
-    if names and not names(_live_login_for_config(switcher)) and any(
-            names((_read(p) or {}).get("oauthAccount")) for p in _configs()):
+    if by_hand:
+        return False, "; ".join(
+            f"{path} has no receipt to undo the cloud pin by. Delete from its "
+            f"\"env\" block: {', '.join(keys)}" for path, keys in by_hand.items())
+    if still_named():
         return True, (
             "Unpinned the cloud account, but a config still names it as the "
             "logged-in account. Switch to the account you want")
@@ -381,10 +445,9 @@ def run(
     heal_only: bool = False, get_certdir: bool = False, ensure: bool = False,
     state: bool = False, everywhere: bool = False,
 ) -> int:
-    """The verbs of ``cswap pin`` that must work when the package cannot. Its
-    ``command`` calls this, and so does the CLI without it; ``account`` is
-    unused, pinning being the package's.
-    """
+    """The verbs of ``cswap pin`` that must work when the package cannot, called
+    by its ``command`` and by the CLI without it. Pinning is the package's, so
+    ``account`` is unused."""
     if get_certdir:
         print(switcher.backup_dir / "pin-proxy")
     elif ensure:
@@ -399,7 +462,7 @@ def run(
     elif state:
         answer = pin_package.ask("pin_state", switcher)
         if answer is None:
-            left = wired_env_keys(switcher) or pinned_identity(switcher)
+            left = _port_keys() or pinned_identity(switcher)
             answer = ("NOT-OK", "a pin is left that cannot be checked") if left \
                 else ("OK", "nothing wired, nothing recorded")
         print(answer[0])

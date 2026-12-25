@@ -10537,7 +10537,7 @@ class ClaudeAccountSwitcher:
                     pin.clear_pin(self)
             except Exception as e:  # noqa: BLE001 - the purge goes on
                 warning(f"Could not clear the cloud pin: {e}")
-            for path, keys in pin.env_keys_survive(wired).items():
+            for path, keys in pin.left_wiring(wired).items():
                 warning(
                     f"Could not remove the cloud pin wiring. Edit {path} and "
                     f"delete from its \"env\" block: {', '.join(keys)}")

@@ -112,15 +112,21 @@ def _translate_subcommand(argv: list[str]) -> list[str]:
     return argv
 
 
+def _install_pin(*, broken: bool = False) -> str:
+    """The command that adds the ``pin`` extra to an install that is already
+    there, which uv and pipx leave alone without ``--force``."""
+    from claude_swap.update_check import _detect_install_method
+
+    command = {"uv": "uv tool install --force", "pipx": "pipx install --force"}.get(
+        _detect_install_method() or "",
+        "pip install --force-reinstall" if broken else "pip install")
+    return f"{command} 'claude-swap[pin]'"
+
+
 def _load_pin_package():
     """``(cswap_pin.proxy, None)``, or ``(None, why it cannot be used)``."""
     from claude_swap.pin import _safe
-    from claude_swap.update_check import _detect_install_method
 
-    how = {
-        "uv": "uv tool install 'claude-swap[pin]'",
-        "pipx": "pipx install 'claude-swap[pin]'",
-    }.get(_detect_install_method() or "", "pip install 'claude-swap[pin]'")
     try:
         from cswap_pin import proxy
 
@@ -130,11 +136,12 @@ def _load_pin_package():
         raise
     except ModuleNotFoundError as e:
         if e.name == "cswap_pin":
-            return None, f"The cloud pin needs the 'pin' extra: {how}"
+            return None, f"The cloud pin needs the 'pin' extra: {_install_pin()}"
         why = _safe(e)
     except BaseException as e:  # noqa: BLE001 - a Rust panic is no Exception
         why = _safe(e)
-    return None, f"cswap-pin is installed but not usable ({why}). Reinstall: {how}"
+    return None, (f"cswap-pin is installed but not usable ({why}). Reinstall: "
+                  f"{_install_pin(broken=True)}")
 
 
 def _pin_command(argv: list[str]) -> None:
@@ -2184,9 +2191,9 @@ Commands:
   %(prog)s desktop <num|email>        Claude Desktop window for an account (macOS, Windows)
   %(prog)s desktop                    list the Claude Desktop windows
   %(prog)s map <num|email> [path]     map a directory to an account
-  %(prog)s pin <num|email>            keep Remote Control on one account
   %(prog)s map                        list directory mappings
   %(prog)s unmap [path]               remove a directory mapping
+  %(prog)s pin <num|email>            keep Remote Control on one account
   %(prog)s alias <num|email> <name>   set a short alias for an account
   %(prog)s alias <num|email> --unset  remove an account's alias
   %(prog)s alias                      list all aliases
