@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 
 import pytest
 
@@ -1375,6 +1376,20 @@ class TestDeadTokenQuarantine:
         claims = self._struck_and_leased(store, clock)
         assert store.clear_dead_token(["1"], IDENT) == {"1"}
         assert store.record(self.OUTCOME, IDENT, claims) == set()
+
+    def test_lifting_a_quarantine_says_so_once(self, store, caplog):
+        store.record({"1": FetchRecord(error="invalid_grant")}, IDENT)
+
+        with caplog.at_level(logging.INFO, logger="claude-swap"):
+            store.clear_dead_token(["1"], IDENT)
+            # An unstruck row has no quarantine to leave.
+            store.clear_dead_token(["1"], IDENT)
+
+        said = [
+            r.getMessage() for r in caplog.records
+            if "out of quarantine" in r.getMessage()
+        ]
+        assert len(said) == 1 and "Account 1 (a@x.com)" in said[0], said
 
 
 class TestReserve:

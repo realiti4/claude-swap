@@ -7085,7 +7085,10 @@ class ClaudeAccountSwitcher:
                 continue
             entry = entries[num]
             _i = info_by_num[num]
-            if self._entry_token_dead(entry, num, _i[1], _i[5], _i[4]):
+            dead = self._entry_token_dead(
+                entry, num, _i[1], _i[5], _i[4], self._active_read_degraded
+            )
+            if dead:
                 if self._active_login_replaced(entry, _i):
                     relogged.add(num)
                 elif (
@@ -7095,17 +7098,37 @@ class ClaudeAccountSwitcher:
                     session_relogged.add(num)
                 else:
                     sentinels[num] = USAGE_RELOGIN_REQUIRED
+            elif dead is None:
+                # CANNOT DETERMINE: no stored source could be examined. Do
+                # not confirm the strike (it condemns an already-healed slot)
+                # and do not heal it below (it erases one that may still
+                # hold). No sentinel either: any sentinel here overrides
+                # decision_value()'s last_good serving, so a readable
+                # measurement stops being served over an unreadable verdict.
+                # Recovery is the Keychain capability cache's re-probe: once
+                # it answers, the next pass compares real bytes and the
+                # `elif` below either clears the strike or confirms it.
+                pass
             elif entry.auth_dead_strikes and entry.token_dead():
                 # Struck, but no stored source still matches the condemned
-                # generation — the fingerprint healed the verdict.
-                # Clear the stale strike ROW too: display and fetch
-                # eligibility (_row_eligible gates on the raw count) must
-                # agree, or the slot silently freezes at last-good. A row
-                # under another collector's lease is left to it (``claims``):
-                # that collector has just saved a new login and its fetch is
-                # in flight.
+                # generation: the fingerprint healed the verdict. Clear the
+                # stale strike ROW too: display and fetch eligibility
+                # (_row_eligible gates on the raw count) must agree, or the
+                # slot silently freezes at last-good.
+                #
+                # This call OBSERVES a heal, it does not cause one, and it
+                # runs lock-free from a `fetch=set()` read, which is what
+                # `strike_only` and `expected_fingerprints` below are for; see
+                # `clear_dead_token`. `entry.struck_fingerprint` is what THIS
+                # read saw, and the write re-checks it under the store lock.
+                # ``claims={}`` also leaves a row under another collector's lease
+                # to it: that collector has just saved a new login and its fetch
+                # is in flight.
                 self._usage_store.clear_dead_token(
-                    [num], {num: identities[num]}, claims={}
+                    [num], {num: identities[num]},
+                    strike_only=True,
+                    expected_fingerprints={num: entry.struck_fingerprint},
+                    claims={},
                 )
                 entries = store.entries(identities, models)
         requested = [
@@ -7189,10 +7212,15 @@ class ClaudeAccountSwitcher:
                     fresh, unreadable = self._read_account_credentials_ex(num, _i[1])
                     if not unreadable:
                         creds = fresh
-                if self._entry_token_dead(
-                    entries[num], num, _i[1], creds, _i[4]
-                ):
+                dead = self._entry_token_dead(
+                    entries[num], num, _i[1], creds, _i[4],
+                    self._active_read_degraded,
+                )
+                if dead:
                     sentinels[num] = USAGE_RELOGIN_REQUIRED
+                # dead is None: same ambiguity as the pre-fetch scan above
+                # (unreadable backup on a struck active slot), so set no
+                # sentinel; see that scan's comment for why.
         # A re-logged slot with no recorded attempt this pass (not due, in
         # backoff, another collector's lease) is still quarantined.
         for num in struck_ok - accepted:
@@ -7290,6 +7318,13 @@ class ClaudeAccountSwitcher:
         backup — as the import used to — leaves an active slot struck on its
         live generation unhealable, and that is the slot most likely to be
         quarantined in the first place.
+
+        ``_entry_token_dead`` can also answer ``None``: cannot determine,
+        an unreadable backup on a struck active slot. The import uses it as a
+        plain boolean gate ("replace" vs "already exists, use --force"),
+        so ``None`` coerces to ``False`` here, the conservative direction: an ambiguous
+        read must not silently authorize an overwrite the user never
+        confirmed.
         """
         # The org uuid is part of the row identity (UsageStore._matches
         # compares it for EQUALITY), so an empty one silently matches nothing:
@@ -7317,21 +7352,30 @@ class ClaudeAccountSwitcher:
         if unreadable:
             return False
         # The stored source, as _build_accounts_info reports it: the LIVE
-        # credential for the active slot, the backup otherwise. `.value` is
-        # tri-state (`""` genuinely absent, `None` a read ERROR) — collapsing
-        # it with `or ""` fed `credential_fingerprint("")` (None) into
-        # `token_dead`, which treats a None stored_fp as "binds
-        # unconditionally" and condemned a slot whose live credential simply
-        # could not be read this instant. Same "we cannot see it, we cannot
-        # condemn it" rule as the backup guard above.
+        # credential for the active slot, the backup otherwise. A FAILED read
+        # must not collapse to "": credential_fingerprint("") is None, and
+        # token_dead(stored_fp=None) skips the compare entirely and answers on
+        # the raw strike count. So all three axes coerce to "not dead", the
+        # same conservative direction _entry_token_dead's None commits to.
+        #
+        # `.value is None` is not covered by the two flags: off macOS the
+        # file-read-error arm returns `ActiveCredentials(None, False, False)`
+        # because there is no Keychain to fail, so it is the ONLY signal there
+        # that the read errored rather than the slot being empty.
         if is_active:
-            active_value = self._store._read_active_credentials().value
-            if active_value is None:
+            active = self._store._read_active_credentials()
+            if (
+                active.keychain_unavailable
+                or active.degraded
+                or active.value is None
+            ):
                 return False
-            stored = active_value
+            stored = active.value
         else:
             stored = backup
-        return self._entry_token_dead(entry, num, email, stored, is_active)
+        return bool(
+            self._entry_token_dead(entry, num, email, stored, is_active)
+        )
 
     def _session_login_replaced(
         self,
@@ -7433,8 +7477,20 @@ class ClaudeAccountSwitcher:
         email: str,
         stored: str,
         is_active: bool,
-    ) -> bool:
+        active_read_degraded: bool = False,
+    ) -> bool | None:
         """Fingerprint-bound dead verdict against EVERY stored source.
+
+        Returns ``True`` (confirmed dead), ``False`` (confirmed not dead), or
+        ``None``: COULD NOT DETERMINE. ``None`` is a real third answer, not a
+        corner case: when no stored source could be examined (backup
+        unreadable, or the live bytes withheld by a DEGRADED active read),
+        "still struck" and "healed by a re-login we cannot see" are
+        observationally identical here. Guessing either way is wrong for the
+        other case: ``True`` condemns an already-healed slot, ``False`` lets
+        the caller's heal branch ERASE a strike that may still hold. Callers
+        must treat ``None`` as neither confirmed-dead nor confirmed-healed;
+        every call site below does so explicitly.
 
         For an idle slot ``info[5]`` is the backup, the only source a strike
         can bind to. The ACTIVE slot has two stored sources — ``info[5]`` is
@@ -7443,25 +7499,48 @@ class ClaudeAccountSwitcher:
         Comparing the strike only against the live bytes mis-heals it on
         every pass whenever the two lineages differ — the strike/heal/re-POST
         loop that keeps a dead backup out of quarantine forever. The strike
-        holds while ANY stored source still matches the struck generation.
+        holds while ANY stored source still matches the struck generation;
+        with NO stored source to range over, the raw strike count answers (the
+        closing branch). A DEGRADED read is not "no source" -- it is a source
+        nobody looked at, and answers ``None`` instead, so the closing branch
+        must stay BELOW the ``active_read_degraded`` guard.
 
         Holding needs no read beyond the caller's ``stored``; HEALING always
         re-reads the backup fresh, for idle slots too. ``stored`` may be a
         display-cached backup (``_build_accounts_info`` reads with
         ``cached=True``) and the caller spends a "healed" answer on
-        ``clear_dead_token`` — a persisted write that also lifts the backoff.
+        ``clear_dead_token``, a persisted write that drops the strike.
         With the cache holding generation A while another process rotated
         the slot to B and B was struck, a cached fingerprint "heals" B's
         strike on every pass and each pass POSTs B's dead grant again. A
         stale fingerprint may only ever over-hold; it must never heal. With
         no strike at threshold there is nothing to bind, so nothing is read
         at all (the active slot's backup used to be read on every pass for
-        this). ``is_active`` no longer changes the procedure; it stays for
-        the callers.
+        this). ``is_active`` still selects the LIVE-bytes rules (degraded,
+        empty): an idle slot has no live source, and the process-wide degraded
+        flag says nothing about its backup.
         """
         if not entry.token_dead():
             return False
-        if entry.token_dead(stored_fp=oauth.credential_fingerprint(stored)):
+        # A DEGRADED active read means `stored` may be a superseded generation
+        # (CC rotates keychain-only, so a plaintext fallback can lag), so it
+        # is not examined at all: it can neither confirm a dead verdict nor
+        # witness a heal. The backup below becomes the only source that can
+        # answer.
+        # EMPTY live bytes confirm nothing. `credential_fingerprint("")` is
+        # None, and `token_dead(stored_fp=None)` skips the binding check and
+        # answers on the raw strike count -- so an active slot whose live
+        # credential is cleanly absent would bind a strike no source matches,
+        # against this method's own rule that the strike holds while ANY
+        # stored source still matches. The backup below is the source that
+        # can answer, and it already guards on being non-empty. An IDLE
+        # slot's empty backup keeps confirming: there `stored` IS the only
+        # source, and nothing is at stake in replacing it.
+        if (stored or not is_active) and not (
+            is_active and active_read_degraded
+        ) and entry.token_dead(
+            stored_fp=oauth.credential_fingerprint(stored)
+        ):
             return True
         backup, unreadable = self._read_account_credentials_ex(num, email)
         if unreadable:
@@ -7474,10 +7553,44 @@ class ClaudeAccountSwitcher:
             # the strike costs one pass of "re-login needed" on a row that
             # already took AUTH_DEAD_STRIKES invalid_grants; erasing it costs
             # the quarantine itself.
-            return True
-        return bool(backup) and entry.token_dead(
+            #
+            # ...but `True` is equally a guess in the other direction: it
+            # condemns a slot a re-login may already have healed, which the
+            # operator sees as a false "re-login needed". Answer NONE when the
+            # row is struck and nothing could be examined, and let the caller
+            # decline to act. An UNSTRUCK row is never ambiguous: nothing is
+            # at stake, so it stays a plain False.
+            return None if entry.token_dead() else False
+        # The BACKUP gets its chance BEFORE any ambiguity verdict: these bytes
+        # were read successfully and are not the degraded ones, so a match here
+        # CONFIRMS dead on its own. Returning None first would disarm a
+        # confirmation the readable source actually made. A new live login
+        # over that backup is let through by ``_active_login_replaced``,
+        # which has its account named before using it.
+        if backup and entry.token_dead(
             stored_fp=oauth.credential_fingerprint(backup)
-        )
+        ):
+            return True
+        if is_active and active_read_degraded:
+            # Nothing CONFIRMED the strike, and the live bytes were never
+            # examined (skipped above), so a non-matching backup is no evidence
+            # about the generation nobody looked at.
+            return None if entry.token_dead() else False
+        if not stored and not backup:
+            # NO stored source EXISTS. Both reads succeeded and both found
+            # nothing, so nothing is left to disprove the strike with and
+            # nothing to protect -- answer the raw strike count, which is what
+            # an IDLE slot's empty backup already answers. `False` here instead
+            # makes `cswap import`'s auto-heal demand --force on the one slot
+            # that holds nothing worth refusing over.
+            #
+            # Only `_slot_token_dead` reaches this: it screens the unreadable
+            # and degraded reads itself. The collector's `stored` would flatten
+            # a FAILED read to "" (`active.value or ""`), but it never arrives
+            # -- `_static_usage_sentinel` sentinels every empty-creds active
+            # slot, and a sentinelled slot is dropped before `accepted`.
+            return entry.token_dead()
+        return False
 
     def _plans_after_fetch(
         self,
