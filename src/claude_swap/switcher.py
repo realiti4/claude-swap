@@ -242,8 +242,8 @@ ERROR_NOTES = {
         "another cswap surface holds the slot — retries next pass"
     ),
     "identity-unreadable": (
-        "the session's identity file could not be read: the slot is not "
-        "refreshed until it is readable"
+        "the session profile's .claude.json cannot be read, so the refresh is "
+        "held back; `cswap login` with the slot's number gets past it"
     ),
     "stash-unreadable": (
         "this slot's stashed successor is unreadable — unlock the keychain "
@@ -2984,27 +2984,6 @@ class ClaudeAccountSwitcher:
         finally:
             consume_lock.release()
 
-    @staticmethod
-    def _profile_strictly_holds(session_dir: Path, creds: str) -> bool:
-        """Whether the session profile's strict read holds ``creds``' login.
-
-        Not ``read_session_credentials``: with the profile's Keychain item
-        unreadable it answers the plaintext seed, which may be level with a
-        backup claude has rotated past. Unreadable is unknown, and unknown is
-        False.
-        """
-        from claude_swap.session import read_config_dir_credentials
-
-        try:
-            strict = read_config_dir_credentials(
-                str(session_dir), strict_keychain=True
-            )
-        except CredentialReadError:
-            return False
-        return bool(strict) and oauth.credential_fingerprint(
-            strict
-        ) == oauth.credential_fingerprint(creds)
-
     def _consume_backup_grant_locked(
         self, account_num: str, email: str, snapshot: str
     ) -> "oauth.RefreshOutcome":
@@ -3015,7 +2994,7 @@ class ClaudeAccountSwitcher:
             read_session_credentials,
             session_dir_for,
             session_identity_drifted,
-            session_identity_unreadable,
+            unidentified_session_login,
         )
 
         try:
@@ -3097,62 +3076,34 @@ class ClaudeAccountSwitcher:
                 )
                 if not self._live_session_pids(account_num, email):
                     sdir = session_dir_for(self.backup_dir, account_num, email)
-                    profile = read_session_credentials(sdir)
-                    prof_oauth = (
-                        oauth.extract_oauth_data(profile) if profile else None
-                    )
-                    cur_exp = (input_oauth or {}).get("expiresAt") or 0
-                    prof_exp = (prof_oauth or {}).get("expiresAt")
-                    if (
-                        profile
-                        and not is_session_stale(sdir)
-                        and session_identity_unreadable(sdir)
-                    ):
-                        # Present but unparseable/corrupt .claude.json:
-                        # "unknown" is not "trust it", so refuse rather than
-                        # let an unverifiable identity supersede the backup.
-                        self._logger.info(
-                            "Account %s's session profile identity could "
-                            "not be read; refusing to let it supersede the "
-                            "backup.", account_num,
-                        )
-                        # Refusing supersession is not "safe to consume the
-                        # backup instead": if this corrupt-identity session
-                        # is actually THIS slot's own self-rotation, the
-                        # backup is already the spent predecessor and POSTing
-                        # it 400s invalid_grant -- a strike with no way to
-                        # clear (the only writer that could refresh the
-                        # fingerprint refuses on this same corrupt file).
-                        # Defer, like every other "unknown" in this method.
-                        #
-                        # Mark the profile stale ONLY when its own
-                        # generation is PROVABLY NOT ahead of the backup
-                        # (prof_exp <= cur_exp): a marked profile is skipped
-                        # by both profile branches, so the next pass POSTs
-                        # the backup, which is right only then. A
-                        # possibly-ahead or unknown profile keeps deferring
-                        # on every pass. The test is on the exact type, so
-                        # an absent key, a non-number and
-                        # `expiresAt: true` all read as unknown.
-                        # `prof_exp` is the lenient read's, so it counts only
-                        # when the strict read holds the same login: with the
-                        # Keychain item unreadable it is the seed's, and the
-                        # item may be ahead (the mark drops the profile).
-                        if (
-                            type(prof_exp) in (int, float)
-                            and prof_exp <= cur_exp
-                            and self._profile_strictly_holds(sdir, profile)
-                        ):
-                            if not mark_session_stale(sdir):
-                                self._logger.error(
-                                    "Account %s's session profile identity "
-                                    "could not be read and the profile "
-                                    "could not be marked stale; it may "
-                                    "keep deferring the refresh.",
-                                    account_num,
-                                )
+                    # A login in a profile whose .claude.json cannot be read
+                    # may be this slot's own rotation, and posting the backup
+                    # would then spend a used grant. So defer, and mark the
+                    # profile only when its login is provably not ahead.
+                    try:
+                        unnamed = unidentified_session_login(sdir)
+                    except CredentialReadError:
                         return oauth.RefreshOutcome(None, "identity-unreadable")
-                    elif (
+                    if unnamed:
+                        exp = (oauth.extract_oauth_data(unnamed) or {}).get(
+                            "expiresAt"
+                        )
+                        not_ahead = oauth.credential_fingerprint(
+                            unnamed
+                        ) == oauth.credential_fingerprint(refresh_input) or (
+                            type(exp) in (int, float)
+                            and exp <= ((input_oauth or {}).get("expiresAt") or 0)
+                        )
+                        if not_ahead and not mark_session_stale(sdir):
+                            self._logger.error(
+                                "Account %s's session profile identity could "
+                                "not be read and the profile could not be "
+                                "marked stale; it may keep deferring the "
+                                "refresh.", account_num,
+                            )
+                        return oauth.RefreshOutcome(None, "identity-unreadable")
+                    profile = read_session_credentials(sdir)
+                    if (
                         profile
                         # A marked profile's credentials are presumed stale
                         # (backup changed under the live session — e.g. a
@@ -3161,21 +3112,15 @@ class ClaudeAccountSwitcher:
                         and not is_session_stale(sdir)
                         and not session_identity_drifted(sdir, email, org_uuid)
                     ):
+                        prof_oauth = oauth.extract_oauth_data(profile)
+                        cur_exp = (input_oauth or {}).get("expiresAt") or 0
+                        prof_exp = (prof_oauth or {}).get("expiresAt") or 0
                         if (
                             prof_oauth
                             and prof_oauth.get("accessToken")
                             and prof_oauth.get("refreshToken")
                             and oauth.credential_fingerprint(profile)
                             != oauth.credential_fingerprint(refresh_input)
-                            # `prof_exp` has no default of 0 (the branch
-                            # above leaves it unset so an
-                            # UNKNOWN expiry can't misread as "not ahead"),
-                            # so this comparison cannot assume a
-                            # number: guard it the same way, or an absent
-                            # `expiresAt` here raises TypeError on
-                            # `None > cur_exp`, and an unknown expiry is
-                            # no reason to resync, so it compares as False.
-                            and type(prof_exp) in (int, float)
                             and prof_exp > cur_exp
                         ):
                             # The profile holds the newer generation: the

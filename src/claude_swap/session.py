@@ -602,17 +602,32 @@ def read_session_identity(session_dir: Path) -> tuple[str, str] | None:
     return identity
 
 
-def session_identity_unreadable(session_dir: Path) -> bool:
-    """Whether ``.claude.json`` exists but cannot be trusted as an identity.
+def unidentified_session_login(session_dir: Path) -> str | None:
+    """The profile's login when its ``.claude.json`` cannot say whose it is.
 
-    True only for CORRUPT, never for ABSENT (no file, or no ``oauthAccount``
-    at all), which is the dead-session-profile shape #96 depends on. A write
-    site that must refuse on "unknown" checks this instead of inferring it
-    from ``session_identity_drifted``'s boolean, which cannot be told apart
-    from a confirmed foreign identity.
+    ``None`` when the identity is readable or ABSENT (no file, or no
+    ``oauthAccount``: the dead-session-profile shape #96 depends on), when
+    the profile is marked stale, or when it holds no access or refresh token.
+    Bytes that do not parse are unknown, so they are returned. The read is
+    strict: an unreadable Keychain item raises ``CredentialReadError``.
     """
-    _identity, corrupt = _read_session_identity_state(session_dir)
-    return corrupt
+    from claude_swap import oauth as _oauth
+
+    if is_session_stale(session_dir):
+        return None
+    if not _read_session_identity_state(session_dir)[1]:
+        return None
+    creds = read_config_dir_credentials(str(session_dir), strict_keychain=True)
+    if not creds:
+        return None
+    try:
+        json.loads(creds)
+    except ValueError:
+        return creds
+    login = _oauth.extract_oauth_data(creds) or {}
+    if login.get("accessToken") or login.get("refreshToken"):
+        return creds
+    return None
 
 
 def session_identity_drifted(session_dir: Path, email: str, org_uuid: str) -> bool:
@@ -627,7 +642,7 @@ def session_identity_drifted(session_dir: Path, email: str, org_uuid: str) -> bo
     family is normally the slot's freshest) rather than abandoning it over a
     broken ``.claude.json``. That is a read-side policy. A caller that must
     fail closed on CORRUPT specifically (a write, not a reuse fallback) uses
-    ``session_identity_unreadable`` alongside this check;
+    ``unidentified_session_login`` alongside this check;
     ``_adopt_session_credential``, which writes the profile's credential into
     the backup, requires ``read_session_identity`` to succeed on top of this
     (ABSENT included).
@@ -1272,37 +1287,6 @@ class SessionManager:
         # accounts (--add-token) have no refresh token by design — skip
         # silently instead of warning about a flow that can't happen.
         pre_creds = self.switcher.read_account_credentials(account_num, email)
-
-        # Seeding replaces the profile's login. With its identity file
-        # unreadable nothing says whose login that is, so a profile holding
-        # another login than the stored one is left as it is. A profile
-        # marked stale is already due to be seeded again. Checked
-        # ahead of the refresh, which can answer without looking here.
-        if (
-            not is_session_stale(session_dir)
-            and session_identity_unreadable(session_dir)
-            and _may_have_credential_material(session_dir)
-            and not self.switcher._profile_strictly_holds(
-                session_dir, pre_creds or ""
-            )
-        ):
-            if self.switcher._read_account_credentials_ex(account_num, email)[1]:
-                raise self._unreadable_backup_error(account_num)
-            try:
-                read_config_dir_credentials(
-                    str(session_dir), strict_keychain=True
-                )
-            except CredentialReadError as e:
-                raise self._unreadable_profile_error(account_num) from e
-            # Storing a new login retires the profile.
-            raise SessionError(
-                f"Account-{account_num}: the session profile's "
-                f"{session_dir / '.claude.json'} cannot be read, and its login "
-                "is not the stored one, so it may be newer and is not written "
-                "over. Run this again; if it stops here again, run "
-                f"{self._sign_in_remedy(account_num, email)}."
-            )
-
         if pre_creds and self._has_refresh_token(pre_creds):
             outcome = self.switcher.consume_backup_grant(
                 account_num, email, pre_creds
@@ -1379,6 +1363,11 @@ class SessionManager:
                     "another account's, so no session can start from it. Log in "
                     f"as {email} and run: cswap add --slot {account_num}"
                 )
+            if outcome.error == "identity-unreadable":
+                # Stops here, ahead of the warning, if the seed would refuse.
+                self._refuse_unidentified_login(
+                    session_dir, account_num, email, org_uuid
+                )
             if outcome.error is not None:
                 warning(
                     f"Could not refresh the token for Account-{account_num}; "
@@ -1394,7 +1383,10 @@ class SessionManager:
             self._resolve_expecting(account_num, identity)
             # Re-evaluate the marker under the lock, then re-check validity:
             # another `cswap run` may have bootstrapped while we waited.
-            if is_session_stale(session_dir) and profile_is_quiescent(session_dir):
+            retired = is_session_stale(session_dir) and profile_is_quiescent(
+                session_dir
+            )
+            if retired:
                 self.switcher._invalidate_session_credentials(account_num, email)
                 clear_session_stale(session_dir)
             if self._is_session_valid(session_dir, email, org_uuid):
@@ -1421,11 +1413,13 @@ class SessionManager:
                 if not self._profile_matches_backup(
                     session_dir, account_num, email
                 ) and profile_is_quiescent(session_dir):
-                    self._bootstrap(session_dir, account_num, email, org_uuid)
+                    self._bootstrap(
+                        session_dir, account_num, email, org_uuid, retired
+                    )
                 self._sync_sharing(session_dir, share, share_history)
                 return session_dir, account_num, email
 
-            self._bootstrap(session_dir, account_num, email, org_uuid)
+            self._bootstrap(session_dir, account_num, email, org_uuid, retired)
             self._sync_sharing(session_dir, share, share_history)
 
             verdict = self._session_validity(session_dir, email, org_uuid)
@@ -1487,9 +1481,20 @@ class SessionManager:
         ) == _oauth.credential_fingerprint(backup)
 
     def _bootstrap(
-        self, session_dir: Path, account_num: str, email: str, org_uuid: str
+        self,
+        session_dir: Path,
+        account_num: str,
+        email: str,
+        org_uuid: str,
+        retired: bool = False,
     ) -> None:
         """Seed the session profile from backup storage. Caller holds the lock."""
+        # A profile this run has just retired is due to be seeded, even when
+        # its Keychain item could not be deleted.
+        if not retired:
+            self._refuse_unidentified_login(
+                session_dir, account_num, email, org_uuid
+            )
         # Checked here, on the login about to be copied, and before anything
         # of the profile is touched. The consume gate's own check does not
         # cover every way in: it reports success without reaching it when the
@@ -1555,13 +1560,47 @@ class SessionManager:
             f"Bootstrapped session profile for account {account_num} at {session_dir}"
         )
 
-    @staticmethod
-    def _sign_in_remedy(account_num: str, email: str) -> str:
-        """The command that stores a new login for the slot. `cswap login`
-        refuses a slot under the token placeholder address."""
-        from claude_swap.switcher import TOKEN_PLACEHOLDER_DOMAIN
+    def _refuse_unidentified_login(
+        self, session_dir: Path, account_num: str, email: str, org_uuid: str
+    ) -> None:
+        """Stop before a seed writes over a login nothing can name."""
+        from claude_swap import oauth as _oauth
 
-        if email.endswith(TOKEN_PLACEHOLDER_DOMAIN):
+        try:
+            login = unidentified_session_login(session_dir)
+        except CredentialReadError as e:
+            raise self._unreadable_profile_error(account_num) from e
+        if not login:
+            return
+        stored, unreadable = self.switcher._read_account_credentials_ex(
+            account_num, email
+        )
+        if unreadable:
+            raise self._unreadable_backup_error(account_num)
+        if _oauth.credential_fingerprint(login) == _oauth.credential_fingerprint(
+            stored
+        ):
+            return
+        # Storing a new login retires the profile.
+        raise SessionError(
+            f"Account-{account_num}: the session profile's "
+            f"{session_dir / '.claude.json'} cannot be read, and its login is "
+            "not the stored one, so it is not written over. Run this again; if "
+            "it stops here again, run "
+            f"{self._sign_in_remedy(account_num, email, org_uuid, stored)}."
+        )
+
+    @staticmethod
+    def _sign_in_remedy(
+        account_num: str, email: str, org_uuid: str, stored: str
+    ) -> str:
+        """The command that stores a new login for the slot. `add-token`
+        records no organization, so `cswap login` refuses such a slot when the
+        account has one."""
+        from claude_swap import oauth as _oauth
+
+        login = _oauth.extract_oauth_data(stored) or {}
+        if not org_uuid and not login.get("refreshToken"):
             return (
                 f"'cswap add-token --slot {account_num} --email {email}' "
                 "with a new token"

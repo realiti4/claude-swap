@@ -89,7 +89,7 @@ _logger = logging.getLogger("claude-swap")
 # invalid_client stay until somebody unsets an env var or fixes a client
 # registration, stash-unreadable until they unlock a keychain, fix a mode,
 # or purge the row, and identity-unreadable until `.claude.json` is readable
-# again (a login) or a re-add; consume-busy is gone by the next pass.
+# again or the slot is signed in again; consume-busy is gone by the next pass.
 # stash-unreadable and identity-unreadable are per-SLOT rather than global,
 # which costs nothing here: this message is only ever emitted when NO candidate
 # freshened, so naming the real cause of the only slot that had one beats
@@ -103,8 +103,8 @@ _SYSTEMIC_MESSAGES = {
                         "keychain or fix the file, then retry; "
                         "`cswap unclaimed` inspects it",
     "identity-unreadable": "a slot's session profile identity could not "
-                        "be read: a login rewrites it, or `cswap add` "
-                        "replaces the stored credential",
+                        "be read: `cswap login` with that slot's number gets "
+                        "past it",
     "consume-busy": "another cswap surface holds the slot — retries next pass",
 }
 # Insertion order IS the precedence order, so the remedy and its rank cannot
