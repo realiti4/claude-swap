@@ -347,20 +347,46 @@ class TestMigrateLegacyBackupDir:
         assert os.readlink(target / "dir-link") == "sub"
         assert (target / "only-in-target").read_text() == "kept"
 
-    def test_resume_refuses_a_target_inside_legacy(self, isolated_home: Path):
-        """A data home inside the old folder: deleting that takes the target too."""
+    @pytest.mark.parametrize("interrupted", [True, False])
+    def test_refuses_a_target_inside_legacy(
+        self, isolated_home: Path, interrupted: bool
+    ):
+        """A data home that is a link to the old folder: deleting that folder
+        takes the target too."""
+        if os.name == "nt":
+            pytest.skip("symlinks need a privilege on Windows")
         legacy = isolated_home / LEGACY_BACKUP_DIRNAME
-        target = legacy / "claude-swap"
-        target.mkdir(parents=True)
+        legacy.mkdir()
         (legacy / "login").write_text("legacy")
-        (target / "login").write_text("target")
-        migration_flag_for(target).touch()
+        (isolated_home / "data").symlink_to(legacy)
+        target = isolated_home / "data" / "claude-swap"
+        if interrupted:
+            target.mkdir()
+            (target / "login").write_text("target")
+            migration_flag_for(target).touch()
 
-        with pytest.raises(MigrationError):
+        with pytest.raises(MigrationError, match="is inside the old one"):
             migrate_legacy_backup_dir(target)
 
         assert (legacy / "login").read_text() == "legacy"
-        assert (target / "login").read_text() == "target"
+        if interrupted:
+            assert (target / "login").read_text() == "target"
+        assert migration_flag_for(target).exists() is interrupted
+
+    def test_moves_a_linked_legacy_into_what_it_points_to(self, isolated_home: Path):
+        """A link is moved by a rename, which works even into its own folder."""
+        if os.name == "nt":
+            pytest.skip("symlinks need a privilege on Windows")
+        real = isolated_home / "real"
+        real.mkdir()
+        (real / "login").write_text("legacy")
+        legacy = isolated_home / LEGACY_BACKUP_DIRNAME
+        legacy.symlink_to(real)
+        target = real / "claude-swap"
+
+        assert migrate_legacy_backup_dir(target) is True
+        assert not os.path.lexists(legacy)
+        assert (target / "login").read_text() == "legacy"
 
     def test_interrupted_delete_of_legacy_loses_no_login(
         self, isolated_home: Path, monkeypatch: pytest.MonkeyPatch

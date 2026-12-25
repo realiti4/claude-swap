@@ -211,8 +211,8 @@ def migrate_legacy_backup_dir(target: Path) -> bool:
         True if the move ran in this call, False if it was a no-op.
 
     Raises:
-        MigrationError: on a genuine collision, or when the move or its resume
-            fails.
+        MigrationError: on a genuine collision, when ``target`` is inside the
+            old folder, or when the move or its resume fails.
     """
     legacy = get_legacy_backup_root()
     try:
@@ -230,11 +230,19 @@ def migrate_legacy_backup_dir(target: Path) -> bool:
         return False
 
     try:
+        # shutil.move can miss this through a link, then delete both folders.
+        if legacy.resolve() in target.resolve().parents and (
+            flag.exists() or not legacy.is_symlink()
+        ):
+            raise MigrationError(
+                f"The new backup path ({target}) is inside the old one ({legacy}), "
+                f"so the folder cannot be moved there. Set XDG_DATA_HOME to a "
+                f"folder outside {legacy} and re-run."
+            )
         if flag.exists():
             # Prior run was interrupted, in the copy or in the delete: a file
             # may be whole only in the target, so never delete the target.
-            # A target inside legacy would go with it in the delete below.
-            if target.exists() and legacy.resolve() not in target.resolve().parents:
+            if target.exists():
                 # copytree replaces neither a symlink nor a read-only file.
                 for path in legacy.rglob("*"):
                     if path.is_symlink() or not path.is_dir():
