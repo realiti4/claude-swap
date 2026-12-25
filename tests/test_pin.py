@@ -220,8 +220,11 @@ def test_add_refuses_a_login_the_server_does_not_name(
 ):
     """A reply with no organization block is not a personal account. An
     expired login gets no reply however often it is asked."""
-    monkeypatch.setattr(LOOKUP, lambda token: None if missing == "the reply"
-                        else {**profile_of(token), missing: None})
+    monkeypatch.setattr(
+        LOOKUP,
+        lambda token: None
+        if missing == "the reply" else {**profile_of(token), missing: None},
+    )
     before = pinned_machine.stored()
 
     with pytest.raises(ClaudeSwitchError, match="pinned account") as refused:
@@ -270,22 +273,22 @@ def test_one_address_in_two_organizations(pinned_machine, monkeypatch):
     (2, "b lapsed", None, "", "rt-b-1"),
     (2, "a lapsed", None, "", "rt-b-1"),
     (2, "a lapsed", "b", "", "rt-b-1"),
-    (1, "b own", None, "live", "rt-b-2"),
-    (1, "b own", None, "roster", "rt-b-1"),
-    (1, "b own", None, "relabel", "rt-b-1"),
+    (1, "b own", None, "", "rt-b-1"),
+    (2, "b own", None, "live", "rt-b-2"),
     (2, "a lapsed", None, "copy", "rt-a-3"),
     (2, "a lapsed", None, "copy backup", "rt-b-2"),
 ])
 def test_what_a_usage_collect_does_with_an_expired_live_login(
     pinned_machine, monkeypatch, recorded, cell, ids, broken, kept
 ):
-    """The config names B whoever is live. Only what cswap put there or B's backup
-    holds is replaced, another lineage copied aside first. A failed copy keeps it
-    unless the renewed login is nowhere. A login the backup proves records B."""
+    """The config names B whoever is live. Only what cswap put there is replaced,
+    another lineage copied aside first. A failed copy keeps it unless the renewed
+    login is nowhere. With A recorded, nothing is sent or changed."""
     usage = oauth.UsageOutcome(None)
     renewed = oauth.RefreshOutcome(login("b", "renewed"), None)
     monkeypatch.setattr(oauth, "try_fetch_usage_for_account", Mock(return_value=usage))
-    monkeypatch.setattr(oauth, "try_refresh_oauth_credentials", Mock(return_value=renewed))
+    refresh = Mock(return_value=renewed)
+    monkeypatch.setattr(oauth, "try_refresh_oauth_credentials", refresh)
     pinned_machine.change_roster(lambda d: d.update(activeAccountNumber=recorded))
     s = pinned_machine.s
     if "backup" in broken:
@@ -294,12 +297,9 @@ def test_what_a_usage_collect_does_with_an_expired_live_login(
     if "copy" in broken:
         monkeypatch.setattr(
             s._store, "_write_unclaimed_credential", Mock(side_effect=OSError))
-    if broken == "roster":
-        monkeypatch.setattr(s, "_write_json", Mock(side_effect=OSError))
-    if broken == "relabel":
-        pinned_machine.name_in_config("c")
     live = login(*cell.split(), ids)
     s._write_credentials(live)
+    roster, backups = s._get_sequence_data(), pinned_machine.backups()
     if broken == "live":
         monkeypatch.setattr(s, "_write_credentials", Mock(side_effect=OSError))
         s._fetch_active_usage("2", "b@example.com", live, "org-b")
@@ -313,8 +313,10 @@ def test_what_a_usage_collect_does_with_an_expired_live_login(
         for entry in s.list_unclaimed_credentials()
     )
     assert aside is (broken == "live" or (recorded == 2 and not broken))
-    active = s._get_sequence_data()["activeAccountNumber"]
-    assert active == (2 if kept == "rt-b-2" else recorded)
+    assert s._get_sequence_data() == roster
+    if recorded == 1:
+        assert pinned_machine.backups() == backups
+        refresh.assert_not_called()
 
 
 def test_a_stamp_on_a_login_is_not_its_identity(pinned_machine, monkeypatch):
