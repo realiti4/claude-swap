@@ -18659,10 +18659,16 @@ class TestSwitchTargetLivenessGuard:
                 asked, {"2": "consume-busy", "3": "invalid_grant"}
             ),
         ), patch.object(s, "list_accounts"):
-            result = s.switch(strategy=strategy, json_output=True)
+            result = s.switch(
+                strategy=strategy, models=("Nope",), json_output=True
+            )
 
         assert result["to"]["number"] == 4
         assert asked == ["2", "3"]
+        # Once for the whole call, not once a round. A rotation reads no model.
+        assert sum("(typo?)" in w for w in result["warnings"]) == (
+            strategy is not None
+        )
         assert [w for w in result["warnings"] if w.startswith("Skipped")] == [
             "Skipped Account-2 (credential rejected by the API)",
             "Skipped Account-3 (credential rejected by the API)",

@@ -8292,7 +8292,9 @@ class TestARefusedTarget:
 
     PROBE = "claude_swap.oauth.probe_oauth_profile_live"
 
-    def _tick(self, h: EngineHarness, grant: str) -> None:
+    def _tick(
+        self, h: EngineHarness, grant: str, rejected: tuple[str, ...] = ("sk-2",)
+    ) -> TickOutcome:
         """One tick on the real collector: account 2 has the most room."""
         room = {"sk-live": 97.0, "sk-2": 5.0, "sk-3": 40.0}
 
@@ -8302,12 +8304,13 @@ class TestARefusedTarget:
 
         with patch(
             "claude_swap.oauth.try_fetch_usage_for_account", side_effect=fetch
-        ), patch(self.PROBE, side_effect=lambda token: token != "sk-2"), patch(
+        ), patch(self.PROBE, side_effect=lambda token: token not in rejected), patch(
             "claude_swap.oauth.try_refresh_oauth_credentials",
             return_value=oauth.RefreshOutcome(None, grant),
         ):
-            h.engine.tick()
+            outcome = h.engine.tick()
         h.clock.advance(400)
+        return outcome
 
     def _refusals(self, h: EngineHarness) -> list[NoSwitchEvent]:
         return [e for e in h.events if e.kind == "no-switch"]
@@ -8329,3 +8332,20 @@ class TestARefusedTarget:
         assert "Account-2" in refused.detail
         assert harness.active_number() == 3
         assert harness.state()["lastSwitchTo"] == "3"
+
+    def test_a_tick_with_every_candidate_refused_holds(
+        self, harness: EngineHarness
+    ):
+        for _ in range(3):  # until every slot has a reading
+            outcome = self._tick(harness, "invalid_grant", ("sk-2", "sk-3"))
+            if self._refusals(harness):
+                break
+
+        assert [e.reason for e in self._refusals(harness)] == [
+            "target-credential-dead",
+            "target-credential-dead",
+            "no-viable-target",
+        ]
+        assert outcome is TickOutcome.BLOCKED
+        assert harness.active_number() == 1
+        assert not [k for k in harness.state() if k.startswith("lastSwitch")]

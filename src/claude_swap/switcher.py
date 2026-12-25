@@ -8303,8 +8303,8 @@ class ClaudeAccountSwitcher:
         live login, e.g. right after --import) ignores them.
 
         A target whose login the API rejects is named and passed over, and the
-        pick is made again without it. When none is left, ``SwitchError`` says
-        what each rejection said.
+        pick is made again without it. When no other account qualifies,
+        ``SwitchError`` says what each rejection said.
         """
         strategy_label = strategy if strategy in ("best", "next-available") else "rotation"
         if strategy_label == "rotation":
