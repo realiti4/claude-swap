@@ -16405,13 +16405,13 @@ class TestStrikeUnderAReadThatCannotTell:
         s._delete_account_credentials("2", self.EMAIL)
         assert s._slot_token_dead("2", self.EMAIL) is True
 
-    def test_a_degraded_read_is_not_a_dead_slot_for_import(
+    def test_a_degraded_read_leaves_import_to_the_backup(
         self, temp_home: Path, mock_claude_config: Path,
         sample_sequence_data: dict, monkeypatch, block_real_keychain,
     ):
-        """Even with a matching backup: the import would replace the slot
-        without --force."""
-        s = self._struck(sample_sequence_data, struck="old", backup="old")
+        """The degraded read serves the struck generation, so only the backup
+        can confirm the strike."""
+        s = self._struck(sample_sequence_data, struck="old", backup="new")
         monkeypatch.setattr(s, "current_account_number", lambda: "2")
         monkeypatch.setattr(
             s._store, "_read_active_credentials",
@@ -16419,6 +16419,9 @@ class TestStrikeUnderAReadThatCannotTell:
         )
 
         assert s._slot_token_dead("2", self.EMAIL) is False
+
+        s._write_account_credentials("2", self.EMAIL, self._cred("old"))
+        assert s._slot_token_dead("2", self.EMAIL) is True
 
     def test_a_healed_strike_keeps_the_server_backoff(
         self, temp_home: Path, mock_claude_config: Path,

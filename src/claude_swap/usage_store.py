@@ -1393,7 +1393,8 @@ class UsageStore:
                 # generation (`same_generation`).
                 _logger.info(
                     "Account %s (%s) is out of quarantine: its dead-token "
-                    "strike was cleared, so it is fetched again.",
+                    "strike was cleared, so it can be fetched again once any "
+                    "backoff ends.",
                     num,
                     identities[num][0],  # _mutate already indexed it
                 )
