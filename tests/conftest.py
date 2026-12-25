@@ -8,6 +8,7 @@ import ipaddress
 import json
 import os
 import shutil
+import signal
 import socket
 import sys
 import tempfile
@@ -817,6 +818,15 @@ def real_open_no_redirect(monkeypatch):
     monkeypatch.setattr(_oauth, "open_no_redirect", _real_open_no_redirect)
     yield
     _oauth._no_redirect_opener.cache_clear()
+
+
+@pytest.fixture(autouse=True)
+def _restore_signal_handlers():
+    """``cswap auto`` run in this process leaves its handlers behind."""
+    saved = {s: signal.getsignal(s) for s in (signal.SIGINT, signal.SIGTERM)}
+    yield
+    for signum, handler in saved.items():
+        signal.signal(signum, handler)
 
 
 @pytest.fixture(autouse=True)

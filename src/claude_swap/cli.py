@@ -1436,11 +1436,8 @@ Defaults live in settings.json in the backup root; flags override them.
         interrupted = []
 
         def _interrupt(*_):
-            # ESCALATE. A second Ctrl-C that only called `stop()` again would
-            # do nothing, leaving a tick wedged in a network call with no way
-            # out but SIGKILL from another terminal, under a banner that says
-            # Ctrl-C stops it. Restoring the default makes the second signal
-            # raise KeyboardInterrupt.
+            # ESCALATE. `stop()` again would do nothing. Restoring the default
+            # makes a second Ctrl-C abort the check with KeyboardInterrupt.
             signal.signal(signal.SIGINT, signal.default_int_handler)
             interrupted.append(True)
             engine.stop()

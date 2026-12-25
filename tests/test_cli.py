@@ -2078,8 +2078,7 @@ class TestAutoCommand:
         """One Ctrl-C asks; a second must be able to insist.
 
         `stop()` is idempotent, so a second call does nothing. The handler
-        restores the default, which is the standard escalation: with a tick
-        wedged in a network call, the second signal raises KeyboardInterrupt.
+        restores the default, so a second signal raises KeyboardInterrupt.
         """
         import signal as signal_mod
 
@@ -2109,8 +2108,8 @@ class TestAutoCommand:
 
         assert installed[signal_mod.SIGINT] is signal_mod.default_int_handler, (
             "after the first Ctrl-C the handler is still the engine's stop(), "
-            "which is a no-op the second time, a wedged tick cannot be "
-            "interrupted at all"
+            "which is a no-op the second time, so a second Ctrl-C cannot abort "
+            "the check"
         )
 
     def test_one_ctrl_c_says_the_loop_stopped(self, temp_home, capsys):

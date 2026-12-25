@@ -2,6 +2,7 @@
 
 import os
 import shutil
+import signal
 import subprocess
 import sys
 from pathlib import Path
@@ -124,6 +125,19 @@ class TestDecision:
         monkeypatch.setattr(sys, "platform", platform)
         spawn.run(ARGV, capture_output=True)
         assert recorder == [(ARGV, {"capture_output": True})]
+
+
+def test_a_helper_killed_by_sigint_is_run_once_more(monkeypatch):
+    calls = []
+    codes = iter([-signal.SIGINT, 0])
+
+    def fake(cmd, **kwargs):
+        calls.append((cmd, kwargs))
+        return subprocess.CompletedProcess(cmd, next(codes), "", "")
+
+    monkeypatch.setattr(spawn.subprocess, "run", fake)
+    assert spawn.run(ARGV, capture_output=True).returncode == 0
+    assert len(calls) == 2 and calls[0] == calls[1]
 
 
 # ---------------------------------------------------------------------------
