@@ -7114,6 +7114,12 @@ def _tokens(switcher) -> dict:
     }
 
 
+def _set_uuid(switcher, num: str, uuid: str) -> None:
+    data = switcher._get_sequence_data()
+    data["accounts"][num]["uuid"] = uuid
+    switcher._write_json(switcher.sequence_file, data)
+
+
 def _lock_is_free(switcher) -> bool:
     lock = FileLock(switcher.lock_file)
     free = lock.acquire(timeout=0)
@@ -7159,6 +7165,23 @@ class TestAccountListUnderTheLock:
         assert _rows(switcher) == {
             "1": ("me@x.com", "org-two"), "2": ("me@x.com", "org-one"),
         }
+        assert _tokens(switcher) == {"1": "at-b", "2": "at-a"}
+
+    def test_remove_refuses_a_slot_swapped_while_asking_which_number(
+        self, temp_home
+    ):
+        switcher = _managing(_TWO_ORGS)
+
+        def swap_then_pick(prompt):
+            if "number" not in prompt:
+                return "y"
+            ClaudeAccountSwitcher().swap_accounts("1", "2")
+            return "1"
+
+        with patch("builtins.input", swap_then_pick), \
+             pytest.raises(ClaudeSwitchError, match="Slot 1 now holds"):
+            switcher.remove_account("me@x.com")
+
         assert _tokens(switcher) == {"1": "at-b", "2": "at-a"}
 
     def test_a_refusal_tells_two_organizations_of_one_name_apart(self, temp_home):
@@ -7246,6 +7269,38 @@ class TestQuestionGoneStale:
         )
 
         assert sorted(_rows(switcher)) == ["1"]
+
+    def test_an_account_id_filled_during_the_question_changes_nothing(
+        self, temp_home
+    ):
+        switcher = _managing(_TWO)
+        _set_uuid(switcher, "2", "")
+
+        def fill_then_yes(_prompt):
+            ClaudeAccountSwitcher().backfill_account_uuid("2", "uuid-late")
+            return "y"
+
+        with patch("builtins.input", fill_then_yes):
+            switcher.remove_account("2")
+
+        assert sorted(_rows(switcher)) == ["1"]
+
+    def test_another_account_id_in_the_slot_is_refused_naming_both(
+        self, temp_home
+    ):
+        switcher = _managing(_TWO)
+
+        def reassign_then_yes(_prompt):
+            _set_uuid(ClaudeAccountSwitcher(), "2", "uuid-new")
+            return "y"
+
+        with patch("builtins.input", reassign_then_yes), \
+             pytest.raises(ClaudeSwitchError) as refused:
+            switcher.remove_account("2")
+
+        assert "account id uuid-new" in str(refused.value)
+        assert "account id uuid-b@x.com" in str(refused.value)
+        assert sorted(_rows(switcher)) == ["1", "2"]
 
 
 class TestPurgeLegacyCleanup:

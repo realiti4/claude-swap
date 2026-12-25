@@ -124,8 +124,6 @@ class FakeSwitcher:
         self.fetch_sets: list[set[str] | None] = []
         self.plan_refreshes = 0
         self.desktop_notes: dict[str, str] = {}
-        #: The ``shown`` row each remove was handed.
-        self.shown: list[dict | None] = []
 
     # -- surface the TUI consumes ------------------------------------------
 
@@ -173,7 +171,6 @@ class FakeSwitcher:
     def remove_account(
         self, identifier: str, assume_yes: bool = False, shown: dict | None = None
     ) -> None:
-        self.shown.append(shown)
         self.calls.append(("remove", str(identifier), assume_yes))
         self._accounts = [a for a in self._accounts if a.number != str(identifier)]
         print(f"Removed account {identifier}")
