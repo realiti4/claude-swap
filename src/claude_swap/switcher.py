@@ -4107,11 +4107,15 @@ class ClaudeAccountSwitcher:
             if self._login_ids_fit_slot(account, *ids) is False:
                 return False
         # The config names the pinned account whoever is signed in, so for that
-        # slot cswap's own record of the active one has to agree with it.
+        # slot cswap's own record of the active one has to agree with it, or
+        # the live login has to be the lineage the slot holds.
         if pin.pinned_identity(self) == (email, org_uuid):
             data = self._get_sequence_data() or {}
             if str(data.get("activeAccountNumber")) != str(account_num):
-                return False
+                held = self._read_account_credentials(account_num, email)
+                fingerprint = oauth.credential_fingerprint(held)
+                if not fingerprint or oauth.credential_fingerprint(live) != fingerprint:
+                    return False
         return self._live_identity_matches(email, org_uuid)
 
     def _is_default_login_from_another_profile(
@@ -4910,12 +4914,13 @@ class ClaudeAccountSwitcher:
                         f"Alias '{alias}' is already used by account {conflict}"
                     )
 
-            current_creds = asked or self._read_capture_credentials()
+            current_creds = self._read_capture_credentials()
             if current_creds is None:
                 raise CredentialReadError("Failed to read credentials for current account")
             if not current_creds:
                 raise CredentialReadError("No credentials found for current account")
             self._reject_live_api_key_capture(current_creds)
+            current_creds = asked or current_creds  # what the server named
             current_creds = self._reject_foreign_credential_capture(
                 current_creds, current_email, current_org_uuid,
                 current_account_uuid,
@@ -5042,12 +5047,13 @@ class ClaudeAccountSwitcher:
                 )
 
         # Read new account credentials BEFORE any destructive operations
-        current_creds = asked or self._read_capture_credentials()
+        current_creds = self._read_capture_credentials()
         if current_creds is None:
             raise CredentialReadError("Failed to read credentials for current account")
         if not current_creds:
             raise CredentialReadError("No credentials found for current account")
         self._reject_live_api_key_capture(current_creds)
+        current_creds = asked or current_creds  # what the server named
         current_creds = self._reject_foreign_credential_capture(
             current_creds, current_email, current_org_uuid, current_account_uuid
         )
@@ -6570,6 +6576,23 @@ class ClaudeAccountSwitcher:
                                     live_write = self._prepare_credentials_for_activation(
                                         working, current
                                     )
+                                # The pinned account's name is on every login,
+                                # so another account's may be here.
+                                held = oauth.extract_oauth_data(current) or {}
+                                if (
+                                    pin.pinned_identity(self) == (email, org_uuid)
+                                    and held.get("refreshToken")
+                                    and oauth.credential_fingerprint(current) not in (
+                                        backup_fp, oauth.credential_fingerprint(refresh_input))
+                                ):
+                                    try:
+                                        self._stash_live_credential(
+                                            current, "pinned-slot", account_num, None)
+                                    except Exception:
+                                        # With no backup copy the successor must
+                                        # still reach the live store.
+                                        if backup_ok:
+                                            raise
                                 self._write_credentials(live_write)  # active store — CC reads this
                     except Exception:
                         live_ok = False

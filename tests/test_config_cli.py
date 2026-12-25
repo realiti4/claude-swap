@@ -626,13 +626,8 @@ class TestConfigPinRecord:
     def test_the_two_keys_read_are_not_called_ignored(self, temp_home, capsys):
         path = _settings_file(capsys)
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps({
-            "remoteControl": {
-                "pinnedEmail": "b@example.com",
-                "pinnedOrganizationUuid": "org-b",
-                "futureKnob": True,
-            },
-        }))
+        record = {"pinnedEmail": "b@example.com", "pinnedOrganizationUuid": "org-b"}
+        path.write_text(json.dumps({"remoteControl": {**record, "futureKnob": True}}))
         code, out, err = _run([], capsys)
         assert code == 0
         assert "remoteControl" not in out

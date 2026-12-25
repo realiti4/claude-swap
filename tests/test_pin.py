@@ -6,17 +6,19 @@ is B (pinned, named by the config), slot 3 is C.
 from __future__ import annotations
 
 import json
+from unittest.mock import Mock
 
 import pytest
 
-from claude_swap import oauth
+from claude_swap import oauth, pin
 from claude_swap.exceptions import ClaudeSwitchError
 from claude_swap.switcher import ClaudeAccountSwitcher
 
 SLOTS = {"a": "1", "b": "2", "c": "3"}
 FAR = 99_999_999_000_000
 # (refresh token generation, access expiry) per state.
-LOGINS = {"held": (1, FAR), "renewed": (2, FAR + 1_000), "lapsed": (3, 1_000)}
+LOGINS = {"held": (1, FAR), "renewed": (2, FAR + 1_000), "lapsed": (3, 1_000),
+          "own": (1, 1_000)}
 RECORD = {"pinnedEmail": "b@example.com", "pinnedOrganizationUuid": "org-b"}
 LOOKUP = "claude_swap.oauth.fetch_oauth_profile"
 
@@ -191,8 +193,8 @@ def test_what_a_command_does_with_the_live_login(
         )
 
 
-@pytest.mark.parametrize("moves", ["config", "login"])
-@pytest.mark.parametrize("slot", [None, 4])
+@pytest.mark.parametrize("moves", ["config", "login", "store emptied"])
+@pytest.mark.parametrize("slot", [None, 3])
 def test_add_refuses_what_changed_after_the_server_named_it(
     pinned_machine, monkeypatch, moves, slot
 ):
@@ -203,7 +205,8 @@ def test_add_refuses_what_changed_after_the_server_named_it(
         if moves == "config":
             pinned_machine.name_in_config("c")
         else:
-            pinned_machine.s._write_credentials(login("c"))
+            new = login("c") if moves == "login" else ""
+            pinned_machine.s._write_credentials(new)
         return profile_of(token)
 
     monkeypatch.setattr(LOOKUP, name_once)
@@ -257,9 +260,7 @@ def test_one_address_in_two_organizations(pinned_machine, monkeypatch):
     """One person's two organizations share a uuid; only the pinned one's ids
     are the pin's, and the server's organization picks the slot."""
     pinned_machine.change_roster(lambda data: add_row(data, "4", "b", "org-x"))
-    monkeypatch.setattr(
-        LOOKUP, lambda t: {**profile_of(t), "organizationUuid": "org-x"}
-    )
+    monkeypatch.setattr(LOOKUP, lambda t: {**profile_of(t), "organizationUuid": "org-x"})
     sibling = login("b", "renewed", "b").replace("org-b", "org-x")
     pinned_machine.s._write_credentials(sibling)
 
@@ -275,35 +276,50 @@ def test_a_stamped_login_is_still_its_own_accounts(pinned_machine):
     s = pinned_machine.s
     s._write_credentials(login("a", "held", "b"))
 
-    assert s.live_login_account(s._get_current_account()) == (
-        "a@example.com", "org-a"
-    )
+    assert s.live_login_account(s._get_current_account()) == ("a@example.com", "org-a")
 
 
-@pytest.mark.parametrize(
-    "recorded, who, ids, kept",
-    [(1, "a", "b", "rt-a-3"), (2, "b", None, "rt-b-1")],
-    ids=["another account is recorded active", "the pinned one is"],
-)
-def test_a_usage_collect_recovers_only_the_recorded_accounts_login(
-    pinned_machine, monkeypatch, recorded, who, ids, kept
+@pytest.mark.parametrize("recorded, cell, ids, broken, kept", [
+    (1, "a lapsed", "b", "", "rt-a-3"),
+    (2, "b lapsed", None, "", "rt-b-1"),
+    (2, "a lapsed", None, "", "rt-b-1"),
+    (2, "a lapsed", "b", "", "rt-b-1"),
+    (1, "b own", None, "", "rt-b-2"),
+    (2, "a lapsed", None, "copy", "rt-a-3"),
+    (2, "a lapsed", None, "copy backup", "rt-b-2"),
+])
+def test_what_a_usage_collect_does_with_an_expired_live_login(
+    pinned_machine, monkeypatch, recorded, cell, ids, broken, kept
 ):
-    """The config names B either way. An expired live login that no backup
-    holds is replaced by B's backup only when B is what cswap put there."""
-    monkeypatch.setattr(
-        "claude_swap.oauth.try_fetch_usage_for_account",
-        lambda *a, **k: oauth.UsageOutcome(None),
-    )
-    pinned_machine.change_roster(
-        lambda data: data.update(activeAccountNumber=recorded)
-    )
+    """The config names B whoever is live. The login is replaced only when B is
+    what cswap put there or B's backup holds it, and another lineage is copied
+    aside first. A failed copy keeps it, unless the renewed one is nowhere."""
+    for name, reply in (
+        ("try_fetch_usage_for_account", oauth.UsageOutcome(None)),
+        ("try_refresh_oauth_credentials",
+         oauth.RefreshOutcome(login("b", "renewed"), None)),
+    ):
+        monkeypatch.setattr(oauth, name, Mock(return_value=reply))
+    pinned_machine.change_roster(lambda d: d.update(activeAccountNumber=recorded))
     s = pinned_machine.s
-    live = login(who, "lapsed", ids)
+    if "backup" in broken:
+        s._write_account_credentials("2", "b@example.com", login("b", "own"))
+        monkeypatch.setattr(s, "_write_account_credentials", Mock(side_effect=OSError))
+    if "copy" in broken:
+        monkeypatch.setattr(
+            s._store, "_write_unclaimed_credential", Mock(side_effect=OSError))
+    live = login(*cell.split(), ids)
     s._write_credentials(live)
 
     s._fetch_active_usage("2", "b@example.com", live, "org-b")
 
     assert json.loads(s._read_credentials())["claudeAiOauth"]["refreshToken"] == kept
+    token = json.loads(live)["claudeAiOauth"]["refreshToken"]
+    aside = any(
+        token in s._store._read_unclaimed_credential(entry)[0]
+        for entry in s.list_unclaimed_credentials()
+    )
+    assert aside is (recorded == 2 and not broken)
 
 
 def test_a_session_profile_adopted_into_its_backup(pinned_machine, monkeypatch):
@@ -329,8 +345,6 @@ def test_a_session_profile_adopted_into_its_backup(pinned_machine, monkeypatch):
     ("{not json", None, None),
 ])
 def test_the_pin_record(temp_home, settings, local, expected):
-    from claude_swap import pin
-
     s = ClaudeAccountSwitcher()
     s._setup_directories()
     for name, content in (("settings.json", settings), ("settings.local.json", local)):
@@ -365,14 +379,7 @@ def test_whose_ids_are_the_pinned_ones(temp_home, row, named, ids, stripped):
     assert ("accountUuid" not in machine.backups()["1"]) is stripped
 
 
-def test_a_login_without_ids_reads_no_settings(temp_home, monkeypatch):
-    from claude_swap import pin
+def test_a_login_without_ids_reads_no_settings(monkeypatch):
+    monkeypatch.setattr(pin, "pinned_identity", lambda _: pytest.fail("read"))
 
-    machine = Machine()
-    machine.pin()
-    monkeypatch.setattr(
-        "claude_swap.pin.pinned_identity",
-        lambda _: pytest.fail("the settings were read"),
-    )
-
-    assert pin.without_pinned_ids(machine.s, login("a")) == login("a")
+    assert pin.without_pinned_ids(None, login("a")) == login("a")
