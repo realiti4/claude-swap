@@ -19,6 +19,7 @@ import pytest
 
 from claude_swap import macos_keychain
 from claude_swap import oauth
+from claude_swap.claude_locks import claude_config_lock
 from claude_swap.json_output import USAGE_FOREIGN_CREDENTIAL, USAGE_TOKEN_EXPIRED
 from claude_swap.exceptions import (
     AccountNotFoundError,
@@ -3184,7 +3185,11 @@ def locked_reads_follow_the_stand_in():
     def read(switcher):
         return ActiveCredentials(switcher._read_credentials(), False)
 
-    with patch.object(ClaudeAccountSwitcher, "_read_active_credentials", read):
+    def from_store(switcher):
+        return switcher._store._read_credentials()
+
+    with patch.object(ClaudeAccountSwitcher, "_read_active_credentials", read), \
+         patch.object(ClaudeAccountSwitcher, "_read_credentials", from_store):
         yield
 
 
@@ -18390,6 +18395,46 @@ class TestLoginOnlyInTheCredentialsFile:
             s.switch_to("2", json_output=True)
         assert self._stored(s) == "rt-new"
 
+    @pytest.mark.parametrize("path", ["switch", "pass"])
+    def test_a_later_backup_is_not_replaced_by_the_file(
+        self, temp_home, block_real_keychain, path
+    ):
+        file = self._login("rt-old", "sk-old", self._FUTURE - 3_600_000)
+        s = self._world(temp_home, block_real_keychain, item=self._blank,
+                        file=file, backup=self._new)
+        with self._server(profile={"uuid": "uuid-1", "email": self._E1,
+                                   "organizationUuid": None}) as post:
+            if path == "switch":
+                s.switch_to("2", json_output=True)
+            else:
+                s.usage_entries_by_account()
+        assert self._stored(s) == "rt-new"
+        assert not any("rt-old" in str(call) for call in post.call_args_list)
+
+    def test_another_accounts_file_does_not_stand_in_for_a_blank_item(
+        self, temp_home, block_real_keychain
+    ):
+        kc = block_real_keychain
+        item = self._login("", "", 0, signed_in=None)
+        two = self._login("rt-two", "sk-two", self._FUTURE, uuid="uuid-2")
+        s = self._world(temp_home, kc, item=item, file=two, backup=self._old)
+        with self._server():
+            s.usage_entries_by_account()
+            assert kc.data[self._KEY] == item
+            s.switch_to("2", json_output=True)
+        assert self._stored(s) == "rt-old"
+
+    def test_a_blank_item_stays_beside_an_unreadable_backup(
+        self, temp_home, block_real_keychain
+    ):
+        s = self._world(temp_home, block_real_keychain, item=self._blank,
+                        file=self._new, backup=self._new)
+        with patch.object(
+            s, "_read_account_credentials_ex", return_value=("", True)
+        ):
+            active = s._read_active_credentials()
+        assert active == ActiveCredentials(self._blank, False)
+
     def test_cswap_run_still_sees_a_blanked_default_login_as_signed_out(
         self, temp_home, block_real_keychain
     ):
@@ -18425,6 +18470,9 @@ class TestLoginOnlyInTheCredentialsFile:
             backup=self._old if case == "backup-of-another-lineage" else login,
         )
         usage = during = None
+        if case == "another-account":
+            # Slot 2's stored login is older, so the read alone takes the file.
+            s._write_account_credentials("2", self._E2, self._old)
         if case == "usage-refused":
             usage = oauth.UsageOutcome(None, error="http-500")
         elif case == "file-moved":
@@ -18436,11 +18484,16 @@ class TestLoginOnlyInTheCredentialsFile:
             during = lambda: (temp_home / ".claude.json").write_text(
                 self._config(self._E2, "uuid-2")
             )
-        with self._server(usage=usage, during=during):
+        with self._server(usage=usage, during=during), patch(
+            "claude_swap.switcher.claude_config_lock",
+            wraps=claude_config_lock,
+        ) as lock:
             self._pass(s)
         assert kc.data[self._KEY] == self._blank
+        if case == "backup-of-another-lineage":
+            lock.assert_not_called()
 
-    def test_a_failed_write_does_not_fail_the_pass(
+    def test_a_failed_write_is_tried_once_and_does_not_fail_the_pass(
         self, temp_home, block_real_keychain
     ):
         s = self._world(temp_home, block_real_keychain, item=self._blank,
@@ -18449,5 +18502,6 @@ class TestLoginOnlyInTheCredentialsFile:
             s, "_write_credentials", side_effect=OSError("disk full")
         ) as write:
             record = self._pass(s)
+            self._pass(s)
         write.assert_called_once()
         assert record.usage == {"five_hour": {"pct": 10}}

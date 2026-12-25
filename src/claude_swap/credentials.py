@@ -6,7 +6,8 @@ and the ``.enc``-wins backup reconciliation that landed in #66. Split out of
 ``switcher.py`` so the switcher reads as account orchestration again.
 
 ``CredentialStore`` is a leaf collaborator: it imports only the OS-primitive and
-path helpers (``macos_keychain``, ``paths``) and never imports ``switcher``. It
+path helpers (``macos_keychain``, ``paths``) and the credential parsers of
+``oauth``, and never imports ``switcher``. It
 reads its live configuration (``platform``, ``_logger``, ``credentials_dir``)
 from a host *view* — a small data-only window onto the switcher that constructs
 it — and must never call a switcher *method* through that host, or storage and
