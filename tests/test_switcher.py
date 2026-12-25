@@ -946,7 +946,7 @@ class TestActiveSlotFromLogin:
         "switch", "usage-pass",
     ])
     def test_a_stored_login_that_cannot_be_read_is_not_written_over(
-        self, temp_home, sample_sequence_data, usage_pass
+        self, temp_home, sample_sequence_data, usage_pass, caplog
     ):
         s, live, successor = self._renewed_in_the_backup_only(sample_sequence_data)
         refused = contextlib.nullcontext() if usage_pass else pytest.raises(
@@ -964,6 +964,7 @@ class TestActiveSlotFromLogin:
         assert (s._read_credentials(), self._backup(s, "1")) == (live, successor)
         assert s._get_sequence_data()["activeAccountNumber"] == 1
         assert self._stash_rows(s) == []
+        assert not [r for r in caplog.records if r.exc_info]
 
     def test_an_api_key_is_stored_over_one_that_cannot_be_read(
         self, temp_home, sample_sequence_data

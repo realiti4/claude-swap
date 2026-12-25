@@ -3661,8 +3661,8 @@ class ClaudeAccountSwitcher:
     def list_unclaimed_credentials(self) -> dict[str, dict]:
         """Internal safety copies preserved at switch time (diagnostics only).
 
-        Write-only storage: entries are created when a switch displaces live
-        credential bytes it could not attribute to the outgoing slot, and are
+        Write-only storage: entries are created when a switch replaces live
+        credential bytes without storing them in the slot it leaves, and are
         never consumed automatically — recovery from any such state is the
         documented ``cswap login N``.
         """
@@ -6793,6 +6793,10 @@ class ClaudeAccountSwitcher:
                 )
         except LockError:
             return  # holder is mid-operation; the next pass retries
+        except CredentialReadError as e:
+            self._logger.debug(
+                "Backup resync for account %s skipped: %s", account_num, e
+            )
         except Exception:
             self._logger.warning(
                 "Backup resync for account %s failed; the recovery branch's "
@@ -9534,8 +9538,10 @@ class ClaudeAccountSwitcher:
         if unreadable:
             raise CredentialReadError(
                 f"Account-{account_num} ({email}): the stored login could not "
-                "be read to compare it with the live one, so nothing was "
-                "changed. Try again once the credential store can be read."
+                "be read, so nothing was changed. Restore read access (unlock "
+                "the Keychain, or fix the file's permissions), or run `cswap "
+                "switch N --force`, N being the account to switch to, which "
+                "keeps the live login only as a safety copy (`cswap unclaimed`)."
             )
         if not self._has_oauth_token_pair(backup):
             return False
