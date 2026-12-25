@@ -1820,7 +1820,9 @@ class AutoSwitchEngine:
                 continue
             if status in ("skip-live-session", "skip-live-login"):
                 continue
-            return self._perform(num, email, trigger, left_snapshot)
+            outcome = self._perform(num, email, trigger, left_snapshot)
+            if outcome is not None:
+                return outcome
 
         if systemic or transient_failure:
             self._emit(
@@ -2790,7 +2792,10 @@ class AutoSwitchEngine:
         email: str,
         trigger: str,
         left: tuple[float | None, float],
-    ) -> TickOutcome:
+    ) -> TickOutcome | None:
+        """Switch to ``number`` and record it. ``None``: the switch rejected
+        the target's login, so try the next candidate, which needs the state
+        lock free again."""
         if self.dry_run:
             current = self.switcher.current_account_number()
             current_email = self.switcher.account_email(current) if current else ""
@@ -2836,10 +2841,11 @@ class AutoSwitchEngine:
                 reason = (result or {}).get("reason", "")
                 if reason.startswith("target-credential-"):
                     # A refused login is not "already active": name it.
-                    event = NoSwitchEvent(reason=reason, detail=result["message"])
-                else:
-                    event = NoSwitchEvent(reason="already-active", detail=reason)
-                self._emit(event)
+                    self._emit(
+                        NoSwitchEvent(reason=reason, detail=result["message"])
+                    )
+                    return None
+                self._emit(NoSwitchEvent(reason="already-active", detail=reason))
                 return TickOutcome.NO_ACTION
 
             state["schemaVersion"] = STATE_SCHEMA_VERSION

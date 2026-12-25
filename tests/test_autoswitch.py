@@ -8288,7 +8288,7 @@ class TestHeaderProbeReadings:
 
 class TestARefusedTarget:
     """``switch_to`` refuses a target whose login the API rejects. The engine
-    reports that, and does not come back to a dead one."""
+    reports that and takes the next candidate."""
 
     PROBE = "claude_swap.oauth.probe_oauth_profile_live"
 
@@ -8312,29 +8312,20 @@ class TestARefusedTarget:
     def _refusals(self, h: EngineHarness) -> list[NoSwitchEvent]:
         return [e for e in h.events if e.kind == "no-switch"]
 
-    def test_a_dead_target_is_named_and_the_next_tick_takes_the_next_one(
-        self, harness: EngineHarness
+    @pytest.mark.parametrize("grant, reason", [
+        ("invalid_grant", "target-credential-dead"),
+        ("transient", "target-credential-unconfirmed"),
+    ])
+    def test_a_refused_target_is_named_and_the_same_tick_takes_the_next_one(
+        self, harness: EngineHarness, grant: str, reason: str
     ):
         for _ in range(3):  # until every slot has a reading
             if self._refusals(harness):
                 break
-            self._tick(harness, "invalid_grant")
+            self._tick(harness, grant)
 
         [refused] = self._refusals(harness)
-        assert refused.reason == "target-credential-dead"
+        assert refused.reason == reason
         assert "Account-2" in refused.detail
-        assert harness.active_number() == 1
-
-        self._tick(harness, "invalid_grant")
-
         assert harness.active_number() == 3
-
-    def test_an_unconfirmed_target_is_not_reported_as_already_active(
-        self, harness: EngineHarness
-    ):
-        for _ in range(3):
-            if self._refusals(harness):
-                break
-            self._tick(harness, "transient")
-
-        assert self._refusals(harness)[0].reason == "target-credential-unconfirmed"
+        assert harness.state()["lastSwitchTo"] == "3"

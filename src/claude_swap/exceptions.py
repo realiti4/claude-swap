@@ -40,8 +40,13 @@ class SwitchError(ClaudeSwitchError):
 class TargetCredentialDead(SwitchError):
     """A switch target's stored login was proven dead (a profile 401 that a
     refresh did not cure). Nothing was activated, and the slot is struck unless
-    it is the active one and its live login is a different one.
+    it is the active one and its live login is a different one. ``number`` is
+    the target's slot.
     """
+
+    def __init__(self, message: str, number: str):
+        super().__init__(message)
+        self.number = number
 
 
 class TargetCredentialUnconfirmed(TargetCredentialDead):

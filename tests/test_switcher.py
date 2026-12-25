@@ -18593,3 +18593,154 @@ class TestSwitchTargetLivenessGuard:
 
         with pytest.raises(ConfigError, match="Re-add a slot"):
             s.switch(json_output=True)
+
+    @staticmethod
+    def _gate(asked: list[str], errors: dict[str, str]):
+        """A refresh check that fails each slot once. A second ask means the
+        switch picked a rejected slot again, so it fails instead of looping."""
+
+        def gate(num: str, email: str, creds: str) -> oauth.RefreshOutcome:
+            assert num not in asked, f"slot {num} was picked again"
+            asked.append(num)
+            return oauth.RefreshOutcome(None, errors[num])
+
+        return gate
+
+    @pytest.mark.parametrize(
+        "strategy, used",
+        [
+            (None, ()),
+            ("best", (80, 10, 30, 70)),
+            ("next-available", (50, 10, 10, 10)),
+        ],
+        ids=["rotation", "best", "next-available"],
+    )
+    def test_a_switch_goes_on_past_rejected_logins(
+        self, temp_home: Path, strategy: str | None, used: tuple
+    ):
+        """Slot 2 is unconfirmed, so never struck. Slot 3 is dead on a first
+        strike, which is doubted for a row that was read before."""
+        s = self._setup(temp_home)
+        for num, c in enumerate("abcd", 1):
+            self._seed(s, num, f"{c}@example.com")
+        self._make_live(temp_home, "a@example.com", 1)
+        for num, c in enumerate("abcd", 1):
+            s._usage_store.record(
+                {str(num): FetchRecord(usage={"five_hour": {"pct": 50.0}})},
+                {str(num): (f"{c}@example.com", "")},
+            )
+        usage = {
+            str(num): {"five_hour": {"pct": pct}, "seven_day": {"pct": 0.0}}
+            for num, pct in enumerate(used, 1)
+        }
+        asked: list[str] = []
+
+        with patch.object(s, "_usage_by_account", return_value=usage), patch(
+            self.PROBE, side_effect=lambda token: token not in ("sk-2", "sk-3")
+        ), patch.object(
+            s, "consume_backup_grant",
+            side_effect=self._gate(
+                asked, {"2": "consume-busy", "3": "invalid_grant"}
+            ),
+        ), patch.object(s, "list_accounts"):
+            result = s.switch(strategy=strategy, json_output=True)
+
+        assert result["to"]["number"] == 4
+        assert asked == ["2", "3"]
+        assert [w for w in result["warnings"] if w.startswith("Skipped")] == [
+            "Skipped Account-2 (credential rejected by the API)",
+            "Skipped Account-3 (credential rejected by the API)",
+        ]
+        assert json.loads(self._live(temp_home))["claudeAiOauth"][
+            "accessToken"
+        ] == "sk-4"
+        rows = s._usage_store.entries(
+            {"2": ("b@example.com", ""), "3": ("c@example.com", "")}
+        )
+        assert (rows["2"].auth_dead_strikes, rows["3"].auth_dead_strikes) == (0, 1)
+
+    def test_a_fresh_machine_goes_on_past_slots_that_just_died(
+        self, temp_home: Path
+    ):
+        s = self._setup(temp_home)
+        for num, c in enumerate("abc", 1):
+            self._seed(s, num, f"{c}@example.com")
+        asked: list[str] = []
+
+        with patch(
+            self.PROBE, side_effect=lambda token: token == "sk-3"
+        ), patch.object(
+            s, "consume_backup_grant",
+            side_effect=self._gate(
+                asked, {"1": "consume-busy", "2": "consume-busy"}
+            ),
+        ):
+            result = s.switch(json_output=True)
+
+        assert result["to"]["number"] == 3
+        assert result["warnings"] == [
+            "Skipped Account-1 (credential rejected by the API)",
+            "Skipped Account-2 (credential rejected by the API)",
+        ]
+
+    @pytest.mark.parametrize(
+        "strategy, live, errors, used, skipped",
+        [
+            (
+                "best", True, {"2": "transient"}, {"2": 5, "3": 80},
+                [],
+            ),
+            (
+                None, True, {"2": "transient", "3": "invalid_grant"}, {},
+                ["Account-4 (disabled)"],
+            ),
+            (
+                "next-available", True, {"3": "invalid_grant"},
+                {"2": 100, "3": 10},
+                ["Account-2 (at 5h/7d limit)", "Account-4 (disabled)"],
+            ),
+            (
+                None, False,
+                {"1": "transient", "2": "invalid_grant", "3": "transient"}, {},
+                [],
+            ),
+        ],
+        ids=["only-worse-ones-left", "rotation", "rest-at-limit", "fresh-machine"],
+    )
+    def test_no_account_left_says_what_each_rejection_said(
+        self, temp_home: Path, capsys, strategy: str | None, live: bool,
+        errors: dict, used: dict, skipped: list,
+    ):
+        s = self._setup(temp_home)
+        for num, c in enumerate("abcd", 1):
+            self._seed(s, num, f"{c}@example.com")
+        data = s._get_sequence_data()
+        data["accounts"]["4"]["disabled"] = True
+        s._write_json(s.sequence_file, data)
+        if live:
+            self._make_live(temp_home, "a@example.com", 1)
+        usage = {
+            num: {"five_hour": {"pct": pct}, "seven_day": {"pct": 0.0}}
+            for num, pct in {"1": 50, **used}.items()
+        }
+        asked: list[str] = []
+        capsys.readouterr()
+
+        with patch.object(s, "_usage_by_account", return_value=usage), patch(
+            self.PROBE, return_value=False
+        ), patch.object(
+            s, "consume_backup_grant", side_effect=self._gate(asked, errors)
+        ):
+            with pytest.raises(SwitchError) as exc:
+                s.switch(strategy=strategy)
+            out = capsys.readouterr().out
+            assert asked == list(errors)
+            asked.clear()
+            own = [s.switch_to(n, json_output=True)["message"] for n in errors]
+
+        assert type(exc.value) is SwitchError
+        assert str(exc.value) == " ".join(own)
+        for line in skipped + [
+            f"Account-{n} (credential rejected by the API)" for n in errors
+        ]:
+            assert out.count(line) == 1, line

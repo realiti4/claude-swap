@@ -12,6 +12,7 @@ import shutil
 import threading
 import sys
 import time
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -7589,6 +7590,7 @@ class ClaudeAccountSwitcher:
         current_num: str | None,
         models: tuple[str, ...] = (),
         usage: dict | None = None,
+        exclude: frozenset[str] | set[str] = frozenset(),
     ) -> tuple[str | None, str]:
         """Decide the ``best`` strategy target relative to the current account.
 
@@ -7599,7 +7601,9 @@ class ClaudeAccountSwitcher:
         can't be proven beneficial, it stays put; bare ``cswap --switch``
         remains the way to force a plain rotation. ``models`` folds the named
         per-model weekly windows into every headroom comparison (see
-        ``oauth.account_headroom``). Returns ``(target, note)``:
+        ``oauth.account_headroom``). Struck accounts are left out, and so is
+        ``exclude``, the ones this same call found rejected: a first strike is
+        doubted. Returns ``(target, note)``:
 
         - ``(num, "")`` — switch to ``num`` (strictly more headroom than current)
         - ``(None, "current-unavailable")`` — current account's usage is unknown,
@@ -7620,8 +7624,10 @@ class ClaudeAccountSwitcher:
         others = [
             str(n) for n in data.get("sequence", [])
             if str(n) != str(current_num)
+            and str(n) not in exclude
             and self._account_is_switchable(str(n))
             and not self._disabled_from_data(data, str(n))
+            and not self._struck_from_data(data, str(n))
         ]
         if not others:
             return None, "none"
@@ -8295,9 +8301,12 @@ class ClaudeAccountSwitcher:
         back to plain rotation when usage is unavailable. Both apply only to the
         normal path (a live Claude login present); the fresh-machine path (no
         live login, e.g. right after --import) ignores them.
+
+        A target whose login the API rejects is named and passed over, and the
+        pick is made again without it. When none is left, ``SwitchError`` says
+        what each rejection said.
         """
         strategy_label = strategy if strategy in ("best", "next-available") else "rotation"
-        warnings: list[str] = []
         if strategy_label == "rotation":
             models = ()  # model limits only steer the usage-aware strategies
         if models and not json_output:
@@ -8310,6 +8319,50 @@ class ClaudeAccountSwitcher:
         if not self.sequence_file.exists():
             raise ConfigError("No accounts are managed yet")
 
+        warnings: list[str] = []
+        # Rejected targets, in the order tried. `_slot_token_dead` alone does
+        # not keep one out: it doubts a first strike.
+        refused: dict[str, TargetCredentialDead] = {}
+        said: set[str] = set()
+
+        def skip(num: str, detail: str, console_detail: str | None = None) -> None:
+            """Say, once a call, that it passes over slot ``num``."""
+            if num in said:
+                return
+            said.add(num)
+            if json_output:
+                warnings.append(f"Skipped Account-{num} {detail}")
+            else:
+                print(f"{accent('Skipping')} Account-{num} {console_detail or detail}")
+
+        # Each round adds one account to `refused`, which no scan picks again.
+        while True:
+            try:
+                return self._switch_once(
+                    strategy, strategy_label, json_output, models,
+                    warnings, refused, skip,
+                )
+            except TargetCredentialDead as exc:
+                refused[exc.number] = exc
+                skip(exc.number, "(credential rejected by the API)")
+
+    @staticmethod
+    def _none_left(refused: dict[str, TargetCredentialDead]) -> SwitchError:
+        """What each rejection said, as the end of the switch. Not the class
+        ``switch`` catches, or it would go round again."""
+        return SwitchError(" ".join(str(exc) for exc in refused.values()))
+
+    def _switch_once(
+        self,
+        strategy: str | None,
+        strategy_label: str,
+        json_output: bool,
+        models: tuple[str, ...],
+        warnings: list[str],
+        refused: dict[str, TargetCredentialDead],
+        skip: Callable[..., None],
+    ) -> dict | None:
+        """One pick and activation of ``switch``, passing over ``refused``."""
         identity = self._get_current_account()
 
         # Ensure org fields are migrated before checking composite key
@@ -8332,7 +8385,7 @@ class ClaudeAccountSwitcher:
             target = str(preferred)
             target_disabled = self._disabled_from_data(data, target)
             usable = not target_disabled and self._account_is_switchable(target)
-            if not usable or self._struck_from_data(data, target):
+            if not usable or target in refused or self._struck_from_data(data, target):
                 if target_disabled:
                     reason = console_reason = "(disabled)"
                 elif usable:
@@ -8343,19 +8396,19 @@ class ClaudeAccountSwitcher:
                         "(no stored credentials/config, re-add with "
                         f"cswap --add-account --slot {target})"
                     )
-                if json_output:
-                    warnings.append(f"Skipped Account-{target} {reason}")
-                else:
-                    print(f"{accent('Skipping')} Account-{target} {console_reason}")
+                skip(target, reason, console_reason)
                 fallback = next(
                     (str(num) for num in sequence
                      if str(num) != target
+                     and str(num) not in refused
                      and not self._disabled_from_data(data, str(num))
                      and self._account_is_switchable(str(num))
                      and not self._struck_from_data(data, str(num))),
                     None,
                 )
                 if not fallback:
+                    if refused:
+                        raise self._none_left(refused)
                     if any(
                         self._account_is_switchable(str(num))
                         and not self._struck_from_data(data, str(num))
@@ -8440,9 +8493,10 @@ class ClaudeAccountSwitcher:
         # worse or unverifiable account). Bare `cswap --switch` rotates anyway.
         if strategy == "best":
             best_usage = self._usage_by_account()
-            self._warn_inert_models(best_usage, models, json_output, warnings)
+            if not refused:
+                self._warn_inert_models(best_usage, models, json_output, warnings)
             target, note = self._select_best_switchable(
-                current_num, models, best_usage
+                current_num, models, best_usage, exclude=set(refused)
             )
             if target is not None:
                 op = self._perform_switch(target, emit_output=not json_output)
@@ -8450,6 +8504,9 @@ class ClaudeAccountSwitcher:
                     self._switch_result_from_op(op, strategy_label, warnings)
                     if json_output else None
                 )
+            # The rejected ones were the better picks, so no note below holds.
+            if refused and note != "none":
+                raise self._none_left(refused)
             if note == "current-unavailable":
                 if json_output:
                     return self._switch_noop(
@@ -8548,7 +8605,7 @@ class ClaudeAccountSwitcher:
         # Only fetch usage when needed; an empty map means the headroom check
         # below is always None (skipped), preserving the non-usage-aware path.
         usage = self._usage_by_account() if strategy == "next-available" else {}
-        if strategy == "next-available":
+        if strategy == "next-available" and not refused:
             self._warn_inert_models(usage, models, json_output, warnings)
 
         next_account: str | None = None
@@ -8556,33 +8613,18 @@ class ClaudeAccountSwitcher:
         for offset in range(1, len(sequence)):
             candidate = str(sequence[(current_index + offset) % len(sequence)])
             if self._disabled_from_data(data, candidate):
-                if json_output:
-                    warnings.append(f"Skipped Account-{candidate} (disabled)")
-                else:
-                    print(f"{accent('Skipping')} Account-{candidate} (disabled)")
+                skip(candidate, "(disabled)")
                 continue
             if not self._account_is_switchable(candidate):
-                if json_output:
-                    warnings.append(
-                        f"Skipped Account-{candidate} (no stored credentials/config)"
-                    )
-                else:
-                    print(
-                        f"{accent('Skipping')} Account-{candidate} "
-                        f"(no stored credentials/config, re-add with "
-                        f"cswap --add-account --slot {candidate})"
-                    )
+                skip(
+                    candidate,
+                    "(no stored credentials/config)",
+                    "(no stored credentials/config, re-add with "
+                    f"cswap --add-account --slot {candidate})",
+                )
                 continue
-            if self._struck_from_data(data, candidate):
-                if json_output:
-                    warnings.append(
-                        f"Skipped Account-{candidate} (credential rejected by the API)"
-                    )
-                else:
-                    print(
-                        f"{accent('Skipping')} Account-{candidate} "
-                        "(credential rejected by the API)"
-                    )
+            if candidate in refused or self._struck_from_data(data, candidate):
+                skip(candidate, "(credential rejected by the API)")
                 continue
             if strategy == "next-available":
                 headroom = oauth.account_headroom(usage.get(candidate), models)
@@ -8601,15 +8643,13 @@ class ClaudeAccountSwitcher:
                         ]
                         if at:
                             label = "/".join(at)
-                    if json_output:
-                        warnings.append(
-                            f"Skipped Account-{candidate} (at {label} limit)"
-                        )
-                    else:
-                        print(f"{accent('Skipping')} Account-{candidate} (at {label} limit)")
+                    skip(candidate, f"(at {label} limit)")
                     continue
             next_account = candidate
             break
+
+        if next_account is None and refused:
+            raise self._none_left(refused)
 
         # Every rotation target is at its limit. Switching onto an exhausted
         # account would not help, so stay on the current one instead.
@@ -9774,7 +9814,8 @@ class ClaudeAccountSwitcher:
                         "was left as it is; nothing was activated."
                         if why == "live-differs"
                         else "nothing was activated. Log in as it and run: cswap add"
-                    )
+                    ),
+                    target_account,
                 )
             if live is None and proven_401:
                 # "Try again" is wrong for a lost successor: a retry posts
@@ -9788,7 +9829,8 @@ class ClaudeAccountSwitcher:
                         "successor is gone. Fix the storage failure first; "
                         "retrying before that spends nothing but earns a "
                         "strike. If the slot strikes, log in again and re-add "
-                        f"it: cswap --add-account --slot {target_account}"
+                        f"it: cswap --add-account --slot {target_account}",
+                        target_account,
                     )
                 if why == "stashed":
                     raise TargetCredentialUnconfirmed(
@@ -9796,20 +9838,23 @@ class ClaudeAccountSwitcher:
                         "credential got a 401; the refresh check consumed a "
                         "grant and its successor is stashed; nothing was "
                         "activated. Retry, and the next pass adopts it "
-                        "automatically."
+                        "automatically.",
+                        target_account,
                     )
                 # A fault of this slot: trying again does not clear it.
                 if why in ("stash-unreadable", "foreign-lineage"):
                     raise TargetCredentialUnconfirmed(
                         f"Account-{target_account} ({pre_email})'s stored "
                         "credential got a 401 and was not refreshed; nothing "
-                        f"was activated: {ERROR_NOTES[why]}."
+                        f"was activated: {ERROR_NOTES[why]}.",
+                        target_account,
                     )
                 raise TargetCredentialUnconfirmed(
                     f"Account-{target_account} ({pre_email})'s stored "
                     "credential got a 401 and the refresh check could not "
                     "confirm it dead or alive right now (busy or a transient "
-                    "failure); nothing was activated. Try again shortly."
+                    "failure); nothing was activated. Try again shortly.",
+                    target_account,
                 )
 
         # Pre-lock identity resolution (may hit the network — must happen
