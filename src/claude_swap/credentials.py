@@ -2216,7 +2216,7 @@ class CredentialStore:
             return "", False
 
     def _remove_unclaimed_credential(self, entry_id: str) -> None:
-        """Delete a stash entry (bytes + manifest row) after it was adopted."""
+        """Delete a stash entry (bytes + manifest row)."""
         try:
             self._stash_entry_path(entry_id).unlink(missing_ok=True)
         except OSError as e:

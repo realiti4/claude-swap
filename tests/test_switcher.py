@@ -12771,7 +12771,7 @@ class TestUnclaimedStashSweep:
         with caplog.at_level(logging.WARNING, logger="claude-swap"):
             switcher._sweep_unclaimed_stash(live_slots={"4"})
         assert entry_id in switcher.list_unclaimed_credentials()
-        assert "kept: no slot stores them" not in caplog.text
+        assert "unclaimed credential(s) kept" not in caplog.text
 
     def test_reports_the_rows_it_keeps_once(self, temp_home, caplog):
         switcher = self._switcher(temp_home)
@@ -12785,11 +12785,113 @@ class TestUnclaimedStashSweep:
         assert entry_id in switcher.list_unclaimed_credentials()
         assert caplog.text.count("1 unclaimed credential(s) kept") == 1
 
-    def test_a_failed_sweep_never_fails_the_stash(self, temp_home):
+    def _orphan(self, switcher, entry_id, creds):
+        """Entry bytes under a chosen id, with no manifest row."""
+        store = switcher._store
+        store._atomic_b64_write(store._stash_entry_path(entry_id), creds)
+
+    @pytest.mark.parametrize("damage", ["corrupt", "unreadable"])
+    def test_a_manifest_it_cannot_trust_drops_nothing(self, temp_home, damage):
+        """A drop rewrites the manifest: a corrupt one would come back empty."""
+        switcher = self._switcher(temp_home)
+        for entry_id, days in (("expired", -1), ("waiting", 1)):
+            self._orphan(switcher, entry_id, self._creds(
+                entry_id, self._ms(days), self._ms(days),
+            ))
+        manifest = switcher._store._stash_manifest_path()
+        if damage == "corrupt":
+            manifest.write_bytes(b"{not json")
+        else:
+            manifest.mkdir()  # reading it raises an OSError
+        switcher._collect_usage_entries([], fetch=set())
+        assert set(switcher.list_unclaimed_credentials()) == {
+            "expired", "waiting",
+        }
+        assert manifest.is_dir() or manifest.read_bytes() == b"{not json"
+
+    def test_the_engines_pass_deletes_nothing(self, temp_home):
+        """``cswap auto --dry-run`` collects through it."""
+        switcher = self._switcher(temp_home)
+        entry_id = self._stash(
+            switcher, self._creds("dead-rt", self._ms(-1), self._ms(-1)),
+        )
+        switcher.usage_entries_by_account(fetch=set())
+        assert entry_id in switcher.list_unclaimed_credentials()
+        switcher.accounts_snapshot(fetch=set())
+        assert entry_id not in switcher.list_unclaimed_credentials()
+
+    @pytest.mark.parametrize("stamp", [
+        0, float("nan"), True, 1_700_000_000,
+    ], ids=["zero", "nan", "a-bool", "epoch-seconds"])
+    def test_a_stamp_that_is_no_evidence_names_no_sign_in(
+        self, temp_home, stamp,
+    ):
+        switcher = self._switcher(temp_home)
+        self._add_slot(
+            switcher, "4", self._creds("slot-rt", stamp, self._ms(2)),
+        )
+        entry_id = self._stash(
+            switcher, self._creds("row-rt", stamp, self._ms(1)), uuid="uuid-4",
+        )
+        switcher._sweep_unclaimed_stash(live_slots={"4"})
+        assert entry_id in switcher.list_unclaimed_credentials()
+
+    def test_keeps_a_row_beside_a_slot_with_no_finite_expiry(self, temp_home):
+        switcher = self._switcher(temp_home)
+        stamp = self._ms(30)
+        self._add_slot(
+            switcher, "4", self._creds("slot-rt", stamp, float("inf")),
+        )
+        entry_id = self._stash(
+            switcher, self._creds("row-rt", stamp, self._ms(1)), uuid="uuid-4",
+        )
+        switcher._sweep_unclaimed_stash(live_slots={"4"})
+        assert entry_id in switcher.list_unclaimed_credentials()
+
+    def test_a_stamp_past_float_range_stops_neither_switch_nor_sweep(
+        self, temp_home, caplog,
+    ):
+        switcher = self._switcher(temp_home)
+        with caplog.at_level(logging.WARNING, logger="claude-swap"):
+            entry_id = switcher._stash_live_credential(
+                self._creds("row-rt", 10**400, self._ms(1)),
+                "foreign", "1", None,
+            )
+        assert entry_id in switcher.list_unclaimed_credentials()
+        assert "Could not finish sweeping" not in caplog.text
+
+    @pytest.mark.parametrize("bad_row", [
+        "no object", {"resolvedIdentity": {"uuid": 5}},
+    ], ids=["a-row-that-is-no-object", "a-uuid-that-is-no-string"])
+    def test_a_malformed_row_does_not_stop_the_others(
+        self, temp_home, bad_row,
+    ):
+        switcher = self._switcher(temp_home)
+        for entry_id, days in (("a-bad", 1), ("b-expired", -1)):
+            self._orphan(switcher, entry_id, self._creds(
+                entry_id, self._ms(days), self._ms(days),
+            ))
+        switcher._store._write_stash_manifest(
+            {"a-bad": bad_row, "b-expired": {}},
+        )
+        switcher._collect_usage_entries([], fetch=set())
+        assert set(switcher.list_unclaimed_credentials()) == {"a-bad"}
+
+    def test_does_not_report_a_row_whose_bytes_are_gone(
+        self, temp_home, caplog,
+    ):
+        switcher = self._switcher(temp_home)
+        switcher._store._write_stash_manifest({"gone": {}})
+        with caplog.at_level(logging.WARNING, logger="claude-swap"):
+            switcher._sweep_unclaimed_stash()
+        assert "unclaimed credential(s) kept" not in caplog.text
+
+    @pytest.mark.parametrize("error", [OSError, OverflowError])
+    def test_a_failed_sweep_never_fails_the_stash(self, temp_home, error):
         """A successful stash is the licence to overwrite the live store."""
         switcher = self._switcher(temp_home)
         with patch.object(
-            switcher, "_sweep_unclaimed_stash", side_effect=OSError("disk full"),
+            switcher, "_sweep_unclaimed_stash", side_effect=error("failed"),
         ) as sweep:
             entry_id = switcher._stash_live_credential(
                 self._creds("fresh-rt", self._ms(20)), "foreign", "1", None,
