@@ -17,6 +17,7 @@ from claude_swap import session as session_mod
 from claude_swap.credentials import ActiveCredentials
 from claude_swap.exceptions import ConfigError
 from claude_swap.json_output import USAGE_FOREIGN_CREDENTIAL
+from claude_swap.paths import get_claude_config_home
 from claude_swap.switcher import ClaudeAccountSwitcher
 
 PINNED = {
@@ -551,7 +552,9 @@ def test_a_second_profile_leaves_the_default_logins_rotated_grant(
     assert not [grant for grant in posted if "rt-3-" in grant]
 
 
-@pytest.mark.parametrize("case", ["one slot", "two slots", "degraded read"])
+@pytest.mark.parametrize("case", [
+    "one slot", "two slots", "degraded read", "raising read", "another store",
+])
 def test_the_stamp_answers_only_for_one_slot_and_a_certain_read(
     pinned, monkeypatch, case
 ):
@@ -566,6 +569,14 @@ def test_the_stamp_answers_only_for_one_slot_and_a_certain_read(
         monkeypatch.setattr(
             pinned, "_read_active_credentials",
             lambda: ActiveCredentials(live, False, True),
+        )
+    if case == "raising read":  # an unsearchable ~/.claude, say
+        monkeypatch.setattr(
+            pinned, "_read_active_credentials", raiser(PermissionError())
+        )
+    if case == "another store":  # Claude Code may use another login
+        monkeypatch.setenv(
+            "CLAUDE_SECURESTORAGE_CONFIG_DIR", str(get_claude_config_home())
         )
 
     owner = "user1@example.com" if case == "one slot" else "user2@example.com"
@@ -969,6 +980,9 @@ def test_the_menu_bar_sees_a_switch_under_the_pin(pinned, monkeypatch):
     app._detect_active_change()
     pinned.switch_to("1", json_output=True)
     app._config_mtime = 0.0
+    live = MagicMock(wraps=pinned._read_active_credentials)
+    monkeypatch.setattr(pinned, "_read_active_credentials", live)
     app._detect_active_change()
 
+    live.assert_not_called()  # the one-second timer reads JSON only
     assert seen == ["user2@example.com", "user1@example.com"]
