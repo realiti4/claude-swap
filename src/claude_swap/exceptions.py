@@ -39,15 +39,16 @@ class SwitchError(ClaudeSwitchError):
 
 class TargetCredentialDead(SwitchError):
     """A switch target's stored login was proven dead (a profile 401 that a
-    refresh did not cure). The slot is already struck and nothing was
-    activated.
+    refresh did not cure). Nothing was activated, and the slot is struck unless
+    it is the active one.
     """
 
 
 class TargetCredentialUnconfirmed(TargetCredentialDead):
     """A switch target's login was rejected, but nothing confirmed it dead
-    (busy, transient, no answer). Not struck, and not activated either. A
-    subclass, so ``except TargetCredentialDead`` catches both.
+    (busy, transient, or a fault of the slot's own store). Not struck, and not
+    activated either. A subclass, so ``except TargetCredentialDead`` catches
+    both.
     """
 
 

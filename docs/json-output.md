@@ -7,7 +7,7 @@
 - Every payload carries a `schemaVersion` (currently `1`).
 - On a handled error stdout is `{"schemaVersion":1,"error":{...}}` with a non-zero exit code.
 - `--switch`/`--switch-to` report `{"switched": true|false, "from": …, "to": …, "reason": …}`.
-- A target whose login the API rejected is not activated: `--switch-to` reports `target-credential-dead`, or `target-credential-unconfirmed` when nothing confirmed it, and `--switch` reports an error. A login that a running Claude Code holds (the live login, or a `cswap run` session) is left to it to renew and switched to as usual.
+- A target whose login the API rejected is not activated: `--switch-to` reports `target-credential-dead`, or `target-credential-unconfirmed` when nothing confirmed it, and `--switch` reports an error. A login that a running Claude Code holds (the live login, or a `cswap run` session) is left to it to renew and switched to as usual. So is one whose refresh cannot be tried at all (`CLAUDE_SECURESTORAGE_CONFIG_DIR` set, or cswap's OAuth client rejected).
 
 ## Usage windows
 
