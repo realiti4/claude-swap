@@ -37,7 +37,7 @@ from claude_swap.models import Platform, normalize_alias
 from claude_swap.paths import get_backup_root, get_credentials_path
 from claude_swap.session import SessionManager, mark_session_stale
 from claude_swap.settings import set_setting, settings_path
-from claude_swap.credentials import ActiveCredentials
+from claude_swap.credentials import ActiveCredentials, CredentialStore
 from claude_swap.switcher import (
     CLAUDE_CODE_KEYCHAIN_SERVICE,
     ClaudeAccountSwitcher,
@@ -3182,14 +3182,20 @@ def locked_reads_follow_the_stand_in():
     stand-in, as reads with nothing wrong. A test about a read that went
     wrong patches ``_read_active_credentials`` on its own switcher."""
 
+    real = CredentialStore._read_active_credentials
+
     def read(switcher):
         return ActiveCredentials(switcher._read_credentials(), False)
 
     def from_store(switcher):
-        return switcher._store._read_credentials()
+        return real(switcher._store).value
+
+    def store_read(store):
+        return store._host._read_active_credentials()
 
     with patch.object(ClaudeAccountSwitcher, "_read_active_credentials", read), \
-         patch.object(ClaudeAccountSwitcher, "_read_credentials", from_store):
+         patch.object(ClaudeAccountSwitcher, "_read_credentials", from_store), \
+         patch.object(CredentialStore, "_read_active_credentials", store_read):
         yield
 
 
@@ -18505,3 +18511,38 @@ class TestLoginOnlyInTheCredentialsFile:
             self._pass(s)
         write.assert_called_once()
         assert record.usage == {"five_hour": {"pct": 10}}
+
+    def test_a_login_renewed_after_a_401_reaches_the_blank_item(
+        self, temp_home, block_real_keychain
+    ):
+        kc = block_real_keychain
+        s = self._world(temp_home, kc, item=self._blank, file=self._new,
+                        backup=self._new)
+        renewed = self._login("rt-next", "sk-next", self._FUTURE + 3_600_000)
+        with self._server(
+            usage=oauth.UsageOutcome(None, error="http-401")
+        ) as post:
+            post.return_value = oauth.RefreshOutcome(renewed, None)
+            self._pass(s)
+        post.assert_called_once()
+        assert self._stored(s) == "rt-next"
+        assert self._held(kc) == "rt-next"
+
+    def test_a_login_the_file_gets_during_a_renewal_stays(
+        self, temp_home, block_real_keychain
+    ):
+        path = temp_home / ".claude" / ".credentials.json"
+        s = self._world(temp_home, block_real_keychain, item=self._old,
+                        file=self._old, backup=self._old)
+
+        def lands(*args, **kwargs):
+            path.write_text(self._new)
+            return oauth.RefreshOutcome(
+                self._login("rt-next", "sk-next", self._FUTURE + 1), None
+            )
+
+        with self._server() as post:
+            post.side_effect = lands
+            self._pass(s)
+        post.assert_called_once()
+        assert path.read_text() == self._new

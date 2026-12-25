@@ -6530,7 +6530,8 @@ class ClaudeAccountSwitcher:
                                 # covered all leave what Claude Code holds
                                 # unseen.
                                 try:
-                                    seen = self._read_active_credentials()
+                                    # The store's answer: the backup written above must not judge it.
+                                    seen = self._store._read_active_credentials()
                                 except Exception:
                                     seen = None
                                 unseen = (
