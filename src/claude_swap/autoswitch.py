@@ -125,6 +125,10 @@ NO_RESET_FALLBACK_S = 300.0
 # falls back to normal unhealthy counting.
 IDLE_HOLD_MAX_S = 30 * 60.0
 
+# How long an unanswered identity lookup for a set-aside login waits before
+# the same token is sent again.
+PROFILE_RETRY_S = 10 * 60.0
+
 # Margin on the reset axis for the no-return bar's release
 # (`_left_account_recovered`): the account we left counts as recovered only
 # once its binding reset has moved at least this much nearer. Five minutes is
@@ -780,6 +784,8 @@ class AutoSwitchEngine:
         # cleared when the outage ends so the next one is logged again.
         self._network_outage_logged = False
         self._health_account: str | None = None
+        # Slot -> (access token, when) of its last unanswered identity lookup.
+        self._unanswered: dict[str, tuple[str, float]] = {}
         # Both set per tick: a known-reset sleep target, and whether a BLOCKED
         # outcome is static enough (truly exhausted / no candidates) to wait
         # longer than the normal interval.
@@ -851,13 +857,13 @@ class AutoSwitchEngine:
         quarantine = state.get("quarantine")
         if not isinstance(quarantine, dict) or not quarantine:
             return state
-        to_release: list[tuple[str, str, str]] = []
+        to_release: list[tuple[str, dict, str, str]] = []
         refused: list[tuple[str, dict, str]] = []
         for number, entry in quarantine.items():
             email_now = self.switcher.account_email(number)
             if not email_now or email_now != entry.get("email"):
                 to_release.append(
-                    (number, entry.get("email", ""), "account-replaced")
+                    (number, entry, entry.get("email", ""), "account-replaced")
                 )
                 continue
             creds = self.switcher.read_account_credentials(number, email_now)
@@ -865,29 +871,37 @@ class AutoSwitchEngine:
             if fingerprint == entry.get("refreshTokenFingerprint"):
                 continue
             if entry.get("reason") == "identity-conflict":
-                own = self._holds_own_login(number, creds)
+                try:
+                    own = self._holds_own_login(number, creds)
+                except Exception as e:  # the uuid backfill locks and writes
+                    _logger.debug("identity check of account %s: %r", number, e)
+                    continue
                 if own is False:
                     refused.append((number, entry, fingerprint))
                 if not own:
                     continue
-            to_release.append((number, email_now, "credentials-replaced"))
+            to_release.append((number, entry, email_now, "credentials-replaced"))
         if not to_release and not refused:
             return state
+
+        released: list[tuple[str, str, str]] = []
 
         def settle(s: dict) -> None:
             q = s.get("quarantine")
             if isinstance(q, dict):
-                for number, _, _ in to_release:
-                    q.pop(number, None)
+                # Only an entry still the one judged: judging can make a request.
+                for number, entry, email, reason in to_release:
+                    if q.get(number) == entry:
+                        del q[number]
+                        released.append((number, email, reason))
                 for number, entry, fingerprint in refused:
-                    # Only the entry judged: a request was made since.
                     if q.get(number) == entry:
                         q[number] = {
                             **entry, "refreshTokenFingerprint": fingerprint,
                         }
 
         state = self._mutate_state(settle)
-        for number, email, reason in to_release:
+        for number, email, reason in released:
             self._emit(UnquarantineEvent(number=number, email=email, reason=reason))
         return state
 
@@ -898,7 +912,10 @@ class AutoSwitchEngine:
         """
         if not creds:
             return None  # also what a failed read returns
-        data = oauth.extract_oauth_data(creds) or {}
+        data = oauth.extract_oauth_data(creds)
+        if data is None:
+            # An API-key slot holds a bare key. Anything else is not a login.
+            return self.switcher.account_kind_for(number) == "api_key" or None
         if not data.get("refreshToken"):
             return True  # no renewal makes such a login: a person stored it
         ids = oauth.login_account_ids(creds)
@@ -917,8 +934,12 @@ class AutoSwitchEngine:
         token = data.get("accessToken")
         if not token or oauth.is_oauth_token_expired(data.get("expiresAt")):
             return None
+        asked, at = self._unanswered.get(number, (None, 0.0))
+        if token == asked and 0 <= self.clock() - at < PROFILE_RETRY_S:
+            return None
         profile = oauth.fetch_oauth_profile(token)
         if profile is None:
+            self._unanswered[number] = (token, self.clock())
             return None
         return self.switcher._resolved_matches_slot_identity(number, profile)
 
