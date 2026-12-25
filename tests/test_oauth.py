@@ -3103,9 +3103,9 @@ class TestThePolicyFetchActuallyCarriesItsBudget:
     `_perform_switch` blocks on this fetch after its locked body returns, so
     the timeout bounds the tail of a switch. The seam and the call site have
     their own tests, but those spy on `fetch_policy_limits` itself and never
-    on what it hands `urlopen`, so a literal in place of `timeout=timeout_s`
-    passes all of them. A seam that passes 2.0 to a function that ignores it
-    is a budget in name only.
+    on what it hands `open_no_redirect`, so a literal in place of
+    `timeout=timeout_s` passes all of them. A seam that passes 2.0 to a
+    function that ignores it is a budget in name only.
     """
 
     def _run(self, monkeypatch, timeout_s):

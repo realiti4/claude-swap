@@ -7848,8 +7848,10 @@ class TestSwitchSkipsBrokenSlots:
             "cache, so the previous account's restrictions keep gating every "
             "session on the machine")
 
+    @pytest.mark.parametrize(
+        "error", [OSError("no network"), None], ids=["raises", "returns-none"])
     def test_a_failed_policy_fetch_leaves_the_old_answer_rather_than_none(
-        self, temp_home: Path, monkeypatch
+        self, temp_home: Path, monkeypatch, error
     ):
         """THE CONTROL. Absent is denied, so a refresh that cannot reach the
         server must not clear the file — the old answer may be wrong for this
@@ -7863,10 +7865,13 @@ class TestSwitchSkipsBrokenSlots:
         stale = {"restrictions": {"allow_remote_control": {"allowed": True}}}
         policy.write_text(json.dumps(stale))
 
-        def _boom(**_kw):
-            raise OSError("no network")
+        def _failed_fetch(**_kw):
+            if error:
+                raise error
+            return None
 
-        monkeypatch.setattr("claude_swap.switcher.fetch_policy_limits", _boom)
+        monkeypatch.setattr(
+            "claude_swap.switcher.fetch_policy_limits", _failed_fetch)
 
         (temp_home / ".claude" / ".credentials.json").write_text(json.dumps(
             {"claudeAiOauth": {"accessToken": "sk-live-1",
@@ -8135,9 +8140,9 @@ class TestThePolicyFetchIsBudgeted:
     Code's own locks. So this budget narrows no
     credentials-vs-roster window, since the call is outside that body.
     What it bounds is the tail of `cswap switch` itself, on the path the
-    autoswitch engine drives right before a lockout, where `urlopen`'s 10s
-    default is the whole delay a user waits through for a cache refresh that
-    fails open anyway.
+    autoswitch engine drives right before a lockout, where the 10s default of
+    `oauth.fetch_policy_limits` is the whole delay a user waits through for a
+    cache refresh that fails open anyway.
 
     THIS TEST PINS THE BUDGET ITSELF. Revert the budget with
     `fetch_policy_limits.__defaults__ = (10.0, None)` and the rest of the suite
@@ -8661,12 +8666,22 @@ class TestClaudeCodeLockCooperation:
             seen.append((creds_lock.is_dir(), config_lock.is_dir()))
             original_write(credentials)
 
+        refreshed: list[tuple[bool, bool]] = []
+        original_refresh = s._refresh_policy_cache
+
+        def spying_refresh() -> None:
+            refreshed.append((creds_lock.is_dir(), config_lock.is_dir()))
+            original_refresh()
+
         with patch.object(s, "_write_credentials", side_effect=spying_write), \
+             patch.object(s, "_refresh_policy_cache", side_effect=spying_refresh), \
              patch.object(s, "list_accounts"):
             s.switch_to("2")
 
         assert s._get_sequence_data()["activeAccountNumber"] == 2
         assert seen and all(pair == (True, True) for pair in seen)
+        # The policy re-ask is network I/O: once, with both locks released.
+        assert refreshed == [(False, False)]
         # Released after the switch.
         assert not creds_lock.exists()
         assert not config_lock.exists()

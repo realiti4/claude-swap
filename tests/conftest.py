@@ -610,8 +610,8 @@ def block_real_policy_limits_fetch(request, monkeypatch):
     whole suite stays hermetic and fast by default. Tests that need to
     exercise the fetch itself patch ``claude_swap.switcher.fetch_policy_limits``
     explicitly (tests/test_switcher.py does); ``@pytest.mark.no_policy_limits_fake``
-    opts out for the class in tests/test_oauth.py that mocks ``urlopen``
-    beneath it.
+    opts out for the classes in tests/test_oauth.py that exercise the fetch
+    itself, against a mocked ``urlopen`` or loopback servers.
     """
     if request.node.get_closest_marker("no_policy_limits_fake"):
         yield
