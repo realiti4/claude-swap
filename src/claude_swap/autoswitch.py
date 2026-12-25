@@ -83,21 +83,15 @@ STATE_SCHEMA_VERSION = 1
 
 _logger = logging.getLogger("claude-swap")
 
-# Systemic freshen refusals, MOST ACTIONABLE FIRST. Deterministic conditions
-# that every candidate hits identically, so the tick reports one of them —
-# and the order decides which, because reporting the wrong one is how a cause
-# needing a human hides behind one that clears itself. store-unmirrored and
-# invalid_client stay until somebody unsets an env var or fixes a client
+# Systemic freshen refusals. The tick reports one and this order is the
+# precedence, so a cause needing a person is not hidden by one that clears
+# itself. store-unmirrored and invalid_client are the same for every candidate,
+# the other three are per slot; the message is only emitted when NO candidate
+# freshened, so a slot's cause still beats "(network?)". store-unmirrored and
+# invalid_client last until somebody unsets an env var or fixes a client
 # registration, stash-unreadable until they unlock a keychain, fix a mode, or
-# purge the row, and foreign-lineage until the slot gets a new login;
-# consume-busy is gone by the next pass. stash-unreadable and foreign-lineage
-# are per-SLOT rather than global, which costs nothing here: this message is
-# only ever emitted when NO candidate freshened, so naming the real cause of a
-# slot that had one beats "(network?)".
-# DERIVED, not a second copy. `oauth.ERROR_NOTES` says every surface renders a
-# kind's remedy through it, and a parallel dict here had already drifted from
-# it in two of the four kinds they share. Insertion order IS the precedence
-# order, so the tuple stays keyed on this sequence.
+# purge the row, foreign-lineage until the slot gets a new login; consume-busy
+# is gone by the next pass. The remedy texts come from `oauth.ERROR_NOTES`.
 _SYSTEMIC_KINDS = (
     "store-unmirrored",
     "invalid_client",
@@ -1809,14 +1803,9 @@ class AutoSwitchEngine:
                 transient_failure = True
                 continue
             if status in _SYSTEMIC_STATUSES:
-                # ONE cause is reported, so it must be the one worth acting
-                # on. Assigning unconditionally made it the LAST candidate's,
-                # and `consume-busy` clears itself on the next pass while the
-                # other two need a human — unset an env var, chase a rejected
-                # client_id. So a busy slot sorting after an unmirrored one
-                # named the harmless cause and hid the real one: exactly the
-                # "reads as intermittent, nothing names it" trap these kinds
-                # were split out of "transient" to escape.
+                # ONE cause is reported: the highest-ranked among the
+                # candidates, not the last one's. `consume-busy` clears itself
+                # on the next pass while the others need a person.
                 if not systemic or _SYSTEMIC_STATUSES.index(
                     status
                 ) < _SYSTEMIC_STATUSES.index(systemic):
