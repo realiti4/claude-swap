@@ -15,7 +15,6 @@ import pytest
 
 from claude_swap import claude_locks, cli, oauth, pin
 from claude_swap.locking import FileLock
-from claude_swap.paths import get_credentials_path
 from claude_swap.session import SessionManager
 from claude_swap.switcher import ClaudeAccountSwitcher
 from claude_swap.transfer import export_accounts, import_accounts
@@ -135,6 +134,13 @@ def sign_in(switcher, num: str, **ids) -> None:
     """The login of the profile this terminal reads becomes ``num``'s."""
     switcher._write_credentials(json.dumps({"claudeAiOauth": {
         "accessToken": f"sk-{num}", "refreshToken": f"rt-{num}", **ids}}))
+
+
+def sign_out(switcher) -> None:
+    """Drop that login from wherever this platform keeps it: on macOS the
+    Keychain, with no credentials file to unlink."""
+    switcher._store._clear_oauth_credential()
+    assert not switcher._read_credentials()
 
 
 def add_third_slot(switcher) -> None:
@@ -692,7 +698,7 @@ def test_a_failed_first_pin_on_a_signed_out_machine_leaves_no_name(
     """``/logout`` removes the name with the login, and the package's write is
     then the only name there: under it no switch goes through."""
     record(switcher).write_text("{}")
-    get_credentials_path().unlink()
+    sign_out(switcher)
     path = switcher._get_claude_config_path()
     switcher._write_json(path, {})
 
@@ -715,7 +721,7 @@ def test_a_name_that_cannot_be_put_back_is_said(
     if login == "rotated":
         sign_in(switcher, "rotated")
     if login == "signed out":
-        get_credentials_path().unlink()
+        sign_out(switcher)
         switcher._write_json(path, {})
     monkeypatch.setattr(claude_locks, "DEFAULT_TIMEOUT_S", 0.1)
     lock = path.parent / (path.name + ".lock")
@@ -1161,7 +1167,7 @@ def test_an_account_is_listed_as_pinned_before_the_package_runs(
     switcher._write_json(
         switcher._get_claude_config_path(), {"oauthAccount": who("1")})
     if when == "signed out":
-        get_credentials_path().unlink()
+        sign_out(switcher)
     seen = []
     pinning_package(monkeypatch, lambda _s, _a: seen.append(
         read(switcher.sequence_file).get("everPinned")) or 0)
