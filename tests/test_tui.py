@@ -1950,6 +1950,59 @@ class TestAutoScreen:
             assert engine.dry_run is True
             assert badge.has_class("dry")
 
+    async def test_the_key_asks_again_after_a_demoted_engine_dies(
+        self, tmp_path, monkeypatch
+    ):
+        """A crashed engine waits for no lock, so there is no request to
+        withdraw."""
+        from textual.widgets import RichLog
+
+        from claude_swap.autoswitch import (
+            LIVE_LOCK_FILENAME,
+            AutoSwitchEngine,
+            TickOutcome,
+        )
+        from claude_swap.locking import FileLock
+        from claude_swap.tui.modals import ConfirmModal
+
+        die = threading.Event()
+
+        def tick(engine):
+            die.wait(5)
+            return TickOutcome.NO_ACTION
+
+        def next_delay(engine, outcome):
+            raise RuntimeError("boom")
+
+        monkeypatch.setattr(AutoSwitchEngine, "tick", tick)
+        monkeypatch.setattr(AutoSwitchEngine, "_next_delay", next_delay)
+        fake = FakeSwitcher([make_account(1, active=True)], tmp_path)
+        holder = FileLock(fake.backup_dir / LIVE_LOCK_FILENAME, timeout=0)
+        assert holder.acquire()
+        app = make_app(fake)
+        async with app.run_test(size=(100, 40)) as pilot:
+            await self._open(pilot)
+            await pilot.press("l")
+            await pilot.pause()
+            await pilot.press("y")
+            await settle(pilot)
+            engine = app.screen._engine
+            assert engine.demoted_from_live
+
+            log = app.screen.query_one("#event-log", RichLog)
+            die.set()
+            for _ in range(200):
+                if "engine stopped" in "".join(line.text for line in log.lines):
+                    break
+                await asyncio.sleep(0.01)
+            assert "engine stopped" in "".join(line.text for line in log.lines)
+
+            await pilot.press("l")
+            await pilot.pause()
+
+            assert isinstance(app.screen, ConfirmModal)
+        holder.release()
+
     async def test_the_key_withdraws_a_waiting_live_request(
         self, tmp_path, monkeypatch
     ):

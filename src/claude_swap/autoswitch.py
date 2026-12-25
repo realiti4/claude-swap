@@ -3322,6 +3322,7 @@ class AutoSwitchEngine:
                 if not stopped:
                     # Flipped first: the TUI redraws its badge on the event below.
                     self.dry_run = True
+                    self.demoted_from_live = False
                     self._release_live()
             # Not for the user's Ctrl-C.
             if not stopped and isinstance(exc, Exception):
