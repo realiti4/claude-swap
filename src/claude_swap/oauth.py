@@ -1419,19 +1419,20 @@ def five_hour_live(usage: dict | str | None) -> bool:
     return isinstance(pct, (int, float)) and pct > 0
 
 
-def display_usage(usage: dict | str | None) -> dict | str | None:
-    """``usage`` as the screens draw it: a 5h window that is not running is left
-    out, with no bar, chip or "resets" text, unless the reading has nothing else
-    to draw (no 7d figure, per-model row, spend or refused probe), so a good
-    reading never looks blank or failed.
-    A window reported without a figure (``pct`` None) is unknown, not idle: it stays."""
+def display_usage(
+    usage: dict | str | None, also: tuple[str, ...] = ("scoped", "spend", "rejected")
+) -> dict | str | None:
+    """``usage`` as a view draws it: a 5h window that is not running is left out
+    when a 7d figure, or one of the ``also`` keys that view draws, is there to
+    show. A window reported without a figure (``pct`` None) is unknown, not
+    idle: it stays."""
     if (
         isinstance(usage, dict)
         and "five_hour" in usage
         and not five_hour_live(usage)
         and (
             (usage.get("seven_day") or {}).get("pct") is not None
-            or any(usage.get(k) for k in ("scoped", "spend", "rejected"))
+            or any(usage.get(k) for k in also)
         )
     ):
         window = usage["five_hour"]

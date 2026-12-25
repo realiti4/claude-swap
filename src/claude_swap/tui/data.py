@@ -93,12 +93,10 @@ def sentinel_label(sentinel: str, account_num: str | int | None = None) -> str:
 
 
 def window_pct(last_good: dict | None, key: str) -> float | None:
-    """Utilization pct of one window ("five_hour"/"seven_day"), if known and
-    drawn (``oauth.display_usage``)."""
-    shown = oauth.display_usage(last_good)
-    if not isinstance(shown, dict):
+    """Utilization pct of one window ("five_hour"/"seven_day"), if known."""
+    if not isinstance(last_good, dict):
         return None
-    window = shown.get(key)
+    window = last_good.get(key)
     if not isinstance(window, dict):
         return None
     pct = window.get("pct")

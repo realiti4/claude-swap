@@ -393,8 +393,9 @@ def mini_account_text(
         maxed.append("rejected")  # a refused setup-token probe
     # This row names a model window only once it is maxed, so an idle 5h stays
     # unless a 7d figure or a (!) is there to show.
-    if maxed or (isinstance(last_good, dict) and last_good.get("seven_day")):
-        last_good = oauth.display_usage(last_good)
+    last_good = oauth.display_usage(
+        last_good, also=("scoped", "rejected") if maxed else ()
+    )
     for key, label in (("five_hour", "5h"), ("seven_day", "7d")):
         window = last_good.get(key) if isinstance(last_good, dict) else None
         if not window:

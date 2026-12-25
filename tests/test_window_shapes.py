@@ -2,7 +2,7 @@
 
 Running means ``five_hour`` carries a utilization above 0; its ``resets_at``
 may be withheld. An idle ``{0, null}``, a null or an absent key is "no running
-5h window" and is not drawn, unless it is the only limit the reading carries.
+5h window" and is not drawn, unless it is the only limit a view has to show.
 The ``live`` and ``idle`` bodies are real
 captures trimmed to the keys the parser reads: a running-5h account
 (10% / 29%) and a weekly-walled one (7d 100%) with an idle 5h.
@@ -21,7 +21,7 @@ from claude_swap import menubar, oauth
 from claude_swap.autoswitch import PollEvent, _window_pcts
 from claude_swap.models import AccountSnapshot
 from claude_swap.switcher import _format_usage_lines
-from claude_swap.tui import data as tui_data, widgets
+from claude_swap.tui import widgets
 from claude_swap.usage_store import UsageEntry
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -120,7 +120,6 @@ def test_non_live_shapes_render_like_an_absent_window(shape):
         == widgets.mini_account_text(_snapshot(ref), now).plain
     )
     assert "5h" not in widgets.account_card_text(_snapshot(got), 80, now=now).plain
-    assert tui_data.window_pct(got, "five_hour") is None  # no Next-best chip
 
 
 @pytest.mark.parametrize("shape", LIVE)
@@ -130,7 +129,6 @@ def test_a_running_window_still_renders(shape):
     assert _format_usage_lines(got)[0].startswith("5h:")
     assert menubar.usage_summary(got, now).startswith("5h 10%")
     assert "5h 10%" in widgets.mini_account_text(_snapshot(got), now).plain
-    assert tui_data.window_pct(got, "five_hour") == 10.0
     assert "5h 10% · 7d 29%" in menubar.format_title(
         "a@x.com", got, menubar.MenuBarSettings(title_pct="both"), now
     )
@@ -149,10 +147,28 @@ def test_an_idle_5h_stays_beside_a_7d_that_has_no_figure():
     assert menubar.usage_summary(got) == "5h 0%"
 
 
-def test_the_mini_row_keeps_an_idle_5h_when_it_names_no_other_window():
-    # A model window below its limit is not named on the one-line row.
-    got = {"five_hour": {"pct": 0.0}, "scoped": [{"name": "Fable", "pct": 20.0}]}
-    assert "5h 0%" in widgets.mini_account_text(_snapshot(got), time.time()).plain
+_FABLE = [{"name": "Fable", "pct": 20.0}]
+_SPEND = {"used": 1.0, "limit": 10.0, "pct": 10.0}
+
+
+@pytest.mark.parametrize(
+    "title_pct, others, title",
+    [
+        ("both", {"spend": _SPEND}, "⇄ 5h 0%"),
+        ("both", {"seven_day": {"pct": None}, "scoped": _FABLE}, "⇄ 5h 0%"),
+        ("5h", {"seven_day": {"pct": 12.0}}, "⇄ 0%"),
+    ],
+)
+def test_the_title_keeps_an_idle_5h_that_is_its_only_figure(title_pct, others, title):
+    settings = menubar.MenuBarSettings(show_account_name=False, title_pct=title_pct)
+    got = {"five_hour": {"pct": 0.0}, **others}
+    assert menubar.format_title("a@x.com", got, settings) == title
+
+
+@pytest.mark.parametrize("others", [{"scoped": _FABLE}, {"spend": _SPEND}])
+def test_the_log_line_keeps_an_idle_5h_when_it_names_no_other_window(others):
+    got = {"five_hour": {"pct": 0.0}, **others}
+    assert menubar.format_usage_log("a@x.com", got) == "usage a@x.com: 5h 0%"
 
 
 def test_poll_json_keeps_an_idle_5h_that_the_printed_line_leaves_out():

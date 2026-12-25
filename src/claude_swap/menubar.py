@@ -461,6 +461,33 @@ def _scoped_weekly_stand_in(usage: dict, now: float) -> str | None:
     return f"{window['name']} {figure}" if figure is not None else None
 
 
+def _title_figures(
+    usage: dict | str | None, settings: MenuBarSettings, now: float
+) -> list[str]:
+    """The title's figure segments for one reading, as the settings ask."""
+    windows = usage if isinstance(usage, dict) else {}
+    segments: list[str] = []
+    # Both numbers are labelled: with no 5h window, the 7d figure would
+    # otherwise read as the 5h one by its place.
+    for key, label in (("five_hour", "5h"), ("seven_day", "7d")):
+        if settings.title_pct in (label, "both"):
+            figure = _title_figure(windows.get(key), now)
+            if figure is not None:
+                segments.append(f"{label} {figure}" if settings.title_pct == "both" else figure)
+            elif key == "seven_day" and not settings.title_scoped:
+                fallback = _scoped_weekly_stand_in(windows, now)
+                if fallback is not None:
+                    segments.append(fallback)
+    if settings.title_scoped:
+        # Per-model weekly limits (e.g. Fable), same shape as the dropdown
+        # rows; named so multiple scoped models stay distinguishable.
+        for window in windows.get("scoped") or []:
+            figure = _title_figure(window, now)
+            if figure is not None and window.get("name"):
+                segments.append(f"{window['name']} {figure}")
+    return segments
+
+
 def format_title(
     active_email: str | None,
     active_usage: dict | str | None,
@@ -485,26 +512,10 @@ def format_title(
         segments.append(alias if alias else _local_part(active_email))
     if isinstance(active_usage, dict) and isinstance(active_usage.get("rejected"), dict):
         segments.append("rejected (!)")
-    active_usage = oauth.display_usage(active_usage)
-    windows = active_usage if isinstance(active_usage, dict) else {}
-    # Both numbers are labelled: with no 5h window, the 7d figure would
-    # otherwise read as the 5h one by its place.
-    for key, label in (("five_hour", "5h"), ("seven_day", "7d")):
-        if settings.title_pct in (label, "both"):
-            figure = _title_figure(windows.get(key), now)
-            if figure is not None:
-                segments.append(f"{label} {figure}" if settings.title_pct == "both" else figure)
-            elif key == "seven_day" and not settings.title_scoped:
-                fallback = _scoped_weekly_stand_in(windows, now)
-                if fallback is not None:
-                    segments.append(fallback)
-    if settings.title_scoped:
-        # Per-model weekly limits (e.g. Fable), same shape as the dropdown
-        # rows; named so multiple scoped models stay distinguishable.
-        for window in windows.get("scoped") or []:
-            figure = _title_figure(window, now)
-            if figure is not None and window.get("name"):
-                segments.append(f"{window['name']} {figure}")
+    # An idle 5h comes back when the title would have no other figure.
+    segments += _title_figures(
+        oauth.display_usage(active_usage), settings, now
+    ) or _title_figures(active_usage, settings, now)
     if not segments:
         return icon
     return f"{icon} " + " · ".join(segments)
@@ -518,7 +529,7 @@ def format_usage_log(email: str, usage: dict | str | None) -> str | None:
     window is available (sentinels, ``None``, or spend-only) so callers can skip
     logging nothing.
     """
-    usage = oauth.display_usage(usage)
+    usage = oauth.display_usage(usage, also=())  # this line writes 5h and 7d only
     parts: list[str] = []
     for key, label in (("five_hour", "5h"), ("seven_day", "7d")):
         pct = _window_pct(usage, key)

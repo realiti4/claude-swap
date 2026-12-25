@@ -882,6 +882,23 @@ class TestDashboard:
             assert panel.count("63%") == 2
             assert "5h" not in panel
 
+    async def test_one_line_row_keeps_an_idle_5h_beside_a_7d_with_no_figure(
+        self, tmp_path
+    ):
+        # The row names a model window only once maxed, so 5h is its one figure.
+        entry = make_entry(0.0, None, scoped=[("Fable", 20.0)])
+        entry.last_good["seven_day"] = {"pct": None}
+        fake = FakeSwitcher(
+            [make_account(1, active=True), make_account(2, entry=entry)], tmp_path
+        )
+        app = make_app(fake)
+        async with app.run_test(size=(100, 32)) as pilot:
+            await settle(pilot)
+            from claude_swap.tui.widgets import AccountsPanel
+
+            panel = app.screen.query_one(AccountsPanel).render().plain
+            assert "5h 0% · 7d ?" in panel.split("user2@example.com", 1)[1]
+
     async def test_active_card_skips_absent_window_and_shows_scoped(self, tmp_path):
         fake = FakeSwitcher(
             [
