@@ -2835,9 +2835,7 @@ class ClaudeAccountSwitcher:
         if slot is None or not self._pin_named(named):
             return slot, active, True
         live = (active.value if active else self._read_credentials()) or ""
-        ids = oauth.login_account_ids(live)
-        # Ids that name another slot than the one found are not trusted:
-        # under a pin they can be on any account's login.
+        ids = self._login_ids_without_pin_stamp(live)
         if (ids and self._slot_for_login_ids(data, *ids) == slot) or (
             self._live_matches_slot_backup(slot, data["accounts"][slot]["email"])
         ):
@@ -4091,8 +4089,15 @@ class ClaudeAccountSwitcher:
             return None
         return record.get("email", ""), record.get("organizationUuid", "") or ""
 
+    def _pin_stands(self) -> bool:
+        """Whether an account is pinned, by the pin record or by the package:
+        either can be there without the other."""
+        return bool(pin.pinned_identity(self) or pin_package.pinned_identity(self))
+
     def _pin_named(self, identity: tuple[str, str]) -> bool:
-        """Whether ``identity`` is the pinned account's."""
+        """Whether ``identity`` is a pinned account's (:meth:`_pin_stands`)."""
+        if pin.pinned_identity(self) == identity:
+            return True
         pinned = pin_package.pinned_identity(self)
         return pinned is not None and identity == (
             pinned.get("emailAddress"), pinned.get("organizationUuid") or ""
@@ -4999,7 +5004,8 @@ class ClaudeAccountSwitcher:
             current_creds = self._reject_foreign_credential_capture(
                 current_creds, current_email, current_org_uuid,
                 current_account_uuid,
-                must_verify=self._pin_named((current_email, current_org_uuid)),
+                must_verify=asked is None
+                and self._pin_named((current_email, current_org_uuid)),
             )
             self._reject_credential_drift_since_verify(current_creds)
 
@@ -5132,7 +5138,8 @@ class ClaudeAccountSwitcher:
         current_creds = asked or current_creds  # what the server named
         current_creds = self._reject_foreign_credential_capture(
             current_creds, current_email, current_org_uuid, current_account_uuid,
-            must_verify=self._pin_named((current_email, current_org_uuid)),
+            must_verify=asked is None
+            and self._pin_named((current_email, current_org_uuid)),
         )
         self._reject_credential_drift_since_verify(current_creds)
 
@@ -5445,7 +5452,7 @@ class ClaudeAccountSwitcher:
         # Under a pin the record says who is logged in: it follows a moved
         # account, and is dropped with a displaced one.
         recorded = str(data.get("activeAccountNumber"))
-        if pin_package.pinned_identity(self):
+        if self._pin_stands():
             if recorded == migrate_from:
                 data["activeAccountNumber"] = int(account_num)
             elif displace_slot and recorded == account_num:
@@ -5925,7 +5932,7 @@ class ClaudeAccountSwitcher:
         data["sequence"] = [n for n in data["sequence"] if n != int(account_num)]
         # Under a pin the record is what says who is logged in, and the next
         # account may take this number.
-        if str(active_account) == account_num and pin_package.pinned_identity(self):
+        if str(active_account) == account_num and self._pin_stands():
             data["activeAccountNumber"] = None
         data["lastUpdated"] = get_timestamp()
 

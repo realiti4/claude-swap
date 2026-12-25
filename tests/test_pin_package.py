@@ -523,6 +523,25 @@ def test_the_pinned_slot_is_asked_about_like_any_other(
     assert by_email[PINNED["emailAddress"]] == json.loads(login("3"))
 
 
+def test_the_pinned_ids_on_a_login_do_not_make_it_the_pinned_slots(
+    pinned, monkeypatch, tmp_path
+):
+    pinned.switch_to("3", json_output=True)
+    (pinned.backup_dir / "settings.json").write_text(json.dumps({"remoteControl": {
+        "pinnedEmail": PINNED["emailAddress"],
+        "pinnedOrganizationUuid": PINNED["organizationUuid"],
+    }}))
+    # `/login` as an unmanaged account, carrying the pinned account's ids.
+    stamped = json.loads(login("4"))
+    stamped["claudeAiOauth"]["accountUuid"] = PINNED["accountUuid"]
+    pinned._write_credentials(json.dumps(stamped))
+    monkeypatch.setattr(oauth, "fetch_oauth_profile", profile)
+
+    by_email = export(pinned, tmp_path)
+
+    assert by_email[PINNED["emailAddress"]] == json.loads(login("3"))
+
+
 @pytest.mark.parametrize("decided_by", ["ids", "backup", "no pin"])
 def test_a_login_no_request_is_needed_for(
     pinned, monkeypatch, tmp_path, decided_by
@@ -603,13 +622,26 @@ def signs_in(monkeypatch, num: str, credentials: str) -> None:
     monkeypatch.setattr(signin, "run", lambda *args, **kwargs: result)
 
 
+def only_the_record(switcher, monkeypatch, num: str) -> None:
+    """The settings record pins slot ``num``'s account, with no package."""
+    who = identity(num)
+    (switcher.backup_dir / "settings.json").write_text(json.dumps({"remoteControl": {
+        "pinnedEmail": who["emailAddress"],
+        "pinnedOrganizationUuid": who["organizationUuid"],
+    }}))
+    monkeypatch.setitem(sys.modules, "cswap_pin", None)
+
+
+@pytest.mark.parametrize("source", ["package", "record"])
 @pytest.mark.parametrize("then", ["login", "move", "import", "add-token"])
 def test_a_number_taken_again_is_not_the_recorded_slot(
-    switcher, monkeypatch, tmp_path, then
+    switcher, monkeypatch, tmp_path, then, source
 ):
     # Pinned on slot 1, while slot 3 is live and recorded.
     remembers(monkeypatch, identity("1"))
     switcher.switch_to("3", json_output=True)
+    if source == "record":
+        only_the_record(switcher, monkeypatch, "1")
     envelope = tmp_path / "out.json"
     transfer.export_accounts(switcher, str(envelope), account="3")
     live = login("3", 2, expires=1000)
@@ -653,19 +685,36 @@ def test_an_account_add_token_moves_stays_the_recorded_one(pinned):
     assert pinned._get_sequence_data()["activeAccountNumber"] == 5
 
 
-@pytest.mark.parametrize("package", [True, False])
+@pytest.mark.parametrize("source", ["package", "record", None])
 def test_removing_the_recorded_slot_clears_the_record_only_under_a_pin(
-    switcher, monkeypatch, package
+    switcher, monkeypatch, source
 ):
-    if package:
+    if source == "package":
         remembers(monkeypatch)
+    elif source == "record":
+        only_the_record(switcher, monkeypatch, "3")
     else:
         monkeypatch.setitem(sys.modules, "cswap_pin", None)
 
     switcher.remove_account("1", assume_yes=True)
 
     recorded = switcher._get_sequence_data()["activeAccountNumber"]
-    assert recorded == (None if package else 1)
+    assert recorded == (None if source else 1)
+
+
+def test_the_pin_record_alone_puts_the_pinned_name_to_the_record(
+    pinned, monkeypatch, tmp_path
+):
+    # The package is gone and the config still has the name it pinned.
+    only_the_record(pinned, monkeypatch, "3")
+    live = login("2", 2)
+    pinned._write_credentials(live)
+    monkeypatch.setattr(oauth, "fetch_oauth_profile", profile)
+
+    by_email = export(pinned, tmp_path)
+
+    assert by_email[PINNED["emailAddress"]] == json.loads(login("3"))
+    assert by_email["user2@example.com"] == json.loads(live)
 
 
 @pytest.mark.parametrize("target", ["2", None])

@@ -13,7 +13,7 @@ import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from claude_swap import __version__, pin_package
+from claude_swap import __version__
 from claude_swap.credentials import looks_like_api_key
 from claude_swap.exceptions import (
     ConfigError,
@@ -682,7 +682,7 @@ def import_accounts(
         # Under a pin the record says who is logged in, and an import does not
         # know that of a live login.
         and (
-            pin_package.pinned_identity(switcher) is None
+            not switcher._pin_stands()
             or not (switcher.has_live_login() or switcher._read_credentials())
         )
     ):
