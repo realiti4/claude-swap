@@ -1038,6 +1038,52 @@ class TestRelocationReadsTheProfile:
             "5", ACCOUNT_EMAIL
         ) == CREDS
 
+    def test_a_delete_that_fails_marks_the_profile_without_reading_its_item(
+        self, seeded_switcher, monkeypatch
+    ):
+        """A read that changes nothing can hang for seconds under the lock."""
+        session_dir = self._profile(
+            seeded_switcher, ACCOUNT_NUM, ACCOUNT_EMAIL, ROTATED_CREDS
+        )
+        TestBootstrap._lock_the_profile_item(monkeypatch, session_dir)
+        reads = []
+        read = macos_keychain.get_password
+        monkeypatch.setattr(
+            macos_keychain, "get_password",
+            lambda service, account: (
+                reads.append(service), read(service, account)
+            )[1],
+        )
+
+        seeded_switcher._invalidate_session_credentials(
+            ACCOUNT_NUM, ACCOUNT_EMAIL
+        )
+
+        assert keychain_service_name(session_dir) not in reads
+        assert session_mod.is_session_stale(session_dir)
+
+    def test_a_linked_profile_whose_targets_item_is_locked_is_marked(
+        self, seeded_switcher, monkeypatch, tmp_path
+    ):
+        """The profile's own item is deleted; the target's is not its own."""
+        if not _host_can_symlink(tmp_path):
+            pytest.skip("this host cannot create symlinks")
+        session_dir = session_dir_for(
+            seeded_switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
+        )
+        session_dir.parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / "leased").mkdir()
+        session_dir.symlink_to(tmp_path / "leased")
+        TestBootstrap._lock_the_profile_item(
+            monkeypatch, os.readlink(session_dir)
+        )
+
+        seeded_switcher._invalidate_session_credentials(
+            ACCOUNT_NUM, ACCOUNT_EMAIL
+        )
+
+        assert session_mod.is_session_stale(session_dir)
+
 
 class TestAnUnreadableProfileItemStopsTheRefreshAndTheSwitch:
     """The item may hold a newer login than the backup, so the backup's grant
