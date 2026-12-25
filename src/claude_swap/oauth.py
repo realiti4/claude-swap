@@ -11,6 +11,7 @@ import os
 import socket
 import ssl
 import sys
+import time
 import urllib.error
 import urllib.request
 from collections.abc import Callable, Sequence
@@ -363,7 +364,8 @@ class RefreshOutcome:
 
 def try_refresh_oauth_credentials(
     credentials: str, timeout_s: float = 10.0,
-    *, condemned: "Callable[[str], bool] | None" = None,
+    *, slot: str | None = None,
+    condemned: "Callable[[str], bool] | None" = None,
 ) -> RefreshOutcome:
     """Refresh an OAuth access token via direct token endpoint POST.
 
@@ -373,6 +375,10 @@ def try_refresh_oauth_credentials(
 
     A redirect from the token address is not followed (:func:`open_no_redirect`)
     and comes back as ``transient``.
+
+    ``slot`` is logging only (an account number, when the caller has one):
+    without it the "Refresh POST for account" line reads None, and the log
+    cannot tell which slot's grant was posted.
 
     ``condemned``, when given, is asked about the credential's fingerprint
     right before the POST; ``True`` refuses with ``"foreign-lineage"``.
@@ -395,6 +401,7 @@ def try_refresh_oauth_credentials(
     if condemned is not None and condemned(credential_fingerprint(credentials)):
         return RefreshOutcome(None, "foreign-lineage")
 
+    started = time.monotonic()
     try:
         body = json.dumps({
             "grant_type": "refresh_token",
@@ -423,6 +430,10 @@ def try_refresh_oauth_credentials(
             oauth["scopes"] = resp_data["scope"].split()
 
         data["claudeAiOauth"] = oauth
+        _logger.info(
+            "Refresh POST for account %s: ok in %.1f s",
+            slot, time.monotonic() - started,
+        )
         return RefreshOutcome(
             json.dumps(data), None, _parse_token_account(resp_data)
         )
@@ -464,11 +475,19 @@ def try_refresh_oauth_credentials(
         # (client_id rotated/blocked), no evidence about any slot, so it
         # keeps its own kind and lands no strike.
         if err in ("invalid_grant", "invalid_client"):
+            _logger.info(
+                "Refresh POST for account %s: failed (%s) in %.1f s",
+                slot, err, time.monotonic() - started,
+            )
             return RefreshOutcome(None, err)
         if e.code >= 500:
             # Not a verdict on the grant either: a gateway can report an error
             # for a request the origin already acted on.
             _warn_grant_fate_unknown(credentials, f"HTTP {e.code}")
+        _logger.info(
+            "Refresh POST for account %s: failed (transient): %s in %.1f s",
+            slot, _transient_cause(e), time.monotonic() - started,
+        )
         return RefreshOutcome(None, "transient")
     except urllib.error.URLError as e:
         # urllib wraps every failure before the reply is read in URLError:
@@ -499,7 +518,29 @@ def try_refresh_oauth_credentials(
         # name only: a decode error's repr holds the reply bytes.
         _logger.debug("OAuth refresh failed: %s", type(e).__name__)
         _warn_grant_fate_unknown(credentials, type(e).__name__)
+        _logger.info(
+            "Refresh POST for account %s: failed (transient): %s in %.1f s",
+            slot, _transient_cause(e), time.monotonic() - started,
+        )
         return RefreshOutcome(None, "transient")
+
+
+def _transient_cause(e: Exception) -> str:
+    """Log-safe cause of a transient refresh failure: never the body or ``str(e)``.
+
+    Header values are server-controlled, so only a safe character set is kept
+    (a folded header can carry CR/LF and would forge a log line) and capped.
+    """
+    if not isinstance(e, urllib.error.HTTPError):
+        return type(e).__name__
+    parts = [f"HTTP {e.code}"]
+    headers = e.headers or {}  # None when the error was built without hdrs
+    for name in ("retry-after", "x-request-id"):
+        raw = str(headers.get(name) or "")
+        value = "".join(c for c in raw if c.isascii() and (c.isalnum() or c in " ._:-"))[:64].strip()
+        if value:
+            parts.append(f"{name}={value}")
+    return ", ".join(parts)
 
 
 def _warn_grant_fate_unknown(credentials: str, what: str) -> None:
@@ -1700,7 +1741,9 @@ def try_fetch_usage_for_account(
         if refresh_via is not None:
             refresh = refresh_via(account_num, email, working_credentials)
         else:
-            refresh = try_refresh_oauth_credentials(working_credentials)
+            refresh = try_refresh_oauth_credentials(
+                working_credentials, slot=account_num,
+            )
         if not refresh.credentials:
             _log_usage_failure(context, e, kind)
             dead = refresh.error in ("invalid_grant", "no_refresh_token")

@@ -3197,6 +3197,7 @@ class ClaudeAccountSwitcher:
         )
         result = oauth.try_refresh_oauth_credentials(
             refresh_input, timeout_s=oauth.GATE_REFRESH_TIMEOUT_S,
+            slot=account_num,
             condemned=lambda fp: self._confirmed_foreign(account_num, email, fp),
         )
         if result.error is not None or not result.credentials:
@@ -6332,7 +6333,7 @@ class ClaudeAccountSwitcher:
                             ),
                         )
                         result = oauth.try_refresh_oauth_credentials(
-                            refresh_input, timeout_s=6.0,
+                            refresh_input, timeout_s=6.0, slot=account_num,
                             condemned=lambda fp: self._confirmed_foreign(
                                 account_num, email, fp
                             ),
