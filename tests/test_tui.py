@@ -862,26 +862,6 @@ class TestDashboard:
             # both the active card and the mini row carry the marker
             assert panel.count("(disabled)") == 2
 
-    async def test_no_5h_figure_without_a_running_window(self, tmp_path):
-        # An idle window (0%, no reset) is not drawn, on the card or the row.
-        def idle():
-            entry = make_entry(pct7=63.0)
-            entry.last_good["five_hour"] = {"pct": 0.0, "resets_at": None}
-            return entry
-
-        fake = FakeSwitcher(
-            [make_account(1, active=True, entry=idle()), make_account(2, entry=idle())],
-            tmp_path,
-        )
-        app = make_app(fake)
-        async with app.run_test(size=(100, 32)) as pilot:
-            await settle(pilot)
-            from claude_swap.tui.widgets import AccountsPanel
-
-            panel = app.screen.query_one(AccountsPanel).render().plain
-            assert panel.count("63%") == 2
-            assert "5h" not in panel
-
     async def test_active_card_skips_absent_window_and_shows_scoped(self, tmp_path):
         fake = FakeSwitcher(
             [

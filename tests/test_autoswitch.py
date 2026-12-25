@@ -1034,6 +1034,26 @@ class TestAdaptiveScheduler:
         ):
             return h.engine.tick()
 
+    def test_baseline_fetches_active_plus_every_due_candidate(
+        self, temp_home, monkeypatch
+    ):
+        h = self._harness(temp_home, monkeypatch)
+        usage = {"1": _usage(50), "2": _usage(10), "3": _usage(20)}
+        counts: dict[str, int] = {}
+        # t0: active (never fetched) + EVERY due candidate, so none reads
+        # "usage unreadable" in the ranking while it queues.
+        self._tick(h, counts, usage)
+        assert counts == {"1": 1, "2": 1, "3": 1}
+        # t60, t120: nobody due: everyone served from the store.
+        for _ in range(2):
+            h.clock.advance(60)
+            self._tick(h, counts, usage)
+        assert counts == {"1": 1, "2": 1, "3": 1}
+        # t180: the active account's plan comes due.
+        h.clock.advance(60)
+        self._tick(h, counts, usage)
+        assert counts == {"1": 2, "2": 1, "3": 1}
+
     def test_near_threshold_escalates_to_full_refresh(self, temp_home, monkeypatch):
         # threshold 90, margin 15 → active at 80% is within the escalation band.
         h = self._harness(temp_home, monkeypatch)
@@ -1243,18 +1263,17 @@ class TestAdaptiveScheduler:
         ]
 
     @pytest.mark.parametrize(
-        "shape, pct, gap, known",
+        "shape, pct, known",
         [
-            # +350 s: past STALE_OK_S, still within the 360 s trust of a failed row.
-            ("far from its line", 50, 290, "5h 50% read 6m ago"),
+            ("far from its line", 50, "5h 50% read 8m ago"),
             # Inside the band where a readable active has every peer refetched.
-            ("near its line", 86, 290, "5h 86% read 6m ago"),
-            # +460 s: the failed row's trust and the window's reset have lapsed.
-            ("reading lapsed", 50, 400, "no current reading"),
+            ("near its line", 86, "5h 86% read 8m ago"),
+            # Its window reset inside the backoff: the store drops the reading.
+            ("reading lapsed", 50, "no current reading"),
         ],
     )
     def test_a_blind_active_counts_without_refetching_its_peers(
-        self, temp_home, monkeypatch, shape, pct, gap, known
+        self, temp_home, monkeypatch, shape, pct, known
     ):
         # The active account's refreshes are being refused (429 with a long
         # Retry-After) and its last reading has aged past STALE_OK_S. The
@@ -1270,7 +1289,7 @@ class TestAdaptiveScheduler:
         h.clock.advance(60)
         self._tick(h, counts, usage)
         self._refuse(h, "1", 600.0)
-        h.clock.advance(gap)
+        h.clock.advance(400)
         # Every due peer is polled, and by now both are due. Push their
         # plans out so a fetch of either can only be an escalation.
         h.switcher._usage_store.set_poll_plan(
@@ -1492,7 +1511,7 @@ class TestAdaptiveScheduler:
             {"1": FetchRecord(usage=reading)}, {"1": ("a@example.com", "")}
         )
         self._refuse(h, "1")
-        h.clock.advance(340)  # past STALE_OK_S, inside the 360 s trust of a failed row
+        h.clock.advance(400)
         counts: dict[str, int] = {}
         outcome = self._tick(
             h, counts, {"1": reading, "2": _usage(40), "3": _usage(10)}
@@ -1585,6 +1604,84 @@ class TestAdaptiveScheduler:
         assert _failure_backoff_s(1, float("inf"), rate_limited=True) == 4500.0, (
             "the 429 arm's own inf handling regressed"
         )
+
+    def test_shortening_a_429_wait_cannot_move_when_the_row_goes_unknown(
+        self, temp_home
+    ):
+        """Un-pollable and unknown are independent axes, and this is why.
+
+        A previous round clipped the 429 wait to `min(earliest reset, fetchedAt
+        + ceiling) - now`, reading the row's remaining trust as a second
+        deadline the wait had to respect. The reasoning was that a wait running
+        past that instant leaves the row un-pollable AND unknown, which the
+        unhealthy-tick counter converts into a failover.
+
+        The blind window is real. Shortening the wait does not touch it.
+        `entries()` decides trust from `lastGood`/`fetchedAt`, and `record()`
+        writes both in the SUCCESS branch only — a 429 refreshes neither. So
+        the instant the row goes unknown is fixed by the last SUCCESSFUL fetch,
+        and no choice of backoff can move it by one second. A shorter wait only
+        samples that same instant more often, at one request each.
+
+        Asserted by driving two histories that differ ONLY in how long they
+        waited, and reading `decision_value()` at fixed, cadence-independent
+        instants either side of the window's own reset boundary — NOT by
+        polling in a loop and reporting the first sample that observes the
+        flip. A loop's report is only as precise as its own stride, so a
+        stride that happens to divide the reset boundary (1800 % 1800 == 0)
+        agrees with a finer one by coincidence, not because the mechanism was
+        exercised: pick a stride of 2000 instead of 1800 and the same true
+        mechanism reports a different (later, sampling-limited) instant,
+        making the comparison look broken when nothing moved. Checking the
+        same two fixed instants for every cadence removes the coincidence.
+        """
+        from datetime import datetime, timezone
+
+        from claude_swap.usage_store import FetchRecord
+
+        def _at(base, seconds):
+            return (
+                datetime.fromtimestamp(base + seconds, tz=timezone.utc)
+                .isoformat()
+                .replace("+00:00", "Z")
+            )
+
+        def decision_at(home, stride, checkpoint):
+            """`decision_value() is None`, landing the clock EXACTLY on
+            `checkpoint` (never overshooting it), having recorded a 429 every
+            `stride` seconds up to that point — so every cadence is sampled
+            at the identical absolute instant, not at "whenever the loop
+            happens to next check"."""
+            h = EngineHarness(home)
+            h.seed(1, "a@example.com")
+            store = h.switcher._usage_store
+            ids = {"1": ("a@example.com", "")}
+            t0 = h.clock.now
+            store.record({"1": FetchRecord(usage=_usage(50, _at(t0, 1800)))}, ids)
+            elapsed = 0.0
+            while elapsed < checkpoint:
+                store.record(
+                    {"1": FetchRecord(error="http-429", retry_after_s=3600.0)}, ids
+                )
+                step = min(stride, checkpoint - elapsed)
+                h.clock.advance(step)
+                elapsed += step
+            assert h.clock.now - t0 == checkpoint  # landed exactly, not past it
+            return store.entries(ids)["1"].decision_value() is None
+
+        # A 37s stride and an 1801s one (effectively one big wait) do not
+        # share a divisor with 1800 or with each other, unlike the pre-fix
+        # pairing (1800 vs 1800) — a cadence that moved the lapse instant
+        # could no longer hide behind stride alignment.
+        for checkpoint, expect_unknown in ((1799.0, False), (1801.0, True)):
+            hammered = decision_at(temp_home / f"short{checkpoint}", 37.0, checkpoint)
+            honored = decision_at(temp_home / f"long{checkpoint}", 1801.0, checkpoint)
+            assert hammered == honored == expect_unknown, (
+                f"at +{checkpoint:.0f}s: hammered saw unknown={hammered}, "
+                f"honored saw unknown={honored}, expected {expect_unknown} — "
+                "the backoff cadence moved a deadline that belongs to the "
+                "last successful fetch"
+            )
 
     def test_a_re_block_chain_spends_one_request_per_block(self, temp_home):
         """A chain of blocks costs one request each, however long it runs.
@@ -2283,77 +2380,6 @@ class TestAdaptiveScheduler:
         # Every due alternate is polled in one pass, so t0 fetches #3 too.
         assert fetch_sets[:3] == [{"1", "2", "3"}, {"2"}, {"2"}]  # t0, t60, t120
 
-    def test_baseline_fetches_active_plus_every_due_candidate(
-        self, temp_home, monkeypatch
-    ):
-        h = self._harness(temp_home, monkeypatch)
-        usage = {"1": _usage(50), "2": _usage(10), "3": _usage(20)}
-        counts: dict[str, int] = {}
-        # t0: active (never fetched) + EVERY due candidate, so none reads
-        # "usage unreadable" in the ranking while it queues.
-        self._tick(h, counts, usage)
-        assert counts == {"1": 1, "2": 1, "3": 1}
-        # t60, t120: nobody due: everyone served from the store.
-        for _ in range(2):
-            h.clock.advance(60)
-            self._tick(h, counts, usage)
-        assert counts == {"1": 1, "2": 1, "3": 1}
-        # t180: the active account's plan comes due.
-        h.clock.advance(60)
-        self._tick(h, counts, usage)
-        assert counts == {"1": 2, "2": 1, "3": 1}
-
-    def test_candidate_in_backoff_is_not_fetched_with_the_due_ones(
-        self, temp_home, monkeypatch
-    ):
-        from claude_swap.usage_store import FetchRecord
-
-        h = self._harness(temp_home, monkeypatch)
-        h.switcher._usage_store.record(
-            {"3": FetchRecord(error="http-429", retry_after_s=600.0)},
-            {"3": ("c@example.com", "")},
-        )
-        counts: dict[str, int] = {}
-        self._tick(h, counts, {"1": _usage(50), "2": _usage(10)})
-        assert counts == {"1": 1, "2": 1}
-
-    def test_all_exhausted_escalation_skips_a_no_plan_slot(
-        self, temp_home, monkeypatch
-    ):
-        h = self._harness(temp_home, monkeypatch)
-        usage = {"1": _usage(100), "3": _usage(100)}
-        errors = {"2": poll_policy.NO_PLAN_ERROR}
-        counts: dict[str, int] = {}
-        assert self._tick(h, counts, usage, errors) is TickOutcome.BLOCKED
-        assert counts == {"1": 1, "2": 1, "3": 1}
-
-        # Its backoff has lapsed and every account is exhausted again: the
-        # escalation must not spend a fetch on the slot that has no plan.
-        h.clock.advance(NO_RESET_FALLBACK_S)
-        assert self._tick(h, counts, usage, errors) is TickOutcome.BLOCKED
-        assert counts["2"] == 1
-
-    def test_an_enabled_no_plan_slot_is_re_asked_once_a_day(
-        self, temp_home, monkeypatch
-    ):
-        # A sub-day re-ask draws an hour-long 429, so each 403 plans the next
-        # ask a day out again.
-        h = self._harness(temp_home, monkeypatch, accounts=2)
-        h.switcher._usage_store.record(
-            {"2": FetchRecord(error=poll_policy.NO_PLAN_ERROR)},
-            {"2": ("b@example.com", "")},
-        )
-        usage = {"1": _usage(50), "2": _usage(10)}
-        errors = {"2": poll_policy.NO_PLAN_ERROR}
-        counts: dict[str, int] = {}
-        day = poll_policy.NO_PLAN_POLL_INTERVAL_S
-        for advance, expected in (
-            (day / 2, 0), (day / 2 + 1, 1), (day / 2, 1), (day / 2, 2)
-        ):
-            h.clock.advance(advance)
-            self._tick(h, counts, usage, errors)
-            assert counts.get("2", 0) == expected
-
     def test_consume_first_held_target_switches_though_stale_by_ttl(
         self, temp_home, monkeypatch
     ):
@@ -2372,9 +2398,9 @@ class TestAdaptiveScheduler:
             "2": _usage7(10, 10, _R_LATER),
             "3": _usage7(10, 10, _R_LATEST),
         }
-        self._tick(h, counts, view_a)          # t0: fetches 1, 2
+        self._tick(h, counts, view_a)          # t0: fetches all three
         h.clock.advance(60)
-        self._tick(h, counts, view_a)          # t60: fetches 3
+        self._tick(h, counts, view_a)          # t60: nobody due
         assert counts == {"1": 1, "2": 1, "3": 1}
         # #2's reading is adopted from another machine: 30s old at hand-over
         # (fresher than #2's own t0 fetch, so `adopt` actually replaces it),
@@ -3298,33 +3324,6 @@ class TestLoopObeysThePollPlan:
             f"a capped row's overdue plan pinned the sleep at {delay}, not "
             f"the configured 360s cadence"
         )
-
-
-    def test_a_held_candidates_past_plan_never_pins_the_floor(self, harness):
-        """``due_candidates`` skips a held row, so it casts no vote."""
-        harness.engine.settings = replace(
-            harness.engine.settings, interval_seconds=360.0
-        )
-        current = harness.engine.switcher.current_account_number()
-        held = "2" if current != "2" else "3"
-        path = harness.switcher._usage_store.path
-        path.parent.mkdir(parents=True, exist_ok=True)
-        now = harness.clock.now
-        path.write_text(json.dumps({
-            "schemaVersion": 2,
-            "accounts": {
-                held: {
-                    "email": f"{'b' if held == '2' else 'c'}@example.com",
-                    "organizationUuid": "",
-                    "fetchedAt": now - 1000.0,
-                    "nextPollAt": now - 500.0,
-                    "heldUntil": now + 600.0,
-                    "lastGood": {"five_hour": {"pct": 10.0}},
-                }
-            },
-        }))
-        delay = harness.engine._next_delay(TickOutcome.NO_ACTION)
-        assert 0.9 * 360 <= delay <= 1.1 * 360, delay
 
 
 class TestSessionThreshold:

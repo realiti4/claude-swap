@@ -279,12 +279,7 @@ SENTINEL_NOTES = {
     USAGE_FOREIGN_CREDENTIAL: "live credential belongs to another account — a switch repairs it",
     USAGE_API_KEY: "API key (no quota)",
     USAGE_KEYCHAIN_UNAVAILABLE: "keychain unavailable — locked or in use; try again",
-    # One sentinel, both PERMANENT_AUTH_ERRORS: `no_refresh_token` sends nothing
-    # and rotates nothing, so the note can promise neither. A static dict cannot
-    # route on the fingerprint the way `UsageStore.record` routes its log.
-    # Ends in `cswap login`: `sentinel_note` appends the slot number, and
-    # `login` signs the slot in without switching to it first.
-    USAGE_RELOGIN_REQUIRED: "re-login may be needed: a stored credential's refresh failed; if it persists, run: cswap login",
+    USAGE_RELOGIN_REQUIRED: "re-login needed — refresh token dead; run: cswap login",
 }
 
 
@@ -2979,41 +2974,11 @@ class ClaudeAccountSwitcher:
             # blame the network for local serialization working as designed.
             return oauth.RefreshOutcome(None, "consume-busy")
         try:
-            outcome = self._consume_backup_grant_locked(
+            return self._consume_backup_grant_locked(
                 account_num, email, snapshot
             )
         finally:
             consume_lock.release()
-        if outcome.error is None and outcome.credentials:
-            filled = self._fill_slot_tier(account_num, email, outcome.credentials)
-            if filled != outcome.credentials:
-                return dataclasses.replace(outcome, credentials=filled)
-        return outcome
-
-    def _fill_slot_tier(self, account_num: str, email: str, creds: str) -> str:
-        """Fill a tier-less slot credential's tier; the filled bytes, or ``creds``.
-
-        Call it with no lock held, and for a successor only once it is durable:
-        the GET must not widen the window between the grant POST and the
-        persist. The write back is a fingerprint CAS under the slot lock: a
-        newer generation that landed meanwhile keeps the slot. Best effort.
-        """
-        try:
-            filled = oauth.fill_missing_tier(creds)
-            if filled != creds:
-                with FileLock(self.lock_file):
-                    if oauth.credential_fingerprint(
-                        self._read_account_credentials(account_num, email)
-                    ) == oauth.credential_fingerprint(creds):
-                        self._write_account_credentials(
-                            account_num, email, filled
-                        )
-                        return filled
-        except Exception:
-            self._logger.debug(
-                "Tier fill for account %s skipped.", account_num, exc_info=True
-            )
-        return creds
 
     def _consume_backup_grant_locked(
         self, account_num: str, email: str, snapshot: str
@@ -3232,7 +3197,6 @@ class ClaudeAccountSwitcher:
         )
         result = oauth.try_refresh_oauth_credentials(
             refresh_input, timeout_s=oauth.GATE_REFRESH_TIMEOUT_S,
-            slot=account_num,
             condemned=lambda fp: self._confirmed_foreign(account_num, email, fp),
         )
         if result.error is not None or not result.credentials:
@@ -3916,17 +3880,6 @@ class ClaudeAccountSwitcher:
             stored_fp=oauth.credential_fingerprint(profile)
         ):
             return False
-        if entry is not None:
-            # A spent grant heals nothing and would clear an accurate
-            # quarantine; ids naming another slot are another account's login.
-            if oauth.refresh_token_spent(profile):
-                return False
-            ids = oauth.login_account_ids(profile)
-            owner = ids and self._slot_for_login_ids(
-                self._get_sequence_data() or {}, *ids
-            )
-            if owner and owner != account_num:
-                return False
         if read_session_identity(session_dir) is None:
             return None
         self._store._write_account_credentials(account_num, email, profile)
@@ -6382,7 +6335,7 @@ class ClaudeAccountSwitcher:
                             ),
                         )
                         result = oauth.try_refresh_oauth_credentials(
-                            refresh_input, timeout_s=6.0, slot=account_num,
+                            refresh_input, timeout_s=6.0,
                             condemned=lambda fp: self._confirmed_foreign(
                                 account_num, email, fp
                             ),
@@ -7121,6 +7074,8 @@ class ClaudeAccountSwitcher:
             for num, email, _org_name, org_uuid, _active, _creds, _alias in accounts_info
         }
         info_by_num = {str(info[0]): info for info in accounts_info}
+        # Scoped-window models so the 429-stale trust bound honors per-model
+        # (e.g. Fable) resets, matching the poll planner's window view.
         _threshold, _weekly_threshold, models = self._poll_policy_inputs()
         sentinels: dict[str, str] = {}
         for num, info in info_by_num.items():
@@ -7556,11 +7511,7 @@ class ClaudeAccountSwitcher:
             before = pre.get(num)
             recent_429 = before is not None and before.recent_429(now)
             plans[num] = poll_policy.plan_after_fetch(
-                # A no-plan row's day-long interval is not a cadence to halve
-                # or grow from: its first success starts from the default.
-                prev_interval_s=None
-                if before is None or before.last_error == poll_policy.NO_PLAN_ERROR
-                else before.poll_interval_s,
+                prev_interval_s=before.poll_interval_s if before else None,
                 prev_usage=before.last_good if before else None,
                 new_usage=rec.usage,
                 is_active=bool(info_by_num[num][4]),

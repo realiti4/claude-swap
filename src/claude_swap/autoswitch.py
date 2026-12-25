@@ -508,16 +508,10 @@ def _window_pcts(
     Deliberately restricted to the windows the *decision* reads (same
     ``models`` filter): showing an unconfigured scoped window at 100% next
     to a switch onto that account would look like a bug, when the engine
-    correctly ignored it. Full per-model usage lives in ``cswap list``. A 5h
-    window that is not running is left out, as on every other screen, but only
-    after ``relevant_windows``: a header reading counts as complete only with
-    its 5h window present.
+    correctly ignored it. Full per-model usage lives in ``cswap list``.
     """
-    live = oauth.five_hour_live(usage)
     return {
-        name: pct
-        for name, pct, _ in oauth.relevant_windows(usage, models)
-        if live or name != oauth.FIVE_HOUR_LABEL
+        name: pct for name, pct, _ in oauth.relevant_windows(usage, models)
     }
 
 
@@ -681,9 +675,8 @@ def _active_reading_blind(entry: UsageEntry | None, now: float) -> bool:
     the reading it left behind is older than ``STALE_OK_S``, or there is
     none.
 
-    The store keeps such a reading decision-trusted only up to the poll period
-    (``POST_429_MIN_INTERVAL_S``) after the last success. Usage only rises
-    within a window, so the reading is a lower bound.
+    The store keeps such a reading decision-trusted until its window resets,
+    because usage only rises within a window: the reading is a lower bound.
     A lower bound can show that an account has reached its line. It cannot
     show that the account is still below it, and the active account is the
     one being spent while its refresh is refused (#208: a frozen 70% under a
@@ -691,7 +684,7 @@ def _active_reading_blind(entry: UsageEntry | None, now: float) -> bool:
 
     So the engine reads the stored value in one direction only. At or over a
     line it acts on it like any other reading. Below every line, or with the
-    store's trust gone (the poll period has passed), the tick counts
+    store's trust gone (the window reset during the backoff), the tick counts
     toward ``unhealthy_ticks`` and the engine then leaves under the
     ``active-stale`` trigger: after the cooldown, and only for an account
     ``_rank_verified_landings`` accepts. With no such account it stays, since

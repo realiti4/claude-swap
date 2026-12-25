@@ -208,8 +208,8 @@ def _live_countdown(window: dict | str | None, now: float) -> str | None:
 def _title_figure(window: dict | None, now: float) -> str | None:
     """A window's figure for the title: ``"47%"``, or ``"?"`` once its
     recorded reset has passed (``oauth.window_reset_passed``: the stored
-    figure describes the window that ended). The placeholder stands in for
-    the figure, labelled like it (``5h ?``) in the two-window title.
+    figure describes the window that ended). The placeholder keeps the other
+    figures in place, since the title tells 5h from 7d by position alone.
     None for a window the account lacks or one reported without a figure.
     """
     if oauth.window_reset_passed(window, now):
@@ -320,14 +320,14 @@ def health_label(
 def menu_note(note: str, limit: int = MENU_NOTE_LIMIT) -> str:
     """The state half of a sentinel note, sized for a menu row.
 
-    ``SENTINEL_NOTES`` carry a remedy after a dash or a colon, which
+    ``SENTINEL_NOTES`` carry a remedy after an em dash ("re-login needed —
+    refresh token dead; run: cswap login"), which
     ``cswap list`` has the width for. A menu is as wide as its widest row, so
     one expired account otherwise doubles the menu and pushes every other
     row's numbers to the far edge. The row keeps the state; the full note
     travels as the row's tooltip (see ``rebuild_menu``).
     """
     state = note.split(" — ", 1)[0].strip()
-    state = state.split(": ", 1)[0]
     if len(state) > limit:
         state = state[: limit - 1].rstrip() + "…"
     return state
@@ -355,7 +355,6 @@ def usage_summary(
         return "usage unavailable"
     if now is None:
         now = time.time()
-    usage = oauth.display_usage(usage)  # no 5h segment without a running 5h window
     parts: list[str] = []
     rejected = usage.get("rejected")
     if isinstance(rejected, dict):
@@ -485,15 +484,12 @@ def format_title(
         segments.append(alias if alias else _local_part(active_email))
     if isinstance(active_usage, dict) and isinstance(active_usage.get("rejected"), dict):
         segments.append("rejected (!)")
-    active_usage = oauth.display_usage(active_usage)  # no running 5h window shows no 5h
     windows = active_usage if isinstance(active_usage, dict) else {}
-    # Both numbers are labelled: with no 5h window, the 7d figure would
-    # otherwise read as the 5h one by its place.
-    for key, label in (("five_hour", "5h"), ("seven_day", "7d")):
-        if settings.title_pct in (label, "both"):
+    for key, shown_in in (("five_hour", ("5h", "both")), ("seven_day", ("7d", "both"))):
+        if settings.title_pct in shown_in:
             figure = _title_figure(windows.get(key), now)
             if figure is not None:
-                segments.append(f"{label} {figure}" if settings.title_pct == "both" else figure)
+                segments.append(figure)
             elif key == "seven_day" and not settings.title_scoped:
                 fallback = _scoped_weekly_stand_in(windows, now)
                 if fallback is not None:
@@ -518,7 +514,6 @@ def format_usage_log(email: str, usage: dict | str | None) -> str | None:
     window is available (sentinels, ``None``, or spend-only) so callers can skip
     logging nothing.
     """
-    usage = oauth.display_usage(usage)  # no 5h segment without a running 5h window
     parts: list[str] = []
     for key, label in (("five_hour", "5h"), ("seven_day", "7d")):
         pct = _window_pct(usage, key)

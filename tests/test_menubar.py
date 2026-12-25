@@ -298,7 +298,7 @@ def test_format_account_label_quarantined_row_already_says_it():
         2, "loc@papaya.asia", menubar.SENTINEL_NOTES[USAGE_RELOGIN_REQUIRED],
         now=now, login_expires_at=now - 60, quarantined=True,
     )
-    assert label == "2  loc@papaya.asia  re-login may be needed"
+    assert label == "2  loc@papaya.asia  re-login needed"
 
 
 def test_format_account_label_usage_unavailable_still_carries_the_note():
@@ -322,8 +322,8 @@ def test_format_usage_log_full():
 
 
 def test_format_usage_log_without_clock():
-    usage = {"five_hour": {"pct": 4.0}, "seven_day": {"pct": 12.0}}
-    assert menubar.format_usage_log("a@x.com", usage) == "usage a@x.com: 5h 4% · 7d 12%"
+    usage = {"five_hour": {"pct": 0.0}, "seven_day": {"pct": 12.0}}
+    assert menubar.format_usage_log("a@x.com", usage) == "usage a@x.com: 5h 0% · 7d 12%"
 
 
 def test_format_usage_log_partial_window():
@@ -381,12 +381,12 @@ def test_format_title_7d_only():
 
 def test_format_title_both_windows():
     s = menubar.MenuBarSettings(show_account_name=False, title_pct="both")
-    assert menubar.format_title("loc@papaya.asia", _USAGE, s) == "⇄ 5h 42% · 7d 18%"
+    assert menubar.format_title("loc@papaya.asia", _USAGE, s) == "⇄ 42% · 18%"
 
 
 def test_format_title_both_windows_with_name():
     s = menubar.MenuBarSettings(show_account_name=True, title_pct="both")
-    assert menubar.format_title("loc@papaya.asia", _USAGE, s) == "⇄ loc · 5h 42% · 7d 18%"
+    assert menubar.format_title("loc@papaya.asia", _USAGE, s) == "⇄ loc · 42% · 18%"
 
 
 def test_format_title_icon_only_when_off():
@@ -407,7 +407,7 @@ def test_format_title_scoped_after_windows_multiple_models():
         **_USAGE,
         "scoped": [{"name": "Fable", "pct": 55.0}, {"name": "Opus", "pct": 7.0}],
     }
-    assert menubar.format_title("loc@papaya.asia", usage, s) == "⇄ 5h 42% · 7d 18% · Fable 55% · Opus 7%"
+    assert menubar.format_title("loc@papaya.asia", usage, s) == "⇄ 42% · 18% · Fable 55% · Opus 7%"
 
 
 def test_format_title_scoped_off_by_default():
@@ -437,15 +437,14 @@ def test_format_title_both_drops_unavailable_windows():
 def test_format_title_both_keeps_available_window():
     s = menubar.MenuBarSettings(show_account_name=False, title_pct="both")
     # only 5h present -> 7d dropped, no trailing separator
-    assert menubar.format_title("loc@x.com", {"five_hour": {"pct": 9.0}}, s) == "⇄ 5h 9%"
+    assert menubar.format_title("loc@x.com", {"five_hour": {"pct": 9.0}}, s) == "⇄ 9%"
 
 
 def test_format_title_and_summary_with_a_null_five_hour_window():
     # Ultra accounts have no 5-hour limit; the usage API reports the window as null.
     usage = oauth.build_usage_result({"five_hour": None, "seven_day": {"utilization": 25.0}})
     s = menubar.MenuBarSettings(show_account_name=False, title_pct="both")
-    # "both" labels each number here, so a lone 7d figure never reads as the 5h one.
-    assert menubar.format_title("loc@x.com", usage, s) == "⇄ 7d 25%"
+    assert menubar.format_title("loc@x.com", usage, s) == "⇄ 25%"
     assert menubar.usage_summary(usage) == "7d 25%"
 
 
@@ -657,22 +656,23 @@ def test_measured_zero_and_missing_window_are_not_a_passed_reset():
     usage = {"seven_day": {"pct": 0.0, "resets_at": _iso(6 * 86400)}}
     assert menubar.usage_summary(usage, _NOW) == "7d 0% (6d 0h)"
     s = menubar.MenuBarSettings(show_account_name=False, title_pct="both")
-    assert menubar.format_title("a@x.com", usage, s, _NOW) == "⇄ 7d 0%"
+    assert menubar.format_title("a@x.com", usage, s, _NOW) == "⇄ 0%"
 
 
 def test_format_title_keeps_each_figure_in_place_past_a_reset():
-    # A window past its reset leaves a labelled placeholder, not a gap.
+    # The title tells 5h from 7d by position alone, so a window past its
+    # reset leaves a placeholder instead of closing the gap.
     s = menubar.MenuBarSettings(show_account_name=False, title_pct="both")
     five_passed = {
         "five_hour": {"pct": 19.0, "resets_at": _iso(-43 * 3600)},
         "seven_day": {"pct": 22.0, "resets_at": _iso(3 * 86400)},
     }
-    assert menubar.format_title("a@x.com", five_passed, s, _NOW) == "⇄ 5h ? · 7d 22%"
+    assert menubar.format_title("a@x.com", five_passed, s, _NOW) == "⇄ ? · 22%"
     weekly_passed = {
         "five_hour": {"pct": 19.0, "resets_at": _iso(3600)},
         "seven_day": {"pct": 95.0, "resets_at": _iso(-86400)},
     }
-    assert menubar.format_title("a@x.com", weekly_passed, s, _NOW) == "⇄ 5h 19% · 7d ?"
+    assert menubar.format_title("a@x.com", weekly_passed, s, _NOW) == "⇄ 19% · ?"
 
 
 def test_format_title_scoped_past_its_reset():
@@ -695,7 +695,7 @@ def test_format_title_fills_the_7d_slot_from_a_scoped_window_without_seven_day()
         }],
     })
     both = menubar.MenuBarSettings(show_account_name=True, title_pct="both")
-    assert menubar.format_title("office@x.com", usage, both) == "⇄ office · 5h 39% · Fable 4%"
+    assert menubar.format_title("office@x.com", usage, both) == "⇄ office · 39% · Fable 4%"
     weekly = menubar.MenuBarSettings(show_account_name=False, title_pct="7d")
     assert menubar.format_title("office@x.com", usage, weekly) == "⇄ Fable 4%"
 
@@ -716,7 +716,7 @@ def test_format_title_scoped_stand_in_not_used_when_seven_day_exists_or_scoped_s
     assert menubar.format_title("a@x.com", usage, s) == "⇄ 18%"
     no_weekly = {"five_hour": {"pct": 9.0}, "scoped": [{"name": "Fable", "pct": 55.0}]}
     shown = menubar.MenuBarSettings(show_account_name=False, title_pct="both", title_scoped=True)
-    assert menubar.format_title("a@x.com", no_weekly, shown) == "⇄ 5h 9% · Fable 55%"
+    assert menubar.format_title("a@x.com", no_weekly, shown) == "⇄ 9% · Fable 55%"
 
 
 # --- run() app glue ------------------------------------------------------------
@@ -871,7 +871,7 @@ def test_menu_note_keeps_the_state_and_drops_the_remedy():
 
     note = menubar.SENTINEL_NOTES[USAGE_RELOGIN_REQUIRED]
     assert "cswap login" in note, "premise: the note carries a remedy"
-    assert menubar.menu_note(note) == "re-login may be needed"
+    assert menubar.menu_note(note) == "re-login needed"
 
 
 def test_the_relogin_tooltip_names_the_account_to_sign_in_again():
@@ -882,7 +882,7 @@ def test_the_relogin_tooltip_names_the_account_to_sign_in_again():
         UsageEntry(sentinel=USAGE_RELOGIN_REQUIRED), 4
     )
     assert note.endswith("run: cswap login 4")
-    assert menubar.menu_note(note) == "re-login may be needed"
+    assert menubar.menu_note(note) == "re-login needed"
 
 
 def test_the_login_command_runs_cswap_login_and_only_that(tmp_path):
@@ -926,7 +926,7 @@ def test_account_row_shows_the_sentinel_state_not_the_remedy():
     label = menubar.format_account_label(
         2, "b@x.com", menubar.SENTINEL_NOTES[USAGE_RELOGIN_REQUIRED]
     )
-    assert label.endswith("re-login may be needed")
+    assert label.endswith("re-login needed")
     assert "cswap login" not in label
 
 

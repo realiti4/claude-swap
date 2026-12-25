@@ -103,7 +103,6 @@ def usage_rows(
     rows also carry a "(ahead of pace)" marker when meaningfully ahead of the
     week's expected usage (issue #125) — never the 5h row.
     """
-    last_good = oauth.display_usage(last_good)
     if not isinstance(last_good, dict):
         return []
     rows: list[tuple[str, float | None, str, str]] = []
@@ -380,7 +379,7 @@ def mini_account_text(
         text.append(data.sentinel_label(sentinel, acc.number), style=style)
         return _end_mini(text, acc, login, now, palette)
 
-    last_good = oauth.display_usage(acc.usage.last_good)
+    last_good = acc.usage.last_good
     fetched_at = acc.usage.fetched_at
     stale = acc.usage.age_s is not None and acc.usage.age_s > STALE_OK_S
     parts = 0

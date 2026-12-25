@@ -19,11 +19,7 @@ import pytest
 
 from claude_swap import macos_keychain
 from claude_swap import oauth
-from claude_swap.json_output import (
-    USAGE_FOREIGN_CREDENTIAL,
-    USAGE_RELOGIN_REQUIRED,
-    USAGE_TOKEN_EXPIRED,
-)
+from claude_swap.json_output import USAGE_FOREIGN_CREDENTIAL, USAGE_TOKEN_EXPIRED
 from claude_swap.exceptions import (
     AccountNotFoundError,
     ClaudeSwitchError,
@@ -2643,8 +2639,7 @@ class TestListAccountsUsage:
     def test_list_shows_usage_null_reset(
         self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict, capsys
     ):
-        """An idle five_hour (0%, resets_at null) is no running window: it draws no
-        row, and the seven_day line at 100% still renders."""
+        """When five_hour.resets_at is null and seven_day is at 100%, display both correctly."""
         sample_sequence_data["accounts"]["1"]["email"] = "test@example.com"
         active_creds = json.dumps({"claudeAiOauth": {"accessToken": "sk-active"}})
         backup_creds = json.dumps({"claudeAiOauth": {"accessToken": "sk-backup"}})
@@ -2668,7 +2663,7 @@ class TestListAccountsUsage:
             switcher.list_accounts()
 
         output = capsys.readouterr().out
-        assert "5h:" not in output
+        assert "5h:   0%" in output
         assert "7d: 100%" in output
         assert "usage unavailable" not in output
 
@@ -8989,8 +8984,9 @@ class TestFormatUsageLines:
         }
         lines = _format_usage_lines(usage)
         # Labels are padded to the widest ("Fable:"), so the % column lines up.
-        assert lines[0].startswith("7d:     62%   resets Jul 5 08:59")
-        assert lines[1].startswith("Fable: 100%   resets Jul 5 08:59")
+        assert lines[0] == "5h:      0%"
+        assert lines[1].startswith("7d:     62%   resets Jul 5 08:59")
+        assert lines[2].startswith("Fable: 100%   resets Jul 5 08:59")
         assert len({line.index("%") for line in lines}) == 1
 
     def test_standard_windows_alone_keep_legacy_layout(self):
@@ -9115,13 +9111,13 @@ class TestUsageEntryLinesAge:
         assert "in 0m" not in five and not any("ago" in row for row in (five, seven, fable))
 
     def test_failed_fetch_heads_a_reading_the_engine_still_trusts(self):
-        # A person reading the list is told of the failure at once, while the
-        # engine trusts the reading up to the poll period after its last success.
+        # A 429-frozen reading stays decision-trusted until its window resets;
+        # a person reading the list is told at once.
         entry = self._entry(
-            330, last_error="http-429", consecutive_failures=3, trust_extended=True
+            90 * 60, last_error="http-429", consecutive_failures=3, trust_extended=True
         )
         assert entry.decision_value() is not None
-        assert _usage_entry_lines(entry)[0] == "last read 5m ago (http-429)"
+        assert _usage_entry_lines(entry)[0] == "last read 1h ago (http-429)"
 
     def test_failure_is_worded_as_the_unavailable_line_words_it(self):
         entry = self._entry(600, last_error="tls-cert", consecutive_failures=1)
@@ -11916,32 +11912,6 @@ class TestStashAndRetentionStore:
             "premise: the no-op'd unlink left material behind"
         )
 
-    def test_prev_retention_skips_only_a_tier_only_rewrite(self, temp_home):
-        """One refresh token across generations: a rewrite that changes only the
-        tier keys keeps `.prev`; a new access token (or any other field) is a
-        new generation and retains the replaced bytes."""
-        store = self._switcher(temp_home)._store
-
-        def blob(access="at-1", **extra):
-            return json.dumps({"claudeAiOauth": {
-                "accessToken": access, "refreshToken": "rt-1", **extra}})
-
-        tiered = blob(subscriptionType="max", rateLimitTier="t",
-                      subscriptionTypeSource="profile")
-        refilled = blob(subscriptionType="team", rateLimitTier="t2",
-                        subscriptionTypeSource="sign_in",
-                        subscriptionTypeVerifiedAt=5)
-        store._write_account_credentials("1", "a@b.c", blob())
-        store._write_account_credentials("1", "a@b.c", tiered)
-        store._write_account_credentials("1", "a@b.c", refilled)
-        assert store._read_previous_backup("1", "a@b.c") == ""
-
-        newer = blob("at-2", subscriptionType="team", rateLimitTier="t2",
-                     subscriptionTypeSource="sign_in",
-                     subscriptionTypeVerifiedAt=5)
-        store._write_account_credentials("1", "a@b.c", newer)
-        assert store._read_previous_backup("1", "a@b.c") == refilled
-
 
 @pytest.mark.usefixtures("locked_reads_follow_the_stand_in")
 class TestActiveRefreshProvenance:
@@ -14586,63 +14556,6 @@ class TestConsumeGate:
         assert not s._read_account_credentials("1", "test@example.com"), (
             "resurrected the slot's stored credential from the profile"
         )
-
-    def test_gate_fills_a_tierless_successor_after_it_is_durable(
-        self, temp_home: Path, sample_sequence_data: dict
-    ):
-        """The profile GET runs once the successor is on disk and no lock is
-        held (a kill during it must not lose the spent grant), then the tier
-        is written back to the slot."""
-        from claude_swap.locking import FileLock
-
-        s = self._switcher(sample_sequence_data)
-        s._write_account_credentials("1", "test@example.com", self._OLD)
-        seen = {}
-
-        def profile(token):
-            seen["stored"] = s._read_account_credentials("1", "test@example.com")
-            for name, path in (("slot_lock_free", s.lock_file),
-                               ("consume_lock_free", s.credentials_dir / ".consume-1.lock")):
-                probe = FileLock(path)
-                seen[name] = probe.acquire(timeout=0)
-                probe.release()
-            return {"uuid": "u", "subscriptionType": "max", "rateLimitTier": "t20"}
-
-        with patch("claude_swap.oauth.try_refresh_oauth_credentials",
-                   return_value=oauth.RefreshOutcome(self._NEW, None)), \
-             patch("claude_swap.oauth.fetch_oauth_profile", side_effect=profile):
-            result = s.consume_backup_grant("1", "test@example.com", self._OLD)
-
-        assert seen == {"stored": self._NEW, "slot_lock_free": True,
-                        "consume_lock_free": True}
-        for creds in (result.credentials,
-                      s._read_account_credentials("1", "test@example.com")):
-            blob = json.loads(creds)["claudeAiOauth"]
-            assert (blob["subscriptionType"], blob["rateLimitTier"]) == ("max", "t20")
-            assert blob["refreshToken"] == "rt-new"
-
-    def test_gate_drops_the_tier_fill_when_the_lineage_moved_during_the_get(
-        self, temp_home: Path, sample_sequence_data: dict
-    ):
-        s = self._switcher(sample_sequence_data)
-        s._write_account_credentials("1", "test@example.com", self._OLD)
-        racer = json.dumps({"claudeAiOauth": {
-            "accessToken": "sk-racer", "refreshToken": "rt-racer",
-            "expiresAt": 8888888888000,
-        }})
-
-        def profile(token):
-            s._store._write_account_credentials("1", "test@example.com", racer)
-            return {"uuid": "u", "subscriptionType": "max", "rateLimitTier": "t20"}
-
-        with patch("claude_swap.oauth.try_refresh_oauth_credentials",
-                   return_value=oauth.RefreshOutcome(self._NEW, None)), \
-             patch("claude_swap.oauth.fetch_oauth_profile",
-                   side_effect=profile) as fetch:
-            s.consume_backup_grant("1", "test@example.com", self._OLD)
-
-        assert fetch.call_count == 1  # the race happened
-        assert s._read_account_credentials("1", "test@example.com") == racer
 
 
 class TestInactiveRefreshRoutesThroughGate:
@@ -18079,54 +17992,6 @@ class TestSessionProfileQuarantineRecovery:
         assert s._usage_store.entries(self._ident())["2"].token_dead()
         net.usage.assert_not_called()
         net.refresh.assert_not_called()
-
-    def test_spent_session_profile_is_not_adopted_and_the_strike_stays(
-        self, temp_home: Path, monkeypatch
-    ):
-        """A profile whose refresh token is past its end mints nothing:
-        adopting it would clear a quarantine that is accurate."""
-        old = self._cred("old", -3600)
-        s, net = self._quarantined_idle_slot(temp_home, monkeypatch, old)
-        spent = self._cred_with(
-            self._cred("spent", 7200),
-            refreshTokenExpiresAt=int((time.time() - 60) * 1000),
-        )
-        assert oauth.refresh_token_spent(spent)
-        self._seed_session(s, spent)
-
-        entries = s._collect_usage_entries(s._build_accounts_info(), fetch={"2"})
-        assert entries["2"].sentinel == USAGE_RELOGIN_REQUIRED
-        assert s._read_account_credentials("2", self.EMAIL) == old
-        assert s._usage_store.entries(self._ident())["2"].token_dead()
-        net.refresh.assert_not_called()
-
-    def test_session_profile_naming_another_slot_is_not_adopted(
-        self, temp_home: Path, monkeypatch
-    ):
-        """The profile's .claude.json names this slot, but the credential's own
-        ids name slot 1: it is another account's login and is not written
-        under this slot's key."""
-        old = self._cred("old", -3600)
-        s, net = self._quarantined_idle_slot(temp_home, monkeypatch, old)
-        foreign = self._cred_with(
-            self._cred("foreign", 7200),
-            accountUuid="active-uuid", organizationUuid="active-org",
-        )
-        assert oauth.login_account_ids(foreign) == ("active-uuid", "active-org")
-        self._seed_session(s, foreign)
-
-        entries = s._collect_usage_entries(s._build_accounts_info(), fetch={"2"})
-        assert entries["2"].sentinel == USAGE_RELOGIN_REQUIRED
-        assert s._read_account_credentials("2", self.EMAIL) == old
-        assert s._usage_store.entries(self._ident())["2"].token_dead()
-        net.refresh.assert_not_called()
-
-    @staticmethod
-    def _cred_with(creds: str, **fields) -> str:
-        """``creds`` with extra ``claudeAiOauth`` fields (ids, refresh expiry)."""
-        data = json.loads(creds)
-        data["claudeAiOauth"].update(fields)
-        return json.dumps(data)
 
 
 class TestStoredConfigNamesItsOwnSlot:

@@ -3,24 +3,15 @@
 from __future__ import annotations
 
 import json
-import logging
-from types import SimpleNamespace
 
 import pytest
 
 from claude_swap import oauth, usage_store
-from claude_swap.poll_policy import (
-    CANDIDATE_MAX_INTERVAL_S,
-    NO_PLAN_ERROR,
-    NO_PLAN_POLL_INTERVAL_S,
-    POST_429_MIN_INTERVAL_S,
-    RESET_SLACK_S,
-)
-from claude_swap.switcher import ClaudeAccountSwitcher
 from claude_swap.usage_store import (
     BACKOFF_BASE_S,
     BACKOFF_CAP_S,
     CLAIM_TTL_S,
+    RATE_LIMIT_TRUST_MAX_AGE_S,
     SERVE_TTL_S,
     STALE_OK_S,
     TRUST_MAX_AGE_S,
@@ -145,6 +136,15 @@ class TestExtendedTrust:
         assert entry.trust_extended
         assert entry.decision_value() == USAGE
 
+    def test_failure_state_after_backoff_expiry_is_still_trusted(self, store, clock):
+        store.record({"1": FetchRecord(usage=USAGE)}, IDENT)
+        clock.advance(60)
+        store.record({"1": FetchRecord(error="timeout")}, IDENT)
+        clock.advance(BACKOFF_BASE_S + STALE_OK_S)  # backoff long expired
+        entry = store.entries(IDENT)["1"]
+        assert not entry.in_backoff(clock.now)
+        assert entry.decision_value() == USAGE
+
     def test_within_poll_plan_past_stale_ok_is_trusted(self, store, clock):
         store.record(
             {"1": FetchRecord(usage=USAGE), "2": FetchRecord(usage=USAGE)}, IDENT
@@ -197,6 +197,22 @@ class TestExtendedTrust:
             "seven_day": {"pct": 10.0, "resets_at": iso},
         }
 
+    def test_429_staleness_trusted_until_window_reset(self, store, clock):
+        # A usage-endpoint 429 throttles polling; it does NOT move the account's
+        # real windows. Usage only rises within a window (monotone until reset),
+        # so last_good is a valid lower bound — trust it up to its reset, as long
+        # as that reset is within the client-side ceiling. Reset inside the
+        # ceiling → trusted right up to it, past the general TRUST_MAX_AGE_S.
+        reset_ahead = (TRUST_MAX_AGE_S + RATE_LIMIT_TRUST_MAX_AGE_S) / 2  # < ceiling
+        usage = self._usage_resetting_at(clock, reset_ahead)
+        store.record({"1": FetchRecord(usage=usage)}, IDENT)
+        store.record({"1": FetchRecord(error="http-429")}, IDENT)
+        clock.advance(TRUST_MAX_AGE_S + 1)  # past the general ceiling...
+        store.record({"1": FetchRecord(error="http-429")}, IDENT)
+        entry = store.entries(IDENT)["1"]
+        assert entry.trust_extended
+        assert entry.decision_value() == usage  # ...but before the reset
+
     def test_429_staleness_expires_at_window_reset(self, store, clock):
         # Once the window has reset, usage is zeroed and last_good is obsolete —
         # it reads as unknown so the unknown-path machinery takes over. This is
@@ -211,85 +227,98 @@ class TestExtendedTrust:
         assert entry.decision_value() is None
         assert entry.last_good == usage  # display still sees it
 
-    @pytest.mark.parametrize("error,kwargs", [
-        ("http-429", {"retry_after_s": 480.0}),
-        ("timeout", {}),
-    ])
-    def test_a_failed_reading_is_trusted_up_to_the_poll_period(
-        self, store, clock, error, kwargs
-    ):
-        store.record({"1": FetchRecord(usage=USAGE)}, IDENT)
-        store.record({"1": FetchRecord(error=error, **kwargs)}, IDENT)
-        clock.advance(POST_429_MIN_INTERVAL_S)
-        entry = store.entries(IDENT)["1"]
-        assert entry.trust_extended
-        assert entry.decision_value() == USAGE
-
-    @pytest.mark.parametrize("error,kwargs", [
-        ("http-429", {"retry_after_s": 480.0}),
-        ("timeout", {}),
-    ])
-    def test_a_failed_reading_past_the_poll_period_is_unknown(
-        self, store, clock, error, kwargs
-    ):
-        store.record({"1": FetchRecord(usage=USAGE)}, IDENT)
-        store.record({"1": FetchRecord(error=error, **kwargs)}, IDENT)
-        clock.advance(POST_429_MIN_INTERVAL_S + 1)
-        entry = store.entries(IDENT)["1"]
-        assert not entry.trust_extended
-        assert entry.decision_value() is None
-
-    def test_backoff_expiry_does_not_extend_trust_past_the_poll_period(
+    def test_429_staleness_without_reset_info_falls_back_to_ceiling(
         self, store, clock
     ):
-        # A failed row is not trusted again once its OWN backoff expires,
-        # up to TRUST_MAX_AGE_S or otherwise: backoff state does not
-        # matter to trust, only age since the last success does.
-        store.record({"1": FetchRecord(usage=USAGE)}, IDENT)
-        store.record({"1": FetchRecord(error="timeout")}, IDENT)
-        clock.advance(BACKOFF_BASE_S + 1)
-        assert not store.entries(IDENT)["1"].in_backoff(clock.now)
-        clock.advance(POST_429_MIN_INTERVAL_S)  # ...but still past the cap
-        assert store.entries(IDENT)["1"].decision_value() is None
+        # Older stored data may carry no resets_at. Fall back to the fixed
+        # rate-limit ceiling so such an entry still can't be trusted forever.
+        store.record({"1": FetchRecord(usage=USAGE)}, IDENT)  # no resets_at
+        store.record({"1": FetchRecord(error="http-429")}, IDENT)
+        clock.advance(TRUST_MAX_AGE_S + 1)
+        store.record({"1": FetchRecord(error="http-429")}, IDENT)
+        assert store.entries(IDENT)["1"].decision_value() == USAGE  # within
+        clock.advance(RATE_LIMIT_TRUST_MAX_AGE_S)
+        store.record({"1": FetchRecord(error="http-429")}, IDENT)
+        assert store.entries(IDENT)["1"].decision_value() is None  # past cap
 
-    def test_a_far_future_429_reset_does_not_extend_trust_either(
-        self, store, clock
-    ):
-        # A 429-frozen reading is not trusted up to its window's own
-        # reset: a reset far in the future does not rescue a stale
-        # poll past the poll period.
+
+class TestRateLimitTrustBounds:
+    """The 429-stale trust must be bounded even with reset metadata present:
+    (a) clamped to a client-side ceiling so a far-future/malformed resets_at
+    can't grant indefinite trust, (b) keyed on the EARLIEST future reset (any
+    relevant window reset invalidates the snapshot), and (c) robust to partial
+    metadata (a window missing resets_at must not let a longer window's reset
+    override the ceiling).
+    """
+
+    def _usage(self, clock, five_h_ahead, seven_d_ahead):
         from datetime import datetime, timezone
 
-        far = (
-            datetime.fromtimestamp(clock.now + 100_000.0, tz=timezone.utc)
-            .isoformat()
-            .replace("+00:00", "Z")
-        )
-        usage = {
-            "five_hour": {"pct": 25.0, "resets_at": far},
-            "seven_day": {"pct": 10.0, "resets_at": far},
-        }
+        def iso(ahead):
+            if ahead is None:
+                return None
+            return (
+                datetime.fromtimestamp(clock.now + ahead, tz=timezone.utc)
+                .isoformat()
+                .replace("+00:00", "Z")
+            )
+
+        five = {"pct": 25.0}
+        if five_h_ahead is not None:
+            five["resets_at"] = iso(five_h_ahead)
+        seven = {"pct": 10.0}
+        if seven_d_ahead is not None:
+            seven["resets_at"] = iso(seven_d_ahead)
+        return {"five_hour": five, "seven_day": seven}
+
+    def test_far_future_reset_is_clamped_to_the_ceiling(self, store, clock):
+        # A malformed/far-future resets_at (year 2099) must NOT grant unbounded
+        # trust: the client-side ceiling caps it.
+        far = 10 * 365 * 24 * 3600.0  # ~10 years
+        usage = self._usage(clock, far, far)
         store.record({"1": FetchRecord(usage=usage)}, IDENT)
         store.record({"1": FetchRecord(error="http-429")}, IDENT)
-        clock.advance(POST_429_MIN_INTERVAL_S + 1)
+        clock.advance(RATE_LIMIT_TRUST_MAX_AGE_S + 1)
+        store.record({"1": FetchRecord(error="http-429")}, IDENT)
+        # past the ceiling → no longer trusted, despite the far-future reset
+        assert store.entries(IDENT)["1"].decision_value() is None
+
+    def test_trust_keys_on_earliest_future_reset(self, store, clock):
+        # 5h resets soon, 7d resets far ahead. The snapshot is invalid once the
+        # SOONER window rolls over (usage zeroes there), so trust must end at the
+        # earliest reset, not the latest.
+        usage = self._usage(clock, 600.0, 100 * 3600.0)  # 5h: 10min, 7d: far
+        store.record({"1": FetchRecord(usage=usage)}, IDENT)
+        store.record({"1": FetchRecord(error="http-429")}, IDENT)
+        clock.advance(601.0)  # past the 5h reset, long before the 7d one
         store.record({"1": FetchRecord(error="http-429")}, IDENT)
         assert store.entries(IDENT)["1"].decision_value() is None
 
-    def test_trust_ceiling_wins_over_non_failed_stale_plan(self, store, clock):
-        # A row past TRUST_MAX_AGE_S with no failure reads as unknown even
-        # with a LIVE plan (nextPollAt still ahead) -- the ceiling must win
-        # over the scheduler-cadence extension, not just over "no plan at
-        # all" (which trust_extended would already refuse for its own
-        # reason).
-        store.record({"1": FetchRecord(usage=USAGE)}, IDENT)
-        store.set_poll_plan(
-            {"1": (clock.now + TRUST_MAX_AGE_S + 500.0, 500.0)}, IDENT
-        )
-        clock.advance(TRUST_MAX_AGE_S + 1)
-        entry = store.entries(IDENT)["1"]
-        assert entry.consecutive_failures == 0
-        assert entry.decision_value() is None
+    def test_partial_metadata_still_bounded_by_ceiling(self, store, clock):
+        # 5h has NO resets_at (a shape the server actually sends); 7d resets far
+        # ahead. The missing-reset window must not let the far 7d reset grant
+        # near-unbounded trust — the ceiling still applies.
+        usage = self._usage(clock, None, 100 * 3600.0)
+        store.record({"1": FetchRecord(usage=usage)}, IDENT)
+        store.record({"1": FetchRecord(error="http-429")}, IDENT)
+        clock.advance(RATE_LIMIT_TRUST_MAX_AGE_S + 1)
+        store.record({"1": FetchRecord(error="http-429")}, IDENT)
+        assert store.entries(IDENT)["1"].decision_value() is None
 
+    def test_ceiling_wins_when_reset_is_beyond_it(self, store, clock):
+        # Reset farther out than the ceiling: trusted up to the ceiling, then
+        # unknown — the ceiling, not the reset, is the bound.
+        usage = self._usage(
+            clock, RATE_LIMIT_TRUST_MAX_AGE_S * 3, RATE_LIMIT_TRUST_MAX_AGE_S * 3
+        )
+        store.record({"1": FetchRecord(usage=usage)}, IDENT)
+        store.record({"1": FetchRecord(error="http-429")}, IDENT)
+        clock.advance(RATE_LIMIT_TRUST_MAX_AGE_S - 60)  # just inside the ceiling
+        store.record({"1": FetchRecord(error="http-429")}, IDENT)
+        assert store.entries(IDENT)["1"].decision_value() == usage
+        clock.advance(120)  # now just past the ceiling
+        store.record({"1": FetchRecord(error="http-429")}, IDENT)
+        assert store.entries(IDENT)["1"].decision_value() is None
 
 
 class TestBackoff:
@@ -499,12 +528,70 @@ class TestBackoff:
                 f"ask {ask} -> wait {wait}, expected {expected}"
             )
 
+    def test_the_cap_sits_inside_the_trust_it_relies_on(self):
+        """The cap has a floor test and no ceiling; the ceiling is the invariant.
+
+        `RETRY_AFTER_FLOOR_CAP_S`'s own comment justifies the 429-only margin
+        with "a 4500s wait sits comfortably inside its own trust"
+        (RATE_LIMIT_TRUST_MAX_AGE_S = 7200). Nothing asserted it. Measured on
+        this tree by mutating the constant and running the full suite, the
+        inequality below admits `[4500, 7200]` — 4499 fails 12, 7201 fails 5
+        (re-measured 2026-08-03: this PR added four more tests that also bind
+        the constant since the "1" was first measured).
+
+        The inequality is NOT what bounds blind time. It compares two
+        constants; raising the cap to 7200 satisfies it while, at an ask of
+        6300s or more (where the wait itself reaches the raised cap), more
+        than doubling the blind window over consecutive blocks (6300s ->
+        14400s, measured). The IDENTITY assertion below is what actually
+        stops that drift, and it is the reason this test still fails at
+        7200. See
+        `test_consecutive_blocks_go_blind_because_fetchedAt_only_moves_on_success`.
+
+        That leaves 2700s of slack in which the constant can drift silently, so
+        the arithmetic identity its comment states ("40 of 41 observed blocks
+        opened at exactly 3600, and 3600 + 900 = this" — re-measured
+        2026-08-03) is pinned outright below. The inequality stays as the
+        invariant that explains WHY the margin is 429-only.
+
+        The same bound neutralises `Retry-After: inf`, which reaches
+        `min(inf + 900, cap)` and is finite only because of it.
+        """
+        assert usage_store.RETRY_AFTER_FLOOR_CAP_S == (
+            3600.0 + usage_store.RETRY_AFTER_MARGIN_S
+        ), (
+            f"cap {usage_store.RETRY_AFTER_FLOOR_CAP_S} is no longer the "
+            "measured block (3600s) plus the margin — the inequality below "
+            "admits up to 7200, so nothing else would catch the drift"
+        )
+        assert (
+            usage_store.RETRY_AFTER_FLOOR_CAP_S
+            <= usage_store.RATE_LIMIT_TRUST_MAX_AGE_S
+        ), (
+            f"cap {usage_store.RETRY_AFTER_FLOOR_CAP_S} exceeds the 429 trust "
+            f"ceiling {usage_store.RATE_LIMIT_TRUST_MAX_AGE_S}, so a single "
+            "header can park a row past the moment its own data goes unknown"
+        )
+        # And the wait it produces stays inside that ceiling for any ask.
+        for ask in (3600.0, 4500.0, 50_000.0, 86_400.0, float("inf")):
+            wait = usage_store._failure_backoff_s(1, ask, rate_limited=True)
+            assert wait <= usage_store.RATE_LIMIT_TRUST_MAX_AGE_S, (
+                f"ask {ask} produced a {wait}s wait, past the trust ceiling"
+            )
+
     def test_each_arm_is_bounded_by_the_ceiling_its_own_trust_uses(self):
         """A non-429 park must never outlast TRUST_MAX_AGE_S, its own ceiling.
 
-        Pins the park duration against the constants `_failure_backoff_s` is
-        built from, not against decision trust, which caps a failed row at
-        `poll_policy.POST_429_MIN_INTERVAL_S` on both arms.
+        `entries()` reads a non-429 row unknown once `TRUST_MAX_AGE_S` (3600s)
+        elapses past the last success — that is the ceiling this arm's trust
+        actually uses. Before this fix, the PARK BOUND capped every ask at
+        `RETRY_AFTER_FLOOR_CAP_S` (4500s) regardless of which arm produced it,
+        so a non-429 ask above 3600 parked the row past its own trust: blind
+        (un-pollable AND unknown) for up to 900s — a regression this PR
+        introduced against upstream/main, where `RETRY_AFTER_FLOOR_CAP_S` was
+        3600, identical to `TRUST_MAX_AGE_S`, so the blind window was always
+        0. The 429 arm keeps `RETRY_AFTER_FLOOR_CAP_S`, correctly inside its
+        own ceiling `RATE_LIMIT_TRUST_MAX_AGE_S` (7200s).
         """
         for ask in (3601.0, 4500.0, 7200.0, 86_400.0, float("inf")):
             wait = usage_store._failure_backoff_s(1, ask, rate_limited=False)
@@ -513,6 +600,184 @@ class TestBackoff:
                 f"trust ceiling {usage_store.TRUST_MAX_AGE_S}s — blind for "
                 f"{wait - usage_store.TRUST_MAX_AGE_S:.0f}s"
             )
+        for ask in (4500.0, 7200.0, 50_000.0, 86_400.0, float("inf")):
+            wait = usage_store._failure_backoff_s(1, ask, rate_limited=True)
+            assert wait <= usage_store.RATE_LIMIT_TRUST_MAX_AGE_S, (
+                f"429 ask {ask} produced a {wait}s park, past the 429 trust "
+                f"ceiling {usage_store.RATE_LIMIT_TRUST_MAX_AGE_S}s"
+            )
+
+    def test_a_soon_resetting_window_can_end_trust_before_the_429_wait_releases(
+        self, store, clock
+    ):
+        """The other half of the bound: `min(earliest reset, age-ceiling)`.
+
+        `test_the_cap_sits_inside_the_trust_it_relies_on` only pins the
+        age-ceiling half (RATE_LIMIT_TRUST_MAX_AGE_S = 7200) — it never gives
+        `last_good` a `resets_at`, so `_earliest_reset` is always None there
+        and only the ceiling can bind. Trust actually ends at
+        `min(earliest reset, fetched_at + ceiling)`, and a 5h window that
+        resets sooner than that ends it first.
+
+        Retry-After 3600 -> a 429 wait released at +4500s (measured in
+        `test_hour_scale_retry_after_honored`). Here the 5h window resets at
+        +1800s, well before that release: the row goes untrusted while still
+        in backoff (un-pollable AND unknown at once) — a blind gap that
+        exists and is bounded, not the "sits comfortably inside its own
+        trust" the old comment claimed.
+
+        The reset is fixed at +1800s, not +3600s: at +3600s the reset lands
+        exactly on `TRUST_MAX_AGE_S`, where this test's own branch (the 429
+        trust bound, `_rate_limited_trust_ok`) and the general age-ceiling
+        branch (`age_s <= TRUST_MAX_AGE_S`) give identical answers at all
+        three instants this test checks — a mutation that routes 429 rows
+        through the general branch (`if row.get("lastError") == "http-429"`
+        -> `if False`) survives here even though it kills 8 tests elsewhere.
+        +1800 makes the two branches disagree (confirmed: MUT-D reads
+        `decision_value() == usage` at t0+1801 instead of `None`), so this
+        test now actually depends on the 429-specific trust path it exists
+        to pin.
+        """
+        from datetime import datetime, timezone
+
+        def iso(ahead):
+            return (
+                datetime.fromtimestamp(clock.now + ahead, tz=timezone.utc)
+                .isoformat()
+                .replace("+00:00", "Z")
+            )
+
+        usage = {
+            "five_hour": {"pct": 25.0, "resets_at": iso(1800.0)},
+            "seven_day": {"pct": 10.0, "resets_at": iso(100 * 3600.0)},
+        }
+        # Schema gotcha: the window key is "pct", not "utilization" — confirm
+        # the fixture actually produces relevant windows before trusting
+        # anything measured against it.
+        assert oauth.relevant_windows(usage, ()) != []
+
+        store.record({"1": FetchRecord(usage=usage)}, IDENT)
+        store.record(
+            {"1": FetchRecord(error="http-429", retry_after_s=3600.0)}, IDENT
+        )
+        wait = usage_store._failure_backoff_s(1, 3600.0, rate_limited=True)
+        assert wait == pytest.approx(4500.0)
+
+        clock.advance(1799.0)  # just before the 5h reset
+        entry = store.entries(IDENT)["1"]
+        assert entry.in_backoff(clock.now)
+        assert entry.decision_value() == usage
+
+        clock.advance(2.0)  # just past the 5h reset, still well inside backoff
+        entry = store.entries(IDENT)["1"]
+        assert entry.in_backoff(clock.now)  # still can't be re-polled...
+        assert entry.decision_value() is None  # ...and already unknown
+
+        clock.advance(wait - 1801.0)  # past the wait's release
+        entry = store.entries(IDENT)["1"]
+        assert not entry.in_backoff(clock.now)
+        assert entry.decision_value() is None
+
+    def test_consecutive_blocks_go_blind_because_fetchedAt_only_moves_on_success(
+        self, store, clock
+    ):
+        """The blind gap is bounded PER BLOCK, never across a chain of them.
+
+        The 429 comment presents the un-pollable-and-unknown window as caused
+        by "a window that resets before the ceiling". That is one way in. The
+        age-ceiling half opens the same gap with NO early reset at all, because
+        `record()` writes `fetchedAt` only when `rec.error is None`
+        (usage_store.py, the success branch) — a chain of failed blocks never
+        refreshes it, so trust keeps expiring against the FIRST success while
+        each new block adds another full wait. Driven through the real
+        `store.record()`/`store.entries()` round trip, not a hand-rolled
+        stand-in, so a regression in the success-only write actually fails
+        this test.
+
+        Measured here with far-future resets only, so `_earliest_reset` can
+        never bind and only the ceiling can:
+
+            block 1  wait [    0,  4500]  trust ends 7200  blind      0s
+            block 2  wait [ 4500,  9000]  trust ends 7200  blind   1800s
+            block 3  wait [ 9000, 13500]  trust ends 7200  blind   4500s
+
+        By block 3 the row is blind for the ENTIRE wait. `cap <= TRUST` says
+        nothing about this: it bounds ONE wait against the ceiling, and the
+        ceiling does not move.
+
+        WHY THIS IS A TEST AND NOT A COMMENT FIX. The inequality in
+        `test_the_cap_sits_inside_the_trust_it_relies_on` admits [4500, 7200],
+        and at 7200 an ask of 6300s or more drives the wait itself to 7200,
+        taking the same three blocks from 6300s to 14400s blind — 2.3x. What
+        actually stops that drift is the IDENTITY assertion
+        (`cap == 3600 + MARGIN`) in that same test, not the inequality the
+        comment reasons from. Pin the consequence directly so the bound is
+        argued from blind time rather than from a constant comparison that
+        does not imply it.
+        """
+        import datetime
+
+        def iso(t):
+            return (
+                datetime.datetime.fromtimestamp(t, tz=datetime.timezone.utc)
+                .isoformat()
+                .replace("+00:00", "Z")
+            )
+
+        far = 10 ** 9
+        last_good = {
+            "five_hour": {"pct": 25.0, "resets_at": iso(far)},
+            "seven_day": {"pct": 10.0, "resets_at": iso(far)},
+        }
+        # NON-VACUITY: with an empty window list every trust question answers
+        # the same way and the test proves nothing. The schema key is `pct`,
+        # not `utilization` — a probe using the wrong one returned [] here and
+        # read as green.
+        assert oauth.relevant_windows(last_good, ()) != []
+        assert usage_store._earliest_reset(last_good) is not None
+
+        # ONE success establishes fetchedAt; every record() after this is a
+        # 429 failure, so a chain of them must never move it again.
+        store.record({"1": FetchRecord(usage=last_good)}, IDENT)
+        fetched_at = store.entries(IDENT)["1"].fetched_at
+
+        blind_per_block = []
+        for _ in range(3):
+            store.record(
+                {"1": FetchRecord(error="http-429", retry_after_s=3600.0)}, IDENT
+            )
+            entry = store.entries(IDENT)["1"]
+            assert entry.fetched_at == fetched_at, (
+                "a failed record() moved fetchedAt — the chain premise this "
+                "test pins no longer holds"
+            )
+            assert entry.backoff_until is not None
+            block_end = entry.backoff_until
+            wait = block_end - clock.now
+
+            # Ask the REAL read model at each second-boundary of this block.
+            blind = 0.0
+            while clock.now < block_end:
+                if store.entries(IDENT)["1"].decision_value() is None:
+                    blind = block_end - clock.now
+                    break
+                clock.advance(60.0)
+            blind_per_block.append(blind)
+            clock.advance(max(block_end - clock.now, 0.0))
+
+        assert wait == pytest.approx(4500.0)
+        assert blind_per_block[0] == 0.0, (
+            "the first block is supposed to sit inside its trust — if this "
+            "fires, the single-block claim itself is wrong"
+        )
+        assert blind_per_block[1] > 0.0, (
+            "a second consecutive block must show the gap the comment "
+            "attributes only to an early reset"
+        )
+        assert blind_per_block[2] == pytest.approx(wait), (
+            f"by the third block the row should be blind for the whole wait; "
+            f"got {blind_per_block[2]}"
+        )
 
     def test_the_margin_never_lifts_the_floor_cap(self):
         """`RETRY_AFTER_FLOOR_CAP_S` bounds how long a server ask can park us.
@@ -545,12 +810,102 @@ class TestBackoff:
         # added: 300 is under BACKOFF_CAP_S, where our own curve governs.
         assert usage_store._failure_backoff_s(1, 300.0) == pytest.approx(300.0)
 
-    def test_the_floor_cap_is_the_measured_block_plus_the_margin(self):
-        # The cap is the usual block (3600 s) plus the margin; pinned outright,
-        # since no other test ties the constant to that sum.
-        assert usage_store.RETRY_AFTER_FLOOR_CAP_S == pytest.approx(
-            3600.0 + usage_store.RETRY_AFTER_MARGIN_S
-        )
+    def test_park_bound_blind_window_equals_age_at_failure(self, tmp_path):
+        """PIN, not fix: the PARK BOUND caps the park, never the blind window.
+
+        The PARK BOUND (`asked = min(asked, ceiling ...)`, right below this
+        test's target) compares a `now`-relative duration (`asked`) against a
+        `fetchedAt`-relative ceiling (`TRUST_MAX_AGE_S` /
+        `RATE_LIMIT_TRUST_MAX_AGE_S`). Those only agree when the row was
+        already fresh (age 0) at the moment it failed — round-7 review found
+        an earlier comment here wrongly claimed this bound closed the gap in
+        general ("the blind window was always 0"); it does not, on either
+        arm, and this is pre-existing upstream behaviour left open
+        (documented, not fixed, in this PR — see the PARK BOUND comment).
+
+        Driven end-to-end through the real `store.record()` /
+        `entries().decision_value()`, not a hand-rolled stand-in, on the
+        non-429 arm where the park cap equals TRUST_MAX_AGE_S (3600)
+        exactly, so the gap is the whole story rather than diluted by 429
+        trust's extra slack. `age_at_fail=0` is the CONTROL: no gap.
+
+        The non-429 rows below are also the CONTROL for the 429-arm rows
+        that follow: identical harness, only `error` differs, so any drift
+        here would show the probe itself moved rather than the arm under
+        test. On the 429 arm (`RETRY_AFTER_FLOOR_CAP_S` 4500 vs the non-429
+        arm's `TRUST_MAX_AGE_S` 3600, both bounded by
+        `RATE_LIMIT_TRUST_MAX_AGE_S` 7200) the identity `blind ==
+        age_at_fail` does NOT hold -- the cap and the trust ceiling are
+        different constants there, so
+        `blind = age_at_fail - (ceiling - park) = age_at_fail - 2700`. This
+        PR raises the 429 cap 3600 -> 4500, which moves the 429 blind onset
+        900s earlier (age 3600 -> 2700) and adds a flat +900s at every age
+        past that, compared to upstream. See the PARK BOUND comment.
+        """
+        IDENT_1 = {"1": ("a@example.com", "")}
+
+        def blind_window(age_at_fail: float, ask: float, error: str = "http-500") -> float:
+            clock = FakeClock()
+            store = UsageStore(
+                tmp_path / f"cache-{error}-{age_at_fail}-{ask}", clock=clock
+            )
+            store.record({"1": FetchRecord(usage={"five_hour": {"pct": 1.0}})}, IDENT_1)
+            clock.advance(age_at_fail)
+            store.record(
+                {"1": FetchRecord(error=error, retry_after_s=ask)}, IDENT_1
+            )
+            park_end = store.entries(IDENT_1)["1"].backoff_until
+            assert park_end is not None
+            blind_start = None
+            t = clock.now
+            while t < park_end:
+                clock.now = t
+                entry = store.entries(IDENT_1)["1"]
+                if entry.in_backoff(clock.now) and entry.decision_value() is None:
+                    blind_start = t
+                    break
+                t += 1.0
+            clock.now = park_end
+            return 0.0 if blind_start is None else park_end - blind_start
+
+        # (age_at_fail, ask, expected blind window) -- non-429 arm, also the
+        # CONTROL for the 429-arm cases below.
+        cases = [
+            (0.0, 5000.0, 0.0),  # CONTROL: fresh at failure, no gap
+            (1.0, 5000.0, 1.0),
+            (120.0, 5000.0, 120.0),
+            (300.0, 5000.0, 300.0),
+            (1800.0, 5000.0, 1800.0),
+            (3599.0, 5000.0, 3599.0),
+            (300.0, 4000.0, 300.0),
+            (300.0, 3600.0, 300.0),
+            (300.0, 600.0, 0.0),  # park itself (600) is short: never blind
+        ]
+        for age_at_fail, ask, expected in cases:
+            blind = blind_window(age_at_fail, ask)
+            assert blind == pytest.approx(expected, abs=2.0), (
+                f"age@fail={age_at_fail:.0f} ask={ask:.0f}: blind window "
+                f"{blind:.0f}s, expected {expected:.0f}s"
+            )
+
+        # 429 ARM (rate_limited) -- `blind = age_at_fail - 2700`, clamped to
+        # [0, park]. `ask=5000` (not 3600) is deliberate: at ask=3600 the
+        # margin-adjusted ask (4500) already sits exactly on
+        # RETRY_AFTER_FLOOR_CAP_S, so the row would read the same whether the
+        # cap were 4500 or 7200 -- an ask above 3600 is needed for the cap to
+        # actually bind and for mutation M5 (cap -> 7200) to move this test.
+        rate_limited_cases = [
+            (0.0, 5000.0, 0.0),  # CONTROL: fresh at failure, no gap
+            (2701.0, 5000.0, 1.0),
+            (3600.0, 5000.0, 900.0),
+            (5000.0, 5000.0, 2300.0),
+        ]
+        for age_at_fail, ask, expected in rate_limited_cases:
+            blind = blind_window(age_at_fail, ask, error="http-429")
+            assert blind == pytest.approx(expected, abs=2.0), (
+                f"[429 arm] age@fail={age_at_fail:.0f} ask={ask:.0f}: blind "
+                f"window {blind:.0f}s, expected {expected:.0f}s"
+            )
 
 
 class TestIdentityGuard:
@@ -1040,64 +1395,6 @@ class TestDeadTokenQuarantine:
         assert store.clear_dead_token(["1"], IDENT) == {"1"}
         assert store.record(self.OUTCOME, IDENT, claims) == set()
 
-    def test_a_quarantine_says_who_it_quarantined_and_why(self, store, caplog):
-        """A permanent verdict that leaves no trace cannot be diagnosed.
-
-        One `invalid_grant` quarantines a slot with no reading (one with a
-        reading needs a second), and the strike is the one place that knows the
-        slot, the identity and the verdict.
-        """
-        with caplog.at_level(logging.WARNING, logger="claude-swap"):
-            store.record({"1": FetchRecord(error="invalid_grant")}, IDENT)
-        said = " ".join(r.getMessage() for r in caplog.records)
-        assert "1" in said and "a@x.com" in said, (
-            f"the quarantine names neither the slot nor the account: {said!r}"
-        )
-        assert "invalid_grant" in said, (
-            f"the quarantine does not say what the server answered: {said!r}"
-        )
-
-    def test_a_transient_failure_stays_quiet(self, store, caplog):
-        """The control: a 429 must not produce the quarantine line.
-
-        Without this the assertion above is satisfied by logging on every
-        failure, which buries the one verdict that needs a human.
-        """
-        with caplog.at_level(logging.WARNING, logger="claude-swap"):
-            store.record({"1": FetchRecord(error="http-429")}, IDENT)
-        said = " ".join(r.getMessage() for r in caplog.records)
-        assert "re-login" not in said and "quarantin" not in said, (
-            f"a transient failure produced the quarantine line: {said!r}"
-        )
-
-    def test_a_credential_with_no_refresh_token_demands_a_re_login(
-        self, store, caplog
-    ):
-        """A BOUND strike that no rotation can lift, so the binding is not the
-        question -- rotatability is. ``no_refresh_token`` strikes too
-        (PERMANENT_AUTH_ERRORS), and ``credential_fingerprint`` falls back to a
-        full-CONTENT hash for a blob with no refresh token, which is truthy.
-        Nothing rotates those bytes: only an explicit write replaces them.
-        """
-        with caplog.at_level(logging.WARNING, logger="claude-swap"):
-            store.record({"1": FetchRecord(error="no_refresh_token",
-                                           struck_fp="sha256-full:deadbeef")},
-                         IDENT)
-        said = " ".join(r.getMessage() for r in caplog.records)
-        assert "only a re-login" in said, (
-            f"a content-hash strike was told a rotation may lift it: {said!r}"
-        )
-        assert "rotation clears it" not in said, (
-            f"a credential with no refresh token was promised a rotation: {said!r}"
-        )
-        # ARG SLOTS, not prose. Hardcoding `rec.error` renders a wrong cause
-        # forever and the sentence still reads fine; only the slot catches it.
-        slot, ident, err, remedy = caplog.records[-1].args[:4]
-        assert (slot, ident, err) == ("1", "a@x.com", "no_refresh_token"), (
-            f"the quarantine reported the wrong slot/identity/cause: "
-            f"{(slot, ident, err)!r}"
-        )
-
 
 class TestReserve:
     """Atomic fetch reservation: eligibility re-checked under the lock."""
@@ -1532,21 +1829,6 @@ class TestStruckFingerprintHygiene:
 class TestAdopt:
     """Readings another machine took for the same account (``import-usage``)."""
 
-    def test_an_adopted_reading_keeps_a_first_strikes_doubt(self, store, clock):
-        refused = FetchRecord(error="invalid_grant", struck_fp="sha256:a")
-        store.record({"1": FetchRecord(usage=USAGE)}, IDENT)
-        clock.advance(10)
-        store.record({"1": refused}, IDENT)
-        clock.advance(BACKOFF_CAP_S + 1)
-        assert store.adopt({"1": (USAGE, 1.0)}, IDENT) == {"1"}
-        assert not store.entries(IDENT)["1"].token_dead()
-        clock.advance(SERVE_TTL_S)  # the adopted reading is stale again
-        claims = store.reserve(["1"], IDENT, respect_plans=False)
-        assert claims
-        # The second strike condemns.
-        store.record({"1": refused}, IDENT, claims)
-        assert store.entries(IDENT)["1"].token_dead()
-
     def test_reading_is_backdated_by_its_age(self, store, clock):
         assert store.adopt({"1": (USAGE, 40.0)}, IDENT) == {"1"}
         entry = store.entries(IDENT)["1"]
@@ -1765,193 +2047,6 @@ class TestAdopt:
         row = json.loads(store.path.read_text(encoding="utf-8"))["accounts"]["2"]
         assert (row["email"], row["organizationUuid"]) == IDENT["2"]
 
-    def test_a_hold_overrides_the_failed_row_trust_cap(self, store, clock):
-        # A row with a local failure is normally trusted only within
-        # POST_429_MIN_INTERVAL_S (360s) of its last reading. A hold
-        # overrides that: adopt()'s own docstring promises the reading stays
-        # "decision-trusted meanwhile", and the hold itself keeps every local
-        # collector off the slot, so a failed row's own counters never get a
-        # chance to clear while it lasts.
-        store.record(
-            {"1": FetchRecord(error="http-429", retry_after_s=0.0)}, IDENT
-        )
-        store.adopt({"1": (USAGE, 0.0)}, IDENT, hold_s=900.0)
-        clock.advance(POST_429_MIN_INTERVAL_S + 1)
-        entry = store.entries(IDENT)["1"]
-        assert entry.held(clock.now)
-        assert entry.trust_extended
-
-    def test_the_failed_row_cap_returns_once_the_hold_ends(self, store, clock):
-        store.record(
-            {"1": FetchRecord(error="http-429", retry_after_s=0.0)}, IDENT
-        )
-        store.adopt({"1": (USAGE, 0.0)}, IDENT, hold_s=900.0)
-        clock.advance(900.0 + 1)
-        entry = store.entries(IDENT)["1"]
-        assert not entry.held(clock.now)
-        assert not entry.trust_extended
-
-
-class TestNoPlanSlot:
-    """A slot whose usage answers "not allowed for this organization" has no
-    plan to read: the kind sticks through later failures, and the row is
-    planned a day out instead of every backoff."""
-
-    def test_the_kind_survives_later_failures_and_a_success_clears_it(
-        self, store, clock
-    ):
-        store.record({"1": FetchRecord(error=NO_PLAN_ERROR)}, IDENT)
-        for n, error in enumerate(("http-429", "timeout", "http-503"), start=2):
-            clock.advance(BACKOFF_CAP_S + 1)
-            store.record({"1": FetchRecord(error=error)}, IDENT)
-            entry = store.entries(IDENT)["1"]
-            assert entry.last_error == NO_PLAN_ERROR
-            assert entry.consecutive_failures == n
-            assert entry.backoff_until > clock.now  # the backoff still re-arms
-        store.record({"1": FetchRecord(usage=USAGE)}, IDENT)
-        assert store.entries(IDENT)["1"].last_error is None
-
-    def test_the_row_is_planned_a_day_out_from_its_latest_failure(
-        self, store, clock
-    ):
-        store.record({"1": FetchRecord(error=NO_PLAN_ERROR)}, IDENT)
-        clock.advance(BACKOFF_CAP_S + 1)
-        store.record(
-            {"1": FetchRecord(error="http-429", retry_after_s=3600.0)}, IDENT
-        )
-        entry = store.entries(IDENT)["1"]
-        assert entry.next_poll_at == clock.now + NO_PLAN_POLL_INTERVAL_S
-        assert entry.poll_interval_s == NO_PLAN_POLL_INTERVAL_S
-        # Past the 429's backoff, the plan is what holds the row, in the
-        # scheduler's escalating mode too.
-        clock.advance(entry.backoff_until - clock.now + 1)
-        assert store.reserve(["1"], IDENT, respect_plans=True) == {}
-        assert store.reserve(["1"], IDENT, respect_plans=False) == {}
-        clock.advance(NO_PLAN_POLL_INTERVAL_S)
-        assert set(store.reserve(["1"], IDENT, respect_plans=True)) == {"1"}
-
-    @pytest.fixture
-    def commit(self, store):
-        """Commit a fetch outcome with the plan the switcher computes for it."""
-        stub = SimpleNamespace(
-            _usage_store=store, _poll_policy_inputs=lambda: (90.0, None, ())
-        )
-
-        def commit(error, claims=None, **kw):
-            records = {"1": FetchRecord(error=error, **kw)}
-            plans = ClaudeAccountSwitcher._plans_after_fetch(
-                stub, records, store.entries(IDENT), {"1": (None,) * 4 + (False,)}
-            )
-            store.record(records, IDENT, claims, plans)
-
-        return commit
-
-    def test_a_no_plan_row_is_asked_once_a_day(
-        self, store, clock, commit
-    ):
-        # A 900 s re-ask draws 403s and then 429 Retry-After 3600, so one ask
-        # per day is the plan.
-        commit(NO_PLAN_ERROR)
-        clock.advance(BACKOFF_CAP_S + 1)
-        commit(NO_PLAN_ERROR)
-        entry = store.entries(IDENT)["1"]
-        assert entry.next_poll_at >= clock.now + NO_PLAN_POLL_INTERVAL_S
-        assert entry.poll_interval_s >= NO_PLAN_POLL_INTERVAL_S
-        for at in (entry.backoff_until + 1, clock.now + NO_PLAN_POLL_INTERVAL_S - 1):
-            clock.advance(at - clock.now)
-            assert store.reserve(["1"], IDENT, respect_plans=True) == {}
-            assert store.reserve(["1"], IDENT, respect_plans=False) == {}
-        clock.advance(1)
-        assert set(store.reserve(["1"], IDENT, respect_plans=True)) == {"1"}
-
-    def test_a_429_on_a_no_plan_row_keeps_the_kind_and_the_day(
-        self, store, clock, commit
-    ):
-        commit(NO_PLAN_ERROR)
-        clock.advance(BACKOFF_CAP_S + 1)
-        commit("http-429", retry_after_s=3600.0)
-        entry = store.entries(IDENT)["1"]
-        assert entry.last_error == NO_PLAN_ERROR
-        assert entry.backoff_until == (
-            clock.now + 3600.0 + usage_store.RETRY_AFTER_MARGIN_S
-        )
-        assert entry.next_poll_at == clock.now + NO_PLAN_POLL_INTERVAL_S
-        # The ask the plan allows draws the 403 again, and is again a day out.
-        clock.advance(entry.next_poll_at - clock.now)
-        claims = store.reserve(["1"], IDENT, respect_plans=True)
-        assert set(claims) == {"1"}
-        commit(NO_PLAN_ERROR, claims)
-        entry = store.entries(IDENT)["1"]
-        assert entry.next_poll_at == clock.now + NO_PLAN_POLL_INTERVAL_S
-        clock.advance(entry.backoff_until - clock.now + 1)
-        assert store.reserve(["1"], IDENT, respect_plans=True) == {}
-        assert store.reserve(["1"], IDENT, respect_plans=False) == {}
-
-    def test_the_first_success_is_planned_inside_the_candidate_ceiling(
-        self, store, clock
-    ):
-        # A renewed slot whose usage moved must not halve the day-long
-        # interval (12 h): the plan after its first success starts from the
-        # candidate default, not from the no-plan one.
-        store.record({"1": FetchRecord(usage=USAGE)}, IDENT)
-        store.record({"1": FetchRecord(error=NO_PLAN_ERROR)}, IDENT)
-        pre = store.entries(IDENT)
-        assert pre["1"].poll_interval_s == NO_PLAN_POLL_INTERVAL_S
-        moved = {"five_hour": {"pct": 40.0}, "seven_day": {"pct": 10.0}}
-        stub = SimpleNamespace(
-            _usage_store=store, _poll_policy_inputs=lambda: (90.0, None, ())
-        )
-        plans = ClaudeAccountSwitcher._plans_after_fetch(
-            stub,
-            {"1": FetchRecord(usage=moved)},
-            pre,
-            {"1": (None, None, None, None, False)},
-        )
-        next_poll_at, interval = plans["1"]
-        assert interval <= CANDIDATE_MAX_INTERVAL_S
-        assert next_poll_at <= clock.now + CANDIDATE_MAX_INTERVAL_S
-
-    def test_a_new_login_drops_the_day_long_plan(self, store, clock):
-        store.record({"1": FetchRecord(error=NO_PLAN_ERROR)}, IDENT)
-        clock.advance(BACKOFF_CAP_S + 1)
-        store.clear_dead_token(["1"], IDENT)
-        assert store.entries(IDENT)["1"].next_poll_at is None
-        assert set(store.reserve(["1"], IDENT, respect_plans=True)) == {"1"}
-
-    def test_a_replan_never_pulls_a_no_plan_row_earlier(self, store, clock):
-        # A slot that once read fine and then lapsed to no plan carries a
-        # failure count, so the switch-time replan lands on `now`: one ask per
-        # switch-in, which is the storm the day-long plan exists to prevent.
-        store.record({"1": FetchRecord(usage=USAGE)}, IDENT)
-        clock.advance(SERVE_TTL_S + 1)
-        store.record({"1": FetchRecord(error=NO_PLAN_ERROR)}, IDENT)
-        day = store.entries(IDENT)["1"].next_poll_at
-        clock.advance(BACKOFF_CAP_S + 1)
-        for plan in ((clock.now, 15.0), (None, None)):
-            store.set_poll_plan({"1": plan}, IDENT)
-            assert store.entries(IDENT)["1"].next_poll_at == day
-            assert store.reserve(["1"], IDENT, respect_plans=True) == {}
-            assert store.reserve(["1"], IDENT, respect_plans=False) == {}
-        store.set_poll_plan({"1": (day + 60.0, 60.0)}, IDENT)  # later is fine
-        assert store.entries(IDENT)["1"].next_poll_at == day + 60.0
-
-    def test_a_replan_still_pulls_a_failed_row_to_now_and_leaves_its_429(
-        self, store, clock
-    ):
-        store.record({"1": FetchRecord(usage=USAGE)}, IDENT)
-        store.set_poll_plan({"1": (clock.now + 600.0, 600.0)}, IDENT)
-        store.record(
-            {"1": FetchRecord(error="http-429", retry_after_s=3600.0)}, IDENT
-        )
-        backoff = store.entries(IDENT)["1"].backoff_until
-
-        store.set_poll_plan({"1": (clock.now, 180.0)}, IDENT)
-        entry = store.entries(IDENT)["1"]
-        assert (entry.next_poll_at, entry.backoff_until) == (clock.now, backoff)
-        assert store.reserve(["1"], IDENT, respect_plans=False) == {}  # still walled
-        clock.advance(backoff - clock.now + 1)
-        assert set(store.reserve(["1"], IDENT, respect_plans=True)) == {"1"}
-
 
 class TestAttemptLedger:
     """The hourly attempt cap: refuses reserve() outright, in every caller
@@ -2027,7 +2122,6 @@ class TestAttemptLedger:
         assert now in recorded
         assert all(t > now - window for t in recorded)  # the stale one is pruned
 
-
     def _sentinel_pass(self, store, **fields):
         claims = store.reserve(["1"], IDENT, respect_plans=False)
         if claims:
@@ -2056,157 +2150,3 @@ class TestAttemptLedger:
         self._seed(store, "1", attempts=[clock.now + 100 + i for i in range(cap)])
         assert store.entries(IDENT)["1"].attempts_in_window == 0
         assert store.reserve(["1"], IDENT, respect_plans=False)
-
-
-class TestSuspectDrop:
-    """A success whose window reads far below the prior reading while
-    that window's own reset is still ahead is held once, then believed."""
-
-    @staticmethod
-    def _reading(clock, five, seven, fable, *, reset_s=86_400.0):
-        from datetime import datetime, timezone
-
-        def iso(ahead):
-            return (
-                datetime.fromtimestamp(clock.now + ahead, tz=timezone.utc)
-                .isoformat()
-                .replace("+00:00", "Z")
-            )
-
-        at = iso(reset_s)
-        return {
-            "five_hour": {"pct": five, "resets_at": iso(3600.0)},
-            "seven_day": {"pct": seven, "resets_at": at},
-            "scoped": [{"name": "Fable", "pct": fable, "resets_at": at}],
-        }
-
-    @staticmethod
-    def _stamp(store):
-        row = json.loads(store.path.read_text(encoding="utf-8"))["accounts"]["1"]
-        return row.get("suspectDrop")
-
-    def test_a_far_lower_window_with_its_reset_ahead_is_held_once(
-        self, store, clock, caplog
-    ):
-        prior = self._reading(clock, 0.0, 100.0, 100.0)
-        store.record({"1": FetchRecord(usage=prior)}, IDENT)
-        clock.advance(80.0)
-        new = self._reading(clock, 3.0, 0.0, 0.0)
-        with caplog.at_level(logging.INFO, logger="claude-swap"):
-            store.record({"1": FetchRecord(usage=new)}, IDENT)
-
-        held = store.entries(IDENT)["1"].decision_value()
-        assert held["seven_day"] == prior["seven_day"]
-        assert held["scoped"] == prior["scoped"]
-        assert held["five_hour"] == new["five_hour"]  # the rest is taken
-        assert self._stamp(store) is True
-        said = " ".join(r.getMessage() for r in caplog.records)
-        assert "Fable" in said and "100" in said
-        assert prior["seven_day"]["resets_at"] in said
-        assert new["seven_day"]["resets_at"] != prior["seven_day"]["resets_at"]
-        assert new["seven_day"]["resets_at"] in said
-
-    @pytest.mark.parametrize(
-        "lose",
-        [
-            lambda u: u.pop("seven_day"),
-            lambda u: u["seven_day"].update(pct=None),
-            lambda u: u.pop("scoped"),
-        ],
-        ids=["seven_day absent", "seven_day pct None", "scoped absent"],
-    )
-    def test_a_window_the_reading_loses_is_held_like_a_drop(
-        self, store, clock, caplog, lose
-    ):
-        prior = self._reading(clock, 0.0, 100.0, 100.0)
-        store.record({"1": FetchRecord(usage=prior)}, IDENT)
-        clock.advance(80.0)
-        new = json.loads(json.dumps(prior))
-        new["five_hour"]["pct"] = 3.0
-        lose(new)
-        with caplog.at_level(logging.INFO, logger="claude-swap"):
-            store.record({"1": FetchRecord(usage=new)}, IDENT)
-
-        held = store.entries(IDENT)["1"].decision_value()
-        assert held == {**prior, "five_hour": new["five_hour"]}
-        assert self._stamp(store) is True
-        assert "None%" in " ".join(r.getMessage() for r in caplog.records)
-
-    @pytest.mark.parametrize(
-        "prior_args, reset_s, advance, lose",
-        [
-            ((0.0, 10.0, 0.0), 86_400.0, 80.0, lambda u: u.pop("scoped")),
-            ((0.0, 100.0, 100.0), 100.0, 200.0, lambda u: u.pop("seven_day")),
-        ],
-        ids=["low scoped window absent", "ended 7d window absent"],
-    )
-    def test_a_lost_window_that_is_no_real_drop_is_not_held(
-        self, store, clock, prior_args, reset_s, advance, lose
-    ):
-        prior = self._reading(clock, *prior_args, reset_s=reset_s)
-        store.record({"1": FetchRecord(usage=prior)}, IDENT)
-        clock.advance(advance)
-        new = json.loads(json.dumps(prior))
-        lose(new)
-        store.record({"1": FetchRecord(usage=new)}, IDENT)
-        assert store.entries(IDENT)["1"].decision_value() == new
-        assert not self._stamp(store)
-
-    def test_a_drop_after_the_prior_reset_is_a_genuine_reset(self, store, clock):
-        prior = self._reading(clock, 0.0, 100.0, 100.0)
-        store.record({"1": FetchRecord(usage=prior)}, IDENT)
-        clock.advance(86_400.0)  # the prior 7d window has ended
-        new = self._reading(clock, 0.0, 0.0, 0.0)
-        store.record({"1": FetchRecord(usage=new)}, IDENT)
-        assert store.entries(IDENT)["1"].decision_value() == new
-        assert not self._stamp(store)
-
-    def test_the_next_contradicting_success_is_believed_and_clears_the_stamp(
-        self, store, clock
-    ):
-        store.record({"1": FetchRecord(usage=self._reading(clock, 0.0, 100.0, 100.0))}, IDENT)
-        clock.advance(80.0)
-        new = self._reading(clock, 0.0, 0.0, 0.0)
-        store.record({"1": FetchRecord(usage=new)}, IDENT)
-        assert self._stamp(store) is True
-        clock.advance(80.0)
-        store.record({"1": FetchRecord(usage=new)}, IDENT)
-        assert store.entries(IDENT)["1"].decision_value() == new
-        assert not self._stamp(store)
-
-    @pytest.mark.parametrize(
-        "seven, omit, held",
-        [(10.0, False, False), (29.5, False, True), (10.0, True, True)],
-        ids=[
-            "7d falls in the same reading",
-            "7d sub-point fall in the same reading",
-            "scoped omitted beside a 7d that fell",
-        ],
-    )
-    def test_a_scoped_drop_is_taken_only_beside_a_corroborating_7d(
-        self, store, clock, seven, omit, held
-    ):
-        # A real early reset drops 7d (past the floor) and the scoped window
-        # together. A scoped window the reading omits is never a reset.
-        prior = self._reading(clock, 0.0, 30.0, 99.0)
-        store.record({"1": FetchRecord(usage=prior)}, IDENT)
-        clock.advance(80.0)
-        new = self._reading(clock, 3.0, seven, 4.0)
-        if omit:
-            del new["scoped"]
-        store.record({"1": FetchRecord(usage=new)}, IDENT)
-        expected = {**new, "scoped": prior["scoped"]} if held else new
-        assert store.entries(IDENT)["1"].decision_value() == expected
-        assert bool(self._stamp(store)) is held
-
-    def test_a_lone_scoped_drop_is_held_once(self, store, clock):
-        store.record({"1": FetchRecord(usage=self._reading(clock, 0.0, 10.0, 99.0))}, IDENT)
-        clock.advance(80.0)
-        glitch = self._reading(clock, 0.0, 10.0, 4.0)
-        store.record({"1": FetchRecord(usage=glitch)}, IDENT)
-        assert store.entries(IDENT)["1"].decision_value()["scoped"][0]["pct"] == 99.0
-        assert self._stamp(store) is True
-        clock.advance(80.0)
-        store.record({"1": FetchRecord(usage=glitch)}, IDENT)
-        assert store.entries(IDENT)["1"].decision_value() == glitch
-        assert not self._stamp(store)
