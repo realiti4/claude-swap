@@ -1244,10 +1244,10 @@ class TestAdaptiveScheduler:
 
     _EMAILS = {"1": "a@example.com", "2": "b@example.com", "3": "c@example.com"}
 
-    def _refuse(self, h, num, retry_after_s=3600.0):
+    def _refuse(self, h, num, retry_after_s=3600.0, error="http-429"):
         """Record a usage 429 for one account, as a refused refresh does."""
         h.switcher._usage_store.record(
-            {num: FetchRecord(error="http-429", retry_after_s=retry_after_s)},
+            {num: FetchRecord(error=error, retry_after_s=retry_after_s)},
             {num: (self._EMAILS[num], "")},
         )
 
@@ -1334,6 +1334,145 @@ class TestAdaptiveScheduler:
         assert reasons[-2:] == ["active-usage-stale", "active-usage-stale"]
         assert reasons.count("below-threshold") == len(reasons) - 2
         assert self._switches(h) == [(1, 2, "active-stale")]
+
+    def _spent_active_beside_an_unread_peer(
+        self, temp_home, monkeypatch, *, peer=None, third=None, active_pct=100,
+        active_resets_in=4 * 3600, error="http-429", before_refusal=None,
+        **settings
+    ):
+        """Account 2 is active. Account 1 was read once, at ``peer``, and every
+        check of it since gets ``error``; 420 s later account 2 reads
+        ``active_pct``. Returns the harness, the usage map and that tick's
+        outcome."""
+        h = self._harness(
+            temp_home, monkeypatch, accounts=3 if third else 2, **settings
+        )
+        h.make_live("b@example.com", 2)
+        data = h.switcher._get_sequence_data()
+        data["activeAccountNumber"] = 2
+        h.switcher._write_json(h.switcher.sequence_file, data)
+        resets = _iso_at(h.clock.now + active_resets_in)
+        usage = {
+            "1": peer or _usage(20, _iso_at(h.clock.now + 6 * 3600)),
+            "2": _usage(50, resets),
+            **({"3": third} if third else {}),
+        }
+        self._tick(h, {}, usage)
+        if before_refusal:
+            before_refusal(h)
+        self._refuse(h, "1", error=error)
+        h.clock.advance(420)
+        usage["2"] = _usage(active_pct, resets)
+        h.events.clear()
+        return h, usage, self._tick(h, {}, usage, {"1": error})
+
+    def test_a_spent_active_leaves_for_the_last_reading_of_a_rate_limited_peer(
+        self, temp_home, monkeypatch
+    ):
+        h, _, outcome = self._spent_active_beside_an_unread_peer(
+            temp_home, monkeypatch
+        )
+        assert outcome is TickOutcome.SWITCHED
+        assert h.active_number() == 1
+        assert self._switches(h) == [(2, 1, "at-limit")]
+
+    @pytest.mark.parametrize(
+        "active_resets_in", [3600, 4 * 3600], ids=["reset-inside", "reset-after"]
+    )
+    def test_the_move_onto_an_unread_peer_is_not_undone(
+        self, temp_home, monkeypatch, active_resets_in
+    ):
+        h, usage, _ = self._spent_active_beside_an_unread_peer(
+            temp_home, monkeypatch, active_resets_in=active_resets_in
+        )
+        for _ in range(120):
+            h.clock.advance(60)
+            self._tick(h, {}, usage, {"1": "http-429", "2": "http-429"})
+        assert self._switches(h) == [(2, 1, "at-limit")]
+        assert h.active_number() == 1
+
+    @pytest.mark.parametrize(
+        "case", ["window-reset", "no-reset-known", "full", "not-a-429"]
+    )
+    def test_a_spent_active_stays_when_the_old_reading_does_not_qualify(
+        self, temp_home, monkeypatch, case
+    ):
+        now = FakeClock().now
+        kwargs: dict = {}
+        if case == "window-reset":
+            kwargs["peer"] = _usage(20, _iso_at(now + 300))
+        elif case == "no-reset-known":
+            kwargs["peer"] = _usage(20)
+        elif case == "full":
+            kwargs["peer"] = _usage(100, _iso_at(now + 6 * 3600))
+            # Past the hour a full reading is trusted for, so it reads unknown.
+            kwargs["before_refusal"] = lambda h: h.clock.advance(3600)
+        else:
+            kwargs["error"] = "timeout"
+        h, _, outcome = self._spent_active_beside_an_unread_peer(
+            temp_home, monkeypatch, **kwargs
+        )
+        assert outcome is TickOutcome.BLOCKED
+        assert self._switches(h) == []
+        assert h.active_number() == 2
+        assert self._reasons(h) == ["no-comparison"]
+
+    @pytest.mark.parametrize(
+        "peer_pct, third_pct, lands",
+        [(20, 100, 1), (5, 60, 3)],
+        ids=["measured-peer-full", "measured-peer-with-room"],
+    )
+    def test_an_old_reading_is_judged_only_after_the_measured_peers(
+        self, temp_home, monkeypatch, peer_pct, third_pct, lands
+    ):
+        h, _, outcome = self._spent_active_beside_an_unread_peer(
+            temp_home, monkeypatch,
+            peer=_usage(peer_pct, _iso_at(FakeClock().now + 6 * 3600)),
+            third=_usage(third_pct),
+        )
+        assert outcome is TickOutcome.SWITCHED
+        assert self._switches(h) == [(2, lands, "at-limit")]
+
+    @pytest.mark.parametrize(
+        "active_pct, strategy, reason",
+        [
+            (95, "best", "no-comparison"),
+            (100, "priority-consume-first", "no-qualifying-candidate"),
+        ],
+        ids=["not-spent", "priority"],
+    )
+    def test_only_a_spent_active_outside_priority_takes_an_old_reading(
+        self, temp_home, monkeypatch, active_pct, strategy, reason
+    ):
+        h, _, outcome = self._spent_active_beside_an_unread_peer(
+            temp_home, monkeypatch, active_pct=active_pct, strategy=strategy
+        )
+        assert outcome is TickOutcome.BLOCKED
+        assert self._switches(h) == []
+        assert self._reasons(h) == [reason]
+
+    @pytest.mark.parametrize(
+        "held, lands", [(False, 1), (True, 3)], ids=["free", "held"]
+    )
+    def test_an_old_reading_is_taken_before_an_api_key(
+        self, temp_home, monkeypatch, held, lands
+    ):
+        def third_is_an_api_key(h):
+            data = h.switcher._get_sequence_data()
+            data["accounts"]["3"]["kind"] = "api_key"
+            h.switcher._write_json(h.switcher.sequence_file, data)
+            if held:  # a session runs on account 1, so it cannot be taken
+                monkeypatch.setattr(
+                    h.switcher, "live_session_pids_for",
+                    lambda num, email: [1] if num == "1" else [],
+                )
+
+        h, _, outcome = self._spent_active_beside_an_unread_peer(
+            temp_home, monkeypatch, third=_usage(0),
+            before_refusal=third_is_an_api_key, include_api_key_accounts=True,
+        )
+        assert outcome is TickOutcome.SWITCHED
+        assert self._switches(h) == [(2, lands, "at-limit")]
 
     def test_two_rate_limited_accounts_do_not_swap(self, temp_home, monkeypatch):
         # Both accounts hold a reading and a refused refresh. Neither can be
@@ -2420,8 +2559,9 @@ class TestActiveStaleLanding:
     ):
         # Account 1 was left on a frozen 70% and is still refused when
         # account 2 crosses its line. By then the store no longer trusts that
-        # 70%, so there is nothing to compare account 2 with: the engine stays
-        # on it, at its limit too.
+        # 70%, so there is nothing to compare account 2 with and the engine
+        # stays. At account 2's limit too: the reading names no reset, so
+        # nothing shows its window is still running.
         h = self._harness(temp_home)
         now = h.clock.now
         assert h.tick_with_entries({

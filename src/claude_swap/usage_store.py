@@ -391,6 +391,23 @@ class UsageEntry:
             return self.last_good
         return None
 
+    def last_resort_value(self, models: tuple[str, ...] = ()) -> dict | None:
+        """``last_good``, however old, where the last check got a 429 and the
+        soonest reset the reading names is still ahead, else None. Whether the
+        reading has room is the caller's to judge.
+        """
+        if (
+            self.sentinel is not None
+            or self.last_error != "http-429"
+            or self.fetched_at is None
+            or self.age_s is None
+        ):
+            return None
+        soonest = _earliest_reset(self.last_good, models)
+        if soonest is None or soonest <= self.fetched_at + self.age_s:
+            return None
+        return self.last_good
+
 
 def _plan_oversleeps_interval(
     next_poll_at: float | None,
@@ -682,7 +699,8 @@ class UsageStore:
             # An unheld row whose last attempt failed (429 included) is trusted
             # only POST_429_MIN_INTERVAL_S past its last success, unless it reads
             # at a limit: usage only rises within a window, so "spent" holds
-            # until the reset while "has room" does not.
+            # until the reset while "has room" does not (last_resort_value
+            # alone still acts on it).
             within_ceiling = age_s is not None and age_s <= TRUST_MAX_AGE_S
             if consecutive_failures > 0 and not held:
                 trust_extended = within_ceiling and (
