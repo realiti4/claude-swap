@@ -3046,8 +3046,8 @@ class TestConsumeBusyIsDeterministic:
 
     @pytest.mark.parametrize(
         "kind", [
-            "consume-busy", "live-login", "identity-unreadable",
-            "foreign-lineage", "profile-unreadable",
+            "consume-busy", "live-login", "foreign-lineage",
+            "stash-write-failed",
         ]
     )
     def test_a_gate_refusal_keeps_its_kind_and_asks_once(self, kind):

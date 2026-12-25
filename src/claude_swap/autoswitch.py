@@ -87,14 +87,11 @@ _logger = logging.getLogger("claude-swap")
 # and the order decides which, because reporting the wrong one is how a cause
 # needing a human hides behind one that clears itself. store-unmirrored and
 # invalid_client stay until somebody unsets an env var or fixes a client
-# registration, stash-unreadable until they unlock a keychain or fix the
-# file, lineage-condemned until a re-add replaces the credential, and
-# identity-unreadable until `.claude.json` is readable again (a login) or a
-# re-add. profile-unreadable can be a single Keychain timeout, so it ranks
-# just above consume-busy, which is gone by the next pass and ranks last.
-# stash-unreadable is per-SLOT rather than global, which costs nothing here:
-# this message is only ever emitted when NO candidate freshened, so naming the
-# real cause of the only slot that had one beats "(network?)".
+# registration, and stash-unreadable until they unlock a keychain, fix a mode,
+# or purge the row; consume-busy is gone by the next pass. stash-unreadable is
+# per-SLOT rather than global, which costs nothing here: this
+# message is only ever emitted when NO candidate freshened, so naming the real
+# cause of the only slot that had one beats "(network?)".
 _SYSTEMIC_MESSAGES = {
     "store-unmirrored": "CLAUDE_SECURESTORAGE_CONFIG_DIR is set — unset it or "
                         "run cswap from a normal shell",
@@ -105,21 +102,6 @@ _SYSTEMIC_MESSAGES = {
                         "`cswap unclaimed` inspects it",
     "stash-write-failed": "a set-aside refreshed login could not be written "
                         "back; fix the storage failure, then retry",
-    "lineage-condemned": "the slot's stored credential was condemned as "
-                        "another account's — `cswap add` replaces it",
-    "foreign-lineage": "this slot's stored login is confirmed another "
-                        "account's: log in to this slot's account, then run "
-                        "`cswap add --slot` with its number",
-    "identity-unreadable": "the slot's session profile identity could not "
-                        "be read — a login rewrites it, or `cswap add` "
-                        "replaces the stored credential",
-    "live-store-unreadable": "the live credential store could not be read "
-                        "— unlock the keychain or fix the file, then retry",
-    "live-store-current": "the live login is this account's, on another "
-                        "refresh token than the stored one; switch to it "
-                        "to realign",
-    "profile-unreadable": "a session profile's Keychain item cannot be read; "
-                        "unlock the keychain or retry from a GUI terminal",
     "consume-busy": "another cswap surface holds the slot — retries next pass",
 }
 # Insertion order IS the precedence order, so the remedy and its rank cannot

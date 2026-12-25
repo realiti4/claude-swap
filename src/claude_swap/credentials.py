@@ -1567,40 +1567,6 @@ class CredentialStore:
                 self._host._logger.warning(f"Failed to read credentials from Keychain: {e}")
         return ""
 
-    def _read_backup_uncached(self, account_num: str, email: str) -> str:
-        """Best-effort backup read that never touches the Keychain capability
-        cache. ``""`` on any absence, corruption or Keychain failure.
-
-        Same backends and ``.enc``-wins order as
-        :meth:`_read_account_credentials`, but the Keychain fallback calls
-        ``macos_keychain.get_password`` directly rather than through
-        ``_kc_call`` -- for a caller that only wants to compare the live
-        credential against this slot's backup to decide whether to LOG,
-        never to serve or write anything, so a Keychain failure here must
-        not flip ``_keychain_usable_cache``/``_keychain_op_failed`` on
-        behalf of a check nothing else needed.
-        """
-        enc_file = self._backup_enc_path(account_num, email)
-        try:
-            encoded = enc_file.read_text(encoding="utf-8").strip()
-        except OSError:
-            encoded = ""
-        if encoded:
-            try:
-                decoded = base64.b64decode(encoded, validate=True).decode("utf-8")
-            except Exception:
-                decoded = ""
-            if decoded:
-                return decoded
-        if self._host.platform == Platform.MACOS:
-            try:
-                return macos_keychain.get_password(
-                    SECURITY_SERVICE, self._backup_username(account_num, email),
-                ) or ""
-            except macos_keychain.KEYCHAIN_ERRORS:
-                return ""
-        return ""
-
     def _read_account_credentials_ex(
         self, account_num: str, email: str, *, cached: bool = False
     ) -> tuple[str, bool]:

@@ -82,7 +82,7 @@ A bare `cswap run` in a directory with no mapping also starts plain `claude` on 
 
 ## Tokens
 
-A session refreshes its own copy of the account's token while it runs. After it exits, cswap captures the refreshed login back into the account's stored backup before a switch, swap, move or usage check uses it, so the two do not drift apart. A later `cswap run` that has to write the profile again saves that login first, and stops with the reason when it cannot. On macOS, while a profile's Keychain item cannot be read (a locked Keychain, or no GUI session), `cswap swap`, `cswap move` and `cswap switch` change nothing, a usage check does not refresh the account's stored login while the account is inactive, and a `cswap run` that cannot reuse the profile stops. A profile signed in as another account does not stop a switch or a usage check, and one that is due to be set up again stops nothing.
+A session refreshes its own copy of the account's token while it runs. After it exits, cswap captures the refreshed login back into the account's stored backup before a switch, swap, move or usage check uses it, so the two do not drift apart.
 
 While a session is running, switching your default login onto the same account is allowed with a warning: two live copies of one login can invalidate each other. `cswap switch` refuses outright when the session has already refreshed past the stored backup, because activating that backup could only fail. Exit the session first, or pick another account.
 

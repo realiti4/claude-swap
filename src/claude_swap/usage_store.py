@@ -28,7 +28,6 @@ batch, not one request.
 
 from __future__ import annotations
 
-import logging
 import json
 import time
 import uuid
@@ -48,8 +47,6 @@ from claude_swap.poll_policy import (
     parse_reset_ts,
 )
 from claude_swap.settings import atomic_write_json
-
-_logger = logging.getLogger("claude-swap")
 
 SCHEMA_VERSION = 2
 
@@ -1322,38 +1319,22 @@ class UsageStore:
         nums: Iterable[str],
         identities: dict[str, Identity],
         *,
-        revoke_claim: bool = True,
-        strike_only: bool = False,
-        expected_fingerprints: dict[str, str | None] | None = None,
         claims: dict[str, str] | None = None,
     ) -> set[str]:
         """Lift the dead-token quarantine for slots whose credential was refreshed.
 
         Called after a re-login/add rewrites a slot's stored credential: the
-        strike count (and, for the default full clear, the failure/backoff
-        state riding with it) no longer reflects reality, and the account
-        must become fetch-eligible again so the next pass can prove the new
-        token good. A no-op for rows with no strikes.
+        strike count (and the failure/backoff state riding with it) no longer
+        reflects reality, and the account must become fetch-eligible again so the
+        next pass can prove the new token good. A no-op for rows with no strikes.
 
-        The defaults are for a caller that REWROTE the credential: that
-        lineage is dead, so its fetch lease and its whole failure history go
-        with it. The three keywords are the opposite caller — the collector,
-        which merely OBSERVES a strike heal from a lock-free ``fetch=set()``
-        read and has no credential change of its own to fence:
+        Without ``claims`` the row's lease goes with the strike: the caller
+        replaced the credential itself, and a fetch still in flight on the old
+        one must not record.
 
-        ``revoke_claim=False`` keeps ``claimId``, the field ``record()``
-        fences on, so a different collector's in-flight lease survives.
-        ``strike_only=True`` keeps ``consecutiveFailures``/``lastError``/
-        ``backoffUntil``: a fingerprint that stopped matching is no evidence
-        the server's 429 throttle lifted. ``expected_fingerprints`` re-checks
-        ``struckFingerprint`` UNDER THIS METHOD'S LOCK against what that
-        lock-free read saw, so a strike landing in the gap is not overwritten
-        by a stale decision; a row that no longer matches is left alone.
-
-        ``claims`` is the collector's way to clear without taking a row away
-        from a fetch in flight, and it implies ``revoke_claim=False``: the slot
-        → lease ids it holds itself (empty when it holds none). It clears on
-        what it read, so:
+        A collector passes ``claims``, the slot → lease ids it holds itself
+        (empty when it holds none). It clears on what it read, so it must not
+        take a row away from a fetch in flight:
 
         - a slot named in ``claims`` is cleared only while that lease is still
           the row's, and the lease is kept: :meth:`record` then accepts the
@@ -1373,47 +1354,24 @@ class UsageStore:
         cleared: set[str] = set()
 
         def apply(num: str, row: dict) -> None:
-            if (
-                expected_fingerprints is not None
-                and row.get("struckFingerprint") != expected_fingerprints.get(num)
-            ):
-                return  # the row moved since the caller's lock-free read
-            if claims is not None:
-                if num in claims:
-                    if row.get("claimId") != claims[num]:
-                        return
-                elif not int(row.get("authDeadStrikes") or 0) or _live_claim(
-                    _num_or_none(row.get("claimUntil")),
-                    _num_or_none(row.get("lastAttemptAt")),
-                    now,
-                ):
-                    return
-            # BOTH DIRECTIONS OR NEITHER: a transition log that speaks only
-            # on the way in reports every recovery as a permanent fault. Only
-            # a struck row speaks — every re-login and add calls this on
-            # unstruck rows, and a line per call would bury the transitions.
-            if int(row.get("authDeadStrikes") or 0) >= AUTH_DEAD_STRIKES:
-                # STORE-FACT WORDING (transfer.py's own rule): this method
-                # never reads a credential and only the collector path passes a
-                # fingerprint, so a comparison claim is one it did not make —
-                # and false outright for a forced import of the byte-identical
-                # generation (`same_generation`).
-                _logger.info(
-                    "Account %s (%s) is out of quarantine: its dead-token "
-                    "strike was cleared, so it is fetched again.",
-                    num,
-                    identities[num][0],  # _mutate already indexed it
-                )
-            cleared.add(num)
-            if revoke_claim and claims is None:
+            if claims is None:
                 row["claimId"] = None
                 row["claimUntil"] = 0.0
+            elif num in claims:
+                if row.get("claimId") != claims[num]:
+                    return
+            elif not int(row.get("authDeadStrikes") or 0) or _live_claim(
+                _num_or_none(row.get("claimUntil")),
+                _num_or_none(row.get("lastAttemptAt")),
+                now,
+            ):
+                return
+            cleared.add(num)
             row["authDeadStrikes"] = 0
             row["struckFingerprint"] = None
-            if not strike_only:
-                row["consecutiveFailures"] = 0
-                row["lastError"] = None
-                row["backoffUntil"] = None
+            row["consecutiveFailures"] = 0
+            row["lastError"] = None
+            row["backoffUntil"] = None
 
         self._mutate(identities, nums, apply)
         return cleared
