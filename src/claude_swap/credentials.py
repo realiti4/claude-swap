@@ -156,6 +156,26 @@ CLAUDE_CODE_MANAGED_KEYCHAIN_SERVICE = "Claude Code"
 _ACTIVE_READ_ATTEMPTS = 2
 _ACTIVE_READ_RETRY_DELAY = 0.3  # seconds between attempts
 
+# The server re-mints refreshTokenExpiresAt on every refresh of the same
+# lineage, with sub-second jitter, so a stamp later by less than this is a
+# rotation, not a newer login.
+LINEAGE_STAMP_JITTER_MS = 5_000
+
+
+def newer_login(a_at: "int | float | None", b_at: "int | float | None") -> bool:
+    """Whether ``a_at`` is a newer login than ``b_at``, not a same-lineage rotation.
+
+    Both are ``refreshTokenExpiresAt`` stamps. The jitter has either sign, so a
+    stamp later by no more than ``LINEAGE_STAMP_JITTER_MS`` is not a later
+    login. Undated on either side is no evidence.
+    """
+    return (
+        a_at is not None
+        and b_at is not None
+        and a_at - b_at > LINEAGE_STAMP_JITTER_MS
+    )
+
+
 # After a Keychain failure the store drops to file mode so one CLI invocation
 # can't split-brain between backends. A long-running daemon (menu bar / TUI)
 # instead re-probes this long after the last failure: far longer than any CLI
