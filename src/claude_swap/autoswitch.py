@@ -855,7 +855,7 @@ class AutoSwitchEngine:
 
         A refresh-token fingerprint that matches none of the recorded ones (or
         a removed/re-added slot) means the user re-logged in and re-captured
-        the account — the dead lineage is gone, so it re-enters rotation.
+        the account: the dead lineage is gone, so it re-enters rotation.
         """
         quarantine = state.get("quarantine")
         if not isinstance(quarantine, dict) or not quarantine:
@@ -895,7 +895,7 @@ class AutoSwitchEngine:
 
         Returns ``"ok"``, ``"invalid_grant"`` (dead lineage — quarantine),
         ``"identity-conflict"`` (alive but authenticates as a different
-        account — quarantine, do not activate; also when the gate could only
+        account: quarantine, do not activate, also when the gate could only
         set the new token aside), ``"transient"`` (network
         trouble — try again next tick), ``"skip-live-session"`` or
         ``"skip-live-login"`` (the live login already holds this slot's
@@ -945,7 +945,7 @@ class AutoSwitchEngine:
             }
         if self._note_token_identity(number, outcome.token_account):
             # The slot's credential, stored or still to be adopted,
-            # authenticates as a *different* account — activating it would put
+            # authenticates as a *different* account: activating it would put
             # the user on the wrong account with every gauge reading normal.
             # Not a viable target; the caller quarantines it (released
             # automatically once the credential is replaced by a re-add).
@@ -1815,7 +1815,7 @@ class AutoSwitchEngine:
             status = self._freshen_target(num, email)
             if status == "identity-conflict":
                 # The slot's login is alive (stored, or set aside for it) but
-                # belongs to a different account — switching onto it would
+                # belongs to a different account: switching onto it would
                 # silently run the wrong account. Quarantine (auto-released
                 # once a re-add replaces the credential).
                 self._quarantine(num, email, "identity-conflict", self._set_aside)
