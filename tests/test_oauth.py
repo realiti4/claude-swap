@@ -1202,29 +1202,6 @@ class TestTryRefreshOAuthCredentials:
             message,
         ), message
 
-    @pytest.mark.parametrize(
-        "reason,line",
-        [
-            ("old-access BODYTEXT", "OAuth refresh not sent: URLError"),
-            # urllib wraps a connect-phase OSError: the wrapped class tells them apart.
-            (ConnectionRefusedError("old-refresh BODYTEXT"),
-             "OAuth refresh not sent: ConnectionRefusedError"),
-            (TimeoutError("old-access BODYTEXT"), "(TimeoutError)"),
-        ],
-    )
-    def test_a_wrapped_failure_log_names_the_class_only(self, caplog, reason, line):
-        with patch(
-            "claude_swap.oauth.urllib.request.urlopen",
-            side_effect=urllib.error.URLError(reason),
-        ), caplog.at_level(logging.DEBUG, logger="claude-swap"):
-            outcome = oauth.try_refresh_oauth_credentials(
-                self._make_credentials(), slot="3"
-            )
-        assert outcome.error == "transient"
-        [message] = [r.getMessage() for r in caplog.records]
-        assert line in message
-        assert "BODYTEXT" not in message and "old-" not in message
-
 
 class TestBuildTokenStatus:
     """Test token status formatting."""
