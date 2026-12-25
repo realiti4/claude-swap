@@ -1429,17 +1429,13 @@ class SessionManager:
         # slot first and seeded from there. Both reads are strict: a lenient one
         # answers the older seed file for a Keychain item it cannot read. A
         # profile marked stale is due to be replaced, readable or not.
-        profile = None
-        if not is_session_stale(session_dir):
-            try:
-                profile = read_config_dir_credentials(
-                    str(session_dir), strict_keychain=True
-                )
-            except CredentialReadError as e:
-                raise self._unreadable_profile_error(account_num) from e
-        if self.switcher._session_profile_ahead(
-            account_num, email, org_uuid, profile
-        ):
+        try:
+            ahead = self.switcher._session_profile_ahead(
+                account_num, email, org_uuid, strict=True
+            )
+        except CredentialReadError as e:
+            raise self._unreadable_profile_error(account_num) from e
+        if ahead:
             held = (
                 f"Account-{account_num}: the session profile holds a newer "
                 "login than the stored one"

@@ -3777,7 +3777,7 @@ class ClaudeAccountSwitcher:
 
     def _session_profile_ahead(
         self, account_num: str, email: str, org_uuid: str,
-        profile: str | None = None, strict: bool = False,
+        strict: bool = False,
     ) -> str | None:
         """The session profile's credential when it is a newer generation of
         this slot's family than the stored backup, else None.
@@ -3802,12 +3802,12 @@ class ClaudeAccountSwitcher:
         the switch guard stays on its safe side; the adopting write, which
         needs positive evidence, checks the identity itself.
 
-        ``profile`` is the profile's credential when the caller has read it.
-        ``strict`` reads it with :meth:`_read_slot_profile` instead, which
-        raises ``CredentialReadError`` rather than answer from an older copy.
+        With ``strict``, a Keychain item that cannot be read raises
+        ``CredentialReadError`` instead of being answered from the seed file.
         """
         from claude_swap.session import (
             is_session_stale,
+            read_config_dir_credentials,
             read_session_credentials,
             session_identity_drifted,
         )
@@ -3815,8 +3815,8 @@ class ClaudeAccountSwitcher:
         session_dir = self._session_dir(account_num, email)
         if is_session_stale(session_dir):
             return None
-        profile = profile or (
-            self._read_slot_profile(account_num, email, org_uuid)
+        profile = (
+            read_config_dir_credentials(str(session_dir), strict_keychain=True)
             if strict
             else read_session_credentials(session_dir)
         )
@@ -3925,35 +3925,6 @@ class ClaudeAccountSwitcher:
             "into its backup"
         )
         return True
-
-    def _read_slot_profile(
-        self, account_num: str, email: str, org_uuid: str
-    ) -> str | None:
-        """The session profile's login, read strictly for the save before a
-        session seed, which would otherwise copy the stored one.
-
-        Raises ``CredentialReadError`` when the Keychain item cannot be read and
-        may hold a newer login than that. It answers None instead for a profile
-        marked stale, which is due to be replaced, and for one logged in as
-        another account, whose item is not this slot's login.
-        """
-        from claude_swap.session import (
-            is_session_stale,
-            read_config_dir_credentials,
-            session_identity_drifted,
-        )
-
-        session_dir = self._session_dir(account_num, email)
-        try:
-            return read_config_dir_credentials(
-                str(session_dir), strict_keychain=True
-            )
-        except CredentialReadError:
-            if is_session_stale(session_dir) or session_identity_drifted(
-                session_dir, email, org_uuid
-            ):
-                return None
-            raise
 
     def _adopt_before_relocation(
         self, account_num: str, email: str, org_uuid: str, action: str

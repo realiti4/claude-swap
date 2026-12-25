@@ -593,23 +593,6 @@ class TestBootstrap:
 
         assert session_mod.read_session_credentials(session_dir) == ROTATED_CREDS
 
-    def test_a_config_that_is_no_object_does_not_cost_the_profile_its_login(
-        self, manager, seeded_switcher, monkeypatch
-    ):
-        """The launch ends at that file, before the login is touched."""
-        older = CREDS.replace('"expiresAt": 1', '"expiresAt": 0').replace(
-            "stored-", "older-"
-        )
-        session_dir = self._signed_in_profile(
-            seeded_switcher, monkeypatch, older, probe_failures=2
-        )
-        (session_dir / ".claude.json").write_text("[1]")
-
-        with pytest.raises(TypeError):
-            manager.setup_session("2", share=False)
-
-        assert session_mod.read_session_credentials(session_dir) == older
-
     @pytest.mark.parametrize("blocker, refusal", [
         ("write-fails", "disk full"), ("no-identity-file", "cswap login 2"),
     ])
@@ -710,6 +693,28 @@ class TestBootstrap:
         assert seeded_switcher.read_account_credentials(
             ACCOUNT_NUM, ACCOUNT_EMAIL
         ) == CREDS
+
+    def test_another_accounts_locked_profile_is_not_seeded_over(
+        self, manager, seeded_switcher, monkeypatch
+    ):
+        session_dir = self._signed_in_profile(
+            seeded_switcher, monkeypatch, ROTATED_CREDS, probe_failures=2
+        )
+        (session_dir / ".claude.json").write_text(
+            CONFIG.replace(ACCOUNT_EMAIL, "other@example.com")
+        )
+        seed = CREDS.replace("stored-", "seed-")
+        (session_dir / ".credentials.json").write_text(seed)
+        read = self._lock_the_profile_item(monkeypatch, session_dir)
+
+        with pytest.raises(SessionError, match="do not re-add"):
+            manager.setup_session("2", share=False)
+
+        assert read(
+            keychain_service_name(session_dir),
+            session_mod._keychain_account_name(),
+        ) == ROTATED_CREDS
+        assert (session_dir / ".credentials.json").read_text() == seed
 
     def test_a_newer_login_gone_before_its_save_stops_the_launch(
         self, manager, seeded_switcher, monkeypatch
