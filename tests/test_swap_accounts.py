@@ -275,6 +275,49 @@ class TestSwapAccounts:
         # Clean rollback: no staged copies left behind either.
         assert not list(switcher.credentials_dir.glob(".swap-staging-*"))
 
+    def _same_email_slots(self, switcher, data) -> str:
+        """Two slots sharing one email, each with a marked session profile."""
+        self._write(switcher, data)
+        email = "user@example.com"
+        switcher._write_account_credentials("1", email, "creds-org")
+        switcher._write_account_credentials("2", email, "creds-personal")
+        for num in ("1", "2"):
+            profile = switcher._session_dir(num, email)
+            profile.mkdir(parents=True, exist_ok=True)
+            (profile / "marker").write_text(f"SLOT-{num}-HISTORY")
+        return email
+
+    def _marker(self, switcher, num: str, email: str) -> str:
+        return (switcher._session_dir(num, email) / "marker").read_text()
+
+    def test_swap_aborted_in_staging_touches_neither_slot(
+        self, temp_home: Path, sample_sequence_data_with_org: dict
+    ):
+        """An abort before anything is mutated must leave both slots alone.
+
+        Staging is the last step that can fail with nothing yet written, so it
+        runs outside the rollback's reach: no profile has moved and no key
+        has been written, so there is nothing to reverse or restore, and
+        both session profiles keep their credentials.
+        """
+        switcher = ClaudeAccountSwitcher()
+        email = self._same_email_slots(switcher, sample_sequence_data_with_org)
+        for num in ("1", "2"):
+            (switcher._session_dir(num, email) / ".credentials.json").write_text("{}")
+
+        # A leftover staging file is what makes staging refuse.
+        (switcher.credentials_dir / ".swap-staging-creds-1.json").write_text("{}")
+
+        with pytest.raises(ConfigError):
+            switcher.swap_accounts("1", "2")
+
+        assert self._marker(switcher, "1", email) == "SLOT-1-HISTORY"
+        assert self._marker(switcher, "2", email) == "SLOT-2-HISTORY"
+        for num in ("1", "2"):
+            assert (
+                switcher._session_dir(num, email) / ".credentials.json"
+            ).exists(), f"slot {num}'s session credentials were invalidated"
+
     def test_write_json_publishes_only_after_chmod(
         self, temp_home: Path, sample_sequence_data: dict
     ):
