@@ -6093,6 +6093,8 @@ class TestSwitchToSelfSlotAndForce:
             temp_home, sample_sequence_data,
         )
         patches = self._install_store_patches(switcher, creds, configs, live)
+        switcher._get_sequence_data_migrated()  # its write is not the switch's
+        listed = switcher.sequence_file.read_text()
         try:
             result = switcher.switch_to("1")
         finally:
@@ -6102,6 +6104,7 @@ class TestSwitchToSelfSlotAndForce:
         assert result is None
         assert creds[("1", "test@example.com")] == self.IMPORTED_1
         assert live["creds"] == self.LIVE_1
+        assert switcher.sequence_file.read_text() == listed
         out = capsys.readouterr().out
         assert "Already on" in out and "Account-1" in out
         assert "cswap --switch-to 1 --force" in out
@@ -18457,3 +18460,25 @@ class TestLoginRestore:
         command._restore_active_login()
 
         assert self._live(command) == ("rt-d", self.D[1])
+
+    @pytest.mark.parametrize("command", ["switch_to", "best", "rotation"])
+    def test_a_switch_that_stays_on_the_login_is_kept(
+        self, temp_home: Path, sample_sequence_data: dict, command: str
+    ):
+        s = self._switcher(sample_sequence_data)
+        self._stored(s)
+        if command == "rotation":  # only a list naming D twice rotates onto D
+            data = s._get_sequence_data()
+            data["sequence"] = [1, 1]
+            s._write_json(s.sequence_file, data)
+        usage = {"1": {"five_hour": {"pct": 3}}, "2": {"five_hour": {"pct": 50}}}
+
+        with patch.object(s, "_usage_by_account", return_value=usage):
+            if command == "switch_to":
+                s.switch_to("1")
+            else:
+                s.switch(strategy="best" if command == "best" else None)
+        s._restore_active_login()
+
+        assert self._live(s) == ("rt-d", self.D[1])
+        assert s._get_sequence_data()["activeAccountNumber"] == 1

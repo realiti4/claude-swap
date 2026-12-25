@@ -8595,6 +8595,7 @@ class ClaudeAccountSwitcher:
                 ))
                 return None
             if note == "stay":
+                self._record_chosen_account(current_num)
                 if json_output:
                     return self._switch_noop(
                         strategy=strategy_label, reason="already-best",
@@ -8746,6 +8747,7 @@ class ClaudeAccountSwitcher:
                 next_account, current_email
             )
             if action != "reconcile":
+                self._record_chosen_account(next_account)
                 if json_output:
                     return self._switch_noop(
                         strategy=strategy_label,
@@ -8855,6 +8857,7 @@ class ClaudeAccountSwitcher:
                         target_account, email
                     )
                 if cur_slot == target_account and action != "reconcile":
+                    self._record_chosen_account(target_account)
                     ref = account_ref(int(target_account), email)
                     if not json_output:
                         print(
@@ -8892,6 +8895,38 @@ class ClaudeAccountSwitcher:
                 f"Activated Account-{to['number']} ({to['email']}) from stored backup"
             )
         return result
+
+    def _record_chosen_account(self, num: str) -> None:
+        """Record ``num`` as the active account when a switch command finds
+        its login live already. After a ``/login`` as ``num`` the list still
+        names another account, which :meth:`_restore_active_login` would put
+        back. A failure is only logged: the command's answer stands.
+        """
+        if str((self._get_sequence_data() or {}).get("activeAccountNumber")) == num:
+            return
+        try:
+            # A `cswap run` shell's live login is the session's own.
+            self._refuse_session_shell()
+            with FileLock(self.lock_file):
+                data = self._get_sequence_data() or {}
+                identity = self._get_current_account()
+                if identity is None:
+                    return
+                slot, read = self._active_slot(data, identity, cached=False)
+                # The config's name alone is not the login.
+                if slot != num or read is None or not read.value or (
+                    read.degraded or read.keychain_unavailable
+                ):
+                    return
+                data["activeAccountNumber"] = int(num)
+                data["lastUpdated"] = get_timestamp()
+                self._write_json(self.sequence_file, data)
+        except SwitchError:
+            return
+        except Exception:
+            self._logger.warning(
+                "Recording account %s as active failed", num, exc_info=True
+            )
 
     def _live_matches_slot_backup(self, slot: str, email: str) -> bool:
         """Whether the live credential is provably the slot's stored lineage.
