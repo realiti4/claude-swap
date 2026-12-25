@@ -164,17 +164,18 @@ def _pin_command(argv: list[str]) -> None:
             from claude_swap import pin
 
             parser = argparse.ArgumentParser(prog=prog, epilog=why)
-            for flag in ("--clear", "--everywhere", "--heal", "--ensure", "--debug"):
+            for flag in ("--clear", "--everywhere", "--heal", "--ensure",
+                         "--state", "--debug"):
                 parser.add_argument(flag, action="store_true")
             args, rest = parser.parse_known_args(argv)
-            if rest or not (args.clear or args.heal or args.ensure):
+            if rest or not (args.clear or args.heal or args.ensure or args.state):
                 error(why)
                 sys.exit(1)
 
             def command(switcher, args):
                 return pin.run(
                     switcher, None, clear=args.clear, heal_only=args.heal,
-                    ensure=args.ensure, everywhere=args.everywhere)
+                    ensure=args.ensure, everywhere=args.everywhere, state=args.state)
 
         switcher = ClaudeAccountSwitcher(debug=args.debug)
         # Asked, not guarded: the guard prints, and `--ensure` is silent.

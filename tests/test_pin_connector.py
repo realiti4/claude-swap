@@ -239,7 +239,7 @@ def test_a_port_without_a_receipt_is_named_and_never_called_cleared(
 
     assert pin.run(switcher, None, ensure=True) == 0
     assert capsys.readouterr() == ("", "")
-    assert pin.run(switcher, None, state=True) == 0
+    assert pin_command("--state") == 0
     assert capsys.readouterr().out == "NOT-OK\n"
     assert pin.run(switcher, None, clear=True) == 1
     said = capsys.readouterr().out
