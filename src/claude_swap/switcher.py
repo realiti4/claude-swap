@@ -2990,16 +2990,17 @@ class ClaudeAccountSwitcher:
 
         Call it with no lock held, and for a successor only once it is durable:
         the GET must not widen the window between the grant POST and the
-        persist. The write back is a fingerprint CAS under the slot lock: a
-        newer generation that landed meanwhile keeps the slot. Best effort.
+        persist. The write back is a compare-and-swap under the slot lock: a
+        slot that differs from ``creds`` in more than the tier keys keeps what
+        it holds. Best effort.
         """
         try:
             filled = oauth.fill_missing_tier(creds)
             if filled != creds:
                 with FileLock(self.lock_file):
-                    if oauth.credential_fingerprint(
-                        self._read_account_credentials(account_num, email)
-                    ) == oauth.credential_fingerprint(creds):
+                    if oauth.equal_but_tier(
+                        self._read_account_credentials(account_num, email), creds
+                    ):
                         self._write_account_credentials(
                             account_num, email, filled
                         )

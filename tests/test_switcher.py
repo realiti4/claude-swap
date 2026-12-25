@@ -14593,13 +14593,15 @@ class TestConsumeGate:
             assert (blob["subscriptionType"], blob["rateLimitTier"]) == ("max", "t20")
             assert blob["refreshToken"] == "rt-new"
 
-    def test_gate_drops_the_tier_fill_when_the_lineage_moved_during_the_get(
-        self, temp_home: Path, sample_sequence_data: dict
+    @pytest.mark.parametrize("refresh_token", ["rt-racer", "rt-new"],
+                             ids=["new-refresh-token", "same-refresh-token"])
+    def test_gate_drops_the_tier_fill_when_the_slot_moved_during_the_get(
+        self, temp_home: Path, sample_sequence_data: dict, refresh_token: str
     ):
         s = self._switcher(sample_sequence_data)
         s._write_account_credentials("1", "test@example.com", self._OLD)
         racer = json.dumps({"claudeAiOauth": {
-            "accessToken": "sk-racer", "refreshToken": "rt-racer",
+            "accessToken": "sk-racer", "refreshToken": refresh_token,
             "expiresAt": 8888888888000,
         }})
 
