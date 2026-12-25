@@ -3005,7 +3005,6 @@ class ClaudeAccountSwitcher:
         from claude_swap.session import (
             is_session_stale,
             mark_session_stale,
-            read_config_dir_credentials,
             read_session_credentials,
             session_dir_for,
             session_identity_drifted,
@@ -3103,14 +3102,7 @@ class ClaudeAccountSwitcher:
                 spent_profile = None
                 if not self._live_session_pids(account_num, email):
                     sdir = session_dir_for(self.backup_dir, account_num, email)
-                    try:
-                        profile = read_config_dir_credentials(
-                            str(sdir), strict_keychain=True
-                        )
-                        markable = sdir
-                    except CredentialReadError:
-                        # A mark has `cswap run` delete an item that may be newer.
-                        profile, markable = read_session_credentials(sdir), None
+                    profile = read_session_credentials(sdir)
                     prof_oauth = (
                         oauth.extract_oauth_data(profile) if profile else None
                     )
@@ -3150,7 +3142,7 @@ class ClaudeAccountSwitcher:
                         and oauth.credential_fingerprint(profile)
                         == oauth.credential_fingerprint(refresh_input)
                     ):
-                        spent_profile = markable
+                        spent_profile = sdir
                 consumed_fp = oauth.credential_fingerprint(refresh_input)
         except LockError:
             # Nothing consumed yet — a holder (switch, collector, CC) owns
@@ -3237,18 +3229,6 @@ class ClaudeAccountSwitcher:
                 "renewal to Claude Code.", account_num,
             )
             return oauth.RefreshOutcome(None, "live-login", None, consumed_fp)
-
-        # Marked only here, past every deferral above: a mark makes the next
-        # `cswap run` re-bootstrap through this gate, so one without a POST adds
-        # one. Every exit below leaves the profile on the spent grant until the
-        # persist invalidates it, and `setup_session` checks reuse before the
-        # gate that would adopt a stash.
-        if spent_profile is not None and not mark_session_stale(spent_profile):
-            self._logger.error(
-                "Account %s's session profile could not be marked stale "
-                "before its grant was consumed; it may stay reusable on a "
-                "spent grant if the persist fails.", account_num,
-            )
 
         # Every POST is bracketed in the log: this line, then one line for how
         # it ended (saved, stashed, or no successor). A start with no line
@@ -3349,6 +3329,17 @@ class ClaudeAccountSwitcher:
                 if early_entry_id is None:
                     self._unpersisted[account_num] = (
                         consumed_fp, result.credentials
+                    )
+                # The profile still holds the grant the server just took, and
+                # `setup_session` checks reuse before the gate that would
+                # adopt the successor.
+                if spent_profile is not None and not mark_session_stale(
+                    spent_profile
+                ):
+                    self._logger.error(
+                        "Account %s's session profile could not be marked "
+                        "stale; it may stay reusable on a spent grant if the "
+                        "persist fails.", account_num,
                     )
             try:
                 with FileLock(self.lock_file):
@@ -3568,9 +3559,10 @@ class ClaudeAccountSwitcher:
     def _retire_stash_entry(self, entry_id: str, account_num: str) -> None:
         """Drop one stash entry as housekeeping. Never fatal.
 
-        Every call site is inside the adopt scan, and the one that matters
-        runs AFTER ``_write_account_credentials`` has already advanced the
-        slot. ``_remove_unclaimed_credential`` can raise there -- its manifest
+        Every call site is in the adopt scan, or in the gate once a durable
+        write holds the successor. The one that matters runs AFTER
+        ``_write_account_credentials`` has already advanced the slot.
+        ``_remove_unclaimed_credential`` can raise there -- its manifest
         rewrite ends in ``atomic_write_json`` (``OSError`` on a full disk or a
         read-only mount) under a lock that can time out (``LockError``) -- and
         a raise escaping a COMPLETED adoption is read by

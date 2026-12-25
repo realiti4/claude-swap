@@ -14634,25 +14634,26 @@ class TestConsumeGate:
             "nothing keeps `cswap run` from reusing it"
         )
 
-    def test_a_profile_with_an_unreadable_item_is_not_marked_stale(
-        self, temp_home: Path, sample_sequence_data: dict, monkeypatch,
+    def test_a_login_renewed_after_a_failed_post_is_still_adopted(
+        self, temp_home: Path, sample_sequence_data: dict
     ):
-        """The item may hold a newer login than a seed level with the backup,
-        and a mark has the next `cswap run` delete it."""
-        from claude_swap.session import is_session_stale
+        """A POST that brought no successor spent nothing, so a login a claude
+        renews in the profile afterwards is the one the next pass sends."""
         s = self._switcher(sample_sequence_data)
         s._write_account_credentials("1", "test@example.com", self._OLD)
-        sdir = self._profile_holding(s, self._OLD)
-        monkeypatch.setattr(Platform, "detect", lambda: Platform.MACOS)
-        monkeypatch.setattr(macos_keychain, "get_password", _raise_locked)
+        self._profile_holding(s, self._OLD)
 
         with patch("claude_swap.oauth.try_refresh_oauth_credentials",
                    return_value=oauth.RefreshOutcome(None, "transient")) as post, \
              patch.object(s, "_live_session_pids", return_value=[]):
             s.consume_backup_grant("1", "test@example.com", self._OLD)
+            self._profile_holding(s, self._AHEAD)
+            s.consume_backup_grant("1", "test@example.com", self._OLD)
 
-        post.assert_called_once()
-        assert not is_session_stale(sdir)
+        assert [c.args[0] for c in post.call_args_list] == [
+            self._OLD, self._AHEAD]
+        assert s._read_account_credentials(
+            "1", "test@example.com") == self._AHEAD
 
     def _gate_one(self, s):
         with patch(
@@ -16551,8 +16552,12 @@ class TestGateUltraReviewFixes:
         `except BaseException` arm below it and stashed via the reasoned
         `stash_successor` call, not escape uncaught (which would lose the
         successor outright, since nothing else has stashed anything yet)."""
+        from claude_swap.session import is_session_stale, session_dir_for
         s = self._switcher(sample_sequence_data)
         s._write_account_credentials("1", "test@example.com", self._OLD)
+        sdir = session_dir_for(s.backup_dir, "1", "test@example.com")
+        sdir.mkdir(parents=True)
+        (sdir / ".credentials.json").write_text(self._OLD)
 
         real_stash = s._store._write_unclaimed_credential
         state = {"calls": 0}
@@ -16580,6 +16585,7 @@ class TestGateUltraReviewFixes:
         (entry,) = entries.values()
         assert entry["reason"] == "consume-gate-interrupted"
         assert entry["consumedFp"] == oauth.credential_fingerprint(self._OLD)
+        assert is_session_stale(sdir), "the profile holds the spent grant"
 
     def test_second_interrupt_during_the_stash_attempt_still_reraises_the_first(
         self, temp_home: Path, sample_sequence_data: dict, monkeypatch, caplog

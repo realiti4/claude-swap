@@ -1256,9 +1256,9 @@ class SessionManager:
                 # the rest.
                 #
                 # NOT stashed (`consume-gate-unpersisted`, where the persist
-                # AND the stash both failed): retrying POSTs the spent
-                # predecessor and earns a strike. The successor survived only
-                # in this return value, which the raise discards — saying
+                # AND the stash both failed): a new run POSTs the spent
+                # predecessor and earns a strike. The successor was held only
+                # in this process's memory, which ends with the raise, so
                 # "nothing was lost" there would be false on both counts. The
                 # remedy is the storage failure, which is what the gate's own
                 # ERROR log at that site already says.
