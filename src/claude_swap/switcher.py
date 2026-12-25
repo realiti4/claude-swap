@@ -8846,6 +8846,7 @@ class ClaudeAccountSwitcher:
         # ``/login``): left as it is, :meth:`_restore_active_login` would put
         # that other account back.
         provenance: dict | None = None
+        relist = False
         if not force and data:
             identity = self._get_current_account()
             if identity is not None:
@@ -8895,6 +8896,7 @@ class ClaudeAccountSwitcher:
             emit_output=not json_output,
             force_activate=force,
             provenance=provenance,
+            live_was_stored=relist,
         )
         result = self._switch_result_from_op(op, "direct") if json_output else None
         # A forced self-activation really rewrote the live credentials from the
@@ -9608,6 +9610,7 @@ class ClaudeAccountSwitcher:
         emit_output: bool = True,
         force_activate: bool = False,
         provenance: dict | None = None,
+        live_was_stored: bool = False,
     ) -> dict:
         """Perform the actual account switch with transaction support.
 
@@ -9793,6 +9796,23 @@ class ClaudeAccountSwitcher:
                 raise ConfigError("Claude config file not found")
             except PermissionError:
                 raise ConfigError("Permission denied reading Claude config")
+
+            # ``live_was_stored``: this switch is there to record the target,
+            # whose stored login was live. Renewed while the locks were waited
+            # for, the live one can be taken for the outgoing account's and
+            # the older stored one written over it.
+            if (
+                live_was_stored
+                and candidate_slot == target_account
+                and oauth.credential_fingerprint(original_creds)
+                != oauth.credential_fingerprint(
+                    self._read_account_credentials(target_account, target_email)
+                )
+            ):
+                raise SwitchError(
+                    f"The login of Account-{target_account} ({target_email}) "
+                    "changed just now. Nothing was switched; run the command again."
+                )
 
             transaction = SwitchTransaction(
                 original_credentials=original_creds,

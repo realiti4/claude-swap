@@ -8290,44 +8290,11 @@ class TestSettleWiring:
     """A usage pass can put the recorded account's login back in the middle of
     a tick, which then decides nothing."""
 
-    def test_tick_bails_when_the_collect_pass_itself_moves_the_identity(
-        self, temp_home: Path
-    ):
-        h = EngineHarness(temp_home)
-        for num, email in ((1, "a@example.com"), (2, "b@example.com"),
-                           (3, "c@example.com")):
-            h.seed(num, email, expires_at=9_999_999_999_000)
-        # Account 2's login is live and stored; this process saw account 1.
-        login = h.switcher._read_account_credentials("2", "b@example.com")
-        h.switcher._write_credentials(login)
-        (h.temp_home / ".claude.json").write_text(json.dumps({
-            "oauthAccount": {"emailAddress": "b@example.com",
-                             "accountUuid": "uuid-2"},
-        }))
-        h.switcher._seen_active_live = ("1", "a@example.com", "")
-        entries = {
-            num: _entry_for(_usage(pct), h.clock.now)
-            for num, pct in (("1", 10), ("2", 100), ("3", 5))
-        }
-
-        def collect(*args, **kwargs):
-            h.switcher._restore_active_login()
-            return entries
-
-        with patch.object(
-            h.switcher, "usage_entries_by_account", side_effect=collect
-        ), patch.object(h.engine, "_perform") as perform:
-            outcome = h.engine.tick()
-
-        perform.assert_not_called()
-        assert outcome is TickOutcome.NO_ACTION
-        assert [(e.kind, e.reason) for e in h.events] == [
-            ("no-switch", "login-restored")
-        ]
-        assert h.switcher.current_account_number() == "1"
-
-    def test_a_restore_late_in_the_tick_holds_that_tick_only(
-        self, temp_home: Path
+    @pytest.mark.parametrize("on_refetch, kinds", [
+        (False, ["no-switch"]), (True, ["poll", "no-switch"]),
+    ], ids=["first_pass", "refetch"])
+    def test_a_restore_in_a_usage_pass_holds_that_tick_only(
+        self, temp_home: Path, on_refetch: bool, kinds: list[str]
     ):
         """The consume-first refetch can restore too, even with nobody left to
         rank. A restore made between two ticks holds neither."""
@@ -8341,7 +8308,7 @@ class TestSettleWiring:
 
         def collect(fetch=None, **_kwargs):
             view = stored
-            if fetch == {"1", "2"}:  # the refetch before a switch
+            if (fetch == {"1", "2"}) is on_refetch:  # {1, 2} is the refetch
                 h.switcher._restored_login_to = "1"
                 view = {**stored, "2": _usage7(100, 100, _R_SOON)}
             return {
@@ -8353,7 +8320,7 @@ class TestSettleWiring:
             h.switcher, "usage_entries_by_account", side_effect=collect
         ):
             assert h.engine.tick() is TickOutcome.NO_ACTION
-        assert [e.kind for e in h.events] == ["poll", "no-switch"]
+        assert [e.kind for e in h.events] == kinds
         assert h.events[-1].reason == "login-restored"
 
         h.switcher._restored_login_to = "1"

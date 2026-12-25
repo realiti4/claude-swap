@@ -12790,6 +12790,7 @@ class TestSwitchRemoveGatesAcceptAlias:
             switcher.switch_to("dev")
         perform.assert_called_once_with(
             "2", emit_output=True, force_activate=False, provenance=None,
+            live_was_stored=False,
         )
 
     def test_switch_to_unknown_alias_raises_account_not_found_not_validation(
@@ -18408,6 +18409,9 @@ class TestLoginRestore:
 
         activate.assert_not_called()
         assert "login back failed" not in caplog.text
+        if condition == "degraded_live":  # nor does `switch` act on that read
+            assert s.switch_to("1", json_output=True)["reason"] == "already-active"
+            assert s._get_sequence_data()["activeAccountNumber"] == 2
 
     @pytest.mark.parametrize("email", [None, "x@example.com"])
     def test_a_slot_that_lost_the_account_seen_live(
@@ -18461,21 +18465,31 @@ class TestLoginRestore:
 
         assert self._live(command) == ("rt-d", self.D[1])
 
-    @pytest.mark.parametrize("a_is_back", [False, True], ids=["d_live", "a_back"])
+    @pytest.mark.parametrize("between", ["nothing", "a_is_back", "d_renewed"])
     def test_switch_to_the_account_signed_in_to_is_kept(
-        self, temp_home: Path, sample_sequence_data: dict, monkeypatch, a_is_back
+        self, temp_home: Path, sample_sequence_data: dict, monkeypatch, between
     ):
         s = self._switcher(sample_sequence_data)
-        self._stored(s)
+        login = self._stored(s)
         check = s._self_switch_action
 
         def checked(*args):
-            answer = check(*args)
-            if a_is_back:  # before the switch takes its locks
+            answer = check(*args)  # the switch has not taken its locks yet
+            if between == "a_is_back":
                 self._sign_in(s, self.A, self._creds("a"))
+            elif between == "d_renewed":
+                s._write_credentials(self._creds("d2"))
             return answer
 
         monkeypatch.setattr(s, "_self_switch_action", checked)
+
+        if between == "d_renewed":
+            with pytest.raises(SwitchError, match="run the command again"):
+                s.switch_to("1", json_output=True)
+            assert self._live(s) == ("rt-d2", self.D[1])
+            assert s._read_account_credentials(*self.D[:2]) == login
+            assert s._get_sequence_data()["activeAccountNumber"] == 2
+            return
 
         result = s.switch_to("1", json_output=True)
         s._restore_active_login()
@@ -18483,4 +18497,4 @@ class TestLoginRestore:
         assert self._live(s) == ("rt-d", self.D[1])
         assert s._get_sequence_data()["activeAccountNumber"] == 1
         assert s._read_account_credentials(*self.A[:2]) == self._creds("a")
-        assert result["from"]["number"] == (2 if a_is_back else 1)
+        assert result["from"]["number"] == (2 if between == "a_is_back" else 1)
