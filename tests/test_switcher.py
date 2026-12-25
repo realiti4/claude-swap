@@ -16306,6 +16306,75 @@ class TestActiveSlotStrikeParity:
             s._fetch_active_usage("2", "b@example.com", fresh)
         resync.assert_not_called()
 
+    @pytest.mark.parametrize("differs_from_backup", [True, False])
+    def test_degraded_read_logs_ignored_only_when_it_differs_from_the_backup(
+        self, temp_home: Path, mock_claude_config: Path,
+        sample_sequence_data: dict, caplog, differs_from_backup: bool,
+    ):
+        """The "ignored: degraded read" line must not fire every
+        pass -- only when the live credential actually differs from the
+        slot's own backup; the steady state (live already matches it) is
+        not a detected login and must produce no line."""
+        import logging
+        from claude_swap.oauth import UsageOutcome
+        sample_sequence_data["accounts"]["2"]["email"] = "b@example.com"
+        s = ClaudeAccountSwitcher()
+        s._setup_directories()
+        s._write_json(s.sequence_file, sample_sequence_data)
+        live = json.dumps({
+            "claudeAiOauth": {"accessToken": "sk-live", "refreshToken": "rt-live",
+                              "expiresAt": 9999999999000}})
+        backup = json.dumps({
+            "claudeAiOauth": {"accessToken": "sk-backup", "refreshToken": "rt-backup",
+                              "expiresAt": 9999999999000}}) if differs_from_backup else live
+        s._write_account_credentials("2", "b@example.com", backup)
+        s._record_active_verdict(ActiveCredentials("", False, True))
+        with patch(
+            "claude_swap.oauth.try_fetch_usage_for_account",
+            return_value=UsageOutcome({"five_hour": {"utilization": 10}}),
+        ), caplog.at_level(logging.INFO, logger="claude-swap"):
+            s._fetch_active_usage("2", "b@example.com", live)
+        lines = [
+            r.getMessage() for r in caplog.records
+            if "ignored: degraded read" in r.getMessage()
+        ]
+        if differs_from_backup:
+            assert len(lines) == 1, f"expected one line, got {lines}"
+        else:
+            assert lines == [], f"expected no line in the steady state, got {lines}"
+
+    @pytest.mark.parametrize("degraded", [True, False])
+    def test_an_expired_login_held_off_the_fetch_is_logged_only_when_degraded(
+        self, temp_home: Path, mock_claude_config: Path,
+        sample_sequence_data: dict, caplog, degraded: bool,
+    ):
+        """A pass that does not fetch the active slot reports its expired
+        login. It was ignored only if the read was degraded, and then one line
+        says so, however many passes see it."""
+        import logging
+        sample_sequence_data["accounts"]["2"]["email"] = "b@example.com"
+        s = ClaudeAccountSwitcher()
+        s._setup_directories()
+        s._write_json(s.sequence_file, sample_sequence_data)
+        live, backup = (json.dumps({"claudeAiOauth": {
+            "accessToken": f"sk-{n}", "refreshToken": f"rt-{n}",
+            "expiresAt": 1000}}) for n in ("live", "backup"))
+        s._write_account_credentials("2", "b@example.com", backup)
+        s._record_active_verdict(ActiveCredentials(live, False, degraded))
+        info = [(2, "b@example.com", "", "", True, live, "")]
+
+        with patch.object(s, "current_account_number", return_value="2"), \
+             caplog.at_level(logging.INFO, logger="claude-swap"):
+            s._collect_usage_entries(info, fetch=set())
+            s._collect_usage_entries(info, fetch=set())
+
+        lines = [
+            r.getMessage() for r in caplog.records
+            if "ignored: degraded read" in r.getMessage()
+        ]
+        assert len(lines) == (1 if degraded else 0), lines
+        assert not any("sk-live" in line or "rt-live" in line for line in lines)
+
 
 class TestActiveReloginRecovery:
     """Issue #456: logging in again with Claude Code replaces the live login
