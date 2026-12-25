@@ -552,11 +552,11 @@ def _warn_grant_fate_unknown(credentials: str, what: str) -> None:
     bytes gets invalid_grant. WARNING is a level the default log keeps, so
     that later strike can be traced back to this exchange.
 
-    This module is not told which account it serves, so the line carries the
-    head of the credential fingerprint ("sha256:" and 12 hex digits): the
-    value the usage store writes as ``struckFingerprint``. ``what`` is a
-    status or an exception type name, never a repr: a decode error's repr is
-    the reply body, and a reply body can hold tokens.
+    The line carries the head of the credential fingerprint ("sha256:" and
+    12 hex digits) because that is the value the usage store writes as
+    ``struckFingerprint``. ``what`` is a status or an exception type name,
+    never a repr: a decode error's repr is the reply body, and a reply body
+    can hold tokens.
     """
     _logger.warning(
         "OAuth refresh for %s got no usable reply (%s). The refresh token "
