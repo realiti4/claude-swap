@@ -651,11 +651,11 @@ def import_accounts(
                     )
             overwritten += 1
         elif outcome == "replaced":
-            # Describe the observed trigger (the refused refresh), not the
+            # Describe the observed trigger (the failed refresh), not the
             # token itself: a stale verdict can sit over newer working creds.
             _eprint(
-                f"Replaced {entry['email']} (slot {target_num}: the last "
-                "refresh of its stored login was refused)"
+                f"Replaced {entry['email']} (slot {target_num}: a refresh of "
+                "its stored login failed)"
             )
             replaced += 1
         else:
