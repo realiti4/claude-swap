@@ -443,15 +443,18 @@ def try_refresh_oauth_credentials(
             and not isinstance(expires_in, bool)
             # False for Infinity and NaN, and makes no float of a huge int:
             # a raise here would lose the successor.
-            and abs(expires_in) < 1e12
+            and 0 < expires_in < 1e11
         ):
             oauth["expiresAt"] = now_ms + int(expires_in) * 1000
         else:
-            # No usable access token or lifetime: the grant is spent, so
-            # store it as expired and the next use refreshes with the token
-            # captured above.
-            # ``now``, not 0: the higher ``expiresAt`` marks the newer login.
-            oauth["expiresAt"] = now_ms
+            # No usable access token or lifetime. The higher ``expiresAt`` marks
+            # the newer login, so it is never below the old one: where that had
+            # passed or was about to, the login reads as expired and the next
+            # use refreshes.
+            old = oauth.get("expiresAt")
+            oauth["expiresAt"] = (
+                max(now_ms, old + 1) if isinstance(old, (int, float)) else now_ms
+            )
         scope = resp_data.get("scope")
         if isinstance(scope, str) and scope:
             oauth["scopes"] = scope.split()

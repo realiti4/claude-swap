@@ -1154,16 +1154,29 @@ class TestTryRefreshOAuthCredentials:
         assert rotated["accessToken"] == access_token
         assert oauth.is_oauth_token_expired(rotated["expiresAt"])
 
-    def test_a_kept_refresh_token_is_stored_expired_but_newer(self):
+    @pytest.mark.parametrize(
+        "old_in_ms,fields,reads_expired",
+        [
+            (-60_000, {}, True),
+            (120_000, {}, True),
+            (3_600_000, {}, False),
+            (-60_000, {"access_token": "new-access", "expires_in": -3600}, True),
+        ],
+        ids=["passed", "about-to-pass", "hours-ahead", "negative-lifetime"],
+    )
+    def test_a_kept_refresh_token_is_stored_newer(
+        self, old_in_ms, fields, reads_expired
+    ):
         """The higher ``expiresAt`` marks the newer login, so the stored value
-        must sort after the one it replaces."""
-        old_ms = int(datetime.now(timezone.utc).timestamp() * 1000) - 60_000
+        must sort after the one it replaces. It reads as expired where that one
+        had passed or was about to."""
+        old_ms = int(datetime.now(timezone.utc).timestamp() * 1000) + old_in_ms
         creds = json.loads(self._make_credentials())
         creds["claudeAiOauth"]["expiresAt"] = old_ms
 
         # A ``scope`` that is no string leaves the stored scopes.
         outcome = self._answered_200(
-            {"refresh_token": "new-refresh", "scope": ["user:profile"]},
+            {"refresh_token": "new-refresh", "scope": ["user:profile"], **fields},
             json.dumps(creds),
         )
 
@@ -1171,7 +1184,7 @@ class TestTryRefreshOAuthCredentials:
         rotated = json.loads(outcome.credentials)["claudeAiOauth"]
         assert rotated["scopes"] == creds["claudeAiOauth"]["scopes"]
         assert rotated["expiresAt"] > old_ms
-        assert oauth.is_oauth_token_expired(rotated["expiresAt"])
+        assert oauth.is_oauth_token_expired(rotated["expiresAt"]) is reads_expired
 
     @pytest.mark.parametrize(
         "body", [[], {"access_token": "", "refresh_token": "", "expires_in": 3600}]
