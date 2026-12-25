@@ -436,7 +436,8 @@ class CredentialStore:
         # Whether the current pin came from the OAuth write fallback, i.e. it
         # points at ``.credentials.json``. The managed-key fallback pins too,
         # but onto ``primaryApiKey`` — a different file, and no reason to
-        # expect the OAuth one. See _lift_pin_if_oauth_file_gone.
+        # expect the OAuth one. A landing's clear sets it too: the next login
+        # is Claude Code's to save. See _lift_pin_if_oauth_file_gone.
         self._pinned_to_oauth_file: bool = False
         # The menu bar's display worker and its engine thread share one store;
         # the lift's check-then-reset must not interleave with a fresh pin.
@@ -553,10 +554,11 @@ class CredentialStore:
         self._keychain_disabled_until = 0.0
         self._file_mode_is_ours = True
         self._residual_verdict = residual_cleared
-        # Only the OAuth write fallback may mark a pin as liftable, and it does
-        # so right after this call. Every other pin (the managed-key fallback,
-        # whose residual is the "Claude Code" item) resets it here, so a stale
-        # True can never lift a pin it does not describe.
+        # Only the OAuth write fallback may mark a new pin as liftable, right
+        # after this call (a landing's clear sets it later). Every other pin
+        # (the managed-key fallback, whose residual is the "Claude Code" item)
+        # resets it here, so a stale True can never lift a pin it does not
+        # describe.
         self._pinned_to_oauth_file = False
         if residual_cleared:
             # Settle what happened before; later failures are the flags'

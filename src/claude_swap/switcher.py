@@ -9544,12 +9544,14 @@ class ClaudeAccountSwitcher:
                 ) from e
 
             before = self._store._read_active_credentials()
-            if before.value is None or before.degraded:
+            # The item too: under a pinned file mode `before` is the file alone.
+            again, unread = self._store._read_active_oauth_keychain()
+            if before.value is None or before.degraded or unread:
                 raise SwitchError(
                     "The live login could not be read again, so it was left "
                     "in place and nothing was switched. Retry."
                 )
-            if before.value != live:
+            if (before.value, again) != (live, item):
                 # A `/login` landed meanwhile. Clearing would delete it.
                 raise SwitchError(
                     "The live login changed during the switch and was left in "
@@ -9565,8 +9567,8 @@ class ClaudeAccountSwitcher:
         gone = self._store._clear_oauth_credential(lift_pin=True)
         # Both, and both verdicts: a managed key left live keeps billing.
         gone = self._store._clear_managed_key() and gone
-        # A read alone misses a survivor under a pinned file mode, where the
-        # Keychain is not asked; the deletes' verdicts cover that.
+        # A read alone misses a survivor in a Keychain cooldown, which reads
+        # the file and can report nothing wrong; the deletes' verdicts cover it.
         post = self._store._read_active_credentials()
         if post.value != "" or post.keychain_unavailable or not gone:
             keys_left, unread = self._store._read_managed_keys()

@@ -18521,10 +18521,12 @@ class TestALandingThatFailsLeavesWhatWasThere:
     @pytest.mark.parametrize("survivor", [
         "Claude Code-credentials", "Claude Code",
     ], ids=["login", "managed-key"])
-    def test_a_survivor_under_a_pinned_file_mode_is_not_a_cleared_slot(
+    def test_a_survivor_in_a_keychain_cooldown_is_not_a_cleared_slot(
         self, temp_home: Path, block_real_keychain, monkeypatch, survivor: str,
     ):
-        """No later read asks the Keychain, so the deletes' verdicts count."""
+        """In a cooldown whose failure a later success has settled, the read
+        after the clear stays on the file and reports nothing wrong, so only
+        the deletes' verdicts see the survivor."""
         s = _empty_slot_world(temp_home)
         s.platform = Platform.MACOS
         item = (survivor, macos_keychain.keychain_account_name())
@@ -18537,10 +18539,15 @@ class TestALandingThatFailsLeavesWhatWasThere:
             delete(service, account)
 
         monkeypatch.setattr(macos_keychain, "delete_password", denied)
-        s._store._pin_file_mode(residual_cleared=True)
+        s._store._keychain_usable_cache = False
+        s._store._keychain_disabled_until = time.monotonic() + 3600
 
+        # Past `switch_to`: a cooldown this early would refuse the target read.
         with pytest.raises(SwitchError, match="partly cleared"):
-            s.switch_to("2", json_output=True)
+            s._switch_to_empty_slot(
+                "2", "b@example.com", {"number": 1}, {"number": 2},
+                s._get_sequence_data(),
+            )
 
         assert item in block_real_keychain.data
 
@@ -18583,6 +18590,45 @@ class TestALandingThatFailsLeavesWhatWasThere:
 
         live = newer if meanwhile == "another-login" else _LIVE_LOGIN
         assert _live_state(s) == (live, config, active)
+
+    @pytest.mark.parametrize("meanwhile, message", [
+        ("another-login", "changed during the switch"),
+        ("unreadable", "could not be read again"),
+    ])
+    def test_the_item_is_read_again_under_a_pinned_file_mode(
+        self, temp_home: Path, block_real_keychain, monkeypatch,
+        meanwhile: str, message: str,
+    ):
+        """The live read is the file alone there, and the clear deletes both."""
+        s = _empty_slot_world(temp_home)
+        s.platform = Platform.MACOS
+        s._store._pin_file_mode(residual_cleared=True)
+        before = _live_state(s)
+        write = s._write_json
+        read = macos_keychain.get_password
+
+        def locked(service, account):
+            if service == CLAUDE_CODE_KEYCHAIN_SERVICE:
+                raise KeychainError("locked")
+            return read(service, account)
+
+        def writing(path, data):
+            write(path, data)
+            if path != s.sequence_file:
+                return
+            if meanwhile == "another-login":
+                block_real_keychain.data[_keychain_item()] = _NEW_LOGIN
+            else:
+                monkeypatch.setattr(macos_keychain, "get_password", locked)
+
+        with patch.object(s, "_write_json", writing), pytest.raises(
+            SwitchError, match=message
+        ):
+            s.switch_to("2", json_output=True)
+
+        assert _live_state(s) == before
+        if meanwhile == "another-login":
+            assert block_real_keychain.data[_keychain_item()] == _NEW_LOGIN
 
     def test_a_config_written_meanwhile_is_not_rolled_back(self, temp_home: Path):
         s = _empty_slot_world(temp_home)
