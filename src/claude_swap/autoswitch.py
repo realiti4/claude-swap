@@ -1644,6 +1644,9 @@ class AutoSwitchEngine:
             entries = self.switcher.usage_entries_by_account(
                 fetch={current, *candidates}
             )
+            # This pass fetches the live login too, so it can restore.
+            if self._login_restored():
+                return TickOutcome.NO_ACTION
             usage = {num: entry.decision_value() for num, entry in entries.items()}
             headroom = _headroom_by_account(usage, self._models)
             active_headroom = headroom.get(current)
@@ -1779,9 +1782,6 @@ class AutoSwitchEngine:
                 scale=settings.threshold,
             ),
         )
-        # A later usage pass of this tick can have restored it too.
-        if self._login_restored():
-            return TickOutcome.NO_ACTION
         transient_failure = False
         systemic = ""
         for num in ordered:

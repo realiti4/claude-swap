@@ -8304,7 +8304,7 @@ class TestSettleWiring:
             "oauthAccount": {"emailAddress": "b@example.com",
                              "accountUuid": "uuid-2"},
         }))
-        h.switcher._seen_active_live = "1"
+        h.switcher._seen_active_live = ("1", "a@example.com", "")
         entries = {
             num: _entry_for(_usage(pct), h.clock.now)
             for num, pct in (("1", 10), ("2", 100), ("3", 5))
@@ -8327,24 +8327,34 @@ class TestSettleWiring:
         assert h.switcher.current_account_number() == "1"
 
     def test_a_restore_late_in_the_tick_holds_that_tick_only(
-        self, harness: EngineHarness
+        self, temp_home: Path
     ):
-        """A later pass of the same tick can restore too. One made between two
-        ticks holds neither."""
-        usage = {"1": _usage(100), "2": _usage(5), "3": _usage(50)}
-        switchable = harness.switcher.switchable_account_numbers
+        """The consume-first refetch can restore too, even with nobody left to
+        rank. A restore made between two ticks holds neither."""
+        h = EngineHarness(temp_home, strategy="consume-first")
+        h.seed(1, "a@example.com")
+        h.seed(2, "b@example.com")
+        h.make_live("a@example.com", 1)
+        stored = {
+            "1": _usage7(20, 20, _R_LATER), "2": _usage7(10, 10, _R_SOON),
+        }
 
-        def restored_meanwhile():
-            harness.switcher._restored_login_to = "1"
-            return switchable()
+        def collect(fetch=None, **_kwargs):
+            view = stored
+            if fetch == {"1", "2"}:  # the refetch before a switch
+                h.switcher._restored_login_to = "1"
+                view = {**stored, "2": _usage7(100, 100, _R_SOON)}
+            return {
+                num: _entry_for(value, h.clock.now)
+                for num, value in view.items()
+            }
 
         with patch.object(
-            harness.switcher, "switchable_account_numbers",
-            side_effect=restored_meanwhile,
-        ), patch.object(harness.engine, "_perform") as perform:
-            assert harness.tick_with_usage(usage) is TickOutcome.NO_ACTION
-        perform.assert_not_called()
-        assert harness.events[-1].reason == "login-restored"
+            h.switcher, "usage_entries_by_account", side_effect=collect
+        ):
+            assert h.engine.tick() is TickOutcome.NO_ACTION
+        assert [e.kind for e in h.events] == ["poll", "no-switch"]
+        assert h.events[-1].reason == "login-restored"
 
-        harness.switcher._restored_login_to = "1"
-        assert harness.tick_with_usage(usage) is TickOutcome.SWITCHED
+        h.switcher._restored_login_to = "1"
+        assert h.tick_with_usage(stored) is TickOutcome.SWITCHED

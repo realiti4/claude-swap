@@ -72,7 +72,7 @@ cswap switch user@example.com
 cswap switch dev                # or by alias, once set with `cswap alias 2 dev`
 ```
 
-If you `/login` as another managed account while one is active, that login is kept in its own slot, and a dashboard, menu bar or `cswap auto` that was already running puts the active account's login back at a later usage check. To change accounts, use `cswap switch`.
+If you `/login` as another managed account while one is active, that login is kept in its own slot, and a dashboard, menu bar or `cswap auto` that was already running puts the active account's login back at a later usage check (not while a `cswap run` session is using that account). To change accounts, use `cswap switch`.
 
 Not sure which one? `cswap list` shows every account's plan, 5-hour and 7-day usage and reset times at a glance, and `cswap watch` keeps that view live in the [dashboard](#interactive-dashboard-tui):
 

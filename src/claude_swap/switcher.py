@@ -674,10 +674,11 @@ class ClaudeAccountSwitcher:
         # _SESSION_LOGIN_RECHECK_S. In-memory only.
         self._session_login_checks: dict[tuple[str, str], tuple[float, bool]] = {}
 
-        # The recorded active slot, once this process has seen its login live,
-        # and the slot whose login _restore_active_login last put back (the
-        # auto-switch engine clears it at the start of a tick).
-        self._seen_active_live: str | None = None
+        # The recorded active account (_account_key), once this process has
+        # seen its login live, and the slot whose login _restore_active_login
+        # last put back (the auto-switch engine clears it at the start of a
+        # tick).
+        self._seen_active_live: tuple[str, str | None, str] | None = None
         self._restored_login_to: str | None = None
 
         # Run any pending one-time data migrations (e.g. relocating Windows
@@ -4233,6 +4234,12 @@ class ClaudeAccountSwitcher:
         return None
 
     @staticmethod
+    def _account_key(data: dict, num: str) -> tuple[str, str | None, str]:
+        """Which account the list names under ``num``, not only which slot."""
+        account = data.get("accounts", {}).get(num, {})
+        return num, account.get("email"), account.get("organizationUuid", "") or ""
+
+    @staticmethod
     def _login_ids_fit_slot(
         account: dict, account_uuid: str, organization_uuid: str
     ) -> bool | None:
@@ -5884,7 +5891,7 @@ class ClaudeAccountSwitcher:
                 self._record_active_verdict(active)
                 recorded = str(data.get("activeAccountNumber"))
                 if creds and not active.degraded and str(num) == recorded:
-                    self._seen_active_live = recorded
+                    self._seen_active_live = self._account_key(data, recorded)
             else:
                 # Display read cache: this value feeds sentinels, token-status
                 # lines and the usage GET. Nothing writes or POSTs it — the
@@ -6784,14 +6791,19 @@ class ClaudeAccountSwitcher:
         another managed account, whose slot already stores that login.
 
         Only in a process that has seen the recorded account live: the list can
-        name an old account for months. The write stands on what is read under
-        the locks. A refusal or a held lock is not remembered; a later pass
-        asks again.
+        name an old account for months. Not while a ``cswap run`` session has
+        that account, or has rotated its login past the backup: one grant used
+        in two places ends in a sign-in prompt. The write stands on what is
+        read under the locks. A refusal or a held lock is not remembered; a
+        later pass asks again.
         """
+        from claude_swap.session import profile_is_quiescent
+
         data = self._get_sequence_data() or {}
         a_num = str(data.get("activeAccountNumber"))
+        seen = self._account_key(data, a_num)
         identity = self._get_current_account()
-        if a_num != self._seen_active_live or identity is None:
+        if seen != self._seen_active_live or identity is None:
             return
         if self._find_account_slot(data, *identity) in (None, a_num):
             return
@@ -6811,7 +6823,8 @@ class ClaudeAccountSwitcher:
             ):
                 data = self._get_sequence_data() or {}
                 identity = self._get_current_account()
-                if str(data.get("activeAccountNumber")) != a_num or not identity:
+                recorded = str(data.get("activeAccountNumber"))
+                if self._account_key(data, recorded) != seen or not identity:
                     return
                 d_num = self._find_account_slot(data, *identity)
                 if d_num in (None, a_num):
@@ -6830,7 +6843,7 @@ class ClaudeAccountSwitcher:
                 ) != oauth.credential_fingerprint(read.value):
                     return
                 account = data["accounts"][a_num]
-                email = account["email"]
+                _num, email, org_uuid = seen
                 backup = self._read_account_credentials(a_num, email)
                 stored = oauth.extract_oauth_data(backup) or {}
                 expires_at = stored.get("expiresAt")
@@ -6846,6 +6859,8 @@ class ClaudeAccountSwitcher:
                     or self._confirmed_foreign(
                         a_num, email, oauth.credential_fingerprint(backup) or ""
                     )
+                    or not profile_is_quiescent(self._session_dir(a_num, email))
+                    or self._session_profile_ahead(a_num, email, org_uuid)
                 ):
                     return
                 self._activate_stored_login(
