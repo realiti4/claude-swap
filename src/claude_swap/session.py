@@ -1352,6 +1352,20 @@ class SessionManager:
                 self._sync_sharing(session_dir, share, share_history)
                 return session_dir, account_num, email
 
+            # Seeding would overwrite the login a running session uses.
+            live, _ = scan_live_sessions(session_dir)
+            if live:
+                raise SessionError(
+                    f"Account-{account_num} ({email}): a session-mode Claude "
+                    f"instance is running in its session profile (PID "
+                    f"{', '.join(str(s.pid) for s in live)}), so nothing in the "
+                    "profile was changed. Exit it, then run this again. That "
+                    f"signs the profile in as Account-{account_num} over any "
+                    "login it holds for another account (a /login in the "
+                    "session), and cswap does not copy that login out: to store "
+                    "one for that account, sign in to it with cswap login "
+                    f"first.{session_details(live)}"
+                )
             self._bootstrap(session_dir, account_num, email, org_uuid)
             self._sync_sharing(session_dir, share, share_history)
 

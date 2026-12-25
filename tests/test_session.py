@@ -858,6 +858,46 @@ class TestBootstrap:
         assert not (session_dir / ".credentials.json").exists()
         assert (session_dir / "keep.txt").read_text() == "the profile's own file"
 
+    def test_a_live_profile_is_not_reseeded_over_another_accounts_login(
+        self, manager, seeded_switcher, auth_status_reads_profile, refresh_rotates,
+        monkeypatch,
+    ):
+        """After a /login inside a running session the probe answers that
+        account: the login stays until the session exits."""
+        # The host lookup runs `ps`, which the probe fake would answer.
+        monkeypatch.setattr(
+            session_mod, "session_hosts", lambda s: [SessionHost()] * len(s)
+        )
+        session_dir = session_dir_for(
+            seeded_switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
+        )
+        make_live(session_dir)
+        creds = session_dir / ".credentials.json"
+        creds.write_text("the login made in the session")
+        config = session_dir / ".claude.json"
+        config.write_text(
+            json.dumps(
+                {
+                    "oauthAccount": {
+                        "emailAddress": "other@example.com",
+                        "organizationUuid": "other-org",
+                    }
+                }
+            )
+        )
+        before = creds.read_bytes(), config.read_bytes()
+
+        with pytest.raises(SessionError, match=rf"PID {os.getpid()}\b"):
+            manager.setup_session("2", share=False)
+
+        assert (creds.read_bytes(), config.read_bytes()) == before
+
+        shutil.rmtree(session_dir / "sessions")  # the session exits
+        manager.setup_session("2", share=False)
+
+        assert creds.read_text() == ROTATED_CREDS
+        assert read_session_identity(session_dir) == (ACCOUNT_EMAIL, ORG_UUID)
+
     def test_new_login_stored_while_a_session_ran_replaces_its_later_refresh(
         self, manager, seeded_switcher, auth_status_tracks_seed, token_endpoint
     ):
