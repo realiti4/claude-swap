@@ -621,6 +621,34 @@ def fetch_oauth_profile(access_token: str) -> dict | None:
 
 
 
+def probe_oauth_profile_live(access_token: str, timeout_s: float = 5.0) -> bool | None:
+    """Is this access token still accepted by the API, right now?
+
+    The endpoint of ``fetch_oauth_profile``, which answers ``None`` for every
+    failure. A switch has to tell a rejected login (401: ``False``) from no
+    answer either way (timeout, connection error, 5xx: ``None``). Never call
+    it while a credential or config lock is held.
+    """
+    url = "https://api.anthropic.com/api/oauth/profile"
+    headers = {
+        "Content-Type": "application/json",
+        "User-Agent": "claude-swap/1.0",
+    }
+    req = bearer_request(url, access_token, headers)
+    try:
+        with open_no_redirect(req, timeout=timeout_s) as resp:
+            resp.read()
+        return True
+    except urllib.error.HTTPError as e:
+        if e.code == 401:
+            return False
+        _logger.debug("OAuth profile liveness probe failed: %r", e)
+        return None
+    except Exception as e:
+        _logger.debug("OAuth profile liveness probe failed: %r", e)
+        return None
+
+
 def build_token_status(credentials: str) -> str | None:
     """Return a short debug summary of stored OAuth token state."""
     oauth = extract_oauth_data(credentials)

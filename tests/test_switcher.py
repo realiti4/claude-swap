@@ -9219,9 +9219,9 @@ class TestProvenanceGuard:
         self, temp_home, mock_claude_config, sample_sequence_data,
     ):
         """An ordinary switch reads the live login before and under the lock,
-        the outgoing backup before and under it, and the target's once: the
-        override check reads nothing when the config names the recorded
-        slot."""
+        the outgoing backup before and under it, and the target's likewise
+        (before, to ask the API about it): the override check reads nothing
+        when the config names the recorded slot."""
         switcher, creds_store, configs_store = self._setup_two_accounts(
             temp_home, sample_sequence_data,
         )
@@ -9246,7 +9246,7 @@ class TestProvenanceGuard:
             for p in patches:
                 p.stop()
         assert live_reads == 2
-        assert sorted(backup_reads) == ["1", "1", "2"]
+        assert sorted(backup_reads) == ["1", "1", "2", "2"]
 
     def test_full_rotation_resolved_to_outgoing_slot_backs_up(
         self, temp_home, mock_claude_config, sample_sequence_data,
@@ -18164,3 +18164,235 @@ class TestStoredConfigNamesItsOwnSlot:
         assert switcher._config_naming_slot(
             "{torn", "1", "one@example.com"
         ) == "{torn"
+
+
+class TestSwitchTargetLivenessGuard:
+    """A switch never activates a login the API has rejected: the target is
+    asked about (and on a 401 refreshed) before any lock, and a dead one is
+    struck through the writer the usage collector uses."""
+
+    _setup = TestUsageAwareSwitch._setup
+    _seed = TestUsageAwareSwitch._seed
+    _make_live = TestUsageAwareSwitch._make_live
+
+    PROBE = "claude_swap.oauth.probe_oauth_profile_live"
+    REFRESH = "claude_swap.oauth.try_refresh_oauth_credentials"
+    DEAD = oauth.RefreshOutcome(None, "invalid_grant")
+
+    def _two(self, temp_home: Path, slots: int = 2) -> ClaudeAccountSwitcher:
+        s = self._setup(temp_home)
+        for num, c in enumerate("abc"[:slots], 1):
+            self._seed(s, num, f"{c}@example.com")
+        self._make_live(temp_home, "a@example.com", 1)
+        return s
+
+    @staticmethod
+    def _blob(access: str, refresh: str) -> str:
+        return json.dumps({
+            "claudeAiOauth": {"accessToken": access, "refreshToken": refresh},
+        })
+
+    @staticmethod
+    def _live(temp_home: Path) -> str:
+        return (temp_home / ".claude" / ".credentials.json").read_text()
+
+    @staticmethod
+    def _struck(s: ClaudeAccountSwitcher) -> bool:
+        return s._slot_token_dead("2", "b@example.com")
+
+    def test_a_dead_target_is_refused_and_struck(self, temp_home: Path):
+        s = self._two(temp_home)
+        # The config names the target while slot 1's login is live: the slot
+        # being left is read from the login.
+        (temp_home / ".claude" / ".credentials.json").write_text(
+            self._blob("sk-1", "rt-1")
+        )
+        (temp_home / ".claude.json").write_text(json.dumps({
+            "oauthAccount": {
+                "emailAddress": "b@example.com", "accountUuid": "uuid-2",
+            },
+        }))
+        before = self._live(temp_home)
+
+        with patch(self.PROBE, return_value=False), patch(
+            self.REFRESH, return_value=self.DEAD
+        ):
+            result = s.switch_to("2", json_output=True)
+
+        assert result["switched"] is False
+        assert result["reason"] == "target-credential-dead"
+        assert "Account-2" in result["message"]
+        assert result["from"]["number"] == result["to"]["number"] == 1
+        assert self._live(temp_home) == before
+        assert self._struck(s)
+
+    def test_without_json_a_refusal_prints_why_and_returns_none(
+        self, temp_home: Path, capsys
+    ):
+        s = self._two(temp_home)
+        with patch(self.PROBE, return_value=False), patch(
+            self.REFRESH, return_value=self.DEAD
+        ):
+            assert s.switch_to("2") is None
+
+        out = capsys.readouterr()
+        assert "rejected by the API" in out.out + out.err
+        assert "Switched" not in out.out
+
+    def test_a_401_with_a_good_refresh_token_activates_the_new_login(
+        self, temp_home: Path
+    ):
+        s = self._two(temp_home)
+        refreshed = self._blob("sk-2-fresh", "rt-2-fresh")
+
+        with patch(
+            self.PROBE, side_effect=lambda token: token == "sk-2-fresh"
+        ), patch(self.REFRESH, return_value=oauth.RefreshOutcome(refreshed, None)):
+            result = s.switch_to("2", json_output=True)
+
+        assert result["switched"] is True
+        live = json.loads(self._live(temp_home))["claudeAiOauth"]
+        assert live["accessToken"] == "sk-2-fresh"
+
+    def test_no_answer_activates_as_before(self, temp_home: Path):
+        s = self._two(temp_home)
+        with patch(self.PROBE, return_value=None) as probe:
+            result = s.switch_to("2", json_output=True)
+
+        assert result["switched"] is True
+        probe.assert_called_once_with("sk-2")
+
+    def test_the_question_is_asked_with_the_switch_lock_free(self, temp_home: Path):
+        from claude_swap.locking import FileLock
+
+        s = self._two(temp_home)
+        free: list[bool] = []
+
+        def probe(token: str) -> bool:
+            lock = FileLock(s.lock_file)
+            free.append(lock.acquire(timeout=0))
+            if free[-1]:
+                lock.release()
+            return True
+
+        with patch(self.PROBE, side_effect=probe):
+            s.switch_to("2", json_output=True)
+
+        assert free == [True]
+
+    def test_the_reconcile_self_switch_does_not_ask(self, temp_home: Path):
+        """The target is the active slot, whose backup is older than the login
+        the live session holds: asking would strike it on its own stale copy."""
+        s = self._two(temp_home)
+        (temp_home / ".claude" / ".credentials.json").write_text(
+            self._blob("sk-1-rotated", "rt-1-rotated")
+        )
+        probe = MagicMock()
+        refresh = MagicMock()
+        with patch(
+            "claude_swap.oauth.fetch_oauth_profile",
+            return_value={
+                "uuid": "uuid-1", "email": "a@example.com",
+                "organizationUuid": None,
+            },
+        ), patch(self.PROBE, probe), patch(self.REFRESH, refresh):
+            s.switch_to("1", json_output=True)
+
+        probe.assert_not_called()
+        refresh.assert_not_called()
+        backup = json.loads(s._read_account_credentials("1", "a@example.com"))
+        assert backup["claudeAiOauth"]["accessToken"] == "sk-1-rotated"
+
+    def test_a_401_with_a_busy_refresh_is_unconfirmed_and_not_struck(
+        self, temp_home: Path
+    ):
+        s = self._two(temp_home)
+        before = self._live(temp_home)
+        with patch(self.PROBE, return_value=False), patch.object(
+            s, "consume_backup_grant",
+            return_value=oauth.RefreshOutcome(None, "consume-busy"),
+        ):
+            result = s.switch_to("2", json_output=True)
+
+        assert result["reason"] == "target-credential-unconfirmed"
+        assert "Try again" in result["message"]
+        assert self._live(temp_home) == before
+        assert not self._struck(s)
+
+    @pytest.mark.parametrize(
+        "stashed, says",
+        [(True, "successor is stashed"), (False, "successor is gone")],
+        ids=["stashed", "lost"],
+    )
+    def test_a_spent_grant_is_not_answered_with_try_again(
+        self, temp_home: Path, stashed: bool, says: str
+    ):
+        """A blind retry of a lost successor posts a spent grant."""
+        s = self._two(temp_home)
+        with patch(self.PROBE, return_value=False), patch.object(
+            s, "consume_backup_grant",
+            return_value=oauth.RefreshOutcome(
+                self._blob("sk-2-new", "rt-2-new"), "transient", stashed=stashed
+            ),
+        ):
+            result = s.switch_to("2", json_output=True)
+
+        assert result["reason"] == "target-credential-unconfirmed"
+        assert says in result["message"]
+        assert "Try again" not in result["message"]
+        assert not self._struck(s)
+
+    def test_a_refreshed_login_rejected_too_is_struck_on_what_the_store_holds(
+        self, temp_home: Path
+    ):
+        """``error=None`` is not proof the API accepts anything: the gate may
+        hand back another writer's login without posting."""
+        s = self._two(temp_home)
+        before = self._live(temp_home)
+        other = self._blob("sk-2-other", "rt-2-other")
+
+        def gate(num: str, email: str, creds: str) -> oauth.RefreshOutcome:
+            s._write_account_credentials(num, email, other)
+            return oauth.RefreshOutcome(
+                other, None, consumed_fp=oauth.credential_fingerprint(creds)
+            )
+
+        with patch(self.PROBE, return_value=False), patch.object(
+            s, "consume_backup_grant", side_effect=gate
+        ):
+            result = s.switch_to("2", json_output=True)
+
+        assert result["reason"] == "target-credential-dead"
+        assert self._live(temp_home) == before
+        assert self._struck(s)
+
+    def test_the_same_token_back_is_not_struck(self, temp_home: Path):
+        s = self._two(temp_home)
+        with patch(self.PROBE, return_value=False), patch.object(
+            s, "consume_backup_grant",
+            return_value=oauth.RefreshOutcome(self._blob("sk-2", "rt-2"), None),
+        ):
+            result = s.switch_to("2", json_output=True)
+
+        assert result["reason"] == "target-credential-unconfirmed"
+        assert not self._struck(s)
+
+    @pytest.mark.parametrize(
+        "token", ["sk-ant-oat01-setup", "sk-ant-api03-key"], ids=["setup", "api-key"]
+    )
+    def test_a_setup_token_and_an_api_key_are_not_asked_about(
+        self, temp_home: Path, token: str
+    ):
+        """A setup token has no ``user:profile`` scope and no refresh token, so
+        a 401 for a live one would strike it."""
+        s = self._setup(temp_home)
+        self._seed(s, 1, "a@example.com")
+        self._make_live(temp_home, "a@example.com", 1)
+        s.add_account_from_token(token, email="t@example.com", slot=2)
+
+        with patch(self.PROBE, return_value=False) as probe:
+            result = s.switch_to("2", json_output=True)
+
+        assert result["switched"] is True
+        probe.assert_not_called()
+        assert not s._slot_token_dead("2", "t@example.com")

@@ -37,6 +37,20 @@ class SwitchError(ClaudeSwitchError):
     pass
 
 
+class TargetCredentialDead(SwitchError):
+    """A switch target's stored login was proven dead (a profile 401, then a
+    permanent auth error on refresh). The slot is already struck; a caller with
+    another candidate moves on to it.
+    """
+
+
+class TargetCredentialUnconfirmed(TargetCredentialDead):
+    """A switch target's login was rejected, but nothing confirmed it dead
+    (busy, transient, no answer). Not struck, and not activated either. A
+    subclass, so callers with another candidate move on the same way.
+    """
+
+
 class SessionError(ClaudeSwitchError):
     """Error setting up or launching a session-mode profile."""
 

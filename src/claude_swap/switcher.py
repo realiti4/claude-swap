@@ -27,6 +27,8 @@ from claude_swap.exceptions import (
     SessionError,
     SignInError,
     SwitchError,
+    TargetCredentialDead,
+    TargetCredentialUnconfirmed,
     ValidationError,
 )
 from claude_swap import oauth, subscription
@@ -114,6 +116,7 @@ if TYPE_CHECKING:
 
 from claude_swap.usage_store import (
     STALE_OK_S,
+    PERMANENT_AUTH_ERRORS,
     FetchRecord,
     UsageEntry,
     UsageStore,
@@ -8729,6 +8732,9 @@ class ClaudeAccountSwitcher:
         # (_active_slot): a target the config names while another slot's
         # login is live is a real switch, and the classifier keeps that login
         # out of the target's backup.
+        # Read once, and reused by the refusal below.
+        identity: tuple[str, str] | None = None
+        cur_slot: str | None = None
         provenance: dict | None = None
         if not force and data:
             identity = self._get_current_account()
@@ -8761,12 +8767,38 @@ class ClaudeAccountSwitcher:
                         message=f"Already on Account-{target_account} ({email})",
                     )
 
-        op = self._perform_switch(
-            target_account,
-            emit_output=not json_output,
-            force_activate=force,
-            provenance=provenance,
-        )
+        # `_perform_switch` checks the target's login: `TargetCredentialDead`
+        # or, with no verdict, `TargetCredentialUnconfirmed`.
+        try:
+            op = self._perform_switch(
+                target_account,
+                emit_output=not json_output,
+                force_activate=force,
+                provenance=provenance,
+            )
+        except TargetCredentialDead as exc:
+            cur_ref = None
+            if identity is not None:
+                cur_ref = account_ref(
+                    int(cur_slot) if cur_slot else None,
+                    data["accounts"].get(cur_slot, {}).get("email") or identity[0],
+                )
+            message = str(exc)
+            reason = (
+                "target-credential-unconfirmed"
+                if isinstance(exc, TargetCredentialUnconfirmed)
+                else "target-credential-dead"
+            )
+            if not json_output:
+                warning(message)
+                return None
+            return self._switch_noop(
+                strategy="direct",
+                reason=reason,
+                from_ref=cur_ref,
+                to_ref=cur_ref,
+                message=message,
+            )
         result = self._switch_result_from_op(op, "direct") if json_output else None
         # A forced self-activation really rewrote the live credentials from the
         # stored backup — "already-active" would misdescribe that mutation.
@@ -9386,6 +9418,89 @@ class ClaudeAccountSwitcher:
             f"Re-add with: cswap --add-account --slot {account_num}"
         )
 
+    def _strike_dead_target(
+        self, num: str, email: str, struck_fp: str | None
+    ) -> None:
+        """Record a switch-time DEAD verdict through the collector's writer,
+        so every reader of the strike sees it.
+        """
+        data = self._get_sequence_data() or {}
+        org = (
+            (data.get("accounts", {}).get(num) or {})
+            .get("organizationUuid", "") or ""
+        )
+        self._usage_store.record(
+            {num: FetchRecord(error="invalid_grant", struck_fp=struck_fp)},
+            {num: (email, org)},
+        )
+
+    def _probe_target_credential(
+        self, num: str, email: str, creds: str
+    ) -> tuple[bool | None, bool, bool | None]:
+        """Whether the API accepts a switch target's stored login. Asks the
+        network, so it runs before any lock.
+
+        A profile 401 cannot tell a token due for rotation from a dead grant,
+        so it escalates to a refresh through ``consume_backup_grant``, the one
+        consume gate, which adopts a grant someone else spent instead of
+        posting it again. A success from the gate may be another writer's
+        login, never posted here, so it is probed again.
+
+        Returns ``(live, proven_401, stash_state)``:
+
+        - ``(True, False, None)``: accepted, possibly after a refresh that
+          the gate has stored.
+        - ``(False, True, None)``: dead, and already struck.
+        - ``(None, False, None)``: no answer, or nothing to ask about.
+        - ``(None, True, stash_state)``: rejected, but not proven dead, so
+          nothing is struck and it must not be activated. ``stash_state`` is
+          ``None`` when nothing was posted, ``True`` when the successor was
+          stashed (a retry adopts it) and ``False`` when it reached neither
+          store nor stash (a retry posts a spent grant).
+        """
+        oauth_data = oauth.extract_oauth_data(creds) or {}
+        access_token = oauth_data.get("accessToken")
+        # Not an API key, and not a setup token: that one has no profile scope
+        # and nothing to refresh, so a 401 would strike a live one.
+        if not access_token or oauth.is_setup_token(oauth_data):
+            return None, False, None
+        live = oauth.probe_oauth_profile_live(access_token)
+        if live is not False:
+            return live, False, None  # accepted, or no verdict
+        # A real 401 from here on: every return below is `proven_401=True`.
+        outcome = self.consume_backup_grant(num, email, creds)
+        if outcome.error is None and outcome.credentials:
+            reprobe_oauth = oauth.extract_oauth_data(outcome.credentials) or {}
+            reprobe_token = reprobe_oauth.get("accessToken")
+            reprobe_live = (
+                oauth.probe_oauth_profile_live(reprobe_token)
+                if reprobe_token else None
+            )
+            if reprobe_live is True:
+                return True, False, None
+            if reprobe_live is False:
+                if reprobe_token == access_token:
+                    # The same token as before: the second 401 says nothing
+                    # new about the refresh grant.
+                    return None, True, None
+                # Struck on what the store now holds, not on
+                # `outcome.consumed_fp`, which no later read would match.
+                self._strike_dead_target(
+                    num, email, oauth.credential_fingerprint(outcome.credentials)
+                )
+                return False, True, None
+            return None, True, None  # re-probe gave no verdict; already persisted
+        if outcome.error in PERMANENT_AUTH_ERRORS:
+            self._strike_dead_target(
+                num, email, outcome.consumed_fp or oauth.credential_fingerprint(creds)
+            )
+            return False, True, None
+        # `stashed` means something only on a demoted outcome, posted and
+        # burned, which alone carries credentials; before a POST it is just
+        # False.
+        demoted = outcome.error == "transient" and outcome.credentials is not None
+        return None, True, (outcome.stashed if demoted else None)
+
     def _refuse_session_shell(self) -> None:
         """Refuse live-store mutation from inside a ``cswap run`` shell.
 
@@ -9494,6 +9609,13 @@ class ClaudeAccountSwitcher:
         credentials without backing the live ones up first (post-import recovery
         when the live login is stale).
 
+        Every activation passes here, so the target's login is probed here,
+        before any lock: ``TargetCredentialDead`` for a dead one,
+        ``TargetCredentialUnconfirmed`` (its subclass, no strike) when a
+        rejection could not be confirmed. Not when ``provenance`` is set: that
+        is the reconcile self-switch, whose backup is older than the live
+        session's login and would be struck on a stale copy.
+
         The post-switch display runs after the lock releases so that persist
         callbacks inside list_accounts() can re-acquire it.
         """
@@ -9576,6 +9698,47 @@ class ClaudeAccountSwitcher:
                         f"('cswap run {target_account}', then /login) so its "
                         "identity is rewritten, or switch to another account."
                     )
+
+        if provenance is None:
+            live, proven_401, stash_state = self._probe_target_credential(
+                target_account,
+                pre_email,
+                self._read_target_credentials(target_account, pre_email),
+            )
+            if live is False:
+                raise TargetCredentialDead(
+                    f"Account-{target_account} ({pre_email})'s stored "
+                    "credential was rejected by the API; nothing was "
+                    "activated. Log in as it and run: cswap add"
+                )
+            if live is None and proven_401:
+                # "Try again" is wrong for a lost successor: a retry posts
+                # the spent grant.
+                if stash_state is False:
+                    raise TargetCredentialUnconfirmed(
+                        f"Account-{target_account} ({pre_email})'s stored "
+                        "credential got a 401; the refresh check consumed a "
+                        "grant but its successor could neither be stored nor "
+                        "stashed, so the backup holds a spent grant and the "
+                        "successor is gone. Fix the storage failure first; "
+                        "retrying before that spends nothing but earns a "
+                        "strike. If the slot strikes, log in again and re-add "
+                        f"it: cswap --add-account --slot {target_account}"
+                    )
+                if stash_state is True:
+                    raise TargetCredentialUnconfirmed(
+                        f"Account-{target_account} ({pre_email})'s stored "
+                        "credential got a 401; the refresh check consumed a "
+                        "grant and its successor is stashed; nothing was "
+                        "activated. Retry, and the next pass adopts it "
+                        "automatically."
+                    )
+                raise TargetCredentialUnconfirmed(
+                    f"Account-{target_account} ({pre_email})'s stored "
+                    "credential got a 401 and the refresh check could not "
+                    "confirm it dead or alive right now (busy or a transient "
+                    "failure); nothing was activated. Try again shortly."
+                )
 
         # Pre-lock identity resolution (may hit the network — must happen
         # before the locks). Callers that already resolved (self-switch

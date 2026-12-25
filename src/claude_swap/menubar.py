@@ -1278,8 +1278,14 @@ def run(switcher) -> int:
 
         def _make_switch_to(self, num):
             def cb(_sender):
-                if self._guard(lambda: self.switcher.switch_to(str(num))):
-                    self._notify_switched()
+                result: dict = {}
+                if self._guard(lambda: result.update(
+                    self.switcher.switch_to(str(num), json_output=True)
+                )):
+                    if result["switched"]:
+                        self._notify_switched()
+                    else:
+                        rumps.alert(title="claude-swap", message=result["message"])
                     self.refresh_async()
             return cb
 

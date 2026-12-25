@@ -3094,3 +3094,47 @@ class TestLoginExpiresAtIso:
     ])
     def test_anything_but_a_positive_epoch_is_unknown(self, creds):
         assert oauth.login_expires_at_iso(creds) is None
+
+
+class TestProbeOauthProfileLive:
+    """The switch-time liveness question: unlike ``fetch_oauth_profile`` it
+    must tell a 401 apart from no answer, since only a 401 may lead to
+    spending a refresh token."""
+
+    def test_200_is_live(self):
+        response = MagicMock()
+        response.__enter__.return_value = response
+        with patch("claude_swap.oauth.urllib.request.urlopen", return_value=response):
+            assert oauth.probe_oauth_profile_live("sk-live") is True
+
+    @pytest.mark.parametrize(
+        "code, verdict",
+        # a 403 is not a 401: the credential may be alive with a scope problem
+        [(401, False), (403, None), (500, None)],
+    )
+    def test_only_a_401_is_a_rejection(self, code, verdict):
+        err = urllib.error.HTTPError(
+            "https://api.anthropic.com/api/oauth/profile", code, "", {}, None,
+        )
+        with patch("claude_swap.oauth.urllib.request.urlopen", side_effect=err):
+            assert oauth.probe_oauth_profile_live("sk-live") is verdict
+
+    def test_a_timeout_is_no_verdict(self):
+        with patch(
+            "claude_swap.oauth.urllib.request.urlopen",
+            side_effect=TimeoutError("timed out"),
+        ):
+            assert oauth.probe_oauth_profile_live("sk-live") is None
+
+    def test_a_redirect_is_no_verdict_and_not_followed(
+        self, real_open_no_redirect, monkeypatch
+    ):
+        """Another address's 401 must not call a live credential dead."""
+        with _redirecting_pair(302, elsewhere_answer=(401, b"{}")) as (url, received):
+            real_bearer_request = oauth.bearer_request
+            monkeypatch.setattr(
+                oauth, "bearer_request",
+                lambda _url, token, headers: real_bearer_request(url, token, headers),
+            )
+            assert oauth.probe_oauth_profile_live("sk-live") is None
+        assert received == {"first": ["Bearer sk-live"], "elsewhere": []}
