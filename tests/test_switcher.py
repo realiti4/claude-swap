@@ -40,7 +40,10 @@ from claude_swap.paths import (
 )
 from claude_swap.session import mark_session_stale
 from claude_swap.settings import set_setting, settings_path
-from claude_swap.credentials import ActiveCredentials
+from claude_swap.credentials import (
+    CLAUDE_CODE_MANAGED_KEYCHAIN_SERVICE,
+    ActiveCredentials,
+)
 from claude_swap.switcher import (
     CLAUDE_CODE_KEYCHAIN_SERVICE,
     ClaudeAccountSwitcher,
@@ -18594,12 +18597,18 @@ class TestALandingThatFailsLeavesWhatWasThere:
     @pytest.mark.parametrize("meanwhile, message", [
         ("another-login", "changed during the switch"),
         ("unreadable", "could not be read again"),
+        ("key-in-keychain", "changed during the switch"),
+        ("key-unreadable", "could not be read again"),
+        ("key-in-config", r"changed during the switch.*Could not restore "
+                          r"\.claude\.json \(changed since\)"),
     ])
     def test_the_item_is_read_again_under_a_pinned_file_mode(
         self, temp_home: Path, block_real_keychain, monkeypatch,
         meanwhile: str, message: str,
     ):
-        """The live read is the file alone there, and the clear deletes both."""
+        """The live read is the file alone there, and the clear deletes both,
+        and every managed key.
+        """
         s = _empty_slot_world(temp_home)
         s.platform = Platform.MACOS
         s._store._pin_file_mode(residual_cleared=True)
@@ -18607,8 +18616,15 @@ class TestALandingThatFailsLeavesWhatWasThere:
         write = s._write_json
         read = macos_keychain.get_password
 
+        managed = _keychain_item(CLAUDE_CODE_MANAGED_KEYCHAIN_SERVICE)
+        key = "sk-ant-api03-saved-meanwhile"
+        refused = (
+            CLAUDE_CODE_MANAGED_KEYCHAIN_SERVICE
+            if meanwhile == "key-unreadable" else CLAUDE_CODE_KEYCHAIN_SERVICE
+        )
+
         def locked(service, account):
-            if service == CLAUDE_CODE_KEYCHAIN_SERVICE:
+            if service == refused:
                 raise KeychainError("locked")
             return read(service, account)
 
@@ -18618,6 +18634,12 @@ class TestALandingThatFailsLeavesWhatWasThere:
                 return
             if meanwhile == "another-login":
                 block_real_keychain.data[_keychain_item()] = _NEW_LOGIN
+            elif meanwhile == "key-in-keychain":
+                block_real_keychain.data[managed] = key
+            elif meanwhile == "key-in-config":
+                cfg = json.loads(get_global_config_path().read_text())
+                cfg["primaryApiKey"] = key
+                get_global_config_path().write_text(json.dumps(cfg))
             else:
                 monkeypatch.setattr(macos_keychain, "get_password", locked)
 
@@ -18626,9 +18648,17 @@ class TestALandingThatFailsLeavesWhatWasThere:
         ):
             s.switch_to("2", json_output=True)
 
-        assert _live_state(s) == before
+        if meanwhile == "key-in-config":
+            # Their config is left as they wrote it; login and roster go back.
+            saved = json.loads(get_global_config_path().read_text())
+            assert saved["primaryApiKey"] == key
+            assert (_live_state(s)[0], _live_state(s)[2]) == (before[0], before[2])
+        else:
+            assert _live_state(s) == before
         if meanwhile == "another-login":
             assert block_real_keychain.data[_keychain_item()] == _NEW_LOGIN
+        if meanwhile == "key-in-keychain":
+            assert block_real_keychain.data[managed] == key
 
     def test_a_config_written_meanwhile_is_not_rolled_back(self, temp_home: Path):
         s = _empty_slot_world(temp_home)

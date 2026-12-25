@@ -9546,12 +9546,13 @@ class ClaudeAccountSwitcher:
             before = self._store._read_active_credentials()
             # The item too: under a pinned file mode `before` is the file alone.
             again, unread = self._store._read_active_oauth_keychain()
-            if before.value is None or before.degraded or unread:
+            keys_now, keys_unread = self._store._read_managed_keys()
+            if before.value is None or before.degraded or unread or keys_unread:
                 raise SwitchError(
                     "The live login could not be read again, so it was left "
                     "in place and nothing was switched. Retry."
                 )
-            if (before.value, again) != (live, item):
+            if (before.value, again, keys_now) != (live, item, keys):
                 # A `/login` landed meanwhile. Clearing would delete it.
                 raise SwitchError(
                     "The live login changed during the switch and was left in "
