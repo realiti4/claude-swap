@@ -187,20 +187,6 @@ class TestExtendedTrust:
             "seven_day": {"pct": 10.0, "resets_at": iso},
         }
 
-    def test_429_staleness_expires_at_window_reset(self, store, clock):
-        # Once the window has reset, usage is zeroed and last_good is obsolete —
-        # it reads as unknown so the unknown-path machinery takes over. This is
-        # the natural, data-driven bound (no fixed clock): trust ends exactly
-        # when the measured value can no longer hold.
-        usage = self._usage_resetting_at(clock, 600.0)  # resets in 10 min
-        store.record({"1": FetchRecord(usage=usage)}, IDENT)
-        store.record({"1": FetchRecord(error="http-429")}, IDENT)
-        clock.advance(601.0)  # past the window reset
-        store.record({"1": FetchRecord(error="http-429")}, IDENT)
-        entry = store.entries(IDENT)["1"]
-        assert entry.decision_value() is None
-        assert entry.last_good == usage  # display still sees it
-
 class TestBackoff:
     def test_exponential_backoff(self, store, clock):
         expected = [30.0, 60.0, 120.0, 240.0, 480.0, 600.0, 600.0]

@@ -2307,7 +2307,7 @@ class TestActiveStaleLanding:
     ) -> UsageEntry:
         """The active account: read ``age`` seconds ago, refused since.
         ``trusted`` is whether the store still serves that reading; it stops
-        once the reading's window has reset."""
+        once the reading is older than ``POST_429_MIN_INTERVAL_S``."""
         return UsageEntry(
             last_good=value, fetched_at=now - age, age_s=age,
             consecutive_failures=3, last_error="http-429",
@@ -2373,7 +2373,7 @@ class TestActiveStaleLanding:
         h = self._harness(temp_home, accounts=3)
         now = h.clock.now
         outcome = h.tick_with_entries({
-            "1": self._blind(_usage(70), now),
+            "1": self._blind(_usage(70), now, age=360.0),
             "2": self._read(_usage(40), now),
             "3": self._read(_usage(20), now),
         })
@@ -2386,7 +2386,7 @@ class TestActiveStaleLanding:
         h = self._harness(temp_home, accounts=3, strategy="consume-first")
         now = h.clock.now
         outcome = h.tick_with_entries({
-            "1": self._blind(_usage7(20, 20, _R_SOON), now),
+            "1": self._blind(_usage7(20, 20, _R_SOON), now, age=360.0),
             "2": self._read(_usage7(10, 10, _R_LATEST), now),
             "3": self._read(_usage7(40, 40, _R_LATER), now),
         })
@@ -2400,7 +2400,7 @@ class TestActiveStaleLanding:
         h.switcher.set_account_priority("3", 100)
         now = h.clock.now
         outcome = h.tick_with_entries({
-            "1": self._blind(_usage7(20, 20, _R_SOON), now),
+            "1": self._blind(_usage7(20, 20, _R_SOON), now, age=360.0),
             "2": self._read(_usage7(10, 10, _R_SOON), now),
             "3": self._read(_usage7(40, 40, _R_LATER), now),
         })
@@ -2408,19 +2408,19 @@ class TestActiveStaleLanding:
         assert h.active_number() == 3
 
     @pytest.mark.parametrize(
-        "trusted, known",
-        [(True, "5h 70% read 15m ago"), (False, "no current reading")],
+        "trusted, age, known",
+        [(True, 360.0, "5h 70% read 6m ago"), (False, 900.0, "no current reading")],
     )
     def test_a_blind_account_with_no_peer_says_why_it_stays(
-        self, temp_home, trusted, known
+        self, temp_home, trusted, age, known
     ):
         # Nowhere to go: "nothing to do" (exit code 2), never a "blocked" a
         # cron wrapper would act on, and not a bare "below-threshold" on a
         # reading that cannot show it. The same before and after the
-        # reading's window resets inside the backoff.
+        # reading's trust ends inside the backoff.
         h = self._harness(temp_home, accounts=1)
         outcome = h.tick_with_entries(
-            {"1": self._blind(_usage(70), h.clock.now, trusted=trusted)}
+            {"1": self._blind(_usage(70), h.clock.now, age=age, trusted=trusted)}
         )
         assert outcome is TickOutcome.NO_ACTION
         hold = [e for e in h.events if isinstance(e, NoSwitchEvent)]
@@ -2436,7 +2436,7 @@ class TestActiveStaleLanding:
         h.switcher._write_json(h.switcher.sequence_file, data)
         now = h.clock.now
         outcome = h.tick_with_entries({
-            "1": self._blind(_usage(70), now),
+            "1": self._blind(_usage(70), now, age=360.0),
             "2": UsageEntry(sentinel="api key"),
         })
         assert outcome is TickOutcome.NO_ACTION
@@ -2452,7 +2452,7 @@ class TestActiveStaleLanding:
         h = self._harness(temp_home)
         now = h.clock.now
         assert h.tick_with_entries({
-            "1": self._blind(_usage(70), now),
+            "1": self._blind(_usage(70), now, age=360.0),
             "2": self._read(_usage(10), now),
         }) is TickOutcome.SWITCHED
         h.clock.advance(400)  # past the cooldown
@@ -2486,7 +2486,7 @@ class TestActiveStaleLanding:
         h = self._harness(temp_home)
         now = h.clock.now
         before = {
-            "1": self._blind(_usage(70), now),
+            "1": self._blind(_usage(70), now, age=360.0),
             "2": self._read(_usage(10), now),
         }
         after = {**before, "1": self._read(_usage(12), now)}
@@ -2515,7 +2515,7 @@ class TestActiveStaleLanding:
         h = self._harness(temp_home)
         now = h.clock.now
         assert h.tick_with_entries({
-            "1": self._blind(_usage(70), now),
+            "1": self._blind(_usage(70), now, age=360.0),
             "2": self._read(_usage(10), now),
         }) is TickOutcome.SWITCHED
         h.clock.advance(400)  # past the cooldown
