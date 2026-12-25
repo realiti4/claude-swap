@@ -4992,7 +4992,7 @@ class ClaudeAccountSwitcher:
                 except KeyboardInterrupt:
                     print(f"\n{dimmed('Cancelled')}")
                     return
-                except EOFError:
+                except (EOFError, RuntimeError):  # RuntimeError: stdin closed
                     print()
                     # Into a free slot, `move` then this add asks nothing.
                     way = (
@@ -5079,6 +5079,12 @@ class ClaudeAccountSwitcher:
                 carried = self._carried_settings(prior)
             if migrate_from:
                 carried.update(self._carried_settings(fresh[migrate_from]))
+
+        # Both slots are checked before the first delete: a refusal removes nothing.
+        if displace_slot:
+            self._ensure_no_live_session(*displace_slot[:2], "the add")
+        if migrate_from:
+            self._ensure_no_live_session(migrate_from, current_email, "the add")
 
         # Now safe to perform destructive cleanup (new account data is in memory)
         if displace_slot:

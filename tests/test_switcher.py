@@ -7077,13 +7077,42 @@ class TestAddAccountSlot:
             switcher.add_account(slot=slot)
         return switcher
 
+    def test_a_live_session_on_the_old_slot_deletes_nothing(self, temp_home):
+        self._add(temp_home, "b@example.com", 3)
+        switcher = self._add(temp_home, "a@example.com", 1)
+        switcher._write_account_credentials("3", "b@example.com", "login-of-b")
+        config = switcher._read_account_config("3", "b@example.com")
+        before = switcher._get_sequence_data()
+        records = switcher._session_dir("1", "a@example.com") / "sessions"
+        records.mkdir(parents=True)
+        (records / f"{os.getpid()}.json").write_text(json.dumps({"pid": os.getpid()}))
+
+        with pytest.raises(SessionError, match="retry the add"):
+            self._add(temp_home, "a@example.com", 3, return_value="y")
+
+        assert switcher._read_account_credentials("3", "b@example.com") == "login-of-b"
+        assert switcher._read_account_config("3", "b@example.com") == config
+        assert switcher._get_sequence_data() == before
+
     @pytest.mark.parametrize(
-        "slot, taken, named",
-        [(5, False, True), (5, True, False), (99, False, True), (100, False, False)],
-        ids=["free-slot", "taken-slot", "last-movable-slot", "beyond-move"],
+        "slot, taken, named, unread",
+        [
+            (5, False, True, EOFError),
+            (5, True, False, EOFError),
+            (99, False, True, EOFError),
+            (100, False, False, EOFError),
+            (5, False, True, RuntimeError),
+        ],
+        ids=[
+            "free-slot",
+            "taken-slot",
+            "last-movable-slot",
+            "beyond-move",
+            "stdin-closed",
+        ],
     )
     def test_a_move_nobody_can_answer_fails_and_writes_nothing(
-        self, temp_home, slot, taken, named
+        self, temp_home, slot, taken, named, unread
     ):
         if taken:
             self._add(temp_home, "b@example.com", slot)
@@ -7091,7 +7120,7 @@ class TestAddAccountSlot:
         before = switcher._get_sequence_data()
 
         with pytest.raises(ClaudeSwitchError, match="no answer could be read") as refused:
-            self._add(temp_home, "a@example.com", slot, side_effect=EOFError)
+            self._add(temp_home, "a@example.com", slot, side_effect=unread)
 
         assert switcher._get_sequence_data() == before
         assert (f"cswap move 2 {slot}" in str(refused.value)) is named
