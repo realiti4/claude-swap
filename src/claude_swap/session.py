@@ -1306,6 +1306,9 @@ class SessionManager:
                     "another account's, so no session can start from it. Log in "
                     f"as {email} and run: cswap add --slot {account_num}"
                 )
+            if outcome.error == "profile-unreadable":
+                # Also ahead of the warning below.
+                raise self._unreadable_profile_error(account_num)
             if outcome.error is not None:
                 warning(
                     f"Could not refresh the token for Account-{account_num}; "
@@ -1491,6 +1494,15 @@ class SessionManager:
 
         self._logger.info(
             f"Bootstrapped session profile for account {account_num} at {session_dir}"
+        )
+
+    @staticmethod
+    def _unreadable_profile_error(account_num: str) -> SessionError:
+        return SessionError(
+            f"Account-{account_num}: the session profile's Keychain item "
+            "cannot be read right now (locked or no GUI session), and it may "
+            "hold a newer login than the stored one. Retry from a GUI "
+            "terminal; do not re-add."
         )
 
     @staticmethod

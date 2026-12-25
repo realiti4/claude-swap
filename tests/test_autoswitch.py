@@ -7784,6 +7784,26 @@ class TestFreshenRoutesThroughGate:
             f"got {msg!r}: the self-clearing cause hid the one needing a human"
         )
 
+    def test_an_unreadable_profile_outranks_a_held_gate(self, temp_home):
+        h = EngineHarness(temp_home)
+        h.seed(1, "a@example.com")
+        h.seed(2, "b@example.com", expires_at=1)
+        h.seed(3, "c@example.com", expires_at=1)
+        h.make_live("a@example.com", 1)
+
+        def by_slot(num, email, *a, **kw):
+            return "profile-unreadable" if num == "2" else "consume-busy"
+
+        with patch.object(h.engine, "_freshen_target", side_effect=by_slot):
+            h.tick_with_usage({
+                "1": _usage7(95, 95, _R_LATER),
+                "2": _usage7(10, 10, _R_SOON),
+                "3": _usage7(10, 10, _R_LATEST),
+            })
+
+        errors = [e for e in h.events if getattr(e, "message", None)]
+        assert "Keychain item" in errors[-1].message
+
     def test_a_real_transient_still_reads_transient(self, temp_home):
         from claude_swap import oauth as oauth_mod
 
