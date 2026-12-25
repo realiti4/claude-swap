@@ -1008,7 +1008,12 @@ class AutoSwitchEngine:
             self._persist_health_counters(self._health_account)
             return outcome
         except _EngineStopped:
-            self._emit(NoSwitchEvent(reason="engine-stopped"))
+            self._emit(
+                NoSwitchEvent(
+                    reason="engine-stopped",
+                    detail="this check was stopped before it finished",
+                )
+            )
             return TickOutcome.NO_ACTION
         except ClaudeSwitchError as e:
             self._emit(ErrorEvent(message=str(e), transient=True))

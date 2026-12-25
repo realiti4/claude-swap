@@ -3199,6 +3199,7 @@ class TestStoppedEngineDoesNotAct:
         collect.assert_not_called()
         assert outcome is TickOutcome.NO_ACTION
         assert [e.reason for e in harness.events] == ["engine-stopped"]
+        assert harness.events[0].detail == "this check was stopped before it finished"
 
     def test_stopping_mid_tick_aborts_the_switch(self, harness):
         """The tick has decided and is entering ``_perform`` when it is
