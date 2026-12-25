@@ -270,20 +270,23 @@ def test_one_address_in_two_organizations(pinned_machine, monkeypatch):
 
 @pytest.mark.parametrize("recorded, cell, ids, broken, kept", [
     (1, "a lapsed", "b", "", "rt-a-3"),
-    (2, "b lapsed", None, "", "rt-b-1"),
-    (2, "a lapsed", None, "", "rt-b-1"),
-    (2, "a lapsed", "b", "", "rt-b-1"),
+    (2, "b lapsed", None, "", "rt-b-3"),
+    (2, "a lapsed", None, "", "rt-a-3"),
+    (2, "a lapsed", "b", "", "rt-a-3"),
     (1, "b own", None, "", "rt-b-1"),
     (2, "b own", None, "live", "rt-b-2"),
-    (2, "a lapsed", None, "copy", "rt-a-3"),
-    (2, "a lapsed", None, "copy backup", "rt-b-2"),
+    (2, "b own", None, "live, new process", "rt-b-1"),
+    (2, "b lapsed", None, "told", "rt-b-1"),
+    (2, "b lapsed", None, "told copy", "rt-b-3"),
+    (2, "b lapsed", None, "told copy backup", "rt-b-2"),
 ])
 def test_what_a_usage_collect_does_with_an_expired_live_login(
     pinned_machine, monkeypatch, recorded, cell, ids, broken, kept
 ):
-    """The config names B whoever is live. Only what cswap put there is replaced,
-    another lineage copied aside first. A failed copy keeps it unless the renewed
-    login is nowhere. With A recorded, nothing is sent or changed."""
+    """The config names B whoever is live, so only a login proven B's is renewed
+    or replaced: its backup's lineage, or one the server confirmed (``told``).
+    Another lineage is copied aside first, and a failed copy keeps it unless the
+    renewed login is nowhere. With A recorded, nothing is sent or changed."""
     usage = oauth.UsageOutcome(None)
     renewed = oauth.RefreshOutcome(login("b", "renewed"), None)
     monkeypatch.setattr(oauth, "try_fetch_usage_for_account", Mock(return_value=usage))
@@ -300,10 +303,15 @@ def test_what_a_usage_collect_does_with_an_expired_live_login(
     live = login(*cell.split(), ids)
     s._write_credentials(live)
     roster, backups = s._get_sequence_data(), pinned_machine.backups()
-    if broken == "live":
-        monkeypatch.setattr(s, "_write_credentials", Mock(side_effect=OSError))
-        s._fetch_active_usage("2", "b@example.com", live, "org-b")
-        s = ClaudeAccountSwitcher()  # the next pass, in another process
+    if "told" in broken:
+        fingerprint = oauth.credential_fingerprint(live)
+        s._probe_verdicts[s._lineage_key("2", "b@example.com", fingerprint)] = True
+    if broken.startswith("live"):
+        with monkeypatch.context() as failing:
+            failing.setattr(s, "_write_credentials", Mock(side_effect=OSError))
+            s._fetch_active_usage("2", "b@example.com", live, "org-b")
+        if "new process" in broken:
+            s = ClaudeAccountSwitcher()
     s._fetch_active_usage("2", "b@example.com", live, "org-b")
 
     assert json.loads(s._read_credentials())["claudeAiOauth"]["refreshToken"] == kept
@@ -312,9 +320,9 @@ def test_what_a_usage_collect_does_with_an_expired_live_login(
         token in s._store._read_unclaimed_credential(entry)[0]
         for entry in s.list_unclaimed_credentials()
     )
-    assert aside is (broken == "live" or (recorded == 2 and not broken))
+    assert aside is (broken in ("live", "told"))
     assert s._get_sequence_data() == roster
-    if recorded == 1:
+    if recorded == 1 or (not broken and kept == token):
         assert pinned_machine.backups() == backups
         refresh.assert_not_called()
 

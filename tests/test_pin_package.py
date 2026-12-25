@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import contextlib
 import importlib.machinery
 import json
 import sys
 import types
+import urllib.error
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -394,7 +396,9 @@ def test_every_view_of_the_default_login_takes_the_switched_slot(
 
     # `cswap run` from another profile: a launch of slot 2 is plain claude.
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path))
-    assert pinned._is_default_login_from_another_profile("user2@example.com", "")
+    assert pinned._is_default_login_from_another_profile(
+        "2", "user2@example.com", ""
+    )
     monkeypatch.setattr(session_mod.shutil, "which", lambda name: "claude")
     monkeypatch.setattr(
         session_mod.SessionManager, "setup_session",
@@ -404,6 +408,100 @@ def test_every_view_of_the_default_login_takes_the_switched_slot(
     assert "CLAUDE_CONFIG_DIR" not in launched_env(
         monkeypatch, lambda: manager.run("2", [])
     )
+
+
+@contextlib.contextmanager
+def second_profile(monkeypatch, tmp_path):
+    """Another ordinary profile (``CLAUDE_CONFIG_DIR``), with its own store."""
+    home = tmp_path / "second"
+    home.mkdir(exist_ok=True)
+    with monkeypatch.context() as env:
+        env.setenv("CLAUDE_CONFIG_DIR", str(home))
+        yield
+
+
+@pytest.fixture
+def record_on_one(switcher, monkeypatch) -> ClaudeAccountSwitcher:
+    """Pinned on slot 3, with slot 1 switched to and recorded."""
+    remembers(monkeypatch)
+    switcher.switch_to("2", json_output=True)
+    switcher.switch_to("1", json_output=True)
+    return switcher
+
+
+@pytest.mark.parametrize("stale_backup", [False, True])
+def test_another_profiles_switch_does_not_license_a_refresh(
+    record_on_one, monkeypatch, tmp_path, stale_backup
+):
+    switcher = record_on_one
+    live = login("1", 2, expires=1000)
+    switcher._write_credentials(live)
+    with second_profile(monkeypatch, tmp_path):
+        switcher.switch_to("2", json_output=True)
+    if stale_backup:  # expired too, so a refresh would post its grant
+        switcher._write_account_credentials(
+            "2", "user2@example.com", login("2", expires=1000)
+        )
+    assert switcher._get_sequence_data()["activeAccountNumber"] == 2
+
+    posted = collect(switcher, refreshed=login("2", 2))
+
+    assert switcher._read_credentials() == live
+    assert not [grant for grant in posted if "rt-2-" in grant]
+
+
+def test_a_second_profiles_collect_leaves_the_default_logins_grant(
+    record_on_one, monkeypatch, tmp_path
+):
+    switcher = record_on_one
+    own = login("1", expires=1000)
+    switcher._write_credentials(own)
+    switcher._write_account_credentials("1", "user1@example.com", own)
+    posted: list[str] = []
+
+    def refresh(credentials, *args, **kwargs):
+        posted.append(credentials)
+        return oauth.RefreshOutcome(login("1", 2), None)
+
+    def refused(*args, **kwargs):
+        raise urllib.error.HTTPError("", 401, "expired", {}, None)
+
+    monkeypatch.setattr(oauth, "try_refresh_oauth_credentials", refresh)
+    monkeypatch.setattr(oauth, "request_usage_data", refused)
+    with second_profile(monkeypatch, tmp_path):
+        switcher.switch_to("2", json_output=True)
+        switcher._collect_usage_entries(switcher._build_accounts_info())
+
+    assert own not in posted
+    assert backup(switcher, "1") == own
+
+
+def test_a_login_the_server_confirmed_is_refreshed_under_a_pin(pinned):
+    live = login("2", 2, expires=1000)
+    pinned._write_account_credentials(
+        "2", "user2@example.com", login("2", expires=500)
+    )
+    pinned._write_credentials(live)
+    pinned._probe_verdicts[pinned._lineage_key(
+        "2", "user2@example.com", oauth.credential_fingerprint(live)
+    )] = True
+
+    assert collect(pinned, refreshed=login("2", 3)) == [live]
+    assert pinned._read_credentials() == login("2", 3)
+
+
+@pytest.mark.parametrize("left", ["", "{}"])
+def test_a_store_emptied_under_a_pin_is_not_restored(pinned, left):
+    expired = login("2", expires=1000)
+    pinned._write_credentials(left)  # after the collector read ``expired``
+
+    with patch(
+        "claude_swap.oauth.try_refresh_oauth_credentials",
+        raiser(AssertionError("posted")),
+    ):
+        pinned._fetch_active_usage("2", "user2@example.com", expired, "")
+
+    assert pinned._read_credentials() == left
 
 
 def test_without_the_package_a_forced_switch_reports_what_the_config_named(

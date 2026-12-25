@@ -657,7 +657,8 @@ class ClaudeAccountSwitcher:
         # re-created for a different account never inherits its
         # predecessor's verdicts):
         # True when the profile oracle resolved the lineage to the slot's
-        # identity (or we produced it ourselves with a refresh POST), False
+        # identity (or we produced it ourselves with a refresh POST, or spent
+        # it in one and could not replace the live copy), False
         # when it resolved to a foreign identity. Probe failures and
         # unverifiable results are never cached — a False on partial
         # evidence would permanently block a legitimate resync in a
@@ -4136,13 +4137,12 @@ class ClaudeAccountSwitcher:
     def _live_identity_matches(self, email: str, org_uuid: str) -> bool:
         """Whether (email, org_uuid) is the account logged in right now.
 
-        The under-lock TOCTOU identity re-check of the rotated-backup resync,
-        and of the locked refresh for a login that does not say whose it is
-        (``_live_login_is_slots``): a switch or /login landing between a
-        caller's pre-lock read and its lock acquisition changes this identity,
-        and a mismatch means the live store is no longer the caller's account
-        — nothing there is its to adopt, consume, or overwrite. Compares the
-        organization too: two managed slots may share an email across orgs.
+        The under-lock TOCTOU identity re-check of the rotated-backup resync:
+        a switch or /login landing between a caller's pre-lock read and its
+        lock acquisition changes this identity, and a mismatch means the live
+        store is no longer the caller's account — nothing there is its to
+        adopt, consume, or overwrite. Compares the organization too: two
+        managed slots may share an email across orgs.
         """
         identity = self._live_account()
         return identity is not None and identity == (email, org_uuid or "")
@@ -4169,9 +4169,11 @@ class ClaudeAccountSwitcher:
         would leave an expired login that never moved unrefreshed for as long
         as the label is wrong.
 
-        The config decides (``_live_identity_matches``) when the ids settle
-        nothing: a login without them, an empty or non-OAuth store, a slot
-        with no recorded uuid.
+        The config decides when the ids settle nothing: a login without them,
+        an empty or non-OAuth store, a slot with no recorded uuid. Under the
+        pin's name it cannot, since the recorded slot behind that name can be
+        stale or another profile's switch: the login itself must then be
+        proof, by the backup's lineage or a verdict already held.
         """
         ids = self._login_ids_without_pin_stamp(live)
         if ids:
@@ -4188,10 +4190,21 @@ class ClaudeAccountSwitcher:
             data = self._get_sequence_data() or {}
             if str(data.get("activeAccountNumber")) != str(account_num):
                 return False
-        return self._live_identity_matches(email, org_uuid)
+        named = self._get_current_account()
+        if named is None or not self._pin_named(named):
+            return named == (email, org_uuid or "")
+        if oauth.extract_oauth_data(live) is None:
+            return False
+        fingerprint = oauth.credential_fingerprint(live)
+        backup = self._read_account_credentials(account_num, email)
+        return fingerprint == oauth.credential_fingerprint(backup) or bool(
+            self._probe_verdicts.get(
+                self._lineage_key(account_num, email, fingerprint)
+            )
+        )
 
     def _is_default_login_from_another_profile(
-        self, email: str, org_uuid: str
+        self, account_num: str, email: str, org_uuid: str
     ) -> bool:
         """Whether this slot is the default profile's login while this process
         reads another profile (``CLAUDE_CONFIG_DIR``, a session shell).
@@ -4205,10 +4218,30 @@ class ClaudeAccountSwitcher:
         if not default_config.exists():
             return False
         account = (self._read_json(default_config) or {}).get("oauthAccount") or {}
-        return self._account_behind((
+        named = (
             account.get("emailAddress", ""),
             account.get("organizationUuid", "") or "",
-        )) == (email, org_uuid or "")
+        )
+        if self._pin_named(named):
+            # The recorded slot may be this profile's own switch. A grant the
+            # default store holds is that login's whatever the record says.
+            from claude_swap.session import read_config_dir_credentials
+
+            try:
+                held = read_config_dir_credentials(
+                    str(get_default_claude_config_home()),
+                    strict_keychain=True,
+                    keychain_service=CLAUDE_CODE_KEYCHAIN_SERVICE,
+                )
+            except CredentialReadError:
+                return True
+            if held and oauth.credential_fingerprint(
+                held
+            ) == oauth.credential_fingerprint(
+                self._read_account_credentials(account_num, email)
+            ):
+                return True
+        return self._account_behind(named) == (email, org_uuid or "")
 
     def _resolved_matches_slot_identity(
         self, account_num: str, resolved: dict
@@ -6132,7 +6165,8 @@ class ClaudeAccountSwitcher:
           does not show the login that was renewed: a sign-in was saved while
           the request was out, or the store cannot be read. A new login
           stays; after a failed read the next pass restores the successor
-          from the backup.
+          from the backup (under a pin's name, a pass of this process: see
+          ``_live_login_is_slots``).
         """
         oauth_data = oauth.extract_oauth_data(creds)
         if not oauth_data or not oauth_data.get("accessToken"):
@@ -6798,6 +6832,14 @@ class ClaudeAccountSwitcher:
                             ),
                         )
                     if not live_ok:
+                        spent = oauth.credential_fingerprint(refresh_input)
+                        if posted and oauth.credential_fingerprint(live) == spent:
+                            # The live login is the grant just spent, and the
+                            # backup has moved past it: a later pass can still
+                            # tell it is this slot's and write the successor.
+                            self._probe_verdicts[
+                                self._lineage_key(account_num, email, spent)
+                            ] = True
                         # Live still holds the dead token — don't serve
                         # usage for a credential CC can't currently use.
                         return FetchRecord(sentinel=USAGE_TOKEN_EXPIRED)
@@ -7119,7 +7161,7 @@ class ClaudeAccountSwitcher:
                 )
 
         if has_live_session or self._is_default_login_from_another_profile(
-            email, org_uuid
+            str(num), email, org_uuid
         ):
             # No profile credential to read (wiped under the session, or
             # unreadable): the backup copy serves read-only, and once the
