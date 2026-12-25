@@ -14091,8 +14091,7 @@ class TestConsumeGate:
             result = s.consume_backup_grant("1", "test@example.com", self._OLD)
 
         post.assert_not_called()
-        # Not `transient`: that is not a deterministic kind, so the collector
-        # would spend a 401 on it and autoswitch would say "(network?)".
+        # Not `transient`, which is only shown as `refresh-failed`.
         assert result.error == "live-store-unreadable"
         assert result.credentials is None
         assert s._read_account_credentials("1", "test@example.com") == self._OLD
@@ -14193,6 +14192,24 @@ class TestConsumeGate:
         post.assert_not_called()
         assert result.credentials is None
         assert result.error == "live-store-unreadable"
+
+    def test_gate_refreshes_when_the_live_login_is_complete_and_no_object(
+        self, temp_home: Path, sample_sequence_data: dict
+    ):
+        """A live API key is complete text that holds nobody's grant."""
+        from claude_swap.credentials import ActiveCredentials
+
+        s = self._switcher(sample_sequence_data)
+        s._write_account_credentials("1", "test@example.com", self._OLD)
+
+        with patch.object(
+            s, "_read_active_credentials",
+            return_value=ActiveCredentials("sk-ant-api03-key", False),
+        ):
+            post, result = self._gate_one(s)
+
+        post.assert_called_once()
+        assert result.error is None
 
     def test_gate_prefers_newer_session_profile_lineage(
         self, temp_home: Path, sample_sequence_data: dict

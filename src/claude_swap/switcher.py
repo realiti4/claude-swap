@@ -247,12 +247,13 @@ ERROR_NOTES = {
         "or fix the file, then retry; `cswap unclaimed` inspects it"
     ),
     "live-store-unreadable": (
-        "the live credential store could not be read; unlock the keychain "
-        "or fix the file, then retry"
+        "the live login, or the .claude.json that names its account, could "
+        "not be read; unlock the keychain or fix the file, then retry"
     ),
     "live-store-current": (
-        "the live login is this account's, on another refresh token than the "
-        "stored one; switch to this account to realign"
+        "Claude Code renews this account's live login and the stored one is "
+        "older: log in to this account in Claude Code, then run `cswap add "
+        "--slot` with its number"
     ),
     "foreign-lineage": (
         "this slot's stored login is confirmed another account's: log in to "
@@ -3121,9 +3122,8 @@ class ClaudeAccountSwitcher:
                 # revoking the live one with it.
                 live = self._read_live_login()
                 if live is None:
-                    # Same rule as an unreadable backup above. Registered
-                    # kind, not ``transient`` (a bare one falls through to a
-                    # 401 shown as "(network?)").
+                    # Same rule as an unreadable backup above. Not
+                    # ``transient``, which is only shown as ``refresh-failed``.
                     self._logger.info(
                         "Live credential unreadable; deferring account "
                         "%s's backup refresh to the next pass.", account_num,

@@ -100,11 +100,13 @@ _SYSTEMIC_MESSAGES = {
     "stash-unreadable": "a stashed successor is unreadable — unlock the "
                         "keychain or fix the file, then retry; "
                         "`cswap unclaimed` inspects it",
-    "live-store-unreadable": "the live credential store could not be read; "
-                        "unlock the keychain or fix the file, then retry",
-    "live-store-current": "the live login is this account's, on another "
-                        "refresh token than the stored one; switch to it "
-                        "to realign",
+    "live-store-unreadable": "the live login, or the .claude.json that names "
+                        "its account, could not be read; unlock the keychain "
+                        "or fix the file, then retry",
+    "live-store-current": "Claude Code renews a candidate account's live "
+                        "login and the stored one is older: log in to that "
+                        "account in Claude Code, then run `cswap add --slot` "
+                        "with its number",
     "consume-busy": "another cswap surface holds the slot — retries next pass",
 }
 # Insertion order IS the precedence order, so the remedy and its rank cannot
