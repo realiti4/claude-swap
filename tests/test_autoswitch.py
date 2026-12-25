@@ -8411,3 +8411,26 @@ def test_asking_why_does_not_change_the_order(harness: EngineHarness):
         harness.engine._rank_candidates(**args)
     )
     assert why == {"2": "at its limit"}
+
+
+def test_a_priority_list_says_why_each_account_is_left_out(temp_home: Path):
+    h = EngineHarness(temp_home, strategy="priority-consume-first")
+    for num in range(1, 6):
+        h.seed(num, f"user{num}@example.com")
+    h.make_live("user1@example.com", 1)
+    entries = {
+        "1": _weekly(h, 20.0, 20.0, 1),
+        "2": _weekly(h, 95.0, 20.0, 1),
+        "3": _weekly(h, 100.0, 20.0, 1),
+        "4": _weekly(h, 10.0, 20.0, 3),  # resets after the active one
+        "5": UsageEntry(),
+    }
+    why: dict[str, str] = {}
+
+    assert _screen_ranking(h, entries, reasons_out=why) == []
+    assert why == {
+        "2": "over the switch threshold",
+        "3": "at its limit",
+        "4": "ranks after the active account",
+        "5": "usage unreadable",
+    }
