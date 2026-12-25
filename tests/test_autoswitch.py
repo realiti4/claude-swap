@@ -7784,6 +7784,39 @@ class TestFreshenRoutesThroughGate:
             f"got {msg!r}: the self-clearing cause hid the one needing a human"
         )
 
+    @pytest.mark.parametrize(
+        "kinds",
+        [("foreign-lineage", "consume-busy"), ("consume-busy", "foreign-lineage")],
+    )
+    def test_another_accounts_login_is_not_hidden_by_a_busy_slot(
+        self, temp_home, kinds
+    ):
+        """A slot holding another account's login needs a new login; a busy
+        slot clears itself. The tick names the first, whichever slot has it."""
+        h = EngineHarness(temp_home)
+        h.seed(1, "a@example.com")
+        h.seed(2, "b@example.com", expires_at=1)
+        h.seed(3, "c@example.com", expires_at=1)
+        h.make_live("a@example.com", 1)
+        by_slot = dict(zip(("2", "3"), kinds))
+
+        with patch.object(
+            h.engine, "_freshen_target",
+            side_effect=lambda num, email: by_slot[num],
+        ):
+            h.tick_with_usage({
+                "1": _usage7(95, 95, _R_LATER),
+                "2": _usage7(10, 10, _R_SOON),
+                "3": _usage7(10, 10, _R_LATEST),
+            })
+
+        errors = [e for e in h.events if getattr(e, "message", None)]
+        assert errors, f"no error event; got kinds {h.kinds()}"
+        msg = errors[-1].message
+        assert "another account's" in msg, (
+            f"got {msg!r}: the self-clearing cause hid the one needing a human"
+        )
+
     def test_a_real_transient_still_reads_transient(self, temp_home):
         from claude_swap import oauth as oauth_mod
 

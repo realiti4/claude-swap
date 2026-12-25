@@ -88,11 +88,12 @@ _logger = logging.getLogger("claude-swap")
 # and the order decides which, because reporting the wrong one is how a cause
 # needing a human hides behind one that clears itself. store-unmirrored and
 # invalid_client stay until somebody unsets an env var or fixes a client
-# registration, and stash-unreadable until they unlock a keychain, fix a mode,
-# or purge the row; consume-busy is gone by the next pass. stash-unreadable is
-# the one that is per-SLOT rather than global, which costs nothing here: this
-# message is only ever emitted when NO candidate freshened, so naming the real
-# cause of the only slot that had one beats "(network?)".
+# registration, stash-unreadable until they unlock a keychain, fix a mode, or
+# purge the row, and foreign-lineage until the slot gets a new login;
+# consume-busy is gone by the next pass. stash-unreadable and foreign-lineage
+# are per-SLOT rather than global, which costs nothing here: this message is
+# only ever emitted when NO candidate freshened, so naming the real cause of a
+# slot that had one beats "(network?)".
 # DERIVED, not a second copy. `oauth.ERROR_NOTES` says every surface renders a
 # kind's remedy through it, and a parallel dict here had already drifted from
 # it in two of the four kinds they share. Insertion order IS the precedence
@@ -101,8 +102,8 @@ _SYSTEMIC_KINDS = (
     "store-unmirrored",
     "invalid_client",
     "stash-unreadable",
-    "consume-busy",
     "foreign-lineage",
+    "consume-busy",
 )
 _SYSTEMIC_MESSAGES = {k: oauth.ERROR_NOTES[k] for k in _SYSTEMIC_KINDS}
 # Insertion order IS the precedence order, so the remedy and its rank cannot
