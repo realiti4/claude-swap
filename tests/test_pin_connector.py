@@ -11,6 +11,7 @@ from unittest.mock import patch
 import pytest
 
 from claude_swap import claude_locks, cli, oauth, pin
+from claude_swap.paths import get_credentials_path
 from claude_swap.session import SessionManager
 from claude_swap.switcher import ClaudeAccountSwitcher
 from tests.test_pin_package import stand_in
@@ -131,9 +132,7 @@ def sign_in(switcher, num: str, **ids) -> None:
         "accessToken": f"sk-{num}", "refreshToken": f"rt-{num}", **ids}}))
 
 
-def sign_in_elsewhere(switcher, monkeypatch, profile, signed_in="3") -> None:
-    """Add a third slot, then read ``profile``, signed in as ``signed_in``.
-    ``cswap add`` under a second profile records its slot as the active one."""
+def add_third_slot(switcher) -> None:
     email = who("3")["emailAddress"]
     switcher._write_account_credentials("3", email, json.dumps({"claudeAiOauth": {
         "accessToken": "sk-3", "refreshToken": "rt-3"}}))
@@ -143,7 +142,14 @@ def sign_in_elsewhere(switcher, monkeypatch, profile, signed_in="3") -> None:
     data["accounts"]["3"] = {
         "email": email, "uuid": "uuid-3", "organizationUuid": "org-3"}
     data["sequence"].append(3)
-    data["activeAccountNumber"] = 3
+    switcher._write_json(switcher.sequence_file, data)
+
+
+def sign_in_elsewhere(switcher, monkeypatch, profile, signed_in="3") -> None:
+    """Add a third slot, then read ``profile``, signed in as ``signed_in``.
+    ``cswap add`` under a second profile records its slot as the active one."""
+    add_third_slot(switcher)
+    data = read(switcher.sequence_file) | {"activeAccountNumber": 3}
     switcher._write_json(switcher.sequence_file, data)
     profile.mkdir(parents=True)
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(profile))
@@ -386,7 +392,7 @@ def test_a_sign_in_after_the_answer_voids_it(
     assert pin.pinned_identity(switcher) is not None
 
 
-OTHER_TERMINAL = "run `cswap pin --clear` from a terminal Claude Code did not start"
+OTHER_TERMINAL = "run `env -u CLAUDE_SECURESTORAGE_CONFIG_DIR cswap pin --clear`"
 
 
 @pytest.mark.parametrize("default_login", ["1", "rotated"])
@@ -419,6 +425,14 @@ def test_a_store_variable_leaves_no_login_to_be_read_for_another_profile(
     said = capsys.readouterr().out.strip()
     assert said.endswith(OTHER_TERMINAL) is (store is not None)
     assert "Start Claude Code once" not in said
+
+    # The advised command: the same shell, without the variable.
+    if store is not None:
+        monkeypatch.delenv("CLAUDE_SECURESTORAGE_CONFIG_DIR")
+        assert pin.run(switcher, None, clear=True) == 0
+        assert [read(path)["oauthAccount"] for path in paths] == [
+            who("1"), who("3")]
+        assert pin._raw_pin_record(switcher) is None
 
 
 @pytest.mark.parametrize("verb, case", [
@@ -575,6 +589,7 @@ def test_a_first_pin_that_does_not_start_leaves_the_configs_their_names(
     said = capsys.readouterr()
     assert ("the proxy did not start" if ending == "raises"
             else "no proxy is running") in said.out + said.err
+    assert "may still name" not in said.out + said.err
     assert [read(path)["oauthAccount"] for path in paths] == names
     for path in paths:
         assert read(path)["env"] == {**USERS_PROXY, "KEEP": "1"}
@@ -582,6 +597,115 @@ def test_a_first_pin_that_does_not_start_leaves_the_configs_their_names(
     pinning_package(monkeypatch, lambda _s, _a: 0)
     assert pin_command("2") == 0
     assert read(switcher.sequence_file)["activeAccountNumber"] == 1
+
+
+def failed_first_pin(switcher, monkeypatch, capsys, fails) -> str:
+    """``cswap pin 2`` over a package that runs ``fails`` and returns 1.
+    What it wrote to stderr."""
+    pinning_package(monkeypatch, lambda _s, _a: fails() or 1)
+    assert pin_command("2") == 1
+    return capsys.readouterr().err
+
+
+NOT_PUT_BACK = ("may still name", "/login", "cswap switch <num> --force",
+                "before another `cswap pin`")
+
+
+def test_a_switch_during_a_first_pin_keeps_the_new_logins_name(
+        switcher, port, monkeypatch, capsys):
+    """The package waits for its proxy with the record standing, so a switch in
+    that time installs its own login and writes the pinned name."""
+    pinned = record(switcher).read_text()
+    record(switcher).write_text("{}")
+    add_third_slot(switcher)
+    path = switcher._get_claude_config_path()
+    switcher._write_json(path, {"oauthAccount": who("1")})
+
+    def switches(_switcher, _args):
+        record(switcher).write_text(pinned)
+        wire(switcher, path, port())
+        switcher.switch_to("3")
+        assert read(path)["oauthAccount"] == who("2")
+        record(switcher).write_text("{}")
+        return 1
+
+    stand_in(
+        monkeypatch, command_args=pin_args, command=switches,
+        remembered_pin_identity=lambda _certdir: (
+            who("2") if pin.pinned_identity(switcher) else None))
+    assert pin_command("2") == 1
+    assert read(path)["oauthAccount"] == who("3")
+    assert read(switcher.sequence_file)["activeAccountNumber"] == 3
+    assert "may still name" not in capsys.readouterr().err
+
+
+def test_a_failed_first_pin_on_a_signed_out_machine_leaves_no_name(
+        switcher, port, monkeypatch, capsys):
+    """``/logout`` removes the name with the login, and the package's write is
+    then the only name there: under it no switch goes through."""
+    record(switcher).write_text("{}")
+    get_credentials_path().unlink()
+    path = switcher._get_claude_config_path()
+    switcher._write_json(path, {})
+
+    said = failed_first_pin(
+        switcher, monkeypatch, capsys, lambda: wire(switcher, path, port()))
+    assert "oauthAccount" not in read(path)
+    assert read(path)["env"] == {**USERS_PROXY, "KEEP": "1"}
+    assert "may still name" not in said
+    switcher.switch_to("1")
+    assert read(path)["oauthAccount"] == who("1")
+
+
+@pytest.mark.parametrize("login", ["1", "rotated", "signed out"])
+@pytest.mark.parametrize("fault", ["held", "unreadable"])
+def test_a_name_that_cannot_be_put_back_is_said(
+        switcher, port, monkeypatch, capsys, fault, login):
+    record(switcher).write_text("{}")
+    path = switcher._get_claude_config_path()
+    switcher._write_json(path, {"oauthAccount": who("1")})
+    if login == "rotated":
+        sign_in(switcher, "rotated")
+    if login == "signed out":
+        get_credentials_path().unlink()
+        switcher._write_json(path, {})
+    monkeypatch.setattr(claude_locks, "DEFAULT_TIMEOUT_S", 0.1)
+    lock = path.parent / (path.name + ".lock")
+
+    def fails():
+        wire(switcher, path, port())
+        if fault == "held":
+            lock.mkdir()
+        else:
+            path.write_text("{")
+
+    said = failed_first_pin(switcher, monkeypatch, capsys, fails)
+    for named in (str(path), *NOT_PUT_BACK):
+        assert named in said
+    assert said.count("may still name") == 1
+    if fault == "held":
+        lock.rmdir()
+        assert read(path)["oauthAccount"] == who("2")
+    switcher.switch_to("1", force=True)
+    assert read(path)["oauthAccount"] == who("1")
+
+
+def test_a_failed_first_pin_leaves_no_memo_of_the_name(
+        switcher, port, monkeypatch, capsys):
+    record(switcher).write_text("{}")
+    path = switcher._get_claude_config_path()
+    switcher._write_json(path, {"oauthAccount": who("1")})
+    memo = switcher.backup_dir / "pin-proxy" / "pin-identity.json"
+
+    def remembers():
+        wire(switcher, path, port())
+        memo.parent.mkdir()
+        memo.write_text(json.dumps(who("2")))
+
+    said = failed_first_pin(switcher, monkeypatch, capsys, remembers)
+    assert not memo.exists()
+    assert read(path)["oauthAccount"] == who("1")
+    assert "may still name" not in said
 
 
 def test_a_failed_pin_over_a_standing_pin_changes_nothing_here(
@@ -983,12 +1107,15 @@ def test_purge_takes_the_wiring_first_and_names_what_survives(
     left = fault is not None
     assert ("CSWAP_PIN_PORT" in read(path)["env"]) is left
     assert (str(path) in out and "CSWAP_PIN_PORT" in out) is left
+    assert ("Could not remove the pin's wiring" in out) is left
     # The record goes with the backup directory: no second clear can follow.
-    assert ("/login" in out) is unknown
-    if unknown:
-        assert f"still named in {path}" in out
-        assert "Kept the cloud pin record" not in out
-        assert "cswap pin --clear" not in out
+    assert "again`" not in out and "cswap pin --clear" not in out
+    assert "Kept the cloud pin record" not in out
+    # A held lock keeps the name too, whatever the login says.
+    named = read(path)["oauthAccount"] == who("2")
+    assert named is (unknown or fault == "held")
+    assert ("/login" in out) is named
+    assert (f"still named in {path}" in out) is named
 
 
 @pytest.mark.parametrize("url, trusted", [
