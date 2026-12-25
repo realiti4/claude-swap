@@ -583,6 +583,37 @@ def _same_directory(left: Path, right: Path) -> bool:
 _LINEAGE_STAMP_JITTER_MS = 5_000
 
 
+def _is_later_copy(stored: str, live: str) -> bool:
+    """Whether ``stored`` is a later copy of an account's login than ``live``:
+    a later sign-in (``refreshTokenExpiresAt``, which a refresh does not
+    move), else, with that date on both as one sign-in's or on neither, a
+    later access-token expiry.
+
+    A date one side lacks orders nothing and the answer is no, so the live
+    login replaces the stored one. A date that is there and is no number (text,
+    NaN) orders nothing either, and the answer is yes, so the stored copy
+    stays: the live login can be set aside, while nothing shows that the copy
+    it would overwrite is the older one.
+    """
+    dates = []
+    for login in (stored, live):
+        data = oauth.extract_oauth_data(login) or {}
+        dates.append((data.get("refreshTokenExpiresAt"), data.get("expiresAt")))
+    for value in (*dates[0], *dates[1]):
+        if value is not None and not (
+            isinstance(value, (int, float))
+            and not isinstance(value, bool)
+            and abs(value) <= sys.float_info.max
+        ):
+            return True
+    (at, ends), (live_at, live_ends) = dates
+    if (at is None) != (live_at is None):
+        return False
+    if at is not None and abs(at - live_at) > _LINEAGE_STAMP_JITTER_MS:
+        return at > live_at
+    return ends is not None and live_ends is not None and ends > live_ends
+
+
 class ClaudeAccountSwitcher:
     """Multi-account switcher for Claude Code."""
 
@@ -6723,8 +6754,7 @@ class ClaudeAccountSwitcher:
                 # the gap means the live store is no longer this account's.
                 # By the config alone, also for a login that carries account
                 # ids: a skipped resync only leaves the backup stale, which
-                # the locked refresh allows for, and nothing here can tell
-                # an older live login from a newer stored one.
+                # the locked refresh allows for.
                 if not self._live_identity_matches(email, org_uuid):
                     return
                 # Verdict re-check under the lock: slot mutations hold this
@@ -6750,6 +6780,10 @@ class ClaudeAccountSwitcher:
                     and oauth.credential_fingerprint(live)
                     == oauth.credential_fingerprint(creds)
                 ):
+                    return
+                # A refresh can save its successor to the backup and not
+                # reach the live store.
+                if self._backup_is_ahead(account_num, email, live):
                     return
                 self._write_account_credentials(account_num, email, live)
                 self._logger.info(
@@ -9271,10 +9305,17 @@ class ClaudeAccountSwitcher:
                 "credentialsMtime": creds_mtime,
             },
         )
-        self._logger.warning(
+        # A login set aside as displaced can be the slot's own, older one.
+        message = (
+            "Live credential set aside before it was replaced, under "
+            "Account-%s (%s): stashed as %s (credentials mtime %s)."
+            if reason == "displaced-live-login" else
             "Live credential does not belong to Account-%s (%s): stashed as %s "
             "(credentials mtime %s). Something outside cswap rewrote the live "
-            "login after the last switch.",
+            "login after the last switch."
+        )
+        self._logger.warning(
+            message,
             current_account,
             reason,
             entry_id,
@@ -9472,6 +9513,31 @@ class ClaudeAccountSwitcher:
             if other_at and not abs(live_at - other_at) > _LINEAGE_STAMP_JITTER_MS:
                 return False
         return True
+
+    def _backup_is_ahead(self, account_num: str, email: str, live: str) -> bool:
+        """Whether the slot's stored login is a later copy than ``live``
+        (:func:`_is_later_copy`), so ``live`` must not be stored over it.
+
+        Never for a stored login that its ids or a probe give to another
+        account, since a date does not order two accounts' logins, nor for
+        one the server refused: a new sign-in may end sooner and must still
+        be saved.
+        """
+        backup = self._read_account_credentials(account_num, email)
+        if not self._has_oauth_token_pair(backup):
+            return False
+        account = self.account_identity(account_num)
+        ids = oauth.login_account_ids(backup)
+        if ids and self._login_ids_fit_slot(account, *ids) is False:
+            return False
+        fingerprint = oauth.credential_fingerprint(backup)
+        if self._confirmed_foreign(account_num, email, fingerprint):
+            return False
+        identity = (email, account["organizationUuid"])
+        row = self._usage_store.entries({account_num: identity})[account_num]
+        if row.token_dead(stored_fp=fingerprint):
+            return False
+        return _is_later_copy(backup, live)
 
     def _perform_switch(
         self,
@@ -9881,9 +9947,19 @@ class ClaudeAccountSwitcher:
                         "credentials unchanged)"
                     )
                 else:  # own-family / own-rotated
-                    self._write_account_credentials(
+                    if kind == "own-rotated" and self._backup_is_ahead(
                         current_account, current_email, original_creds
-                    )
+                    ):
+                        # The older login is set aside instead of stored,
+                        # and a failure to do that aborts the switch.
+                        self._stash_live_credential(
+                            original_creds, "displaced-live-login",
+                            current_account, provenance.get("resolved"),
+                        )
+                    else:
+                        self._write_account_credentials(
+                            current_account, current_email, original_creds
+                        )
                     self._write_account_config(
                         current_account, current_email, original_config
                     )

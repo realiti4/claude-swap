@@ -365,6 +365,7 @@ class TestActiveSlotFromLogin:
         account_uuid: str | None = None,
         expires_at: int = 9_999_999_999_000,
         access: str | None = None,
+        stamp: int | None = None,
     ) -> str:
         blob: dict = {
             "accessToken": access or f"at-{refresh}",
@@ -373,6 +374,8 @@ class TestActiveSlotFromLogin:
         }
         if account_uuid is not None:
             blob["accountUuid"] = account_uuid
+        if stamp is not None:
+            blob["refreshTokenExpiresAt"] = stamp
         return json.dumps({"claudeAiOauth": blob})
 
     def _config(self, num: str) -> dict:
@@ -832,6 +835,152 @@ class TestActiveSlotFromLogin:
         assert result["switched"] is True
         assert (result["from"]["number"], result["to"]["number"]) == (2, 3)
         assert self._backup(s, "1") == stored["1"]
+
+    # -- a stored login newer than the live one -----------------------------
+
+    _SIGN_IN = 9_000_000_000_000  # one sign-in's refreshTokenExpiresAt
+
+    def _stash_rows(self, s):
+        return [
+            (m["reason"], m["configSlot"], s._store._read_unclaimed_credential(i)[0])
+            for i, m in s._store._list_unclaimed_credentials().items()
+        ]
+
+    @contextlib.contextmanager
+    def _lookup(self, answer: bool):
+        """The server during a switch: it names slot 1's account, or says
+        nothing."""
+        named = {
+            "uuid": "uuid-1", "email": self._EMAILS["1"], "organizationUuid": "",
+        }
+        with patch(
+            "claude_swap.oauth.fetch_oauth_profile",
+            return_value=named if answer else None,
+        ):
+            yield
+
+    def _renewed_in_the_backup_only(
+        self, sample_sequence_data, account_uuid=None,
+        live_ends=8_000_000_000_000, stored_ends=9_999_999_999_000,
+    ):
+        """A refresh that saved the successor to slot 1's backup and did not
+        reach the live store."""
+        live = self._login(
+            "rt-spent", account_uuid, expires_at=live_ends, stamp=self._SIGN_IN
+        )
+        successor = self._login(
+            "rt-successor", account_uuid, expires_at=stored_ends,
+            stamp=self._SIGN_IN + 300,
+        )
+        s = self._switcher(sample_sequence_data, live, backups={"1": successor})
+        return s, live, successor
+
+    @pytest.mark.parametrize("answer, renewed", [
+        (True, {}),
+        (False, {"account_uuid": "uuid-1", "live_ends": 1_000}),
+        (True, {"stored_ends": "9999999999000"}),
+        (True, {"stored_ends": float("nan")}),
+    ], ids=[
+        "the-lookup-names-it", "only-its-ids-and-expired",
+        "stored-expiry-is-text", "stored-expiry-is-nan",
+    ])
+    def test_a_switch_away_keeps_the_successor_only_the_backup_holds(
+        self, temp_home, sample_sequence_data, answer, renewed
+    ):
+        if answer:
+            del sample_sequence_data["accounts"]["1"]["uuid"]
+        s, live, successor = self._renewed_in_the_backup_only(
+            sample_sequence_data, **renewed
+        )
+        with self._lookup(answer):
+            s.switch_to("2", json_output=True)
+
+        assert self._backup(s, "1") == successor
+        assert self._stash_rows(s) == [("displaced-live-login", "1", live)]
+        assert s._get_sequence_data()["accounts"]["1"]["uuid"] == "uuid-1"
+
+    def test_switching_to_the_same_slot_restores_the_successor(
+        self, temp_home, sample_sequence_data, caplog
+    ):
+        s, live, successor = self._renewed_in_the_backup_only(sample_sequence_data)
+        with self._lookup(True):
+            s.switch_to("1", json_output=True)
+
+        assert self._backup(s, "1") == successor
+        assert "rt-successor" in s._read_credentials()
+        assert self._stash_rows(s) == [("displaced-live-login", "1", live)]
+        assert "does not belong to" not in caplog.text
+
+    def test_a_switch_away_that_cannot_keep_the_older_login_does_not_move(
+        self, temp_home, sample_sequence_data
+    ):
+        s, live, successor = self._renewed_in_the_backup_only(sample_sequence_data)
+        with self._lookup(True), patch.object(
+            s._store, "_write_unclaimed_credential",
+            side_effect=OSError("disk full"),
+        ), pytest.raises(OSError):
+            s.switch_to("2", json_output=True)
+
+        assert (s._read_credentials(), self._backup(s, "1")) == (live, successor)
+
+    @pytest.mark.parametrize("live, stored, foreign_by_lookup", [
+        ({"stamp": _SIGN_IN + 86_400_000}, {"stamp": _SIGN_IN}, False),
+        ({"expires_at": 9_999_999_999_500}, {}, False),
+        ({}, {"stamp": _SIGN_IN}, False),
+        ({"stamp": _SIGN_IN},
+         {"stamp": _SIGN_IN + 300, "account_uuid": "uuid-2"}, False),
+        ({"stamp": _SIGN_IN}, {"stamp": _SIGN_IN + 300}, True),
+    ], ids=[
+        "a-later-sign-in-that-ends-sooner", "the-live-login-ends-later",
+        "a-sign-in-date-on-one-side", "another-accounts-ids",
+        "another-accounts-by-the-lookup",
+    ])
+    def test_a_switch_away_still_stores_the_live_login(
+        self, temp_home, sample_sequence_data, live, stored, foreign_by_lookup
+    ):
+        """The live login ends sooner than the stored one unless it says."""
+        live = self._login("rt-live", **{"expires_at": 8_000_000_000_000} | live)
+        stored = self._login("rt-stored", **stored)
+        s = self._switcher(sample_sequence_data, live, backups={"1": stored})
+        if foreign_by_lookup:
+            s._probe_verdicts[s._lineage_key(
+                "1", self._EMAILS["1"], oauth.credential_fingerprint(stored)
+            )] = False
+        with self._lookup(True):
+            s.switch_to("2", json_output=True)
+
+        assert self._backup(s, "1") == live
+        assert self._stash_rows(s) == []
+
+    def test_a_usage_pass_leaves_the_newer_stored_login(
+        self, temp_home, sample_sequence_data
+    ):
+        """The successor reaches the backup while the pass is asking whose the
+        live login is."""
+        s, live, successor = self._renewed_in_the_backup_only(sample_sequence_data)
+        s._write_account_credentials("1", self._EMAILS["1"], live.replace(
+            "rt-spent", "rt-before"
+        ))
+
+        def renewed_meanwhile(token):
+            s._write_account_credentials("1", self._EMAILS["1"], successor)
+            return {
+                "uuid": "uuid-1", "email": self._EMAILS["1"],
+                "organizationUuid": "",
+            }
+
+        with patch(
+            "claude_swap.oauth.fetch_oauth_profile",
+            side_effect=renewed_meanwhile,
+        ) as lookup, patch(
+            "claude_swap.oauth.try_fetch_usage_for_account",
+            return_value=oauth.UsageOutcome({"five_hour": {"pct": 1}}),
+        ):
+            s.usage_entries_by_account()
+
+        lookup.assert_called_once()
+        assert self._backup(s, "1") == successor
+        assert s._read_credentials() == live
 
     def test_empty_data_is_no_match(self):
         assert ClaudeAccountSwitcher._find_account_slot({}, "user@example.com", "") is None
@@ -16377,9 +16526,14 @@ class TestActiveReloginRecovery:
     def _row(self, s) -> UsageEntry:
         return s._usage_store.entries(self.IDENT)["1"]
 
-    def test_new_login_is_saved_then_fetched(self, temp_home: Path, monkeypatch):
+    # A refused login stored with a later expiry than the new one's is still
+    # replaced by it.
+    @pytest.mark.parametrize("old_ends_in_s", [-3600, 7200])
+    def test_new_login_is_saved_then_fetched(
+        self, temp_home: Path, monkeypatch, old_ends_in_s
+    ):
         from claude_swap.json_output import USAGE_RELOGIN_REQUIRED
-        old = self._cred("old", -3600)
+        old = self._cred("old", old_ends_in_s)
         s, net = self._quarantined(temp_home, monkeypatch, old)
         assert self._collect(s).sentinel == USAGE_RELOGIN_REQUIRED
         assert net.mock_calls == []
