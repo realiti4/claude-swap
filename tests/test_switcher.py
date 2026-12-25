@@ -2665,7 +2665,7 @@ class TestListAccountsUsage:
 
         output = capsys.readouterr().out
         assert "no stored login" in output
-        assert "switch here" in output
+        assert "with this account active" in output
 
     def test_list_never_writes_live_while_claude_code_running(
         self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict
@@ -18331,6 +18331,20 @@ class TestALandingOnAnEmptySlot:
 
         assert _stashed(s)["displaced-managed-key"] == "a-managed-key"
         assert not s._store._read_active_credentials().value
+
+    def test_the_log_does_not_blame_an_outside_writer(
+        self, temp_home: Path, caplog
+    ):
+        s = _empty_slot_world(temp_home, key="a-managed-key")
+
+        s.switch_to("2", json_output=True)
+
+        assert "displaced-by-empty-slot" in caplog.text
+        assert "displaced-managed-key" in caplog.text
+        assert "does not belong" not in caplog.text
+        assert "outside cswap" not in caplog.text
+        # No pin to lift off macOS, so none is reported lifted.
+        assert "reading the Keychain again" not in caplog.text
 
     @pytest.mark.parametrize("force", [False, True], ids=["switch", "direct"])
     def test_an_empty_api_key_slot_is_refused(

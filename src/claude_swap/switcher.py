@@ -281,7 +281,7 @@ SENTINEL_NOTES = {
     USAGE_KEYCHAIN_UNAVAILABLE: "keychain unavailable — locked or in use; try again",
     USAGE_RELOGIN_REQUIRED: "re-login needed — refresh token dead; run: cswap login",
     # `/login` writes to the active account: switching first gets missed.
-    USAGE_NO_CREDENTIALS: "no stored login; switch here, then log in with Claude Code (`cswap add` if it doesn't stick)",
+    USAGE_NO_CREDENTIALS: "no stored login; with this account active, run /login in Claude Code (`cswap add` if it doesn't stick)",
 }
 
 
@@ -9319,6 +9319,9 @@ class ClaudeAccountSwitcher:
                 "credentialsMtime": creds_mtime,
             },
         )
+        if reason in ("displaced-by-empty-slot", "displaced-managed-key"):
+            self._logger.info("Kept a login the switch clears (%s): %s", reason, entry_id)
+            return entry_id
         self._logger.warning(
             "Live credential does not belong to Account-%s (%s): stashed as %s "
             "(credentials mtime %s). Something outside cswap rewrote the live "
