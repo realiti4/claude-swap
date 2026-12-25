@@ -5879,13 +5879,15 @@ class ClaudeAccountSwitcher:
         if current_identity is not None:
             active_num, active = self._active_slot(data, current_identity)
         elif (roster_active := data.get("activeAccountNumber")) is not None:
-            # Logged out with the roster's slot truly empty: a landing on it.
-            # A stored login, or an unreadable one, marks no row.
+            # A landing on an empty slot: the slot and the live store both
+            # truly empty. A login in either, or unreadable, marks no row.
             record = data.get("accounts", {}).get(str(roster_active)) or {}
             if self._read_account_credentials_ex(
                 str(roster_active), record.get("email", "")
             ) == ("", False):
-                active_num = str(roster_active)
+                now = self._read_active_credentials()
+                if now.value == "" and not now.degraded:
+                    active_num, active = str(roster_active), now
 
         accounts_info: list[tuple[int, str, str, str, bool, str, str]] = []
         # Reset each build; set below only when the active slot's OAuth Keychain
@@ -9606,7 +9608,8 @@ class ClaudeAccountSwitcher:
         self, account_num: str, email: str, *, allow_empty: bool = False
     ) -> str:
         """The switch target's stored credential, or a SwitchError naming why.
-        ``allow_empty`` returns "" for an absent one, never an unreadable one.
+        ``allow_empty`` returns "" for an absent one, never an unreadable one,
+        and not for an API-key slot, which `/login` cannot fill.
 
         One helper because `_perform_switch` reads the target twice — the
         direct-activation branch (fresh machine, post-import, --force) and
@@ -9630,7 +9633,7 @@ class ClaudeAccountSwitcher:
                 f"but it is unreadable right now (locked or no GUI "
                 f"session). Retry from a GUI terminal; do not re-add."
             )
-        if allow_empty:
+        if allow_empty and self._account_kind(account_num) != "api_key":
             return ""
         raise SwitchError(
             f"Account-{account_num} has no stored credentials. "

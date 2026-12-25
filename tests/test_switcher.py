@@ -18281,6 +18281,23 @@ class TestALandingOnAnEmptySlot:
         assert not [row for row in rows if row[4]]
         assert rows[0][5]
 
+    def test_a_live_login_nobody_names_marks_no_row(self, temp_home: Path):
+        """A partly done clear can leave this: the config names nobody, the
+        roster is on the empty slot, and a login is still in the live store."""
+        s = _empty_slot_world(temp_home, live=False)
+        data = s._get_sequence_data()
+        data["activeAccountNumber"] = 2
+        s._write_json(s.sequence_file, data)
+        get_credentials_path().write_text(_NEW_LOGIN)
+
+        assert _active_slots(s) == []
+        with patch("claude_swap.oauth.try_fetch_usage_for_account",
+                   return_value=oauth.UsageOutcome(
+                       {"five_hour": {"pct": 3}})) as usage:
+            s._usage_by_account()
+        assert usage.call_args_list
+        assert "sk-new" not in repr(usage.call_args_list)
+
     def test_a_login_that_cannot_be_read_is_not_an_absent_one(
         self, temp_home: Path
     ):
@@ -18314,6 +18331,22 @@ class TestALandingOnAnEmptySlot:
 
         assert _stashed(s)["displaced-managed-key"] == "a-managed-key"
         assert not s._store._read_active_credentials().value
+
+    @pytest.mark.parametrize("force", [False, True], ids=["switch", "direct"])
+    def test_an_empty_api_key_slot_is_refused(
+        self, temp_home: Path, force: bool
+    ):
+        """``/login`` cannot fill it."""
+        s = _empty_slot_world(temp_home)
+        data = s._get_sequence_data()
+        data["accounts"]["2"]["kind"] = "api_key"
+        s._write_json(s.sequence_file, data)
+        before = _live_state(s)
+
+        with pytest.raises(SwitchError, match="has no stored credentials"):
+            s.switch_to("2", json_output=True, force=force)
+
+        assert _live_state(s) == before
 
     def test_the_warnings_already_earned_survive(self, temp_home: Path):
         s = _empty_slot_world(temp_home)
