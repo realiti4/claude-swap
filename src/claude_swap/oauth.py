@@ -1411,8 +1411,8 @@ def five_hour_live(usage: dict | str | None) -> bool:
     Absent, null and ``{0, ...}`` are not running; a reset time is not
     required, since the API may withhold it. The plan name never decides this.
 
-    shortcut: a window that rounds to 0% on its first poll draws no 5h chip for
-    one poll, upgrade when the API names a removed window.
+    shortcut: a window that rounds to 0% is treated as not running until the
+    reported figure rises above 0, upgrade when the API names a removed window.
     """
     window = usage.get("five_hour") if isinstance(usage, dict) else None
     pct = window.get("pct") if isinstance(window, dict) else None
@@ -1420,10 +1420,20 @@ def five_hour_live(usage: dict | str | None) -> bool:
 
 
 def display_usage(usage: dict | str | None) -> dict | str | None:
-    """``usage`` with a 5h window that is not running left out, for the screens:
-    no bar, chip or "resets" text is drawn for a window that is not running.
+    """``usage`` as the screens draw it: a 5h window that is not running is left
+    out, with no bar, chip or "resets" text, unless the reading has nothing else
+    to draw (no 7d figure, per-model row, spend or refused probe), so a good
+    reading never looks blank or failed.
     A window reported without a figure (``pct`` None) is unknown, not idle: it stays."""
-    if isinstance(usage, dict) and "five_hour" in usage and not five_hour_live(usage):
+    if (
+        isinstance(usage, dict)
+        and "five_hour" in usage
+        and not five_hour_live(usage)
+        and (
+            (usage.get("seven_day") or {}).get("pct") is not None
+            or any(usage.get(k) for k in ("scoped", "spend", "rejected"))
+        )
+    ):
         window = usage["five_hour"]
         if not (isinstance(window, dict) and "pct" in window and window["pct"] is None):
             return {k: v for k, v in usage.items() if k != "five_hour"}

@@ -1875,6 +1875,29 @@ class TestAutoScreen:
             assert "7d   0% used" in plain
             assert "5h" not in plain
 
+    async def test_candidates_rank_a_seat_by_an_idle_5h_that_is_its_only_window(
+        self, tmp_path, fake_engine
+    ):
+        # No 7d window and no model configured: the 5h is all the engine reads.
+        seat = make_entry(0.0, None, scoped=[("Fable", 20.0)])
+        fake = FakeSwitcher(
+            [
+                make_account(1, active=True),
+                make_account(2, entry=make_entry(50.0, 20.0)),
+                make_account(3, entry=seat),
+            ],
+            tmp_path,
+        )
+        app = make_app(fake)
+        async with app.run_test(size=(100, 40)) as pilot:
+            await self._open(pilot)
+            await settle(pilot)
+            from textual.widgets import Static
+
+            plain = app.screen.query_one("#candidates", Static).render().plain
+            assert plain.index("user3@example.com") < plain.index("user2@example.com")
+            assert "5h   0% used" in plain
+
     async def test_candidates_ranking_honors_configured_model(
         self, tmp_path, fake_engine
     ):

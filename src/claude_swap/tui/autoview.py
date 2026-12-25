@@ -329,15 +329,10 @@ class AutoScreen(Screen):
             line = (
                 acc.policy.threshold if acc.policy.threshold is not None else threshold
             )
-            # A 5h window that is not running is not named; it is filtered
-            # after relevant_windows, as in autoswitch._window_pcts.
-            live = oauth.five_hour_live(acc.usage.last_good)
+            # An idle 5h is named only when it is all the engine reads here.
             binding = binding_window(
-                [
-                    window
-                    for window in oauth.relevant_windows(acc.usage.last_good, models)
-                    if live or window[0] != oauth.FIVE_HOUR_LABEL
-                ],
+                oauth.relevant_windows(oauth.display_usage(acc.usage.last_good), models)
+                or oauth.relevant_windows(acc.usage.last_good, models),
                 line,
                 weekly,
                 scale=threshold,

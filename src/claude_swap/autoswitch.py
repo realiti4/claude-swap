@@ -298,8 +298,16 @@ class PollEvent(AutoSwitchEvent):
             fields["weeklyThreshold"] = self.weekly_threshold
         return fields
 
+    def _shown_windows(self, num: str) -> dict[str, float]:
+        """``windows[num]`` as the printed line names them: an idle 5h is left
+        out unless it is the only window there. The JSON keeps every window."""
+        wins = self.windows.get(num, {})
+        if len(wins) > 1 and wins.get(oauth.FIVE_HOUR_LABEL) == 0:
+            return {k: v for k, v in wins.items() if k != oauth.FIVE_HOUR_LABEL}
+        return wins
+
     def _describe(self, num: str) -> str:
-        wins = self.windows.get(num)
+        wins = self._shown_windows(num)
         if wins:
             return " · ".join(f"{name} {pct:.0f}%" for name, pct in wins.items())
         h = self.headroom.get(num)
@@ -314,7 +322,7 @@ class PollEvent(AutoSwitchEvent):
         num = self.active.get("number")
         h = self.headroom.get(str(num))
         line = self.threshold
-        wins = self.windows.get(str(num))
+        wins = self._shown_windows(str(num))
         if wins:
             # Name the binding window and quote ITS line: "93% used (switch
             # at 85%)" reads as a contradiction once the weekly window has a
@@ -508,16 +516,10 @@ def _window_pcts(
     Deliberately restricted to the windows the *decision* reads (same
     ``models`` filter): showing an unconfigured scoped window at 100% next
     to a switch onto that account would look like a bug, when the engine
-    correctly ignored it. Full per-model usage lives in ``cswap list``. A 5h
-    window that is not running is left out, as on every other screen, but only
-    after ``relevant_windows``: a header reading counts as complete only with
-    its 5h window present.
+    correctly ignored it. Full per-model usage lives in ``cswap list``.
     """
-    live = oauth.five_hour_live(usage)
     return {
-        name: pct
-        for name, pct, _ in oauth.relevant_windows(usage, models)
-        if live or name != oauth.FIVE_HOUR_LABEL
+        name: pct for name, pct, _ in oauth.relevant_windows(usage, models)
     }
 
 

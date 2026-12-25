@@ -2,7 +2,8 @@
 
 Running means ``five_hour`` carries a utilization above 0; its ``resets_at``
 may be withheld. An idle ``{0, null}``, a null or an absent key is "no running
-5h window" and is not drawn. The ``live`` and ``idle`` bodies are real
+5h window" and is not drawn, unless it is the only limit the reading carries.
+The ``live`` and ``idle`` bodies are real
 captures trimmed to the keys the parser reads: a running-5h account
 (10% / 29%) and a weekly-walled one (7d 100%) with an idle 5h.
 """
@@ -28,11 +29,6 @@ CAPTURED_AT = datetime(2026, 10, 31, 1, 8, 56, tzinfo=timezone.utc)
 SHIFT = timedelta(0)
 NOT_LIVE = ["idle", "null"]
 LIVE = ["live", "withheld"]
-
-
-def _iso(seconds: float) -> str:
-    when = datetime.now(timezone.utc) + timedelta(seconds=seconds)
-    return when.isoformat(timespec="seconds").replace("+00:00", "Z")
 
 
 @pytest.fixture(autouse=True)
@@ -102,13 +98,11 @@ def test_a_reading_without_a_5h_window_is_not_live(usage):
     assert oauth.five_hour_live(usage) is False
 
 
-# -- ranking and rendering ---------------------------------------------------
+# -- rendering ---------------------------------------------------------------
 
 
 @pytest.mark.parametrize("shape", NOT_LIVE)
-def test_non_live_shapes_rank_and_render_like_an_absent_window(shape):
-    # The reference is the same body with its 5h key dropped: "removed" is a
-    # different account from the walled one, so another shape's 7d is no match.
+def test_non_live_shapes_render_like_an_absent_window(shape):
     ref_body = _api(shape)
     ref_body.pop("five_hour", None)
     ref, got, now = oauth.build_usage_result(ref_body), _usage(shape), time.time()
@@ -142,13 +136,35 @@ def test_a_running_window_still_renders(shape):
     )
 
 
-def test_an_idle_5h_header_reading_still_shows_its_7d_beside_the_switch():
-    # relevant_windows reads a header reading as complete only with both
-    # windows, so the idle 5h is left out of the display AFTER that check.
-    usage = {
-        "source": oauth.USAGE_SOURCE_HEADERS,
-        "five_hour": {"pct": 0.0, "resets_at": None},
-        "seven_day": {"pct": 5.0, "resets_at": _iso(3600)},
-    }
-    assert oauth.account_headroom(usage) == pytest.approx(95.0)
-    assert _window_pcts(usage) == {"7d": 5.0}
+def test_an_idle_5h_that_is_the_only_limit_is_still_drawn():
+    got = oauth.build_usage_result({"five_hour": {"utilization": 0.0, "resets_at": None}})
+    now = time.time()
+    assert _format_usage_lines(got) == ["5h:   0%"]
+    card = widgets.account_card_text(_snapshot(got), 80, now=now).plain
+    assert "5h" in card and "usage unavailable" not in card
+
+
+def test_an_idle_5h_stays_beside_a_7d_that_has_no_figure():
+    got = {"five_hour": {"pct": 0.0}, "seven_day": {"pct": None}}
+    assert menubar.usage_summary(got) == "5h 0%"
+
+
+def test_the_mini_row_keeps_an_idle_5h_when_it_names_no_other_window():
+    # A model window below its limit is not named on the one-line row.
+    got = {"five_hour": {"pct": 0.0}, "scoped": [{"name": "Fable", "pct": 20.0}]}
+    assert "5h 0%" in widgets.mini_account_text(_snapshot(got), time.time()).plain
+
+
+def test_poll_json_keeps_an_idle_5h_that_the_printed_line_leaves_out():
+    idle = _window_pcts(_usage("idle"), ("all",))
+    event = PollEvent(
+        active={"number": 1, "email": "a@x.com"},
+        headroom={"1": 0.0, "2": 0.0, "3": 100.0},
+        threshold=90.0,
+        windows={"1": idle, "2": idle, "3": {"5h": 0.0}},
+    )
+    assert event.to_json()["windowsPct"]["2"] == {"5h": 0.0, "7d": 100.0, "Fable": 0.0}
+    line = event.human()
+    assert "#2: 7d 100% · Fable 0%" in line
+    assert "#3: 5h 0%" in line
+    assert line.count("5h") == 1

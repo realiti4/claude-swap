@@ -355,7 +355,7 @@ def usage_summary(
         return "usage unavailable"
     if now is None:
         now = time.time()
-    usage = oauth.display_usage(usage)  # no 5h segment without a running 5h window
+    usage = oauth.display_usage(usage)
     parts: list[str] = []
     rejected = usage.get("rejected")
     if isinstance(rejected, dict):
@@ -485,7 +485,7 @@ def format_title(
         segments.append(alias if alias else _local_part(active_email))
     if isinstance(active_usage, dict) and isinstance(active_usage.get("rejected"), dict):
         segments.append("rejected (!)")
-    active_usage = oauth.display_usage(active_usage)  # no running 5h window shows no 5h
+    active_usage = oauth.display_usage(active_usage)
     windows = active_usage if isinstance(active_usage, dict) else {}
     # Both numbers are labelled: with no 5h window, the 7d figure would
     # otherwise read as the 5h one by its place.
@@ -518,7 +518,7 @@ def format_usage_log(email: str, usage: dict | str | None) -> str | None:
     window is available (sentinels, ``None``, or spend-only) so callers can skip
     logging nothing.
     """
-    usage = oauth.display_usage(usage)  # no 5h segment without a running 5h window
+    usage = oauth.display_usage(usage)
     parts: list[str] = []
     for key, label in (("five_hour", "5h"), ("seven_day", "7d")):
         pct = _window_pct(usage, key)

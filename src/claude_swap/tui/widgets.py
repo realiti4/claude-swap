@@ -380,10 +380,21 @@ def mini_account_text(
         text.append(data.sentinel_label(sentinel, acc.number), style=style)
         return _end_mini(text, acc, login, now, palette)
 
-    last_good = oauth.display_usage(acc.usage.last_good)
+    last_good = acc.usage.last_good
     fetched_at = acc.usage.fetched_at
     stale = acc.usage.age_s is not None and acc.usage.age_s > STALE_OK_S
     parts = 0
+    maxed = [
+        w["name"]
+        for w in (last_good.get("scoped") or [] if isinstance(last_good, dict) else [])
+        if float(w["pct"]) >= 100 and not oauth.window_reset_passed(w, now)
+    ]
+    if isinstance(last_good, dict) and isinstance(last_good.get("rejected"), dict):
+        maxed.append("rejected")  # a refused setup-token probe
+    # This row names a model window only once it is maxed, so an idle 5h stays
+    # unless a 7d figure or a (!) is there to show.
+    if maxed or (isinstance(last_good, dict) and last_good.get("seven_day")):
+        last_good = oauth.display_usage(last_good)
     for key, label in (("five_hour", "5h"), ("seven_day", "7d")):
         window = last_good.get(key) if isinstance(last_good, dict) else None
         if not window:
@@ -411,13 +422,6 @@ def mini_account_text(
             if result and result.ahead:
                 text.append(" (ahead)", style=palette.sev_warn)
         parts += 1
-    maxed = [
-        w["name"]
-        for w in (last_good.get("scoped") or [] if isinstance(last_good, dict) else [])
-        if float(w["pct"]) >= 100 and not oauth.window_reset_passed(w, now)
-    ]
-    if isinstance(last_good, dict) and isinstance(last_good.get("rejected"), dict):
-        maxed.append("rejected")  # a refused setup-token probe
     for name in maxed:
         if parts:
             text.append(" · ", style=palette.track)
