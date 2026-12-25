@@ -386,6 +386,41 @@ def test_a_sign_in_after_the_answer_voids_it(
     assert pin.pinned_identity(switcher) is not None
 
 
+OTHER_TERMINAL = "run `cswap pin --clear` from a terminal Claude Code did not start"
+
+
+@pytest.mark.parametrize("default_login", ["1", "rotated"])
+@pytest.mark.parametrize("store", [None, "", "store"])
+def test_a_store_variable_leaves_no_login_to_be_read_for_another_profile(
+        switcher, port, temp_home, monkeypatch, capsys, store, default_login):
+    """Defined and empty, it selects the default profile's store for every
+    config. Non-empty, it names a store of its own."""
+    default = switcher._get_claude_config_path()
+    sign_in(switcher, default_login)
+    profile = temp_home / "profile"
+    sign_in_elsewhere(switcher, monkeypatch, profile, "other")
+    paths = default, profile / ".claude.json"
+    for path in paths:
+        wire(switcher, path, port())
+    if store is not None:
+        monkeypatch.setenv(
+            "CLAUDE_SECURESTORAGE_CONFIG_DIR",
+            store and str(temp_home / store))
+    asked = server(
+        monkeypatch, {"sk-rotated": says("1"), "sk-other": says("3")})
+    sent = ["sk-rotated"] if default_login == "rotated" else []
+    named = ["1", "3"] if store is None else ["1", "2"] if not store else ["2", "2"]
+
+    assert pin.run(switcher, None, clear=True) == (store is not None)
+    assert [read(path)["oauthAccount"] for path in paths] == [
+        who(num) for num in named]
+    assert sorted(asked) == sorted(
+        sent + ["sk-other"] if store is None else sent if not store else [])
+    said = capsys.readouterr().out.strip()
+    assert said.endswith(OTHER_TERMINAL) is (store is not None)
+    assert "Start Claude Code once" not in said
+
+
 @pytest.mark.parametrize("verb, case", [
     ("clear", "the login says"),
     ("clear", "no pin"),
@@ -399,7 +434,7 @@ def test_a_sign_in_after_the_answer_voids_it(
     ("heal_only", "the package heals"),
 ])
 def test_no_request_is_sent(
-        switcher, port, temp_home, monkeypatch, verb, case):
+        switcher, port, temp_home, monkeypatch, capsys, verb, case):
     path = switcher._get_claude_config_path()
     wire(switcher, path, port())
     if case != "the login says":
@@ -420,6 +455,9 @@ def test_no_request_is_sent(
     asked = server(monkeypatch, {"sk-rotated": says("1")})
     pin.run(switcher, None, **{verb: True})
     assert asked == []
+    if case == "another credential store":
+        assert read(path)["oauthAccount"] == who("2")
+        assert capsys.readouterr().out.strip().endswith(OTHER_TERMINAL)
 
 
 def test_a_name_that_could_not_be_written_after_the_record_went_is_said(
@@ -500,6 +538,61 @@ def test_setting_a_first_pin_records_the_login_in_use(
         said = capsys.readouterr()
         for named in ("not a managed account", "cswap add", "cswap switch"):
             assert named in said.out + said.err
+
+
+def pinning_package(monkeypatch, command) -> None:
+    stand_in(monkeypatch, command_args=pin_args, command=command)
+
+
+@pytest.mark.parametrize("ending", ["returns 1", "raises"])
+@pytest.mark.parametrize("configs", [1, 2])
+def test_a_first_pin_that_does_not_start_leaves_the_configs_their_names(
+        switcher, port, temp_home, monkeypatch, capsys, configs, ending):
+    """The package names the pinned account and wires before its proxy starts,
+    and drops the record when it does not. Slot 1's login, without ids, has
+    been rotated past its backup: only its config says whose it is."""
+    record(switcher).write_text("{}")
+    paths = [switcher._get_claude_config_path()]
+    switcher._write_json(paths[0], {"oauthAccount": who("1")})
+    sign_in(switcher, "rotated")
+    if configs == 2:
+        profile = temp_home / "profile"
+        sign_in_elsewhere(switcher, monkeypatch, profile)
+        paths.append(profile / ".claude.json")
+        switcher._write_json(paths[1], {"oauthAccount": who("3")})
+    names = [read(path)["oauthAccount"] for path in paths]
+
+    def fails(switcher, _args):
+        for path in paths:
+            wire(switcher, path, port())
+        if ending == "raises":
+            raise RuntimeError("the proxy did not start")
+        print("no proxy is running")
+        return 1
+
+    pinning_package(monkeypatch, fails)
+    assert pin_command("2") == 1
+    said = capsys.readouterr()
+    assert ("the proxy did not start" if ending == "raises"
+            else "no proxy is running") in said.out + said.err
+    assert [read(path)["oauthAccount"] for path in paths] == names
+    for path in paths:
+        assert read(path)["env"] == {**USERS_PROXY, "KEEP": "1"}
+
+    pinning_package(monkeypatch, lambda _s, _a: 0)
+    assert pin_command("2") == 0
+    assert read(switcher.sequence_file)["activeAccountNumber"] == 1
+
+
+def test_a_failed_pin_over_a_standing_pin_changes_nothing_here(
+        switcher, port, monkeypatch):
+    path = switcher._get_claude_config_path()
+    wire(switcher, path, port())
+    before = path.read_bytes()
+    pinning_package(monkeypatch, lambda _s, _a: 1)
+    assert pin_command("1") == 1
+    assert path.read_bytes() == before
+    assert pin.pinned_identity(switcher) is not None
 
 
 def test_a_config_that_does_not_name_the_pin_gets_no_answer(
@@ -870,12 +963,13 @@ def test_removing_the_pinned_account_clears_the_pin(switcher, org):
     assert "2" not in read(switcher.sequence_file)["accounts"]
 
 
-@pytest.mark.parametrize("fault", [None, "held", "no receipt", "a login unknown"])
+@pytest.mark.parametrize("unknown", [False, True])
+@pytest.mark.parametrize("fault", [None, "held", "no receipt"])
 def test_purge_takes_the_wiring_first_and_names_what_survives(
-        switcher, port, monkeypatch, capsys, fault):
+        switcher, port, monkeypatch, capsys, fault, unknown):
     path = switcher._get_claude_config_path()
     wire(switcher, path, port())
-    if fault == "a login unknown":
+    if unknown:
         sign_in(switcher, "rotated")
     if fault == "no receipt":
         pin._receipt(switcher, path).unlink()
@@ -886,10 +980,15 @@ def test_purge_takes_the_wiring_first_and_names_what_survives(
     switcher.purge()
     out = capsys.readouterr().out
     assert not switcher.backup_dir.exists()
-    left = fault in ("held", "no receipt")
+    left = fault is not None
     assert ("CSWAP_PIN_PORT" in read(path)["env"]) is left
     assert (str(path) in out and "CSWAP_PIN_PORT" in out) is left
-    assert ("cannot tell" in out) is (fault == "a login unknown")
+    # The record goes with the backup directory: no second clear can follow.
+    assert ("/login" in out) is unknown
+    if unknown:
+        assert f"still named in {path}" in out
+        assert "Kept the cloud pin record" not in out
+        assert "cswap pin --clear" not in out
 
 
 @pytest.mark.parametrize("url, trusted", [

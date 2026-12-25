@@ -118,6 +118,15 @@ def identity_for_config(
         return None
 
 
+def _store_elsewhere(path) -> bool:
+    """Whether a login read for the profile of ``path`` can be another
+    profile's. Claude Code exports the variable to the shells it starts:
+    non-empty it names a store of its own, empty the default profile's."""
+    store = os.environ.get("CLAUDE_SECURESTORAGE_CONFIG_DIR")
+    return store is not None and (
+        store != "" or path != get_default_global_config_path())
+
+
 def _login_names(switcher) -> dict:
     """``{config path: the oauthAccount of the login its own profile holds}``,
     None where that login does not say whose it is."""
@@ -129,6 +138,8 @@ def _login_names(switcher) -> dict:
         reads[default] = SessionManager(switcher)._default_login_account
     names = dict.fromkeys(reads)
     for path, read in reads.items():
+        if _store_elsewhere(path):
+            continue
         with contextlib.suppress(Exception):
             # No label, so only the login's ids or a matching backup answer:
             # the recorded active slot can be another account's (`cswap add`
@@ -157,8 +168,7 @@ def _live_login_for_config(switcher) -> dict | None:
 def _own_token(switcher, path) -> str | None:
     """The access token of the profile ``path`` belongs to, from the store
     `_login_names` reads for it; None where that read cannot be trusted."""
-    # Claude Code then reads its login from another store (`_active_slot`).
-    if os.environ.get("CLAUDE_SECURESTORAGE_CONFIG_DIR"):
+    if _store_elsewhere(path):
         return None
     preset = None
     if path != get_global_config_path():
@@ -432,12 +442,15 @@ def _drop_record(switcher, everywhere: bool) -> None:
             settings.atomic_write_json(file, raw)
 
 
-def clear_pin(switcher, everywhere: bool = False) -> tuple[bool, str]:
+def clear_pin(
+    switcher, everywhere: bool = False, *, purging: bool = False,
+) -> tuple[bool, str]:
     """Remove the pin and its wiring. ``(ok, message)``.
 
     The package's answer stands when the files show the work done. Else the
     undo here finishes it, and the files decide the message. A login that does
-    not say whose it is, under the pin's name, is put to the server."""
+    not say whose it is, under the pin's name, is put to the server.
+    ``purging``: the record is deleted next, so no message may count on it."""
     record = _raw_pin_record if everywhere else _pinned_email_now
     pinned = record(switcher)
     before = wired_env_keys(switcher)
@@ -486,6 +499,11 @@ def clear_pin(switcher, everywhere: bool = False) -> tuple[bool, str]:
                 (switcher.backup_dir / PIN_CLEARED_FILENAME).unlink(missing_ok=True)
         except Exception as e:  # noqa: BLE001 - the record is read again below
             _logger.warning("The pin record could not be removed: %s", e)
+    if purging and (files := untold()):
+        return False, (
+            f"The pinned account is still named in "
+            f"{' and '.join(map(str, files))}; signing in again in Claude Code "
+            "(`/login`) corrects it")
     again = (
         "Could not remove the pin and its wiring; run `cswap pin --clear` again")
     if survivors:
@@ -496,11 +514,14 @@ def clear_pin(switcher, everywhere: bool = False) -> tuple[bool, str]:
             f"\"env\" block: {', '.join(keys)}" for path, keys in by_hand.items()
         ) + "; then run `cswap pin --clear` again"
     if files := untold():
+        way_out = (
+            "To finish, run `cswap pin --clear` from a terminal Claude Code "
+            "did not start" if any(map(_store_elsewhere, files)) else
+            "Start Claude Code once (it renews the login) or run "
+            "`cswap switch <num>`, then `cswap pin --clear` again")
         return False, (
             f"Kept the cloud pin record: cswap cannot tell which account is "
-            f"signed in for {' and '.join(map(str, files))}. Start Claude Code "
-            "once (it renews the login) or run `cswap switch <num>`, then "
-            "`cswap pin --clear` again")
+            f"signed in for {' and '.join(map(str, files))}. {way_out}")
     if record(switcher):
         return False, again
     if failed := _forget_name(switcher):
@@ -554,6 +575,29 @@ def settle_active_slot(switcher) -> str | None:
             data["lastUpdated"] = get_timestamp()
             switcher._write_json(switcher.sequence_file, data)
     return None
+
+
+@contextlib.contextmanager
+def names_kept(switcher, account: str):
+    """Around the package's pin of ``account``. It names the account in the
+    config before it starts its proxy, and a first pin that fails drops the
+    record with that name left there. While no pin stands the configs' names
+    are true: keep them, and put them back if none stands afterwards."""
+    kept = None
+    if pinned_identity(switcher) is None:
+        # An account that cannot be resolved is not pinned: the command says so.
+        with contextlib.suppress(Exception):
+            asked = switcher.resolve_account(account)[1:]
+            kept = {path: (_read(path) or {}).get("oauthAccount")
+                    for path in _configs()}
+    try:
+        yield
+    finally:
+        if kept and pinned_identity(switcher) is None:
+            try:
+                undo_wiring(switcher, pinned=asked, logins=kept)
+            except Exception as e:  # noqa: BLE001 - the command's own end stands
+                _logger.warning("The config's name was not put back: %s", e)
 
 
 def run(

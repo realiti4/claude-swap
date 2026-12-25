@@ -10535,7 +10535,7 @@ class ClaudeAccountSwitcher:
             wired = pin.wired_env_keys(self)
             try:
                 if wired or pin.pinned_identity(self):
-                    warning(f"Cloud pin: {pin.clear_pin(self)[1]}")
+                    warning(f"Cloud pin: {pin.clear_pin(self, purging=True)[1]}")
             except Exception as e:  # noqa: BLE001 - the purge goes on
                 warning(f"Could not clear the cloud pin: {e}")
             for path, keys in pin.left_wiring(wired).items():
