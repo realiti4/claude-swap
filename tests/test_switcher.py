@@ -859,18 +859,34 @@ class TestActiveSlotFromLogin:
         ):
             yield
 
+    @contextlib.contextmanager
+    def _unreadable(self, s, num):
+        """The store reports that slot ``num``'s backup cannot be read."""
+        read = s._store._read_account_credentials
+
+        def failing(account_num, email, failed=None, **kwargs):
+            if account_num != num:
+                return read(account_num, email, failed, **kwargs)
+            if failed is not None:
+                failed.append(True)
+            return ""
+
+        with patch.object(s._store, "_read_account_credentials", failing):
+            yield
+
     def _renewed_in_the_backup_only(
         self, sample_sequence_data, account_uuid=None,
         live_ends=8_000_000_000_000, stored_ends=9_999_999_999_000,
+        live_sign_in=_SIGN_IN, stored_sign_in=_SIGN_IN + 300,
     ):
         """A refresh that saved the successor to slot 1's backup and did not
         reach the live store."""
         live = self._login(
-            "rt-spent", account_uuid, expires_at=live_ends, stamp=self._SIGN_IN
+            "rt-spent", account_uuid, expires_at=live_ends, stamp=live_sign_in
         )
         successor = self._login(
             "rt-successor", account_uuid, expires_at=stored_ends,
-            stamp=self._SIGN_IN + 300,
+            stamp=stored_sign_in,
         )
         s = self._switcher(sample_sequence_data, live, backups={"1": successor})
         return s, live, successor
@@ -878,7 +894,13 @@ class TestActiveSlotFromLogin:
     @pytest.mark.parametrize("answer, renewed", [
         (True, {}),
         (False, {"account_uuid": "uuid-1", "live_ends": 1_000}),
-    ], ids=["the-lookup-names-it", "only-its-ids-and-expired"])
+        (True, {"stored_sign_in": _SIGN_IN + 86_400_000,
+                "stored_ends": 7_000_000_000_000}),
+        (True, {"live_sign_in": None, "stored_sign_in": None}),
+    ], ids=[
+        "the-lookup-names-it", "only-its-ids-and-expired",
+        "a-later-sign-in-that-ends-sooner", "no-sign-in-dates",
+    ])
     def test_a_switch_away_keeps_the_successor_only_the_backup_holds(
         self, temp_home, sample_sequence_data, answer, renewed
     ):
@@ -897,6 +919,7 @@ class TestActiveSlotFromLogin:
     def test_switching_to_the_same_slot_restores_the_successor(
         self, temp_home, sample_sequence_data, caplog
     ):
+        caplog.set_level(logging.INFO)
         s, live, successor = self._renewed_in_the_backup_only(sample_sequence_data)
         with self._lookup(True):
             s.switch_to("1", json_output=True)
@@ -905,6 +928,7 @@ class TestActiveSlotFromLogin:
         assert "rt-successor" in s._read_credentials()
         assert self._stash_rows(s) == [("displaced-live-login", "1", live)]
         assert "does not belong to" not in caplog.text
+        assert "Backed up account 1 (config only;" in caplog.text
 
     def test_a_switch_away_that_cannot_keep_the_older_login_does_not_move(
         self, temp_home, sample_sequence_data
@@ -918,8 +942,45 @@ class TestActiveSlotFromLogin:
 
         assert (s._read_credentials(), self._backup(s, "1")) == (live, successor)
 
+    @pytest.mark.parametrize("usage_pass", [False, True], ids=[
+        "switch", "usage-pass",
+    ])
+    def test_a_stored_login_that_cannot_be_read_is_not_written_over(
+        self, temp_home, sample_sequence_data, usage_pass
+    ):
+        s, live, successor = self._renewed_in_the_backup_only(sample_sequence_data)
+        refused = contextlib.nullcontext() if usage_pass else pytest.raises(
+            CredentialReadError, match="Account-1 .*nothing was changed"
+        )
+        with self._lookup(True), self._unreadable(s, "1"), patch(
+            "claude_swap.oauth.try_fetch_usage_for_account",
+            return_value=oauth.UsageOutcome({"five_hour": {"pct": 1}}),
+        ), refused:
+            if usage_pass:
+                s.usage_entries_by_account()
+            else:
+                s.switch_to("2", json_output=True)
+
+        assert (s._read_credentials(), self._backup(s, "1")) == (live, successor)
+        assert s._get_sequence_data()["activeAccountNumber"] == 1
+        assert self._stash_rows(s) == []
+
+    def test_an_api_key_is_stored_over_one_that_cannot_be_read(
+        self, temp_home, sample_sequence_data
+    ):
+        """A key has no date to order, so the unreadable backup refuses
+        nothing."""
+        sample_sequence_data["accounts"]["1"]["kind"] = "api_key"
+        live = "sk-ant-api03-new"
+        s = self._switcher(
+            sample_sequence_data, live, backups={"1": "sk-ant-api03-old"}
+        )
+        with self._lookup(False), self._unreadable(s, "1"):
+            s.switch_to("2", json_output=True)
+
+        assert self._backup(s, "1") == live
+
     _TEXT_END = {"stamp": _SIGN_IN + 300, "expires_at": "9999999999000"}
-    _NAN_END = {"stamp": _SIGN_IN + 300, "expires_at": float("nan")}
 
     @pytest.mark.parametrize("live, stored, foreign_by_lookup, usage_pass", [
         ({"stamp": _SIGN_IN + 86_400_000}, {"stamp": _SIGN_IN}, False, False),
@@ -930,13 +991,14 @@ class TestActiveSlotFromLogin:
         ({"stamp": _SIGN_IN}, {"stamp": _SIGN_IN + 300}, True, False),
         ({"stamp": _SIGN_IN}, _TEXT_END, False, False),
         ({"stamp": _SIGN_IN}, _TEXT_END, False, True),
-        ({"stamp": _SIGN_IN}, _NAN_END, False, False),
-        ({"stamp": _SIGN_IN}, _NAN_END, False, True),
+        ({"expires_at": None}, {}, False, False),
+        ({"stamp": _SIGN_IN}, {"stamp": float("nan")}, False, False),
     ], ids=[
         "a-later-sign-in-that-ends-sooner", "the-live-login-ends-later",
         "a-sign-in-date-on-one-side", "another-accounts-ids",
         "another-accounts-by-the-lookup", "text-expiry-switch",
-        "text-expiry-usage-pass", "nan-expiry-switch", "nan-expiry-usage-pass",
+        "text-expiry-usage-pass", "a-live-login-without-an-expiry",
+        "a-nan-sign-in-date",
     ])
     def test_the_live_login_is_still_stored(
         self, temp_home, sample_sequence_data, live, stored, foreign_by_lookup,

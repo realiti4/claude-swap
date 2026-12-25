@@ -591,6 +591,10 @@ def _is_later_copy(stored: str, live: str) -> bool:
 
     A sign-in date on one side only, or a date that is no number (text, NaN),
     orders nothing, so the answer is no and ``live`` may replace ``stored``.
+
+    A later sign-in that the server gave an earlier end date would be taken
+    for the older one, and the credential carries no sign-in time to check
+    that against.
     """
     old, new = (oauth.extract_oauth_data(c) or {} for c in (stored, live))
     try:
@@ -8943,9 +8947,11 @@ class ClaudeAccountSwitcher:
           answer and the account ids the login carries are this slot's
           (:meth:`_verdict_without_lookup`); back up normally (the
           live→backup re-sync that keeps slots alive across Claude Code's
-          routine refresh-token rotations). Also a rotated API key
-          live in an API-key slot, which has no OAuth lineage to resolve,
-          when no other slot stores it and the slot is not ``disputed``.
+          routine refresh-token rotations), except that a login older than the
+          stored one (:meth:`_backup_is_ahead`) is set aside instead. Also a
+          rotated API key live in an API-key slot, which has no OAuth lineage
+          to resolve, when no other slot stores it and the slot is not
+          ``disputed``.
         - ``"foreign"``        — uuid-positively *another* managed slot's
           (``foreign_slot``), which holds a different lineage: resolved by
           the profile endpoint, or named by the login's own account ids when
@@ -9266,7 +9272,7 @@ class ClaudeAccountSwitcher:
         current_account: str,
         resolved: dict | None,
     ) -> str:
-        """Preserve an unowned live credential before it is overwritten.
+        """Preserve a live credential no slot takes before it is overwritten.
 
         Raises on failure — a successful stash is the license to overwrite the
         live store (the bytes may be the only live copy of some account's
@@ -9518,8 +9524,19 @@ class ClaudeAccountSwitcher:
         account, since a date does not order two accounts' logins, nor for
         one the server refused: a new sign-in may end sooner and must still
         be saved.
+
+        Raises :class:`CredentialReadError` when the stored login cannot be
+        read, since it may be the later copy.
         """
-        backup = self._read_account_credentials(account_num, email)
+        if not oauth.extract_oauth_data(live):
+            return False  # an API key has no date to order
+        backup, unreadable = self._read_account_credentials_ex(account_num, email)
+        if unreadable:
+            raise CredentialReadError(
+                f"Account-{account_num} ({email}): the stored login could not "
+                "be read to compare it with the live one, so nothing was "
+                "changed. Try again once the credential store can be read."
+            )
         if not self._has_oauth_token_pair(backup):
             return False
         account = self.account_identity(account_num)
@@ -9943,6 +9960,7 @@ class ClaudeAccountSwitcher:
                         "credentials unchanged)"
                     )
                 else:  # own-family / own-rotated
+                    note = ""
                     if kind == "own-rotated" and self._backup_is_ahead(
                         current_account, current_email, original_creds
                     ):
@@ -9952,6 +9970,7 @@ class ClaudeAccountSwitcher:
                             original_creds, "displaced-live-login",
                             current_account, provenance.get("resolved"),
                         )
+                        note = " (config only; the stored login is newer)"
                     else:
                         self._write_account_credentials(
                             current_account, current_email, original_creds
@@ -9967,7 +9986,7 @@ class ClaudeAccountSwitcher:
                         acct = data.get("accounts", {}).get(current_account, {})
                         if not acct.get("uuid") and resolved.get("uuid"):
                             acct["uuid"] = resolved["uuid"]
-                    self._logger.info(f"Backed up account {current_account}")
+                    self._logger.info(f"Backed up account {current_account}{note}")
 
                 # Step 2: Retrieve target account
                 target_creds = self._read_target_credentials(
