@@ -99,7 +99,7 @@ from claude_swap.paths import (
     get_legacy_backup_root,
     migrate_legacy_backup_dir,
 )
-from claude_swap.process_detection import get_running_instances
+from claude_swap.process_detection import ClaudeSession, get_running_instances
 from claude_swap import poll_policy
 from claude_swap.settings import (
     UsageSettings,
@@ -244,6 +244,10 @@ ERROR_NOTES = {
     "stash-unreadable": (
         "this slot's stashed successor is unreadable — unlock the keychain "
         "or fix the file, then retry; `cswap unclaimed` inspects it"
+    ),
+    "foreign-lineage": (
+        "this slot's stored login is confirmed another account's: log in to "
+        "this slot's account, then run `cswap add --slot` with its number"
     ),
     "live-login": (
         "the live login is this account's, so Claude Code renews it — "
@@ -574,26 +578,13 @@ def _same_directory(left: Path, right: Path) -> bool:
         return left == right
 
 
-
+#: How far apart two `refreshTokenExpiresAt` values may sit and still be one
+#: login. See `_live_is_own_newer_generation`.
+_LINEAGE_STAMP_JITTER_MS = 5_000
 
 
 class ClaudeAccountSwitcher:
     """Multi-account switcher for Claude Code."""
-
-    # CLASS-level, not set in __init__: the credential wrapper is reached
-    # by objects built with `__new__` -- a case constructs one that way to
-    # drive the write/invalidate pair directly -- and an instance-only
-    # default makes that an AttributeError instead of the "not moving
-    # keys" it means.
-    _moving_keys = False
-    # `None` means "landing not tracked here, assume moved" -- the
-    # rollback's own `_moving_keys = True` scope (its restore write is a
-    # different shape: the profile's home, not a rename destination) relies
-    # on that default and is untouched. A caller that CAN tell which
-    # destinations a best-effort rename actually landed at (the swap, the
-    # move) sets this to that set of `Path`s before writing and clears it
-    # in the same `finally` that clears `_moving_keys`.
-    _moving_keys_landed: set | None = None
 
     def __init__(self, debug: bool = False, interactive: bool = False):
         self.home = Path.home()
@@ -690,7 +681,6 @@ class ClaudeAccountSwitcher:
         from claude_swap.migrations import run_migrations
 
         run_migrations(self)
-        self._moving_keys = False
 
     def _is_running_in_container(self) -> bool:
         """Check if running inside a container."""
@@ -872,43 +862,11 @@ class ClaudeAccountSwitcher:
         Claude Code's ``JSON.parse`` rejects -- in ``~/.claude.json`` that is
         a corrupted config, so it is refused here, before anything is written.
         """
-        if path == self.sequence_file:
-            data = self._with_sequence_high_water(data)
         try:
             content = json.dumps(data, indent=2, allow_nan=False)
         except ValueError as e:
             raise ConfigError(f"Generated invalid JSON: {e}")
         atomic_write_text(path, content)
-
-    def _with_sequence_high_water(self, data: dict) -> dict:
-        """Stamp ``highestAccountNumber``: the largest slot this install has
-        ever assigned, monotonic across every write of ``sequence.json``.
-
-        The current roster alone can't bound the renumber-fallback sweep in
-        ``CredentialStore._read_account_credentials`` once a wholesale edit
-        drops a slot from ``accounts`` entirely; this survives that because
-        it is a stored number, not a shape read off the roster in front of
-        it. Read off DISK, not off ``data`` alone: an external wholesale
-        rewrite (a roster deploy, ``_init_sequence_file``) hands this a
-        fresh dict with no memory of what was here before, and the prior
-        value would otherwise be lost on exactly the edit it exists to
-        survive. Missing/malformed input reads as 0, so an old or torn
-        ``sequence.json`` just re-derives it from the current write rather
-        than raising. The dotfiles roster-sync script copies unknown
-        top-level keys through untouched (`sync_cswap_roster.py`'s own
-        docstring), so this rides the same wholesale copy every other field
-        does — no migration needed on either side.
-        """
-        accounts = data.get("accounts")
-        if not isinstance(accounts, dict):
-            accounts = {}
-        current_max = max((int(n) for n in accounts if n.isdigit()), default=0)
-        on_disk = self._read_json(self.sequence_file) or {}
-        try:
-            prior = int(on_disk.get("highestAccountNumber", 0))
-        except (TypeError, ValueError):
-            prior = 0
-        return {**data, "highestAccountNumber": max(prior, current_max)}
 
     # -- credential storage (delegates to CredentialStore) ----------------
     #
@@ -1112,7 +1070,7 @@ class ClaudeAccountSwitcher:
     def _delete_backup_keychain_quiet(self, account_num: str, email: str) -> None:
         self._store._delete_backup_keychain_quiet(account_num, email)
 
-    def _post_backup_write(self, account_num: str, email: str) -> bool:
+    def _post_backup_write(self, account_num: str, email: str) -> None:
         """Invalidate the slot's session profile after backup credentials change.
 
         Called only for a write that left the profile behind (see
@@ -1127,15 +1085,7 @@ class ClaudeAccountSwitcher:
         manages it; pulling credentials out from under a running process would be
         worse than the drift caveat — but gets a stale marker so setup_session
         re-bootstraps it once it is no longer live.
-
-        Returns whether the profile was invalidated or marked stale.
         """
-        # ANSWERED, NOT ONLY LOGGED. The live branch cannot invalidate a
-        # profile in use, so a refused marker leaves it serving a superseded
-        # generation -- logged below, but a caller that must decide whether
-        # recovery material is still needed cannot act on a log line. The
-        # forward path at `_write_account_credentials` ignores this; the
-        # rollback's repair counts it.
         if self._live_session_pids(account_num, email):
             from claude_swap.session import mark_session_stale
 
@@ -1146,10 +1096,8 @@ class ClaudeAccountSwitcher:
                     "serving the superseded generation once it exits.",
                     account_num,
                 )
-                return False
         else:
             self._invalidate_session_credentials(account_num, email)
-        return True
 
     def _read_account_credentials(
         self, account_num: str, email: str, *, cached: bool = False
@@ -1158,7 +1106,7 @@ class ClaudeAccountSwitcher:
 
     def _write_account_credentials(
         self, account_num: str, email: str, credentials: str
-    ) -> bool:
+    ) -> None:
         """Write account credentials to backup, then invalidate the slot's
         session profile when the write left it behind.
 
@@ -1184,10 +1132,6 @@ class ClaudeAccountSwitcher:
         strictly: with its Keychain item unreadable, the plaintext seed beside
         it may be older than the login claude holds, so it is no evidence
         that the profile is level with the backup.
-
-        Returns whether the write displaced a value the store retained as
-        ``.prev`` — the store's own verdict, passed through, so the rollback
-        purge never has to re-derive it from a second read.
 
         The store performs the pure write and raises on failure *before* returning,
         so ``_post_backup_write`` (the session-invalidation chokepoint) runs at
@@ -1227,55 +1171,26 @@ class ClaudeAccountSwitcher:
             and not previous_unreadable
             and oauth.credential_fingerprint(previous) == written
         )
-        retained = self._store._write_account_credentials(
-            account_num, email, credentials)
+        self._store._write_account_credentials(account_num, email, credentials)
         if keeps_refresh_token:
-            return retained
+            return
         try:
-            # A KEY MOVE IS NOT A CREDENTIAL CHANGE. The chokepoint exists
-            # because a CHANGED backup makes the profile's copy stale. A
-            # swap or a move writes the SAME bytes under a new key and takes
-            # the matching profile with them, and a rollback's restore puts
-            # back the very value that profile was bootstrapped from -- it
-            # can only make the backup OLDER than the profile, never newer.
-            # Either way the profile still holds the generation claude
-            # rotated to, and nothing syncs that back, so deleting it leaves
-            # only a grant the server has already seen consumed.
-            #
-            # HERE, not inside the chokepoint: the rollback's crossed-key
-            # repair calls it DIRECTLY, on the other slot's profile, and
-            # that one really is stale.
-            #
-            # THE SKIP IS EARNED BY THE RENAME LANDING, not by being in a
-            # key-move call. `_swap_session_dirs`/`move_account`'s renames
-            # are best-effort (a leftover `.swapping`, a pre-existing
-            # destination) and can leave THIS destination's profile right
-            # where it was while the backup write above still lands --
-            # skipping invalidation there strands a profile serving the
-            # account that used to own this key. `_moving_keys_landed`
-            # (`None` = not tracked, assume moved) is how a caller that DOES
-            # know which destinations landed narrows the skip to those.
-            landed = self._moving_keys_landed
-            if not (self._moving_keys and (
-                landed is None
-                or self._session_dir(account_num, email) in landed
-            )):
-                from claude_swap.session import (
-                    clear_session_stale,
-                    read_config_dir_credentials,
-                )
+            from claude_swap.session import (
+                clear_session_stale,
+                read_config_dir_credentials,
+            )
 
-                session_dir = self._session_dir(account_num, email)
-                try:
-                    profile = read_config_dir_credentials(
-                        str(session_dir), strict_keychain=True
-                    )
-                except CredentialReadError:
-                    profile = None
-                if profile and oauth.credential_fingerprint(profile) == written:
-                    clear_session_stale(session_dir)
-                    return retained
-                self._post_backup_write(account_num, email)
+            session_dir = self._session_dir(account_num, email)
+            try:
+                profile = read_config_dir_credentials(
+                    str(session_dir), strict_keychain=True
+                )
+            except CredentialReadError:
+                profile = None
+            if profile and oauth.credential_fingerprint(profile) == written:
+                clear_session_stale(session_dir)
+                return
+            self._post_backup_write(account_num, email)
         except OSError:
             from claude_swap.session import mark_session_stale
 
@@ -1296,7 +1211,6 @@ class ClaudeAccountSwitcher:
                     "keep serving the superseded generation until its token "
                     "expires.", account_num, exc_info=True,
                 )
-        return retained
 
     def _delete_account_credentials(self, account_num: str, email: str) -> None:
         self._store._delete_account_credentials(account_num, email)
@@ -1365,6 +1279,73 @@ class ClaudeAccountSwitcher:
         if not self._read_account_config(str(account_num), email):
             return False
         return True
+
+    def _config_naming_slot(
+        self, config: str, account_num: str, email: str
+    ) -> str:
+        """`config` with its `oauthAccount` set to the slot's own identity.
+
+        For storing a live config as a slot's backup: a program that rewrote
+        the live config can leave another account's identity in it, and
+        nothing rewrites a backup afterwards. Returns the input unchanged on
+        any doubt: a backup that is merely stale beats one this could not
+        parse.
+        """
+        try:
+            data = json.loads(config)
+            if not isinstance(data, dict) or "oauthAccount" not in data:
+                return config
+            # The roster says which slot is whose. The stored config may
+            # itself name another account, so it cannot answer that.
+            row = (self._get_sequence_data() or {}).get(
+                "accounts", {}).get(str(account_num)) or {}
+            slot_email = row.get("email")
+            if not slot_email:
+                return config
+            slot_org = row.get("organizationUuid", "") or ""
+
+            def is_slots(identity: object) -> bool:
+                # Address and organization together: one address can hold a
+                # slot in two organizations. Not the account uuid: an add in
+                # place leaves the row's as it was.
+                return (
+                    isinstance(identity, dict)
+                    and identity.get("emailAddress") == slot_email
+                    and (identity.get("organizationUuid") or "") == slot_org
+                )
+
+            # An identity that is already the slot's is kept whole: the roster
+            # holds only part of one (no role or display name).
+            if is_slots(data["oauthAccount"]):
+                return config
+            own = None
+            # The stored backup is the only place a full identity for this
+            # slot exists; the roster is the fallback.
+            stored = self._read_account_config(account_num, email)
+            if stored:
+                # An unreadable backup costs the full identity, not the
+                # correction.
+                try:
+                    _parsed = json.loads(stored)
+                except (ValueError, TypeError):
+                    _parsed = None
+                kept = (_parsed.get("oauthAccount")
+                        if isinstance(_parsed, dict) else None)
+                if is_slots(kept):
+                    own = kept
+            if own is None:
+                # Claude Code identifies an account by `accountUuid`, so carry
+                # it when the roster has it.
+                own = {"emailAddress": slot_email,
+                       "organizationUuid": slot_org}
+                if row.get("uuid"):
+                    own["accountUuid"] = row["uuid"]
+                if row.get("organizationName"):
+                    own["organizationName"] = row["organizationName"]
+            data["oauthAccount"] = own
+            return json.dumps(data)
+        except Exception:  # noqa: BLE001 - never block a switch
+            return config
 
     def _write_account_config(
         self, account_num: str, email: str, config: str
@@ -1528,24 +1509,13 @@ class ClaudeAccountSwitcher:
         aborts here rather than committing a swap/move that silently drops
         the slot's live refresh token in favor of an empty destination.
 
-        ``probe_reassigned_slots=False``: this snapshot cannot tell a backup
-        genuinely orphaned by a renumber from a file leaked at some OTHER
-        account's slot by an earlier crash — the same ambiguity a plain
-        read is allowed to resolve in favor of recovery, but which this
-        commit-bound read must not, since it would adopt the sibling's
-        possibly-foreign material as this account's own about to be moved.
-        The renumber recovery this fallback exists for still applies to a
-        slot the roster has since freed entirely.
-
         A login that an earlier refresh got and could not save is adopted
         into the backup first (``_adopt_stashed_successor``). It is set aside
         under the slot number, which the caller is about to change, and the
         backup it replaces holds a refresh token that is already spent. When
         the set-aside logins cannot be read, that aborts as well.
         """
-        creds, unreadable = self._read_account_credentials_ex(
-            account_num, email, probe_reassigned_slots=False
-        )
+        creds, unreadable = self._read_account_credentials_ex(account_num, email)
         if unreadable:
             raise ConfigError(
                 f"Account-{account_num}'s stored credential could not be "
@@ -1601,33 +1571,6 @@ class ClaudeAccountSwitcher:
                 f"right now. Nothing was changed; retry {action} in a moment."
             )
         consume_lock.release()
-
-    def _move_usage_row(self, old: str, new: str) -> None:
-        """Carry a renumbered account's usage row to its new slot. Called after
-        the roster commit and best effort, like the old-key cleanup: a failure
-        costs the cached reading (the identity guard keeps a stray row from
-        being served), never the move."""
-        try:
-            self._usage_store.relocate(old, new)
-        except Exception as e:
-            self._logger.warning(f"Usage row {old} -> {new} not carried: {e}")
-
-    def _prune_usage_rows(self, collecting: tuple[str, ...] = ()) -> None:
-        """Drop usage rows for slots the roster no longer has. Keyed on the
-        roster itself, not a pass's accounts_info: `--status` collects one slot.
-        A slot being collected right now (``collecting``) is never an orphan."""
-        try:
-            roster = self._get_sequence_data()
-            dropped = (
-                self._usage_store.prune({*roster["accounts"], *collecting})
-                if roster
-                else []
-            )
-        except Exception as e:
-            self._logger.warning(f"Usage row prune skipped: {e}")
-            return
-        if dropped:
-            self._logger.info(f"Dropped usage rows for freed slots: {dropped}")
 
     def _swap_accounts_locked(self, first: str, second: str) -> tuple[str, str]:
         """Body of :meth:`swap_accounts`; the caller holds ``self.lock_file``.
@@ -1687,23 +1630,21 @@ class ClaudeAccountSwitcher:
         config_b = self._read_account_config(num_b, email_b)
 
         staging: dict[str, Path] = {}
-        if email_a == email_b:
-            # Same email: the two slots' backup keys fully overlap, so every
-            # write below overwrites the other account's material. Park
-            # durable copies first: a failure mid-write can then never leave a
-            # credential existing only in this process's memory. Kept outside
-            # the try because it can fail with nothing mutated, so there is
-            # nothing to roll back: no profile has moved and the swap has
-            # written no key.
-            staging = self._stage_overlap_material(
-                {num_a: (creds_a, config_a), num_b: (creds_b, config_b)}
-            )
-
-        # Move each session profile to its owner's new slot key.
-        moved: list[Path] = []
-        wrote_backups = False
         try:
-            self._swap_session_dirs(num_a, email_a, num_b, email_b, moved)
+            if email_a == email_b:
+                # Same email: the two slots' backup keys fully overlap, so
+                # every write below overwrites the other account's material.
+                # Park durable copies first — a failure mid-write can then
+                # never leave a credential existing only in this process's
+                # memory. (Staging fails -> abort before anything changed.)
+                staging = self._stage_overlap_material(
+                    {num_a: (creds_a, config_a), num_b: (creds_b, config_b)}
+                )
+
+            # Move each session profile to its owner's new slot key. When both
+            # accounts share an email the two paths swap directly, so stage the
+            # first through a temporary name.
+            self._swap_session_dirs(num_a, email_a, num_b, email_b)
 
             # Set each destination key to its owner's exact state: write
             # material that exists, actively clear what doesn't. An empty
@@ -1712,44 +1653,22 @@ class ClaudeAccountSwitcher:
             # separate old-key cleanup runs) or a stale file leaked by an
             # earlier crash. The old keys are cleared only after the commit
             # below, so the records never point at missing material.
-            #
-            # Armed one statement early on purpose: an abort in the gap costs
-            # one needless restore, while arming it after the first write
-            # would let an abort skip a restore that was owed.
-            wrote_backups = True
-            # This scope covers the FORWARD writes only. The rollback opens
-            # its own around each credential restore, which puts back the
-            # value the key's profile was bootstrapped from.
-            #
-            # NARROWED TO WHAT ACTUALLY LANDED: `_swap_session_dirs` is
-            # best-effort (a leftover `.swapping`, a pre-existing
-            # destination) and `moved` names only the destinations whose
-            # rename landed. A destination NOT in `moved` still gets this
-            # backup write, but its profile is still at the OLD key --
-            # skipping invalidation there would leave it serving the
-            # account that used to own this slot.
-            self._moving_keys = True
-            self._moving_keys_landed = set(moved)
-            try:
-                if creds_a:
-                    self._write_account_credentials(num_b, email_a, creds_a)
-                else:
-                    self._delete_account_credentials_strict(num_b, email_a)
-                if config_a:
-                    self._write_account_config(num_b, email_a, config_a)
-                else:
-                    self._delete_config_backup(num_b, email_a)
-                if creds_b:
-                    self._write_account_credentials(num_a, email_b, creds_b)
-                else:
-                    self._delete_account_credentials_strict(num_a, email_b)
-                if config_b:
-                    self._write_account_config(num_a, email_b, config_b)
-                else:
-                    self._delete_config_backup(num_a, email_b)
-            finally:
-                self._moving_keys = False
-                self._moving_keys_landed = None
+            if creds_a:
+                self._write_account_credentials(num_b, email_a, creds_a)
+            else:
+                self._delete_account_credentials_strict(num_b, email_a)
+            if config_a:
+                self._write_account_config(num_b, email_a, config_a)
+            else:
+                self._delete_config_backup(num_b, email_a)
+            if creds_b:
+                self._write_account_credentials(num_a, email_b, creds_b)
+            else:
+                self._delete_account_credentials_strict(num_a, email_b)
+            if config_b:
+                self._write_account_config(num_a, email_b, config_b)
+            else:
+                self._delete_config_backup(num_a, email_b)
 
             data["accounts"][num_a], data["accounts"][num_b] = record_b, record_a
             int_a, int_b = int(num_a), int(num_b)
@@ -1773,41 +1692,23 @@ class ClaudeAccountSwitcher:
             self._rollback_swap(
                 num_a, email_a, creds_a, config_a,
                 num_b, email_b, creds_b, config_b,
-                staging, moved, wrote_backups,
+                staging,
             )
             raise
-
-        self._move_usage_row(num_a, num_b)
 
         # Post-commit cleanup, all best-effort: the records already reference
         # the new keys only. A failure here leaks a stale file, never a wrong
         # read — logged loudly because a stale key under a freed slot would
         # poison a future same-email account landing on that number.
-        # BY THE PROFILE PATHS TOO, not by the addresses alone.
-        # `slugify_email` is documented non-injective and says uniqueness
-        # comes from the `<num>-` prefix -- which a swap is precisely the
-        # operation that exchanges. Two addresses with one slug make the OLD
-        # keys' profile paths the two NEW homes, so this prune deletes both
-        # accounts' profiles. A leaked backup is the failure mode this block
-        # already accepts; a deleted profile is not.
         if email_a != email_b:
-            homes = {
-                self._session_dir(num_b, email_a),
-                self._session_dir(num_a, email_b),
-            }
             for num, email in ((num_a, email_a), (num_b, email_b)):
-                if self._session_dir(num, email) in homes:
-                    self._logger.error(
-                        "Stale backup left under old key %s: its session "
-                        "profile path is now the other account's home "
-                        "(the two addresses share one slug)", num,
-                    )
-                    continue
                 try:
                     self._delete_account_files(num, email)
                 except Exception as e:
+                    # A refusal lists live sessions, titles included, on later lines.
+                    why = str(e).partition("\n")[0]
                     self._logger.error(
-                        f"Stale backup left under old key {num} ({email}): {e}"
+                        f"Stale backup left under old key {num} ({email}): {why}"
                     )
         # The .prev generations retained while writing the destination keys
         # hold the displaced material — another account's credential (or a
@@ -1937,7 +1838,7 @@ class ClaudeAccountSwitcher:
         return staged
 
     def _swap_session_dirs(
-        self, num_a: str, email_a: str, num_b: str, email_b: str, moved: list[Path]
+        self, num_a: str, email_a: str, num_b: str, email_b: str
     ) -> None:
         """Exchange two slots' session profile directories, best effort.
 
@@ -1946,81 +1847,22 @@ class ClaudeAccountSwitcher:
         session profiles too), and setup_session re-bootstraps a missing
         profile from the relocated backups, so a skipped move costs at most
         that slot's session history.
-
-        Appends to ``moved`` from a ``finally``: the rename and its record are
-        two statements and a signal lands between them. ``os.path.exists``
-        after an atomic rename is exactly "it landed", and the guards proved
-        each destination free, so a failed rename records nothing. It is
-        ``os.path`` and not ``Path.exists`` because the latter re-raises
-        EACCES/EIO/ESTALE before 3.14, and a raise here would replace the
-        exception being unwound with one this helper then swallows.
         """
         dir_a = self._session_dir(num_a, email_a)
         dir_b = self._session_dir(num_b, email_b)
         new_a = self._session_dir(num_b, email_a)  # account A's new home
         new_b = self._session_dir(num_a, email_b)  # account B's new home
 
-        from claude_swap.session import mark_session_stale, stale_marker_for
-
-        # THE FLAG IS A SIBLING OF THE DIRECTORY, so the renames below move
-        # the profile and leave it behind. Captured here and re-applied
-        # after, because with one shared email the two marker names are each
-        # other's destination.
-        stale_a = stale_marker_for(dir_a).exists()
-        stale_b = stale_marker_for(dir_b).exists()
-
         staging = None
-        a_landed = False
-        b_landed = False
         try:
             if dir_a.exists():
-                # ASSIGNED ONLY ONCE THE PARK LANDS, so `staging is not None`
-                # means "A is under that name" and not merely "that name was
-                # computed" -- a leftover `.swapping` raises ENOTEMPTY here
-                # with A still at dir_a. Recorded from a `finally` for the
-                # reason the B move below is: the rename and its record are
-                # two statements and a signal can land between them.
-                parked = dir_a.with_name(dir_a.name + ".swapping")
-                try:
-                    os.replace(dir_a, parked)
-                    staging = parked
-                except OSError:
-                    # THE RENAME ITSELF FAILED, so A is still at `dir_a` and
-                    # `parked` holds whatever was already there. Re-raised
-                    # before the arm below so a vanished `dir_a` cannot be
-                    # read as "the park landed" -- that would name the
-                    # leftover as A.
-                    raise
-                except BaseException:
-                    # AN ASYNC EXCEPTION, which can land between the rename
-                    # and its record: a signal in that gap left A under the
-                    # staging name with the strand recovery disarmed. Only
-                    # here is the filesystem the one thing that can say
-                    # whether the rename went through.
-                    if not os.path.exists(dir_a):
-                        staging = parked
-                    raise
+                staging = dir_a.with_name(dir_a.name + ".swapping")
+                os.replace(dir_a, staging)
             if dir_b.exists() and not new_b.exists():
-                try:
-                    os.replace(dir_b, new_b)
-                finally:
-                    if os.path.exists(new_b):
-                        moved.append(new_b)
-                        b_landed = True
+                os.replace(dir_b, new_b)
             if staging is not None and not new_a.exists():
-                try:
-                    os.replace(staging, new_a)
-                finally:
-                    if os.path.exists(new_a):
-                        moved.append(new_a)
-                        a_landed = True
-                    if not os.path.exists(staging):
-                        # CLEARED ONCE THE MOVE LANDS. Left set, the strand
-                        # recovery below runs on every SUCCESSFUL swap and
-                        # relies on its own `except OSError` to swallow an
-                        # ENOENT -- so the happy path is carried by an error
-                        # handler rather than by not being an error.
-                        staging = None
+                os.replace(staging, new_a)
+                staging = None
         except OSError as e:
             self._logger.warning(f"Session profile move skipped during swap: {e}")
         finally:
@@ -2031,31 +1873,6 @@ class ClaudeAccountSwitcher:
                         os.replace(staging, dir_a)
                 except OSError:
                     pass
-            # Keyed on where each profile actually ENDED UP, so a skipped or
-            # strand-recovered move is not misreported. Every old name is
-            # cleared before any new one is set: with one shared email they
-            # are the same two names, and setting first would erase it.
-            # WHETHER THE RENAME LANDED, never whether the destination
-            # exists: with one shared email `new_a` IS `dir_b`, so existence
-            # is true when nothing moved at all. And a profile that did not
-            # land is not necessarily at its old name -- it is parked under
-            # the staging name, and the recovery refuses to put it back when
-            # the other one has arrived there.
-            if a_landed:
-                here_a = new_a
-            elif staging is not None and os.path.exists(staging):
-                here_a = staging
-            else:
-                here_a = dir_a
-            here_b = new_b if b_landed else dir_b
-            for old_dir in (dir_a, dir_b):
-                try:
-                    stale_marker_for(old_dir).unlink(missing_ok=True)
-                except OSError:
-                    pass
-            for here, was_stale in ((here_a, stale_a), (here_b, stale_b)):
-                if was_stale and os.path.exists(here):
-                    mark_session_stale(here)
 
     def _rollback_swap(
         self,
@@ -2068,8 +1885,6 @@ class ClaudeAccountSwitcher:
         creds_b: str,
         config_b: str,
         staging: dict[str, "Path"],
-        moved: list[Path],
-        wrote_backups: bool,
     ) -> None:
         """Best-effort restore of both slots after a failed swap mutation.
 
@@ -2082,207 +1897,23 @@ class ClaudeAccountSwitcher:
         staged pre-swap copies are kept on disk for manual recovery instead
         of being deleted.
         """
-        # ANNOUNCED BEFORE THE FACTS EXIST, so this line carries only what is
-        # certain here and the summary after the loop is the report. THREE
-        # STATES, NOT TWO: gating on `bool(moved) or wrote_backups` would call
-        # a profile-only reversal "restoring both slots", and an interrupt
-        # just past a rename runs no credential restore at all. `wrote_backups`
-        # is armed one statement BEFORE the first write on purpose -- "armed"
-        # and "wrote something" are different claims.
-        self._logger.error(f"Swap {num_a} <-> {num_b} failed; rolling back")
+        self._logger.error(
+            f"Swap {num_a} <-> {num_b} failed mid-write; restoring both slots"
+        )
         failures = 0
-        # ITS OWN COUNTER. The crossed-profile repair below fails on a
-        # SESSION MARKER, which lives in a sibling tree of the credential
-        # store -- so its refusal says nothing about whether the restores
-        # landed. Counted as a credential failure it would retain the other
-        # account's material in this key's `.prev` (the block below calls
-        # that pure contamination) and keep a plaintext staged copy that
-        # cannot repair an unmarked profile anyway. Reported, not gating.
-        repairs = 0
-        wrote_any = False
-        # NOT A NO-OP when its forward half never ran: with one email the two
-        # slots' keys are each other's destinations, so it would exchange two
-        # untouched profiles. ITS OWN SINK, because `_swap_session_dirs`
-        # swallows `OSError` by design -- a reverse can put back FEWER profiles
-        # than the forward move took, and the value-equal skip below must not
-        # leave the leftover serving that account's token.
-        undone: list[Path] = []
-        if moved:
-            self._swap_session_dirs(num_b, email_a, num_a, email_b, undone)
-            if undone:
-                self._logger.error("Reversed the session-profile exchange")
-        # PER KEY, AND FROM TWO LISTS ASKED OF DIFFERENT NAMES. `moved` records
-        # where the FORWARD move landed each profile; `undone` records the HOME
-        # each reverse put one back to, so a key is still crossed when its
-        # crossed location is in `moved` and its home is not in `back`.
-        # `moved` non-empty alone marks a slot crossed whose profile never left
-        # home, and `home in moved` disables the guard outright -- with
-        # distinct emails no home is ever a move DESTINATION. Either way a
-        # key that is not crossed is forced through a write and the repair
-        # below, which with one shared email strips the OTHER slot's profile.
-        back = set(undone)
-        crossed_keys = {
-            (num, email)
-            for num, email, home, crossed in (
-                (num_a, email_a, self._session_dir(num_a, email_a),
-                 self._session_dir(num_b, email_a)),
-                (num_b, email_b, self._session_dir(num_b, email_b),
-                 self._session_dir(num_a, email_b)),
-            )
-            if crossed in moved and home not in back
-        }
+        # Undo the session-profile exchange (same staging trick, reversed).
+        self._swap_session_dirs(num_b, email_a, num_a, email_b)
         overlap = email_a == email_b
-        # Restoring a key that was never written is needless work: it still
-        # holds the value the restore would put back. So an abort that comes
-        # before `wrote_backups` is armed, with no profile left crossed, runs
-        # no restore at all.
-        # `wrote_backups` ALONE IS NOT THE GATE. `moved` is appended from a
-        # `finally`, so a signal past a rename records it while `wrote_backups`
-        # is still False -- gated on that alone, every restore and the repair
-        # below would be skipped and both profiles would stay crossed and live.
-        restores = (
+        for kind, num, email, original in (
             ("creds", num_a, email_a, creds_a),
             ("config", num_a, email_a, config_a),
             ("creds", num_b, email_b, creds_b),
             ("config", num_b, email_b, config_b),
-        ) if (wrote_backups or crossed_keys) else ()
-        # WHAT A RESTORE ACTUALLY DISPLACED, TAKEN FROM THE WRITE ITSELF.
-        # The purge below may only drop a `.prev` its own restore created, and
-        # the store already knows: `_retain_previous_backup` writes one exactly
-        # when the value it displaces differs from the one going in, and
-        # returns that answer. A SECOND read of the same value could disagree
-        # with it: a probe reading unreadable while retention read fine would
-        # leave the retained generation holding the OTHER account's credential,
-        # with nothing to purge it. One reader, one answer.
-        displaced: set[tuple[str, str]] = set()
-        for kind, num, email, original in restores:
+        ):
             try:
                 if original:
                     if kind == "creds":
-                        # A VALUE THE KEY IS READ TO HOLD IS NOT WRITTEN
-                        # AGAIN, unless the key is crossed. The write would
-                        # change nothing, and the wrapper leaves the profile
-                        # alone when the refresh token is unchanged.
-                        # `wrote_backups` is armed before the first write
-                        # deliberately (arming it after would skip a restore
-                        # that was owed), so an abort in the gap reaches
-                        # this loop with nothing written, and this skip
-                        # spares each unchanged, uncrossed key a write.
-                        # That keeps the early arming cheap.
-                        #
-                        # Used ONLY to skip. `displaced` still comes from the
-                        # store's own retention verdict, so a read that
-                        # disagrees costs at most a needless write and can
-                        # never widen the purge.
-                        try:
-                            now, unread = self._store._read_account_credentials_ex(
-                                num, email)
-                        except Exception:  # noqa: BLE001 - a failed read writes
-                            now, unread = None, True  # rather than skips
-                        if unread or (num, email) in crossed_keys \
-                                or now != original:
-                            # AFTER THE CALL. A raising write lands in the
-                            # `except` below, and setting this first would make
-                            # the summary report restores that every slot
-                            # refused. A restore puts back the value this key's
-                            # profile was bootstrapped from, so it is a key move
-                            # too; scoped, because the crossed repair below must
-                            # still invalidate the OTHER slot's profile.
-                            self._moving_keys = True
-                            try:
-                                retained = self._write_account_credentials(
-                                    num, email, original)
-                            finally:
-                                self._moving_keys = False
-                            if retained:
-                                displaced.add((num, email))
-                            wrote_any = True
-                            # AND THE PROFILE THAT IS ACTUALLY CROSSED. The
-                            # write above invalidates `_session_dir(num,
-                            # email)` -- this key's HOME -- and a key is in
-                            # `crossed_keys` precisely because its profile is
-                            # NOT there. It is not a served key while the
-                            # roster still reads num_a->email_a, but
-                            # `move_account` resolves `_session_dir(target,
-                            # email)` and adopts the orphan as live, carrying
-                            # a superseded generation the reuse check accepts.
-                            #
-                            # THROUGH THE CHOKEPOINT, not around it. A direct
-                            # call opts out of the live-session policy on the
-                            # profile most likely to BE live, and an OSError
-                            # on a session directory would land in the
-                            # `except` below, which counts CREDENTIAL restore
-                            # failures. Contained the way the chokepoint
-                            # contains its own: a failure leaves the marker.
-                            if (num, email) in crossed_keys:
-                                other = num_b if num == num_a else num_a
-                                try:
-                                    if not self._post_backup_write(
-                                            other, email):
-                                        # THE LIVE DOOR TO THE SAME STATE. No
-                                        # raise here -- the chokepoint took
-                                        # its marker branch and the marker was
-                                        # refused, so the profile keeps a
-                                        # superseded credential unmarked. It
-                                        # is counted so the summary says
-                                        # so; `failures` would also throw away
-                                        # this key's `.prev`, which a marker
-                                        # refusal gives no reason to doubt.
-                                        repairs += 1
-                                        self._logger.error(
-                                            "Rollback restored slot %s but "
-                                            "its crossed session profile is "
-                                            "LIVE and could not be marked "
-                                            "stale; it may keep serving the "
-                                            "superseded generation until it "
-                                            "exits.", other,
-                                        )
-                                except OSError:
-                                    from claude_swap.session import (
-                                        mark_session_stale,
-                                    )
-
-                                    # AND SAY SO WHEN NEITHER LANDED. Nothing
-                                    # else reports this: the crossed clause in
-                                    # the summary is computed BEFORE the
-                                    # repair and prints the same when it
-                                    # succeeds. `setup_session` gates its
-                                    # re-bootstrap on the marker and checks
-                                    # identity, not generation, so an
-                                    # unmarked profile is reused.
-                                    if not mark_session_stale(
-                                            self._session_dir(other, email)):
-                                        # COUNTED, for the reason its
-                                        # `except Exception` sibling below
-                                        # states: the summary owes this. This
-                                        # state is the worse of the two -- the
-                                        # profile keeps a superseded
-                                        # credential AND carries no marker.
-                                        repairs += 1
-                                        self._logger.error(
-                                            "Rollback could NOT invalidate "
-                                            "slot %s's crossed session "
-                                            "profile OR mark it stale; it "
-                                            "may keep serving the superseded "
-                                            "generation until its token "
-                                            "expires.", other, exc_info=True,
-                                        )
-                                except Exception as e:
-                                    # NAMED FOR WHAT FAILED. Without this arm,
-                                    # anything not an OSError would fall
-                                    # through to the per-key handler below,
-                                    # which says "Rollback creds restore
-                                    # failed" -- about a credential restore
-                                    # that in fact landed, in the same report
-                                    # whose summary says credentials were
-                                    # restored. The count still has to happen
-                                    # here: the summary owes this one too.
-                                    repairs += 1
-                                    self._logger.error(
-                                        "Rollback could not invalidate slot "
-                                        "%s's crossed session profile: %s",
-                                        other, e,
-                                    )
+                        self._write_account_credentials(num, email, original)
                     else:
                         self._write_account_config(num, email, original)
                 elif overlap:
@@ -2297,58 +1928,10 @@ class ClaudeAccountSwitcher:
                         self._delete_config_backup(num, email)
             except Exception as e:
                 failures += 1
-                # THE VERB THE BRANCH ACTUALLY TOOK. The overlap arm CLEARS a
-                # key -- `original` is falsy there and no restore is attempted
-                # -- so "restore failed" would name a step that never runs, the
-                # same mis-naming the repair arm above avoids.
-                did = "restore" if original else "clear"
                 self._logger.error(
-                    f"Rollback {kind} {did} failed for slot {num}: {e}"
+                    f"Rollback {kind} restore failed for slot {num}: {e}"
                 )
-        # THE SUMMARY, from what ran, and EVERY CLAUSE TRUE IN EVERY STATE IT
-        # COVERS. `wrote_any` is set by the credential arm alone, so it cannot
-        # say "nothing was written": an all-raising rollback and a configs-only
-        # one both leave it False. `failures` counts config restores and
-        # overlap deletes too, hence "steps". Staged copies exist only when the
-        # two slots share an email, so their clause is gated on having any, not
-        # on having failed.
-        kept = "; the staged copies are kept" if staging else ""
-        if wrote_any and failures:
-            what = f"credentials were restored; {failures} step(s) failed{kept}"
-        elif wrote_any:
-            what = "credentials were restored"
-        elif failures:
-            # CREDENTIAL-ONLY ON THE SUCCESS SIDE, because `wrote_any` is:
-            # `_write_account_config` never sets it. Widening this noun to
-            # "restore" denies config restores that DID land and wrote files.
-            what = (f"no credential restore landed and {failures} "
-                    f"step(s) failed{kept}")
-        elif undone:
-            what = "the session-profile exchange was reversed; no credential was written"
-        else:
-            what = "no credential needed restoring"
-        # THE OTHER AXIS. Every arm above describes CREDENTIALS, so a reverse
-        # that could not put a profile back falls in none of them -- `elif
-        # undone` needs `wrote_any` False AND `failures` zero. Without this clause
-        # "credentials were restored" would print while a profile lives under the
-        # other slot's key, which needs nothing injected: a leftover directory at
-        # the home raises ENOTEMPTY and `_swap_session_dirs` swallows it. ONE
-        # clause rather than five, because the fact is independent of which arm
-        # fired and a sixth arm would otherwise silently not carry it.
-        if crossed_keys:
-            what += (
-                f"; {len(crossed_keys)} session profile(s) are still under "
-                "the other slot's key"
-            )
-            # AND WHICH OF THEM THE REPAIR COULD NOT REACH. A repair failure
-            # gates nothing, so this clause is the whole of its report.
-            if repairs:
-                what += (
-                    f", {repairs} of which could not be invalidated or "
-                    "marked stale"
-                )
-        self._logger.error(f"Swap {num_a} <-> {num_b} rollback: {what}")
-        if wrote_backups and email_a != email_b:
+        if email_a != email_b:
             # Drop half-written copies under the new keys; the records still
             # point at the old slots. (When the emails match, the "new" keys
             # are the keys just restored — nothing stale exists.)
@@ -2359,16 +1942,7 @@ class ClaudeAccountSwitcher:
                 except Exception as e:
                     failures += 1
                     self._logger.error(f"Rollback cleanup failed for slot {num}: {e}")
-        if wrote_backups and displaced and not failures:
-            # ONLY THE KEYS A RESTORE ABOVE ACTUALLY DISPLACED. Two states
-            # look identical from here and must not: a swap that wrote all
-            # four keys (the retained generation IS contamination) and one
-            # that aborted before the first write (it is the user's only
-            # recovery copy). Neither the emails nor `wrote_backups` separate
-            # them -- `wrote_backups` is armed one statement BEFORE the first
-            # write on purpose -- and the stored credentials are correct in
-            # both, so nothing else signals the loss.
-            #
+        if not failures:
             # The restore writes above pushed the half-written material into
             # the keys' retained .prev generations; both keys now hold their
             # exact originals, so those generations are pure contamination.
@@ -2378,11 +1952,7 @@ class ClaudeAccountSwitcher:
                 (num_a, email_a, creds_a),
                 (num_b, email_b, creds_b),
             ):
-                # PER KEY. Acting on `displaced` for both keys would let one
-                # displaced key purge the other's genuine pre-swap
-                # generation, which is the loss this whole block exists to
-                # avoid.
-                if original and (num, email) in displaced:
+                if original:
                     self._store.delete_previous_backup(num, email)
         if staging:
             if failures:
@@ -2524,68 +2094,27 @@ class ClaudeAccountSwitcher:
             # old slot's backups, and setup_session re-bootstraps a missing
             # one from the relocated backups — a skipped move costs at most
             # this slot's history.
-            from claude_swap.session import (
-                mark_session_stale,
-                stale_marker_for,
-            )
-
-            # Same sibling problem as the swap: the rename below takes the
-            # profile and leaves its flag at the old key, where the post-
-            # commit prune deletes it.
-            was_stale = stale_marker_for(src_dir).exists()
-            profile_landed = False
             if src_dir.exists() and not dst_dir.exists():
                 try:
                     os.replace(src_dir, dst_dir)
-                    profile_landed = True
                 except OSError as e:
                     self._logger.warning(
                         f"Session profile move skipped during move: {e}"
                     )
-            # GATED ON `profile_landed`, not `dst_dir.exists()`: a stray
-            # already at the target (the guard above skipped the rename)
-            # makes `dst_dir.exists()` true with the source profile never
-            # having moved -- carrying the flag on that alone strips this
-            # slot's own stale marker while its profile is still sitting,
-            # untouched, at `src_dir`.
-            stale_carried = was_stale and profile_landed
-            if stale_carried:
-                try:
-                    stale_marker_for(src_dir).unlink(missing_ok=True)
-                except OSError:
-                    pass
-                mark_session_stale(dst_dir)
 
             # Set the target key to the account's exact state: write material
             # that exists, actively clear what doesn't — an unbacked account
             # must not adopt stale material leaked under the target key by an
             # earlier crash. The old key is cleared only after the commit
             # below, so the records never point at missing material.
-            # A MOVE IS A KEY MOVE, like the swap. `os.replace` above took
-            # the matching profile to the new key, so it is still this
-            # account's own and still newer than these bytes.
-            #
-            # NARROWED TO WHETHER THE RENAME ACTUALLY LANDED (`profile_
-            # landed`, set only inside the `try` above): a leftover at
-            # `dst_dir` from BEFORE this move (the guard skipped the rename
-            # outright) or a failed `os.replace` both leave a profile at
-            # the target that is NOT this account's, and skipping
-            # invalidation would leave it serving the account that used to
-            # own this slot.
-            self._moving_keys = True
-            self._moving_keys_landed = {dst_dir} if profile_landed else set()
-            try:
-                if creds:
-                    self._write_account_credentials(target, email, creds)
-                else:
-                    self._delete_account_credentials_strict(target, email)
-                if config:
-                    self._write_account_config(target, email, config)
-                else:
-                    self._delete_config_backup(target, email)
-            finally:
-                self._moving_keys = False
-                self._moving_keys_landed = None
+            if creds:
+                self._write_account_credentials(target, email, creds)
+            else:
+                self._delete_account_credentials_strict(target, email)
+            if config:
+                self._write_account_config(target, email, config)
+            else:
+                self._delete_config_backup(target, email)
 
             data["accounts"][target] = record
             del data["accounts"][num_src]
@@ -2611,19 +2140,9 @@ class ClaudeAccountSwitcher:
                 self._delete_config_backup(target, email)
                 if dst_dir.exists() and not src_dir.exists():
                     os.replace(dst_dir, src_dir)
-                if stale_carried:
-                    # The marker is a SIBLING of the profile dir (`stale_
-                    # marker_for`), not a child, so the dir move above does
-                    # not carry it back on its own -- undo the forward
-                    # carry explicitly, or this abort strips a stale flag
-                    # the base never touched.
-                    stale_marker_for(dst_dir).unlink(missing_ok=True)
-                    mark_session_stale(src_dir)
             except Exception as e:
                 self._logger.error(f"Cleanup after failed move incomplete: {e}")
             raise
-
-        self._move_usage_row(num_src, target)
 
         # Post-commit: clear the old keys, best effort — the records now
         # reference the target slot only. _delete_account_files drops the
@@ -2635,8 +2154,10 @@ class ClaudeAccountSwitcher:
         try:
             self._delete_account_files(num_src, email)
         except Exception as e:
+            # A refusal lists live sessions, titles included, on later lines.
+            why = str(e).partition("\n")[0]
             self._logger.error(
-                f"Stale backup left under old key {num_src} ({email}): {e}"
+                f"Stale backup left under old key {num_src} ({email}): {why}"
             )
         if creds:
             # Any .prev retained while overwriting a stale target key holds
@@ -3432,7 +2953,17 @@ class ClaudeAccountSwitcher:
         consume_lock = FileLock(
             self.credentials_dir / f".consume-{account_num}.lock"
         )
-        if not consume_lock.acquire():
+        try:
+            free = consume_lock.acquire()
+        except LockError as e:
+            # The lock cannot be taken at all, not held by another gate.
+            # Nothing is consumed yet, and callers run in the never-raises
+            # collect pass: defer as the slot lock's LockError below does.
+            self._logger.warning(
+                "Deferring account %s's backup refresh: %s", account_num, e
+            )
+            return oauth.RefreshOutcome(None, "transient")
+        if not free:
             self._logger.info(
                 "Another consume is in flight for account %s; deferring to "
                 "the next pass.", account_num,
@@ -3665,7 +3196,8 @@ class ClaudeAccountSwitcher:
             account_num, _fingerprint_head(consumed_fp),
         )
         result = oauth.try_refresh_oauth_credentials(
-            refresh_input, timeout_s=oauth.GATE_REFRESH_TIMEOUT_S
+            refresh_input, timeout_s=oauth.GATE_REFRESH_TIMEOUT_S,
+            condemned=lambda fp: self._confirmed_foreign(account_num, email, fp),
         )
         if result.error is not None or not result.credentials:
             self._logger.info(
@@ -4089,18 +3621,10 @@ class ClaudeAccountSwitcher:
         return self._active_verdict().degraded
 
     def _read_account_credentials_ex(
-        self,
-        account_num: str,
-        email: str,
-        *,
-        probe_reassigned_slots: bool = True,
-        cached: bool = False,
+        self, account_num: str, email: str, *, cached: bool = False
     ) -> tuple[str, bool]:
         return self._store._read_account_credentials_ex(
-            account_num,
-            email,
-            probe_reassigned_slots=probe_reassigned_slots,
-            cached=cached,
+            account_num, email, cached=cached
         )
 
     def list_unclaimed_credentials(self) -> dict[str, dict]:
@@ -4158,10 +3682,15 @@ class ClaudeAccountSwitcher:
         usage heuristics that read this; a destructive guard must use
         ``_ensure_no_live_session``, which asks the readability question too.
         """
+        return [s.pid for s in self.live_sessions_for(account_num, email)]
+
+    def live_sessions_for(self, account_num: str, email: str) -> list[ClaudeSession]:
+        """Claude instances running against an account's session profile.
+        Scan-shaped like ``_live_session_pids``."""
         from claude_swap.session import scan_live_sessions
 
         sessions, _ = scan_live_sessions(self._session_dir(account_num, email))
-        return [s.pid for s in sessions]
+        return sessions
 
     def _ensure_no_live_session(self, account_num: str, email: str, action: str) -> None:
         """Refuse a destructive operation while a session-mode claude is live.
@@ -4171,17 +3700,16 @@ class ClaudeAccountSwitcher:
         ``.credentials.json`` overwritten) and slot removal, so treating an
         unreadable record as an absent one runs them under a live instance.
         """
-        from claude_swap.session import scan_live_sessions
+        from claude_swap.session import scan_live_sessions, session_details
 
-        pids = self._live_session_pids(account_num, email)
-        if pids:
+        session_dir = self._session_dir(account_num, email)
+        sessions, unreadable = scan_live_sessions(session_dir)
+        if sessions:
             raise SessionError(
                 f"Account-{account_num} ({email}) has a live session-mode Claude "
-                f"instance (PID {', '.join(map(str, pids))}). "
-                f"Exit it first, then retry {action}."
+                f"instance (PID {', '.join(str(s.pid) for s in sessions)}). "
+                f"Exit it first, then retry {action}.{session_details(sessions)}"
             )
-        session_dir = self._session_dir(account_num, email)
-        _, unreadable = scan_live_sessions(session_dir)
         if unreadable:
             raise SessionError(
                 f"Account-{account_num} ({email}) has {unreadable} session "
@@ -4645,6 +4173,22 @@ class ClaudeAccountSwitcher:
             return False
         return None
 
+    def _confirmed_foreign(
+        self, account_num: str, email: str, fingerprint: str
+    ) -> bool:
+        """Whether a probe in this process found this lineage not to be the
+        slot's."""
+        if not self._probe_verdicts:
+            return False
+        try:
+            return self._probe_verdicts.get(
+                self._lineage_key(account_num, email, fingerprint)
+            ) is False
+        except Exception:
+            # An unreadable roster says nothing about whose the grant is, and
+            # the callers must not raise or refuse on it.
+            return False
+
     def _lineage_key(
         self, account_num: str, email: str, fingerprint: str
     ) -> tuple[str, str, str, str, str, str]:
@@ -4833,9 +4377,12 @@ class ClaudeAccountSwitcher:
         return "api_key" if record.get("kind") == "api_key" else "oauth"
 
     def _reject_identity_drift_since_verify(
-        self, verified: tuple[str, str, str]
+        self, verified: tuple[str, str, str], config: str
     ) -> None:
         """Refuse when the active identity moved during the ownership check.
+
+        ``config`` is the ``.claude.json`` text about to be stored: judging
+        those bytes, not a read of its own, leaves no gap between the two.
 
         ``add_account`` verifies a credential over the network and then reads
         ``.claude.json`` again for the bytes it stores. A ``/login`` landing in
@@ -4845,7 +4392,16 @@ class ClaudeAccountSwitcher:
         door. BOTH write paths need this: ``slot=None`` on a registered account
         is the branch the menu bar, the TUI and a bare ``--add-account`` take.
         """
-        now = self._get_current_identity_triple()
+        try:
+            data = json.loads(config)
+        except ValueError:
+            data = None
+        if not isinstance(data, dict):
+            raise ConfigError(
+                f"The Claude config could not be read while {verified[0]} was "
+                f"being verified. Nothing was changed. Run the command again."
+            )
+        now = self._identity_triple_of(data)
         if now == verified:
             return
         raise ConfigError(
@@ -5324,18 +4880,13 @@ class ClaudeAccountSwitcher:
             except PermissionError:
                 raise ConfigError("Permission denied reading Claude config")
 
-            # AFTER the read, because it licenses those bytes. Ahead of it, a
-            # `/login` landing between the check and the read stores a config
-            # the check never saw. The create path below has always had this
-            # order.
-            #
             # THE TRIPLE THAT WAS READ, never a rebuild from the unpacked
             # names. A sibling change overwrites two of them with an un-spliced
             # email and org while leaving the third literal, and the mix
             # describes no real account -- so the guard would compare it against
-            # a fresh read, never match, and refuse every time instead of only
-            # on a race.
-            self._reject_identity_drift_since_verify(identity)
+            # what the file says, never match, and refuse every time instead of
+            # only on a race.
+            self._reject_identity_drift_since_verify(identity, current_config)
 
             self._write_account_credentials(account_num, current_email, current_creds)
             self._write_account_config(account_num, current_email, current_config)
@@ -5457,25 +5008,12 @@ class ClaudeAccountSwitcher:
         except PermissionError:
             raise ConfigError("Permission denied reading Claude config")
 
-        # Get account UUID and org fields. Read strictly, because the ownership
-        # probe's network round-trip sits between the identity read this add was
-        # verified against and this one: a `.claude.json` caught mid-rewrite came
-        # back as None and the `.get` below died with a raw AttributeError, which
-        # `cli.py`'s `except ClaudeSwitchError` does not catch -- so `--json`
-        # emitted no envelope at all. Falling back to `{}` is not the answer
-        # either; it would blank the uuid and org fields of a slot whose live
-        # config carries real ones. `strict` speaks for a file that is THERE but
-        # unreadable, so None now means only that it was deleted in that same
-        # window, which is the refusal the read above already makes.
-        config_data = self._read_json(config_path, strict=True)
-        if config_data is None:
-            raise ConfigError("Claude config file not found")
-        oauth_data = config_data.get("oauthAccount", {})
+        self._reject_identity_drift_since_verify(identity, current_config)
+
+        oauth_data = json.loads(current_config)["oauthAccount"]
         account_uuid = oauth_data.get("accountUuid", "") or ""
         organization_uuid = oauth_data.get("organizationUuid", "") or ""
         organization_name = oauth_data.get("organizationName", "") or ""
-
-        self._reject_identity_drift_since_verify(identity)
 
         # Now safe to perform destructive cleanup (new account data is in memory)
         if displace_slot:
@@ -5487,7 +5025,6 @@ class ClaudeAccountSwitcher:
             del data["accounts"][d_num]
             self._write_json(self.sequence_file, data)
             self._prune_mappings(d_email, d_org)
-            self._prune_usage_rows()
 
         if migrate_from:
             data = self._get_sequence_data()
@@ -5497,7 +5034,6 @@ class ClaudeAccountSwitcher:
                 data["sequence"].remove(int(migrate_from))
             del data["accounts"][migrate_from]
             self._write_json(self.sequence_file, data)
-            self._move_usage_row(migrate_from, account_num)
 
         # Store backups
         self._write_account_credentials(account_num, current_email, current_creds)
@@ -5724,7 +5260,6 @@ class ClaudeAccountSwitcher:
             del data["accounts"][d_num]
             self._write_json(self.sequence_file, data)
             self._prune_mappings(d_email, d_org)
-            self._prune_usage_rows()
 
         if migrate_from:
             data = self._get_sequence_data()
@@ -5734,7 +5269,6 @@ class ClaudeAccountSwitcher:
                 data["sequence"].remove(int(migrate_from))
             del data["accounts"][migrate_from]
             self._write_json(self.sequence_file, data)
-            self._move_usage_row(migrate_from, account_num)
 
         self._write_account_credentials(account_num, email, credentials)
         self._write_account_config(account_num, email, config)
@@ -6102,8 +5636,10 @@ class ClaudeAccountSwitcher:
     def remove_account(self, identifier: str, assume_yes: bool = False) -> None:
         """Remove account from managed accounts.
 
-        When ``assume_yes`` is True the confirmation prompt is skipped (used by
-        the TUI, which collects confirmation before calling).
+        When ``assume_yes`` is True nothing is asked (``cswap remove --yes``,
+        and the TUI, which collects confirmation before calling): the
+        confirmation prompt is skipped, and an address that names several
+        accounts is refused instead of asking which one.
         """
         self._refuse_session_shell()
         if not self.sequence_file.exists():
@@ -6126,6 +5662,11 @@ class ClaudeAccountSwitcher:
                     num for num, acc in (data or {}).get("accounts", {}).items()
                     if acc.get("email") == identifier
                 ]
+                if len(matches) > 1 and assume_yes:
+                    raise ValidationError(
+                        f"'{identifier}' names {len(matches)} accounts "
+                        f"({', '.join(matches)}): remove one by its number"
+                    )
                 if len(matches) > 1:
                     print(f"Multiple accounts found for '{identifier}':")
                     for num in matches:
@@ -6199,11 +5740,6 @@ class ClaudeAccountSwitcher:
         data["lastUpdated"] = get_timestamp()
 
         self._write_json(self.sequence_file, data)
-        try:
-            self._store.retire_off_roster_config_records(email, account_num, data)
-        except Exception as e:
-            self._logger.warning(f"Config record retirement skipped: {e}")
-        self._prune_usage_rows()
         self._logger.info(f"Removed account {account_num}: {email}")
         print(f"{accent('Removed')} Account-{account_num} ({email})")
 
@@ -6451,12 +5987,11 @@ class ClaudeAccountSwitcher:
                         self._resync_rotated_backup(
                             account_num, email, org_uuid, creds
                         )
-                    if self._probe_verdicts and self._probe_verdicts.get(
-                        self._lineage_key(
-                            account_num, email,
-                            oauth.credential_fingerprint(creds) or "",
-                        )
-                    ) is False:
+
+                    if self._confirmed_foreign(
+                        account_num, email,
+                        oauth.credential_fingerprint(creds) or "",
+                    ):
                         # The probe just proved the served credential is
                         # another account's: its quota is not this slot's,
                         # and recording it would poison history and switch
@@ -6797,7 +6332,10 @@ class ClaudeAccountSwitcher:
                             ),
                         )
                         result = oauth.try_refresh_oauth_credentials(
-                            refresh_input, timeout_s=6.0
+                            refresh_input, timeout_s=6.0,
+                            condemned=lambda fp: self._confirmed_foreign(
+                                account_num, email, fp
+                            ),
                         )
                         if result.error is not None or not result.credentials:
                             self._logger.info(
@@ -6864,8 +6402,18 @@ class ClaudeAccountSwitcher:
                                 ),
                             )
                         if result.error is not None:
-                            # Transient (network) failure: backoff via store.
-                            return FetchRecord(error="refresh-failed")
+                            # Transient failure: backoff via store. A network
+                            # failure keeps its kind so callers can tell it
+                            # from a dead token, and "foreign-lineage" keeps
+                            # its own, which has its own note.
+                            if result.error == "foreign-lineage":
+                                return FetchRecord(error=result.error)
+                            return FetchRecord(
+                                error=(
+                                    "network" if result.offline
+                                    else "refresh-failed"
+                                )
+                            )
                         working = result.credentials
                         posted = True
                         # Our own POST produced this lineage — self-attributed,
@@ -6961,13 +6509,10 @@ class ClaudeAccountSwitcher:
                         live_ok = False
                         self._logger.warning(
                             "Active-store write failed after a %s for "
-                            "account %s%s.",
+                            "account %s.",
                             "backup restore" if restore_source is not None
                             else "consumed refresh",
                             account_num,
-                            "" if backup_ok
-                            else "; the rotated credential was NOT persisted "
-                                 "anywhere — re-login may be required",
                         )
                     if replaced:
                         self._logger.info(
@@ -6985,6 +6530,49 @@ class ClaudeAccountSwitcher:
                             "the slot's backup.",
                             account_num,
                         )
+                    if not backup_ok and not live_ok:
+                        # The grant is consumed and neither store holds the
+                        # successor: stash it, keyed on the backup read under
+                        # the locks if that is the first read or the POSTed
+                        # grant, else on the first read.
+                        try:
+                            stored = self._read_account_credentials(
+                                account_num, email
+                            )
+                        except Exception:
+                            stored = ""
+                        stored_fp = oauth.credential_fingerprint(stored)
+                        posted_fp = oauth.credential_fingerprint(refresh_input)
+                        try:
+                            self._store._write_unclaimed_credential(
+                                working,
+                                {
+                                    "reason": "recovery-persist-failed",
+                                    "configSlot": account_num,
+                                    "consumedFp": stored_fp
+                                    if stored_fp in (backup_fp, posted_fp)
+                                    else backup_fp,
+                                },
+                            )
+                        except Exception:
+                            self._logger.warning(
+                                "Backup and active-store writes failed after "
+                                "a consumed refresh for account %s; the "
+                                "rotated credential was NOT persisted "
+                                "anywhere; re-login may be required.",
+                                account_num,
+                            )
+                        else:
+                            # Closes the start line: neither store was
+                            # written, so the saved line below cannot fire.
+                            self._logger.info(
+                                "Refresh for account %s stashed its "
+                                "successor (%s).",
+                                account_num,
+                                _fingerprint_head(
+                                    oauth.credential_fingerprint(working)
+                                ),
+                            )
                     if posted and (backup_ok or live_ok):
                         # A failed write of either store has its own warning
                         # above; this line says the successor exists on disk.
@@ -7525,7 +7113,6 @@ class ClaudeAccountSwitcher:
             for num in info_by_num
             if num not in sentinels and (fetch is None or num in fetch)
         ]
-        self._prune_usage_rows(tuple(str(info[0]) for info in accounts_info))
         struck_ok = relogged | session_relogged
         if fetch is None:
             # Repair reset-parked plans written by releases that stopped
@@ -9306,21 +8893,29 @@ class ClaudeAccountSwitcher:
         original_creds: str,
         provenance: dict,
         data: dict,
+        *,
+        disputed: bool = False,
     ) -> tuple[str, str | None]:
         """Decide what the switch-time backup may do with the live credential.
+
+        ``disputed`` says the config names another slot than the roster
+        records as active.
 
         Returns ``(kind, foreign_slot)``:
 
         - ``"own-bytes"``      — byte-identical to the slot's stored backup;
           nothing changed, nothing to capture.
         - ``"own-family"``     — same refresh-token lineage (access token
-          rotated); back up normally.
+          rotated), or the same setup token with changed shared fields;
+          back up normally.
         - ``"own-rotated"``    — full rotation, but the profile endpoint
           resolved the live token to this slot's identity, or it gave no
           answer and the account ids the login carries are this slot's
           (:meth:`_verdict_without_lookup`); back up normally (the
           live→backup re-sync that keeps slots alive across Claude Code's
-          routine refresh-token rotations).
+          routine refresh-token rotations). Also a rotated API key
+          live in an API-key slot, which has no OAuth lineage to resolve,
+          when no other slot stores it and the slot is not ``disputed``.
         - ``"foreign"``        — uuid-positively *another* managed slot's
           (``foreign_slot``), which holds a different lineage: resolved by
           the profile endpoint, or named by the login's own account ids when
@@ -9329,26 +8924,27 @@ class ClaudeAccountSwitcher:
           safety copy, never written into any slot: identity proves
           ownership, not generation freshness.
         - ``"foreign-synced"`` — another slot's stored backup already holds
-          this exact lineage: either the identity resolved to that slot, or
-          it could not be resolved and the backups were compared instead
+          this exact lineage (for a bare API key, these exact bytes): either
+          the identity resolved to that slot, or it could not be resolved
+          and the backups were compared instead
           (:meth:`_verdict_without_identity`). Nothing needs preserving,
           nothing may be written.
         - ``"wiped"``          — an OAuth blob whose token fields are all
           empty: Claude Code's ``invalid_grant`` reaction empties
           ``accessToken``/``refreshToken`` in place, keeping the wrapper and
           metadata (observed live on 2.1.181). No token → the identity
-          oracle is structurally silent, so this used to fall to
-          ``"unresolved"`` and the fail-open backup copied the empty tokens
-          over the slot's only surviving refresh token. Never written into
-          any slot; nothing worth preserving either.
+          oracle is structurally silent, and backing these bytes up would
+          replace the slot's only surviving refresh token with empty
+          strings. Never written into any slot; nothing worth preserving
+          either.
         - ``"oauth-absent"``   — the live store carries no ``claudeAiOauth``
           section at all while the slot's backup does: an API key in the
           live position, or a credentials item left holding only
           ``mcpOAuth`` after one (issue #383). Structurally the same loss
           as ``"wiped"`` one step earlier — ``extract_oauth_data`` answers
           ``None`` rather than an empty-token dict, so the ``"wiped"``
-          check misses it and the fail-open backup destroys the slot's
-          refresh token. Never written into any slot.
+          check misses it, though backing it up would destroy the slot's
+          refresh token just the same. Never written into any slot.
         - ``"api-key-mismatch"`` — the outgoing slot is an API-key slot, the
           live bytes are not a key, and the verdict would have copied them
           into it (``"own-family"``, ``"own-rotated"``, ``"unresolved"``).
@@ -9369,33 +8965,53 @@ class ClaudeAccountSwitcher:
           collect-pass probe in this process already condemned this exact
           lineage (a cached definitive verdict, revalidated against the
           slot's current identity). Routed like ``"alien"``: preserved,
-          never written — a transient probe failure must not let the
-          fail-open backup poison the slot with bytes we have already
-          proven foreign (this switch may BE the repair that verdict
-          triggered).
+          never written. A later lookup failure does not clear that verdict
+          (this switch may BE the repair it triggered).
         - ``"unresolved"``     — mismatch and identity could not be
           established (offline, endpoint failure, malformed response, no
           access token in the blob, bytes moved since the pre-lock read) —
           or was only *partially* established: a response missing email or
           organization matching nothing is indistinguishable from schema
-          drift, and preserve-and-skip on drift would silently recreate the
-          fail-closed behavior this design forbids. Returned only when no
-          other slot's stored backup holds the lineage either, and the
-          login carries no account ids that say otherwise. The caller
-          falls back to the exact pre-fix backup: the identity oracle is
-          advisory, and endpoint state must never change switch behavior
-          beyond skipping the extra safety.
+          drift. Preserved in a safety stash and written into no slot, since
+          the live bytes can be another slot's refresh token. Returned only
+          when no other slot's stored backup holds the lineage either, and
+          the login carries no account ids that say otherwise. Also an API
+          key no slot stores while the slot is ``disputed``, whatever the
+          slot's kind: nothing says which account it is new to.
         """
         kind, foreign_slot = self._attribute_live_credential(
             current_account, current_email, original_creds, provenance, data,
         )
         if (
+            disputed
+            and kind in ("oauth-absent", "unresolved")
+            and looks_like_api_key(original_creds)
+        ):
+            return self._verdict_without_identity(
+                current_account, original_creds, data
+            )
+        if (
             kind in ("own-family", "own-rotated", "unresolved")
             and data.get("accounts", {}).get(current_account, {}).get("kind")
             == "api_key"
-            and not looks_like_api_key(original_creds)
         ):
-            return ("api-key-mismatch", None)
+            if not looks_like_api_key(original_creds):
+                return ("api-key-mismatch", None)
+            if kind == "unresolved":
+                # A key has no lineage for the oracle to verify, so the
+                # roster's record of the slot attributes it, unless another
+                # slot stores these bytes or cannot be read to say it does not.
+                for num, acct in data.get("accounts", {}).items():
+                    if num == current_account:
+                        continue
+                    other, unreadable = self._read_account_credentials_ex(
+                        num, acct.get("email", "")
+                    )
+                    if unreadable:
+                        return ("unresolved", None)
+                    if other == original_creds:
+                        return ("foreign-synced", num)
+                return ("own-rotated", None)
         return (kind, foreign_slot)
 
     def _attribute_live_credential(
@@ -9422,7 +9038,17 @@ class ClaudeAccountSwitcher:
             live_oauth.get("accessToken") or live_oauth.get("refreshToken")
         ):
             return ("wiped", None)
-        if live_oauth is None and backup and oauth.extract_oauth_data(backup):
+        stored = oauth.extract_oauth_data(backup) if backup else None
+        # A setup token's fingerprint covers the whole blob, so compare the
+        # token itself. The backup is still written: an API-key slot replaces
+        # the whole live login, and the shared fields then survive only there.
+        if (
+            live_oauth and stored
+            and not (live_oauth.get("refreshToken") or stored.get("refreshToken"))
+            and live_oauth.get("accessToken") == stored.get("accessToken")
+        ):
+            return ("own-family", None)
+        if live_oauth is None and stored:
             # Only the asymmetry — nothing to preserve on the live side, a
             # refresh token to lose on the slot's — is the
             # destruction case.
@@ -9430,7 +9056,8 @@ class ClaudeAccountSwitcher:
         resolved = provenance.get("resolved")
         if resolved is None or provenance.get("live") != original_creds:
             return self._verdict_without_lookup(
-                current_account, current_email, original_creds, data
+                current_account, current_email, original_creds, data,
+                live_oauth=live_oauth, backup=backup,
             )
         r_email = resolved.get("email") or ""
         r_org = resolved.get("organizationUuid") or ""
@@ -9473,8 +9100,8 @@ class ClaudeAccountSwitcher:
         if slot is None:
             # A positive "alien" needs a structurally complete identity —
             # email plus organization — matching nothing. A partial one is
-            # indistinguishable from schema drift and must fail open like
-            # any other oracle degradation, not preserve-and-skip.
+            # indistinguishable from schema drift, so it proves nothing and
+            # is judged as no answer at all.
             if r_email and resolved.get("organizationUuid") is not None:
                 return ("alien", None)
             return self._verdict_without_identity(
@@ -9512,6 +9139,9 @@ class ClaudeAccountSwitcher:
         current_email: str,
         original_creds: str,
         data: dict,
+        *,
+        live_oauth: dict | None,
+        backup: str,
     ) -> tuple[str, str | None]:
         """The verdict when the identity lookup gave no answer for these
         bytes: it failed, or the live store changed after it ran.
@@ -9531,30 +9161,34 @@ class ClaudeAccountSwitcher:
         be this slot's stays ``"known-foreign"``, unless the ids name its
         owner. A login without ids, or one whose ids settle nothing because
         this slot records no uuid, gets :meth:`_verdict_without_identity`.
+        Only a login that no other slot stores, and that the ids do not rule
+        this slot out for, can be ``"own-rotated"`` on
+        :meth:`_live_is_own_newer_generation`.
         """
         ids = oauth.login_account_ids(original_creds)
         owner = self._slot_for_login_ids(data, *ids) if ids else None
         if owner is not None and owner != current_account:
             return self._foreign_verdict(owner, original_creds, data)
-        if self._probe_verdicts.get(
-            self._lineage_key(
-                current_account, current_email,
-                oauth.credential_fingerprint(original_creds) or "",
-            )
-        ) is False:
+        if self._confirmed_foreign(
+            current_account, current_email,
+            oauth.credential_fingerprint(original_creds) or "",
+        ):
             return ("known-foreign", None)
         if owner is not None:
             return ("own-rotated", None)
         kind, slot = self._verdict_without_identity(
             current_account, original_creds, data
         )
+        if kind != "unresolved":
+            return (kind, slot)
         own = data.get("accounts", {}).get(current_account, {})
-        if (
-            kind == "unresolved"
-            and ids
-            and self._login_ids_fit_slot(own, *ids) is False
-        ):
+        if ids and self._login_ids_fit_slot(own, *ids) is False:
             return ("alien", None)
+        # Last: the stamps are weaker evidence than any answer above.
+        if self._live_is_own_newer_generation(
+            current_account, live_oauth, backup, data
+        ):
+            return ("own-rotated", None)
         return (kind, slot)
 
     def _verdict_without_identity(
@@ -9783,6 +9417,62 @@ class ClaudeAccountSwitcher:
             "or run from a normal shell."
         )
 
+    def _live_is_own_newer_generation(
+        self,
+        current_account: str,
+        live_oauth: dict | None,
+        backup: str,
+        data: dict,
+    ) -> bool:
+        """Whether the stamps show the live login to be this slot's newer
+        generation. It reads bytes only, for when the lookup gave no answer.
+
+        A refresh does not move ``refreshTokenExpiresAt``, so a live value
+        within ``_LINEAGE_STAMP_JITTER_MS`` of the slot's backup marks the
+        same login, and a later access-token ``expiresAt`` the newer
+        generation. No other slot's backup may sit within that jitter too.
+        A login stamp that cannot be compared refuses, and so does a live
+        login without both an access token and a refresh token.
+        """
+        if not backup or not live_oauth:
+            return False
+        if not (live_oauth.get("accessToken") and live_oauth.get("refreshToken")):
+            return False
+        own_oauth = oauth.extract_oauth_data(backup) or {}
+        try:
+            live_at = float(live_oauth.get("refreshTokenExpiresAt") or 0)
+            own_at = float(own_oauth.get("refreshTokenExpiresAt") or 0)
+            live_exp = float(live_oauth.get("expiresAt") or 0)
+            own_exp = float(own_oauth.get("expiresAt") or 0)
+        except (TypeError, ValueError, OverflowError):
+            return False
+        if not live_at or not own_at:
+            return False
+        # Negated so that NaN, which fails every comparison, refuses.
+        if not abs(live_at - own_at) <= _LINEAGE_STAMP_JITTER_MS:
+            return False
+        if not (live_exp > own_exp):
+            return False
+        for num, acct in data.get("accounts", {}).items():
+            if num == current_account:
+                continue
+            other_backup, unreadable = self._read_account_credentials_ex(
+                num, acct.get("email", "")
+            )
+            if unreadable:
+                # Cannot verify counts as a collision, not as an empty slot.
+                return False
+            if not other_backup:
+                continue
+            other_oauth = oauth.extract_oauth_data(other_backup) or {}
+            try:
+                other_at = float(other_oauth.get("refreshTokenExpiresAt") or 0)
+            except (TypeError, ValueError, OverflowError):
+                return False
+            if other_at and not abs(live_at - other_at) > _LINEAGE_STAMP_JITTER_MS:
+                return False
+        return True
+
     def _perform_switch(
         self,
         target_account: str,
@@ -9807,7 +9497,7 @@ class ClaudeAccountSwitcher:
         The post-switch display runs after the lock releases so that persist
         callbacks inside list_accounts() can re-acquire it.
         """
-        from claude_swap.session import scan_live_sessions
+        from claude_swap.session import scan_live_sessions, session_details
 
         self._refuse_session_shell()
         warnings_out: list[str] = []
@@ -9845,7 +9535,7 @@ class ClaudeAccountSwitcher:
                         "activating it would fail with invalid_grant on its first "
                         "refresh. Exit the session (its credential is adopted into "
                         "the backup once nothing runs against it), or switch to "
-                        "another account."
+                        f"another account.{session_details(sessions)}"
                     )
                 if pids:
                     msg = (
@@ -9855,7 +9545,7 @@ class ClaudeAccountSwitcher:
                         "account as both the default login and a session can make "
                         "one copy's token go stale if the server rotates it. If the "
                         "session later fails to authenticate, exit it and re-run "
-                        f"'cswap run {target_account}'."
+                        f"'cswap run {target_account}'.{session_details(sessions)}"
                     )
                     if emit_output:
                         warning(msg)
@@ -9915,9 +9605,18 @@ class ClaudeAccountSwitcher:
             current_identity = self._get_current_account()
             if current_identity is not None:
                 current_email, current_org_uuid = current_identity
-                current_account = self._find_account_slot(
+                candidate_slot = self._find_account_slot(
                     data, current_email, current_org_uuid
                 )
+                # The config's oauthAccount is a claim: it names another
+                # managed slot as the outgoing one only with a resolved lookup
+                # or a backup that matches the live bytes.
+                if candidate_slot != current_account and (
+                    candidate_slot is None
+                    or provenance.get("resolved") is not None
+                    or self._live_matches_slot_backup(candidate_slot, current_email)
+                ):
+                    current_account = candidate_slot
 
             config_path = self._get_claude_config_path()
 
@@ -9935,8 +9634,15 @@ class ClaudeAccountSwitcher:
                     warnings_out=warnings_out,
                 )
 
-            current_email, _ = current_identity
-            from_ref = account_ref(int(current_account), current_email)
+            # The slot's stored email, not the config's: the override above
+            # may have been refused, and the two would name different accounts.
+            try:
+                current_email = data["accounts"][current_account]["email"]
+                from_ref = account_ref(int(current_account), current_email)
+            except (KeyError, ValueError, TypeError):
+                raise AccountNotFoundError(
+                    f"Account-{current_account} does not exist"
+                ) from None
 
             # Create transaction for rollback capability
             try:
@@ -9967,17 +9673,26 @@ class ClaudeAccountSwitcher:
                 config_path=config_path,
             )
 
+            # What the writes below store as the outgoing slot's config. Done
+            # after the transaction, so a rollback restores the live bytes.
+            if current_account and current_email:
+                original_config = self._config_naming_slot(
+                    original_config, current_account, current_email
+                )
+
             try:
                 # Step 1: Backup current account. ~/.claude.json names the
                 # outgoing slot; only the classification says who
                 # owns the live bytes (issue #117: an external write here
                 # used to destroy the outgoing slot's refresh token). The
-                # identity oracle is strictly advisory — "unresolved" falls
-                # back to the exact pre-fix backup, so endpoint state never
-                # decides whether a switch completes.
+                # identity oracle is strictly advisory: every unverified
+                # outcome (foreign, alien, "unresolved") stashes instead of
+                # writing into a slot, so endpoint state never decides
+                # whether a switch completes.
                 kind, foreign_slot = self._classify_outgoing_credential(
                     current_account, current_email, original_creds,
                     provenance, data,
+                    disputed=candidate_slot != str(active_account),
                 )
                 if foreign_slot is not None:
                     # The login being left is that slot's, whichever account
@@ -9985,6 +9700,16 @@ class ClaudeAccountSwitcher:
                     from_ref = account_ref(
                         int(foreign_slot),
                         data["accounts"][foreign_slot].get("email", ""),
+                    )
+                elif candidate_slot not in (
+                    current_account, target_account
+                ) and kind not in ("own-bytes", "own-family", "own-rotated"):
+                    # Not shown to be the recorded slot's: report the account
+                    # the config names as the one being left. Not when it is
+                    # the target, which would report the change as no switch.
+                    from_ref = account_ref(
+                        int(candidate_slot),
+                        data["accounts"][candidate_slot].get("email", ""),
                     )
                 if kind in ("foreign", "alien", "known-foreign"):
                     # Positively not this slot's bytes: never into this slot;
@@ -10109,26 +9834,39 @@ class ClaudeAccountSwitcher:
                     else:
                         warnings_out.append(msg)
                 elif kind == "unresolved":
-                    # Ownership could not be established (offline, endpoint
-                    # failure, malformed response, non-OAuth blob). Fail
-                    # open: exact pre-fix backup. Most such divergences are
-                    # the account's own rotation — skipping the backup would
-                    # leave the slot holding a consumed token — and the
-                    # .prev retention inside the write gives even a wrong
-                    # call a best-effort recovery cushion. Log only:
-                    # indistinguishable from a legitimate rotation, so a
-                    # warning would cry wolf.
-                    self._write_account_credentials(
-                        current_account, current_email, original_creds
+                    # Ownership could not be established. The live bytes can
+                    # be another slot's single-use refresh token, so preserve
+                    # them and write no slot. The stash carries no consumedFp:
+                    # unverified bytes must not be adoptable.
+                    self._stash_live_credential(
+                        original_creds, "unresolved", current_account,
+                        provenance.get("resolved"),
                     )
-                    self._write_account_config(
-                        current_account, current_email, original_config
+                    fix = (
+                        "add its key again with: cswap add-token --slot "
+                        f"{current_account} --email {current_email}"
+                        if data["accounts"][current_account].get("kind")
+                        == "api_key"
+                        else "log in as it and run: cswap add"
                     )
-                    self._logger.info(
-                        f"Backed up account {current_account} (lineage "
-                        "differs from the stored backup and ownership could "
-                        "not be verified — pre-fix backup)"
+                    named = (
+                        ", and may be the new key or login of Account-"
+                        f"{candidate_slot}, which the config names"
+                        if candidate_slot != current_account
+                        else ""
                     )
+                    msg = (
+                        "The live credential diverges from Account-"
+                        f"{current_account}'s stored backup and its "
+                        "ownership could not be verified. It was preserved "
+                        f"and not written into Account-{current_account}"
+                        f"{named}. If Account-{current_account} later cannot "
+                        f"authenticate, {fix}"
+                    )
+                    if emit_output:
+                        warning(msg)
+                    else:
+                        warnings_out.append(msg)
                 elif kind == "own-bytes":
                     # Untouched since cswap wrote it — the slot already holds
                     # these bytes. Refresh only the config backup. (Rare since
@@ -10149,10 +9887,10 @@ class ClaudeAccountSwitcher:
                     self._write_account_config(
                         current_account, current_email, original_config
                     )
-                    if kind == "own-rotated":
-                        # The profile call proved the identity; backfill a
-                        # missing slot uuid (add-token placeholder) while the
-                        # sequence file is being rewritten anyway.
+                    if kind == "own-rotated" and provenance.get("live") == original_creds:
+                        # The lookup proved an identity: backfill a missing
+                        # slot uuid. Only for the bytes it resolved, since the
+                        # stamp rescue also answers "own-rotated".
                         resolved = provenance.get("resolved") or {}
                         acct = data.get("accounts", {}).get(current_account, {})
                         if not acct.get("uuid") and resolved.get("uuid"):
@@ -10538,24 +10276,25 @@ class ClaudeAccountSwitcher:
             if sessions_root.is_dir()
             else []
         )
-        from claude_swap.session import scan_live_sessions
+        from claude_swap.session import scan_live_sessions, session_details
 
         live = {}
         unreadable = {}
         for d in session_dirs:
             sessions, bad = scan_live_sessions(d)
             if sessions:
-                live[d.name] = [s.pid for s in sessions]
+                live[d.name] = sessions
             elif bad:
                 unreadable[d.name] = bad
         if live:
             details = "; ".join(
-                f"{name} (PID {', '.join(map(str, pids))})"
-                for name, pids in live.items()
+                f"{name} (PID {', '.join(str(s.pid) for s in sessions)})"
+                for name, sessions in live.items()
             )
             raise SessionError(
                 f"Live session-mode Claude instance(s) found: {details}. "
                 "Exit them first, then retry --purge."
+                f"{session_details([s for group in live.values() for s in group])}"
             )
         if unreadable:
             details = "; ".join(

@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import hashlib
 import json
 import logging
 import os
+import socket
 import ssl
 import urllib.error
 from datetime import datetime, timezone
@@ -33,31 +35,6 @@ class TestExtractAccessToken:
 
     def test_empty_string(self):
         assert oauth.extract_access_token("") is None
-
-
-class TestExtractOauthData:
-    """Test extract_oauth_data."""
-
-    def test_valid_credentials(self):
-        creds = json.dumps({"claudeAiOauth": {"accessToken": "sk-test-token"}})
-        assert oauth.extract_oauth_data(creds) == {"accessToken": "sk-test-token"}
-
-    def test_invalid_json(self):
-        assert oauth.extract_oauth_data("not-json") is None
-
-    def test_json_null_does_not_raise(self):
-        """Valid JSON decoding to a non-dict (`null`, a bare string,
-        a list) makes `data.get(...)` raise AttributeError — a backup
-        decoding to one of these must not raise out of a read path, same
-        as `extract_access_token` already guards.
-        """
-        assert oauth.extract_oauth_data("null") is None
-
-    def test_json_string_does_not_raise(self):
-        assert oauth.extract_oauth_data('"x"') is None
-
-    def test_json_list_does_not_raise(self):
-        assert oauth.extract_oauth_data("[1, 2]") is None
 
 
 class TestBearerRequest:
@@ -646,6 +623,53 @@ class TestFetchUsage:
         assert result["seven_day"]["pct"] == 61.0
         assert "spend" not in result
 
+    def test_extra_usage_null_utilization_is_worked_out(self):
+        """A set limit with utilization null (nothing spent yet) still gives a spend entry."""
+        result = self._fetch_with_response({
+            "five_hour": None,
+            "seven_day": None,
+            "extra_usage": {
+                "is_enabled": True,
+                "used_credits": 0.0,
+                "monthly_limit": 7500,
+                "utilization": None,
+                "currency": "USD",
+            },
+        })
+        assert result is not None
+        assert result["spend"]["used"] == 0.0
+        assert result["spend"]["limit"] == 75.0
+        assert result["spend"]["pct"] == 0.0
+        assert result["spend"]["currency"] == "USD"
+
+    def test_extra_usage_null_utilization_uses_used_over_limit(self):
+        """The worked-out percentage is used credits over the monthly limit."""
+        result = self._fetch_with_response({
+            "extra_usage": {
+                "is_enabled": True,
+                "used_credits": 1500,
+                "monthly_limit": 7500,
+                "utilization": None,
+            },
+        })
+        assert result is not None
+        assert result["spend"]["pct"] == 20.0
+
+    def test_extra_usage_null_utilization_zero_limit_has_no_spend(self):
+        """A zero limit gives no percentage to work out, so the spend entry is left out."""
+        result = self._fetch_with_response({
+            "five_hour": {"utilization": 22.0, "resets_at": None},
+            "extra_usage": {
+                "is_enabled": True,
+                "used_credits": 0.0,
+                "monthly_limit": 0,
+                "utilization": None,
+            },
+        })
+        assert result is not None
+        assert result["five_hour"]["pct"] == 22.0
+        assert "spend" not in result
+
     def test_extra_usage_partial_keeps_other_rows(self):
         """A null in used_credits leaves the rest of the response untouched."""
         result = self._fetch_with_response({
@@ -843,6 +867,30 @@ class TestTryRefreshOAuthCredentials:
             outcome = oauth.try_refresh_oauth_credentials(self._make_credentials())
         assert outcome.error == "transient"
 
+    @pytest.mark.parametrize(
+        "failure, not_sent",
+        [
+            (urllib.error.URLError("dns"), True),
+            (urllib.error.URLError(socket.gaierror()), True),
+            (urllib.error.URLError(ConnectionRefusedError()), True),
+            (urllib.error.URLError(ssl.SSLCertVerificationError()), False),
+            (urllib.error.URLError(TimeoutError()), False),
+            (urllib.error.URLError(socket.timeout()), False),
+            (urllib.error.URLError(OSError(errno.ENETUNREACH, "x")), True),
+            (urllib.error.URLError(OSError(errno.EHOSTUNREACH, "x")), True),
+            (urllib.error.URLError(OSError(errno.ENETDOWN, "x")), True),
+            (urllib.error.URLError(OSError(errno.EADDRNOTAVAIL, "x")), True),
+            (TimeoutError("timed out"), False),
+        ],
+    )
+    def test_a_network_layer_failure_is_marked_offline(
+        self, failure, not_sent
+    ):
+        with patch("claude_swap.oauth.urllib.request.urlopen", side_effect=failure):
+            outcome = oauth.try_refresh_oauth_credentials(self._make_credentials())
+        assert outcome.error == "transient"
+        assert outcome.offline is not_sent
+
     def test_no_reply_is_logged_with_the_generation(self, caplog):
         """A refresh that got no reply may still have been consumed server-side,
         so it must leave a trace the default log level keeps."""
@@ -1023,6 +1071,39 @@ class TestTryRefreshOAuthCredentials:
         creds = json.dumps({"claudeAiOauth": {"accessToken": "a", "expiresAt": 0}})
         outcome = oauth.try_refresh_oauth_credentials(creds)
         assert outcome.error == "no_refresh_token"
+
+    def test_condemned_true_refuses_before_any_network_call(self):
+        """A confirmed mismatch refuses before anything is sent."""
+        with patch("claude_swap.oauth.urllib.request.urlopen") as mock_urlopen:
+            outcome = oauth.try_refresh_oauth_credentials(
+                self._make_credentials(), condemned=lambda fp: True,
+            )
+        mock_urlopen.assert_not_called()
+        assert outcome.error == "foreign-lineage"
+        assert outcome.credentials is None
+
+    def test_CONTROL_condemned_false_or_absent_still_posts(self):
+        """Absent evidence never refuses a refresh."""
+        mock_response = MagicMock()
+        mock_response.read.return_value = json.dumps({
+            "access_token": "new-access",
+            "refresh_token": "new-refresh",
+            "expires_in": 3600,
+        }).encode()
+        mock_response.__enter__ = lambda s: s
+        mock_response.__exit__ = MagicMock(return_value=False)
+
+        with patch(
+            "claude_swap.oauth.urllib.request.urlopen", return_value=mock_response
+        ):
+            no_condemned = oauth.try_refresh_oauth_credentials(
+                self._make_credentials()
+            )
+            not_condemned = oauth.try_refresh_oauth_credentials(
+                self._make_credentials(), condemned=lambda fp: False,
+            )
+        assert no_condemned.error is None
+        assert not_condemned.error is None
 
     def test_invalid_json_is_transient(self):
         # Changed contract (stale-credential robustness): an unparseable blob
@@ -2963,7 +3044,9 @@ class TestConsumeBusyIsDeterministic:
     each has its own note, and the usage endpoint is not asked again.
     """
 
-    @pytest.mark.parametrize("kind", ["consume-busy", "live-login"])
+    @pytest.mark.parametrize(
+        "kind", ["consume-busy", "live-login", "foreign-lineage"]
+    )
     def test_a_gate_refusal_keeps_its_kind_and_asks_once(self, kind):
         with patch("claude_swap.oauth.request_usage_data",
                    side_effect=_usage_refused()) as usage:

@@ -328,6 +328,8 @@ class RefreshOutcome:
       token is dead and re-login is required
     - ``"no_refresh_token"`` — the stored credential carries no usable refresh
       token (also permanent for retry purposes)
+    - ``"foreign-lineage"``: the caller's ``condemned`` check confirmed these
+      bytes are another slot's grant; nothing was sent and nothing is struck
     - ``"transient"`` — network/server error; the token may still be valid
 
     ``token_account`` is the account identity the token endpoint optionally
@@ -353,10 +355,15 @@ class RefreshOutcome:
     # tell the user what to do next must not promise a stash that never
     # happened.
     stashed: bool = False
+    # A ``transient`` that is a network-layer failure with no HTTP answer, so
+    # it says nothing about the token. The same rule as the usage path's
+    # ``"network"`` kind: a timeout or a TLS refusal is not marked.
+    offline: bool = False
 
 
 def try_refresh_oauth_credentials(
-    credentials: str, timeout_s: float = 10.0
+    credentials: str, timeout_s: float = 10.0,
+    *, condemned: "Callable[[str], bool] | None" = None,
 ) -> RefreshOutcome:
     """Refresh an OAuth access token via direct token endpoint POST.
 
@@ -366,6 +373,9 @@ def try_refresh_oauth_credentials(
 
     A redirect from the token address is not followed (:func:`open_no_redirect`)
     and comes back as ``transient``.
+
+    ``condemned``, when given, is asked about the credential's fingerprint
+    right before the POST; ``True`` refuses with ``"foreign-lineage"``.
     """
     # ``no_refresh_token`` is a PERMANENT verdict (it strikes at
     # AUTH_DEAD_STRIKES=1), so it demands a structurally complete OAuth dict
@@ -381,6 +391,9 @@ def try_refresh_oauth_credentials(
     oauth = data.get("claudeAiOauth")
     if not isinstance(oauth, dict) or not oauth.get("refreshToken"):
         return RefreshOutcome(None, "no_refresh_token")
+
+    if condemned is not None and condemned(credential_fingerprint(credentials)):
+        return RefreshOutcome(None, "foreign-lineage")
 
     try:
         body = json.dumps({
@@ -463,10 +476,12 @@ def try_refresh_oauth_credentials(
         # reading the reply arrives unwrapped, below.
         reason = e.reason
         what = "URLError" if isinstance(reason, str) else type(reason).__name__
+        offline = _classify_usage_error(e)[0] == "network"
         if isinstance(reason, (str, *_NEVER_SENT)):
             # Nothing reached the server, so no grant can have been spent.
             # The ordinary offline case; it stays quiet.
             _logger.debug("OAuth refresh not sent: %s", what)
+            return RefreshOutcome(None, "transient", offline=offline)
         else:
             # A timeout or a reset here can be the connect or the write, and
             # the exception does not say which. INFO, because the default log
@@ -477,7 +492,7 @@ def try_refresh_oauth_credentials(
                 credential_fingerprint(credentials)[:19],
                 what,
             )
-        return RefreshOutcome(None, "transient")
+        return RefreshOutcome(None, "transient", offline=offline)
     except Exception as e:
         # The request went out and no usable reply came back: a timeout or
         # reset while waiting, or a reply that could not be read. The type
@@ -551,12 +566,11 @@ def fetch_oauth_profile(access_token: str) -> dict | None:
     ``GET /api/oauth/profile`` answers the one question the credential bytes
     can't: *whose* token is this. Returns ``{"uuid", "email",
     "organizationUuid"}`` or None on any failure — callers treat None as
-    "unresolvable", never as an error. The identity oracle is strictly
-    advisory (a switch proceeds pre-fix on None), so the boundary is strict
-    the other way: a response counts as resolved only when it carries a
-    non-empty string ``account.uuid`` — a response without a usable uuid,
-    including a schema change that renames it, is None, keeping that drift
-    on the fail-open path rather than silently degrading switches.
+    "unresolvable", never as an error. On None a switch judges the live
+    login by its bytes, and stashes it when that settles nothing. A response
+    counts as resolved only when it carries a non-empty string
+    ``account.uuid``: one without a usable uuid, including after a schema
+    change that renames it, is None.
     ``email``/``organizationUuid`` are optional (str-or-None); a uuid-only
     response *does* resolve, and classification decides whether such partial
     evidence is sufficient for each decision. Must not be called while any
@@ -1327,14 +1341,19 @@ def build_usage_result(data: dict) -> dict | None:
     eu = data.get("extra_usage")
     if eu and eu.get("is_enabled"):
         # Claude Code returns nullable used_credits, monthly_limit, and utilization
-        # (monthly_limit=None = unlimited). All three are needed to render the spend
-        # line, so when any is null skip just the spend entry; five_hour/seven_day
-        # go through unchanged.
+        # (monthly_limit=None = unlimited). Used and limit are both needed to render
+        # the spend line, so when either is null skip just the spend entry;
+        # five_hour/seven_day go through unchanged. /api/oauth/usage sends
+        # utilization null beside a set limit when nothing is spent yet
+        # (used_credits 0.0, monthly_limit 7500, seen 2026-12-07), so a null
+        # utilization is worked out from the other two.
         used_credits = eu.get("used_credits")
         monthly_limit = eu.get("monthly_limit")
         utilization = eu.get("utilization")
-        if used_credits is not None and monthly_limit is not None and utilization is not None:
+        if used_credits is not None and monthly_limit is not None:
             try:
+                if utilization is None:
+                    utilization = float(used_credits) / float(monthly_limit) * 100
                 spend_entry: dict = {
                     "used": float(used_credits) / 100,
                     "limit": float(monthly_limit) / 100,
@@ -1345,7 +1364,7 @@ def build_usage_result(data: dict) -> dict | None:
                     spend_entry["resets_at"] = eu["resets_at"]
                     spend_entry["countdown"], spend_entry["clock"] = format_reset(eu["resets_at"])
                 result["spend"] = spend_entry
-            except (TypeError, ValueError) as e:
+            except (TypeError, ValueError, ZeroDivisionError) as e:
                 _logger.debug("extra_usage parse failed: %r", e)
 
     # Per-model weekly limits live in the newer ``limits`` array as
@@ -1598,6 +1617,7 @@ def fetch_usage(access_token: str) -> dict | None:
 # `live-login` is the gate declining a grant the live login also holds.
 _DETERMINISTIC_REFRESH_ERRORS = (
     "store-unmirrored", "invalid_client", "consume-busy", "stash-unreadable",
+    "foreign-lineage",
     "live-login",
 )
 
