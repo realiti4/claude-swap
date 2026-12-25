@@ -208,8 +208,8 @@ def _live_countdown(window: dict | str | None, now: float) -> str | None:
 def _title_figure(window: dict | None, now: float) -> str | None:
     """A window's figure for the title: ``"47%"``, or ``"?"`` once its
     recorded reset has passed (``oauth.window_reset_passed``: the stored
-    figure describes the window that ended). The placeholder keeps the other
-    figures in place, since the title tells 5h from 7d by position alone.
+    figure describes the window that ended). The placeholder stands in for
+    the figure, labelled like it (``5h ?``) in the two-window title.
     None for a window the account lacks or one reported without a figure.
     """
     if oauth.window_reset_passed(window, now):
@@ -355,6 +355,7 @@ def usage_summary(
         return "usage unavailable"
     if now is None:
         now = time.time()
+    usage = oauth.display_usage(usage)  # no 5h segment without a running 5h window
     parts: list[str] = []
     rejected = usage.get("rejected")
     if isinstance(rejected, dict):
@@ -484,12 +485,15 @@ def format_title(
         segments.append(alias if alias else _local_part(active_email))
     if isinstance(active_usage, dict) and isinstance(active_usage.get("rejected"), dict):
         segments.append("rejected (!)")
+    active_usage = oauth.display_usage(active_usage)  # no running 5h window shows no 5h
     windows = active_usage if isinstance(active_usage, dict) else {}
-    for key, shown_in in (("five_hour", ("5h", "both")), ("seven_day", ("7d", "both"))):
-        if settings.title_pct in shown_in:
+    # Both numbers are labelled: with no 5h window, the 7d figure would
+    # otherwise read as the 5h one by its place.
+    for key, label in (("five_hour", "5h"), ("seven_day", "7d")):
+        if settings.title_pct in (label, "both"):
             figure = _title_figure(windows.get(key), now)
             if figure is not None:
-                segments.append(figure)
+                segments.append(f"{label} {figure}" if settings.title_pct == "both" else figure)
             elif key == "seven_day" and not settings.title_scoped:
                 fallback = _scoped_weekly_stand_in(windows, now)
                 if fallback is not None:
@@ -514,6 +518,7 @@ def format_usage_log(email: str, usage: dict | str | None) -> str | None:
     window is available (sentinels, ``None``, or spend-only) so callers can skip
     logging nothing.
     """
+    usage = oauth.display_usage(usage)  # no 5h segment without a running 5h window
     parts: list[str] = []
     for key, label in (("five_hour", "5h"), ("seven_day", "7d")):
         pct = _window_pct(usage, key)

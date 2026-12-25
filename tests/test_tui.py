@@ -862,6 +862,26 @@ class TestDashboard:
             # both the active card and the mini row carry the marker
             assert panel.count("(disabled)") == 2
 
+    async def test_no_5h_figure_without_a_running_window(self, tmp_path):
+        # An idle window (0%, no reset) is not drawn, on the card or the row.
+        def idle():
+            entry = make_entry(pct7=63.0)
+            entry.last_good["five_hour"] = {"pct": 0.0, "resets_at": None}
+            return entry
+
+        fake = FakeSwitcher(
+            [make_account(1, active=True, entry=idle()), make_account(2, entry=idle())],
+            tmp_path,
+        )
+        app = make_app(fake)
+        async with app.run_test(size=(100, 32)) as pilot:
+            await settle(pilot)
+            from claude_swap.tui.widgets import AccountsPanel
+
+            panel = app.screen.query_one(AccountsPanel).render().plain
+            assert panel.count("63%") == 2
+            assert "5h" not in panel
+
     async def test_active_card_skips_absent_window_and_shows_scoped(self, tmp_path):
         fake = FakeSwitcher(
             [
@@ -1837,6 +1857,23 @@ class TestAutoScreen:
             summary = app.screen.query_one("#auto-summary", Static).render().plain
             assert "weekly" not in summary
             assert app.weekly_threshold_pct is None
+
+    async def test_candidates_name_no_5h_window_that_is_not_running(
+        self, tmp_path, fake_engine
+    ):
+        fake = FakeSwitcher(
+            [make_account(1, active=True), make_account(2, entry=make_entry(0.0, 0.0))],
+            tmp_path,
+        )
+        app = make_app(fake)
+        async with app.run_test(size=(100, 40)) as pilot:
+            await self._open(pilot)
+            await settle(pilot)
+            from textual.widgets import Static
+
+            plain = app.screen.query_one("#candidates", Static).render().plain
+            assert "7d   0% used" in plain
+            assert "5h" not in plain
 
     async def test_candidates_ranking_honors_configured_model(
         self, tmp_path, fake_engine
