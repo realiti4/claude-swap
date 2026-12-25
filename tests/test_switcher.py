@@ -18461,24 +18461,26 @@ class TestLoginRestore:
 
         assert self._live(command) == ("rt-d", self.D[1])
 
-    @pytest.mark.parametrize("command", ["switch_to", "best", "rotation"])
-    def test_a_switch_that_stays_on_the_login_is_kept(
-        self, temp_home: Path, sample_sequence_data: dict, command: str
+    @pytest.mark.parametrize("a_is_back", [False, True], ids=["d_live", "a_back"])
+    def test_switch_to_the_account_signed_in_to_is_kept(
+        self, temp_home: Path, sample_sequence_data: dict, monkeypatch, a_is_back
     ):
         s = self._switcher(sample_sequence_data)
         self._stored(s)
-        if command == "rotation":  # only a list naming D twice rotates onto D
-            data = s._get_sequence_data()
-            data["sequence"] = [1, 1]
-            s._write_json(s.sequence_file, data)
-        usage = {"1": {"five_hour": {"pct": 3}}, "2": {"five_hour": {"pct": 50}}}
+        check = s._self_switch_action
 
-        with patch.object(s, "_usage_by_account", return_value=usage):
-            if command == "switch_to":
-                s.switch_to("1")
-            else:
-                s.switch(strategy="best" if command == "best" else None)
+        def checked(*args):
+            answer = check(*args)
+            if a_is_back:  # before the switch takes its locks
+                self._sign_in(s, self.A, self._creds("a"))
+            return answer
+
+        monkeypatch.setattr(s, "_self_switch_action", checked)
+
+        result = s.switch_to("1", json_output=True)
         s._restore_active_login()
 
         assert self._live(s) == ("rt-d", self.D[1])
         assert s._get_sequence_data()["activeAccountNumber"] == 1
+        assert s._read_account_credentials(*self.A[:2]) == self._creds("a")
+        assert result["from"]["number"] == (2 if a_is_back else 1)
