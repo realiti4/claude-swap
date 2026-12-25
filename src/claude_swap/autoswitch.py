@@ -780,6 +780,9 @@ class AutoSwitchEngine:
         # cleared when the outage ends so the next one is logged again.
         self._network_outage_logged = False
         self._health_account: str | None = None
+        # Fingerprint of the login the last freshen judged, for the record of
+        # a refusal.
+        self._refused_fp: str | None = None
         # Both set per tick: a known-reset sleep target, and whether a BLOCKED
         # outcome is static enough (truly exhausted / no candidates) to wait
         # longer than the normal interval.
@@ -824,9 +827,12 @@ class AutoSwitchEngine:
 
     # -- quarantine -----------------------------------------------------------
 
-    def _quarantine(self, number: str, email: str, reason: str) -> None:
-        creds = self.switcher.read_account_credentials(number, email)
-        fingerprint = _refresh_fingerprint(creds) if creds else None
+    def _quarantine(
+        self, number: str, email: str, reason: str, fingerprint: str | None = None
+    ) -> None:
+        fingerprint = fingerprint or _refresh_fingerprint(
+            self.switcher.read_account_credentials(number, email)
+        )
 
         def add(state: dict) -> None:
             state.setdefault("quarantine", {})[number] = {
@@ -857,7 +863,13 @@ class AutoSwitchEngine:
                     (number, entry.get("email", ""), "account-replaced")
                 )
                 continue
-            creds = self.switcher.read_account_credentials(number, email_now)
+            # "" is a failed read as well as an absent login, and nothing
+            # checks an identity conflict again before the switch.
+            creds, unreadable = self.switcher._read_account_credentials_ex(
+                number, email_now
+            )
+            if unreadable:
+                continue
             fingerprint = _refresh_fingerprint(creds) if creds else None
             if fingerprint != entry.get("refreshTokenFingerprint"):
                 to_release.append((number, email_now, "credentials-replaced"))
@@ -889,6 +901,7 @@ class AutoSwitchEngine:
         grant). Only ever touches the slot's *backup* store; the active
         credential belongs to Claude Code.
         """
+        self._refused_fp = None
         if self.switcher.account_kind_for(number) == "api_key":
             return "ok"  # API keys don't expire/refresh
         if self.switcher.live_session_pids_for(number, email):
@@ -904,6 +917,7 @@ class AutoSwitchEngine:
             return "transient"
         data = oauth.extract_oauth_data(creds)
         if not data:
+            self._refused_fp = _refresh_fingerprint(creds)
             return "invalid_grant"
         expires_at = data.get("expiresAt")
         now_ms = self.clock() * 1000
@@ -921,6 +935,11 @@ class AutoSwitchEngine:
         # via fingerprint CAS — so a freshen racing the collector (or a
         # sibling surface) can no longer double-consume one grant.
         outcome = self.switcher.consume_backup_grant(number, email, creds)
+        # Noted now, as the slot may be unreadable when a refusal is recorded:
+        # the login the gate returned, or without one the login it POSTed.
+        self._refused_fp = (
+            _refresh_fingerprint(outcome.credentials or "") or outcome.consumed_fp
+        )
         if outcome.error is None and outcome.credentials:
             # The gate already persisted the successor (or adopted a racing
             # writer's newer lineage) under its own lock.
@@ -1796,10 +1815,10 @@ class AutoSwitchEngine:
                 # account — switching onto it would silently run the wrong
                 # account. Quarantine (auto-released once a re-add replaces
                 # the credential).
-                self._quarantine(num, email, "identity-conflict")
+                self._quarantine(num, email, "identity-conflict", self._refused_fp)
                 continue
             if status == "invalid_grant":
-                self._quarantine(num, email, "invalid_grant")
+                self._quarantine(num, email, "invalid_grant", self._refused_fp)
                 continue
             if status == "transient":
                 transient_failure = True
