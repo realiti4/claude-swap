@@ -147,12 +147,17 @@ def _login_names(switcher) -> dict:
         if _store_elsewhere(path):
             continue
         with contextlib.suppress(Exception):
-            # No label, so only the login's ids or a matching backup answer:
-            # the recorded active slot can be another account's (`cswap add`
-            # under a second profile moves it, a freed number is taken again).
-            email, org = read(("", ""))
-            names[path] = identity_for_config(
-                switcher, email, _slot_for(switcher, email, org))
+            # No label, so only the login's ids, a matching backup or its stamp
+            # answer: the recorded active slot can be another account's (`cswap
+            # add` under a second profile moves it, a freed number is taken
+            # again).
+            data = switcher._get_sequence_data()
+            found = read(("", ""))
+            num = _slot_for(switcher, *found) if found else _stamp_slot(
+                switcher, data, _own_login(switcher, path) or "")
+            if num:
+                email = data["accounts"][num]["email"]
+                names[path] = identity_for_config(switcher, email, num)
     return names
 
 
@@ -171,8 +176,19 @@ def _live_login_for_config(switcher) -> dict | None:
     return logins[here]
 
 
-def _own_token(switcher, path) -> str | None:
-    """The access token of the profile ``path`` belongs to, from the store
+def _stamp_slot(switcher, data: dict, login: str) -> str | None:
+    """The slot ``login``'s stamp names (``_login_stamp_slot``), unless ids it
+    carries rule that slot out."""
+    slot = switcher._login_stamp_slot(oauth.extract_oauth_data(login), data)
+    ids = switcher._login_ids_without_pin_stamp(login)
+    if slot and ids and (
+            switcher._login_ids_fit_slot(data["accounts"][slot], *ids) is False):
+        return None
+    return slot
+
+
+def _own_login(switcher, path) -> str | None:
+    """The login of the profile ``path`` belongs to, from the store
     `_login_names` reads for it; None where that read cannot be trusted."""
     if _store_elsewhere(path):
         return None
@@ -186,9 +202,14 @@ def _own_token(switcher, path) -> str | None:
     finally:
         if preset is not None:
             os.environ["CLAUDE_CONFIG_DIR"] = preset
-    if active.keychain_unavailable or active.degraded or not active.value:
+    if active.keychain_unavailable or active.degraded:
         return None
-    return oauth.extract_access_token(active.value)
+    return active.value
+
+
+def _own_token(switcher, path) -> str | None:
+    login = _own_login(switcher, path)
+    return oauth.extract_access_token(login) if login else None
 
 
 def _server_name(switcher, token: str) -> dict | None:
@@ -555,7 +576,8 @@ def clear_pin(
         else:
             way_out = (
                 "Start Claude Code once (it renews the login) or run "
-                "`cswap switch <num>`, then `cswap pin --clear` again")
+                "`cswap switch <num> --force` (it replaces the login with that "
+                "account's stored one), then `cswap pin --clear` again")
         return False, (
             f"Kept the cloud pin record: cswap cannot tell which account is "
             f"signed in for {' and '.join(map(str, files))}. {way_out}")
@@ -611,6 +633,46 @@ def _list_as_pinned(switcher, num: str | None) -> dict | None:
     return data
 
 
+def _slot_in_use(switcher, sessions) -> tuple[str | None, str | None]:
+    """``(slot, why)`` for the login the default profile holds, read once:
+    its slot, ``(None, None)`` when signed out, else why no slot can be named.
+
+    Proof names the slot (the login's ids, a stored backup, its stamp), else
+    the config's name does. No request: the caller holds the roster lock.
+    """
+    data = switcher._get_sequence_data() or {}
+    preset = os.environ.pop("CLAUDE_CONFIG_DIR", None)
+    try:
+        # ("", "") names no slot, so only the ids and the backups answer.
+        slot, active = switcher._active_slot(data, ("", ""), cached=False)
+        if sessions._default_login_signed_out(active):
+            return None, None
+    finally:
+        if preset is not None:
+            os.environ["CLAUDE_CONFIG_DIR"] = preset
+    trusted = active and not (active.keychain_unavailable or active.degraded)
+    login = (active.value if trusted else None) or ""
+    if slot := slot or _stamp_slot(switcher, data, login):
+        return slot, None
+    named = switcher._account_behind(
+        sessions._default_login_identity(), lambda: login)
+    slot = switcher._find_account_slot(data, *named) if named else None
+    if slot and (ids := oauth.login_account_ids(login)):
+        fits = switcher._login_ids_fit_slot(data["accounts"][slot], *ids)
+        # Ignored ids of another account than the named one: the name may be
+        # another host's, or the ids copied under a pin. Neither is preferred.
+        if fits is not True and (
+                switcher._login_ids_without_pin_stamp(login) is None):
+            return None, ("cswap cannot tell which account is signed in. Sign "
+                          "in again in Claude Code (`/login`)")
+        if fits is False:
+            slot = None
+    if slot is None:
+        return None, ("The login in use is not a managed account. Run "
+                      "`cswap add` or `cswap switch` first")
+    return slot, None
+
+
 def settle_active_slot(switcher, account: str) -> str | None:
     """Before the package pins ``account``: list it as pinned here. Then, over
     no standing pin, record as active the slot whose login the default profile
@@ -618,7 +680,6 @@ def settle_active_slot(switcher, account: str) -> str | None:
     Why it cannot be pinned yet, else None."""
     from claude_swap.session import SessionManager  # which imports this module
 
-    sessions = SessionManager(switcher)
     with FileLock(switcher.lock_file):
         # An account that cannot be resolved is the package's to refuse.
         num = None
@@ -627,20 +688,16 @@ def settle_active_slot(switcher, account: str) -> str | None:
         # Listed before the login is judged, which can carry this account's ids.
         unlisted = _list_as_pinned(switcher, num)
         # Over a standing pin the config's name is not the login's.
-        if pinned_identity(switcher) is None and (
-                not sessions._default_login_signed_out()):
-            found = sessions._default_login_account(
-                sessions._default_login_identity() or ("", ""))
-            if found is None:
+        if pinned_identity(switcher) is None:
+            slot, why = _slot_in_use(switcher, SessionManager(switcher))
+            if why:
                 if unlisted:  # a refused pin writes nothing
                     switcher._write_json(switcher.sequence_file, unlisted)
-                return ("The login in use is not a managed account. Run "
-                        "`cswap add` or `cswap switch` first")
+                return why
             data = switcher._get_sequence_data()
-            slot = int(switcher._find_account_slot(data, *found))
-            if data.get("activeAccountNumber") != slot:
+            if slot and data.get("activeAccountNumber") != int(slot):
                 switcher._write_json(switcher.sequence_file, data | {
-                    "activeAccountNumber": slot,
+                    "activeAccountNumber": int(slot),
                     "lastUpdated": get_timestamp()})
     return None
 

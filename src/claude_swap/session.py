@@ -104,6 +104,7 @@ from claude_swap.settings import (
 )
 
 if TYPE_CHECKING:
+    from claude_swap.credentials import ActiveCredentials
     from claude_swap.switcher import ClaudeAccountSwitcher
 
 # Items mirrored from ~/.claude into session profiles when sharing is on.
@@ -1029,7 +1030,9 @@ class SessionManager:
         account = data.get("accounts", {}).get(slot, {})
         return account.get("email", ""), account.get("organizationUuid", "") or ""
 
-    def _default_login_signed_out(self) -> bool:
+    def _default_login_signed_out(
+        self, active: ActiveCredentials | None = None
+    ) -> bool:
         """True only when the default login certainly holds no usable token.
 
         The same-account fast path runs plain claude on the default login.
@@ -1057,12 +1060,13 @@ class SessionManager:
 
         if os.environ.get("CLAUDE_SECURESTORAGE_CONFIG_DIR"):
             return False
-        preset = os.environ.pop("CLAUDE_CONFIG_DIR", None)
-        try:
-            active = self.switcher._read_active_credentials()
-        finally:
-            if preset is not None:
-                os.environ["CLAUDE_CONFIG_DIR"] = preset
+        if active is None:  # else the caller's read of the default profile
+            preset = os.environ.pop("CLAUDE_CONFIG_DIR", None)
+            try:
+                active = self.switcher._read_active_credentials()
+            finally:
+                if preset is not None:
+                    os.environ["CLAUDE_CONFIG_DIR"] = preset
         if active.value is None or active.keychain_unavailable or active.degraded:
             return False
         if not active.value.strip():
