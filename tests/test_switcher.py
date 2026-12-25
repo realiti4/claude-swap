@@ -14598,7 +14598,7 @@ class TestConsumeGate:
         is ahead of the backup (the resync copies it in first) AND when it is
         level with it already (a plain bootstrap, or an adopt). #638 keeps a
         profile that a write leaves level with the backup, so only the gate
-        can say that grant is about to be spent: when the persist after the
+        can say that grant was spent: when the persist after the
         POST fails, a profile left unmarked passes `setup_session`'s reuse
         check (checked before the gate that would adopt the stash) and
         launches claude on the spent refresh token."""
@@ -14637,8 +14637,9 @@ class TestConsumeGate:
     def test_a_login_renewed_after_a_failed_post_is_still_adopted(
         self, temp_home: Path, sample_sequence_data: dict
     ):
-        """A POST that brought no successor spent nothing, so a login a claude
-        renews in the profile afterwards is the one the next pass sends."""
+        """A POST that brought no successor leaves the profile unmarked, so a
+        login a claude renews there afterwards is the one the next pass
+        sends."""
         s = self._switcher(sample_sequence_data)
         s._write_account_credentials("1", "test@example.com", self._OLD)
         self._profile_holding(s, self._OLD)
@@ -14654,6 +14655,52 @@ class TestConsumeGate:
             self._OLD, self._AHEAD]
         assert s._read_account_credentials(
             "1", "test@example.com") == self._AHEAD
+
+    @pytest.mark.parametrize("reply_token, meanwhile", [
+        ("rt-old", _OLD), ("rt-new", _AHEAD),
+    ], ids=["token-kept", "another-login"])
+    def test_a_profile_not_known_to_hold_a_spent_grant_is_not_marked(
+        self, temp_home: Path, sample_sequence_data: dict, monkeypatch,
+        reply_token: str, meanwhile: str,
+    ):
+        """The slot misses the successor, but the reply kept the refresh
+        token, or the profile got another login while the POST was out."""
+        from claude_swap.session import is_session_stale
+        s = self._switcher(sample_sequence_data)
+        s._write_account_credentials("1", "test@example.com", self._OLD)
+        sdir = self._profile_holding(s, self._OLD)
+        monkeypatch.setattr(s, "_write_account_credentials",
+                            MagicMock(side_effect=OSError("disk full")))
+
+        def mock_refresh(credentials, **kw):
+            self._profile_holding(s, meanwhile)
+            return oauth.RefreshOutcome(
+                self._NEW.replace("rt-new", reply_token), None)
+
+        with patch("claude_swap.oauth.try_refresh_oauth_credentials",
+                   side_effect=mock_refresh), \
+             patch.object(s, "_live_session_pids", return_value=[]):
+            out = s.consume_backup_grant("1", "test@example.com", self._OLD)
+
+        assert out.stashed
+        assert not is_session_stale(sdir)
+
+    def test_a_mark_that_cannot_be_written_is_logged(
+        self, temp_home: Path, sample_sequence_data: dict, monkeypatch, caplog
+    ):
+        s = self._switcher(sample_sequence_data)
+        s._write_account_credentials("1", "test@example.com", self._OLD)
+        self._profile_holding(s, self._OLD)
+        monkeypatch.setattr(s, "_write_account_credentials",
+                            MagicMock(side_effect=OSError("disk full")))
+        monkeypatch.setattr(
+            "claude_swap.session.mark_session_stale", lambda _dir: False)
+
+        with patch.object(s, "_live_session_pids", return_value=[]):
+            _post, out = self._gate_one(s)
+
+        assert "could not be marked stale" in caplog.text
+        assert out.stashed and s.list_unclaimed_credentials()
 
     def _gate_one(self, s):
         with patch(
