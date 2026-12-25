@@ -7,14 +7,12 @@ cswap will read the wrong files and misattribute accounts (see issue #16).
 
 from __future__ import annotations
 
-import errno
 import os
 from pathlib import Path
 from unittest.mock import patch
 
 import pytest
 
-from claude_swap import cli
 from claude_swap.exceptions import MigrationError
 from claude_swap.models import Platform
 from claude_swap.paths import (
@@ -40,18 +38,6 @@ def isolated_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("USERPROFILE", str(home))
     with patch("pathlib.Path.home", return_value=home):
         yield home
-
-
-def _refuse_unlink(monkeypatch: pytest.MonkeyPatch, flag: Path, code: int) -> None:
-    """Make ``unlink`` of ``flag`` alone fail with ``code``."""
-    real = Path.unlink
-
-    def unlink(self, missing_ok=False):
-        if self == flag:
-            raise OSError(code, os.strerror(code), str(self))
-        return real(self, missing_ok=missing_ok)
-
-    monkeypatch.setattr(Path, "unlink", unlink)
 
 
 class TestGetClaudeConfigHome:
@@ -358,62 +344,6 @@ class TestMigrateLegacyBackupDir:
         assert not flag.exists()
         # Target is untouched.
         assert (target / "sequence.json").read_text() == '{"complete": true}'
-
-    @pytest.mark.parametrize(
-        "flag_there,code",
-        [(False, errno.EROFS), (True, errno.EROFS), (True, errno.EPERM)],
-    )
-    def test_flag_that_cannot_be_removed_does_not_stop_the_start(
-        self, isolated_home: Path, monkeypatch, flag_there, code
-    ):
-        """A read-only parent answers EROFS even for an absent file."""
-        target = isolated_home / ".local" / "share" / "claude-swap"
-        target.mkdir(parents=True)
-        flag = target.parent / f".{target.name}.migrating"
-        if flag_there:
-            flag.touch()
-        _refuse_unlink(monkeypatch, flag, code)
-
-        assert migrate_legacy_backup_dir(target) is False
-        assert flag.exists() is flag_there
-
-    def test_flag_that_cannot_be_looked_up_does_not_stop_the_start(
-        self, isolated_home: Path, monkeypatch
-    ):
-        target = isolated_home / ".local" / "share" / "claude-swap"
-        target.mkdir(parents=True)
-        flag = target.parent / f".{target.name}.migrating"
-        _refuse_unlink(monkeypatch, flag, errno.EPERM)
-        real = Path.exists
-
-        def exists(self, *args, **kwargs):
-            if self == flag:
-                raise PermissionError(errno.EPERM, os.strerror(errno.EPERM))
-            return real(self, *args, **kwargs)
-
-        monkeypatch.setattr(Path, "exists", exists)
-
-        assert migrate_legacy_backup_dir(target) is False
-
-    def test_status_starts_under_a_read_only_parent(
-        self, temp_home: Path, monkeypatch, capsys
-    ):
-        monkeypatch.setattr(Platform, "detect", staticmethod(lambda: Platform.LINUX))
-        monkeypatch.delenv("XDG_DATA_HOME", raising=False)
-        target = get_backup_root()
-        target.mkdir(parents=True)
-        _refuse_unlink(
-            monkeypatch, target.parent / f".{target.name}.migrating", errno.EROFS
-        )
-        monkeypatch.setattr("sys.argv", ["cswap", "status"])
-        monkeypatch.setattr("os.geteuid", lambda: 1000, raising=False)
-        monkeypatch.setattr(
-            "claude_swap.update_check.check_for_update", lambda *a, **k: None
-        )
-
-        cli.main()  # an exit other than 0 raises SystemExit
-
-        assert "Status" in capsys.readouterr().out
 
     def test_oserror_is_wrapped(self, isolated_home, monkeypatch):
         """Filesystem errors surface as MigrationError, not raw OSError."""

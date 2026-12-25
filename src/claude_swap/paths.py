@@ -25,7 +25,6 @@ References:
 
 from __future__ import annotations
 
-import contextlib
 import os
 import shutil
 import stat
@@ -225,12 +224,8 @@ def migrate_legacy_backup_dir(target: Path) -> bool:
     flag = migration_flag_for(target)
 
     if not legacy.exists():
-        # Successful prior run that died before unlinking the flag. A read-only
-        # parent refuses the unlink of an absent file too: a later start that
-        # can write removes a flag left here.
-        with contextlib.suppress(OSError):
-            if flag.exists():
-                flag.unlink()
+        # Successful prior run that died before unlinking the flag.
+        flag.unlink(missing_ok=True)
         return False
 
     try:
