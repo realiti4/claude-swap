@@ -2310,6 +2310,43 @@ class TestAdaptiveScheduler:
         sw = next(e for e in h.events if isinstance(e, SwitchEvent))
         assert sw.trigger == "consume-first"
 
+    def test_all_exhausted_escalation_skips_a_no_plan_slot(
+        self, temp_home, monkeypatch
+    ):
+        h = self._harness(temp_home, monkeypatch)
+        usage = {"1": _usage(100), "3": _usage(100)}
+        errors = {"2": poll_policy.NO_PLAN_ERROR}
+        counts: dict[str, int] = {}
+        assert self._tick(h, counts, usage, errors) is TickOutcome.BLOCKED
+        assert counts == {"1": 1, "2": 1, "3": 1}
+
+        # Its backoff has lapsed and every account is exhausted again: the
+        # escalation must not spend a fetch on the slot that has no plan.
+        h.clock.advance(NO_RESET_FALLBACK_S)
+        assert self._tick(h, counts, usage, errors) is TickOutcome.BLOCKED
+        assert counts["2"] == 1
+
+    def test_an_enabled_no_plan_slot_is_re_asked_once_a_day(
+        self, temp_home, monkeypatch
+    ):
+        # A sub-day re-ask draws an hour-long 429, so each 403 plans the next
+        # ask a day out again.
+        h = self._harness(temp_home, monkeypatch, accounts=2)
+        h.switcher._usage_store.record(
+            {"2": FetchRecord(error=poll_policy.NO_PLAN_ERROR)},
+            {"2": ("b@example.com", "")},
+        )
+        usage = {"1": _usage(50), "2": _usage(10)}
+        errors = {"2": poll_policy.NO_PLAN_ERROR}
+        counts: dict[str, int] = {}
+        day = poll_policy.NO_PLAN_POLL_INTERVAL_S
+        for advance, expected in (
+            (day / 2, 0), (day / 2 + 1, 1), (day / 2, 1), (day / 2, 2)
+        ):
+            h.clock.advance(advance)
+            self._tick(h, counts, usage, errors)
+            assert counts.get("2", 0) == expected
+
     def test_sentinel_slot_does_not_starve_the_other_alternates(
         self, temp_home, monkeypatch
     ):

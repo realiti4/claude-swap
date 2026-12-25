@@ -50,6 +50,7 @@ When the usage API reports no `five_hour` window for an account (verified Ultra 
 ## Usage polling
 
 Usage polling is adaptive — a couple of accounts per check, busy alternates watched more closely, and exhausted ones checked about every ten minutes (or slower after 429s) — so API traffic stays flat no matter how many accounts you manage.
+An account whose organization has no plan to read is asked once a day.
 
 ## When something fails
 
