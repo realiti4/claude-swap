@@ -18262,6 +18262,15 @@ class TestALoginLandsInItsOwnSlot:
         assert self._owner_backup(s) == dead
         assert s._slot_token_dead("1", "c@example.com")
 
+    def test_a_login_the_owner_already_holds_is_not_written_again(self, s):
+        live = self._blob("rt-live")
+        assert s._adopt_login_into_owner("2", live, self.PROFILE) is True
+
+        with patch.object(s, "_write_account_credentials") as write:
+            assert s._adopt_login_into_owner("2", live, self.PROFILE) is True
+
+        write.assert_not_called()
+
     def test_a_slot_with_no_strike_costs_no_credential_read(self, s):
         with patch.object(s, "_read_account_credentials_ex") as read:
             assert s._slot_token_dead("1", "c@example.com") is False

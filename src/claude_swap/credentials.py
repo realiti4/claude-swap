@@ -156,18 +156,17 @@ CLAUDE_CODE_MANAGED_KEYCHAIN_SERVICE = "Claude Code"
 _ACTIVE_READ_ATTEMPTS = 2
 _ACTIVE_READ_RETRY_DELAY = 0.3  # seconds between attempts
 
-# The server re-mints refreshTokenExpiresAt on every refresh of the same
-# lineage, with sub-second jitter, so a stamp later by less than this is a
-# rotation, not a newer login.
+# Two ``refreshTokenExpiresAt`` stamps within this of each other are read as one
+# login, as a refresh can move the stamp slightly.
 LINEAGE_STAMP_JITTER_MS = 5_000
 
 
 def newer_login(a_at: "int | float | None", b_at: "int | float | None") -> bool:
     """Whether ``a_at`` is a newer login than ``b_at``, not a same-lineage rotation.
 
-    Both are ``refreshTokenExpiresAt`` stamps. The jitter has either sign, so a
-    stamp later by no more than ``LINEAGE_STAMP_JITTER_MS`` is not a later
-    login. Undated on either side is no evidence.
+    Both are ``refreshTokenExpiresAt`` stamps. Two within
+    ``LINEAGE_STAMP_JITTER_MS`` of each other are read as one login, as a
+    refresh can move the stamp slightly. Undated on either side is no evidence.
     """
     return (
         a_at is not None

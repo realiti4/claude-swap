@@ -4273,10 +4273,10 @@ class ClaudeAccountSwitcher:
         Lock contention raises ``LockError``, which is retried the same way.
         Never moves ``activeAccountNumber``: a sign-in is not a switch.
         """
-        # Slot mutations hold this lock, so identity, verdict and write are one
-        # transaction: a switch persisting a rotated refresh token in the gap
-        # would otherwise be overwritten. Claude Code's lock, taken only to
-        # write, keeps its renewal out too.
+        # Switch, swap, move and the refresh persists hold this lock, so none of
+        # them lands between the verdict and the write: a switch persisting a
+        # rotated refresh token there would otherwise be overwritten. Claude
+        # Code's lock, taken only to write, keeps its renewal out too.
         with FileLock(self.lock_file):
             # Derived under the lock: a swap or a move may have renumbered the
             # slots while it was waited for.
@@ -4307,11 +4307,7 @@ class ClaudeAccountSwitcher:
             # only an older sign-in.
             stored_at = oauth._refresh_token_expires_at_ms(stored)
             creds_at = oauth._refresh_token_expires_at_ms(creds)
-            # ``stored`` is the owner's backup and ``creds`` the incoming live
-            # login, so judge the backup whatever slot the live login names.
-            if stored and not self._slot_token_dead(
-                owner, owner_email, is_active=False
-            ):
+            if stored and not self._slot_token_dead(owner, owner_email):
                 if not newer_login(creds_at, stored_at) and not (
                     self._live_is_own_newer_generation(
                         owner, oauth.extract_oauth_data(creds), stored, data
@@ -4359,8 +4355,8 @@ class ClaudeAccountSwitcher:
             except (OSError, LockError) as e:
                 self._logger.warning(
                     "Adopted a login into Account-%s but could not lift its "
-                    "quarantine (%s); it stays out of collect passes until "
-                    "one observes the new credential.", owner, e,
+                    "quarantine (%s); if it still reads as needing a login, "
+                    "run 'cswap login %s'.", owner, e, owner,
                 )
         self._logger.info(
             "Adopted a login into Account-%s (%s): the live credential "
@@ -7443,9 +7439,7 @@ class ClaudeAccountSwitcher:
         fp = oauth.credential_fingerprint(creds)
         return fp is not None and fp == getattr(entry, "struck_fingerprint", None)
 
-    def _slot_token_dead(
-        self, num: str, email: str, *, is_active: bool | None = None
-    ) -> bool:
+    def _slot_token_dead(self, num: str, email: str) -> bool:
         """Is this slot quarantined as refresh-token-dead, right now?
 
         The same question :meth:`_entry_token_dead` answers for the collectors,
@@ -7459,10 +7453,6 @@ class ClaudeAccountSwitcher:
         backup — as the import used to — leaves an active slot struck on its
         live generation unhealable, and that is the slot most likely to be
         quarantined in the first place.
-
-        ``is_active=False`` judges the backup alone, for the adopt of a login
-        into its owner's slot: there the live login is the incoming one, not
-        that slot's stored source.
         """
         # The org uuid is part of the row identity (UsageStore._matches
         # compares it for EQUALITY), so an empty one silently matches nothing:
@@ -7479,8 +7469,7 @@ class ClaudeAccountSwitcher:
             return False
         if entry.auth_dead_strikes == 0:
             return False  # never dead unstruck, so skip the Keychain reads
-        if is_active is None:
-            is_active = num == self.current_account_number()
+        is_active = num == self.current_account_number()
         # The backup is a stored source on BOTH paths — directly when idle,
         # and as _entry_token_dead's second source when active — and each
         # turns an unreadable one into "dead" by a different route: an empty
