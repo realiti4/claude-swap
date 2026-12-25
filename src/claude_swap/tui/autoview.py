@@ -307,8 +307,9 @@ class AutoScreen(Screen):
         self, snap: AccountsSnapshot, active_number: str | None
     ) -> Text:
         """Switch targets ranked by headroom against their own switch lines
-        (most room first). Only ``best`` picks in this order: the other
-        strategies go by the soonest weekly reset."""
+        (most room first). Only ``best`` picks in this order: the others go by
+        the soonest weekly reset, ``priority-consume-first`` within the highest
+        tier."""
         # Same window set AND the same lines as the engine: autoswitch.model,
         # each account's own line (its policy threshold, else the session
         # threshold — `_settings` is what `_set_threshold` replaces), the

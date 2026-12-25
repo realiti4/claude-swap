@@ -216,7 +216,7 @@ This replaces the stored login without creating a duplicate, whether or not it i
 ```bash
 cswap run 2                     # Run an account in this terminal only (session mode)
 cswap rc 2 laptop -w            # Remote Control named laptop, each new session in its own git worktree
-cswap auto                      # Auto-switch when nearing rate limits (see above)
+cswap auto                      # Auto-switch between accounts by their usage (see above)
 cswap config                    # Show or edit settings (see Configuration below)
 cswap list                      # Show all accounts with 5h/7d usage and reset times
 cswap list --token-status       # Add source-labelled OAuth token diagnostics
