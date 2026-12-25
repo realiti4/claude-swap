@@ -1875,13 +1875,15 @@ class TestAutoScreen:
             )
 
     async def _panel(
-        self, tmp_path, strategy: str, accounts: list, quarantined: tuple = ()
+        self, tmp_path, strategy: str, accounts: list, quarantined: tuple = (),
+        **autoswitch,
     ) -> list[str]:
         """The 'Next best' panel's lines."""
         from textual.widgets import Static
 
         (tmp_path / "settings.json").write_text(json.dumps({
-            "schemaVersion": 1, "autoswitch": {"strategy": strategy},
+            "schemaVersion": 1,
+            "autoswitch": {"strategy": strategy, **autoswitch},
         }))
         (tmp_path / "autoswitch_state.json").write_text(json.dumps({
             "quarantine": {n: {"reason": "invalid_grant"} for n in quarantined},
@@ -1919,7 +1921,7 @@ class TestAutoScreen:
         ]
         assert lines[1].endswith("40% used")
         assert lines[3].endswith("· quarantined")
-        assert lines[4].endswith("· auto-swap off")
+        assert lines[4].endswith("· disabled")
         assert lines[5].endswith("· at its limit")
 
     @pytest.mark.parametrize(
@@ -1954,11 +1956,84 @@ class TestAutoScreen:
             [
                 make_account(1, active=True, entry=make_entry(95.0, 10.0)),
                 make_account(2, entry=make_entry(100.0, 10.0)),
+                make_account(3, entry=make_entry(sentinel=USAGE_TOKEN_EXPIRED)),
+                make_account(4, entry=UsageEntry()),
             ],
         )
 
         assert lines[1] == "  no candidate qualifies"
         assert lines[2].endswith("· at its limit")
+        # A row that already says its usage is missing is not told twice.
+        assert not any("usage unreadable" in line for line in lines), lines
+
+    async def test_candidates_do_not_rule_out_a_peer_the_tick_reads_again(
+        self, tmp_path, fake_engine
+    ):
+        blind = dataclasses.replace(
+            make_entry(70.0, 10.0, age_s=3600),
+            last_error="http-429", consecutive_failures=1, trust_extended=True,
+        )
+
+        lines = await self._panel(
+            tmp_path, "best",
+            [
+                make_account(1, active=True, entry=blind),
+                make_account(2, entry=make_entry(10.0, 10.0, age_s=250)),
+                make_account(3, entry=make_entry(100.0, 10.0, age_s=250)),
+                make_account(
+                    4, kind="api_key", entry=make_entry(sentinel=USAGE_API_KEY)
+                ),
+            ],
+            includeApiKeyAccounts=True,
+        )
+
+        assert lines[1] == "  peers are read again before a move"
+        assert all(line.endswith("· no recent reading") for line in lines[2:4]), lines
+        # An active-stale move never falls back to an API key.
+        assert lines[4].endswith("· API key: last resort only"), lines
+
+    @pytest.mark.parametrize(
+        ("kind", "heading"),
+        [
+            ("oauth", "  no managed active account: nothing judged"),
+            ("api_key", "  active account is an API key with no quota to watch: "
+                        "nothing judged"),
+        ],
+    )
+    async def test_candidates_say_when_nothing_is_judged(
+        self, tmp_path, fake_engine, kind, heading
+    ):
+        lines = await self._panel(
+            tmp_path, "best",
+            [
+                make_account(1, active=kind == "api_key", kind=kind),
+                make_account(2),
+            ],
+        )
+
+        assert lines[1] == heading
+
+    @pytest.mark.parametrize(
+        ("included", "cause"),
+        [(False, "API key, not included"), (True, "API key: last resort only")],
+    )
+    async def test_candidates_say_why_an_api_key_is_left_out(
+        self, tmp_path, fake_engine, included, cause
+    ):
+        api_key = make_entry(sentinel=USAGE_API_KEY)
+        lines = await self._panel(
+            tmp_path, "best",
+            [
+                make_account(1, active=True, entry=make_entry(95.0, 10.0)),
+                make_account(2, entry=make_entry(10.0, 10.0)),
+                make_account(3, kind="api_key", entry=api_key),
+                make_account(4, kind="api_key", entry=api_key, disabled=True),
+            ],
+            includeApiKeyAccounts=included,
+        )
+
+        assert lines[2].endswith(f"· {cause}"), lines
+        assert lines[3].endswith("· disabled"), lines
 
 
 class TestEventText:

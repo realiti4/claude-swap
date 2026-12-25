@@ -205,6 +205,9 @@ def read_engine_state(backup_dir: Path) -> dict:
     return read_state_file(backup_dir / STATE_FILENAME)
 
 
+STAYING = "active account below its line: staying"
+
+
 def rank_switch_candidates(
     snap: AccountsSnapshot,
     settings: AutoSwitchSettings,
@@ -213,26 +216,29 @@ def rank_switch_candidates(
     *,
     state: dict,
     reasons_out: dict[str, str] | None = None,
-) -> tuple[list[str], bool]:
-    """``(ordered, staying)``: whom a tick on this snapshot and this engine
-    state would switch to, best first. ``staying``: the tick runs no pass
+) -> tuple[list[str], str]:
+    """``(ordered, note)``: whom a tick on this snapshot and this engine
+    state would switch to, best first, and the line that says why that is
+    nobody, ``""`` when an account ranked. ``STAYING``: the tick runs no pass
     because the active account is below its line.
 
     Built from the engine's own pieces and admitted as ``_tick_inner`` admits.
     ``reasons_out`` gets the cause for a candidate left out.
 
-    Not mirrored: the waits before a move (cooldown, unreadable ticks, idle
-    token), and whatever needs a request (the refetch before a consume-first
-    or priority switch, the checks as a target is entered).
+    Not mirrored: a real tick first releasing a quarantine whose login was
+    replaced, the waits before a move (cooldown, unreadable ticks, idle
+    token), and whatever needs a request (every peer read again before an
+    ``active-stale`` move, the refetch before a consume-first or priority
+    switch, the checks as a target is entered).
     """
     reasons = {} if reasons_out is None else reasons_out
     accounts = {acc.number: acc for acc in snap.accounts}
     current = active_number
     active = accounts.get(current)
-    if active is None or (
-        active.kind == "api_key" and not settings.include_api_key_accounts
-    ):
-        return [], False
+    if active is None:
+        return [], "no managed active account: nothing judged"
+    if active.kind == "api_key" and not settings.include_api_key_accounts:
+        return [], "active account is an API key with no quota to watch: nothing judged"
     models = parse_model_names(settings.model)
     entries = {num: acc.usage for num, acc in accounts.items()}
     usage = {num: entry.decision_value() for num, entry in entries.items()}
@@ -267,7 +273,7 @@ def rank_switch_candidates(
     elif consume_first:
         trigger = "consume-first"
     else:
-        return [], True
+        return [], STAYING
 
     switchable = [n for n, a in accounts.items() if a.switchable and not a.disabled]
     quarantine = state.get("quarantine")
@@ -280,17 +286,15 @@ def rank_switch_candidates(
         else []
     )
     reasons.update(dict.fromkeys(quarantined, "quarantined"))
-    reasons.update(
-        {n: "auto-swap off" for n, a in accounts.items() if a.disabled}
-    )
+    reasons.update({n: "disabled" for n, a in accounts.items() if a.disabled})
 
     if trigger == "active-stale":
-        return rank_verified_landings(
+        ordered = rank_verified_landings(
             models=models, oauth_candidates=oauth_candidates, entries=entries,
             usage=usage, headroom=headroom, settings=settings, now=now,
-            thresholds=thresholds, policies=policies,
-        ), False
-    if priority:
+            thresholds=thresholds, policies=policies, reasons=reasons,
+        )
+    elif priority:
         ordered, _known, _reset = rank_priority_candidates(
             oauth_candidates=oauth_candidates, usage=usage, headroom=headroom,
             current=current, active_enabled=current in switchable,
@@ -336,13 +340,27 @@ def rank_switch_candidates(
                 ordered, why = unbarred
         reasons.update(why)
     # The last resort. A priority or consume-first move below the line never
-    # takes it: an API-key account has no weekly window to consume.
-    if not ordered and trigger not in ("consume-first", "priority"):
+    # takes it (an API-key account has no weekly window to consume), and an
+    # active-stale move lands on a measured account only.
+    if not ordered and trigger not in ("active-stale", "consume-first", "priority"):
         ordered = api_key_candidates
-    return ordered, False
+    api_key_cause = (
+        "API key: last resort only" if settings.include_api_key_accounts
+        else "API key, not included"
+    )
+    reasons.update({
+        n: api_key_cause for n in candidates
+        if accounts[n].kind == "api_key" and n not in ordered
+    })
+    if ordered:
+        return ordered, ""
+    if "no recent reading" in reasons.values():
+        return ordered, "peers are read again before a move"
+    return ordered, "no candidate qualifies"
 
 
 __all__ = [
+    "STAYING",
     "ActionResult",
     "SnapshotSource",
     "format_age",

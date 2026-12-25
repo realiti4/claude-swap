@@ -8413,6 +8413,23 @@ def test_asking_why_does_not_change_the_order(harness: EngineHarness):
     assert why == {"2": "at its limit"}
 
 
+def test_an_unknown_active_weekly_reset_is_not_blamed_on_the_peer(
+    harness: EngineHarness,
+):
+    peer = _weekly(harness, 10.0, 10.0, 3).decision_value()
+    why: dict[str, str] = {}
+
+    rank_candidates_pass(
+        models=(), reasons=why, trigger="consume-first", consume_first=True,
+        oauth_candidates=["2"], no_return=None, current="1",
+        usage={"1": _usage(20.0), "2": peer},
+        headroom={"1": 80.0, "2": 90.0}, active_headroom=80.0,
+        settings=harness.settings, now=harness.clock.now,
+    )
+
+    assert why == {"2": "active account's weekly reset unknown"}
+
+
 def test_a_priority_list_says_why_each_account_is_left_out(temp_home: Path):
     h = EngineHarness(temp_home, strategy="priority-consume-first")
     for num in range(1, 6):

@@ -326,7 +326,7 @@ class AutoScreen(Screen):
         ]
         now = time.time()
         reasons: dict[str, str] = {}
-        ordered, staying = data.rank_switch_candidates(
+        ordered, note = data.rank_switch_candidates(
             snap, settings, now, active_number,
             state=data.read_engine_state(self.app.switcher.backup_dir),
             reasons_out=reasons,
@@ -368,8 +368,13 @@ class AutoScreen(Screen):
                         f" (line {pct_label(binding.line)}%)", style=palette.muted
                     )
                 ranked.append((-binding.line_headroom, acc.number))
-            if acc.number in reasons:
-                entry.append(f" · {reasons[acc.number]}", style=palette.muted)
+            why = reasons.get(acc.number)
+            # A row with a sentinel or no window already says usage is missing.
+            if why and not (
+                why == "usage unreadable"
+                and (acc.usage.sentinel is not None or binding is None)
+            ):
+                entry.append(f" · {why}", style=palette.muted)
             lines[acc.number] = (acc, head, entry)
 
         text = Text()
@@ -381,17 +386,13 @@ class AutoScreen(Screen):
 
         def position(row: tuple[float, str]) -> tuple:
             headroom_key, number = row
-            if staying and settings.strategy == "weekly-first":
+            if note == data.STAYING and settings.strategy == "weekly-first":
                 reset = _seven_day_reset_ts(lines[number][0].usage.last_good, now)
                 return (reset or float("inf"), headroom_key, number)
             return (place.get(number, len(place)), headroom_key, number)
 
-        if staying:
-            text.append(
-                "\n  active account below its line: staying", style=palette.muted
-            )
-        elif not ordered:
-            text.append("\n  no candidate qualifies", style=palette.muted)
+        if note:
+            text.append(f"\n  {note}", style=palette.muted)
         order = [lines[number] for _key, number in sorted(ranked, key=position)]
         # The box has no width before its first layout; its CSS padding is 2 a side.
         budget = self.query_one("#candidates", Static).size.width or self.app.size.width - 4

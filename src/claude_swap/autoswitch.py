@@ -2368,8 +2368,10 @@ class AutoSwitchEngine:
         usage: dict[str, dict | str | None], headroom: dict[str, float | None],
         settings: AutoSwitchSettings, now: float,
         thresholds: Mapping[str, float], policies: Mapping[str, AccountPolicy],
+        reasons: dict[str, str] | None = None,
     ) -> list[str]:
-        """Where an ``active-stale`` move may land, best first.
+        """Where an ``active-stale`` move may land, best first. ``reasons``,
+        when given, receives a short cause per refused candidate.
 
         The move is made because the active account cannot be measured, so
         the landing has to be: a reading that is ``_reading_verified``, below
@@ -2386,15 +2388,25 @@ class AutoSwitchEngine:
         """
         by_reset = settings.strategy in ("consume-first", "weekly-first")
         by_tier = settings.strategy == "priority-consume-first"
+        reasons = {} if reasons is None else reasons
         ranked: list[tuple[tuple, str]] = []
         for num in oauth_candidates:
+            # First: an old "at its limit" is no more a fact than an old 10%.
+            if not _reading_verified(entries.get(num), now):
+                reasons[num] = "no recent reading"
+                continue
             h = headroom.get(num)
-            if h is None or h <= 0 or not _reading_verified(entries.get(num), now):
+            if h is None:
+                reasons[num] = "usage unreadable"
+                continue
+            if h <= 0:
+                reasons[num] = "at its limit"
                 continue
             room = self._room(usage.get(num), settings, thresholds[num])
             if room is None:
                 room = thresholds[num] - (100.0 - h)
             if room <= 0 or room < settings.hysteresis_pct:
+                reasons[num] = "too little room under its line"
                 continue
             binding = self._binding(usage.get(num), settings, thresholds[num])
             lh = binding.line_headroom if binding is not None else h
@@ -2600,8 +2612,9 @@ class AutoSwitchEngine:
                         or reset_ts >= active_reset_ts
                     ):
                         reasons[num] = (
-                            "weekly reset unknown"
-                            if reset_ts is None or active_reset_ts is None
+                            "active account's weekly reset unknown"
+                            if active_reset_ts is None
+                            else "weekly reset unknown" if reset_ts is None
                             else "weekly reset not sooner"
                         )
                         continue
