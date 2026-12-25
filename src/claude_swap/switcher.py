@@ -2803,10 +2803,9 @@ class ClaudeAccountSwitcher:
         (:meth:`_active_slot`); ``None`` when there is no live login or it
         is not a managed account's.
 
-        For `cswap run`, which holds an account's identity and must not
-        compare slot numbers taken from two reads: a swap or move in between
-        renumbers them. Backups are read fresh, because the answer decides
-        whether the account's stored login is copied into a profile.
+        An account and not a slot number: a swap or move between two reads
+        renumbers slots. Backups are read fresh, because the answer decides
+        whether a stored login is replaced.
         """
         if identity is None:
             return None
@@ -2832,15 +2831,13 @@ class ClaudeAccountSwitcher:
         if identity is None:
             return None, None, True
         slot, active = self._active_slot(data, identity, cached=False)
-        if (
-            slot is None
-            or not self._pin_named(named)
-            or slot == self._find_account_slot(data, *named)
-        ):
+        if slot is None or not self._pin_named(named):
             return slot, active, True
         live = (active.value if active else self._read_credentials()) or ""
         ids = oauth.login_account_ids(live)
-        if (ids and self._slot_for_login_ids(data, *ids) is not None) or (
+        # Ids that name another slot than the one found are not trusted:
+        # under a pin they can be on any account's login.
+        if (ids and self._slot_for_login_ids(data, *ids) == slot) or (
             self._live_matches_slot_backup(slot, data["accounts"][slot]["email"])
         ):
             return slot, active, True
@@ -4079,16 +4076,14 @@ class ClaudeAccountSwitcher:
         """The account logged in where a ``.claude.json`` names ``named``.
 
         A switch writes the pinned account's name whichever login it installs,
-        so under that name the recorded active slot answers. None when that
-        slot is no longer in the roster: nothing then says who it is.
+        so under that name the recorded active slot answers. None when no
+        slot is recorded, or one that is no longer in the roster: nothing then
+        says who it is.
         """
         if named is None or not self._pin_named(named):
             return named
         data = self._get_sequence_data() or {}
-        slot = data.get("activeAccountNumber")
-        if slot is None:
-            return named
-        record = data.get("accounts", {}).get(str(slot))
+        record = data.get("accounts", {}).get(str(data.get("activeAccountNumber")))
         if record is None:
             return None
         return record.get("email", ""), record.get("organizationUuid", "") or ""
@@ -5379,6 +5374,14 @@ class ClaudeAccountSwitcher:
         if int(account_num) not in data["sequence"]:
             data["sequence"].append(int(account_num))
             data["sequence"].sort()
+        # Under a pin the record says who is logged in: it follows a moved
+        # account, and is dropped with a displaced one.
+        recorded = str(data.get("activeAccountNumber"))
+        if pin_package.pinned_identity(self):
+            if recorded == migrate_from:
+                data["activeAccountNumber"] = int(account_num)
+            elif displace_slot and recorded == account_num:
+                data["activeAccountNumber"] = None
         data["lastUpdated"] = get_timestamp()
 
         self._write_json(self.sequence_file, data)
@@ -5536,11 +5539,27 @@ class ClaudeAccountSwitcher:
             result.account_uuid,
         )
 
+        # Under a pin the config cannot say whose the live login is, and the
+        # server may have to. It is asked here, before the locks.
+        not_theirs: str | None = None
+        named = self._get_current_account()
+        if named is not None and self._pin_named(named):
+            data = self._get_sequence_data() or {}
+            asked = self._read_credentials()
+            slot, _, confirmed = self._default_login_slot(data, named)
+            if confirmed is False:
+                account = data["accounts"][slot]
+                if identity == (
+                    account.get("email", ""),
+                    account.get("organizationUuid", "") or "",
+                ):
+                    not_theirs = asked
+
         activation_error: Exception | None = None
         activation_warnings: list[str] = []
         with FileLock(self.lock_file), claude_credentials_lock(), claude_config_lock():
             outcome, account_num, is_live = self._store_sign_in(
-                result, credentials, target, alias
+                result, credentials, target, alias, not_theirs
             )
             if outcome == "updated" and is_live:
                 try:
@@ -5616,6 +5635,7 @@ class ClaudeAccountSwitcher:
         credentials: str,
         target: str | None,
         alias: str | None,
+        not_theirs: str | None = None,
     ) -> tuple[str, str | None, bool]:
         """Decide where a completed sign-in belongs and store it there.
 
@@ -5633,6 +5653,9 @@ class ClaudeAccountSwitcher:
         (``_attribute_live_credential`` compares the id first), so its login
         belongs neither in the slot nor over that live login. A slot without
         an id gets the one that came back.
+
+        ``not_theirs`` is a live login the server said is not this account's:
+        while the live store still holds it, the account is not live.
 
         An existing slot's credential is its last write: a write that fails
         before it leaves the slot with the login it had, and nothing can fail
@@ -5684,7 +5707,9 @@ class ClaudeAccountSwitcher:
             # The config's name is the pin's: the login says who is live.
             is_live = self.live_login_account(
                 self._account_behind(live[:2])
-            ) == (result.email, result.organization_uuid)
+            ) == (result.email, result.organization_uuid) and (
+                not_theirs is None or self._read_credentials() != not_theirs
+            )
         if slot is None and is_live:
             return "unmanaged", None, True
         if (
@@ -5830,6 +5855,10 @@ class ClaudeAccountSwitcher:
         # Update sequence.json
         del data["accounts"][account_num]
         data["sequence"] = [n for n in data["sequence"] if n != int(account_num)]
+        # Under a pin the record is what says who is logged in, and the next
+        # account may take this number.
+        if str(active_account) == account_num and pin_package.pinned_identity(self):
+            data["activeAccountNumber"] = None
         data["lastUpdated"] = get_timestamp()
 
         self._write_json(self.sequence_file, data)

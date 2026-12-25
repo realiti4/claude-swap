@@ -6,11 +6,12 @@ import importlib.machinery
 import json
 import sys
 import types
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 
-from claude_swap import oauth, session as session_mod, signin, transfer
+from claude_swap import app_bundle, launch_agent, menubar, oauth, signin, transfer
+from claude_swap import session as session_mod
 from claude_swap.exceptions import ConfigError
 from claude_swap.switcher import ClaudeAccountSwitcher
 
@@ -476,13 +477,20 @@ SERVER_SAYS = {
 }
 
 
-@pytest.mark.parametrize("says", SERVER_SAYS)
+@pytest.mark.parametrize("says, ids", [
+    *((says, False) for says in SERVER_SAYS), ("another account", True),
+])
 def test_export_and_run_ask_whose_login_only_the_record_names(
-    pinned, monkeypatch, tmp_path, capsys, says
+    pinned, monkeypatch, tmp_path, capsys, says, ids
 ):
-    # `/login` as the pinned account, without ids, while slot 2 is recorded.
-    signed_in = login("3", 2)
+    # `/login` as the pinned account while slot 2 is recorded.
+    signed_in = login("3", 2, ids=ids)
     pinned._write_credentials(signed_in)
+    # The pin's record in the settings, which says the ids may be its stamp.
+    (pinned.backup_dir / "settings.json").write_text(json.dumps({"remoteControl": {
+        "pinnedEmail": PINNED["emailAddress"],
+        "pinnedOrganizationUuid": PINNED["organizationUuid"],
+    }}))
     monkeypatch.setattr(oauth, "fetch_oauth_profile", SERVER_SAYS[says])
     monkeypatch.setattr(session_mod.shutil, "which", lambda name: "claude")
     monkeypatch.setattr(
@@ -502,17 +510,25 @@ def test_export_and_run_ask_whose_login_only_the_record_names(
     assert in_a_profile is (says == "another account")
 
 
-@pytest.mark.parametrize("decided_by", ["ids", "backup", "pinned", "no pin"])
+def test_the_pinned_slot_is_asked_about_like_any_other(
+    pinned, monkeypatch, tmp_path
+):
+    # `/login` as an unmanaged account while the pinned slot is recorded.
+    pinned.switch_to("3", json_output=True)
+    pinned._write_credentials(login("4"))
+    monkeypatch.setattr(oauth, "fetch_oauth_profile", profile)
+
+    by_email = export(pinned, tmp_path)
+
+    assert by_email[PINNED["emailAddress"]] == json.loads(login("3"))
+
+
+@pytest.mark.parametrize("decided_by", ["ids", "backup", "no pin"])
 def test_a_login_no_request_is_needed_for(
     pinned, monkeypatch, tmp_path, decided_by
 ):
     live = login("2", 1 if decided_by == "backup" else 2, ids=decided_by == "ids")
     pinned._write_credentials(live)
-    if decided_by == "pinned":
-        data = pinned._get_sequence_data()
-        pinned._write_json(
-            pinned.sequence_file, {**data, "activeAccountNumber": 3}
-        )
     if decided_by == "no pin":
         remembers(monkeypatch, None)
     monkeypatch.setattr(
@@ -522,7 +538,7 @@ def test_a_login_no_request_is_needed_for(
     by_email = export(pinned, tmp_path)
 
     owner = "user2@example.com"
-    if decided_by in ("pinned", "no pin"):
+    if decided_by == "no pin":
         owner = PINNED["emailAddress"]
     assert by_email[owner] == json.loads(live)
 
@@ -573,3 +589,128 @@ def test_a_sign_in_says_who_is_still_signed_in(
         pinned.login_account(open_browser=True)
 
     assert says in capsys.readouterr().out
+
+
+def signs_in(monkeypatch, num: str, credentials: str) -> None:
+    """Make ``cswap login`` come back with ``num``'s account."""
+    who = identity(num)
+    result = signin.SignIn(
+        email=who["emailAddress"], organization_name="",
+        organization_uuid=who["organizationUuid"],
+        account_uuid=who["accountUuid"],
+        credentials=credentials, config=json.dumps({"oauthAccount": who}),
+    )
+    monkeypatch.setattr(signin, "run", lambda *args, **kwargs: result)
+
+
+@pytest.mark.parametrize("then", ["login", "move", "import", "add-token"])
+def test_a_number_taken_again_is_not_the_recorded_slot(
+    switcher, monkeypatch, tmp_path, then
+):
+    # Pinned on slot 1, while slot 3 is live and recorded.
+    remembers(monkeypatch, identity("1"))
+    switcher.switch_to("3", json_output=True)
+    envelope = tmp_path / "out.json"
+    transfer.export_accounts(switcher, str(envelope), account="3")
+    live = login("3", 2, expires=1000)
+    switcher._write_credentials(live)
+    if then != "add-token":
+        switcher.remove_account("3", assume_yes=True)
+
+    with patch(PROFILE, profile):
+        if then == "login":
+            signs_in(monkeypatch, "4", login("4"))
+            switcher.login_account(open_browser=True)
+        elif then == "move":
+            switcher.move_account("2", "3")
+        elif then == "import":
+            # Another machine's account under the number, named as active.
+            data = json.loads(envelope.read_text())
+            who = identity("4")
+            data["accounts"][0].update(
+                email=who["emailAddress"], uuid=who["accountUuid"],
+                organizationUuid="", config={"oauthAccount": who},
+                credentials=json.loads(login("4")),
+            )
+            envelope.write_text(json.dumps(data))
+            transfer.import_accounts(switcher, str(envelope))
+        else:
+            switcher.add_account_from_token(
+                "sk-ant-oat01-token", slot=3, assume_yes=True
+            )
+        assert "3" in switcher._get_sequence_data()["accounts"]
+        assert switcher.current_account_number() is None
+        collect(switcher, refreshed=login("4", 2))
+
+    assert switcher._read_credentials() == live
+
+
+def test_an_account_add_token_moves_stays_the_recorded_one(pinned):
+    pinned.add_account_from_token(
+        "sk-ant-oat01-token", slot=5, email="user2@example.com"
+    )
+
+    assert pinned._get_sequence_data()["activeAccountNumber"] == 5
+
+
+@pytest.mark.parametrize("package", [True, False])
+def test_removing_the_recorded_slot_clears_the_record_only_under_a_pin(
+    switcher, monkeypatch, package
+):
+    if package:
+        remembers(monkeypatch)
+    else:
+        monkeypatch.setitem(sys.modules, "cswap_pin", None)
+
+    switcher.remove_account("1", assume_yes=True)
+
+    recorded = switcher._get_sequence_data()["activeAccountNumber"]
+    assert recorded == (None if package else 1)
+
+
+@pytest.mark.parametrize("target", ["2", None])
+def test_a_sign_in_after_a_login_as_the_pinned_account_fills_its_slot(
+    pinned, monkeypatch, target
+):
+    signed_in = login("3", 2)
+    pinned._write_credentials(signed_in)
+    signs_in(monkeypatch, "2", login("2", 5))
+
+    with patch(PROFILE, profile):
+        pinned.login_account(target, open_browser=True)
+
+    assert backup(pinned, "2") == login("2", 5)
+    assert pinned._read_credentials() == signed_in
+
+
+def test_the_menu_bar_sees_a_switch_under_the_pin(pinned, monkeypatch):
+    """The config keeps the pinned account's name through a switch."""
+    apps = []
+
+    class App:
+        def __init__(self, *args, **kwargs):
+            self.menu = MagicMock()
+
+        def run(self):
+            apps.append(self)
+
+    rumps = MagicMock(App=App)
+    rumps.rumps.NSApp = None
+    monkeypatch.setitem(sys.modules, "rumps", rumps)
+    monkeypatch.setitem(sys.modules, "AppKit", MagicMock())
+    monkeypatch.setattr(app_bundle, "maybe_reexec", lambda root: None)
+    monkeypatch.setattr(app_bundle, "in_bundle", lambda: True)
+    monkeypatch.setattr(launch_agent, "write_worker_stamp", lambda root: None)
+    monkeypatch.setattr(menubar, "threading", MagicMock())
+    menubar.run(pinned)
+    app = apps[0]
+    seen = []
+    app.refresh_async = lambda: seen.append(app._config_email)
+    app._refreshing = False
+
+    app._detect_active_change()
+    pinned.switch_to("1", json_output=True)
+    app._config_mtime = 0.0
+    app._detect_active_change()
+
+    assert seen == ["user2@example.com", "user1@example.com"]

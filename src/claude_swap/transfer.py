@@ -13,7 +13,7 @@ import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from claude_swap import __version__
+from claude_swap import __version__, pin_package
 from claude_swap.credentials import looks_like_api_key
 from claude_swap.exceptions import (
     ConfigError,
@@ -679,6 +679,12 @@ def import_accounts(
         final is not None
         and final.get("activeAccountNumber") in (None, 0)
         and resolved_active_slot is not None
+        # Under a pin the record says who is logged in, and an import does not
+        # know that of a live login.
+        and (
+            pin_package.pinned_identity(switcher) is None
+            or not (switcher.has_live_login() or switcher._read_credentials())
+        )
     ):
         final["activeAccountNumber"] = int(resolved_active_slot)
         final["lastUpdated"] = get_timestamp()
