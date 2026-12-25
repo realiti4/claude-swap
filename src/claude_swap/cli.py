@@ -2177,6 +2177,14 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
         ),
     )
     parser.add_argument(
+        "--read-only",
+        action="store_true",
+        help=(
+            "Refresh nothing, save nothing and ask nothing "
+            "(use with 'list' or 'status')"
+        ),
+    )
+    parser.add_argument(
         "--strategy",
         choices=["best", "next-available"],
         metavar="{best,next-available}",
@@ -2491,6 +2499,8 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
         # silently ignore it (a future additive field can add it).
         parser.error("--token-status cannot be combined with --json")
 
+    if args.read_only and not (args.list or args.status):
+        parser.error("--read-only can only be used with 'list' or 'status'")
     if args.strategy is not None and not args.switch:
         parser.error("--strategy can only be used with bare 'switch'")
 
@@ -2580,7 +2590,9 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
     payload: dict | None = None
     try:
         switcher = ClaudeAccountSwitcher(
-            debug=args.debug, interactive=_person_at_terminal(args)
+            debug=args.debug,
+            interactive=_person_at_terminal(args),
+            read_only=args.read_only,
         )
 
         # Check for root (unless in container) - POSIX only
@@ -2617,6 +2629,7 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
                 show_token_status=args.token_status,
                 json_output=args.json,
                 usable_first=args.usable_first,
+                read_only=args.read_only,
             )
         elif args.switch:
             from claude_swap.settings import load_settings, parse_model_names
@@ -2645,7 +2658,7 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
                 args.switch_to, json_output=args.json, force=args.force
             )
         elif args.status:
-            payload = switcher.status(json_output=args.json)
+            payload = switcher.status(json_output=args.json, read_only=args.read_only)
         elif args.purge:
             switcher.purge()
             if sys.platform == "darwin":
@@ -2721,11 +2734,13 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
     # don't immediately recreate <backup_root>/cache/update_check.json inside
     # the directory we just deleted. Skipped after --upgrade as a safety guard
     # in case the dispatch is later refactored to fall through. Skipped when
-    # `updates.check` is false, so no request goes to PyPI at all.
+    # `updates.check` is false, so no request goes to PyPI at all, and with
+    # --read-only, since the lookup is saved in the store.
     if (
         not args.purge
         and not args.upgrade
         and not args.json
+        and not args.read_only
         and load_update_settings(paths.get_backup_root()).check
     ):
         from claude_swap.update_check import check_for_update
