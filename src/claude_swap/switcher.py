@@ -8326,7 +8326,7 @@ class ClaudeAccountSwitcher:
         self,
         strategy: str | None = None,
         json_output: bool = False,
-        models: tuple[str, ...] | None = None,
+        models: tuple[str, ...] = (),
         model_source: str | None = None,
     ) -> dict | None:
         """Switch to next account in sequence.
@@ -8340,8 +8340,7 @@ class ClaudeAccountSwitcher:
             models: Per-model weekly windows folded into every usage
                   comparison of the usage-aware strategies (parsed display
                   names, or the ``all`` sentinel — see
-                  ``oauth.relevant_windows``). ``None`` = the configured
-                  ``autoswitch.model``; empty = 5h/7d only.
+                  ``oauth.relevant_windows``). Empty = 5h/7d only.
             model_source: Where ``models`` came from (``"cli"`` or
                   ``"autoswitch.model"``) — announced up front so a config
                   fallback silently steering the pick is impossible.
@@ -8358,10 +8357,6 @@ class ClaudeAccountSwitcher:
         warnings: list[str] = []
         if strategy_label == "rotation":
             models = ()  # model limits only steer the usage-aware strategies
-        elif models is None:
-            models = parse_model_names(load_settings(self.backup_dir).model)
-            if models and model_source is None:
-                model_source = "autoswitch.model"
         if models and not json_output:
             source = "--model" if model_source == "cli" else model_source
             print(dimmed(
