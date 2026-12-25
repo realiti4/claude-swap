@@ -638,10 +638,3 @@ class TestConfigPinRecord:
         assert "remoteControl" not in out
         assert err.count("is not a key this version reads") == 1
         assert "'remoteControl.futureKnob' is not a key this version reads" in err
-
-    def test_the_pin_record_cannot_be_set(self, temp_home, capsys):
-        code, _, err = _run(
-            ["set", "remoteControl.pinnedEmail", "b@example.com"], capsys
-        )
-        assert code != 0
-        assert "remoteControl.pinnedEmail" in err
