@@ -3288,7 +3288,6 @@ class ClaudeAccountSwitcher:
                             # backup rt is already consumed. Resync so the
                             # slot's stored credential is the live lineage,
                             # then consume THAT.
-                            #
                             self._write_account_credentials(
                                 account_num, email, profile
                             )
@@ -3738,7 +3737,6 @@ class ClaudeAccountSwitcher:
             # cannot raise past its own store write. Open-coding the split
             # here made this one call site safe and left the other two — the
             # resync and the post-POST persist — carrying the defect.
-            #
             self._write_account_credentials(
                 account_num, email, creds
             )
@@ -5662,7 +5660,6 @@ class ClaudeAccountSwitcher:
             self._write_json(self.sequence_file, data)
 
         # Store backups
-        #
         self._write_account_credentials(
             account_num, current_email, current_creds
         )
@@ -10748,16 +10745,16 @@ class ClaudeAccountSwitcher:
                 if not oauth_section:
                     raise SwitchError("Invalid oauthAccount in backup")
 
-                # `is not None`, not truthiness — same conflation the direct-
-                # activation branch above (:6148-6165) already guards
-                # against. A torn ~/.claude.json reads as None here too;
+                # `is not None`, not truthiness — same conflation
+                # `_activate_stored_login` already guards against. A torn
+                # ~/.claude.json reads as None here too;
                 # `current_config_data["oauthAccount"] = ...` on that None
                 # raised `'NoneType' object does not support item
                 # assignment` with no salvage copy, losing the user's torn
                 # config for good. Absent/unreadable both fall to the same
-                # salvage-then-replace the direct-activation branch uses.
+                # salvage-then-replace `_activate_stored_login` uses.
                 # The ordinary rotation path, and it splices on the same
-                # contract as the direct-activation branch above: the pin's
+                # contract as `_activate_stored_login`: the pin's
                 # identity when one resolves, unchanged when it does not.
                 from claude_swap import pin as _pin
 
@@ -10807,8 +10804,8 @@ class ClaudeAccountSwitcher:
                 raise
 
             # AFTER the rollback block, so a carry can never undo a switch
-            # that succeeded -- same contract as the direct-activation
-            # branch above (:8186). This is the far more common path (every
+            # that succeeded -- same contract as
+            # `_activate_stored_login`. This is the far more common path (every
             # plain switch and every auto rotation), so leaving it out here
             # left every live session vetoed until the daemon noticed the
             # config move on its own.
