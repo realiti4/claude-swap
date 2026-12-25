@@ -2042,7 +2042,7 @@ class TestNoPlanSlot:
     plan to read: the kind sticks through later failures, and the row is
     planned a day out instead of every backoff."""
 
-    def test_the_row_is_planned_a_day_out_from_its_latest_failure(
+    def test_the_row_is_planned_a_day_out_from_its_latest_answer(
         self, store, clock
     ):
         store.record({"1": FetchRecord(error=NO_PLAN_ERROR)}, IDENT)
@@ -2061,6 +2061,21 @@ class TestNoPlanSlot:
         assert store.reserve(["1"], IDENT, respect_plans=False) == {}
         clock.advance(NO_PLAN_POLL_INTERVAL_S)
         assert set(store.reserve(["1"], IDENT, respect_plans=True)) == {"1"}
+
+    def test_an_unanswered_daily_ask_is_retried_after_its_backoff(
+        self, store, clock
+    ):
+        store.record({"1": FetchRecord(error=NO_PLAN_ERROR)}, IDENT)
+        clock.advance(NO_PLAN_POLL_INTERVAL_S)
+        store.record({"1": FetchRecord(error="timeout")}, IDENT)
+        assert store.entries(IDENT)["1"].last_error == NO_PLAN_ERROR
+        clock.advance(BACKOFF_CAP_S + 1)
+        claims = store.reserve(["1"], IDENT, respect_plans=True)
+        assert set(claims) == {"1"}
+        # A 429 is the server's answer: that one plans the next day.
+        store.record({"1": FetchRecord(error="http-429")}, IDENT, claims)
+        clock.advance(BACKOFF_CAP_S + 1)
+        assert store.reserve(["1"], IDENT, respect_plans=True) == {}
 
     def test_the_first_success_is_planned_inside_the_candidate_ceiling(
         self, store, clock
