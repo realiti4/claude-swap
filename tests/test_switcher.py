@@ -7559,17 +7559,30 @@ class TestAddSlotDeletesNothingEarly:
 
         assert _state(switcher) == before
 
-    def test_a_same_email_occupant_keeps_the_login_its_session_rotated(
-        self, temp_home
+    @pytest.mark.parametrize(
+        "held, added",
+        [
+            ("a@x.com", "a@x.com"),
+            ("me+work@x.com", "me_work@x.com"),
+            # One directory where the file system ignores case.
+            ("Me+work@x.com", "me_work@x.com"),
+        ],
+        ids=["same-email", "same-profile-name", "profile-name-but-for-case"],
+    )
+    def test_an_occupant_sharing_the_profile_keeps_the_login_its_session_rotated(
+        self, temp_home, held, added
     ):
-        switcher = _move_onto(temp_home, "same-email")
-        profile = switcher._session_dir("2", "a@x.com")
+        switcher = _managing(
+            {"1": ("a", "a@x.com", ""), "2": ("b", held, "org-two")}
+        )
+        _sign_in(temp_home, "a2", added)
+        profile = switcher._session_dir("2", held)
         profile.mkdir(parents=True)
         (profile / ".credentials.json").write_text(json.dumps({"claudeAiOauth": {
             "accessToken": "at-b2", "refreshToken": "rt-b2",
             "expiresAt": int(time.time() * 1000) + 3_600_000,
         }}))
-        (profile / ".claude.json").write_text(_login_config("a@x.com", "org-two"))
+        (profile / ".claude.json").write_text(_login_config(held, "org-two"))
 
         with patch.object(switcher, "_write_json", side_effect=OSError("full")), \
              pytest.raises(OSError):
@@ -7674,6 +7687,26 @@ class TestAddSlotDeletesNothingEarly:
         assert switcher._read_account_credentials("5", "c@x.com")
         assert switcher._read_account_config("5", "c@x.com") == ""
 
+    def test_a_failed_add_whose_login_cannot_be_deleted_says_so(
+        self, temp_home, capsys
+    ):
+        switcher = _managing(_TWO)
+        _sign_in(temp_home, "c", "c@x.com")
+        unlink = Path.unlink
+
+        def stuck(path, *args, **kwargs):
+            if path.name == ".creds-5-c@x.com.enc":
+                raise PermissionError("stuck")
+            unlink(path, *args, **kwargs)
+
+        with patch.object(Path, "unlink", stuck), \
+             patch.object(switcher, "_write_json", side_effect=OSError("full")), \
+             pytest.raises(OSError, match="^full$"):
+            switcher.add_account(slot=5)
+
+        assert "backup of slot 5 could not be removed" in capsys.readouterr().out
+        assert switcher._read_account_config("5", "c@x.com") == ""
+
 
 class TestAddAfterTheListIsWritten:
     """A failure past the point where the account list names the new slot."""
@@ -7773,19 +7806,11 @@ class TestAddAfterTheListIsWritten:
         self, temp_home, capsys
     ):
         switcher = _move_onto(temp_home, "another-email")
-        read, failed = switcher._read_account_credentials, []
-
-        def full(*_args):
-            failed.append(True)
-            raise OSError("full")
-
-        def read_back(*args, **kwargs):
-            if failed:
-                raise OSError("still full")
-            return read(*args, **kwargs)
-
-        with patch.object(switcher, "_write_json", full), \
-             patch.object(switcher, "_read_account_credentials", read_back), \
+        with patch.object(switcher, "_write_json", side_effect=OSError("full")), \
+             patch.object(
+                 switcher, "_delete_account_credentials_strict",
+                 side_effect=OSError("still full"),
+             ), \
              pytest.raises(OSError, match="^full$"):
             switcher.add_account(slot=2, assume_yes=True)
 

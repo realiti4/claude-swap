@@ -5428,7 +5428,10 @@ class ClaudeAccountSwitcher:
         # Backups are keyed by (slot, email): an occupant with the same email
         # in another organization has the new login's key.
         shared_key = displaced is not None and displaced[1] == email
-        if shared_key:
+        # The session profile's name is not unique per email, also where the
+        # file system ignores case, and the write drops the login in it.
+        if displaced and str(self._session_dir(num, displaced[1])).casefold() \
+                == str(self._session_dir(num, email)).casefold():
             self._adopt_before_relocation(*displaced, "the operation")
 
         before = data["accounts"].get(num)
@@ -5546,13 +5549,11 @@ class ClaudeAccountSwitcher:
         unknown, so the failed add's login stays and the warning says so.
         ``listed`` means the account list still has this email in the slot."""
         try:
-            if not unreadable and self._read_account_credentials(num, email) != credentials:
-                if credentials:
-                    self._write_account_credentials(num, email, credentials)
-                    # The write kept the failed add's login as the previous one.
-                    self._store.delete_previous_backup(num, email)
-                else:
-                    self._delete_account_credentials(num, email)
+            if credentials and not unreadable \
+                    and self._read_account_credentials(num, email) != credentials:
+                self._write_account_credentials(num, email, credentials)
+                # The write kept the failed add's login as the previous one.
+                self._store.delete_previous_backup(num, email)
             if config:
                 if self._read_account_config(num, email) != config:
                     self._write_account_config(num, email, config)
@@ -5564,6 +5565,9 @@ class ClaudeAccountSwitcher:
                     "its credential was unreadable before the add, so the new "
                     "login was left in place"
                 )
+            if not credentials:
+                # Strict: the plain delete only logs a failure.
+                self._delete_account_credentials_strict(num, email)
         except Exception as e:
             self._logger.error(f"Could not restore slot {num} ({email}): {e}")
             if listed:
