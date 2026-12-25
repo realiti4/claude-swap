@@ -17717,7 +17717,10 @@ class TestSessionProfileQuarantineRecovery:
         assert entries["2"].sentinel == USAGE_RELOGIN_REQUIRED
         assert net.mock_calls == []
 
-        new = self._cred("new", 7200)
+        new = self._cred_with(
+            self._cred("new", 7200),
+            accountUuid=self.UUID, organizationUuid=self.ORG,
+        )
         self._seed_session(s, new)
 
         healed = s._collect_usage_entries(s._build_accounts_info(), fetch={"2"})

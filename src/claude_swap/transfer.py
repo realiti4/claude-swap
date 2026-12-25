@@ -353,7 +353,8 @@ def import_accounts(
         force: When True, overwrites the existing matching slot in place.
             Without it, existing accounts are skipped — unless the slot is
             quarantined as refresh-token-dead, which a plain import replaces
-            (auto-heal, issue #136).
+            (auto-heal, issue #136) if the export's refresh token has not
+            expired.
 
     Raises:
         TransferError: unreadable source, malformed file, version mismatch,

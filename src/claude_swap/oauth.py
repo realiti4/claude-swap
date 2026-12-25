@@ -212,7 +212,7 @@ _EPOCH_MS_CEILING = 1e14
 
 def _refresh_token_expires_at_ms(credentials: str) -> float | None:
     """Raw ``refreshTokenExpiresAt`` (epoch milliseconds), or ``None`` when
-    absent or unusable. The one reader of the field."""
+    absent or unusable."""
     data = extract_oauth_data(credentials)
     value = data.get("refreshTokenExpiresAt") if data else None
     if (

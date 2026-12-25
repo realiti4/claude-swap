@@ -7026,7 +7026,8 @@ class ClaudeAccountSwitcher:
                 if saved_info is None:
                     self._logger.info(
                         "Account %s's renewed session profile was not taken "
-                        "up this pass (incomplete or struck credential, live "
+                        "up this pass (incomplete or struck credential, "
+                        "expired refresh token, another slot's login, live "
                         "session, store busy, or lease lost); the next "
                         "attempt waits for the backoff.",
                         num,
