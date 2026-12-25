@@ -2110,50 +2110,41 @@ class TestWeeklyTick:
         assert without["5h"] == without["7d"] == without["Fable"] == with_weekly["5h"]
 
 
-class TestCloudMark:
-    """The account `cswap_pin` pinned is marked in both account forms."""
+@pytest.mark.asyncio
+@pytest.mark.parametrize("live", ["1", "3"])  # the card form, the mini form
+async def test_only_the_pinned_organization_is_marked(temp_home, monkeypatch, live):
+    from claude_swap.tui.widgets import AccountsPanel
+    from tests.test_pin_package import remembers
 
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize("pinned_is_live", [False, True])
-    async def test_only_the_pinned_organization_is_marked(
-        self, temp_home, monkeypatch, pinned_is_live
-    ):
-        from tests.test_pin_package import remembers
+    rows = {"1": ("same@example.com", "org-a"),
+            "2": ("same@example.com", "org-b"),
+            "3": ("other@example.com", "")}
+    accounts = {
+        num: {"email": email, "organizationUuid": org, "organizationName": org}
+        for num, (email, org) in rows.items()
+    }
+    remembers(monkeypatch, {
+        "emailAddress": "same@example.com", "organizationUuid": "org-a",
+    })
+    switcher = ClaudeAccountSwitcher()
+    switcher._setup_directories()
+    switcher._write_json(switcher.sequence_file, {
+        "activeAccountNumber": int(live), "sequence": [1, 2, 3],
+        "accounts": accounts,
+    })
+    switcher._write_json(switcher._get_claude_config_path(), {"oauthAccount": {
+        "emailAddress": rows[live][0], "organizationUuid": rows[live][1],
+    }})
+    monkeypatch.setattr(
+        switcher, "_collect_usage_entries",
+        lambda info, **_: {str(row[0]): make_entry() for row in info},
+    )
+    monkeypatch.setattr(switcher, "_plans_for_pass", lambda *_: {})
 
-        remembers(monkeypatch, {
-            "emailAddress": "same@example.com", "organizationUuid": "org-a",
-        })
-        switcher = ClaudeAccountSwitcher()
-        switcher._setup_directories()
-        rows = {"1": ("same@example.com", "org-a"),
-                "2": ("same@example.com", "org-b"),
-                "3": ("other@example.com", "")}
-        live = "1" if pinned_is_live else "3"
-        switcher._write_json(switcher.sequence_file, {
-            "activeAccountNumber": int(live),
-            "sequence": [1, 2, 3],
-            "accounts": {
-                num: {"email": email, "organizationUuid": org,
-                      "organizationName": org}
-                for num, (email, org) in rows.items()
-            },
-        })
-        switcher._write_json(switcher._get_claude_config_path(), {
-            "oauthAccount": {"emailAddress": rows[live][0],
-                             "organizationUuid": rows[live][1]},
-        })
-        monkeypatch.setattr(
-            switcher, "_collect_usage_entries",
-            lambda info, **_: {str(row[0]): make_entry() for row in info},
-        )
-        monkeypatch.setattr(switcher, "_plans_for_pass", lambda *_: {})
+    app = make_app(switcher)
+    async with app.run_test(size=(100, 32)) as pilot:
+        await settle(pilot)
+        panel = app.screen.query_one(AccountsPanel).render().plain
 
-        app = make_app(switcher)
-        async with app.run_test(size=(100, 32)) as pilot:
-            await settle(pilot)
-            from claude_swap.tui.widgets import AccountsPanel
-
-            panel = app.screen.query_one(AccountsPanel).render().plain
-
-        marked = [line for line in panel.splitlines() if "○ cloud" in line]
-        assert len(marked) == 1 and "[org-a]" in marked[0], panel
+    marked = [line for line in panel.splitlines() if "○ cloud" in line]
+    assert len(marked) == 1 and "[org-a]" in marked[0], panel

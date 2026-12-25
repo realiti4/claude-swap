@@ -860,9 +860,11 @@ class SessionManager:
         # session for this account would copy, so it is read from the
         # default profile rather than from the preset directory.
         if config_dir_preset:
-            labelled = self._default_login_identity()
+            labelled = self.switcher._account_behind(
+                self._default_login_identity()
+            )
         else:
-            labelled = self.switcher._get_current_account()
+            labelled = self.switcher._live_account()
         # The config only names an account. Which account the default login
         # is, the login itself says.
         current = self._default_login_account(labelled)
@@ -1102,7 +1104,7 @@ class SessionManager:
         resident as a thin wrapper and mirror claude's exit code.
         """
         argv = [claude_bin, *claude_args]
-        env = pin_package.ask("launch_env", self.switcher, env) or env
+        env = pin_package.launch_env(self.switcher, env)
         if sys.platform == "win32":
             try:
                 rc = subprocess.run(argv, env=env).returncode

@@ -226,7 +226,7 @@ def export_accounts(
     live_login = None
     if current_identity is not None:
         active_num, live_login = switcher._active_slot(
-            sequence_data, current_identity, cached=False
+            sequence_data, switcher._account_behind(current_identity), cached=False
         )
 
     accounts_payload: list[dict[str, Any]] = []
@@ -691,7 +691,7 @@ def import_accounts(
     # live login, a plain switch would back the (possibly stale) live
     # credentials up over it (issue #79) — point at the explicit activation
     # path instead.
-    identity = switcher._get_current_account()
+    identity = switcher._live_account()
     if identity is not None and final is not None:
         live_slot = switcher._active_slot(final, identity)[0]
         if live_slot is not None and live_slot in written_slots:

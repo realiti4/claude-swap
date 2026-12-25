@@ -2789,7 +2789,7 @@ class ClaudeAccountSwitcher:
         the no-backup direct-activation path). Use :meth:`has_live_login` to
         tell the two ``None`` cases apart.
         """
-        identity = self._get_current_account()
+        identity = self._live_account()
         if identity is None:
             return None
         data = self._get_sequence_data() or {}
@@ -4029,6 +4029,34 @@ class ClaudeAccountSwitcher:
         triple = self._get_current_identity_triple()
         return None if triple is None else triple[:2]
 
+    def _live_account(self) -> tuple[str, str] | None:
+        """``(email, organization_uuid)`` of the account logged in: what
+        ``_get_current_account`` reads, except under a pin."""
+        return self._account_behind(self._get_current_account())
+
+    def _account_behind(
+        self, named: tuple[str, str] | None
+    ) -> tuple[str, str] | None:
+        """The account logged in where a ``.claude.json`` names ``named``.
+
+        A switch writes the pinned account's name whichever login it installs,
+        so under that name the recorded active slot answers.
+        """
+        if named is None or not self._pin_named(named):
+            return named
+        data = self._get_sequence_data() or {}
+        record = data.get("accounts", {}).get(str(data.get("activeAccountNumber")))
+        if record is None:
+            return named
+        return record.get("email", ""), record.get("organizationUuid", "") or ""
+
+    def _pin_named(self, identity: tuple[str, str]) -> bool:
+        """Whether ``identity`` is the pinned account's."""
+        pinned = pin_package.pinned_identity(self)
+        return pinned is not None and identity == (
+            pinned.get("emailAddress"), pinned.get("organizationUuid") or ""
+        )
+
     def _get_current_identity_triple(self) -> tuple[str, str, str] | None:
         """``(email, org_uuid, account_uuid)`` from ONE read of ``.claude.json``.
 
@@ -4060,7 +4088,7 @@ class ClaudeAccountSwitcher:
         )
 
     def _live_identity_matches(self, email: str, org_uuid: str) -> bool:
-        """Whether the live config identity is (email, org_uuid) right now.
+        """Whether (email, org_uuid) is the account logged in right now.
 
         The under-lock TOCTOU identity re-check of the rotated-backup resync,
         and of the locked refresh for a login that does not say whose it is
@@ -4070,7 +4098,7 @@ class ClaudeAccountSwitcher:
         — nothing there is its to adopt, consume, or overwrite. Compares the
         organization too: two managed slots may share an email across orgs.
         """
-        identity = self._get_current_account()
+        identity = self._live_account()
         return identity is not None and identity == (email, org_uuid or "")
 
     def _live_login_is_slots(
@@ -4118,18 +4146,10 @@ class ClaudeAccountSwitcher:
         if not default_config.exists():
             return False
         account = (self._read_json(default_config) or {}).get("oauthAccount") or {}
-        identity = (
+        return self._account_behind((
             account.get("emailAddress", ""),
             account.get("organizationUuid", "") or "",
-        )
-        if identity == (email, org_uuid or ""):
-            return True
-        # Under the pin's name the default login is the recorded slot's.
-        data = self._get_sequence_data() or {}
-        slot = self._find_account_slot(data, email, org_uuid or "")
-        return slot == str(data.get("activeAccountNumber")) and self._pin_named(
-            identity
-        )
+        )) == (email, org_uuid or "")
 
     def _resolved_matches_slot_identity(
         self, account_num: str, resolved: dict
@@ -4285,23 +4305,6 @@ class ClaudeAccountSwitcher:
             ]
         return fits[0] if len(fits) == 1 else None
 
-    def _pin_named(self, identity: tuple[str, str]) -> bool:
-        """Whether ``identity``, read from ``.claude.json``, is the pinned
-        account's. A switch writes that account there whichever login it
-        installs, so the name then says nothing about the live login."""
-        pinned = pin_package.pinned_identity(self)
-        return pinned is not None and identity == (
-            pinned.get("emailAddress"), pinned.get("organizationUuid") or ""
-        )
-
-    def _label_slot(self, data: dict, identity: tuple[str, str]) -> str | None:
-        """The slot ``.claude.json``'s account claims for the live login. The
-        recorded active slot stands in for the pinned account's name."""
-        recorded = str(data.get("activeAccountNumber"))
-        if recorded in data.get("accounts", {}) and self._pin_named(identity):
-            return recorded
-        return self._find_account_slot(data, *identity)
-
     def _active_slot(
         self, data: dict, identity: tuple[str, str], *, cached: bool = True
     ) -> tuple[str | None, ActiveCredentials | None]:
@@ -4340,7 +4343,7 @@ class ClaudeAccountSwitcher:
         ``_live_identity_matches``, ``_classify_outgoing_credential``) are
         separate from it.
         """
-        label_slot = self._label_slot(data, identity)
+        label_slot = self._find_account_slot(data, *identity)
         accounts = data.get("accounts", {})
         if not accounts or os.environ.get("CLAUDE_SECURESTORAGE_CONFIG_DIR"):
             return label_slot, None
@@ -4477,7 +4480,8 @@ class ClaudeAccountSwitcher:
         )
 
     def _reject_foreign_credential_capture(
-        self, creds: str, email: str, org_uuid: str, account_uuid: str
+        self, creds: str, email: str, org_uuid: str, account_uuid: str,
+        *, must_verify: bool = False,
     ) -> str:
         """Guard for ``add_account``: the stored token must be THIS account's.
 
@@ -4522,8 +4526,15 @@ class ClaudeAccountSwitcher:
         ``if r_org is None: return None`` sits inside the branch where the
         email already matches, so it never excuses a disagreeing email --
         only a matching email gets the benefit of an absent org.
+        ``must_verify`` refuses the unresolvable answer too.
         """
         def unverified(why: str) -> str:
+            if must_verify:
+                raise ConfigError(
+                    f".claude.json names the pinned account, {email}, whoever is "
+                    f"logged in, and this login could not be verified ({why}). "
+                    "Nothing was changed. Log in again, or retry when online."
+                )
             # Fail-open, but never silently: registering with the ownership
             # question unanswered is the state the field incident was in.
             print(
@@ -4877,19 +4888,6 @@ class ClaudeAccountSwitcher:
             raise ConfigError("No active Claude account found. Please log in first.")
         current_email, current_org_uuid, current_account_uuid = identity
 
-        # An add files the live login under the config's name, and the ownership
-        # lookup below lets it through when it gets no answer.
-        if self._pin_named(identity[:2]):
-            data = self._get_sequence_data() or {}
-            live_slot = self._active_slot(data, identity[:2], cached=False)[0]
-            if live_slot != self._find_account_slot(data, *identity[:2]):
-                raise ConfigError(
-                    f".claude.json names the pinned account, {current_email}, and "
-                    "the live login is not shown to be its own. Nothing was "
-                    "changed. Run /login as the account to add, then run this "
-                    "again."
-                )
-
         # When no slot specified and account already exists, refresh credentials in place
         if slot is None and self._account_exists(current_email, current_org_uuid):
             seq = self._get_sequence_data()
@@ -4912,6 +4910,7 @@ class ClaudeAccountSwitcher:
             current_creds = self._reject_foreign_credential_capture(
                 current_creds, current_email, current_org_uuid,
                 current_account_uuid,
+                must_verify=self._pin_named((current_email, current_org_uuid)),
             )
             self._reject_credential_drift_since_verify(current_creds)
 
@@ -5039,7 +5038,8 @@ class ClaudeAccountSwitcher:
             raise CredentialReadError("No credentials found for current account")
         self._reject_live_api_key_capture(current_creds)
         current_creds = self._reject_foreign_credential_capture(
-            current_creds, current_email, current_org_uuid, current_account_uuid
+            current_creds, current_email, current_org_uuid, current_account_uuid,
+            must_verify=self._pin_named((current_email, current_org_uuid)),
         )
         self._reject_credential_drift_since_verify(current_creds)
 
@@ -5537,7 +5537,7 @@ class ClaudeAccountSwitcher:
                 f"(org: {result.organization_uuid or 'personal'})"
             )
             print(f"{accent('Added')} Account {account_num}: {who}")
-            live = self._get_current_account()
+            live = self._live_account()
             state = (
                 f"Claude Code is still signed in as {live[0]}."
                 if live
@@ -5637,9 +5637,9 @@ class ClaudeAccountSwitcher:
         )
         if live is not None and self._pin_named(live[:2]):
             # The config's name is the pin's: the login says who is live.
-            is_live = slot is not None and self._active_slot(
-                data, live[:2], cached=False
-            )[0] == slot
+            is_live = self.live_login_account(
+                self._account_behind(live[:2])
+            ) == (result.email, result.organization_uuid)
         if slot is None and is_live:
             return "unmanaged", None, True
         if (
@@ -5899,7 +5899,7 @@ class ClaudeAccountSwitcher:
         store; every other slot reads its backup copy.
         """
         data = self._get_sequence_data_migrated() or {}
-        current_identity = self._get_current_account()
+        current_identity = self._live_account()
 
         active_num = None
         active: ActiveCredentials | None = None
@@ -8112,7 +8112,7 @@ class ClaudeAccountSwitcher:
 
     def _build_status_payload(self) -> dict:
         """Build the ``--status --json`` payload (no active / unmanaged / managed)."""
-        identity = self._get_current_account()
+        identity = self._live_account()
         if identity is None:
             return {"schemaVersion": SCHEMA_VERSION, "active": None}
         current_email = identity[0]
@@ -8180,7 +8180,7 @@ class ClaudeAccountSwitcher:
         if json_output:
             return self._build_status_payload()
 
-        identity = self._get_current_account()
+        identity = self._live_account()
         if identity is None:
             print(f"{bolded('Status:')} {dimmed('No active Claude account')}")
             return None
@@ -8221,7 +8221,7 @@ class ClaudeAccountSwitcher:
             print(
                 f"{bolded('Status:')} "
                 f"{dimmed('the live login is not a managed account')} "
-                f"{muted(f'(.claude.json names {current_email})')}"
+                f"{muted(f'(.claude.json names {self._get_current_account()[0]})')}"
             )
         else:
             print(f"{bolded('Status:')} {current_email} {dimmed('(not managed)')}")
@@ -8350,7 +8350,7 @@ class ClaudeAccountSwitcher:
         if not self.sequence_file.exists():
             raise ConfigError("No accounts are managed yet")
 
-        identity = self._get_current_account()
+        identity = self._live_account()
 
         # Ensure org fields are migrated before checking composite key
         self._get_sequence_data_migrated()
@@ -8779,7 +8779,7 @@ class ClaudeAccountSwitcher:
         # out of the target's backup.
         provenance: dict | None = None
         if not force and data:
-            identity = self._get_current_account()
+            identity = self._live_account()
             if identity is not None:
                 cur_slot = self._active_slot(data, identity, cached=False)[0]
                 email = (
@@ -8909,16 +8909,14 @@ class ClaudeAccountSwitcher:
         result["live"] = live
         if not live:
             return result
-        identity = self._get_current_account()
+        identity = self._live_account()
         if identity is None:
             return result
         data = self._get_sequence_data() or {}
-        slot = self._label_slot(data, identity)
+        slot = self._find_account_slot(data, identity[0], identity[1])
         if slot is None:
             return result
-        backup = self._read_account_credentials(
-            slot, data["accounts"][slot].get("email", "")
-        )
+        backup = self._read_account_credentials(slot, identity[0])
         if backup == live or (
             oauth.credential_fingerprint(backup)
             == oauth.credential_fingerprint(live)
@@ -9652,10 +9650,12 @@ class ClaudeAccountSwitcher:
             current_account = str(active_account) if active_account is not None else None
             target_email = data["accounts"][target_account]["email"]
             to_ref = account_ref(int(target_account), target_email)
-            current_identity = self._get_current_account()
+            current_identity = self._live_account()
             if current_identity is not None:
                 current_email, current_org_uuid = current_identity
-                candidate_slot = self._label_slot(data, current_identity)
+                candidate_slot = self._find_account_slot(
+                    data, current_email, current_org_uuid
+                )
                 # The config's oauthAccount is a claim: it names another
                 # managed slot as the outgoing one only with a resolved lookup
                 # or a backup that matches the live bytes.
@@ -10081,11 +10081,7 @@ class ClaudeAccountSwitcher:
         elif current_account is None:
             from_ref = account_ref(None, current_identity[0])
         else:
-            # The slot's stored email: the config may name the pinned account.
-            left = data["accounts"].get(current_account, {})
-            from_ref = account_ref(
-                int(current_account), left.get("email") or current_identity[0]
-            )
+            from_ref = account_ref(int(current_account), current_identity[0])
         target_creds = self._read_target_credentials(
             target_account, target_email
         )
