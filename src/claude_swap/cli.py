@@ -1403,6 +1403,15 @@ Defaults live in settings.json in the backup root; flags override them.
             line = dimmed(line)
         print(f"{stamp}  {line}", flush=True)
 
+    def exit_auto(code: int) -> None:
+        # Text a failed write left buffered would make Python's exit flush exit 120.
+        for stream in filter(None, (sys.stdout, sys.stderr)):
+            try:
+                stream.flush()
+            except OSError:
+                os.dup2(os.open(os.devnull, os.O_WRONLY), stream.fileno())
+        sys.exit(code)
+
     try:
         switcher = ClaudeAccountSwitcher(debug=args.debug)
         if sys.platform != "win32":
@@ -1419,7 +1428,7 @@ Defaults live in settings.json in the backup root; flags override them.
         )
 
         if args.once:
-            sys.exit(engine.tick().value)
+            exit_auto(engine.tick().value)
 
         # Loop mode: SIGTERM (systemd stop) exits the loop cleanly.
         signal.signal(signal.SIGTERM, lambda *_: engine.stop())
@@ -1429,40 +1438,45 @@ Defaults live in settings.json in the backup root; flags override them.
                 if settings.weekly_threshold is not None
                 else ""
             )
-            print(
-                dimmed(
-                    f"Auto-switch running: threshold {pct_label(settings.threshold)}%"
-                    f"{weekly}, every {settings.interval_seconds:.0f}s"
-                    f"{' (dry-run)' if args.dry_run else ''} — Ctrl-C to stop"
+            # A lost line must not keep the loop from starting.
+            with contextlib.suppress(OSError):
+                print(
+                    dimmed(
+                        f"Auto-switch running: threshold {pct_label(settings.threshold)}%"
+                        f"{weekly}, every {settings.interval_seconds:.0f}s"
+                        f"{' (dry-run)' if args.dry_run else ''} — Ctrl-C to stop"
+                    )
                 )
-            )
             # Only here: --json and --once feed scripts and cron logs, and a
             # dry run never changes the login.
             if not args.dry_run and account_dialog_hint_due(
                 switcher.backup_dir, get_claude_settings_path()
             ):
-                print(
-                    muted(
-                        "Claude Code may pause open sessions after an account "
-                        "switch. For unattended use, run `cswap config set "
-                        "claude.disableAccountDialog true` before starting "
-                        "Claude Code, or set it to false to hide this note."
-                    ),
-                    file=sys.stderr,
-                )
-        sys.exit(engine.run_loop())
+                with contextlib.suppress(OSError):
+                    print(
+                        muted(
+                            "Claude Code may pause open sessions after an account "
+                            "switch. For unattended use, run `cswap config set "
+                            "claude.disableAccountDialog true` before starting "
+                            "Claude Code, or set it to false to hide this note."
+                        ),
+                        file=sys.stderr,
+                    )
+        exit_auto(engine.run_loop())
     except ClaudeSwitchError as e:
-        if args.json:
-            print(json.dumps(error_envelope(e)))
-        else:
-            error(f"Error: {e}")
-        sys.exit(1)
+        with contextlib.suppress(OSError):
+            if args.json:
+                print(json.dumps(error_envelope(e)))
+            else:
+                error(f"Error: {e}")
+        exit_auto(1)
     except KeyboardInterrupt:
-        print(
-            f"\n{dimmed('Auto-switch stopped')}",
-            file=sys.stderr if args.json else sys.stdout,
-        )
-        sys.exit(130)
+        with contextlib.suppress(OSError):
+            print(
+                f"\n{dimmed('Auto-switch stopped')}",
+                file=sys.stderr if args.json else sys.stdout,
+            )
+        exit_auto(130)
 
 
 def _config_command(argv: list[str]) -> None:
