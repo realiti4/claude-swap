@@ -9825,10 +9825,10 @@ class ClaudeAccountSwitcher:
         """Whether the slot's stored login is a later copy than ``live``
         (:func:`_is_later_copy`), so ``live`` must not be stored over it.
 
-        Never for a stored login that its ids or a probe give to another
-        account, since a date does not order two accounts' logins, nor for
-        one the server refused: a new sign-in may end sooner and must still
-        be saved.
+        Never for a stored login that its ids (not asked once a pin has run)
+        or a probe give to another account, since a date does not order two
+        accounts' logins, nor for one the server refused: a new sign-in may
+        end sooner and must still be saved.
 
         Raises :class:`CredentialReadError` when the stored login cannot be
         read, since it may be the later copy.
