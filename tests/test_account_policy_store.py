@@ -610,3 +610,135 @@ class TestTheJsonListPayloadCarriesPolicy(PolicyStoreBase):
         payload = self._payload(self._fleet(temp_home))
         for row in payload["accounts"]:
             assert "threshold" not in row
+            assert "weeklyThreshold" not in row
+
+
+class TestWeeklyThresholdStore(PolicyStoreBase):
+    """Per-account weekly threshold persistence, carry-over, JSON, and export."""
+
+    def test_writes_and_reads_weekly_threshold(self, temp_home: Path):
+        s = self._fleet(temp_home)
+        before = (s._get_sequence_data() or {})["lastUpdated"]
+        s.set_account_weekly_threshold("2", 50.0)
+        data = s._get_sequence_data() or {}
+        assert data["accounts"]["2"]["weeklyThreshold"] == pytest.approx(50.0)
+        assert isinstance(data["accounts"]["2"]["weeklyThreshold"], float)
+        assert data["lastUpdated"] != before
+        assert s._policy_from_data(data, "2") == AccountPolicy(weekly_threshold=50.0)
+        assert s.account_policies()["2"] == AccountPolicy(weekly_threshold=50.0)
+
+    def test_unset_pops_only_weekly_key_and_restores_record(self, temp_home: Path):
+        s = self._fleet(temp_home)
+        before = json.loads(s.sequence_file.read_text(encoding="utf-8"))["accounts"]["1"]
+        s.set_account_threshold("1", 70.0)
+        s.set_account_weekly_threshold("1", 85.0)
+        s.set_account_weekly_threshold("1", None)
+        assert "weeklyThreshold" not in self._record(s, "1")
+        assert self._record(s, "1")["threshold"] == pytest.approx(70.0)
+        s.set_account_threshold("1", None)
+        after = json.loads(s.sequence_file.read_text(encoding="utf-8"))["accounts"]["1"]
+        assert after == before
+
+    @pytest.mark.parametrize("bad", [40, 49.9, 100, "abc", float("nan"), float("inf"), True])
+    def test_invalid_weekly_value_raises_and_writes_nothing(self, temp_home: Path, bad):
+        s = self._fleet(temp_home)
+        before = s.sequence_file.read_bytes()
+        with pytest.raises(ValueError):
+            s.set_account_weekly_threshold("1", bad)
+        assert s.sequence_file.read_bytes() == before
+
+    @pytest.mark.parametrize(
+        "garbage", ["garbage", "", None, [], {}, True, float("nan"), float("inf"), 40, 100]
+    )
+    def test_unreadable_weekly_threshold_degrades_to_none(self, temp_home: Path, garbage):
+        s = self._fleet(temp_home)
+        data = s._get_sequence_data() or {}
+        data["accounts"]["1"]["weeklyThreshold"] = garbage
+        s.sequence_file.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        reloaded = s._get_sequence_data() or {}
+        assert s._policy_from_data(reloaded, "1") == AccountPolicy(weekly_threshold=None)
+
+    def test_swap_and_move_carry_weekly_threshold(self, temp_home: Path):
+        s = self._fleet(temp_home, count=3)
+        s.set_account_weekly_threshold("1", 80.0)
+        s.swap_accounts("1", "3")
+        assert self._record(s, "3")["weeklyThreshold"] == pytest.approx(80.0)
+        assert "weeklyThreshold" not in self._record(s, "1")
+        s.move_account("3", "5")
+        assert self._record(s, "5")["weeklyThreshold"] == pytest.approx(80.0)
+
+    def test_carried_settings_and_slot_refresh_keep_weekly_threshold(self, temp_home: Path):
+        s = self._fleet(temp_home, count=2)
+        s.set_account_weekly_threshold("2", 80.0)
+        record = self._record(s, "2")
+        assert ClaudeAccountSwitcher._carried_settings(record) == {"weeklyThreshold": 80.0}
+        (temp_home / ".claude" / ".credentials.json").write_text(
+            json.dumps({"claudeAiOauth": {"accessToken": "sk-2", "refreshToken": "rt-2"}})
+        )
+        (temp_home / ".claude.json").write_text(json.dumps({
+            "oauthAccount": {"emailAddress": "account-2@example.test", "accountUuid": "uuid-2"}
+        }))
+        s.add_account(slot=2)
+        assert s.account_policies()["2"] == AccountPolicy(weekly_threshold=80.0)
+
+    def test_export_omits_and_import_ignores_weekly_threshold(self, temp_home: Path):
+        import os
+        from unittest.mock import patch as _patch
+        from claude_swap.transfer import export_accounts, import_accounts
+
+        s = self._fleet(temp_home, count=2)
+        s.set_account_weekly_threshold("1", 80.0)
+        out_file = temp_home / "backup.cswap"
+        export_accounts(s, str(out_file))
+        envelope = json.loads(out_file.read_text(encoding="utf-8"))
+        for entry in envelope["accounts"]:
+            assert "weeklyThreshold" not in entry
+            entry["weeklyThreshold"] = 80.0
+        out_file.write_text(json.dumps(envelope), encoding="utf-8")
+
+        dst_home = temp_home.parent / "weekly-import-dst"
+        dst_home.mkdir()
+        with _patch("pathlib.Path.home", return_value=dst_home), \
+             _patch.dict(os.environ, {"HOME": str(dst_home)}):
+            dst = ClaudeAccountSwitcher()
+            dst.platform = Platform.LINUX
+            dst._setup_directories()
+            dst._init_sequence_file()
+            import_accounts(dst, str(out_file))
+            seq = dst._get_sequence_data() or {}
+            for num, record in seq["accounts"].items():
+                assert "weeklyThreshold" not in record
+                assert dst._policy_from_data(seq, num).weekly_threshold is None
+
+    def test_snapshot_and_json_list_carry_weekly_threshold(self, temp_home: Path):
+        s = self._fleet(temp_home)
+        s.set_account_weekly_threshold("2", 50.0)
+        snap = s.accounts_snapshot()
+        assert next(a for a in snap.accounts if a.number == "2").policy == AccountPolicy(
+            weekly_threshold=50.0
+        )
+        payload = s.list_accounts(json_output=True, fetch=set())
+        row2 = next(r for r in payload["accounts"] if r["number"] == 2)
+        row1 = next(r for r in payload["accounts"] if r["number"] == 1)
+        assert row2["weeklyThreshold"] == pytest.approx(50.0)
+        assert "threshold" not in row2
+        assert "weeklyThreshold" not in row1
+
+    def test_clearing_weekly_threshold_names_active_fallback(
+        self, temp_home: Path, capsys
+    ):
+        from claude_swap.settings import set_setting
+
+        s = self._fleet(temp_home)
+        s.set_account_weekly_threshold("2", 80.0)
+        capsys.readouterr()
+        s.set_account_weekly_threshold("2", None)
+        out = capsys.readouterr().out
+        assert "threshold" in out.lower()
+
+        set_setting(s.backup_dir, "autoswitch.weeklyThreshold", "97")
+        s.set_account_weekly_threshold("2", 80.0)
+        capsys.readouterr()
+        s.set_account_weekly_threshold("2", None)
+        out = capsys.readouterr().out
+        assert "97%" in out

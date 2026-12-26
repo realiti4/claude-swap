@@ -220,3 +220,88 @@ class TestNextBestRanksEachAccountOnItsOwnLine:
                 "user2@example.com"
             )
             assert "5h  50% used (line 60%)" in self._row(plain, "user2@example.com")
+
+
+class TestWeeklyLineDisplay:
+    """Weekly threshold badges, per-account bar ticks, and Next best ranking."""
+
+    def test_card_and_mini_show_weekly_badge(self):
+        acc = with_policy(
+            make_account(2, active=True, alias="dev"), weekly_threshold=50.0
+        )
+        assert "wk 50%" in card(acc).splitlines()[0]
+        assert "wk 50%" in mini(acc)
+
+    def test_both_threshold_and_weekly_badges_render_together(self):
+        acc = with_policy(
+            make_account(2, active=True, alias="dev"),
+            threshold=60.0,
+            weekly_threshold=82.5,
+        )
+        header = card(acc).splitlines()[0]
+        assert "th 60%" in header and "wk 82.5%" in header
+        row = mini(acc)
+        assert "th 60%" in row and "wk 82.5%" in row
+
+    def test_card_bar_ticks_follow_accounts_own_lines(self):
+        from claude_swap.usage_bars import BAR_TICK
+
+        acc = with_policy(
+            make_account(2, active=True, entry=make_entry(10.0, 10.0)),
+            weekly_threshold=50.0,
+        )
+        lines = account_card_text(acc, 80, threshold=90.0, now=NOW).plain.splitlines()
+        five_row = next(line for line in lines if line.strip().startswith("5h "))
+        seven_row = next(line for line in lines if line.strip().startswith("7d "))
+        assert seven_row.index(BAR_TICK) < five_row.index(BAR_TICK)
+
+    def test_card_without_threshold_draws_no_ticks_even_with_policy(self):
+        from claude_swap.usage_bars import BAR_TICK
+
+        acc = with_policy(
+            make_account(2, active=True, entry=make_entry(10.0, 10.0)),
+            threshold=60.0,
+            weekly_threshold=50.0,
+        )
+        rendered = account_card_text(acc, 80, now=NOW).plain
+        assert BAR_TICK not in rendered
+
+
+@pytest.mark.asyncio
+class TestNextBestRanksEachAccountOnItsOwnWeeklyLine:
+    """Next best uses each account's own weekly line for ranking and labels."""
+
+    async def test_weekly_line_orders_and_labels_candidates(
+        self, tmp_path, fake_engine
+    ):
+        (tmp_path / "settings.json").write_text(json.dumps({
+            "schemaVersion": 1,
+            "autoswitch": {"threshold": 90},
+        }))
+        switcher = FakeSwitcher(
+            [
+                make_account(1, active=True, entry=make_entry(91.0, 20.0)),
+                with_policy(
+                    make_account(2, entry=make_entry(10.0, 45.0)),
+                    weekly_threshold=50.0,
+                ),
+                make_account(3, entry=make_entry(10.0, 60.0)),
+            ],
+            tmp_path,
+        )
+        app = make_app(switcher)
+        async with app.run_test(size=(100, 40)) as pilot:
+            await settle(pilot)
+            await pilot.press("g")
+            await pilot.pause()
+            await settle(pilot)
+            from textual.widgets import Static
+
+            plain = app.screen.query_one("#candidates", Static).render().plain
+            assert plain.index("user3@example.com") < plain.index(
+                "user2@example.com"
+            )
+            row2 = next(line for line in plain.splitlines() if "user2@example.com" in line)
+            row3 = next(line for line in plain.splitlines() if "user3@example.com" in line)
+            assert "7d  45% used (line 50%)" in row2
+            assert "(line" not in row3

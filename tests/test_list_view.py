@@ -140,6 +140,21 @@ class TestRows:
         )
         assert five.index(BAR_TICK) < seven.index(BAR_TICK)
 
+    def test_account_bar_layout_applies_per_account_weekly_line(self):
+        from claude_swap.models import AccountPolicy
+        from claude_swap.switcher import _account_bar_layout
+
+        printer._colors_enabled = False
+        base = _layout(threshold=90.0, weekly_threshold=None)
+        acc_layout = _account_bar_layout(base, AccountPolicy(weekly_threshold=50.0))
+        five, seven = _usage_entry_lines(
+            UsageEntry(last_good=_measured(10.0, 10.0), fetched_at=time.time()),
+            None,
+            2,
+            acc_layout,
+        )
+        assert seven.index(BAR_TICK) < five.index(BAR_TICK)
+
     def test_passed_window_draws_an_empty_bar(self):
         printer._colors_enabled = False
         usage = {"five_hour": {"pct": 50.0, "resets_at": _iso_in(-60)}}
