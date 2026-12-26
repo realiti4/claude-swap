@@ -22,6 +22,7 @@ from claude_swap import oauth
 from claude_swap.json_output import USAGE_FOREIGN_CREDENTIAL, USAGE_TOKEN_EXPIRED
 from claude_swap.exceptions import (
     AccountNotFoundError,
+    ClaudeCodeLockTimeout,
     ClaudeSwitchError,
     ConfigError,
     CredentialReadError,
@@ -18164,3 +18165,235 @@ class TestStoredConfigNamesItsOwnSlot:
         assert switcher._config_naming_slot(
             "{torn", "1", "one@example.com"
         ) == "{torn"
+
+
+class TestALoginLandsInItsOwnSlot:
+    """A drifted live login the server attributes to another managed account
+    is stored in that account's slot. The resync runs for slot 2 and the
+    server names slot 1."""
+
+    PROFILE = {
+        "uuid": "u-1", "email": "c@example.com", "organizationUuid": "o-1",
+    }
+    UNMANAGED = {
+        "uuid": "u-9", "email": "z@example.com", "organizationUuid": "o-9",
+    }
+    IDS = {"1": ("c@example.com", "o-1")}
+    SIGNED_IN = 90_000_000_000_000
+
+    @pytest.fixture
+    def s(self, temp_home: Path, mock_claude_config: Path,
+          sample_sequence_data: dict) -> ClaudeAccountSwitcher:
+        accounts = sample_sequence_data["accounts"]
+        accounts["1"].update(email="c@example.com", uuid="u-1",
+                             organizationUuid="o-1")
+        accounts["2"].update(email="b@example.com", uuid="u-2",
+                             organizationUuid="o-2")
+        sample_sequence_data["activeAccountNumber"] = 2
+        switcher = ClaudeAccountSwitcher()
+        switcher._setup_directories()
+        switcher._write_json(switcher.sequence_file, sample_sequence_data)
+        return switcher
+
+    @classmethod
+    def _blob(cls, refresh, signed_in=0, access_expires=2_000):
+        """A login ``signed_in`` ms after ``SIGNED_IN``."""
+        return json.dumps({"claudeAiOauth": {
+            "accessToken": f"sk-{refresh}", "refreshToken": refresh,
+            "expiresAt": 99_000_000_000_000 + access_expires,
+            "refreshTokenExpiresAt": cls.SIGNED_IN + signed_in,
+        }})
+
+    def _resync(self, s, live, profile=PROFILE):
+        with patch("claude_swap.oauth.fetch_oauth_profile",
+                   return_value=profile) as probe:
+            s._resync_rotated_backup("2", "b@example.com", "o-2", live)
+        return probe
+
+    def _strike(self, s, condemned=None):
+        s._usage_store.record({"1": FetchRecord(
+            error="invalid_grant",
+            struck_fp=condemned and oauth.credential_fingerprint(condemned),
+        )}, self.IDS)
+
+    def _owner_backup(self, s):
+        return s._read_account_credentials("1", "c@example.com")
+
+    def test_the_login_is_stored_in_the_slot_that_owns_it(self, s):
+        live = self._blob("rt-live")
+        labelled = self._blob("rt-labelled")
+        s._write_account_credentials("2", "b@example.com", labelled)
+        s._write_credentials(live)
+
+        self._resync(s, live)
+
+        assert self._owner_backup(s) == live
+        assert s._read_account_credentials("2", "b@example.com") == labelled
+        assert s._get_sequence_data()["activeAccountNumber"] == 2
+
+    @pytest.mark.parametrize("stamp", [0, 427, -427])
+    def test_a_healthy_owner_keeps_its_own_login(self, s, stamp):
+        kept = self._blob("rt-current")
+        s._write_account_credentials("1", "c@example.com", kept)
+        previous = self._blob("rt-previous", stamp, access_expires=1_000)
+
+        assert s._adopt_login_into_owner("2", previous, self.PROFILE) is False
+
+        assert self._owner_backup(s) == kept
+
+    def test_a_dead_owner_takes_the_login_and_leaves_quarantine(self, s):
+        s._write_account_credentials("1", "c@example.com", self._blob("rt-dead"))
+        self._strike(s)
+        live = self._blob("rt-live", access_expires=1_000)
+
+        self._resync(s, live)
+
+        assert self._owner_backup(s) == live
+        assert s._usage_store.entries(self.IDS)["1"].auth_dead_strikes == 0
+
+    def test_a_dead_owner_keeps_a_newer_stored_login(self, s):
+        dead = self._blob("rt-dead")
+        s._write_account_credentials("1", "c@example.com", dead)
+        self._strike(s, dead)
+
+        older = self._blob("rt-older", -8_000)
+        assert s._adopt_login_into_owner("2", older, self.PROFILE) is True
+
+        assert self._owner_backup(s) == dead
+        assert s._slot_token_dead("1", "c@example.com")
+
+    def test_a_login_the_owner_already_holds_is_not_written_again(self, s):
+        live = self._blob("rt-live")
+        assert s._adopt_login_into_owner("2", live, self.PROFILE) is True
+
+        with patch.object(s, "_write_account_credentials") as write:
+            assert s._adopt_login_into_owner("2", live, self.PROFILE) is True
+
+        write.assert_not_called()
+
+    def test_a_slot_with_no_strike_costs_no_credential_read(self, s):
+        with patch.object(s, "_read_account_credentials_ex") as read:
+            assert s._slot_token_dead("1", "c@example.com") is False
+
+        read.assert_not_called()
+
+    def test_a_condemned_login_is_not_taken_back(self, s):
+        kept = self._blob("rt-kept")
+        s._write_account_credentials("1", "c@example.com", kept)
+        condemned = self._blob("rt-condemned", 8_000)
+        self._strike(s, condemned)
+
+        assert s._adopt_login_into_owner("2", condemned, self.PROFILE) is False
+
+        assert self._owner_backup(s) == kept
+
+    def test_a_later_sign_in_replaces_a_healthy_login(self, s):
+        s._write_account_credentials("1", "c@example.com", self._blob("rt-old"))
+        live = self._blob("rt-new", 8_000, access_expires=1_000)
+
+        self._resync(s, live)
+
+        assert self._owner_backup(s) == live
+
+    def test_a_renewal_of_the_stored_login_reaches_the_owner(self, s):
+        self._resync(s, self._blob("rt-live", access_expires=1_000))
+        renewed = self._blob("rt-renewed", 427)
+        s._write_credentials(renewed)
+
+        self._resync(s, renewed)
+
+        assert self._owner_backup(s) == renewed
+
+    def test_an_unreadable_owner_backup_is_kept_and_tried_again(
+        self, s, monkeypatch
+    ):
+        kept = self._blob("rt-old")
+        s._write_account_credentials("1", "c@example.com", kept)
+        live = self._blob("rt-new", 8_000)
+
+        with monkeypatch.context() as m:
+            m.setattr(s, "_read_account_credentials_ex",
+                      lambda *a, **k: ("", True))
+            self._resync(s, live)
+        assert self._owner_backup(s) == kept
+
+        probe = self._resync(s, live)
+
+        probe.assert_not_called()
+        assert self._owner_backup(s) == live
+
+    @pytest.mark.parametrize("signed_in, written", [
+        (10_000, False), (50_000, True),
+    ], ids=["a-renewal", "another-sign-in"])
+    def test_a_renewal_made_while_the_server_was_asked_is_not_stored_behind(
+        self, s, signed_in, written
+    ):
+        kept = self._blob("rt-kept")
+        s._write_account_credentials("1", "c@example.com", kept)
+        asked_for = self._blob("rt-a", 10_000)
+        s._write_credentials(self._blob("rt-b", signed_in))
+
+        stored = s._adopt_login_into_owner("2", asked_for, self.PROFILE)
+
+        assert stored is written
+        assert self._owner_backup(s) == (asked_for if written else kept)
+
+    def test_a_busy_claude_lock_leaves_the_login_for_the_next_pass(self, s):
+        live = self._blob("rt-live")
+        s._write_credentials(live)
+
+        with patch("claude_swap.switcher.claude_credentials_lock",
+                   side_effect=ClaudeCodeLockTimeout("held")):
+            self._resync(s, live)
+        assert not self._owner_backup(s)
+
+        probe = self._resync(s, live)
+
+        probe.assert_not_called()
+        assert self._owner_backup(s) == live
+
+    @pytest.mark.parametrize("how", ["owner-removed", "backup-replaced"])
+    def test_a_change_during_the_lock_wait_stops_the_write(self, s, how):
+        live = self._blob("rt-live")
+        s._write_credentials(live)
+        added = self._blob("rt-added")
+
+        @contextlib.contextmanager
+        def lock():
+            if how == "owner-removed":
+                s.remove_account("1", assume_yes=True)
+            else:
+                s._write_account_credentials("1", "c@example.com", added)
+            yield
+
+        with patch("claude_swap.switcher.claude_credentials_lock", lock):
+            assert s._adopt_login_into_owner("2", live, self.PROFILE) is False
+
+        assert self._owner_backup(s) == (
+            "" if how == "owner-removed" else added
+        )
+
+    def test_one_uuid_in_two_organisations(self, s):
+        data = {"accounts": {
+            "1": {"uuid": "u-1", "organizationUuid": "o-a"},
+            "2": {"uuid": "u-1", "organizationUuid": "o-b"},
+        }}
+
+        owner = s._slot_owning_resolved_identity
+        assert owner(data, {"uuid": "u-1", "organizationUuid": "o-b"}) == "2"
+        assert owner(data, {"uuid": "u-1"}) is None
+
+    def test_an_account_no_slot_has_is_warned_about_once(self, s, caplog):
+        live = self._blob("rt-live")
+        s._write_credentials(live)
+
+        with patch.object(s, "_write_account_credentials") as write, \
+             patch("claude_swap.switcher.claude_credentials_lock") as lock, \
+             caplog.at_level(logging.WARNING, logger="claude-swap"):
+            self._resync(s, live, self.UNMANAGED)
+            self._resync(s, live, self.UNMANAGED)
+            assert s._adopt_login_into_owner("2", live, self.UNMANAGED) is False
+
+        write.assert_not_called()
+        lock.assert_not_called()
+        assert caplog.text.count("resolves to a different account") == 1
