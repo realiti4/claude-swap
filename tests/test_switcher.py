@@ -1508,6 +1508,53 @@ class TestAliasCommand:
         assert switcher.list_aliases() == []
 
 
+@pytest.mark.parametrize(
+    "setter, args, field, expected",
+    [
+        ("set_alias", ("2", "dev"), "alias", "dev"),
+        ("unset_alias", ("2",), "alias", None),
+        ("set_account_threshold", ("2", 85), "threshold", 85),
+        ("set_account_priority", ("2", 5), "priority", 5),
+        ("set_account_disabled", ("2", True), "disabled", True),
+    ],
+)
+def test_a_setting_keeps_a_change_written_under_the_lock(
+    temp_home: Path, sample_sequence_data: dict, setter, args, field, expected
+):
+    """The setter reads and writes under the account lock, so it does not undo
+    what the lock's holder writes after its own read."""
+    import threading
+
+    from claude_swap.locking import FileLock
+
+    sample_sequence_data["accounts"]["2"]["alias"] = "old"
+    switcher = ClaudeAccountSwitcher()
+    switcher._setup_directories()
+    switcher._write_json(switcher.sequence_file, sample_sequence_data)
+    errors = []
+
+    def run():
+        try:
+            getattr(switcher, setter)(*args)
+        except BaseException as e:
+            errors.append(e)
+
+    thread = threading.Thread(target=run, daemon=True)
+    with FileLock(switcher.lock_file):
+        data = switcher._get_sequence_data()
+        thread.start()
+        thread.join(0.5)
+        data["accounts"]["1"]["alias"] = "other"
+        switcher._write_json(switcher.sequence_file, data)
+    thread.join(20)
+
+    assert not thread.is_alive()
+    assert errors == []
+    accounts = switcher._get_sequence_data()["accounts"]
+    assert accounts["1"].get("alias") == "other"
+    assert accounts["2"].get(field) == expected
+
+
 class TestDirectorySetup:
     """Test directory setup."""
 
