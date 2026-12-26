@@ -4259,9 +4259,10 @@ class ClaudeAccountSwitcher:
             account.get("organizationUuid", "") or "",
         )
         held = None
-        if self._pin_named(named):
-            # The recorded slot may be this profile's own switch. A grant the
-            # default store holds is that login's whatever the record says.
+        if self._pin_named(named) or pin.was_pinned_here(self, account):
+            # A pin's name, or one a clear left, says nothing, and the recorded
+            # slot may be this profile's own switch. A grant the default store
+            # holds is that login's whatever either says.
             from claude_swap.session import read_config_dir_credentials
 
             try:

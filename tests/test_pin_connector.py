@@ -1495,6 +1495,34 @@ def test_a_live_store_that_cannot_be_read_is_not_the_left_names_login(
     assert "Claude Code is using" not in capsys.readouterr().out
 
 
+def test_another_profile_spends_no_grant_the_default_login_holds_under_a_left_name(
+        switcher, port, monkeypatch, temp_home):
+    """``cswap add`` files account 3's login into its slot, and the config keeps
+    the name of account 2."""
+    left_by_a_clear(switcher, port, monkeypatch, "3x")
+    server(monkeypatch, {"sk-3x": says("3")})
+    switcher.add_account()
+    assert read(switcher._get_claude_config_path())["oauthAccount"] == who("2")
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(temp_home / "second"))
+    posted = []
+
+    def renew(credentials, *_a, **_kw):
+        posted.append(oauth.extract_oauth_data(credentials)["refreshToken"])
+        return oauth.RefreshOutcome(None, "invalid_grant")
+
+    def fetch(num, email, credentials, *_a, refresh_via=None, **_kw):
+        if refresh_via:  # as for an expired login
+            refresh_via(num, email, credentials)
+        return oauth.UsageOutcome({})
+
+    monkeypatch.setattr(oauth, "try_refresh_oauth_credentials", renew)
+    monkeypatch.setattr(oauth, "try_fetch_usage_for_account", fetch)
+
+    switcher.usage_entries_by_account()
+
+    assert "rt-3x" not in posted
+
+
 def test_a_switch_away_without_a_lookup_keeps_an_ever_pinned_slot(
         switcher, monkeypatch, set_by):
     """The login in use is newer than slot 2's stored one."""

@@ -291,6 +291,11 @@ def _once_pinned(switcher):
         key in listed for key in _name_keys(account))
 
 
+def was_pinned_here(switcher, account: dict) -> bool:
+    """Whether an ``oauthAccount`` names an account once pinned here."""
+    return _once_pinned(switcher)(account)
+
+
 def names_once_pinned(switcher, identity: tuple[str, str, str]) -> bool:
     """Whether ``identity``, what this terminal's config names, is an account
     once pinned here that nothing on this machine shows the live login to be.
