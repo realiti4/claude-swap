@@ -298,8 +298,16 @@ class PollEvent(AutoSwitchEvent):
             fields["weeklyThreshold"] = self.weekly_threshold
         return fields
 
+    def _shown_windows(self, num: str) -> dict[str, float]:
+        """``windows[num]`` as the printed line names them: an idle 5h is left
+        out unless it is the only window there. The JSON keeps every window."""
+        wins = self.windows.get(num, {})
+        if len(wins) > 1 and wins.get(oauth.FIVE_HOUR_LABEL) == 0:
+            return {k: v for k, v in wins.items() if k != oauth.FIVE_HOUR_LABEL}
+        return wins
+
     def _describe(self, num: str) -> str:
-        wins = self.windows.get(num)
+        wins = self._shown_windows(num)
         if wins:
             return " · ".join(f"{name} {pct:.0f}%" for name, pct in wins.items())
         h = self.headroom.get(num)
@@ -314,7 +322,7 @@ class PollEvent(AutoSwitchEvent):
         num = self.active.get("number")
         h = self.headroom.get(str(num))
         line = self.threshold
-        wins = self.windows.get(str(num))
+        wins = self._shown_windows(str(num))
         if wins:
             # Name the binding window and quote ITS line: "93% used (switch
             # at 85%)" reads as a contradiction once the weekly window has a

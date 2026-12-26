@@ -1405,6 +1405,42 @@ def build_usage_result(data: dict) -> dict | None:
 FIVE_HOUR_LABEL = "5h"
 
 
+def five_hour_live(usage: dict | str | None) -> bool:
+    """Whether the reading carries a RUNNING 5-hour window: a utilization above 0.
+
+    Absent, null and ``{0, ...}`` are not running; a reset time is not
+    required, since the API may withhold it. The plan name never decides this.
+
+    shortcut: a window that rounds to 0% is treated as not running until the
+    reported figure rises above 0, upgrade when the API names a removed window.
+    """
+    window = usage.get("five_hour") if isinstance(usage, dict) else None
+    pct = window.get("pct") if isinstance(window, dict) else None
+    return isinstance(pct, (int, float)) and pct > 0
+
+
+def display_usage(
+    usage: dict | str | None, also: tuple[str, ...] = ("scoped", "spend", "rejected")
+) -> dict | str | None:
+    """``usage`` as a view draws it: a 5h window that is not running is left out
+    when a 7d figure, or one of the ``also`` keys that view draws, is there to
+    show. A window reported without a figure (``pct`` None) is unknown, not
+    idle: it stays."""
+    if (
+        isinstance(usage, dict)
+        and "five_hour" in usage
+        and not five_hour_live(usage)
+        and (
+            (usage.get("seven_day") or {}).get("pct") is not None
+            or any(usage.get(k) for k in also)
+        )
+    ):
+        window = usage["five_hour"]
+        if not (isinstance(window, dict) and "pct" in window and window["pct"] is None):
+            return {k: v for k, v in usage.items() if k != "five_hour"}
+    return usage
+
+
 # Label of the window a refused header probe adds (see relevant_windows).
 REJECTED_LABEL = "rejected"
 

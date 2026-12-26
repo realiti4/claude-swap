@@ -329,8 +329,10 @@ class AutoScreen(Screen):
             line = (
                 acc.policy.threshold if acc.policy.threshold is not None else threshold
             )
+            # An idle 5h is named only when it is all the engine reads here.
             binding = binding_window(
-                oauth.relevant_windows(acc.usage.last_good, models),
+                oauth.relevant_windows(oauth.display_usage(acc.usage.last_good), models)
+                or oauth.relevant_windows(acc.usage.last_good, models),
                 line,
                 weekly,
                 scale=threshold,
