@@ -746,7 +746,7 @@ def test_the_guard_receives_the_triple_THAT_WAS_READ_not_a_rebuild(
     got: list = []
     monkeypatch.setattr(
         type(s), "_reject_identity_drift_since_verify",
-        lambda self, verified, config, server_named: got.append(verified),
+        lambda self, verified, config: got.append(verified),
     )
     monkeypatch.setattr(type(s), "_get_current_identity_triple", lambda self: read)
     with patch.object(s, "_read_capture_credentials", return_value=CREDS), \
