@@ -63,6 +63,7 @@ from claude_swap.poll_policy import (
     RESET_SLACK_S,
     binding_pct,
 )
+from claude_swap.session import session_identity_drifted
 from claude_swap.settings import (
     AutoSwitchSettings,
     atomic_write_json,
@@ -2864,12 +2865,37 @@ class AutoSwitchEngine:
             state["leftTrigger"] = trigger
             atomic_write_json(self.state_path, state)
 
+        warnings = list(result.get("warnings", []))
+        # A `cswap run` session has its own login, which a switch cannot reach.
+        # `_freshen_target` asks about the account switched to; this asks about
+        # the one left. A profile signed in to another account since (`/login`)
+        # is not on it.
+        departing = result.get("from") or {}
+        dep_num, dep_email = departing.get("number"), departing.get("email")
+        if dep_num and dep_email:
+            try:
+                org = self.switcher.account_identity(str(dep_num))["organizationUuid"]
+                profile = self.switcher._session_dir(str(dep_num), dep_email)
+                pids = (
+                    []
+                    if session_identity_drifted(profile, dep_email, org)
+                    else self.switcher.live_session_pids_for(str(dep_num), dep_email)
+                )
+            except Exception:  # noqa: BLE001 (a warning must never fail a switch)
+                pids = []
+            if pids:
+                warnings.append(
+                    f"`cswap run` session(s) still on Account-{dep_num} "
+                    f"(PID {', '.join(str(p) for p in pids)}): a switch changes "
+                    "the default login only, so they stay on that account. To "
+                    "move one, exit it and start `cswap run` with another account."
+                )
         self._emit(
             SwitchEvent(
                 trigger=trigger,
                 from_ref=result.get("from"),
                 to_ref=result.get("to"),
-                warnings=result.get("warnings", []),
+                warnings=warnings,
             )
         )
         return TickOutcome.SWITCHED
