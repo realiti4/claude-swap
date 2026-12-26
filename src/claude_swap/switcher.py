@@ -936,20 +936,15 @@ class ClaudeAccountSwitcher:
         possibly-stale plaintext fallback anyway.
         """
         active = self._read_active_credentials()
-        # A MANAGED API KEY IS NOT OURS TO REFUSE. It has no generation to
-        # supersede, and its real door is `--add-token`, which
-        # `_reject_live_api_key_capture` names when `add_account` runs it right
-        # after this read. Raising here reaches the user with a remedy for a
-        # different cause AND hides the one that would work: on a session with
-        # no GUI the Keychain does not become readable inside this process, so
-        # the correct message is never printed at all.
+        # A managed API key is left to `_reject_live_api_key_capture`, which
+        # `add_account` runs right after this read and which names
+        # `cswap add-token`. A key has no generation to supersede, and in a
+        # session with no GUI the Keychain stays unreadable for this process,
+        # so a refusal here would be the only message the user gets.
         if active.degraded and not looks_like_api_key(active.value or ""):
-            # SAYS WHAT IS KNOWN IN EVERY ARM. Two of the reachable ones have
-            # nothing readable at all, so a message about a readable fallback
-            # would be vacuous there. What holds throughout is that a capture
-            # taken from a degraded read is either empty or possibly already
-            # superseded: with no GUI Claude Code writes the plaintext file
-            # itself, and then the fallback IS the live generation.
+            # The message has to hold for every degraded read: some leave a
+            # readable plaintext copy, which may be superseded, and some leave
+            # nothing readable at all.
             raise CredentialReadError(
                 "The OAuth Keychain read failed, so a capture now would "
                 "either store nothing or store a possibly superseded "
