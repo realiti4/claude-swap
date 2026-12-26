@@ -814,7 +814,9 @@ def run(
         answer = pin_package.ask("pin_state", switcher)
         if answer is None:
             left = _port_keys() or pinned_identity(switcher)
-            answer = ("NOT-OK", "a pin is left that cannot be checked") if left \
+            # A package that is there and said nothing has judged nothing.
+            word = "UNKNOWN" if pin_package.installed() else "NOT-OK"
+            answer = (word, "a pin is left that cannot be checked") if left \
                 else ("OK", "nothing wired, nothing recorded")
         print(answer[0])
         print(answer[1], file=sys.stderr)

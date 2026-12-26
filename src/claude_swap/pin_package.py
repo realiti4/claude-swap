@@ -15,10 +15,15 @@ if TYPE_CHECKING:
 _logger = logging.getLogger("claude-swap")
 
 
+def installed() -> bool:
+    """Whether there is a ``cswap_pin`` to ask, working or not."""
+    return importlib.util.find_spec("cswap_pin") is not None
+
+
 def ask(name: str, *args, **kwargs):
     """``cswap_pin.proxy.<name>(*args, **kwargs)``; None with no package or on failure."""
     try:
-        if importlib.util.find_spec("cswap_pin") is None:
+        if not installed():
             return None
         from cswap_pin import proxy
 

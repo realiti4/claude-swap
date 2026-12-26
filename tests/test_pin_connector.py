@@ -1746,11 +1746,18 @@ def test_ensure_takes_the_packages_false_as_final(switcher, port, monkeypatch, h
     assert ("CSWAP_PIN_PORT" in read(path)["env"]) is not healed
 
 
-@pytest.mark.parametrize("answer", [("OK", "serving"), None])
-def test_state_is_the_packages_verdict_else_one_word(switcher, monkeypatch, capsys, answer):
-    stand_in(monkeypatch, pin_state=lambda _s: answer)
+@pytest.mark.parametrize("answer, installed, word", [
+    (("OK", "serving"), True, "OK"),
+    (None, True, "UNKNOWN"),
+    (None, False, "NOT-OK"),
+])
+def test_state_is_the_packages_verdict_else_one_word(
+        switcher, monkeypatch, capsys, answer, installed, word):
+    """A pin is left: the record stands."""
+    if installed:
+        stand_in(monkeypatch, pin_state=lambda _s: answer)
     assert pin.run(switcher, None, state=True) == 0
-    assert capsys.readouterr().out == ("OK\n" if answer else "NOT-OK\n")
+    assert capsys.readouterr().out == f"{word}\n"
 
 
 def pin_command(*argv: str, on_windows: bool = False) -> int:
