@@ -490,22 +490,29 @@ def test_a_failed_write_of_the_recorded_slot_stops_the_switch(
     assert machine.s._get_claude_config_path().read_text() == config
 
 
-@pytest.mark.parametrize("expiry", [
-    {},  # a setup token
-    {"expiresAt": "soon"}, {"expiresAt": None}, {"expiresAt": 10**400},
-    {"expiresAt": FAR + 2},  # the live login's own
-], ids=["none", "text", "null", "too-large", "equal"])
-def test_a_switch_keeps_a_stored_login_not_shown_to_be_older(machine, expiry):
+@pytest.mark.parametrize("held, dropped", [
+    ({}, ""),  # a setup token
+    ({"expiresAt": "soon"}, ""), ({"expiresAt": None}, ""),
+    ({"expiresAt": 10**400}, ""),
+    ({"expiresAt": FAR + 2}, ""),  # the live login's own
+    # An earlier expiry, but no refresh token to replace the stored one with.
+    ({"refreshToken": "rt-a-1", "expiresAt": FAR + 1}, "refreshToken"),
+], ids=["none", "text", "null", "too-large", "equal", "no-refresh-token"])
+def test_a_switch_keeps_a_stored_login_not_shown_to_be_older(
+    machine, held, dropped
+):
     """Only the server can say the live login is A's."""
-    stored = json.dumps({"claudeAiOauth": {"accessToken": "at-a-1"} | expiry})
+    stored = json.dumps({"claudeAiOauth": {"accessToken": "at-a-1"} | held})
     machine.store("a", stored)
-    live = login("a", 2)
+    payload = json.loads(login("a", 2))["claudeAiOauth"]
+    payload.pop(dropped, None)
+    live = json.dumps({"claudeAiOauth": payload})
     machine.s._write_credentials(live)
 
     said = " ".join(machine.s.switch_to("3", json_output=True)["warnings"])
 
     assert machine.s._read_account_credentials("1", "a@example.com") == stored
-    assert token_of(live) in machine.set_aside()
+    assert live in machine.set_aside()
     assert "is not shown to be the newer login" in said
 
 

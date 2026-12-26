@@ -9877,7 +9877,9 @@ class ClaudeAccountSwitcher:
                     stored = oauth.extract_oauth_data(backup) or {}
                     try:
                         live = oauth.extract_oauth_data(original_creds)
-                        newer = float(live["expiresAt"]) > float(stored["expiresAt"])
+                        newer = bool(live["refreshToken"]) and (
+                            float(live["expiresAt"]) > float(stored["expiresAt"])
+                        )
                     except (KeyError, TypeError, ValueError, OverflowError):
                         newer = False
                     if unreadable or not newer and (
