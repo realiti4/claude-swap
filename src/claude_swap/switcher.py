@@ -6785,14 +6785,17 @@ class ClaudeAccountSwitcher:
                                     )
                                 # The config names the pinned account whoever
                                 # signed in: this may be another's login. So
-                                # may one whose ids say nothing.
+                                # may one whose ids say nothing, and one under
+                                # a name that a pin clear left.
                                 held = oauth.extract_oauth_data(current) or {}
                                 if (
                                     held.get("refreshToken")
                                     and oauth.credential_fingerprint(current) not in (
                                         backup_fp, oauth.credential_fingerprint(refresh_input))
                                     and (pin.pinned_identity(self) == (email, org_uuid)
-                                         or pin.without_pinned_ids(self, current) != current)
+                                         or pin.without_pinned_ids(self, current) != current
+                                         or (named := self._get_current_identity_triple())
+                                         and pin.names_once_pinned(self, named))
                                 ):
                                     try:
                                         self._stash_live_credential(

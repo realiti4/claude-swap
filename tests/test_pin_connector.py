@@ -662,11 +662,11 @@ def test_removing_the_pinned_account_goes_through_a_clear_that_names_nobody(
     assert pin._raw_pin_record(switcher) is None
 
 
-def left_by_a_clear(switcher, port, monkeypatch, login: str) -> None:
+def left_by_a_clear(switcher, port, monkeypatch, login: str, **claims) -> None:
     """``login`` is signed in and the server says nothing: the clear leaves the
     config naming slot 2, the old pin."""
     add_third_slot(switcher)
-    sign_in(switcher, login)
+    sign_in(switcher, login, **claims)
     path = switcher._get_claude_config_path()
     wire(switcher, path, port())
     server(monkeypatch, {})
@@ -1258,6 +1258,35 @@ def test_a_usage_pass_keeps_an_ever_pinned_slot_and_the_login_apart(
     assert "rt-rotated" not in stored(switcher, "2")
     assert read(switcher.sequence_file)["activeAccountNumber"] == 1
     assert read(switcher._get_claude_config_path())["oauthAccount"] == who("1")
+
+
+@pytest.mark.parametrize("copy_fails", [False, True])
+# Slot 2's stored login is renewed, or still valid and copied over.
+@pytest.mark.parametrize("slot2_expires", [2_000, 9_999_999_999_000])
+def test_a_usage_pass_keeps_the_login_a_left_name_covers(
+        switcher, port, monkeypatch, slot2_expires, copy_fails):
+    """A third account's expired login, without ids, under the name the clear
+    left: the pass takes it for slot 2's."""
+    left_by_a_clear(switcher, port, monkeypatch, "3x", expiresAt=1_000)
+    switcher._write_account_credentials(
+        "2", who("2")["emailAddress"], json.dumps({"claudeAiOauth": {
+            "accessToken": "sk-2", "refreshToken": "rt-2",
+            "expiresAt": slot2_expires}}))
+    live = switcher._read_credentials()
+    if copy_fails:
+        def refuse(*_a):
+            raise OSError("no space")
+
+        monkeypatch.setattr(switcher, "_stash_live_credential", refuse)
+
+    usage_pass(switcher, monkeypatch)
+
+    copies = [switcher._store._read_unclaimed_credential(entry)[0]
+              for entry in switcher.list_unclaimed_credentials()]
+    if copy_fails:
+        assert switcher._read_credentials() == live
+    else:
+        assert live in [switcher._read_credentials(), *copies]
 
 
 def test_a_switch_away_without_a_lookup_keeps_an_ever_pinned_slot(
