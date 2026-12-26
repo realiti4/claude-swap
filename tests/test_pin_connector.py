@@ -713,6 +713,13 @@ def test_removing_the_pinned_account_clears_the_pin_first(
     assert (str(path) in said) is (case == "clear fails")
 
 
+def test_a_removal_goes_on_when_the_clear_raises(machine, monkeypatch, capsys):
+    monkeypatch.setattr(pin, "clear_pin", Mock(side_effect=OSError("disk full")))
+    machine.s.remove_account("2", assume_yes=True)
+    assert "2" not in read(machine.s.sequence_file)["accounts"]
+    assert "Cloud pin not cleared (disk full)" in capsys.readouterr().out
+
+
 @pytest.mark.parametrize("fault", [None, "held", "no receipt"])
 def test_purge_clears_the_pin_first_and_is_refused_when_it_cannot(
         machine, port, monkeypatch, capsys, fault):
