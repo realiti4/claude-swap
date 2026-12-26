@@ -7760,7 +7760,10 @@ class TestSwitchSkipsBrokenSlots:
             },
         }))
 
-        with pytest.raises(SwitchError, match="has no stored credentials"):
+        with pytest.raises(
+            SwitchError,
+            match=r"has no stored credentials\. Sign in again with: cswap login 2",
+        ):
             s.switch_to("2")
 
     def test_switch_to_missing_config_actionable_error(self, temp_home: Path):
@@ -7785,7 +7788,10 @@ class TestSwitchSkipsBrokenSlots:
             },
         }))
 
-        with pytest.raises(SwitchError, match="has no stored config backup"):
+        with pytest.raises(
+            SwitchError,
+            match=r"has no stored config backup\. Sign in again with: cswap login 2",
+        ):
             s.switch_to("2")
 
     def test_fresh_machine_skips_broken_preferred_target(self, temp_home: Path, capsys):
