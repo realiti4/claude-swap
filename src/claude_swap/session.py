@@ -1425,6 +1425,15 @@ class SessionManager:
                 # keeps the "continuing with the stored credentials" warning
                 # below from preceding it.
                 raise self._live_login_error(account_num)
+            if outcome.error == "live-store-current":
+                raise SessionError(
+                    f"Account-{account_num}: the live login is this account's "
+                    "on another refresh token, so a session would be a second "
+                    "Claude Code holding another grant of the account. Start "
+                    "claude normally to use this account. To store its login "
+                    f"here, log in as {email} and run: cswap add --slot "
+                    f"{account_num}"
+                )
             if outcome.error == "foreign-lineage":
                 raise SessionError(
                     f"Account-{account_num} ({email}): the stored login is "
@@ -1544,10 +1553,10 @@ class SessionManager:
         """Seed the session profile from backup storage. Caller holds the lock."""
         # Checked here, on the login about to be copied, and before anything
         # of the profile is touched. The consume gate's own check does not
-        # cover every way in: it reports success without reaching it when the
-        # backup moved after the caller's snapshot. Only a certain match
-        # refuses: a live store that cannot be read is no reason to fail a
-        # launch the stored credentials can serve.
+        # cover every way in: a gate that deferred before reaching it, or a
+        # sign-in after it, still leads here. Only a certain match refuses: a
+        # live store that cannot be read is no reason to fail a launch the
+        # stored credentials can serve.
         if self.switcher._live_login_holds(
             self.switcher.read_account_credentials(account_num, email) or ""
         ):

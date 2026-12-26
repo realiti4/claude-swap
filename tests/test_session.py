@@ -529,6 +529,26 @@ class TestBootstrap:
         assert (session_dir / ".credentials.json").read_text() == CREDS
         assert "Could not refresh" in capsys.readouterr().out
 
+    def test_a_session_is_not_seeded_from_the_live_accounts_other_grant(
+        self, manager, seeded_switcher, auth_status_tracks_seed, monkeypatch,
+    ):
+        """The live login is this account's on another refresh token, so the
+        launch stops before the profile is seeded."""
+        monkeypatch.setattr(
+            ClaudeAccountSwitcher, "consume_backup_grant",
+            lambda self, num, email, snap: oauth.RefreshOutcome(
+                None, "live-store-current"
+            ),
+        )
+        session_dir = session_dir_for(
+            seeded_switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
+        )
+
+        with pytest.raises(SessionError, match="second Claude Code"):
+            manager.setup_session("2", share=False)
+
+        assert not (session_dir / ".credentials.json").exists()
+
     def test_a_session_is_not_seeded_from_the_live_login(
         self, manager, seeded_switcher, auth_status_tracks_seed, monkeypatch
     ):
@@ -577,37 +597,15 @@ class TestBootstrap:
     def test_bootstrap_checks_the_login_it_copies(
         self, manager, seeded_switcher, auth_status_tracks_seed, monkeypatch
     ):
-        """The gate reports success without its live-login check when the
-        backup moved after the caller's snapshot: it adopts the fresh
-        credential and POSTs nothing. The copy must still be refused, and
-        before anything of the profile is touched."""
-        fresh = json.dumps({
-            "claudeAiOauth": {
-                "accessToken": "fresh-access",
-                "refreshToken": "shared-refresh",
-                "expiresAt": 9999999999999,
-            }
-        })
-        seeded_switcher._write_account_credentials(
-            ACCOUNT_NUM, ACCOUNT_EMAIL, fresh
-        )
-        seeded_switcher._write_credentials(fresh)
-        # setup_session's snapshot predates that write.
-        real_read = ClaudeAccountSwitcher.read_account_credentials
-        reads = {"n": 0}
-
-        def stale_first(self, num, email):
-            reads["n"] += 1
-            return CREDS if reads["n"] == 1 else real_read(self, num, email)
+        """A sign-in after the gate has answered puts the stored login in the
+        live store. The copy must still be refused, and before anything of the
+        profile is touched."""
+        def gate_then_sign_in(self, num, email, snapshot):
+            self._write_credentials(snapshot)
+            return oauth.RefreshOutcome(snapshot, None)
 
         monkeypatch.setattr(
-            ClaudeAccountSwitcher, "read_account_credentials", stale_first
-        )
-        posted = []
-        monkeypatch.setattr(
-            oauth, "try_refresh_oauth_credentials",
-            lambda *a, **k: posted.append(a)
-            or oauth.RefreshOutcome(None, "transient"),
+            ClaudeAccountSwitcher, "consume_backup_grant", gate_then_sign_in
         )
         deleted = []
         monkeypatch.setattr(
@@ -617,7 +615,6 @@ class TestBootstrap:
         with pytest.raises(SessionError, match="live login"):
             manager.setup_session("2", share=False)
 
-        assert posted == []
         assert deleted == []
         session_dir = session_dir_for(
             seeded_switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
