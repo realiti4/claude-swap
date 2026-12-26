@@ -314,6 +314,17 @@ def test_a_stored_config_that_names_another_account_gives_no_name(
     assert read(path)["oauthAccount"] == who("1")
 
 
+def test_a_name_that_is_the_logins_own_is_not_rewritten(switcher):
+    """A second clear over an account pinned before and since signed in to."""
+    assert pin.run(switcher, None, clear=True) == 0
+    path = switcher._get_claude_config_path()
+    own = who("2") | {"organizationRole": "admin"}
+    switcher._write_json(path, {"oauthAccount": own})
+    sign_in(switcher, "2")
+    assert pin.run(switcher, None, clear=True) == 0
+    assert read(path)["oauthAccount"] == own
+
+
 def one_person(switcher, blank: str | None) -> dict:
     """Slot 1, live, is slot 2's person in another organization, and ``blank``
     is the slot of the two that records none. The config names slot 2, the

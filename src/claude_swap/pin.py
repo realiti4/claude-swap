@@ -455,7 +455,9 @@ def undo_wiring(
                 if asked and path in asked and (
                         _own_token(switcher, path) != asked[path]):
                     login = logins[path] = None
-                if login is not None and names(new.get("oauthAccount")):
+                # A name that is already the login's account keeps its fields.
+                if login is not None and names(current := new.get("oauthAccount")) and (
+                        not _same_account(current, login)):
                     if login:
                         new["oauthAccount"] = login
                     else:
