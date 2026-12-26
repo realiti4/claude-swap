@@ -1199,9 +1199,10 @@ class SessionManager:
             updated = copy.deepcopy(config)
             approve_api_key(updated, key)
             updated["hasCompletedOnboarding"] = True
-            # An API-key slot's stored config holds no theme to take, unlike
-            # the login _bootstrap seeds from.
-            updated.setdefault("theme", "dark")
+            # No ``theme``: Claude Code 2.1.358 starts without onboarding
+            # when the file has none, and it drops a theme that equals its
+            # default ("dark") each time it saves this file, so a default
+            # written here would count as a change on every later launch.
             return updated
 
         lock_dir = config_path.parent / (config_path.name + ".lock")

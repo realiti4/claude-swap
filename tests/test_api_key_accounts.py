@@ -497,6 +497,39 @@ class TestApiKeySessionLaunch:
         assert ".claude.json" not in writes
         assert launch.config_path().stat().st_mtime_ns == before
 
+    def test_a_profile_claude_has_saved_is_not_written_again(
+        self, launch, monkeypatch
+    ):
+        # Claude Code drops a key that equals its default when it saves the
+        # file: with 2.1.358 a "dark" theme is gone after one start.
+        launch()
+        path = launch.config_path()
+        saved = json.loads(path.read_text(encoding="utf-8"))
+        saved.pop("theme", None)
+        saved["numStartups"] = 1
+        path.write_text(json.dumps(saved, indent=2), encoding="utf-8")
+        touched: list = []
+        real_lock = session_mod.proper_lockfile
+        real_write = session_mod.atomic_write_text
+        monkeypatch.setattr(
+            session_mod,
+            "proper_lockfile",
+            lambda lock_dir, *a, **kw: touched.append(lock_dir.name)
+            or real_lock(lock_dir, *a, **kw),
+        )
+        monkeypatch.setattr(
+            session_mod,
+            "atomic_write_text",
+            lambda path, *a, **kw: touched.append(path.name)
+            or real_write(path, *a, **kw),
+        )
+
+        launch()
+
+        assert ".claude.json.lock" not in touched
+        assert ".claude.json" not in touched
+        assert json.loads(path.read_text(encoding="utf-8")) == saved
+
     def test_the_profile_config_is_written_under_claudes_config_lock(
         self, launch, monkeypatch
     ):
