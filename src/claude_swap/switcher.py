@@ -9856,6 +9856,10 @@ class ClaudeAccountSwitcher:
                     original_config, current_account, current_email
                 )
 
+            # Asked before anything is written: a Ctrl+C during the package's
+            # first import must not leave the login switched and the config not.
+            pinned_oauth = pin.pinned_account(self)
+
             try:
                 # Step 1: Backup current account. ~/.claude.json names the
                 # outgoing slot; only the classification says who
@@ -10121,7 +10125,7 @@ class ClaudeAccountSwitcher:
                 if not oauth_section:
                     raise SwitchError("Invalid oauthAccount in backup")
                 # A pinned account is the one the config names.
-                oauth_section = pin.pinned_account(self) or oauth_section
+                oauth_section = pinned_oauth or oauth_section
                 target_config_data["oauthAccount"] = oauth_section
 
                 # `is not None`, not truthiness — same conflation the direct-

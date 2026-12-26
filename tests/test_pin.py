@@ -3,8 +3,6 @@ Slot 1 is A, slot 3 is C. A is recorded active unless a case says otherwise."""
 
 from __future__ import annotations
 
-import importlib.machinery
-import importlib.util
 import json
 import logging
 import shutil
@@ -930,11 +928,27 @@ REMEMBERED = identity("b") | {"displayName": "Remembered"}
 def package(monkeypatch, **functions) -> None:
     """Make ``cswap_pin.proxy`` a module holding ``functions``."""
     root = ModuleType("cswap_pin")
-    root.__spec__ = importlib.machinery.ModuleSpec("cswap_pin", None)
     root.proxy = ModuleType("cswap_pin.proxy")
     vars(root.proxy).update(functions)
     monkeypatch.setitem(sys.modules, "cswap_pin", root)
     monkeypatch.setitem(sys.modules, "cswap_pin.proxy", root.proxy)
+
+
+def unimportable(monkeypatch) -> list:
+    """A ``cswap_pin`` that raises when imported; returns what was asked for."""
+    asked: list[str] = []
+
+    def find_spec(name, path=None, target=None):
+        if name.partition(".")[0] == "cswap_pin":
+            asked.append(name)
+            raise ImportError(name)
+
+    monkeypatch.delitem(sys.modules, "cswap_pin", raising=False)
+    monkeypatch.delitem(sys.modules, "cswap_pin.proxy", raising=False)
+    monkeypatch.setattr(
+        sys, "meta_path",
+        [SimpleNamespace(find_spec=find_spec), *sys.meta_path])
+    return asked
 
 
 def remembering(account: dict):
@@ -1027,8 +1041,9 @@ def test_a_switch_without_an_answer_writes_the_targets_name(
     assert named == identity("c")
 
 
-def launched_env(machine, monkeypatch) -> dict:
-    """The env ``cswap run`` hands to claude."""
+def launched_env(machine, monkeypatch, slot: str = "") -> dict:
+    """The env handed to claude: by ``cswap run slot``, or by the hand-over
+    alone without one."""
     seen: dict = {}
 
     def hand_over(*args, **kwargs):
@@ -1037,8 +1052,13 @@ def launched_env(machine, monkeypatch) -> dict:
 
     monkeypatch.setattr(session_mod.os, "execvpe", hand_over)
     monkeypatch.setattr(session_mod.subprocess, "run", hand_over)
+    monkeypatch.setattr(session_mod.shutil, "which", lambda name: name)
+    sessions = session_mod.SessionManager(machine.s)
     with pytest.raises(SystemExit):
-        session_mod.SessionManager(machine.s)._exec("claude", [], {"A": "1"})
+        if slot:
+            sessions.run(slot, [])
+        else:
+            sessions._exec("claude", [], {"A": "1"})
     return seen["env"]
 
 
@@ -1049,6 +1069,64 @@ def test_a_launch_gets_the_packages_env(machine, monkeypatch):
     )
 
     assert launched_env(machine, monkeypatch) == {"A": "1", "BY": "True"}
+
+
+@pytest.mark.parametrize("kind", ["oauth", "api_key"])
+def test_a_session_profile_is_not_routed(machine, monkeypatch, kind):
+    asked = Mock(return_value={"ROUTED": "1"})
+    package(monkeypatch, launch_env=asked)
+    monkeypatch.delenv("ANTHROPIC_BASE_URL", raising=False)
+    profile = session_mod.session_dir_for(
+        machine.s.backup_dir, "3", "c@example.com")
+    expected = session_mod._probe_env(profile)
+    if kind == "api_key":
+        data = machine.s._get_sequence_data()
+        data["accounts"]["3"]["kind"] = "api_key"
+        machine.s._write_json(machine.s.sequence_file, data)
+        machine.store("c", API_KEY)
+        expected["ANTHROPIC_API_KEY"] = API_KEY
+    else:
+        monkeypatch.setattr(
+            session_mod.SessionManager, "setup_session",
+            lambda *a, **k: (profile, "3", "c@example.com"))
+
+    assert launched_env(machine, monkeypatch, "3") == expected
+    asked.assert_not_called()
+
+
+def test_a_launch_on_the_default_login_gets_the_packages_env(
+    machine, monkeypatch
+):
+    package(monkeypatch, launch_env=lambda by, env: {"ROUTED": "1"})
+
+    assert launched_env(machine, monkeypatch, "1") == {"ROUTED": "1"}
+
+
+def test_a_package_that_fails_half_way_leaves_the_env_alone(
+    machine, monkeypatch
+):
+    def launch_env(by, env):
+        env["A"] = "half"
+        raise RuntimeError("boom")
+
+    package(monkeypatch, launch_env=launch_env)
+
+    assert launched_env(machine, monkeypatch) == {"A": "1"}
+
+
+@pytest.mark.parametrize("force", [False, True])
+def test_an_interrupted_package_call_leaves_the_login_and_the_config(
+    machine, monkeypatch, force
+):
+    package(
+        monkeypatch, remembered_pin_identity=raiser(KeyboardInterrupt()))
+    config = machine.s._get_claude_config_path().read_bytes()
+
+    with pytest.raises(KeyboardInterrupt):
+        machine.s.switch_to("3", json_output=True, force=force)
+
+    assert machine.s._read_credentials() == login("a")
+    assert machine.s._get_claude_config_path().read_bytes() == config
 
 
 @pytest.mark.parametrize("case", NO_ANSWER)
@@ -1083,10 +1161,7 @@ def test_without_a_pin_the_package_is_not_asked(temp_home, monkeypatch, state):
         shutil.rmtree(machine.s.backup_dir / "pin-proxy")
     machine.name_in_config("a")
     machine.s._write_credentials(login("a"))
-    asked = Mock(return_value=REMEMBERED)
-    package(monkeypatch, remembered_pin_identity=asked, launch_env=asked)
-    find_spec = Mock(side_effect=importlib.util.find_spec)
-    monkeypatch.setattr(importlib.util, "find_spec", find_spec)
+    imported = unimportable(monkeypatch)
     read = Mock()
     monkeypatch.setattr(pin, "settings", read)
     stored = json.loads(machine.stored()[2]["3"])["oauthAccount"]
@@ -1102,6 +1177,5 @@ def test_without_a_pin_the_package_is_not_asked(temp_home, monkeypatch, state):
     assert machine.s._read_credentials() == login("c")
     assert not any(account.cloud_pinned for account in snapshot.accounts)
     assert env == {"A": "1"}
-    assert "cswap_pin" not in [call.args[0] for call in find_spec.call_args_list]
+    assert not imported
     assert not read.mock_calls
-    asked.assert_not_called()

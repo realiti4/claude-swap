@@ -47,16 +47,12 @@ def stands(switcher) -> bool:
         return False
 
 
-def ask(name: str, *args, **kwargs):
+def ask(name: str, *args):
     """``cswap_pin.proxy.<name>(...)``; None with no package or on failure."""
     try:
-        import importlib.util
-
-        if importlib.util.find_spec("cswap_pin") is None:
-            return None
         from cswap_pin import proxy
 
-        return getattr(proxy, name)(*args, **kwargs)
+        return getattr(proxy, name)(*args)
     except (KeyboardInterrupt, SystemExit):
         raise
     except BaseException as e:
@@ -78,7 +74,12 @@ def pinned_account(switcher) -> dict | None:
 
 def launch_env(switcher, env: dict) -> dict:
     """``env``, or the environment the package wants claude started with."""
-    answer = ask("launch_env", switcher, env) if stands(switcher) else None
+    # A session profile is not routed: its own name says whose login it holds,
+    # and through the pin Claude Code would write the pinned account's there.
+    if "CLAUDE_CONFIG_DIR" in env or not stands(switcher):
+        return env
+    # A copy: a package that fails half way must leave claude's env alone.
+    answer = ask("launch_env", switcher, dict(env))
     if answer and isinstance(answer, dict) and all(
         isinstance(part, str) for item in answer.items() for part in item
     ):
