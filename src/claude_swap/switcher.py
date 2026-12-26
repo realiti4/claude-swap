@@ -2789,11 +2789,18 @@ class ClaudeAccountSwitcher:
             raise ConfigError("No accounts are managed yet")
 
         with FileLock(self.lock_file):
-            self._set_disabled_locked(identifier, disabled)
+            taken_out = self._set_disabled_locked(identifier, disabled)
+        # With the lock released: the check reads every account's stored login.
+        if taken_out and not self.switchable_account_numbers():
+            warning(
+                "  No accounts remain in rotation — auto-switch and bare "
+                "switch have nothing to pick. Re-enable one with "
+                "cswap enable <num|email>."
+            )
 
-    def _set_disabled_locked(self, identifier: str, disabled: bool) -> None:
+    def _set_disabled_locked(self, identifier: str, disabled: bool) -> bool:
         """Rest of :meth:`set_account_disabled`; the caller holds
-        ``self.lock_file``.
+        ``self.lock_file``. True when it took an account out of rotation.
         """
         # resolve_account migrates org fields and hard-errors on ambiguity.
         account_num, email, _ = self.resolve_account(identifier)
@@ -2806,7 +2813,7 @@ class ClaudeAccountSwitcher:
         verb = "disabled" if disabled else "enabled"
         if bool(record.get("disabled")) == disabled:
             print(dimmed(f"Account-{account_num} ({email}) is already {verb}."))
-            return
+            return False
 
         if disabled:
             record["disabled"] = True
@@ -2825,14 +2832,9 @@ class ClaudeAccountSwitcher:
                     "  It is the active account — it stays live until you switch "
                     "away; it just won't be an automatic switch target."
                 ))
-            if not self.switchable_account_numbers():
-                warning(
-                    "  No accounts remain in rotation — auto-switch and bare "
-                    "switch have nothing to pick. Re-enable one with "
-                    "cswap enable <num|email>."
-                )
         else:
             print(dimmed("  It is back in the rotation."))
+        return disabled
 
     def account_kind_for(self, account_num: str) -> str:
         """Public wrapper: ``"api_key"`` or ``"oauth"`` (setup-tokens read as oauth)."""

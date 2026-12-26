@@ -13819,6 +13819,22 @@ class TestDisableEnableAccount:
 
         assert "No accounts remain in rotation" in capsys.readouterr().out
 
+    def test_disable_checks_the_rotation_with_the_lock_released(self, temp_home):
+        """The check reads every account's stored login."""
+        s = self._setup(temp_home)
+        self._seed(s, 1, "a@example.com")
+        self._seed(s, 2, "b@example.com")
+        check, free = s.switchable_account_numbers, []
+
+        def checked():
+            free.append(_lock_is_free(s))
+            return check()
+
+        with patch.object(s, "switchable_account_numbers", checked):
+            s.set_account_disabled("2", True)
+
+        assert free == [True]
+
     # -- display -----------------------------------------------------------
 
     def test_list_shows_disabled_marker(self, temp_home, capsys):
