@@ -715,7 +715,8 @@ def _unclaimed_command(argv: list[str]) -> None:
 
     The stash holds credential bytes a switch or a consume gate could not
     attribute to a slot. Rows normally clear themselves (the next gate pass
-    adopts or retires them), but two states need a human: a row whose bytes
+    adopts or retires them, and expired or superseded logins are dropped
+    by themselves), but two states need a human: a row whose bytes
     are unreadable until a keychain is unlocked or a mode is fixed, and one
     whose metadata was lost, which no pass can ever adopt. ``--json`` lists
     only bare ids, so without this there is nothing to look at and nothing to
