@@ -289,6 +289,20 @@ def test_add_proves_again_what_it_is_about_to_store(machine, monkeypatch):
     assert machine.stored() == before
 
 
+def test_add_refuses_a_logout_between_its_read_and_its_proof(
+    machine, monkeypatch
+):
+    proofs = iter([machine.s._get_current_identity_triple(), None])
+    monkeypatch.setattr(
+        machine.s, "_get_current_identity_triple", lambda: next(proofs))
+    before = machine.stored()
+
+    with pytest.raises(ClaudeSwitchError):
+        machine.s.add_account()
+
+    assert machine.stored() == before
+
+
 @pytest.mark.parametrize("slot", [None, 4])
 def test_add_asks_once_and_stores_what_it_asked_about(
     machine, monkeypatch, capsys, slot

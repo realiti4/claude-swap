@@ -14,8 +14,7 @@ from claude_swap import settings
 # In the backup folder. The pin makes it, and only `cswap purge` removes it.
 PIN_DIRNAME = "pin-proxy"
 PIN_IDENTITY_FILENAME = "pin-identity.json"
-# Beside settings.json. A settings file shared between machines keeps the
-# record for the others, so one host opts out with this file.
+# Beside settings.json: one host's opt-out of a record shared between machines.
 PIN_CLEARED_FILENAME = "pin-cleared"
 
 # The live login fits no slot that can be proven.

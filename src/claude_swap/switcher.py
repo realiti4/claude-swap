@@ -4941,7 +4941,8 @@ class ClaudeAccountSwitcher:
             named = None
         if named is None:
             return text  # the drift check refuses it
-        login = identity if asked else self._get_current_identity_triple()
+        # ``named``: logged out meanwhile, so the drift check refuses the text.
+        login = identity if asked else self._get_current_identity_triple() or named
         email, org_uuid, account_uuid = login
         if named[:2] != (email, org_uuid):
             data["oauthAccount"] = {}  # nothing of the pinned account
