@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import subprocess
 import sys
 import textwrap
@@ -1825,8 +1826,8 @@ class TestAutoCommand:
         def run_loop(self):
             return 0
 
-        def stop(self):
-            pass
+        def stop(self, reason="stopped"):
+            self.stopped = reason
 
     @pytest.fixture(autouse=True)
     def _fresh_fake(self):
@@ -1862,6 +1863,13 @@ class TestAutoCommand:
     def test_loop_mode_returns_loop_exit(self, temp_home):
         assert self._run([], temp_home) == 0
         assert self.FakeEngine.instances  # loop path constructed the engine
+
+    def test_sigterm_stops_the_engine_and_says_so(self, temp_home):
+        handlers = {}
+        with patch("signal.signal", handlers.__setitem__):
+            self._run([], temp_home)
+        handlers[signal.SIGTERM](signal.SIGTERM, None)
+        assert self.FakeEngine.instances[-1].stopped == "SIGTERM"
 
     DIALOG_VAR = "CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG"
 
