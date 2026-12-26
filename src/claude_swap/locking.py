@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import sys
 import time
 from pathlib import Path
@@ -14,6 +15,27 @@ else:
     import fcntl
 
 from claude_swap.exceptions import LockError
+
+# What a lock attempt that does not wait fails with while another holder has
+# the lock. flock(2) documents EWOULDBLOCK, which is EAGAIN on Linux and
+# macOS. msvcrt.locking gives EACCES on Windows: the errno filelock 3.12 reads
+# as "already locked" there, and the contention tests in tests/test_locking.py
+# hold real locks on Windows CI. Any other error, including the other
+# platform's code, means the lock cannot be taken at all, which waiting does
+# not change.
+_HELD_ERRNOS = (
+    frozenset({errno.EACCES})
+    if sys.platform == "win32"
+    else frozenset({errno.EAGAIN, errno.EWOULDBLOCK})
+)
+
+
+def _lock_nowait(fd: int) -> None:
+    """Lock ``fd`` exclusively without waiting; ``OSError`` when that fails."""
+    if sys.platform == "win32":
+        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+    else:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
 
 class FileLock:
@@ -33,7 +55,15 @@ class FileLock:
                 timeout given at construction.
 
         Returns:
-            True if lock acquired, False if timeout.
+            True if lock acquired, False if another holder kept it for the
+            whole timeout.
+
+        Raises:
+            LockError: The lock could not be taken for a reason other than
+                another holder, such as a file system without locking. It
+                names the file and the reason, and is raised at once rather
+                than retried.
+            OSError: The lock file could not be opened.
         """
         if timeout is None:
             timeout = self.timeout
@@ -44,15 +74,16 @@ class FileLock:
         deadline = start + timeout
         while True:
             try:
-                if sys.platform == "win32":
-                    # Windows: use msvcrt for file locking
-                    msvcrt.locking(self._lock_file.fileno(), msvcrt.LK_NBLCK, 1)
-                else:
-                    # POSIX: use fcntl for file locking
-                    fcntl.flock(self._lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                _lock_nowait(self._lock_file.fileno())
                 self._locked = True
                 return True
-            except (BlockingIOError, OSError):
+            except OSError as e:
+                if e.errno not in _HELD_ERRNOS:
+                    self._lock_file.close()
+                    self._lock_file = None
+                    raise LockError(
+                        f"Could not lock {self.lock_path}: {e.strerror or e}"
+                    ) from e
                 if time.monotonic() - start > timeout:
                     self._lock_file.close()
                     self._lock_file = None

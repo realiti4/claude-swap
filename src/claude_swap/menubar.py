@@ -25,7 +25,7 @@ import shlex
 import sys
 import threading
 import time
-from dataclasses import asdict, dataclass, fields
+from dataclasses import asdict, dataclass, fields, replace
 from datetime import datetime
 from pathlib import Path
 from typing import ClassVar
@@ -439,6 +439,27 @@ def _local_part(email: str, limit: int = 12) -> str:
     return local
 
 
+def _scoped_weekly_stand_in(usage: dict, now: float) -> str | None:
+    """The 7d slot's figure for an account with no overall weekly window.
+
+    Team and Enterprise seats report ``seven_day`` as null; their only weekly
+    limit is a per-model ``scoped`` window (#476). The fullest one whose reset
+    lies ahead stands in, named so it is not read as an overall weekly cap:
+    ``"Fable 12%"``. Only when the usage has no ``seven_day`` window at all.
+    """
+    if isinstance(usage.get("seven_day"), dict):
+        return None
+    scoped = [
+        w for w in usage.get("scoped") or []
+        if isinstance(w, dict) and w.get("name") and isinstance(w.get("pct"), (int, float))
+    ]
+    if not scoped:
+        return None
+    window = max(scoped, key=lambda w: (not oauth.window_reset_passed(w, now), w["pct"]))
+    figure = _title_figure(window, now)
+    return f"{window['name']} {figure}" if figure is not None else None
+
+
 def format_title(
     active_email: str | None,
     active_usage: dict | str | None,
@@ -469,6 +490,10 @@ def format_title(
             figure = _title_figure(windows.get(key), now)
             if figure is not None:
                 segments.append(figure)
+            elif key == "seven_day" and not settings.title_scoped:
+                fallback = _scoped_weekly_stand_in(windows, now)
+                if fallback is not None:
+                    segments.append(fallback)
     if settings.title_scoped:
         # Per-model weekly limits (e.g. Fable), same shape as the dropdown
         # rows; named so multiple scoped models stay distinguishable.
@@ -528,9 +553,11 @@ def should_surface_engine_error(event, surfaced: dict, now: float) -> bool:
     message = getattr(event, "message", None)
     if not message:
         return False
-    # Digits stripped so a message carrying a changing id, count or time is
-    # still one error, and stale entries pruned so the table stays bounded.
-    key = re.sub(r"\d+", "#", message)
+    # Only the first line, because the lines after it can describe running
+    # sessions, whose status and age change from one tick to the next. Digits
+    # stripped so a message carrying a changing id, count or time is still one
+    # error, and stale entries pruned so the table stays bounded.
+    key = re.sub(r"\d+", "#", message.split("\n", 1)[0])
     for k in [k for k, t in surfaced.items() if now - t >= ENGINE_ERROR_REPEAT_S]:
         del surfaced[k]
     if key in surfaced:
@@ -587,6 +614,7 @@ def _account_display_usage(entry, account_num: str | int | None = None) -> dict 
 
 EMPTY_SNAPSHOT: dict = {
     "accounts": [],
+    "rows": {},
     "active_email": None,
     "active_usage": None,
     "active_alias": None,
@@ -598,7 +626,8 @@ def _adapt_snapshot(snap) -> dict:
 
     Shape: ``{"accounts": [(num, email, is_active, display_usage, last_good, alias, disabled, fetched_at, login_expires_at, quarantined), ...],
     "active_email": str | None, "active_usage": dict | str | None,
-    "active_alias": str | None}``. The snapshot itself is produced by
+    "active_alias": str | None, "rows": {num: AccountSnapshot.row}}``.
+    The snapshot itself is produced by
     ``SnapshotSource`` (the paced read path), so this is a pure transform — no
     fetching, no I/O. Per-account ``fetched_at`` is the underlying
     measurement's fetch time, used only for the pace marker (issue #125).
@@ -623,6 +652,7 @@ def _adapt_snapshot(snap) -> dict:
             active_email, active_usage, active_alias = acc.email, display, acc.alias
     return {
         "accounts": accounts,
+        "rows": {acc.number: acc.row for acc in snap.accounts},
         "active_email": active_email,
         "active_usage": active_usage,
         "active_alias": active_alias,
@@ -1005,7 +1035,13 @@ def run(switcher) -> int:
                     if should_surface_engine_error(
                         ev, self._engine_errors_surfaced, time.monotonic()
                     ):
-                        self.switcher._logger.warning("auto-switch %s", ev.human())
+                        # The first line: the lines after it can describe
+                        # running sessions, titles included, which the log
+                        # file keeps.
+                        headline = ev.message.split("\n", 1)[0]
+                        self.switcher._logger.warning(
+                            "auto-switch %s", replace(ev, message=headline).human()
+                        )
                         rumps.notification("claude-swap", "Auto-switch error", ev.human())
                 elif ev.kind == "engine-stopped":
                     # The thread behind the hosted engine ended without us
@@ -1125,7 +1161,8 @@ def run(switcher) -> int:
 
         def _remove_menu(self, rumps):
             menu = rumps.MenuItem("Remove account")
-            accounts = self.snapshot["accounts"]
+            snap = self.snapshot  # labels and rows from one read
+            accounts = snap["accounts"]
             if not accounts:
                 menu.add(rumps.MenuItem("No managed accounts", callback=None))
             for (
@@ -1133,7 +1170,8 @@ def run(switcher) -> int:
                 _login_expires_at, _quarantined,
             ) in accounts:
                 label = f"{num}  {alias}  ({email})" if alias else f"{num}  {email}"
-                menu.add(rumps.MenuItem(label, callback=self._make_remove(num)))
+                row = snap["rows"][num]
+                menu.add(rumps.MenuItem(label, callback=self._make_remove(num, row)))
             return menu
 
         def _disable_menu(self, rumps):
@@ -1243,32 +1281,53 @@ def run(switcher) -> int:
                 "Switch takes effect within ~30s — restart Claude Code to apply immediately.",
             )
 
+        def _run_switch(self, switch, *args, **kwargs):
+            """Run a switch, which can also return without switching."""
+            result: dict = {}
+            if self._guard(lambda: result.update(
+                switch(*args, json_output=True, **kwargs)
+            )):
+                if result["switched"]:
+                    self._notify_switched()
+                else:
+                    message = result["message"]
+                    if result["reason"] == "unmanaged-account":
+                        message = (
+                            "Active account is not managed; use "
+                            "Add account > From current login"
+                        )
+                    rumps.alert(
+                        title="claude-swap",
+                        message="\n".join([message, *result["warnings"]]),
+                    )
+                self.refresh_async()
+
         def _make_switch_to(self, num):
             def cb(_sender):
-                if self._guard(lambda: self.switcher.switch_to(str(num))):
-                    self._notify_switched()
-                    self.refresh_async()
+                self._run_switch(self.switcher.switch_to, str(num))
             return cb
 
         def _switch(self, strategy):
             def cb(_sender):
-                if self._guard(lambda: self.switcher.switch(strategy=strategy)):
-                    self._notify_switched()
-                    self.refresh_async()
+                self._run_switch(self.switcher.switch, strategy=strategy)
             return cb
 
-        def _make_remove(self, num):
+        def _make_remove(self, num, row):
             def cb(_sender):
+                tag = row["organizationName"] or "personal"
                 desktop_note = self.switcher.desktop_removal_note(str(num))
                 if rumps.alert(
                     title="Remove account",
-                    message=f"Remove account {num}?"
+                    message=f"Remove account {num} ({row['email']} [{tag}])?"
                     + (f"\n\n{desktop_note}" if desktop_note else ""),
                     ok="Remove",
                     cancel="Cancel",
                 ) == 1:  # 1 == OK
-                    if self._guard(lambda: self.switcher.remove_account(str(num), assume_yes=True)):
-                        self.refresh_async()
+                    self._guard(lambda: self.switcher.remove_account(
+                        str(num), assume_yes=True, shown=row
+                    ))
+                    # After a refusal too: the menu shows a list that moved.
+                    self.refresh_async()
             return cb
 
         def _make_toggle_disabled(self, num, disabled):

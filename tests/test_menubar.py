@@ -13,14 +13,20 @@ import json
 import plistlib
 import sys
 from pathlib import Path
+from unittest.mock import MagicMock, call
 
 import pytest
 
-from claude_swap import menubar, oauth
+from claude_swap import app_bundle, menubar, oauth
 from claude_swap.autoswitch import ErrorEvent
 from claude_swap.exceptions import ClaudeSwitchError
 from claude_swap.menubar import ENGINE_ERROR_REPEAT_S, should_surface_engine_error
-from claude_swap.switcher import USAGE_API_KEY, USAGE_RELOGIN_REQUIRED
+from claude_swap.switcher import (
+    USAGE_API_KEY,
+    USAGE_RELOGIN_REQUIRED,
+    ClaudeAccountSwitcher,
+)
+from tests.test_switcher import _TWO_ORGS, _managing, _rows
 
 
 # --- notification identity -----------------------------------------------------
@@ -543,11 +549,77 @@ class _FakeAcct:
         self.alias = alias
         self.disabled = disabled
         self.login_expires_at = login_expires_at
+        self.row = {"email": email}
 
 
 class _FakeSnap:
     def __init__(self, accounts):
         self.accounts = accounts
+
+
+@pytest.mark.parametrize("moved", [True, False], ids=["moved", "unchanged"])
+def test_remove_acts_on_the_row_of_its_menu_item(temp_home, monkeypatch, moved):
+    """The snapshot is replaced under a drawn menu: the slot holds another
+    account by the pick, and a third while the dialog is open."""
+    switcher = _managing(_TWO_ORGS)
+    apps, alerts = [], []
+
+    class App:
+        def __init__(self, *_args, **_kwargs):
+            self.menu = MagicMock()
+
+        def run(self):
+            apps.append(self)
+
+    def redraw():
+        apps[0].snapshot = menubar._adapt_snapshot(
+            switcher.accounts_snapshot(fetch=set())
+        )
+
+    def alert(title=None, message="", **_kwargs):
+        alerts.append(message)
+        if moved and title == "Remove account":
+            ClaudeAccountSwitcher().add_account_from_token(
+                "tok-c", "c@x.com", slot=2, assume_yes=True
+            )
+            redraw()
+        return 1
+
+    rumps = MagicMock(App=App, alert=alert)
+    rumps.rumps.NSApp = object()
+    monkeypatch.setitem(sys.modules, "rumps", rumps)
+    monkeypatch.setitem(sys.modules, "AppKit", MagicMock())
+    monkeypatch.setattr(app_bundle, "maybe_reexec", lambda _dir: None)
+    monkeypatch.setattr(app_bundle, "in_bundle", lambda: True)
+    monkeypatch.setattr(menubar, "threading", MagicMock())  # no refresh worker
+    menubar.run(switcher)
+    redraw()
+    rumps.MenuItem.reset_mock()
+    apps[0]._remove_menu(rumps)
+    pick = next(
+        item.kwargs["callback"]
+        for item in rumps.MenuItem.call_args_list
+        if item.args[0].startswith("2  ")
+    )
+    if moved:
+        ClaudeAccountSwitcher().swap_accounts("1", "2")
+        redraw()
+    apps[0].refresh_async = MagicMock()
+
+    pick(None)
+
+    # After a refusal too.
+    apps[0].refresh_async.assert_called_once_with()
+    assert alerts[0].startswith("Remove account 2 (me@x.com [org-two])?")
+    if moved:
+        assert (
+            "Slot 2 now holds c@x.com [personal]; it held me@x.com [org-two]"
+            in alerts[-1]
+        )
+        assert sorted(_rows(switcher)) == ["1", "2"]
+    else:
+        assert len(alerts) == 1
+        assert sorted(_rows(switcher)) == ["1"]
 
 
 def test_account_display_usage_sentinel_note_last_good_or_none():
@@ -684,6 +756,41 @@ def test_format_title_scoped_past_its_reset():
     assert menubar.format_title("a@x.com", usage, s, _NOW) == "⇄ Fable ? · Opus 7%"
 
 
+def test_format_title_fills_the_7d_slot_from_a_scoped_window_without_seven_day():
+    # Team/Enterprise seats: seven_day is null, the only weekly limit is scoped (#476).
+    usage = oauth.build_usage_result({
+        "five_hour": {"utilization": 39.0},
+        "seven_day": None,
+        "limits": [{
+            "kind": "weekly_scoped", "group": "weekly", "percent": 4,
+            "scope": {"model": {"display_name": "Fable"}},
+        }],
+    })
+    both = menubar.MenuBarSettings(show_account_name=True, title_pct="both")
+    assert menubar.format_title("office@x.com", usage, both) == "⇄ office · 39% · Fable 4%"
+    weekly = menubar.MenuBarSettings(show_account_name=False, title_pct="7d")
+    assert menubar.format_title("office@x.com", usage, weekly) == "⇄ Fable 4%"
+
+
+def test_format_title_scoped_stand_in_picks_the_fullest_window_still_running():
+    s = menubar.MenuBarSettings(show_account_name=False, title_pct="7d")
+    usage = {"scoped": [
+        {"name": "Fable", "pct": 100.0, "resets_at": _iso(-86400)},
+        {"name": "Opus", "pct": 30.0, "resets_at": _iso(86400)},
+        {"name": "Sonnet", "pct": 12.0, "resets_at": _iso(86400)},
+    ]}
+    assert menubar.format_title("a@x.com", usage, s, _NOW) == "⇄ Opus 30%"
+
+
+def test_format_title_scoped_stand_in_not_used_when_seven_day_exists_or_scoped_shown():
+    usage = {**_USAGE, "scoped": [{"name": "Fable", "pct": 55.0}]}
+    s = menubar.MenuBarSettings(show_account_name=False, title_pct="7d")
+    assert menubar.format_title("a@x.com", usage, s) == "⇄ 18%"
+    no_weekly = {"five_hour": {"pct": 9.0}, "scoped": [{"name": "Fable", "pct": 55.0}]}
+    shown = menubar.MenuBarSettings(show_account_name=False, title_pct="both", title_scoped=True)
+    assert menubar.format_title("a@x.com", no_weekly, shown) == "⇄ 9% · Fable 55%"
+
+
 # --- run() app glue ------------------------------------------------------------
 
 def test_run_without_rumps_raises_clean_error(monkeypatch):
@@ -803,6 +910,16 @@ def test_engine_errors_differing_only_in_numbers_are_one_error():
     seen: dict = {}
     first = ErrorEvent(message="LockError: lock held by pid 4242 for 31s")
     later = ErrorEvent(message="LockError: lock held by pid 4243 for 92s")
+    assert should_surface_engine_error(first, seen, now=1000.0) is True
+    assert should_surface_engine_error(later, seen, now=1060.0) is False
+
+
+def test_engine_errors_differing_only_in_their_session_lines_are_one_error():
+    """The lines after the first describe running sessions, whose status and
+    age change between ticks."""
+    seen: dict = {}
+    first = ErrorEvent(message="Refused.\n  PID 4242  ~/app  (CLI, idle, started 5m ago)")
+    later = ErrorEvent(message="Refused.\n  PID 4242  ~/app  (CLI, busy, started 1h ago)")
     assert should_surface_engine_error(first, seen, now=1000.0) is True
     assert should_surface_engine_error(later, seen, now=1060.0) is False
 
@@ -1005,3 +1122,91 @@ def test_format_title_attention_prefix():
     assert menubar.format_title(None, None, settings, attention=True) == "⚠ ⇄"
     assert menubar.format_title("loc@papaya.asia", _USAGE, settings, attention=True).startswith("⚠ ⇄ ")
     assert not menubar.format_title("loc@papaya.asia", _USAGE, settings).startswith("⚠")
+
+
+@pytest.mark.parametrize(
+    "item, arg, method, expected",
+    [
+        ("_make_switch_to", 2, "switch_to", call("2", json_output=True)),
+        ("_switch", "best", "switch", call(strategy="best", json_output=True)),
+    ],
+)
+def test_the_menu_does_not_say_it_switched_when_nothing_was_activated(
+    monkeypatch, tmp_path, item, arg, method, expected
+):
+    rumps = MagicMock()
+    apps = []
+
+    class App:
+        def __init__(self, *args, **kwargs):
+            self.menu = MagicMock()
+
+        def run(self):
+            apps.append(self)
+
+    rumps.App = App
+    monkeypatch.setitem(sys.modules, "rumps", rumps)
+    monkeypatch.setitem(sys.modules, "AppKit", MagicMock())
+    monkeypatch.setattr("claude_swap.app_bundle.maybe_reexec", lambda _dir: None)
+    monkeypatch.setattr("claude_swap.app_bundle.in_bundle", lambda: True)
+    monkeypatch.setattr(menubar, "launch_agent", MagicMock())
+    monkeypatch.setattr(menubar.threading, "Thread", MagicMock())
+    switcher = MagicMock()
+    switcher.backup_dir = tmp_path
+    switcher._get_claude_config_path.return_value = tmp_path / ".claude.json"
+    getattr(switcher, method).return_value = {
+        "switched": False, "reason": "already-active",
+        "message": "Already on Account-2 (b@example.com)", "warnings": [],
+    }
+
+    menubar.run(switcher)
+    callback = getattr(apps[0], item)(arg)
+    callback(None)
+
+    assert getattr(switcher, method).call_args_list == [expected]
+    rumps.notification.assert_not_called()
+    rumps.alert.assert_called_once_with(
+        title="claude-swap", message="Already on Account-2 (b@example.com)"
+    )
+
+    # An unmanaged login is answered with the menu's own entry, not a command.
+    getattr(switcher, method).return_value = {
+        "switched": False, "reason": "unmanaged-account",
+        "message": "Active account is not managed; run cswap --add-account",
+        "warnings": [],
+    }
+    callback(None)
+    rumps.alert.assert_called_with(
+        title="claude-swap",
+        message=(
+            "Active account is not managed; use "
+            "Add account > From current login"
+        ),
+    )
+
+    # The warnings hold the reason the message alone does not give.
+    getattr(switcher, method).return_value = {
+        "switched": False, "reason": "no-valid-target",
+        "message": "No other accounts have valid stored credentials/config.",
+        "warnings": ["Skipped Account-2 (disabled)"],
+    }
+    callback(None)
+    rumps.alert.assert_called_with(
+        title="claude-swap",
+        message=(
+            "No other accounts have valid stored credentials/config.\n"
+            "Skipped Account-2 (disabled)"
+        ),
+    )
+
+    rumps.alert.reset_mock()
+    getattr(switcher, method).return_value = {"switched": True}
+    callback(None)
+    rumps.notification.assert_called_once()
+    rumps.alert.assert_not_called()
+
+    rumps.notification.reset_mock()
+    getattr(switcher, method).side_effect = ClaudeSwitchError("No accounts")
+    callback(None)
+    rumps.alert.assert_called_once_with(title="claude-swap", message="No accounts")
+    rumps.notification.assert_not_called()

@@ -325,7 +325,7 @@ def _installed_version_on_disk() -> str | None:
     )
     try:
         result = subprocess.run(
-            [sys.executable, "-c", code],
+            [sys.executable, "-P", "-c", code],
             capture_output=True,
             text=True,
             timeout=10,
@@ -381,7 +381,7 @@ def _installed_identity_on_disk() -> dict | None:
     )
     try:
         result = subprocess.run(
-            [sys.executable, "-c", code],
+            [sys.executable, "-P", "-c", code],
             capture_output=True,
             text=True,
             timeout=10,

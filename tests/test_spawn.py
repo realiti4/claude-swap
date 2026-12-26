@@ -201,7 +201,7 @@ class TestCallSites:
     def test_ps(self, routed, monkeypatch):
         monkeypatch.setattr(sys, "platform", "linux")
         assert process_detection._ps(1234, "lstart") is None
-        assert routed == [["ps", "-o", "lstart=", "-p", "1234"]]
+        assert routed == [["ps", "-ww", "-o", "lstart=", "-p", "1234"]]
 
     @pytest.mark.no_keychain_fake
     def test_security(self, routed):
