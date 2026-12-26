@@ -450,41 +450,32 @@ class TestMigrateLegacyBackupDir:
         # Target is untouched.
         assert (target / "sequence.json").read_text() == '{"complete": true}'
 
-    @pytest.mark.parametrize(
-        "flag_there,code",
-        [(False, errno.EROFS), (True, errno.EROFS), (True, errno.EPERM)],
-    )
-    def test_flag_that_cannot_be_removed_does_not_stop_the_start(
-        self, isolated_home: Path, monkeypatch, flag_there, code
+    def test_absent_flag_on_a_read_only_parent_does_not_stop_the_start(
+        self, isolated_home: Path, monkeypatch
     ):
         """A read-only parent answers EROFS even for an absent file."""
         target = isolated_home / ".local" / "share" / "claude-swap"
         target.mkdir(parents=True)
         flag = target.parent / f".{target.name}.migrating"
-        if flag_there:
-            flag.touch()
-        _refuse_unlink(monkeypatch, flag, code)
+        _refuse_unlink(monkeypatch, flag, errno.EROFS)
 
         assert migrate_legacy_backup_dir(target) is False
-        assert flag.exists() is flag_there
 
-    def test_flag_that_cannot_be_looked_up_does_not_stop_the_start(
-        self, isolated_home: Path, monkeypatch
+    @pytest.mark.parametrize("code", [errno.EROFS, errno.EPERM])
+    def test_flag_that_cannot_be_removed_stops_the_start(
+        self, isolated_home: Path, monkeypatch, code
     ):
         target = isolated_home / ".local" / "share" / "claude-swap"
         target.mkdir(parents=True)
         flag = target.parent / f".{target.name}.migrating"
-        _refuse_unlink(monkeypatch, flag, errno.EPERM)
-        real = Path.exists
+        flag.touch()
+        _refuse_unlink(monkeypatch, flag, code)
 
-        def exists(self, *args, **kwargs):
-            if self == flag:
-                raise PermissionError(errno.EPERM, os.strerror(errno.EPERM))
-            return real(self, *args, **kwargs)
+        with pytest.raises(OSError) as raised:
+            migrate_legacy_backup_dir(target)
 
-        monkeypatch.setattr(Path, "exists", exists)
-
-        assert migrate_legacy_backup_dir(target) is False
+        assert raised.value.errno == code
+        assert flag.exists()
 
     def test_status_starts_under_a_read_only_parent(
         self, temp_home: Path, monkeypatch, capsys
