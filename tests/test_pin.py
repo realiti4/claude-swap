@@ -4,6 +4,7 @@ Slot 1 is A, slot 3 is C. A is recorded active unless a case says otherwise."""
 from __future__ import annotations
 
 import json
+import logging
 import shutil
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -428,8 +429,8 @@ def test_switch_goes_ahead_once_the_recorded_slot_is_removed(
 
 
 def test_a_switch_still_stores_a_setup_tokens_shared_fields(machine):
-    """No lineage places it (the shared fields moved), so only the server does,
-    and it has no expiry to be newer by."""
+    """Its equal access token places it, though the shared fields moved. It has
+    no expiry to be newer by, so only the plain write stores them."""
     token = {"claudeAiOauth": {"accessToken": "at-a-1"}}
     machine.store("a", json.dumps(token))
     live = json.dumps(token | {"mcpOAuth": {"server": {}}})
@@ -452,13 +453,37 @@ def test_a_switch_keeps_the_newer_of_the_live_login_and_a_later_sign_in(
     with patch("claude_swap.signin.run", return_value=sign_in("a")):
         machine.s.login_account("1", open_browser=True)
 
-    machine.s.switch_to(target)
+    said = " ".join(machine.s.switch_to(target, json_output=True)["warnings"])
 
     kept = f"rt-a-{max(generation, 9)}"
     assert machine.backup("1")["refreshToken"] == kept
     assert token_of(live) in machine.set_aside()
     assert token_of(machine.s._read_credentials()) == (
         kept if target == "1" else "rt-c-1")
+    assert ("backup was updated" if generation > 9 else "cswap login 1") in said
+    assert "Nothing was written" not in said
+
+
+@pytest.mark.parametrize("target", ["1", "3"])
+def test_a_switch_says_when_the_login_could_not_be_stored(
+    machine, monkeypatch, caplog, target
+):
+    """Only the server can say the live login is A's, and A's write fails."""
+    live = login("a", 2)
+    machine.s._write_credentials(live)
+    monkeypatch.setattr(
+        machine.s._store, "_write_account_credentials",
+        Mock(side_effect=OSError("disk full")))
+    caplog.set_level(logging.INFO)
+
+    said = " ".join(machine.s.switch_to(target, json_output=True)["warnings"])
+
+    assert token_of(live) in machine.set_aside()
+    assert "cswap login 1" in said and "updated" not in said
+    assert "Could not advance account 1" in caplog.text
+    assert "Backed up account 1" not in caplog.text
+    assert token_of(machine.s._read_credentials()) == (
+        "rt-a-1" if target == "1" else "rt-c-1")
 
 
 @pytest.mark.parametrize("recorded", ["a", "b"])

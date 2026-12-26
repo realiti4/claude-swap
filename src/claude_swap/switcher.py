@@ -9435,7 +9435,6 @@ class ClaudeAccountSwitcher:
     ) -> bool:
         """Advance the owning slot's backup when the displaced live credential
         is its newer generation. Returns whether the backup was written.
-        Under a pin also for a recorded slot only the server places it in.
 
         The ``"foreign"`` verdict is uuid-positive ownership by
         ``foreign_slot``, and that slot's stored lineage differs (otherwise it
@@ -9868,6 +9867,10 @@ class ClaudeAccountSwitcher:
                     provenance, data,
                     disputed=candidate_slot != str(active_account),
                 )
+                if kind == "own-rotated" and unplaced:
+                    # Only the server places it here, and the slot may hold a
+                    # later sign-in: stored only if newer.
+                    kind, foreign_slot = "foreign", current_account
                 if foreign_slot is not None:
                     # The login being left is that slot's, whichever account
                     # the config names.
@@ -9902,9 +9905,13 @@ class ClaudeAccountSwitcher:
                             f"credential belongs to Account-{foreign_slot} "
                             "and is newer than its stored backup, so Account-"
                             f"{foreign_slot}'s backup was updated to it (a "
-                            "safety copy is kept). Nothing was written into "
-                            f"Account-{current_account}."
+                            "safety copy is kept)."
                         )
+                        if foreign_slot != current_account:
+                            msg += (
+                                " Nothing was written into Account-"
+                                f"{current_account}."
+                            )
                     elif kind == "foreign":
                         msg = (
                             "Credential ownership mismatch detected. The live "
@@ -10055,20 +10062,9 @@ class ClaudeAccountSwitcher:
                         "credentials unchanged)"
                     )
                 else:  # own-family / own-rotated
-                    if kind == "own-rotated" and unplaced:
-                        # Only the server places it here, and the slot may
-                        # hold a later sign-in.
-                        self._stash_live_credential(
-                            original_creds, kind, current_account,
-                            provenance.get("resolved"),
-                        )
-                        self._rescue_foreign_successor(
-                            current_account, data, original_creds
-                        )
-                    else:
-                        self._write_account_credentials(
-                            current_account, current_email, original_creds
-                        )
+                    self._write_account_credentials(
+                        current_account, current_email, original_creds
+                    )
                     self._write_account_config(
                         current_account, current_email, original_config
                     )
