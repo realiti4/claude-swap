@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 
 import pytest
 
@@ -2027,3 +2028,139 @@ class TestAdopt:
         store.adopt({"2": (USAGE, 0.0)}, IDENT)
         row = json.loads(store.path.read_text(encoding="utf-8"))["accounts"]["2"]
         assert (row["email"], row["organizationUuid"]) == IDENT["2"]
+
+
+class TestSuspectDrop:
+    """A success whose window reads far below the prior reading while
+    that window's own reset is still ahead is held once, then believed."""
+
+    @staticmethod
+    def _reading(clock, five, seven, fable):
+        from datetime import datetime, timezone
+
+        def iso(ahead):
+            return (
+                datetime.fromtimestamp(clock.now + ahead, tz=timezone.utc)
+                .isoformat()
+                .replace("+00:00", "Z")
+            )
+
+        at = iso(86_400.0)
+        return {
+            "five_hour": {"pct": five, "resets_at": iso(3600.0)},
+            "seven_day": {"pct": seven, "resets_at": at},
+            "scoped": [{"name": "Fable", "pct": fable, "resets_at": at}],
+        }
+
+    @staticmethod
+    def _stamp(store):
+        row = json.loads(store.path.read_text(encoding="utf-8"))["accounts"]["1"]
+        return row.get("suspectDrop")
+
+    @pytest.mark.parametrize(
+        "lower, held", [(26.0, False), (25.0, True)], ids=["24 points", "25 points"]
+    )
+    def test_a_drop_is_held_from_25_points(self, store, clock, lower, held):
+        prior = self._reading(clock, 0.0, 50.0, 10.0)
+        store.record({"1": FetchRecord(usage=prior)}, IDENT)
+        clock.advance(80.0)
+        new = self._reading(clock, 0.0, lower, 10.0)
+        store.record({"1": FetchRecord(usage=new)}, IDENT)
+        kept = store.entries(IDENT)["1"].decision_value()["seven_day"]
+        assert kept == (prior if held else new)["seven_day"]
+
+    def test_a_scoped_row_whose_name_is_no_string_is_stored_not_compared(
+        self, store, clock
+    ):
+        good = self._reading(clock, 0.0, 10.0, 10.0)
+        store.record({"1": FetchRecord(usage=good)}, IDENT)
+        bad = json.loads(json.dumps(good))
+        bad["scoped"][0]["name"] = ["Fable"]
+        for reading in (bad, good):  # over a good prior, then as the prior
+            clock.advance(80.0)
+            store.record({"1": FetchRecord(usage=reading)}, IDENT)
+            assert store.entries(IDENT)["1"].decision_value() == reading
+
+    def test_a_far_lower_window_with_its_reset_ahead_is_held_once(
+        self, store, clock, caplog
+    ):
+        prior = self._reading(clock, 100.0, 100.0, 100.0)
+        store.record({"1": FetchRecord(usage=prior)}, IDENT)
+        clock.advance(3700.0)  # the prior 5h window has ended, the 7d has not
+        new = self._reading(clock, 3.0, 0.0, 0.0)
+        with caplog.at_level(logging.INFO, logger="claude-swap"):
+            store.record({"1": FetchRecord(usage=new)}, IDENT)
+
+        held = store.entries(IDENT)["1"].decision_value()
+        assert held["seven_day"] == prior["seven_day"]
+        assert held["scoped"] == prior["scoped"]
+        assert held["five_hour"] == new["five_hour"]  # its reset has passed
+        assert self._stamp(store) is True
+        said = " ".join(r.getMessage() for r in caplog.records)
+        assert "Fable" in said and "100" in said
+        assert prior["seven_day"]["resets_at"] in said
+        assert new["seven_day"]["resets_at"] != prior["seven_day"]["resets_at"]
+        assert new["seven_day"]["resets_at"] in said
+
+    @pytest.mark.parametrize(
+        "lose",
+        [
+            lambda u: u["seven_day"].update(pct=None),
+            lambda u: u.pop("scoped"),
+        ],
+        ids=["seven_day pct None", "scoped absent"],
+    )
+    def test_a_window_the_reading_loses_is_held_like_a_drop(
+        self, store, clock, caplog, lose
+    ):
+        prior = self._reading(clock, 0.0, 100.0, 100.0)
+        store.record({"1": FetchRecord(usage=prior)}, IDENT)
+        clock.advance(80.0)
+        new = json.loads(json.dumps(prior))
+        new["five_hour"]["pct"] = 3.0
+        lose(new)
+        with caplog.at_level(logging.INFO, logger="claude-swap"):
+            store.record({"1": FetchRecord(usage=new)}, IDENT)
+
+        held = store.entries(IDENT)["1"].decision_value()
+        assert held == {**prior, "five_hour": new["five_hour"]}
+        assert self._stamp(store) is True
+        assert "None%" in " ".join(r.getMessage() for r in caplog.records)
+
+    def test_the_next_contradicting_success_is_believed_and_clears_the_stamp(
+        self, store, clock
+    ):
+        store.record(
+            {"1": FetchRecord(usage=self._reading(clock, 0.0, 100.0, 100.0))}, IDENT
+        )
+        clock.advance(80.0)
+        new = self._reading(clock, 0.0, 0.0, 0.0)
+        store.record({"1": FetchRecord(usage=new)}, IDENT)
+        assert self._stamp(store) is True
+        clock.advance(80.0)
+        store.record({"1": FetchRecord(error="http-429")}, IDENT)
+        clock.advance(80.0)
+        store.record({"1": FetchRecord(usage=new)}, IDENT)
+        assert store.entries(IDENT)["1"].decision_value() == new
+        assert not self._stamp(store)
+
+    @pytest.mark.parametrize(
+        "seven, taken",
+        [(10.0, True), (29.5, False)],
+        ids=["7d falls in the same reading", "7d sub-point fall in the same reading"],
+    )
+    def test_a_scoped_drop_is_taken_only_beside_a_corroborating_7d(
+        self, store, clock, seven, taken
+    ):
+        # A real early reset drops 7d (past the floor) and the scoped window
+        # together. A scoped window the reading omits is never a reset.
+        prior = self._reading(clock, 0.0, 30.0, 99.0)
+        prior["scoped"].append({**prior["scoped"][0], "name": "Opus"})
+        store.record({"1": FetchRecord(usage=prior)}, IDENT)
+        clock.advance(80.0)
+        new = self._reading(clock, 3.0, seven, 4.0)  # carries Fable, omits Opus
+        store.record({"1": FetchRecord(usage=new)}, IDENT)
+        fable = new["scoped"][0] if taken else prior["scoped"][0]
+        expected = {**new, "scoped": [fable, prior["scoped"][1]]}
+        assert store.entries(IDENT)["1"].decision_value() == expected
+        assert self._stamp(store) is True
