@@ -3538,6 +3538,23 @@ class TestActiveAccountRefresh:
 
         assert post.call_args.kwargs["timeout_s"] == 6.0
 
+    def test_the_active_refresh_names_the_slot_it_posts_for(
+        self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict
+    ):
+        switcher = self._switcher(sample_sequence_data)
+
+        with patch.object(switcher, "_read_credentials", return_value=self._EXPIRED), \
+             patch.object(
+                 switcher, "_read_account_credentials", return_value=self._EXPIRED
+             ), \
+             patch.object(switcher, "_write_credentials"), \
+             patch.object(switcher, "_write_account_credentials"), \
+             patch("claude_swap.oauth.try_refresh_oauth_credentials",
+                   return_value=oauth.RefreshOutcome(None, "transient")) as post:
+            switcher._fetch_active_usage("1", "test@example.com", self._EXPIRED)
+
+        assert post.call_args.kwargs["slot"] == "1"
+
     @pytest.mark.parametrize(
         "failure, expected",
         [
@@ -13924,6 +13941,18 @@ class TestConsumeGate:
             f"Refresh for account 1 saved its successor ({new}).",
         ]
         assert "rt-old" not in caplog.text and "rt-new" not in caplog.text
+
+    def test_the_gate_names_the_slot_it_posts_for(
+        self, temp_home: Path, sample_sequence_data: dict
+    ):
+        s = self._switcher(sample_sequence_data)
+        s._write_account_credentials("1", "test@example.com", self._OLD)
+
+        with patch("claude_swap.oauth.try_refresh_oauth_credentials",
+                   return_value=oauth.RefreshOutcome(self._NEW, None)) as post:
+            s.consume_backup_grant("1", "test@example.com", self._OLD)
+
+        assert post.call_args.kwargs["slot"] == "1"
 
     def test_the_gate_waits_as_long_as_claude_code_does(
         self, temp_home: Path, sample_sequence_data: dict
