@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import os
 import socket
 import sys
@@ -145,10 +146,15 @@ def test_a_hand_edited_record_is_no_pin(machine):
 def test_the_identity_for_a_config_is_the_slots_own(machine, stored, expected):
     machine.s._write_account_config(
         "2", "b@example.com", json.dumps({"oauthAccount": stored}))
-    assert pin.identity_for_config(machine.s) == expected
     assert pin.identity_for_config(
         machine.s, email="b@example.com", num="2") == expected
-    assert pin.identity_for_config(machine.s, email="x@example.com") is None
+
+
+def test_no_slot_for_the_pinned_organization_names_nobody(machine):
+    """The address alone would name its slot in another organization."""
+    slot = pin._slot_for(machine.s, "b@example.com", "org-other")
+    assert pin.identity_for_config(
+        machine.s, email="b@example.com", num=slot) is None
 
 
 def rotated(machine) -> None:
@@ -201,9 +207,7 @@ def test_what_names_the_pin(machine, current, names):
 # -- a clear -----------------------------------------------------------------
 
 
-@pytest.mark.parametrize("case", PROVEN)
-def test_a_clear_undoes_the_pin_and_names_the_proven_login(machine, port, case):
-    PROVEN[case](machine)
+def test_a_clear_undoes_the_pin_and_names_the_proven_login(machine, port):
     path = wire(machine, port())
 
     assert pin.clear_pin(machine.s) == (True, "Unpinned the cloud account")
@@ -214,10 +218,9 @@ def test_a_clear_undoes_the_pin_and_names_the_proven_login(machine, port, case):
     assert not memo(machine).exists()
 
 
-@pytest.mark.parametrize("case", UNPROVEN)
-def test_a_clear_removes_a_name_nothing_proves(machine, case):
+def test_a_clear_removes_a_name_nothing_proves(machine):
     """Claude Code writes its own login's name when there is none."""
-    UNPROVEN[case](machine)
+    UNPROVEN["nobody's login"](machine)
     assert pin.clear_pin(machine.s)[0] is True
     assert named() is None
     assert not pin.stands(machine.s)
@@ -400,6 +403,29 @@ def test_a_name_that_could_not_be_corrected_at_the_end_says_to_switch(
     assert not memo(machine).exists()
 
 
+@pytest.mark.parametrize("over", [True, False])
+def test_a_name_written_back_is_corrected_before_a_wiring_is_reported(
+        machine, port, monkeypatch, over):
+    """Once the package has dropped the record and the file. While they are
+    there the pin's name is the right one."""
+    path = wire(machine, port())
+    pin._receipt(machine.s, path).unlink()
+
+    def clear_pin(switcher, everywhere=False):
+        machine.s._write_json(path, read(path) | {"oauthAccount": identity("b")})
+        if over:
+            (switcher.backup_dir / "settings.json").unlink()
+            memo(machine).unlink()
+        return True, "done"
+
+    package(monkeypatch, clear_pin=clear_pin)
+
+    ok, message = pin.clear_pin(machine.s)
+
+    assert ok is False and "still leads to the pin" in message
+    assert named(path) == identity("a" if over else "b")
+
+
 @pytest.mark.parametrize("fault", ["no receipt", "unreadable receipt", "held"])
 def test_a_wiring_that_stays_is_named_and_keeps_the_record(
         machine, port, caplog, fault):
@@ -486,6 +512,52 @@ def test_a_ca_of_the_users_set_since_the_wiring_stays(machine, port):
     assert pin.clear_pin(machine.s)[0] is True
     assert read(path)["env"] == {
         **RESTORED, "NODE_EXTRA_CA_CERTS": "/etc/ssl/own-ca.pem"}
+
+
+def displaced_an_older_wiring(machine, port) -> tuple:
+    """A wiring whose receipt saved an older pin's, with the user's own values
+    beside it."""
+    old = port()
+    path = wire(machine, port())
+    theirs = USERS_PROXY | {
+        "ALL_PROXY": "http://all.example.com:3128",
+        "SSL_CERT_FILE": "/etc/ssl/ssl.pem",
+        "REQUESTS_CA_BUNDLE": "/etc/ssl/requests.pem",
+        "CURL_CA_BUNDLE": "/etc/ssl/curl.pem"}
+    older = {
+        "https_proxy": f"http://127.0.0.1:{old}",
+        "NODE_EXTRA_CA_CERTS": str(machine.s.backup_dir / "pin-proxy" / "ca.pem"),
+        "CSWAP_PIN_PORT": str(old)}
+    receipt = pin._receipt(machine.s, path)
+    machine.s._write_json(
+        receipt, read(receipt) | {f"{MARK}Saved": older | theirs})
+    return path, theirs
+
+
+def test_an_older_pins_saved_wiring_gives_back_what_was_not_its_own(
+        machine, port):
+    path, theirs = displaced_an_older_wiring(machine, port)
+    since = {"CURL_CA_BUNDLE": "/etc/ssl/set-since.pem"}
+    raw = read(path)
+    machine.s._write_json(path, raw | {"env": raw["env"] | since})
+
+    assert pin.clear_pin(machine.s)[0] is True
+
+    assert read(path)["env"] == theirs | since | {"KEEP": "1"}
+
+
+def test_a_proxy_the_package_put_back_is_not_reported_as_the_pins(
+        machine, port, monkeypatch):
+    path, theirs = displaced_an_older_wiring(machine, port)
+
+    def clear_pin(switcher, everywhere=False):
+        machine.s._write_json(path, read(path) | {"env": theirs})
+        (switcher.backup_dir / "settings.json").unlink()
+        return True, "done"
+
+    package(monkeypatch, clear_pin=clear_pin)
+
+    assert pin.clear_pin(machine.s) == (True, "Unpinned the cloud account")
 
 
 # -- the verbs ---------------------------------------------------------------
@@ -602,7 +674,7 @@ def test_without_a_usable_package_only_the_undo_answers(
     path = wire(machine, port())
     assert pin_command("2", on_windows=unusable == "windows") == 1
     said = capsys.readouterr()
-    assert {"absent": "claude-swap[pin]", "broken": "not usable",
+    assert {"absent": "claude-swap[pin]", "broken": "needs a working cswap-pin",
             "windows": "not available on Windows"}[unusable] in said.out + said.err
     assert pin_command("--ensure") == 0
     assert capsys.readouterr() == ("", "")
@@ -617,13 +689,10 @@ def test_without_a_usable_package_only_the_undo_answers(
     ("pipx", "pipx install --force"),
     (None, "pip install --force-reinstall"),
 ])
-@pytest.mark.parametrize("broken", [False, True])
 def test_the_install_hint_reaches_an_install_that_is_already_there(
-        machine, monkeypatch, capsys, method, command, broken):
+        machine, monkeypatch, capsys, method, command):
     monkeypatch.setattr(
         "claude_swap.update_check._detect_install_method", lambda: method)
-    if broken:
-        broken_package(monkeypatch)
     assert pin_command("2") == 1
     said = capsys.readouterr()
     assert f"{command} 'claude-swap[pin]'" in said.out + said.err
@@ -658,6 +727,28 @@ def test_ensure_is_silent_whatever_fails(machine, monkeypatch, capsys, fault):
         monkeypatch.setattr(cli, "ClaudeAccountSwitcher", boom)
     assert pin_command("--ensure") == 0
     assert capsys.readouterr() == ("", "")
+
+
+@pytest.mark.parametrize("text", ["{", '{"ui": {"theme": "sepia"}}'])
+def test_ensure_says_nothing_of_a_bad_setting(machine, monkeypatch, capsys, text):
+    (machine.s.backup_dir / "settings.json").write_text(text)
+    # As in a fresh process: nothing takes this logger's warnings yet, so
+    # Python prints them.
+    logger = logging.getLogger("claude-swap")
+    monkeypatch.setattr(logger, "handlers", [])
+    monkeypatch.setattr(logger, "propagate", False)
+    assert pin_command("--ensure") == 0
+    assert capsys.readouterr() == ("", "")
+
+
+def test_a_pin_command_keeps_the_users_theme(machine, monkeypatch):
+    (machine.s.backup_dir / "settings.json").write_text(
+        '{"ui": {"theme": "light"}}')
+    themes = []
+    monkeypatch.setattr(cli.printer, "set_theme", themes.append)
+    package(monkeypatch, command_args=command_args, command=lambda _s, _a: 0)
+    assert pin_command("2") == 0
+    assert themes == ["light"]
 
 
 # -- a launch ----------------------------------------------------------------

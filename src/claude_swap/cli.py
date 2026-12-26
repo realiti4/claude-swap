@@ -10,7 +10,7 @@ import os
 import sys
 from datetime import datetime, timezone
 
-from claude_swap import __version__, paths, printer
+from claude_swap import __version__, paths, pin, printer
 from claude_swap.exceptions import ClaudeSwitchError, ConfigError, SessionError
 from claude_swap.json_output import error_envelope
 from claude_swap.models import (
@@ -127,8 +127,6 @@ def _install_pin() -> str:
 
 def _load_pin_package():
     """``(cswap_pin.proxy, None)``, or ``(None, why it cannot be used)``."""
-    from claude_swap.pin import _safe
-
     try:
         from cswap_pin import proxy
 
@@ -136,14 +134,9 @@ def _load_pin_package():
         return proxy, None
     except (KeyboardInterrupt, SystemExit):
         raise
-    except ModuleNotFoundError as e:
-        if e.name == "cswap_pin":
-            return None, f"The cloud pin needs the 'pin' extra: {_install_pin()}"
-        why = _safe(e)
     except BaseException as e:  # noqa: BLE001 - a Rust panic is no Exception
-        why = _safe(e)
-    return None, (f"cswap-pin is installed but not usable ({why}). Reinstall: "
-                  f"{_install_pin()}")
+        return None, (f"The cloud pin needs a working cswap-pin ({pin._safe(e)}). "
+                      f"Install it with: {_install_pin()}")
 
 
 def _pin_command(argv: list[str]) -> None:
@@ -163,8 +156,6 @@ def _pin_command(argv: list[str]) -> None:
             args = package.command_args(argv, prog=prog)
             command = package.command
         else:
-            from claude_swap import pin
-
             parser = argparse.ArgumentParser(prog=prog, epilog=why)
             for flag in ("--clear", "--everywhere", "--heal", "--ensure",
                          "--state", "--debug"):
@@ -180,10 +171,7 @@ def _pin_command(argv: list[str]) -> None:
                     ensure=args.ensure, everywhere=args.everywhere, state=args.state)
 
         switcher = ClaudeAccountSwitcher(debug=args.debug)
-        # Asked, not guarded: the guard prints, and `--ensure` is silent.
-        if ensure and _is_refused_root(switcher):
-            sys.exit(0)
-        _guard_root(switcher)
+        _guard_root(switcher, quiet=ensure)
         sys.exit(command(switcher, args))
     except KeyboardInterrupt:
         print(f"\n{dimmed('Operation cancelled')}")
@@ -193,9 +181,7 @@ def _pin_command(argv: list[str]) -> None:
             sys.exit(0)
         if isinstance(e, SystemExit):
             raise
-        from claude_swap.pin import _safe
-
-        error(f"Error: {_safe(e)}")
+        error(f"Error: {pin._safe(e)}")
         sys.exit(1)
 
 
@@ -471,16 +457,13 @@ def _run_launch(args: argparse.Namespace, tail: list[str]) -> None:
         sys.exit(130)
 
 
-def _is_refused_root(switcher: ClaudeAccountSwitcher) -> bool:
-    return (sys.platform != "win32" and os.geteuid() == 0
-            and not switcher._is_running_in_container())
-
-
-def _guard_root(switcher: ClaudeAccountSwitcher) -> None:
+def _guard_root(switcher: ClaudeAccountSwitcher, *, quiet: bool = False) -> None:
     """Refuse to run as root outside a container (shared by run/map/unmap)."""
-    if _is_refused_root(switcher):
-        error("Error: Do not run this script as root (unless running in a container)")
-        sys.exit(1)
+    if sys.platform != "win32":
+        if os.geteuid() == 0 and not switcher._is_running_in_container():
+            if not quiet:
+                error("Error: Do not run this script as root (unless running in a container)")
+            sys.exit(1)
 
 
 def _person_at_terminal(args: argparse.Namespace) -> bool:
@@ -2096,6 +2079,11 @@ def main() -> None:
     force_utf8_output()
     _use_native_tls()
     argv = sys.argv[1:]
+    # Ahead of the theme: loading a damaged settings file warns, and
+    # `pin --ensure` is silent.
+    if argv[:1] == ["pin"] and "--ensure" in argv:
+        _pin_command(argv[1:])
+        return  # only reachable in tests where sys.exit is mocked
     try:
         from claude_swap.appearance import cli_should_probe, cli_theme
         # `run` execs a child that takes over the terminal, and `--json`

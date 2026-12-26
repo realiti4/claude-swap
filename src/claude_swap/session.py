@@ -1109,13 +1109,7 @@ class SessionManager:
         resident as a thin wrapper and mirror claude's exit code.
         """
         argv = [claude_bin, *claude_args]
-        wired = pin.launch_env(self.switcher, env)
-        # Not routed: a wiring whose proxy is gone still applies when claude
-        # starts. A session profile's config is not the pin's to touch.
-        if (wired == env and "CLAUDE_CONFIG_DIR" not in env
-                and pin.has_run(self.switcher)):
-            pin.undo_before_launch(self.switcher)
-        env = wired
+        env = pin.launch_env(self.switcher, env)
         if sys.platform == "win32":
             try:
                 rc = subprocess.run(argv, env=env).returncode
