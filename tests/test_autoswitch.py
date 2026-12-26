@@ -2917,14 +2917,17 @@ class TestFreshening:
         h.seed(2, "b@example.com", expires_at=1)  # long expired
         h.make_live("a@example.com", 1)
         sessions_dir = h.switcher._session_dir("2", "b@example.com") / "sessions"
+        sessions_dir.mkdir(parents=True)
+        record = sessions_dir / "s1.json"
+        # A pid that is not running: the first look reads it and finds nobody.
+        record.write_text(json.dumps({"pid": 2**22 + 12345}), encoding="utf-8")
         fresh = json.dumps({"claudeAiOauth": {
             "accessToken": "sk-2f", "refreshToken": "rt-2f",
             "expiresAt": 99_999_999_999_000,
         }})
 
         def refresh_as_the_record_breaks(*args, **kwargs):
-            sessions_dir.mkdir(parents=True)
-            (sessions_dir / "s1.json").write_text("{ not json", encoding="utf-8")
+            record.write_text("{ not json", encoding="utf-8")
             return oauth.RefreshOutcome(fresh, None)
 
         with patch(
