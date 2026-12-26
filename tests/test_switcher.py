@@ -899,11 +899,13 @@ class TestActiveSlotFromLogin:
         (True, {"live_sign_in": None}),
         (True, {"stored_sign_in": None}),
         (True, {"stored_sign_in": float("nan")}),
+        (True, {"stored_sign_in": _SIGN_IN + 86_400_000}),
     ], ids=[
         "the-lookup-names-it", "only-its-ids-and-expired",
         "a-live-date-later-within-the-jitter", "no-sign-in-dates",
         "a-sign-in-date-on-the-stored-login-only",
         "a-sign-in-date-on-the-live-login-only", "a-nan-sign-in-date",
+        "a-later-stored-sign-in-that-ends-later",
     ])
     def test_a_switch_away_keeps_the_successor_only_the_backup_holds(
         self, temp_home, sample_sequence_data, answer, renewed
