@@ -202,7 +202,8 @@ def assert_filed_as_a(machine: Machine, num: str, live: str) -> None:
 @pytest.mark.parametrize("slot", [None, 4])
 @pytest.mark.parametrize("live, answers", [
     (login("a", ids="b"), False),               # a backup holds it
-    (login("a", 2, ids="b", stamp="a"), False),  # the sign-in's stamp
+    # The sign-in's stamp, on a login that expires before the backup's.
+    (login("a", 2, expires=1_000, ids="b", stamp="a"), False),
     (login("a", 2, ids="b"), True),             # only the server can say
 ], ids=["lineage", "stamp", "server"])
 def test_add_files_the_login_under_its_own_account(
@@ -324,7 +325,8 @@ def test_add_gives_a_new_account_nothing_of_the_pinned_one(machine):
 @pytest.mark.parametrize("live, message", [
     (API_KEY, "add-token"),
     ("", "No credentials"),
-], ids=["api-key", "nothing"])
+    (json.dumps({"mcpOAuth": {}}), "pinned account"),  # no token to ask about
+], ids=["api-key", "nothing", "mcp-only"])
 def test_add_says_why_there_is_no_login_to_ask_about(
     machine, temp_home, live, message
 ):
@@ -501,6 +503,7 @@ def test_under_a_pin_another_profile_refreshes_nothing(
 # (requests, live reads, backup reads) of each command on upstream.
 @pytest.mark.parametrize("command, counts", [
     ("list", (0, 1, 2)),
+    ("switch from an unmanaged name", (0, 3, 1)),
     ("switch", (1, 3, 5)),
     ("add", (1, 2, 2)),
     ("login", (1, 0, 2)),
@@ -515,6 +518,11 @@ def test_without_a_pin_folder_a_command_costs_what_it_did(
     machine.pin()
     shutil.rmtree(machine.s.backup_dir / "pin-proxy")
     machine.name_in_config("a")
+    config = machine.s._get_claude_config_path()
+    if command == "switch from an unmanaged name":
+        config.write_text(json.dumps({"oauthAccount": identity("d")}))
+    # Indented, so that a config written again instead of stored shows.
+    config.write_text(json.dumps(json.loads(config.read_text()), indent=2))
     machine.s._write_credentials(login("a", 2, ids="a"))
     s = machine.s
     live = Mock(side_effect=s._store._read_active_credentials)
@@ -526,6 +534,8 @@ def test_without_a_pin_folder_a_command_costs_what_it_did(
         {
             "list": lambda: s.list_accounts(json_output=True),
             "switch": lambda: s.switch_to("3", json_output=True),
+            "switch from an unmanaged name": lambda: s.switch_to(
+                "3", json_output=True),
             "add": s.add_account,
             "login": lambda: s.login_account("3", open_browser=True),
         }[command]()
@@ -533,6 +543,8 @@ def test_without_a_pin_folder_a_command_costs_what_it_did(
     assert (requests.call_count, live.call_count, backups.call_count) == counts
     if command == "switch":
         assert machine.backup("1")["accountUuid"] == "uuid-a"
+    if command == "add":
+        assert s._read_account_config("1", "a@example.com") == config.read_text()
 
 
 @pytest.mark.parametrize("sources, stands", [
@@ -554,7 +566,7 @@ def test_what_makes_a_pin_stand(temp_home, monkeypatch, sources, stands):
 @pytest.mark.parametrize("case", [
     "two slots carry the stamp", "no stamp", "a slot cannot be read",
     "mcp sign-ins only", "degraded store", "degraded empty store",
-    "unreadable store", "another secure store",
+    "unreadable store", "unreadable file", "another secure store",
 ])
 def test_nobody_is_named_without_a_proof(machine, monkeypatch, temp_home, case):
     machine.stamp_backups()
@@ -578,6 +590,7 @@ def test_nobody_is_named_without_a_proof(machine, monkeypatch, temp_home, case):
         "degraded store": ActiveCredentials(login("a"), False, True),
         "degraded empty store": ActiveCredentials("", False, True),
         "unreadable store": ActiveCredentials(None, True, True),
+        "unreadable file": ActiveCredentials(None, False, False),
     }
     if case in reads:
         monkeypatch.setattr(
@@ -592,6 +605,12 @@ def test_a_logged_out_config_names_nobody(machine):
     machine.s._get_claude_config_path().write_text("{}")
 
     assert machine.s._get_current_account() is None
+
+
+def test_a_pin_before_the_first_account_names_nobody(machine):
+    machine.s.sequence_file.unlink()
+
+    assert machine.who_is_live() == "unknown"
 
 
 def test_after_a_clear_the_name_is_believed_and_the_ids_are_not(
@@ -630,15 +649,50 @@ def test_a_login_without_ids_is_stored_as_it_came(machine):
     assert machine.s._read_account_credentials("1", "a@example.com") == spaced
 
 
-def test_a_stamp_that_is_not_the_slots_own_reads_no_other_slot(
-    temp_home, monkeypatch
+def test_a_view_proves_a_stamp_from_the_cached_reads(machine, monkeypatch):
+    """The other slots are read again only beside the one whose stamp fits."""
+    machine.stamp_backups()
+    machine.s._write_credentials(login("c", 2, stamp="c"))
+    read = Mock(side_effect=machine.s._store._read_account_credentials)
+    monkeypatch.setattr(machine.s._store, "_read_account_credentials", read)
+
+    assert machine.who_is_live() == "c@example.com"
+
+    # Each slot for the lineage and for the stamp, A and B again beside C.
+    assert sorted(call.args[0] for call in read.call_args_list) == list(
+        "11122233")
+    assert all(call.kwargs["cached"] for call in read.call_args_list)
+
+
+@pytest.mark.parametrize("stored, recorded", [
+    (None, "uuid-a"), ("uuid-old", "uuid-a"), (None, None),
+], ids=["no-uuid", "old-uuid", "no-uuid-anywhere"])
+def test_add_names_the_rosters_uuid_over_a_stored_config(
+    machine, stored, recorded
 ):
-    machine = Machine()
-    read = Mock()
-    monkeypatch.setattr(machine.s, "_read_account_credentials_ex", read)
-    live = json.loads(login("a", 2, stamp="a"))["claudeAiOauth"]
+    kept = identity("a") | {"displayName": "Stored A", "accountUuid": stored}
+    if stored is None:
+        del kept["accountUuid"]
+    machine.s._write_account_config(
+        "1", "a@example.com", json.dumps({"oauthAccount": kept}))
+    data = machine.s._get_sequence_data()
+    if recorded is None:
+        del data["accounts"]["1"]["uuid"]
+    machine.s._write_json(machine.s.sequence_file, data)
 
-    assert not machine.s._live_is_own_newer_generation(
-        "3", live, login("c", stamp="c"), machine.s._get_sequence_data())
+    machine.s.add_account()
 
-    read.assert_not_called()
+    named = json.loads(machine.stored()[2]["1"])["oauthAccount"]
+    assert named == identity("a") | {
+        "displayName": "Stored A", "accountUuid": recorded or ""}
+
+
+def test_add_of_the_pinned_account_keeps_what_the_config_says_of_it(machine):
+    named = identity("b") | {"displayName": "Live B"}
+    machine.s._get_claude_config_path().write_text(
+        json.dumps({"oauthAccount": named}))
+    machine.s._write_credentials(login("b"))
+
+    machine.s.add_account()
+
+    assert json.loads(machine.stored()[2]["2"])["oauthAccount"] == named

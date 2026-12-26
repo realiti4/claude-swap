@@ -4444,8 +4444,7 @@ class ClaudeAccountSwitcher:
         if len(holders) == 1:
             return holders[0], active
         if pinned:
-            tokens = oauth.extract_oauth_data(live)
-            return self._login_stamp_slot(tokens, data, cached=cached), active
+            return self._login_stamp_slot(live, data, cached=cached), active
         return (None if label_slot in ruled_out else label_slot), active
 
     def _account_exists(self, email: str, organization_uuid: str) -> bool:
@@ -4901,10 +4900,8 @@ class ClaudeAccountSwitcher:
             self._write_json(self.sequence_file, data)
 
     def _ask_whose_login(self) -> tuple[tuple[str, str, str], str]:
-        """Whose login ``add_account`` is capturing when no slot can be proven:
-        the server's answer, and the credential it was asked about. No lock is
-        held here.
-        """
+        """The server's answer to whose login ``add_account`` captures, and the
+        credential it was asked about. No lock is held here."""
         creds = self._read_capture_credentials()
         if not creds:
             raise CredentialReadError("No credentials found for current account")
@@ -4927,13 +4924,8 @@ class ClaudeAccountSwitcher:
     def _read_config_for_add(
         self, identity: tuple[str, str, str], asked: str | None
     ) -> str:
-        """``.claude.json``'s text for ``add_account`` to store.
-
-        While a pin stands, the login's account is put in place of the pinned
-        one. A proven login is proven again here, so the drift check sees a
-        sign-in made meanwhile. An ``asked`` one is stored as the bytes the
-        server answered for, and only the store can tell that it moved.
-        """
+        """The config text ``add_account`` stores; under a pin it names the
+        login. A proven login is proven again, for the drift check."""
         try:
             text = self._get_claude_config_path().read_text(encoding="utf-8")
         except FileNotFoundError:
@@ -4943,25 +4935,23 @@ class ClaudeAccountSwitcher:
         if not pin.stands(self):
             return text
         try:
-            named = self._identity_triple_of(json.loads(text))
+            data = json.loads(text)
+            named = self._identity_triple_of(data)
         except ValueError:
             named = None
         if named is None:
             return text  # the drift check refuses it
         login = identity if asked else self._get_current_identity_triple()
         email, org_uuid, account_uuid = login
-        slot = self._find_account_slot(self._get_sequence_data(), email, org_uuid)
-        if slot is not None:
-            text = self._config_naming_slot(text, slot, email)
-        data = json.loads(text)
-        same = self._identity_triple_of(data)[:2] == (email, org_uuid)
-        account = data["oauthAccount"] if same else {}
-        data["oauthAccount"] = {
-            **account,
-            "emailAddress": email,
-            "organizationUuid": org_uuid,
-            "accountUuid": account_uuid,
-        }
+        if named[:2] != (email, org_uuid):
+            data["oauthAccount"] = {}  # nothing of the pinned account
+            slot = self._find_account_slot(self._get_sequence_data(), email, org_uuid)
+            if slot:
+                bare = json.dumps(data)
+                data = json.loads(self._config_naming_slot(bare, slot, email))
+        data["oauthAccount"].update(
+            emailAddress=email, organizationUuid=org_uuid, accountUuid=account_uuid
+        )
         return json.dumps(data)
 
     def add_account(
@@ -9017,15 +9007,14 @@ class ClaudeAccountSwitcher:
             return result
         data = self._get_sequence_data() or {}
         slot = self._find_account_slot(data, identity[0], identity[1])
-        if slot is not None:
-            backup = self._read_account_credentials(slot, identity[0])
-            if backup == live or (
-                oauth.credential_fingerprint(backup)
-                == oauth.credential_fingerprint(live)
-            ):
-                return result  # provenance already established locally
-        elif identity != pin.UNKNOWN[:2]:
+        if slot is None and identity != pin.UNKNOWN[:2]:
             return result
+        backup = self._read_account_credentials(slot, identity[0]) if slot else ""
+        if backup == live or (
+            oauth.credential_fingerprint(backup)
+            == oauth.credential_fingerprint(live)
+        ):
+            return result  # provenance already established locally
         access_token = oauth.extract_access_token(live)
         if not access_token:
             return result  # raw API key / garbled JSON — nothing to resolve
@@ -9568,57 +9557,20 @@ class ClaudeAccountSwitcher:
         )
 
     def _login_stamp_slot(
-        self,
-        live_oauth: dict | None,
-        data: dict,
-        *,
-        cached: bool = False,
-        known: tuple[str, str] | None = None,
+        self, login: str, data: dict, *, cached: bool
     ) -> str | None:
-        """The one slot whose stored login has the live login's sign-in stamp.
-
-        A refresh does not move ``refreshTokenExpiresAt``, so a value within
-        ``_LINEAGE_STAMP_JITTER_MS`` marks the same login. A second slot that
-        close proves nothing, nor does a slot that cannot be read, a stamp that
-        cannot be compared, or a live login without both tokens. With ``known``,
-        a ``(slot, backup)`` already read, only that slot may answer.
-        """
-        pair = ("accessToken", "refreshToken")
-        if not (live_oauth and all(live_oauth.get(k) for k in pair)):
-            return None
-        try:
-            live_at = float(live_oauth.get("refreshTokenExpiresAt") or 0)
-        except (TypeError, ValueError, OverflowError):
-            return None
-        if not live_at:
-            return None
-        accounts = data.get("accounts", {})
-        only = known[0] if known else None
-        found = None
-        # The known slot goes first: when it does not match, no other is read.
-        for num in sorted(accounts, key=lambda n: n != only):
-            if num == only:
-                backup, unreadable = known[1], False
-            else:
-                backup, unreadable = self._read_account_credentials_ex(
-                    num, accounts[num].get("email", ""), cached=cached
-                )
-            if unreadable:
-                # Cannot verify counts as a collision, not as an empty slot.
-                return None
-            stored = oauth.extract_oauth_data(backup) or {}
-            try:
-                at = float(stored.get("refreshTokenExpiresAt") or 0)
-            except (TypeError, ValueError, OverflowError):
-                return None
-            # Negated so that NaN, which fails every comparison, refuses.
-            if at and not abs(live_at - at) > _LINEAGE_STAMP_JITTER_MS:
-                if found or not abs(live_at - at) <= _LINEAGE_STAMP_JITTER_MS:
-                    return None
-                found = num
-            if num == only and not found:
-                return None
-        return found
+        """The one slot whose stored login has the live login's sign-in stamp."""
+        # Never the older one: a login behind its own backup is proven too.
+        live = {**(oauth.extract_oauth_data(login) or {}), "expiresAt": math.inf}
+        for num, acct in data.get("accounts", {}).items():
+            backup = self._read_account_credentials(
+                num, acct.get("email", ""), cached=cached
+            )
+            if self._live_is_own_newer_generation(
+                num, live, backup, data, cached=cached
+            ):
+                return num
+        return None
 
     def _live_is_own_newer_generation(
         self,
@@ -9626,24 +9578,57 @@ class ClaudeAccountSwitcher:
         live_oauth: dict | None,
         backup: str,
         data: dict,
+        *,
+        cached: bool = False,
     ) -> bool:
         """Whether the stamps show the live login to be this slot's newer
         generation. It reads bytes only, for when the lookup gave no answer.
 
-        The slot's backup carries the live login's sign-in stamp, alone
-        (:meth:`_login_stamp_slot`), and the live access token expires later.
+        A refresh does not move ``refreshTokenExpiresAt``, so a live value
+        within ``_LINEAGE_STAMP_JITTER_MS`` of the slot's backup marks the
+        same login, and a later access-token ``expiresAt`` the newer
+        generation. No other slot's backup may sit within that jitter too.
+        A login stamp that cannot be compared refuses, and so does a live
+        login without both an access token and a refresh token.
         """
         if not backup or not live_oauth:
             return False
+        if not (live_oauth.get("accessToken") and live_oauth.get("refreshToken")):
+            return False
         own_oauth = oauth.extract_oauth_data(backup) or {}
         try:
+            live_at = float(live_oauth.get("refreshTokenExpiresAt") or 0)
+            own_at = float(own_oauth.get("refreshTokenExpiresAt") or 0)
             live_exp = float(live_oauth.get("expiresAt") or 0)
             own_exp = float(own_oauth.get("expiresAt") or 0)
         except (TypeError, ValueError, OverflowError):
             return False
-        return live_exp > own_exp and self._login_stamp_slot(
-            live_oauth, data, known=(current_account, backup)
-        ) == current_account
+        if not live_at or not own_at:
+            return False
+        # Negated so that NaN, which fails every comparison, refuses.
+        if not abs(live_at - own_at) <= _LINEAGE_STAMP_JITTER_MS:
+            return False
+        if not (live_exp > own_exp):
+            return False
+        for num, acct in data.get("accounts", {}).items():
+            if num == current_account:
+                continue
+            other_backup, unreadable = self._read_account_credentials_ex(
+                num, acct.get("email", ""), cached=cached
+            )
+            if unreadable:
+                # Cannot verify counts as a collision, not as an empty slot.
+                return False
+            if not other_backup:
+                continue
+            other_oauth = oauth.extract_oauth_data(other_backup) or {}
+            try:
+                other_at = float(other_oauth.get("refreshTokenExpiresAt") or 0)
+            except (TypeError, ValueError, OverflowError):
+                return False
+            if other_at and not abs(live_at - other_at) > _LINEAGE_STAMP_JITTER_MS:
+                return False
+        return True
 
     def _perform_switch(
         self,

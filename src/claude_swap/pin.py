@@ -1,9 +1,6 @@
-"""The pin: another tool keeps Claude Code's config on one account.
-
-While it stands, ``.claude.json`` names that account whatever login is live,
-and Claude Code copies that account's ids onto a login when it refreshes it.
-Neither says whose login is live; only the login itself can. Without the
-pin's folder nothing here changes anything.
+"""The pin, set by another tool: Claude Code's config, and the ids on a login
+it refreshes, name one account whoever is logged in. Without the pin's folder
+nothing here changes anything.
 """
 
 from __future__ import annotations
@@ -16,7 +13,6 @@ from claude_swap import settings
 
 # In the backup folder. The pin makes it, and only `cswap purge` removes it.
 PIN_DIRNAME = "pin-proxy"
-# In that folder: the identity the pin keeps the config on.
 PIN_IDENTITY_FILENAME = "pin-identity.json"
 # Beside settings.json. A settings file shared between machines keeps the
 # record for the others, so one host opts out with this file.
@@ -32,11 +28,9 @@ def has_run(switcher) -> bool:
 
 
 def stands(switcher) -> bool:
-    """Whether the config's account name may be the pin's. Never raises.
-
-    Either source alone counts: a failed re-pin can drop the identity file,
-    and another machine can drop the record.
-    """
+    """Whether the config's account name may be the pin's. Never raises. Either
+    source alone counts: a failed re-pin drops the identity file, another
+    machine drops the record."""
     if not has_run(switcher):
         return False
     try:
