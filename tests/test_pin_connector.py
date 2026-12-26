@@ -1413,10 +1413,12 @@ def test_export_takes_the_left_names_own_login_on_the_servers_word(
 
 @pytest.mark.parametrize("login", ["1x", "3x", "2x"])
 def test_run_asks_whose_login_a_left_name_covers(
-        switcher, port, monkeypatch, login):
+        switcher, port, monkeypatch, temp_home, login):
     left_by_a_clear(switcher, port, monkeypatch, login)
     server(monkeypatch, {f"sk-{login}": says(login[0])})
     monkeypatch.setattr("claude_swap.session.shutil.which", lambda _n: "claude")
+    monkeypatch.setattr(SessionManager, "setup_session", lambda *_a, **_kw: (
+        temp_home / "session", "2", who("2")["emailAddress"]))
 
     env = launched_env(
         monkeypatch, lambda: SessionManager(switcher).run("2", []))
