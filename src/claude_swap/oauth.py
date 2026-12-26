@@ -415,12 +415,49 @@ def try_refresh_oauth_credentials(
             resp_data = json.loads(resp.read().decode())
 
         now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
-        oauth["accessToken"] = resp_data["access_token"]
-        oauth["expiresAt"] = now_ms + resp_data["expires_in"] * 1000
-        if resp_data.get("refresh_token"):
-            oauth["refreshToken"] = resp_data["refresh_token"]
-        if resp_data.get("scope"):
-            oauth["scopes"] = resp_data["scope"].split()
+        if not isinstance(resp_data, dict):
+            resp_data = {}
+        # A 200 has consumed the grant whatever the body's shape, so a new
+        # refresh token is kept even beside bad fields: "transient" would
+        # re-POST the spent one and invalid_grant a live account.
+        new_rt = resp_data.get("refresh_token")
+        access_token = resp_data.get("access_token")
+        got_rt = isinstance(new_rt, str) and bool(new_rt)
+        got_at = isinstance(access_token, str) and bool(access_token)
+        if not (got_rt or got_at):
+            # Nothing to save: a failure to retry, not a success.
+            _warn_grant_fate_unknown(credentials, "200 with no token")
+            return RefreshOutcome(None, "transient")
+        if got_rt:
+            oauth["refreshToken"] = new_rt
+        expires_in = resp_data.get("expires_in")
+        # A valid access_token is kept even when expires_in is missing or
+        # bad: the server DID issue it, and discarding a good token because
+        # a sibling field is malformed loses it for nothing (the caller
+        # would keep serving the OLD, possibly-revoked access token).
+        if got_at:
+            oauth["accessToken"] = access_token
+        if (
+            got_at
+            and isinstance(expires_in, (int, float))
+            and not isinstance(expires_in, bool)
+            # False for Infinity and NaN, and makes no float of a huge int:
+            # a raise here would lose the successor.
+            and 0 < expires_in < 1e11
+        ):
+            oauth["expiresAt"] = now_ms + int(expires_in) * 1000
+        else:
+            # No usable access token or lifetime. The higher ``expiresAt`` marks
+            # the newer login, so it is never below the old one: where that had
+            # passed or was about to, the login reads as expired and the next
+            # use refreshes.
+            old = oauth.get("expiresAt")
+            oauth["expiresAt"] = (
+                max(now_ms, old + 1) if isinstance(old, (int, float)) else now_ms
+            )
+        scope = resp_data.get("scope")
+        if isinstance(scope, str) and scope:
+            oauth["scopes"] = scope.split()
 
         data["claudeAiOauth"] = oauth
         return RefreshOutcome(
