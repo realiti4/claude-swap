@@ -440,6 +440,12 @@ class TestActiveSlotFromLogin:
         )
         assert s.current_account_number() == "2"
 
+    @staticmethod
+    def _setup_login(token: str, **extra) -> str:
+        blob = {"accessToken": token, "scopes": list(SETUP_TOKEN_SCOPES)}
+        blob.update(extra)
+        return json.dumps({"claudeAiOauth": blob})
+
     def test_config_decides_when_the_login_says_nothing(
         self, temp_home, sample_sequence_data
     ):
@@ -447,6 +453,31 @@ class TestActiveSlotFromLogin:
         renewed the labelled slot's own login."""
         s = self._switcher(sample_sequence_data, self._login("rt-renewed"))
         assert s.current_account_number() == "1"
+
+    def test_setup_token_access_token_names_the_slot_despite_other_fields(
+        self, temp_home, sample_sequence_data
+    ):
+        """The profile's access token was swapped to slot 1's setup token while
+        the config still names slot 2. Setup-token credentials carry no account
+        ids or refresh token, and the profile may gain extra fields, so the
+        token itself has to decide whose login is live."""
+        slot_1 = self._setup_login("sk-ant-oat01-slot-one")
+        slot_2 = self._setup_login("sk-ant-oat01-slot-two")
+        live = self._setup_login(
+            "sk-ant-oat01-slot-one", expiresAt=9_999_999_999_000,
+            subscriptionType="max",
+        )
+        s = self._switcher(
+            sample_sequence_data, live, label="2",
+            backups={"1": slot_1, "2": slot_2},
+        )
+        assert s.current_account_number() == "1"
+        active = [
+            num for num, _email, _org_name, _org_uuid, is_active, _creds, _alias
+            in s._build_accounts_info()
+            if is_active
+        ]
+        assert active == [1]
 
     def test_labelled_slot_that_stores_the_login_stays_active(
         self, temp_home, sample_sequence_data

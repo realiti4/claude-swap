@@ -4289,8 +4289,12 @@ class ClaudeAccountSwitcher:
 
         1. the account ids the login carries (``oauth.login_account_ids``),
            when they fit one slot;
-        2. the stored backup that holds the login's lineage: the labelled
-           slot's if it does, else another slot's if exactly one does;
+        2. the stored backup that holds the login's lineage, or whose access
+           token is the one the live store uses: the labelled slot's if it
+           does, else another slot's if exactly one does. A setup-token
+           credential has no refresh token and no account ids, so its access
+           token is the only identity it carries, and other fields around it
+           may change;
         3. the label.
 
         A slot the ids rule out is never the answer, whatever its backup or
@@ -4333,6 +4337,7 @@ class ClaudeAccountSwitcher:
                 if self._login_ids_fit_slot(account, *ids) is False
             }
         fingerprint = oauth.credential_fingerprint(live)
+        access_fingerprint = oauth.access_token_fingerprint(live)
 
         def holds(num: str) -> bool:
             backup = self._read_account_credentials(
@@ -4341,6 +4346,11 @@ class ClaudeAccountSwitcher:
             return bool(backup) and (
                 backup == live
                 or oauth.credential_fingerprint(backup) == fingerprint
+                or (
+                    access_fingerprint is not None
+                    and oauth.access_token_fingerprint(backup)
+                    == access_fingerprint
+                )
             )
 
         if (
