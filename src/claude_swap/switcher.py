@@ -506,7 +506,7 @@ def _bar_entry_lines(
         stale = entry.age_s is not None and entry.age_s > STALE_OK_S
         lines = [list_view.usage_row_text(r, layout, stale=stale) for r in rows]
         head, suffix = _usage_age_head(entry, bool(rows))
-        if suffix is not None:
+        if suffix is not None and not suffix.endswith("just now"):
             lines[-1].append(suffix, style="dim")
         if login_row is not None:
             lines.append(list_view.login_row_text(*login_row, login_expired, layout))
@@ -524,7 +524,7 @@ def _bar_entry_lines(
 
 
 def _bar_row_widths(
-    entry: UsageEntry, login_expires_at: float | None
+    entry: UsageEntry, login_expires_at: float | None, *, reset_header: bool = False
 ) -> tuple[list[str], list[int]]:
     """Labels and tail widths of the bar rows ``_bar_entry_lines`` draws for
     one entry, for ``list_view.make_layout``. A sentinel or a missing measurement
@@ -535,7 +535,7 @@ def _bar_row_widths(
         return [], []
     rows = build_usage_rows(entry.last_good, entry.fetched_at)
     labels = [row.label for row in rows]
-    tails = [list_view.tail_width(row) for row in rows]
+    tails = [list_view.tail_width(row, reset_header=reset_header) for row in rows]
     _head, suffix = _usage_age_head(entry, bool(rows))
     if suffix is not None:
         tails[-1] += len(suffix)
@@ -7920,8 +7920,14 @@ class ClaudeAccountSwitcher:
                 (entries[str(info[0])], oauth.login_expires_at_epoch(info[5]))
                 for info in accounts_info
             ],
+            reset_header=True,
         )
-        print(bolded("Accounts:"))
+        if layout is not None:
+            from claude_swap import list_view
+
+            print(list_view.to_ansi(list_view.list_heading("Accounts:", layout)))
+        else:
+            print(bolded("Accounts:"))
         for i, (num, email, org_name, org_uuid, is_active, creds, alias) in enumerate(accounts_info):
             disabled = self._disabled_from_data(seq_data, str(num))
             plan = plans.get(str(num))
@@ -8001,6 +8007,11 @@ class ClaudeAccountSwitcher:
                         counts["ide"] += 1
 
                 print()
+                if layout is not None:
+                    from claude_swap import list_view as _lv
+
+                    print(_lv.to_ansi(_lv.rule(layout.columns)))
+                    print()
                 print(bolded("Running instances:"))
                 if layout is not None:
                     from claude_swap import list_view
@@ -8022,14 +8033,19 @@ class ClaudeAccountSwitcher:
             self._logger.debug("Failed to detect running instances", exc_info=True)
 
     def _bar_layout(
-        self, indent: int, blocks: list[tuple[UsageEntry, float | None]]
+        self,
+        indent: int,
+        blocks: list[tuple[UsageEntry, float | None]],
+        *,
+        reset_header: bool = False,
     ) -> BarLayout | None:
         """The bar layout for an account view whose rows start ``indent``
         columns in, fitted to the rows of ``blocks`` (each account's entry and
         login expiry). None, for the plain layout, when stdout is not a
         terminal (``list_view``) or when the widest row would not fit the
         window even with the shortest bar. The ticks mark the switch lines
-        poll planning uses."""
+        poll planning uses. ``reset_header`` names the reset column in the
+        view's heading, unless no row has an upcoming reset."""
         from claude_swap import printer
 
         if not printer.stdout_is_terminal():
@@ -8041,13 +8057,23 @@ class ClaudeAccountSwitcher:
         except Exception:
             self._logger.debug("Failed to read the switch lines", exc_info=True)
             threshold, weekly_threshold = None, None
+        reset_header = reset_header and any(
+            row.reset is not None and row.kind not in ("passed", "rejected")
+            for entry, _login in blocks
+            if entry.sentinel is None and entry.last_good is not None
+            for row in build_usage_rows(entry.last_good, entry.fetched_at)
+        )
         labels: list[str] = []
         tails: list[int] = []
         for entry, login_expires_at in blocks:
-            block_labels, block_tails = _bar_row_widths(entry, login_expires_at)
+            block_labels, block_tails = _bar_row_widths(
+                entry, login_expires_at, reset_header=reset_header
+            )
             labels.extend(block_labels)
             tails.extend(block_tails)
-        layout = list_view.make_layout(indent, threshold, weekly_threshold, labels, tails)
+        layout = list_view.make_layout(
+            indent, threshold, weekly_threshold, labels, tails, reset_header=reset_header
+        )
         return layout if layout.fits else None
 
     def _active_account_usage(

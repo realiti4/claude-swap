@@ -52,6 +52,10 @@ def _fresh_console(monkeypatch):
     monkeypatch.setenv("COLUMNS", "110")
 
 
+def _row(label: str, pct: float, resets_in_s: float, countdown: str = "3d 0h") -> UsageRow:
+    return UsageRow(label, "window", pct, (countdown, "Dec 20 09:59"), resets_in_s)
+
+
 def _layout(**kwargs) -> list_view.BarLayout:
     base = {
         "palette": Palette.DARK,
@@ -112,6 +116,80 @@ class TestBarWidth:
 # ---------------------------------------------------------------------------
 
 
+class TestResetColumn:
+    def _rows(self, *rows):
+        printer._colors_enabled = False
+        return [list_view.usage_row_text(r, _layout()).plain for r in rows]
+
+    def test_every_window_states_its_reset(self):
+        seven, fable = self._rows(_row("7d", 5.0, 3 * DAY), _row("Fable", 0.0, 3 * DAY + 40))
+        assert "Resets" in seven and "Resets" in fable
+
+    def test_the_countdown_is_in_brackets(self):
+        (line,) = self._rows(_row("7d", 5.0, 3 * DAY))
+        assert "Resets Dec 20 09:59 (in 3d 0h)" in line
+
+    def test_a_reset_header_takes_the_word_out_of_the_rows(self):
+        printer._colors_enabled = False
+        layout = _layout(reset_header=True)
+        line = "     ├ " + list_view.usage_row_text(_row("7d", 5.0, 3 * DAY), layout).plain
+        heading = list_view.list_heading("Accounts:", layout).plain
+        assert "Reset" not in line
+        assert heading.startswith("Accounts: ") and heading.endswith("Resets")
+        assert heading.index("Resets") == line.index("Dec 20 09:59")
+
+    def test_a_passed_reset_and_a_rejection_keep_their_word(self):
+        printer._colors_enabled = False
+        layout = _layout(reset_header=True)
+        passed = UsageRow("5h", "passed", None, ("", "Dec 14 09:59"), -60.0)
+        rejected = UsageRow("5h", "rejected", None, ("3d 0h", "Dec 20 09:59"), 3 * DAY)
+        assert "Reset Dec 14" in list_view.usage_row_text(passed, layout).plain
+        assert "Until Dec 20" in list_view.usage_row_text(rejected, layout).plain
+
+    def test_the_pace_mark_follows_the_reset_in_sentence_case(self):
+        row = UsageRow("7d", "window", 60.0, ("3d 0h", "Dec 20 09:59"), 3 * DAY, "  (ahead of pace)")
+        (line,) = self._rows(row)
+        assert re.search(r"\(in 3d 0h\)\s+\(Ahead of pace\)$", line)
+
+    def test_the_pace_marks_of_different_countdowns_line_up(self):
+        a = UsageRow("7d", "window", 60.0, ("3d 0h", "Dec 20 09:59"), 3 * DAY, "  (ahead of pace)")
+        b = UsageRow("7d", "window", 60.0, ("12h 5m", "Dec 18 09:59"), 12 * 3600, "  (ahead of pace)")
+        one, two = self._rows(a, b)
+        assert one.index("(Ahead") == two.index("(Ahead")
+
+    def test_the_switch_line_tick_is_muted(self):
+        printer._colors_enabled = True
+        bar = list_view.usage_row_text(_row("7d", 5.0, 3 * DAY), _layout())
+        at = bar.plain.index(BAR_TICK)
+        styles = [str(span.style) for span in bar.spans if span.start == at]
+        assert styles == [Palette.DARK.muted]
+
+
+class TestHeader2Rows:
+    def test_the_plan_tag_badge_and_disabled_mark_have_their_own_line(self):
+        printer._colors_enabled = False
+        with patch.object(list_view.subscription, "plan_label", return_value="Ultra"):
+            header = list_view.account_header(
+                Palette.DARK, 2, "a-very-long-address-" * 3 + "@example.com",
+                alias=None, tag="Northwind Research", active=True, disabled=True,
+                plan={"type": "max"}, plan_age=None,
+            ).plain
+        first, second = header.split("\n")
+        assert first.endswith("@example.com") and "…" not in first
+        assert second.strip() == "Ultra  [Northwind Research]  [ACTIVE]  (Disabled)"
+
+    def test_an_account_with_nothing_to_add_stays_on_one_line(self):
+        header = list_view.account_header(
+            Palette.DARK, 1, "a@example.com", alias=None, tag=None, active=False,
+            disabled=False, plan=None, plan_age=None,
+        )
+        assert "\n" not in header.plain
+
+
+def test_rule_spans_the_window():
+    assert len(list_view.rule(200).plain) == 200 and len(list_view.rule(40).plain) == 40
+
+
 class TestRows:
     def test_all_rows_of_a_view_share_the_bar_column(self):
         printer._colors_enabled = False
@@ -147,7 +225,7 @@ class TestRows:
             UsageEntry(last_good=usage, fetched_at=time.time()), None, 1, _layout()
         )
         assert BAR_FILLED not in line
-        assert "   ?   reset " in line
+        assert "   ?   Reset " in line
 
     def test_stale_reading_is_headed_in_the_warn_colour(self):
         printer._colors_enabled = True
@@ -235,7 +313,7 @@ def _header(**kwargs) -> str:
 class TestHeader:
     def test_plain_header_marks_active_in_brackets(self):
         printer._colors_enabled = False
-        assert _header() == "  1  work  alice@example.com  [Example Corp]  [ACTIVE]"
+        assert _header() == "  1  work  alice@example.com\n     [Example Corp]  [ACTIVE]"
 
     def test_coloured_header_draws_an_active_badge(self):
         printer._colors_enabled = True
@@ -405,9 +483,20 @@ class TestListAccounts:
         _run_list(seeded)
         out = capsys.readouterr().out
         assert "\x1b[" not in out
-        assert "  1  test@example.com  [ACTIVE]" in out
+        assert "  1  test@example.com" in out and "[ACTIVE]" in out
         assert BAR_FILLED in out
         assert BAR_TICK in out
+        assert out.count("Resets") == 1 and "(in " in out
+        assert out.splitlines()[0].startswith("Accounts: ")
+        assert out.splitlines()[0].endswith("Resets")
+
+    def test_the_heading_names_no_reset_column_without_a_reset(
+        self, seeded, capsys, monkeypatch
+    ):
+        printer._colors_enabled = False
+        entries = {n: UsageEntry(sentinel=USAGE_API_KEY) for n in ("1", "2")}
+        out = _list_output(seeded, entries, monkeypatch, capsys, terminal=True)
+        assert out.splitlines()[0] == "Accounts:"
 
     def test_terminal_with_colour_paints_the_severity(
         self, seeded, capsys, monkeypatch
@@ -443,7 +532,7 @@ class TestStatus:
 
 def _ahead_of_pace() -> dict:
     """The widest usual block: a long countdown and "(ahead of pace)" on the
-    7d and Fable rows, which needs 79 columns with the shortest bar."""
+    7d and Fable rows, which needs 73 columns with the shortest bar."""
     week = 5 * DAY + 23 * 3600
     return {
         "five_hour": {"pct": 34.0, "resets_at": _iso_in(7200)},
@@ -466,15 +555,15 @@ def _list_output(
 
 
 class TestNarrowWindow:
-    def test_the_widest_block_needs_79_columns(self, monkeypatch):
+    def test_the_widest_block_needs_73_columns(self, monkeypatch):
         entry = UsageEntry(last_good=_ahead_of_pace(), fetched_at=time.time(), age_s=0)
-        labels, tails = _bar_row_widths(entry, None)
-        monkeypatch.setenv("COLUMNS", "79")
+        labels, tails = _bar_row_widths(entry, None, reset_header=True)
+        monkeypatch.setenv("COLUMNS", "73")
         assert list_view.make_layout(5, 90.0, None, labels, tails).fits
-        monkeypatch.setenv("COLUMNS", "78")
+        monkeypatch.setenv("COLUMNS", "72")
         assert not list_view.make_layout(5, 90.0, None, labels, tails).fits
 
-    @pytest.mark.parametrize("columns", [78, 60])
+    @pytest.mark.parametrize("columns", [72, 60])
     def test_list_prints_the_plain_layout_when_a_row_would_wrap(
         self, seeded, capsys, monkeypatch, columns
     ):
@@ -489,19 +578,19 @@ class TestNarrowWindow:
         assert "(ahead of pace)" in plain
         assert narrow == plain
 
-    def test_list_keeps_the_bars_at_80_columns_with_the_widest_block(
+    def test_list_keeps_the_bars_at_73_columns_with_the_widest_block(
         self, seeded, capsys, monkeypatch
     ):
         printer._colors_enabled = False
-        monkeypatch.setenv("COLUMNS", "80")
+        monkeypatch.setenv("COLUMNS", "73")
         entries = {
             "1": UsageEntry(last_good=_ahead_of_pace(), fetched_at=time.time(), age_s=0),
             "2": UsageEntry(last_good=_measured(80.0, 20.0), fetched_at=time.time(), age_s=0),
         }
         out = _list_output(seeded, entries, monkeypatch, capsys, terminal=True)
         assert BAR_FILLED in out
-        assert "(ahead of pace)" in out
-        assert [line for line in out.splitlines() if len(line) > 80] == []
+        assert "Resets" in out
+        assert [line for line in out.splitlines() if len(line) > 73] == []
 
     def _status(self, seeded, capsys, monkeypatch, columns: int, terminal: bool) -> str:
         monkeypatch.setattr(printer, "stdout_is_terminal", lambda: terminal)
@@ -572,7 +661,13 @@ def _emails(out: str) -> list[str]:
 
 
 def _header_line(out: str, email: str) -> str:
-    return next(line for line in _ESC.sub("", out).splitlines() if email in line)
+    """The account's header: its name line and the detail line under it."""
+    lines = _ESC.sub("", out).splitlines()
+    at = next(i for i, line in enumerate(lines) if email in line)
+    detail = lines[at + 1] if at + 1 < len(lines) else ""
+    if detail.startswith("     ") and not detail.lstrip().startswith(("├", "└")):
+        return f"{lines[at]}\n{detail}"
+    return lines[at]
 
 
 class TestUsableFirst:
@@ -610,11 +705,11 @@ class TestUsableFirst:
             four_accounts, _usable_first_entries(), monkeypatch, capsys,
             terminal=terminal, usable_first=True,
         )
-        assert _header_line(out, "account3@example.com").endswith("· usable in 40m")
+        assert _header_line(out, "account3@example.com").lower().endswith("· usable in 40m")
         # The weekly limit decides, not the 5h window that resets in 10m.
-        assert _header_line(out, "test@example.com").endswith("· usable in 1d 0h")
-        assert "usable in" not in _header_line(out, "account4@example.com")
-        assert "usable in" not in _header_line(out, "account2@example.com")
+        assert _header_line(out, "test@example.com").lower().endswith("· usable in 1d 0h")
+        assert "usable in" not in _header_line(out, "account4@example.com").lower()
+        assert "usable in" not in _header_line(out, "account2@example.com").lower()
 
     def test_a_limit_that_reset_since_the_reading_no_longer_holds_the_account(
         self, four_accounts, capsys, monkeypatch
@@ -681,3 +776,14 @@ class TestInstanceAlignment:
             "  ● CLI      ~/a    (2 sessions)",
             "  ● Desktop  ~/bcd  (1 session)",
         ]
+
+
+def test_the_login_stamp_sits_under_the_reset_clocks():
+    printer._colors_enabled = False
+    layout = _layout(reset_header=True)
+    row = list_view.usage_row_text(_row("7d", 5.0, 3 * DAY), layout).plain
+    login = list_view.login_row_text(
+        "login", "      expires Dec 20 09:59  in 3d 0h", False, layout
+    ).plain
+    assert login.index("Dec 20 09:59") == row.index("Dec 20 09:59")
+    assert login.index("(in ") == row.index("(in ")
