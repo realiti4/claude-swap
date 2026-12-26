@@ -261,6 +261,11 @@ class AccountSnapshot:
     # unreadable; see oauth.login_expires_at_epoch. Feeds the "re-login in
     # 5d 12h" note every account view shows while the login is due.
     login_expires_at: float | None = None
+    # Fingerprint (oauth.access_token_fingerprint) of the access token in the
+    # credential this snapshot read: the live login for the active slot, the
+    # stored copy for an idle one, also while the usage fetch goes by the own
+    # token of a live `cswap run` session.
+    access_token_fp: str | None = None
 
     @property
     def display_tag(self) -> str:
