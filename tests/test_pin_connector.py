@@ -398,9 +398,17 @@ def test_a_name_that_could_not_be_corrected_at_the_end_says_to_switch(
     packages_clear(machine, monkeypatch, write_back)
     ok, message = pin.clear_pin(machine.s)
     assert ok is False
-    assert "may still name" in message and "switch to the account" in message
+    assert "may still name" in message
+    assert "switch to another account and back" in message
     assert "pin --clear" not in message
     assert not memo(machine).exists()
+
+    # Following it: A is logged in, so a switch to A alone writes nothing.
+    path = machine.s._get_claude_config_path()
+    (path.parent / (path.name + ".lock")).rmdir()
+    machine.s.switch_to("3")
+    machine.s.switch_to("1")
+    assert named() == identity("a")
 
 
 @pytest.mark.parametrize("over, held", [
@@ -478,13 +486,23 @@ def test_a_damaged_config_keeps_the_receipt_that_undoes_its_wiring(
     assert read(path)["env"] == RESTORED
 
 
+@pytest.mark.parametrize("damaged", ["before the command", "before its lock"])
 def test_heal_does_not_call_a_config_it_could_no_longer_read_unwired(
-        machine, port, monkeypatch, capsys):
+        machine, port, monkeypatch, capsys, damaged):
     path = wire(machine, port())
-    # Between the probe of its port and its lock.
-    monkeypatch.setattr("time.sleep", lambda _s: path.write_text("{"))
+    if damaged == "before the command":
+        path.write_text("{")
+    else:
+        # Between the probe of its port and its lock.
+        monkeypatch.setattr("time.sleep", lambda _s: path.write_text("{"))
     assert pin.run(machine.s, None, heal_only=True) == 0
-    assert "could not be removed" in capsys.readouterr().out
+    said = capsys.readouterr().out
+    assert "may be left that could not be removed" in said
+
+
+def test_heal_finds_nothing_in_a_config_that_is_not_wired(machine, capsys):
+    assert pin.run(machine.s, None, heal_only=True) == 0
+    assert capsys.readouterr().out == "Nothing to heal\n"
 
 
 @pytest.mark.parametrize("fault", ["no receipt", "unreadable receipt", "held"])

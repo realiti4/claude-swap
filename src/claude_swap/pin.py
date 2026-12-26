@@ -370,7 +370,8 @@ def undo_wiring(
 
     ``dead_only`` leaves a wiring whose port answers, or cannot be read.
     ``lock_timeout`` is the wait for each config's lock. None when there was
-    nothing to do, else what is still the pin's in the configs taken on."""
+    nothing to do, else what may still be the pin's: the keys left in the configs
+    taken on, and ``[]`` for a config that cannot be read."""
     found = [path for path in _configs()
              if _wiring(switcher, path, _read(path) or {})]
     ports: dict = {}
@@ -378,8 +379,6 @@ def undo_wiring(
         ports = {path: _port(path) for path in found}
         dead = _dead_ports({p for p in ports.values() if p}, connect_timeout)
         found = [path for path in found if ports[path] in dead]
-    if not found:
-        return None
     for path in found:
         try:
             with proper_lockfile(
@@ -406,7 +405,9 @@ def undo_wiring(
                 switcher._write_json(receipt, {_WIRE_MARK: []})
         except Exception as e:  # noqa: BLE001 - never skip the other config
             _logger.warning("%s could not be unwired: %s", path, _safe(e))
-    return {path: keys for path, keys in _port_keys().items() if path in found}
+    left = {path: keys for path, keys in _port_keys().items()
+            if path in found or not keys}
+    return left if found or left else None
 
 
 def undo_before_launch(switcher) -> None:
@@ -462,7 +463,7 @@ def _name_configs(switcher, pinned: list) -> list:
 
 def _may_name(left: list) -> str:
     return (f"{' and '.join(map(str, left))} may still name the pinned account "
-            "as logged in: switch to the account you want")
+            "as logged in: switch to another account and back")
 
 
 def _drop_record(switcher, everywhere: bool) -> None:
@@ -596,7 +597,7 @@ def run(
             left = undo_wiring(switcher, dead_only=True)
             print(
                 "Nothing to heal" if left is None else
-                "A cloud pin wiring whose proxy is gone could not be removed; "
+                "A cloud pin wiring may be left that could not be removed; "
                 "run `cswap pin --heal --debug` for the reason" if left else
                 "Removed a cloud pin wiring whose proxy was gone")
     elif clear:
