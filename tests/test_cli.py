@@ -1841,6 +1841,12 @@ class TestAutoCommand:
                 cli.main()
         return excinfo.value.code
 
+    def test_a_dry_run_runs_no_migration(self, temp_home):
+        with patch("claude_swap.migrations.run_migrations") as migrate:
+            self._run(["--once", "--dry-run"], temp_home)
+
+        assert migrate.call_count == 0
+
     def test_once_exit_code_switched(self, temp_home):
         from claude_swap.autoswitch import TickOutcome
 

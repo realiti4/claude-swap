@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import os
 import threading
+import urllib.error
 from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
@@ -29,7 +31,13 @@ from claude_swap.autoswitch import (
     UnquarantineEvent,
     pct_label,
 )
-from claude_swap.json_output import USAGE_FOREIGN_CREDENTIAL, USAGE_TOKEN_EXPIRED
+from claude_swap.credentials import ActiveCredentials
+from claude_swap.json_output import (
+    USAGE_FOREIGN_CREDENTIAL,
+    USAGE_KEYCHAIN_UNAVAILABLE,
+    USAGE_RELOGIN_REQUIRED,
+    USAGE_TOKEN_EXPIRED,
+)
 from claude_swap.usage_store import BACKOFF_CAP_S, FetchRecord, UsageEntry
 from claude_swap.models import Platform
 from claude_swap.settings import AutoSwitchSettings, settings_path
@@ -77,7 +85,9 @@ def _entry_for(value: dict | str | None, now: float) -> UsageEntry:
 class EngineHarness:
     """Seeded switcher + engine + captured events, on the Linux file backend."""
 
-    def __init__(self, temp_home: Path, **settings_kwargs):
+    def __init__(
+        self, temp_home: Path, *, read_only: bool = False, **settings_kwargs
+    ):
         self.temp_home = temp_home
         # get_backup_root() (switcher.py) resolves via Path.home() on every
         # platform (both its XDG branch and its legacy
@@ -97,7 +107,7 @@ class EngineHarness:
                 {"XDG_DATA_HOME": str(self.temp_home / ".local" / "share")},
             ),
         ):
-            self.switcher = ClaudeAccountSwitcher()
+            self.switcher = ClaudeAccountSwitcher(read_only=read_only)
             self.switcher.platform = Platform.LINUX
             self.switcher._setup_directories()
             self.switcher._init_sequence_file()
@@ -8284,3 +8294,247 @@ class TestHeaderProbeReadings:
         })
         assert outcome is TickOutcome.SWITCHED
         assert h.active_number() == 3
+
+
+class TestADryRunWritesNoLogin:
+    """A dry run asks usage and caches it, but changes no login, no set-aside
+    login and no account list, and renews nothing."""
+
+    _EXPIRED = 1_000
+    _FRESH = 99_999_999_999_999
+    _NEWER = json.dumps({"claudeAiOauth": {
+        "accessToken": "sk-newer", "refreshToken": "rt-newer",
+        "expiresAt": _FRESH,
+    }})
+
+    @staticmethod
+    def _harness(temp_home: Path) -> EngineHarness:
+        h = EngineHarness(temp_home, read_only=True)
+        h.engine = h._make_engine(dry_run=True)
+        return h
+
+    def _session(self, h: EngineHarness, num: str, email: str) -> None:
+        """A `cswap run` profile that has exited with a newer login."""
+        session_dir = h.switcher._session_dir(num, email)
+        session_dir.mkdir(parents=True)
+        (session_dir / ".credentials.json").write_text(self._NEWER)
+        (session_dir / ".claude.json").write_text(json.dumps({
+            "oauthAccount": {"emailAddress": email, "accountUuid": f"uuid-{num}"},
+        }))
+
+    @staticmethod
+    def _logins(h: EngineHarness) -> dict:
+        """Every login file, the stash and the account list, byte by byte."""
+        files = [
+            h.temp_home / ".claude" / ".credentials.json",
+            h.temp_home / ".claude.json",
+        ]
+        files += [
+            p for p in h.switcher.backup_dir.rglob("*")
+            if p.is_file()
+            and "cache" not in p.parts
+            and p.suffix not in (".lock", ".log")
+            and p.name != "autoswitch_state.json"
+        ]
+        return {str(p): p.read_bytes() for p in files}
+
+    @staticmethod
+    @contextlib.contextmanager
+    def _server(rejected: str = "", owner: dict | None = None):
+        """Usage answers for every token but the ``rejected`` one, with the
+        live login near its limit; yields the refresh grants posted."""
+        posted: list[str] = []
+
+        def usage(token, **kwargs):
+            if token == rejected:
+                raise urllib.error.HTTPError("u", 401, "no", None, None)
+            pct = 95.0 if token == "sk-live" else 10.0
+            return {"five_hour": {"utilization": pct}}
+
+        def refresh(credentials, **kwargs):
+            posted.append(credentials)
+            return oauth.RefreshOutcome(json.dumps({"claudeAiOauth": {
+                "accessToken": "sk-renewed", "refreshToken": "rt-renewed",
+                "expiresAt": TestADryRunWritesNoLogin._FRESH,
+            }}), None)
+
+        with patch("claude_swap.oauth.request_usage_data", usage), patch(
+            "claude_swap.oauth.try_refresh_oauth_credentials", refresh
+        ), patch(
+            "claude_swap.oauth.fetch_oauth_profile", return_value=owner
+        ):
+            yield posted
+
+    def test_a_tick_changes_no_login_stash_or_account_list(
+        self, temp_home: Path
+    ):
+        h = self._harness(temp_home)
+        h.seed(1, "a@example.com", expires_at=self._FRESH)
+        # Slot 2 is expired; slot 3 has a session profile ahead of its
+        # backup; slot 4 has a renewed login set aside for it.
+        h.seed(2, "b@example.com", expires_at=self._EXPIRED)
+        h.seed(3, "c@example.com", expires_at=self._EXPIRED)
+        h.seed(4, "d@example.com", expires_at=self._EXPIRED)
+        h.make_live("a@example.com", 1)
+        self._session(h, "3", "c@example.com")
+        h.switcher._store._write_unclaimed_credential(self._NEWER, {
+            "reason": "consume-gate-persist-lock-failed",
+            "configSlot": "4",
+            "consumedFp": oauth.credential_fingerprint(
+                h.switcher._read_account_credentials("4", "d@example.com")
+            ),
+        })
+        # A row with no organization recorded.
+        data = h.switcher._get_sequence_data()
+        del data["accounts"]["2"]["organizationUuid"]
+        h.switcher._write_json(h.switcher.sequence_file, data)
+        before = self._logins(h)
+
+        with self._server() as posted:
+            h.engine.tick()
+
+        assert self._logins(h) == before
+        assert posted == []
+        entry = h.switcher._usage_store.entries(
+            {"1": ("a@example.com", "")}
+        )["1"]
+        assert entry.last_good["five_hour"]["pct"] == 95.0
+
+    @pytest.mark.parametrize("rejected", [False, True], ids=["expired", "rejected"])
+    def test_an_expired_active_login_stays_as_it_is(
+        self, temp_home: Path, rejected: bool
+    ):
+        h = self._harness(temp_home)
+        h.seed(1, "a@example.com")
+        h.make_live("a@example.com", 1)
+        h.switcher._write_credentials(json.dumps({"claudeAiOauth": {
+            "accessToken": "sk-1", "refreshToken": "rt-1",
+            "expiresAt": self._FRESH if rejected else self._EXPIRED,
+        }}))
+        before = self._logins(h)
+
+        with self._server(rejected="sk-1" if rejected else "") as posted:
+            h.engine.tick()
+            entry = h.switcher.usage_entries_by_account(fetch=set())["1"]
+
+        assert self._logins(h) == before
+        assert posted == []
+        if rejected:
+            # A refused token is a fetch error with backoff, not a strike.
+            assert (entry.last_error, entry.auth_dead_strikes) == ("http-401", 0)
+        else:
+            assert entry.sentinel == USAGE_TOKEN_EXPIRED
+
+    @pytest.mark.parametrize(
+        "degraded", [True, False], ids=["keychain", "redirected-store"]
+    )
+    def test_an_unrenewable_login_is_not_called_expired(
+        self, temp_home: Path, monkeypatch, degraded: bool
+    ):
+        h = self._harness(temp_home)
+        h.seed(1, "a@example.com")
+        h.make_live("a@example.com", 1)
+        stale = json.dumps({"claudeAiOauth": {
+            "accessToken": "sk-1", "refreshToken": "rt-1",
+            "expiresAt": self._EXPIRED,
+        }})
+        # degraded: the Keychain read failed and the plaintext fallback answered.
+        monkeypatch.setattr(
+            h.switcher._store, "_read_active_credentials",
+            lambda: ActiveCredentials(stale, False, degraded),
+        )
+        if not degraded:
+            monkeypatch.setenv(
+                "CLAUDE_SECURESTORAGE_CONFIG_DIR", str(temp_home / ".claude")
+            )
+        before = self._logins(h)
+
+        with self._server() as posted:
+            # A fetching pass: one that fetches nothing never reads why.
+            entry = h.switcher.usage_entries_by_account()["1"]
+
+        assert self._logins(h) == before
+        assert posted == []
+        if degraded:
+            assert entry.sentinel == USAGE_KEYCHAIN_UNAVAILABLE
+        else:
+            assert entry.last_error == "store-unmirrored"
+
+    def test_a_login_no_backup_holds_is_asked_whose_it_is(
+        self, temp_home: Path
+    ):
+        """Its own account's login: the usage is cached, and neither the
+        backup nor the missing account id is filled in."""
+        h = self._harness(temp_home)
+        h.seed(1, "a@example.com")
+        h.make_live("a@example.com", 1)
+        data = h.switcher._get_sequence_data()
+        data["accounts"]["1"]["uuid"] = ""
+        h.switcher._write_json(h.switcher.sequence_file, data)
+        before = self._logins(h)
+        profile = {
+            "uuid": "uuid-1", "organizationUuid": "", "email": "a@example.com",
+        }
+
+        with self._server(owner=profile):
+            h.engine.tick()
+
+        assert self._logins(h) == before
+        entry = h.switcher._usage_store.entries(
+            {"1": ("a@example.com", "")}
+        )["1"]
+        assert entry.last_good["five_hour"]["pct"] == 95.0
+
+    @pytest.mark.parametrize("slot", ["1", "2"], ids=["live", "session"])
+    def test_a_new_sign_in_is_not_saved(self, temp_home: Path, slot: str):
+        h = self._harness(temp_home)
+        h.seed(1, "a@example.com", expires_at=self._FRESH)
+        h.seed(2, "b@example.com", expires_at=self._EXPIRED)
+        h.make_live("a@example.com", 1)
+        h.switcher._write_credentials(self._NEWER.replace("newer", "live"))
+        email = {"1": "a@example.com", "2": "b@example.com"}[slot]
+        identity = {slot: (email, "")}
+        h.switcher._usage_store.record(
+            {slot: FetchRecord(
+                error="invalid_grant",
+                struck_fp=oauth.credential_fingerprint(
+                    h.switcher._read_account_credentials(slot, email)
+                ),
+            )},
+            identity,
+        )
+        h.clock.now += 3600  # past the failure backoff
+        if slot == "2":
+            self._session(h, "2", email)
+        before = self._logins(h)
+        profile = {
+            "uuid": f"uuid-{slot}", "organizationUuid": "", "email": email,
+        }
+
+        with self._server(owner=profile):
+            entry = h.switcher.usage_entries_by_account()[slot]
+
+        assert self._logins(h) == before
+        # No attempt is recorded, so no backoff delays the run that can save it.
+        assert (entry.sentinel, entry.last_error) == (
+            USAGE_RELOGIN_REQUIRED, "invalid_grant",
+        )
+
+    @pytest.mark.parametrize("expires_at", [_EXPIRED, _FRESH],
+                             ids=["expired", "rejected"])
+    def test_what_it_stores_does_not_stop_a_later_renewal(
+        self, temp_home: Path, expires_at: int
+    ):
+        h = self._harness(temp_home)
+        h.seed(1, "a@example.com", expires_at=self._FRESH)
+        h.seed(2, "b@example.com", expires_at=expires_at)
+        h.make_live("a@example.com", 1)
+        with self._server(rejected="sk-2") as posted:
+            h.engine.tick()
+            assert posted == []
+
+            later = EngineHarness(temp_home)
+            later.clock.now = h.clock.now + 3600
+            later.switcher.usage_entries_by_account()
+
+        assert len(posted) == 1
