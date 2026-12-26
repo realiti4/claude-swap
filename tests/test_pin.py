@@ -15,7 +15,7 @@ import pytest
 from claude_swap import oauth, pin, settings, transfer
 from claude_swap import session as session_mod
 from claude_swap.credentials import ActiveCredentials
-from claude_swap.exceptions import ClaudeSwitchError
+from claude_swap.exceptions import ClaudeSwitchError, CredentialReadError
 from claude_swap.paths import get_credentials_path
 from claude_swap.switcher import ClaudeAccountSwitcher
 
@@ -435,8 +435,7 @@ def test_switch_goes_ahead_once_the_recorded_slot_is_removed(
 
 
 def test_a_switch_still_stores_a_setup_tokens_shared_fields(machine):
-    """Its equal access token places it, though the shared fields moved. It has
-    no expiry to be newer by, so only the plain write stores them."""
+    """Its equal access token places it, though the shared fields moved."""
     token = {"claudeAiOauth": {"accessToken": "at-a-1"}}
     machine.store("a", json.dumps(token))
     live = json.dumps(token | {"mcpOAuth": {"server": {}}})
@@ -462,19 +461,29 @@ def test_a_switch_keeps_the_newer_of_the_live_login_and_a_later_sign_in(
 
     result = machine.s.switch_to(target, json_output=True)
 
-    said = " ".join(result["warnings"])
     kept = f"rt-a-{max(generation, 9)}"
     assert machine.backup("1")["refreshToken"] == kept
     assert token_of(machine.s._read_credentials()) == (
         kept if target == "1" else "rt-c-1")
-    assert "mismatch" not in said + caplog.text
-    assert ("Backed up account 1" in caplog.text) is (generation > 9)
-    if generation > 9:
-        assert not said
-    else:
+    assert not result["warnings"]
+    assert "mismatch" not in caplog.text
+    assert result["from"] == {"number": 1, "email": "a@example.com"}
+    assert ("the stored login is newer" in caplog.text) is (generation < 9)
+    if generation < 9:
         assert token_of(live) in machine.set_aside()
-        assert "is not shown to be the newer login" in said
-        assert result["from"] == {"number": 1, "email": "a@example.com"}
+
+
+def test_a_switch_keeps_a_later_login_stored_with_the_pins_ids(machine):
+    """A backup written before ids were stripped from it."""
+    live = login("a", 2)
+    machine.s._write_credentials(live)
+    machine.s._store._write_account_credentials(
+        "1", "a@example.com", login("a", 9, ids="b"))
+
+    machine.s.switch_to("3")
+
+    assert machine.backup("1")["refreshToken"] == "rt-a-9"
+    assert token_of(live) in machine.set_aside()
 
 
 @pytest.mark.parametrize("target", ["1", "3"])
@@ -494,32 +503,6 @@ def test_a_failed_write_of_the_recorded_slot_stops_the_switch(
 
     assert machine.s._read_credentials() == live
     assert machine.s._get_claude_config_path().read_text() == config
-
-
-@pytest.mark.parametrize("held, dropped", [
-    ({}, ""),  # a setup token
-    ({"expiresAt": "soon"}, ""), ({"expiresAt": None}, ""),
-    ({"expiresAt": 10**400}, ""),
-    ({"expiresAt": FAR + 2}, ""),  # the live login's own
-    # An earlier expiry, but no refresh token to replace the stored one with.
-    ({"refreshToken": "rt-a-1", "expiresAt": FAR + 1}, "refreshToken"),
-], ids=["none", "text", "null", "too-large", "equal", "no-refresh-token"])
-def test_a_switch_keeps_a_stored_login_not_shown_to_be_older(
-    machine, held, dropped
-):
-    """Only the server can say the live login is A's."""
-    stored = json.dumps({"claudeAiOauth": {"accessToken": "at-a-1"} | held})
-    machine.store("a", stored)
-    payload = json.loads(login("a", 2))["claudeAiOauth"]
-    payload.pop(dropped, None)
-    live = json.dumps({"claudeAiOauth": payload})
-    machine.s._write_credentials(live)
-
-    said = " ".join(machine.s.switch_to("3", json_output=True)["warnings"])
-
-    assert machine.s._read_account_credentials("1", "a@example.com") == stored
-    assert live in machine.set_aside()
-    assert "is not shown to be the newer login" in said
 
 
 def test_a_switch_fills_a_recorded_slot_that_holds_no_login(machine):
@@ -550,19 +533,20 @@ def test_a_switch_writes_nothing_into_a_recorded_slot_it_cannot_read(
 ):
     live = login("a", 2)
     machine.s._write_credentials(live)
-    before = machine.stored()[1]
+    before = machine.stored()
+    config = machine.s._get_claude_config_path().read_text()
     read = machine.s._read_account_credentials_ex
 
     with monkeypatch.context() as unreadable:
         unreadable.setattr(
             machine.s, "_read_account_credentials_ex",
             lambda num, *a, **k: ("", True) if num == "1" else read(num, *a, **k))
-        said = " ".join(machine.s.switch_to("3", json_output=True)["warnings"])
+        with pytest.raises(CredentialReadError, match="nothing was changed"):
+            machine.s.switch_to("3", json_output=True)
 
-    assert machine.stored()[1] == before
-    assert token_of(live) in machine.set_aside()
-    assert token_of(machine.s._read_credentials()) == "rt-c-1"
-    assert "is not shown to be the newer login" in said
+    assert machine.stored() == before
+    assert machine.s._read_credentials() == live
+    assert machine.s._get_claude_config_path().read_text() == config
 
 
 @pytest.mark.parametrize("recorded", ["a", "b"])
@@ -668,20 +652,15 @@ def test_under_a_pin_another_profile_refreshes_nothing(
     assert fetch.called is not pinned
 
 
-# (requests, live reads, backup reads) of each command on upstream.
-@pytest.mark.parametrize("command, counts", [
-    ("list", (0, 1, 2)),
-    ("switch from an unmanaged name", (0, 3, 1)),
-    ("switch", (1, 3, 5)),
-    ("add", (1, 2, 2)),
-    ("login", (1, 0, 2)),
-])
+@pytest.mark.parametrize("command", [
+    "list", "list a login no slot holds", "switch from an unmanaged name",
+    "switch", "add", "login"])
 def test_without_a_pin_folder_a_command_costs_what_it_did(
-    temp_home, monkeypatch, usage, command, counts
+    temp_home, monkeypatch, usage, command
 ):
-    """A record from a shared settings file, and no pin ever run here."""
-    requests = Mock(side_effect=profile_of)
-    monkeypatch.setattr(LOOKUP, requests)
+    """A record from a shared settings file, and no pin ever run here: nothing
+    the pin brought reads a login or asks the server."""
+    monkeypatch.setattr(LOOKUP, profile_of)
     machine = Machine()
     machine.pin()
     shutil.rmtree(machine.s.backup_dir / "pin-proxy")
@@ -691,16 +670,18 @@ def test_without_a_pin_folder_a_command_costs_what_it_did(
         config.write_text(json.dumps({"oauthAccount": identity("d")}))
     # Indented, so that a config written again instead of stored shows.
     config.write_text(json.dumps(json.loads(config.read_text()), indent=2))
-    machine.s._write_credentials(login("a", 2, ids="a"))
+    ids = "" if command == "list a login no slot holds" else "a"
+    machine.s._write_credentials(login("a", 2, ids=ids))
     s = machine.s
-    live = Mock(side_effect=s._store._read_active_credentials)
-    backups = Mock(side_effect=s._store._read_account_credentials)
-    monkeypatch.setattr(s._store, "_read_active_credentials", live)
-    monkeypatch.setattr(s._store, "_read_account_credentials", backups)
+    ours = Mock()
+    for name in ("_login_stamp_slot", "_ask_whose_login"):
+        monkeypatch.setattr(s, name, ours)
 
     with patch("claude_swap.signin.run", return_value=sign_in("c")):
         {
             "list": lambda: s.list_accounts(json_output=True),
+            "list a login no slot holds": lambda: s.list_accounts(
+                json_output=True),
             "switch": lambda: s.switch_to("3", json_output=True),
             "switch from an unmanaged name": lambda: s.switch_to(
                 "3", json_output=True),
@@ -708,7 +689,7 @@ def test_without_a_pin_folder_a_command_costs_what_it_did(
             "login": lambda: s.login_account("3", open_browser=True),
         }[command]()
 
-    assert (requests.call_count, live.call_count, backups.call_count) == counts
+    ours.assert_not_called()
     if command == "switch":
         assert machine.backup("1")["accountUuid"] == "uuid-a"
     if command == "add":

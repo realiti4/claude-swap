@@ -32,6 +32,7 @@ from claude_swap.autoswitch import (
 from claude_swap.json_output import USAGE_FOREIGN_CREDENTIAL, USAGE_TOKEN_EXPIRED
 from claude_swap.usage_store import BACKOFF_CAP_S, FetchRecord, UsageEntry
 from claude_swap.models import Platform
+from claude_swap.process_detection import ClaudeSession
 from claude_swap.settings import AutoSwitchSettings, settings_path
 from claude_swap.switcher import ClaudeAccountSwitcher
 
@@ -72,6 +73,13 @@ def _entry_for(value: dict | str | None, now: float) -> UsageEntry:
     if isinstance(value, str):
         return UsageEntry(sentinel=value)
     return UsageEntry()
+
+
+def _live_session(pid: int) -> ClaudeSession:
+    return ClaudeSession(
+        pid=pid, session_id="s", cwd="/", started_at=0,
+        kind="interactive", entrypoint="cli",
+    )
 
 
 class EngineHarness:
@@ -2780,9 +2788,12 @@ class TestFreshening:
         h.seed(1, "a@example.com")
         h.seed(2, "b@example.com", expires_at=int(h.clock() * 1000) + 3_600_000)
         h.make_live("a@example.com", 1)
-        with patch.object(
-            h.switcher, "live_session_pids_for", return_value=[4242]
-        ), patch(
+        target_session_dir = h.switcher._session_dir("2", "b@example.com")
+        (target_session_dir / "sessions").mkdir(parents=True)
+        (target_session_dir / "sessions" / "s1.json").write_text(
+            json.dumps({"pid": os.getpid()}), encoding="utf-8"
+        )
+        with patch(
             "claude_swap.autoswitch.oauth.try_refresh_oauth_credentials"
         ) as mock_refresh:
             outcome = h.tick_with_usage({"1": _usage(95), "2": _usage(10)})
@@ -2795,9 +2806,12 @@ class TestFreshening:
         h.seed(1, "a@example.com")
         h.seed(2, "b@example.com", expires_at=1)  # long expired
         h.make_live("a@example.com", 1)
-        with patch.object(
-            h.switcher, "live_session_pids_for", return_value=[4242]
-        ), patch(
+        target_session_dir = h.switcher._session_dir("2", "b@example.com")
+        (target_session_dir / "sessions").mkdir(parents=True)
+        (target_session_dir / "sessions" / "s1.json").write_text(
+            json.dumps({"pid": os.getpid()}), encoding="utf-8"
+        )
+        with patch(
             "claude_swap.autoswitch.oauth.try_refresh_oauth_credentials"
         ) as mock_refresh:
             outcome = h.tick_with_usage({"1": _usage(95), "2": _usage(10)})
@@ -2832,19 +2846,24 @@ class TestFreshening:
                 finally:
                     in_lock = False
 
+        target_dir = h.switcher._session_dir("2", "b@example.com")
         calls = 0
 
-        def racing_pids(number: str, email: str) -> list[int]:
+        # _freshen_target and the recheck both read the profile through
+        # scan_live_sessions.
+        def racing_scan(session_dir: Path):
             nonlocal calls
+            if session_dir != target_dir:
+                return [], 0
             calls += 1
             if calls == 1:
                 assert not in_lock  # pre-lock check in _freshen_target
-                return []
+                return [], 0
             lock_held_at_recheck.append(in_lock)
-            return [4242]
+            return [_live_session(4242)], 0
 
         with patch.object(h.engine, "_state_lock", side_effect=tracking_state_lock), \
-             patch.object(h.switcher, "live_session_pids_for", side_effect=racing_pids), \
+             patch("claude_swap.session.scan_live_sessions", side_effect=racing_scan), \
              patch.object(h.switcher, "switch_to", wraps=h.switcher.switch_to) as spy_switch:
             outcome = h.tick_with_usage({"1": _usage(95), "2": _usage(10)})
 
@@ -2867,8 +2886,12 @@ class TestFreshening:
         h.seed(2, "b@example.com", expires_at=int(h.clock() * 1000) + 3_600_000)
         h.make_live("a@example.com", 1)
 
-        with patch.object(
-            h.switcher, "live_session_pids_for", side_effect=[[], [9001]]
+        target_dir = h.switcher._session_dir("2", "b@example.com")
+        scans = iter([([], 0), ([_live_session(9001)], 0)])
+
+        with patch(
+            "claude_swap.session.scan_live_sessions",
+            side_effect=lambda d: next(scans) if d == target_dir else ([], 0),
         ), patch.object(
             h.switcher, "switch_to", wraps=h.switcher.switch_to
         ) as spy_switch:
@@ -2883,6 +2906,53 @@ class TestFreshening:
             and e.detail == "account 2"
             for e in h.events
         )
+
+    def test_record_unreadable_by_the_recheck_blocks_the_switch(
+        self, temp_home, caplog
+    ):
+        """A session record that turns unreadable while the target's login is
+        being refreshed is caught by the recheck inside _state_lock()."""
+        h = EngineHarness(temp_home)
+        h.seed(1, "a@example.com")
+        h.seed(2, "b@example.com", expires_at=1)  # long expired
+        h.make_live("a@example.com", 1)
+        sessions_dir = h.switcher._session_dir("2", "b@example.com") / "sessions"
+        sessions_dir.mkdir(parents=True)
+        record = sessions_dir / "s1.json"
+        # A pid that is not running: the first look reads it and finds nobody.
+        record.write_text(json.dumps({"pid": 2**22 + 12345}), encoding="utf-8")
+        fresh = json.dumps({"claudeAiOauth": {
+            "accessToken": "sk-2f", "refreshToken": "rt-2f",
+            "expiresAt": 99_999_999_999_000,
+        }})
+
+        def refresh_as_the_record_breaks(*args, **kwargs):
+            record.write_text("{ not json", encoding="utf-8")
+            return oauth.RefreshOutcome(fresh, None)
+
+        with patch(
+            "claude_swap.autoswitch.oauth.try_refresh_oauth_credentials",
+            side_effect=refresh_as_the_record_breaks,
+        ) as mock_refresh, patch.object(
+            h.switcher, "switch_to", wraps=h.switcher.switch_to
+        ) as spy_switch, caplog.at_level(logging.INFO, logger="claude-swap"):
+            outcome = h.tick_with_usage({"1": _usage(95), "2": _usage(10)})
+
+        mock_refresh.assert_called_once()
+        spy_switch.assert_not_called()
+        assert outcome is TickOutcome.NO_ACTION
+        assert h.active_number() == 1
+        assert any(
+            isinstance(e, NoSwitchEvent)
+            and e.reason == "live-session"
+            and e.detail == "account 2"
+            for e in h.events
+        )
+        messages = [r.getMessage() for r in caplog.records]
+        assert any(
+            "Account-2 (b@example.com)" in m and str(sessions_dir) in m
+            for m in messages
+        ), f"no warning names the account and the folder: {messages}"
 
 
 class TestQuarantineLifecycle:
@@ -7857,6 +7927,31 @@ class TestFreshenRoutesThroughGate:
         assert verdict == "ok"
         assert gate_calls["args"][0] == "2"
         assert "called" not in direct, "freshen must not POST outside the gate"
+
+    def test_unreadable_session_record_skip_names_the_slot_and_record(
+        self, temp_home, caplog
+    ):
+        """The fail-closed skip on an unreadable record is silent otherwise:
+        nothing names the slot or the stuck record, so an account can sit out
+        of the fleet forever with no lead to a human. The diagnostic must name
+        both -- and must be VISIBLE on the daemon's default run, which is INFO
+        (logging_config.setup_logging with debug=False), not only under a
+        caplog level forced down to DEBUG."""
+        harness = EngineHarness(temp_home)
+        harness.seed(2, "b@example.com", expires_at=1)  # near-expiry
+        session_dir = harness.switcher._session_dir("2", "b@example.com")
+        (session_dir / "sessions").mkdir(parents=True)
+        (session_dir / "sessions" / "s1.json").write_text(
+            "{ not json", encoding="utf-8"
+        )
+        with caplog.at_level(logging.INFO, logger="claude-swap"):
+            status = harness.engine._freshen_target("2", "b@example.com")
+        assert status == "skip-live-session"
+        messages = [r.getMessage() for r in caplog.records]
+        assert any(
+            "2" in m and "b@example.com" in m and str(session_dir / "sessions") in m
+            for m in messages
+        ), f"skip left no diagnostic naming the slot and the record: {messages}"
 
 
 
