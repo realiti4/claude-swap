@@ -61,7 +61,7 @@ Everything lives under the backup root (its location per platform is in the [REA
 
 | Path | Owner | Holds |
 |---|---|---|
-| `sequence.json` | `switcher.py` | The slots, each slot's identity, alias and policy, which slot is active, and the accounts ever pinned (`pin.py`) |
+| `sequence.json` | `switcher.py` | The slots, each slot's identity, alias and policy, and which slot is active |
 | `configs/`, `credentials/` (Keychain on macOS) | `switcher.py` through `CredentialStore` | Each slot's backed-up config and credential |
 | `cache/usage.json` | `usage_store.py` | Last good usage reading and fetch state per account |
 | `settings.json` | `settings.py` | User preferences |

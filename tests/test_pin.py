@@ -7,6 +7,7 @@ import json
 import logging
 import shutil
 import sys
+from importlib.machinery import ModuleSpec
 from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -927,6 +928,7 @@ REMEMBERED = identity("b") | {"displayName": "Remembered"}
 def package(monkeypatch, **functions) -> None:
     """Make ``cswap_pin.proxy`` a module holding ``functions``."""
     root = ModuleType("cswap_pin")
+    root.__spec__ = ModuleSpec("cswap_pin", None)
     root.proxy = ModuleType("cswap_pin.proxy")
     vars(root.proxy).update(functions)
     monkeypatch.setitem(sys.modules, "cswap_pin", root)

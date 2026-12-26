@@ -4360,7 +4360,8 @@ class ClaudeAccountSwitcher:
         return fits[0] if len(fits) == 1 else None
 
     def _active_slot(
-        self, data: dict, identity: tuple[str, str], *, cached: bool = True
+        self, data: dict, identity: tuple[str, str], *, cached: bool = True,
+        proof: bool = False,
     ) -> tuple[str | None, ActiveCredentials | None]:
         """The slot whose login the live store holds, and the read of the
         live store that decided it (None when no read was made).
@@ -4393,6 +4394,8 @@ class ClaudeAccountSwitcher:
         While a pin stands, neither label nor ids are asked: a backup, else
         the sign-in's stamp. The recorded active slot answers only for a store
         read for certain that holds no login, where nothing can be lost.
+        ``proof`` asks for the first two alone, pin or not: a clear names a
+        config by this, also after the pin's last trace is gone.
 
         ``cached`` picks the backup reads: the display cache for views and
         the engine, fresh reads for a caller that acts on the answer. The
@@ -4401,7 +4404,7 @@ class ClaudeAccountSwitcher:
         ``_live_identity_matches``, ``_classify_outgoing_credential``) are
         separate from it.
         """
-        pinned = pin.stands(self)
+        pinned = proof or pin.stands(self)
         label_slot = None if pinned else self._find_account_slot(data, *identity)
         accounts = data.get("accounts", {})
         if not accounts or os.environ.get("CLAUDE_SECURESTORAGE_CONFIG_DIR"):
@@ -4412,7 +4415,9 @@ class ClaudeAccountSwitcher:
             self._logger.debug("live credential read failed", exc_info=True)
             return label_slot, None
         live = active.value
-        if pinned and not (active.keychain_unavailable or active.degraded):
+        if pinned and not proof and not (
+            active.keychain_unavailable or active.degraded
+        ):
             held = oauth.extract_oauth_data(live or "")
             if live == "" or held is not None and not (
                 held.get("accessToken") or held.get("refreshToken")
@@ -5866,6 +5871,16 @@ class ClaudeAccountSwitcher:
             if confirm.lower() != "y":
                 print(dimmed("Cancelled"))
                 return
+
+        # The pin first, while the slot is there for a clear to name a config
+        # by. A clear that cannot finish does not stop the removal.
+        pinned = (email, account_info.get("organizationUuid", "") or "")
+        if pin.has_run(self) and pin.pinned_identity(self) == pinned:
+            try:
+                warning(f"Cloud pin: {pin.clear_pin(self)[1]}")
+            except Exception as e:  # noqa: BLE001
+                warning(f"Cloud pin not cleared ({pin._safe(e)}); "
+                        "run `cswap pin --clear`")
 
         # The desktop folder goes first: a window opened since the check
         # above stops the removal here, before anything else is deleted.
@@ -10584,6 +10599,14 @@ class ClaudeAccountSwitcher:
         # waited stops the purge here, before anything is deleted.
         with desktop.starts_held():
             desktop.ensure_none_open(self.backup_dir)
+
+            # The pin first: what undoes its wiring is in the backup
+            # directory, the config that carries it is not.
+            if pin.has_run(self):
+                cleared, message = pin.clear_pin(self)
+                if not cleared:
+                    raise ConfigError(
+                        f"Nothing was removed. The cloud pin: {message}")
 
             # Remove credentials. On macOS backups may be in the Keychain and/or .enc
             # files (auto-fallback), so clean both; Linux/WSL/Windows are file-only.
