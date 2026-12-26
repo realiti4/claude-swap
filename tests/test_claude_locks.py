@@ -211,6 +211,13 @@ class TestProperLockfile:
             assert _wait_until(
                 lambda: time.time() - lock_dir.stat().st_mtime < 10.0)
 
+    def test_a_touch_stamps_an_even_second(self, lock_dir, monkeypatch):
+        monkeypatch.setattr(claude_locks, "TOUCH_INTERVAL_S", 0.005)
+        monkeypatch.setattr(claude_locks, "time", SimpleNamespace(
+            time=lambda: 1001.5, monotonic=time.monotonic, sleep=time.sleep))
+        with proper_lockfile(lock_dir):
+            assert _wait_until(lambda: lock_dir.stat().st_mtime == 1000)
+
     def _count_touches(self, monkeypatch, lock_dir, fail_first=None, fail_all=None):
         """Patch os.utime and count only the calls aimed at OUR lock.
 
@@ -431,12 +438,14 @@ class TestProperLockfile:
         monkeypatch.setattr(claude_locks.os, "utime", failing_utime)
         monkeypatch.setattr(claude_locks.os, "stat", failing_stat)
         with proper_lockfile(lock_dir):
-            _wait_until(lambda: touches["n"] > 1)
+            # `> 2`: a toucher that probes the path in the failing tick counts
+            # twice before it ends, so only a third count is a later tick.
+            _wait_until(lambda: touches["n"] > 2)
             settled = touches["n"]
         assert broken["on"], (
             "the injected failure never fired — the instrument, not the code"
         )
-        assert settled > 1, (
+        assert settled > 2, (
             f"errno {errno_} stopped the toucher after {settled} touch(es); "
             "the lock is still held and only absence may stop it"
         )

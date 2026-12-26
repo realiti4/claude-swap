@@ -252,8 +252,9 @@ def proper_lockfile(
             try:
                 if os.stat(lock_dir).st_mtime_ns != ours:
                     return  # taken over; the new holder keeps its own fresh
-                # Our own value, not a read-back that could be a new holder's.
-                stamp = int(time.time()) * 1_000_000_000
+                # Our own value, not a read-back that could be a new holder's;
+                # even, so a filesystem with 2 s steps keeps it unchanged.
+                stamp = int(time.time()) // 2 * 2_000_000_000
                 os.utime(lock_dir, ns=(stamp, stamp))
                 ours = stamp
                 # THE LATCH IS PER FREEZE, NOT PER HOLD: a refresh that lands
