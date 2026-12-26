@@ -781,7 +781,7 @@ def test_a_pin_before_the_first_account_names_nobody(machine):
     assert machine.who_is_live() == "an unknown account"
 
 
-def test_after_a_clear_the_name_is_believed_and_the_ids_are_not(
+def test_after_a_clear_ids_rule_the_name_out_but_name_no_slot(
     temp_home, monkeypatch
 ):
     monkeypatch.setattr(LOOKUP, silent)
@@ -795,6 +795,39 @@ def test_after_a_clear_the_name_is_believed_and_the_ids_are_not(
 
     assert machine.holders(live) == ""
     assert token_of(live) in machine.set_aside()
+
+
+@pytest.mark.parametrize("live, slot", [
+    (login("c", 2, expires=1_000, ids="c", stamp="c"), "3"),
+    (login("c", 2, expires=1_000, ids="c"), None),
+    (login("a", 2, ids="b", stamp="a"), "1"),
+    (login("a", 2, ids="a"), "1"),
+], ids=["another-stamped", "another-unstamped", "own-with-pinned-ids",
+        "own-unstamped"])
+def test_after_a_clear_a_relabelled_config_does_not_take_a_login(
+    temp_home, monkeypatch, live, slot
+):
+    """Another host wrote A's name over the config; the login stayed."""
+    monkeypatch.setattr(LOOKUP, silent)
+    monkeypatch.setattr(
+        oauth, "try_refresh_oauth_credentials", lambda *a, **k:
+        oauth.RefreshOutcome(login("a", 3), None))
+    monkeypatch.setattr(
+        oauth, "try_fetch_usage_for_account",
+        lambda *a, **k: oauth.UsageOutcome(None))
+    machine = Machine()
+    machine.pin(file=False, record=False)
+    machine.stamp_backups()
+    machine.name_in_config("a")
+    machine.s._write_credentials(live)
+
+    s = machine.s
+    assert s._active_slot(
+        s._get_sequence_data(), ("a@example.com", "org-a"))[0] == slot
+    s.usage_entries_by_account()
+
+    now = s._read_credentials()
+    assert token_of(now) == token_of(live) or token_of(live) in machine.set_aside()
 
 
 def test_an_adopted_session_login_is_stored_without_ids(machine, monkeypatch):
