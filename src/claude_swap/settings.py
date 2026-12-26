@@ -36,7 +36,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from claude_swap.exceptions import ConfigError
-from claude_swap.fsutil import atomic_write_text, publish_target
+from claude_swap.fsutil import atomic_write_bytes, atomic_write_text, publish_target
 
 SETTINGS_SCHEMA_VERSION = 1
 SETTINGS_FILENAME = "settings.json"
@@ -946,8 +946,40 @@ def merged_with_cli(settings: AutoSwitchSettings, args) -> AutoSwitchSettings:
     return _clamped(dataclasses.replace(settings, **overrides))
 
 
+def _backup_prev(path: Path, data: dict) -> None:
+    """Best-effort ``.prev`` copy of ``path``'s pre-write bytes.
+
+    Only ``atomic_write_json`` calls this, and only for settings.json and the
+    settings.local.json overlay a write lands in.
+    Skipped when the file doesn't exist yet, or the incoming write is a
+    no-op (a repeated identical save must not replace the one real previous
+    generation with a duplicate of itself; mirrors credentials.py's
+    ``_retain_previous_backup``). Beside the LINK (``path``), never the
+    resolved target: where settings.json is a symlink into a dotfiles
+    repo, the backup must sit where the link is, not where it points.
+    Never blocks the write: a failure here is logged and dropped.
+    """
+    try:
+        current = path.read_bytes()
+    except FileNotFoundError:
+        return
+    except OSError as e:
+        _logger.warning("Could not read %s for backup (%s)", path, e)
+        return
+    if current == json.dumps(data, indent=2).encode("utf-8"):
+        return
+    prev_path = path.with_name(path.name + ".prev")
+    try:
+        atomic_write_bytes(prev_path, current, follow_symlinks=False)
+    except OSError as e:
+        _logger.warning("Could not back up %s (%s)", path, e)
+
+
 def atomic_write_json(path: Path, data: dict) -> None:
     """Atomically write JSON with the backup dir's 0600/0700 modes.
+
+    For settings.json and settings.local.json, and no other file, the previous
+    bytes are first kept as ``.prev``, best-effort (``_backup_prev``).
 
     Shared by settings.json and the autoswitch state file (and any future
     machine-local state files beside them).
@@ -973,6 +1005,8 @@ def atomic_write_json(path: Path, data: dict) -> None:
     """
     target = publish_target(path)
     target.parent.mkdir(parents=True, exist_ok=True)
+    if path.name in (SETTINGS_FILENAME, LOCAL_SETTINGS_FILENAME):
+        _backup_prev(path, data)
     if sys.platform != "win32":
         # `path.parent`, NOT the target's: see the docstring.
         os.chmod(path.parent, 0o700)
