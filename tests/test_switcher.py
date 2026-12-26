@@ -33,7 +33,11 @@ from claude_swap.exceptions import (
 from claude_swap.usage_store import FetchRecord, UsageEntry, UsageStore
 from claude_swap.macos_keychain import KeychainError
 from claude_swap.models import Platform, normalize_alias
-from claude_swap.paths import get_backup_root, get_credentials_path
+from claude_swap.paths import (
+    get_backup_root,
+    get_credentials_path,
+    get_global_config_path,
+)
 from claude_swap.session import mark_session_stale
 from claude_swap.settings import set_setting, settings_path
 from claude_swap.credentials import ActiveCredentials
@@ -7663,6 +7667,40 @@ class TestSwitchSkipsBrokenSlots:
             data["activeAccountNumber"] = num
         s._write_json(s.sequence_file, data)
 
+    def test_a_switch_onto_the_current_slot_rewrites_its_torn_config(
+        self, temp_home: Path,
+    ):
+        s = self._setup(temp_home)
+        self._seed(s, 1, "a@example.com")
+        get_credentials_path().write_text(
+            s._read_account_credentials("1", "a@example.com")
+        )
+        get_global_config_path().write_text(json.dumps({"oauthAccount": {
+            "emailAddress": "a@example.com", "accountUuid": "uuid-1",
+        }}))
+        s._write_account_config("1", "a@example.com", "{torn")
+
+        s._perform_switch("1", emit_output=False)
+
+        assert json.loads(s._read_account_config("1", "a@example.com"))
+
+    def test_a_missing_login_is_named_before_a_torn_config(
+        self, temp_home: Path,
+    ):
+        s = self._setup(temp_home)
+        self._seed(s, 1, "a@example.com")
+        self._seed(s, 2, "b@example.com", creds=False)
+        get_credentials_path().write_text(
+            s._read_account_credentials("1", "a@example.com")
+        )
+        get_global_config_path().write_text(json.dumps({"oauthAccount": {
+            "emailAddress": "a@example.com", "accountUuid": "uuid-1",
+        }}))
+        s._write_account_config("2", "b@example.com", "{torn")
+
+        with pytest.raises(SwitchError, match="has no stored credentials"):
+            s._perform_switch("2", emit_output=False)
+
     def test_account_is_switchable_helper(self, temp_home: Path):
         s = self._setup(temp_home)
         self._seed(s, 1, "a@example.com")
@@ -9686,18 +9724,23 @@ class TestProvenanceGuard:
             for w in op["warnings"]
         )
 
+    @pytest.mark.parametrize("stored", [
+        json.dumps({
+            "mcpOAuth": {"some-server|abc123": {"serverName": "some-server"}},
+        }),
+        "",
+    ], ids=["mcp-only", "empty"])
     def test_backup_holding_no_login_is_still_advanced(
-        self, temp_home, mock_claude_config, sample_sequence_data,
+        self, temp_home, mock_claude_config, sample_sequence_data, stored,
     ):
         """The other side of that rule: a backup with no login in it (the
-        MCP-only blob #383's overwrite leaves behind) has nothing to lose."""
+        MCP-only blob #383's overwrite leaves behind, or nothing at all) has
+        nothing to lose."""
         switcher, creds_store, configs_store = self._setup_two_accounts(
             temp_home, sample_sequence_data,
         )
         creds_store[("1", "test@example.com")] = self._A1_BACKUP
-        creds_store[("2", "account2@example.com")] = json.dumps({
-            "mcpOAuth": {"some-server|abc123": {"serverName": "some-server"}},
-        })
+        creds_store[("2", "account2@example.com")] = stored
         live = self._oauth("sk-2-live", "rt-2-live", 2_000)
         live_state = {"creds": live}
         patches = self._install_store_patches(

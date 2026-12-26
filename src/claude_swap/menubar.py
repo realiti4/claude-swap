@@ -1026,7 +1026,7 @@ def run(switcher) -> int:
                     # menu-bar user with a silently inert filter.
                     rumps.notification("claude-swap", "Configuration warning", ev.human())
                 elif ev.kind == "error":
-                    # A failed tick. The engine retries by itself, so dropping
+                    # A failed tick or account. The engine retries, so dropping
                     # this hid a switch that could never succeed; say it once
                     # per distinct message, then stay quiet for a while.
                     if should_surface_engine_error(
