@@ -17,7 +17,9 @@ cswap run                       # the account mapped to this directory (see cswa
 
 You can run the same account in several terminals; they share one profile.
 
-API-key accounts cannot be run in session mode. Make one your default login with `cswap switch` instead.
+An API-key account runs the same way, and always in a session profile, also when it is your default login: the key is never copied, so there is no second copy to drift. Its profile holds no login, only the onboarding state and the key's approval, so Claude Code does not ask about the key. `cswap run` hands the key to claude as `ANTHROPIC_API_KEY` and drops, with a warning, any other auth variable of your shell and `ANTHROPIC_BASE_URL`.
+
+Claude Code's own configuration still applies, as it does to any login, and decides where the key goes. A base URL set under `env` in `settings.json` (shared into the profile by default, see below) or in a project's `.claude/settings.json` receives the key, and a provider such as Vertex selected in your shell can too. The key is also in the environment of the processes claude starts, hooks for example.
 
 ## Profiles
 

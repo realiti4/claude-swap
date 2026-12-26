@@ -31,6 +31,7 @@ import stat
 from pathlib import Path
 
 from claude_swap.exceptions import MigrationError
+from claude_swap.locking import FileLock
 from claude_swap.models import Platform
 
 LEGACY_BACKUP_DIRNAME = ".claude-swap-backup"
@@ -207,12 +208,17 @@ def migrate_legacy_backup_dir(target: Path) -> bool:
       first run on a fresh box, then legacy synced in from another machine).
       In that case wipe the artifacts and migrate normally.
 
+    A lock on a ``.lock`` sibling of the target lets one process at a time
+    judge these states and move the folder.
+
     Returns:
         True if the move ran in this call, False if it was a no-op.
 
     Raises:
         MigrationError: on a genuine collision, when ``target`` is inside the
             old folder, or when the move or its resume fails.
+        LockError: when another process keeps the lock for too long, or the
+            file system cannot lock.
     """
     legacy = get_legacy_backup_root()
     try:
@@ -225,12 +231,16 @@ def migrate_legacy_backup_dir(target: Path) -> bool:
     flag = migration_flag_for(target)
 
     if not legacy.exists():
-        # Successful prior run that died before unlinking the flag.
-        flag.unlink(missing_ok=True)
+        # Successful prior run that died before unlinking the flag. Looked up
+        # first: a read-only file system refuses the unlink of an absent file.
+        # Another start may remove the flag in between.
+        if flag.exists():
+            flag.unlink(missing_ok=True)
         return False
 
     try:
         # shutil.move can miss this through a link, then delete both folders.
+        # Refused before the lock, whose file would lie inside the old folder.
         if legacy.resolve() in target.resolve().parents and (
             flag.exists() or not legacy.is_symlink()
         ):
@@ -239,31 +249,35 @@ def migrate_legacy_backup_dir(target: Path) -> bool:
                 f"so the folder cannot be moved there. Set XDG_DATA_HOME to a "
                 f"folder outside {legacy} and re-run."
             )
-        if flag.exists():
-            # Prior run was interrupted, in the copy or in the delete: a file
-            # may be whole only in the target, so never delete the target.
-            if target.exists():
-                # copytree replaces neither a symlink nor a read-only file.
-                for path in legacy.rglob("*"):
-                    if path.is_symlink() or not path.is_dir():
-                        (target / path.relative_to(legacy)).unlink(missing_ok=True)
-                shutil.copytree(legacy, target, symlinks=True, dirs_exist_ok=True)
-                shutil.rmtree(legacy)
+        with FileLock(flag.with_suffix(".lock")):
+            # Another start may have moved the folder since it was seen.
+            if not legacy.exists():
                 flag.unlink(missing_ok=True)
-                return True
-        elif target.exists():
-            if _target_has_meaningful_data(target):
-                raise MigrationError(
-                    f"Both legacy ({legacy}) and new ({target}) backup paths exist. "
-                    f"Refusing to merge or overwrite — inspect both and remove the "
-                    f"stale one manually before re-running."
-                )
-            _wipe_throwaway_artifacts(target)
+                return False
+            if flag.exists():
+                # Prior run was interrupted, in the copy or in the delete: a file
+                # may be whole only in the target, so never delete the target.
+                if target.exists():
+                    # copytree replaces neither a symlink nor a read-only file.
+                    for path in legacy.rglob("*"):
+                        if path.is_symlink() or not path.is_dir():
+                            (target / path.relative_to(legacy)).unlink(missing_ok=True)
+                    shutil.copytree(legacy, target, symlinks=True, dirs_exist_ok=True)
+                    shutil.rmtree(legacy)
+                    flag.unlink(missing_ok=True)
+                    return True
+            elif target.exists():
+                if _target_has_meaningful_data(target):
+                    raise MigrationError(
+                        f"Both legacy ({legacy}) and new ({target}) backup paths exist. "
+                        f"Refusing to merge or overwrite — inspect both and remove the "
+                        f"stale one manually before re-running."
+                    )
+                _wipe_throwaway_artifacts(target)
 
-        target.parent.mkdir(parents=True, exist_ok=True)
-        flag.touch()
-        shutil.move(legacy, target)
-        flag.unlink()
+            flag.touch()
+            shutil.move(legacy, target)
+            flag.unlink(missing_ok=True)
     except OSError as exc:
         raise MigrationError(
             f"Migration of {legacy} → {target} failed: {exc}"
