@@ -2826,16 +2826,16 @@ class ClaudeAccountSwitcher:
         """``_active_slot`` for a caller that copies the live login or
         launches on it, where the config names ``named``.
 
-        Under a pin that name says nothing, so a slot that only the roster's
-        record picks is put to the server. The third value is False when the
-        login is not that account's, and None when no answer came. This sends
-        a request, so it is never called under a lock.
+        Under a pin, or a name a clear left, the name says nothing, so a slot
+        that no proof picks is put to the server. The third value is False
+        when the login is not that account's, and None when no answer came.
+        This sends a request, so it is never called under a lock.
         """
         identity = self._live_account(named)
         if identity is None:
             return None, None, True
         slot, active = self._active_slot(data, identity, cached=False)
-        if slot is None or not self._pin_named(named):
+        if slot is None or not self._name_is_a_pins(named):
             return slot, active, True
         live = (active.value if active else self._read_credentials()) or ""
         ids = self._login_ids_without_pin_stamp(live)
@@ -4127,6 +4127,15 @@ class ClaudeAccountSwitcher:
         return pinned is not None and identity == (
             pinned.get("emailAddress"), pinned.get("organizationUuid") or ""
         )
+
+    def _name_is_a_pins(self, named: tuple[str, str]) -> bool:
+        """Whether this config's name ``named`` is a pin's now, or one a clear
+        left (``pin.names_once_pinned``). No request and no lock."""
+        if self._pin_named(named):
+            return True
+        triple = self._get_current_identity_triple()
+        return bool(triple and triple[:2] == named
+                    and pin.names_once_pinned(self, triple))
 
     def _get_current_identity_triple(self) -> tuple[str, str, str] | None:
         """``(email, org_uuid, account_uuid)`` from ONE read of ``.claude.json``.
@@ -5682,15 +5691,19 @@ class ClaudeAccountSwitcher:
             result.account_uuid,
         )
 
-        # Under a pin the config cannot say whose the live login is, and the
-        # server may have to. It is asked here, before the locks.
+        # Under a pin's name the config cannot say whose the live login is,
+        # and the server may have to. It is asked here, before the locks.
+        theirs: str | None = None  # the live login, confirmed as the name's
         not_theirs: str | None = None
         named = self._get_current_account()
-        if named is not None and self._pin_named(named):
+        if named is not None and self._name_is_a_pins(named):
             data = self._get_sequence_data() or {}
             asked = self._read_credentials()
             slot, _, confirmed = self._default_login_slot(data, named)
-            if confirmed is False:
+            if confirmed and slot and (
+                    slot == self._find_account_slot(data, *named)):
+                theirs = asked
+            elif confirmed is False:
                 account = data["accounts"][slot]
                 if identity == (
                     account.get("email", ""),
@@ -5702,7 +5715,7 @@ class ClaudeAccountSwitcher:
         activation_warnings: list[str] = []
         with FileLock(self.lock_file), claude_credentials_lock(), claude_config_lock():
             outcome, account_num, is_live = self._store_sign_in(
-                result, credentials, target, alias, not_theirs
+                result, credentials, target, alias, theirs, not_theirs
             )
             if outcome == "updated" and is_live:
                 try:
@@ -5778,6 +5791,7 @@ class ClaudeAccountSwitcher:
         credentials: str,
         target: str | None,
         alias: str | None,
+        theirs: str | None = None,
         not_theirs: str | None = None,
     ) -> tuple[str, str | None, bool]:
         """Decide where a completed sign-in belongs and store it there.
@@ -5797,8 +5811,9 @@ class ClaudeAccountSwitcher:
         belongs neither in the slot nor over that live login. A slot without
         an id gets the one that came back.
 
-        ``not_theirs`` is a live login the server said is not this account's:
-        while the live store still holds it, the account is not live.
+        ``theirs`` is a live login confirmed as the account the config names,
+        and ``not_theirs`` one the server said is not this account's. Each
+        counts only while the live store still holds it.
 
         An existing slot's credential is its last write: a write that fails
         before it leaves the slot with the login it had, and nothing can fail
@@ -5846,11 +5861,18 @@ class ClaudeAccountSwitcher:
             and (not live[2] or not result.account_uuid
                  or live[2] == result.account_uuid)
         )
-        if live is not None and self._pin_named(live[:2]):
-            # The config's name is the pin's: the login says who is live.
-            is_live = self.live_login_account(
+        if live is not None and self._name_is_a_pins(live[:2]):
+            # The config's name is a pin's: the login says who is live. A name
+            # a clear left has no switch's record behind it, only proof.
+            behind = (
                 self._account_behind(live[:2], self._certain_live_login)
-            ) == (result.email, result.organization_uuid) and (
+                if self._pin_named(live[:2])
+                else live[:2] if theirs and theirs == self._read_credentials()
+                else ("", "")
+            )
+            is_live = self.live_login_account(behind) == (
+                result.email, result.organization_uuid
+            ) and (
                 not_theirs is None or self._read_credentials() != not_theirs
             )
         if slot is None and is_live:

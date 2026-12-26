@@ -13,7 +13,7 @@ from unittest.mock import patch
 
 import pytest
 
-from claude_swap import claude_locks, cli, oauth, pin
+from claude_swap import claude_locks, cli, oauth, pin, signin
 from claude_swap.exceptions import ClaudeSwitchError
 from claude_swap.locking import FileLock
 from claude_swap.session import SessionManager
@@ -1374,6 +1374,125 @@ def test_a_usage_pass_keeps_the_login_a_left_name_covers(
         assert switcher._read_credentials() == live
     else:
         assert live in [switcher._read_credentials(), *copies]
+
+
+def exported(switcher, temp_home, account: str | None) -> dict:
+    """``{email: access token}`` of what ``cswap export`` writes."""
+    out = temp_home / "accounts.json"
+    export_accounts(switcher, str(out), account)
+    return {one["email"]: one["credentials"]["claudeAiOauth"]["accessToken"]
+            for one in read(out)["accounts"]}
+
+
+@pytest.mark.parametrize("account", [None, "2"])
+@pytest.mark.parametrize("answers", [True, False])
+# Two other accounts' rotated logins, under the name the clear left.
+@pytest.mark.parametrize("login", ["1x", "3x"])
+def test_export_files_no_other_login_under_a_left_name(
+        switcher, port, monkeypatch, temp_home, login, answers, account):
+    left_by_a_clear(switcher, port, monkeypatch, login)
+    server(monkeypatch, {f"sk-{login}": says(login[0])} if answers else {})
+
+    wrote = exported(switcher, temp_home, account)
+
+    assert wrote == {who(num)["emailAddress"]: f"sk-{num}"
+                     for num in ([account] if account else "123")}
+
+
+@pytest.mark.parametrize("answers", [True, False])
+def test_export_takes_the_left_names_own_login_on_the_servers_word(
+        switcher, port, monkeypatch, temp_home, answers):
+    left_by_a_clear(switcher, port, monkeypatch, "2x")
+    server(monkeypatch, {"sk-2x": says("2")} if answers else {})
+
+    wrote = exported(switcher, temp_home, "2")
+
+    assert wrote == {who("2")["emailAddress"]: "sk-2x" if answers else "sk-2"}
+
+
+@pytest.mark.parametrize("login", ["1x", "3x", "2x"])
+def test_run_asks_whose_login_a_left_name_covers(
+        switcher, port, monkeypatch, login):
+    left_by_a_clear(switcher, port, monkeypatch, login)
+    server(monkeypatch, {f"sk-{login}": says(login[0])})
+    monkeypatch.setattr("claude_swap.session.shutil.which", lambda _n: "claude")
+
+    env = launched_env(
+        monkeypatch, lambda: SessionManager(switcher).run("2", []))
+
+    # Plain claude on the default login only where that login is account 2's.
+    assert ("CLAUDE_CONFIG_DIR" not in env) is (login == "2x")
+
+
+def signs_in(switcher, monkeypatch, num: str, *args) -> None:
+    """``cswap login``, where the sign-in returns ``num``'s new login."""
+    account = who(num)
+    result = signin.SignIn(
+        email=account["emailAddress"], organization_name="",
+        organization_uuid=account["organizationUuid"],
+        account_uuid=account["accountUuid"],
+        credentials=json.dumps({"claudeAiOauth": {
+            "accessToken": f"sk-{num}n", "refreshToken": f"rt-{num}n"}}),
+        config=json.dumps({"oauthAccount": account}))
+    monkeypatch.setattr(signin, "run", lambda *_a, **_k: result)
+    switcher.login_account(*args, open_browser=True)
+
+
+@pytest.mark.parametrize("by_number", [False, True])
+@pytest.mark.parametrize("answers", [True, False])
+def test_a_sign_in_as_the_left_name_leaves_another_accounts_login_live(
+        switcher, port, monkeypatch, capsys, answers, by_number):
+    left_by_a_clear(switcher, port, monkeypatch, "3x")
+    server(monkeypatch, {"sk-3x": says("3")} if answers else {})
+    live = switcher._read_credentials()
+    capsys.readouterr()
+
+    signs_in(switcher, monkeypatch, "2", *["2"] * by_number)
+
+    assert switcher._read_credentials() == live
+    assert "rt-2n" in stored(switcher, "2")
+    said = capsys.readouterr().out
+    assert "Updated credentials" in said
+    assert "Claude Code now uses" not in said
+
+
+@pytest.mark.parametrize("by_number", [False, True])
+def test_a_sign_in_as_the_account_in_use_under_a_left_name_knows_it_is(
+        switcher, port, monkeypatch, by_number):
+    """Account 3's stored login is live, under the name of account 2."""
+    left_by_a_clear(switcher, port, monkeypatch, "3x")
+    before = switcher._read_credentials()
+    switcher._write_account_credentials("3", who("3")["emailAddress"], before)
+
+    signs_in(switcher, monkeypatch, "3", *["3"] * by_number)
+
+    # As without a left name: kept, or replaced where its number was named.
+    if by_number:
+        assert "rt-3n" in switcher._read_credentials()
+    else:
+        assert stored(switcher, "3") == before
+
+
+def test_a_sign_in_as_the_left_names_own_login_replaces_it_on_the_servers_word(
+        switcher, port, monkeypatch):
+    left_by_a_clear(switcher, port, monkeypatch, "2x")
+    server(monkeypatch, {"sk-2x": says("2")})
+
+    signs_in(switcher, monkeypatch, "2", "2")
+
+    assert "rt-2n" in switcher._read_credentials()
+
+
+def test_a_live_store_that_cannot_be_read_is_not_the_left_names_login(
+        switcher, port, monkeypatch, capsys):
+    left_by_a_clear(switcher, port, monkeypatch, "3x")
+    monkeypatch.setattr(switcher, "_read_credentials", lambda: None)
+    capsys.readouterr()
+
+    signs_in(switcher, monkeypatch, "2")
+
+    assert "rt-2n" in stored(switcher, "2")
+    assert "Claude Code is using" not in capsys.readouterr().out
 
 
 def test_a_switch_away_without_a_lookup_keeps_an_ever_pinned_slot(
