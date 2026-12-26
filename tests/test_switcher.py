@@ -8132,6 +8132,55 @@ class TestAddAccountFromToken:
         data = switcher._get_sequence_data()
         assert data["accounts"]["2"]["email"] == "me@example.com"
 
+    @staticmethod
+    def _held(switcher) -> dict:
+        """Each slot's address and the credential its backup holds."""
+        return {
+            num: (row["email"], switcher._read_account_credentials(num, row["email"]))
+            for num, row in switcher._get_sequence_data()["accounts"].items()
+        }
+
+    def test_add_token_without_a_slot_moves_and_replaces_nothing(self, temp_home):
+        switcher = ClaudeAccountSwitcher()
+        switcher.add_account_from_token("tok-3", slot=3)
+        switcher.add_account_from_token("tok-4", slot=4)
+        switcher.move_account("3", "1")
+        switcher.move_account("4", "2")
+
+        switcher.add_account_from_token("tok-new")
+
+        assert {
+            num: (email, oauth.extract_access_token(creds))
+            for num, (email, creds) in self._held(switcher).items()
+        } == {
+            "1": ("setup-token-3@token.local", "tok-3"),
+            "2": ("setup-token-4@token.local", "tok-4"),
+            "5": ("setup-token-5@token.local", "tok-new"),
+        }
+
+    @pytest.mark.parametrize(
+        "token, label",
+        [("sk-ant-oat01-{}", "setup-token"), ("sk-ant-api03-{}", "api-key")],
+    )
+    def test_add_token_refuses_a_made_up_address_another_slot_uses(
+        self, temp_home, token, label
+    ):
+        switcher = ClaudeAccountSwitcher()
+        switcher.add_account_from_token(token.format("old"))
+        switcher.add_account_from_token("tok-a", "a@x.com")
+        switcher.swap_accounts("1", "2")
+        before = switcher._get_sequence_data(), self._held(switcher)
+
+        with patch("builtins.input", side_effect=AssertionError("asked")), \
+             pytest.raises(ClaudeSwitchError) as refused:
+            switcher.add_account_from_token(token.format("new"), slot=1)
+
+        assert str(refused.value) == (
+            f"Slot 2 already uses the address {label}-1@token.local; "
+            "give an email (--email) to name this token."
+        )
+        assert (switcher._get_sequence_data(), self._held(switcher)) == before
+
 
 class TestPurge:
     """Tests for purge cleanup."""
