@@ -1056,13 +1056,16 @@ class SessionManager:
         finally:
             if preset is not None:
                 os.environ["CLAUDE_CONFIG_DIR"] = preset
-        if active.value is None or active.keychain_unavailable or active.degraded:
+        # What plain claude reads: the Keychain item, also where the login
+        # served is the file's.
+        value = active.item_behind or active.value
+        if value is None or active.keychain_unavailable or active.degraded:
             return False
-        if not active.value.strip():
+        if not value.strip():
             return True
-        if looks_like_api_key(active.value):
+        if looks_like_api_key(value):
             return False
-        data = _oauth.extract_oauth_data(active.value)
+        data = _oauth.extract_oauth_data(value)
         if data is None:
             return False
         if data.get("refreshToken"):

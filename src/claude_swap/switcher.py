@@ -49,6 +49,7 @@ from claude_swap.json_output import (
 from claude_swap.credentials import (  # noqa: F401  (constants re-exported for migrations/tests)
     CLAUDE_CODE_KEYCHAIN_SERVICE,
     SECURITY_SERVICE,
+    _LINEAGE_STAMP_JITTER_MS,
     ActiveCredentials,
     CredentialStore,
     looks_like_api_key,
@@ -578,11 +579,6 @@ def _same_directory(left: Path, right: Path) -> bool:
         return left == right
 
 
-#: How far apart two `refreshTokenExpiresAt` values may sit and still be one
-#: login. See `_live_is_own_newer_generation`.
-_LINEAGE_STAMP_JITTER_MS = 5_000
-
-
 class ClaudeAccountSwitcher:
     """Multi-account switcher for Claude Code."""
 
@@ -650,6 +646,10 @@ class ClaudeAccountSwitcher:
         # account in a long-lived process warns afresh and distinct
         # conditions don't suppress each other's warning.
         self._provenance_warned: set[tuple[str, str, str]] = set()
+
+        # Refresh-lineage fingerprints of the logins already written to a
+        # Keychain item that was behind them (``_reseat_keychain_item``).
+        self._reseated: set[str | None] = set()
 
         # Definitive ownership verdicts for credential lineages, keyed by
         # _lineage_key (slot, caller email, stored email, org, uuid,
@@ -909,10 +909,59 @@ class ClaudeAccountSwitcher:
         return self._store._use_keychain()
 
     def _read_credentials(self) -> str | None:
-        return self._store._read_credentials()
+        return self._read_active_credentials().value
 
     def _read_active_credentials(self) -> ActiveCredentials:
-        return self._store._read_active_credentials()
+        """The store's read, plus one rule that needs the roster: beside a
+        blanked Keychain item, the file's login is served only where the slot
+        the config names has no later stored login and the login is not
+        another account's. Else the blank item is the answer.
+        """
+        active = self._store._read_active_credentials()
+        item = active.item_behind
+        if item is None:
+            return active
+        held = oauth.extract_oauth_data(item) or {}
+        if held.get("accessToken") or held.get("refreshToken"):
+            return active
+        if self._file_login_may_replace_blank(active.value):
+            return active
+        return ActiveCredentials(item, False)
+
+    def _file_login_may_replace_blank(self, login: str) -> bool:
+        """The rule of :meth:`_read_active_credentials`. False on any error.
+
+        Must not read the active login: it runs inside that read.
+        """
+        try:
+            identity = self._get_current_account()
+            data = self._get_sequence_data() or {}
+            slot = identity and self._find_account_slot(data, *identity)
+            if slot is None:
+                return False
+            ids = oauth.login_account_ids(login)
+            if ids and (
+                self._slot_for_login_ids(data, *ids) not in (None, slot)
+                or self._login_ids_fit_slot(data["accounts"][slot], *ids) is False
+            ):
+                return False
+            backup, unreadable = self._read_account_credentials_ex(slot, identity[0])
+            if unreadable:
+                return False
+            if not backup or (
+                oauth.credential_fingerprint(backup)
+                == oauth.credential_fingerprint(login)
+            ):
+                return True
+            stored_ends = oauth.access_token_expiry_ms(backup)
+            ends = oauth.access_token_expiry_ms(login)
+            return None not in (stored_ends, ends) and stored_ends < ends
+        except Exception:
+            self._logger.debug(
+                "Could not tell whether the login in .credentials.json may "
+                "replace the blank Keychain item.", exc_info=True,
+            )
+            return False
 
     def _refuse_degraded_capture(self) -> str | None:
         """Refuse to CAPTURE bytes a degraded read produced.
@@ -6002,6 +6051,10 @@ class ClaudeAccountSwitcher:
                         return FetchRecord(
                             sentinel=USAGE_FOREIGN_CREDENTIAL
                         )
+                    if self._active_verdict().item_behind:
+                        self._reseat_keychain_item(
+                            account_num, email, org_uuid, creds
+                        )
                 return FetchRecord(
                     usage=outcome.usage,
                     error=outcome.error,
@@ -6477,7 +6530,8 @@ class ClaudeAccountSwitcher:
                                 # covered all leave what Claude Code holds
                                 # unseen.
                                 try:
-                                    seen = self._read_active_credentials()
+                                    # The store's answer: the backup written above must not judge it.
+                                    seen = self._store._read_active_credentials()
                                 except Exception:
                                     seen = None
                                 unseen = (
@@ -6618,6 +6672,54 @@ class ClaudeAccountSwitcher:
             error=outcome.error,
             retry_after_s=outcome.retry_after_s,
         )
+
+    def _reseat_keychain_item(
+        self, account_num: str, email: str, org_uuid: str, accepted: str
+    ) -> None:
+        """Give Claude Code the login the usage endpoint just accepted, where
+        only ``.credentials.json`` holds it: Claude Code reads the Keychain
+        item first, and stays logged out on a blanked one. Never raises.
+        """
+        fingerprint = oauth.credential_fingerprint(accepted)
+        # shortcut: one write per login in a process, failed or not, so an
+        # item Claude Code blanks again is not rewritten on every pass. It then
+        # stays as it is until another login or a restart.
+        if fingerprint in self._reseated:
+            return
+
+        def stored() -> bool:
+            backup = self._read_account_credentials(account_num, email)
+            return oauth.credential_fingerprint(backup) == fingerprint
+
+        try:
+            # Asked before the locks too: another lineage then takes none.
+            if not stored():
+                return
+            with (
+                FileLock(self.lock_file),
+                claude_credentials_lock(),
+                claude_config_lock(),
+            ):
+                seen = self._read_active_credentials()
+                if not (
+                    seen.item_behind
+                    and oauth.extract_oauth_data(seen.value)
+                    == oauth.extract_oauth_data(accepted)
+                    and self._live_login_is_slots(
+                        seen.value, account_num, email, org_uuid
+                    )
+                    and stored()
+                ):
+                    return
+                self._reseated.add(fingerprint)
+                self._write_credentials(seen.value)
+        except LockError:
+            return  # holder is mid-operation; the next pass retries
+        except Exception:
+            self._logger.warning(
+                "Could not give Claude Code account %s's login from "
+                ".credentials.json.", account_num, exc_info=True,
+            )
 
     def _resync_rotated_backup(
         self, account_num: str, email: str, org_uuid: str, creds: str
@@ -7325,7 +7427,7 @@ class ClaudeAccountSwitcher:
         # could not be read this instant. Same "we cannot see it, we cannot
         # condemn it" rule as the backup guard above.
         if is_active:
-            active_value = self._store._read_active_credentials().value
+            active_value = self._read_active_credentials().value
             if active_value is None:
                 return False
             stored = active_value
