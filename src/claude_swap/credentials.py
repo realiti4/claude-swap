@@ -1914,8 +1914,8 @@ class CredentialStore:
 
     # -- internal safety copies (unclaimed credentials) ----------------------
     #
-    # Write-only preservation for live credential bytes a switch positively
-    # attributed to someone other than the outgoing slot (invariant: never
+    # Write-only preservation for live credential bytes a switch replaces
+    # without storing them in the slot it leaves (invariant: never
     # overwrite the live store without preserving what was in it — the bytes
     # may be the only live copy of some account's refresh token). Entries are
     # append-only base64 files with a JSON manifest carrying the
