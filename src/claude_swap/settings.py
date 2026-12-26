@@ -89,6 +89,13 @@ class AutoSwitchSettings:
     # 5h/7d windows still have headroom. None = account-wide 5h/7d only
     # (default).
     model: str | None = None
+    # Also sign the normal Claude Desktop app in as the active account after
+    # a switch (``desktop_swap.py``). Off by default: it quits and restarts
+    # the app.
+    desktop: bool = False
+    # Seconds without Code conversation activity before that swap may quit the
+    # app (a running conversation would be cut off).
+    desktop_idle_seconds: float = 60.0
 
 
 @dataclass(frozen=True)
@@ -241,6 +248,14 @@ SETTING_SPECS: dict[str, SettingSpec] = {
         SettingSpec(
             "autoswitch", "model", "model", "string",
             help="Also switch on these models' weekly limits (e.g. Fable, Fable,Opus, or all)",
+        ),
+        SettingSpec(
+            "autoswitch", "desktop", "desktop", "bool",
+            help="Also sign Claude Desktop in as the active account (quits and restarts the app; macOS)",
+        ),
+        SettingSpec(
+            "autoswitch", "desktopIdleSeconds", "desktop_idle_seconds", "float", 10.0, 3600.0,
+            help="Seconds without Code activity before the Desktop swap may quit the app",
         ),
         SettingSpec(
             "claude", "disableAccountDialog", "disable_account_dialog", "bool",
