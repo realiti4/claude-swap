@@ -905,9 +905,10 @@ class TestSwapAdoptsSessionCredentials:
             profile=_creds("fresh-2", 9999999999999),
         )
 
-        with pytest.raises(SessionError, match="could not be adopted"):
+        with pytest.raises(SessionError, match="could not be adopted") as raised:
             switcher.swap_accounts("1", "2")
 
+        assert "cswap login 1" in str(raised.value)
         data = switcher._get_sequence_data()
         assert data["accounts"]["1"]["email"] == "account1@example.com"
         assert data["accounts"]["2"]["email"] == "account2@example.com"
