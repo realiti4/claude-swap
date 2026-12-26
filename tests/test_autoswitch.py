@@ -2906,6 +2906,101 @@ class TestQuarantineLifecycle:
         assert state["lastSwitchAt"] == 123.0
         assert "3" in state["quarantine"]
 
+    def test_an_unreadable_backup_does_not_lift_a_quarantine(self, harness):
+        """A read that failed is not a replaced login. The plain reader
+        answers "" for a failed read and for an absent login alike."""
+        harness.engine._quarantine("2", "b@example.com", "identity-conflict")
+        harness.events.clear()
+
+        with _failing_reads_of_slot_2(harness, lambda: True):
+            assert harness.switcher._read_account_credentials_ex(
+                "2", "b@example.com") == ("", True)
+            harness.tick_with_usage({
+                "1": _usage(95), "2": _usage(0), "3": _usage(50),
+            })
+
+        assert "2" in (harness.state().get("quarantine") or {}), (
+            "a failed read released the quarantine"
+        )
+        assert not any(isinstance(e, UnquarantineEvent) for e in harness.events)
+
+    @pytest.mark.parametrize(
+        "case", ["invalid_grant", "identity-conflict", "no-oauth-data"]
+    )
+    def test_a_read_that_fails_after_a_refusal_keeps_the_quarantine(
+        self, harness, case
+    ):
+        """The record names the refused login even when the slot cannot be
+        read by the time it is written, so only another login lifts it."""
+
+        def login(token: str, expires_at: int) -> str:
+            return json.dumps({"claudeAiOauth": {
+                "accessToken": f"sk-{token}", "refreshToken": f"rt-{token}",
+                "expiresAt": expires_at,
+            }})
+
+        def store(credentials: str) -> None:
+            harness.switcher._write_account_credentials(
+                "2", "b@example.com", credentials
+            )
+
+        store('{"other": 1}' if case == "no-oauth-data" else login("2", 0))
+        reply = (
+            oauth.RefreshOutcome(None, "invalid_grant")
+            if case == "invalid_grant"
+            else oauth.RefreshOutcome(
+                login("2f", 99_999_999_999_000), None,
+                {"uuid": "uuid-somebody-else", "email": "z@example.com",
+                 "organizationUuid": ""},
+            )
+        )
+        real_freshen = harness.engine._freshen_target
+        refused: list[str] = []
+
+        def freshen(number: str, email: str) -> str:
+            status = real_freshen(number, email)
+            if number == "2":
+                refused.append(status)
+            return status
+
+        usage = {"1": _usage(95), "2": _usage(10), "3": _usage(50)}
+        with patch(
+            "claude_swap.autoswitch.oauth.try_refresh_oauth_credentials",
+            return_value=reply,
+        ), patch.object(
+            harness.engine, "_freshen_target", side_effect=freshen
+        ), _failing_reads_of_slot_2(harness, lambda: bool(refused)):
+            harness.tick_with_usage(usage)
+        assert harness.state()["quarantine"]["2"]["reason"] == (
+            "identity-conflict" if case == "identity-conflict" else "invalid_grant"
+        )
+
+        harness.events.clear()
+        harness.tick_with_usage(usage)
+        assert "2" in (harness.state().get("quarantine") or {}), (
+            "the refused login itself released the quarantine"
+        )
+
+        store(login("2-new", 99_999_999_999_000))
+        harness.tick_with_usage(usage)
+        assert "2" not in (harness.state().get("quarantine") or {})
+        assert any(isinstance(e, UnquarantineEvent) for e in harness.events)
+
+
+def _failing_reads_of_slot_2(harness: EngineHarness, failing):
+    """Fail the store's read of slot 2 while ``failing()`` is true."""
+    store = harness.switcher._store
+    real_read = store._read_account_credentials
+
+    def read(account_num, email, failed=None, cached=False):
+        if account_num == "2" and failing():
+            if failed is not None:
+                failed.append(True)
+            return ""
+        return real_read(account_num, email, failed, cached=cached)
+
+    return patch.object(store, "_read_account_credentials", side_effect=read)
+
 
 class TestDryRunAndNoOp:
     def test_dry_run_mutates_nothing(self, temp_home):
