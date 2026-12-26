@@ -103,12 +103,9 @@ def window_pct(last_good: dict | None, key: str) -> float | None:
     return float(pct) if isinstance(pct, (int, float)) else None
 
 
-def reset_text(window: dict | None, now: float) -> str | None:
-    """Live countdown to one window's reset ("resets 2h 13m"), if known.
-
-    Computed from ``resets_at`` at render time — the countdown the API sent
-    was correct at *fetch* time and drifts as the measurement ages.
-    """
+def _seconds_to_reset(window: dict | None, now: float) -> float | None:
+    """Seconds until ``window`` resets, not above 0 once it has; None when the
+    reset time is not known."""
     if not isinstance(window, dict):
         return None
     resets_at = window.get("resets_at")
@@ -118,7 +115,18 @@ def reset_text(window: dict | None, now: float) -> str | None:
         ts = datetime.fromisoformat(str(resets_at).replace("Z", "+00:00")).timestamp()
     except ValueError:
         return None
-    remaining = ts - now
+    return ts - now
+
+
+def reset_text(window: dict | None, now: float) -> str | None:
+    """Live countdown to one window's reset ("resets 2h 13m"), if known.
+
+    Computed from ``resets_at`` at render time — the countdown the API sent
+    was correct at *fetch* time and drifts as the measurement ages.
+    """
+    remaining = _seconds_to_reset(window, now)
+    if remaining is None:
+        return None
     if remaining <= 0:
         return "resets now"
     return f"resets {format_duration(remaining)}"
@@ -150,6 +158,29 @@ def window_reset_text(last_good: dict | None, key: str, now: float) -> str | Non
     if not isinstance(last_good, dict):
         return None
     return reset_text(last_good.get(key), now)
+
+
+def window_chip_label(window: dict, label: str, now: float) -> str:
+    """One window's label on a compact row, ahead of its percentage:
+    ``5h(⟳2h28m):``, or ``5h(⟳?):`` when its reset time is not known. The
+    caller appends the percentage so it can colour it by severity. The
+    countdown shows at any percentage: when a saturated account comes back is
+    what it is worth. A window with no figure (a refused probe) and no known
+    reset reads as its bare label.
+
+    A countdown has one width whatever is left, so the figure after it does not
+    move while it runs: ``{h}h{mm}m`` under ten hours, ``{d}d{hh}h`` from there.
+    """
+    remaining = _seconds_to_reset(window, now)
+    if remaining is None:
+        return f"{label}(⟳?):" if "pct" in window else f"{label}:"
+    if remaining <= 0:
+        return f"{label}(⟳now):"
+    hours, minutes = divmod(int(remaining) // 60, 60)
+    if hours < 10:
+        return f"{label}(⟳{hours}h{minutes:02d}m):"
+    days, hours = divmod(hours, 24)
+    return f"{label}(⟳{days}d{hours:02d}h):"
 
 
 def format_duration(seconds: float) -> str:

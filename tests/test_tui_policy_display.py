@@ -7,7 +7,7 @@ to be visible where the operator already looks, on both account render paths:
 * ``mini_account_text`` — the one-line minimized row for every other account.
 
 Both render paths show the threshold override on the account row, and an
-account carrying no policy renders byte-identically to before, on both paths —
+account carrying no policy renders its card header byte-identically to before,
 asserted against goldens captured from the pre-change engine. The auto screen's
 "Next best" list ranks each account against its own line, as the engine does.
 
@@ -19,6 +19,8 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import re
+import time
 
 import pytest
 
@@ -34,7 +36,7 @@ from tests.test_tui import (
     settle,
 )
 
-# Goldens captured from the unmodified engine at
+# Card header goldens captured from the unmodified engine at
 # 4f6c6ac6f303bd910d51bf5bf2fb36d553f4f37f60a50e438291d4feb5cadfbe, rendered
 # through the same ``make_account`` fixture used below.  Only the header row and
 # the whole mini row are pinned as literals: the card's bar rows carry a wall
@@ -43,9 +45,11 @@ from tests.test_tui import (
 # (tests/test_login_expiry.py) only joins a row while its login is due, so
 # these fixtures, which carry no expiry, render without it.
 GOLDEN_CARD_HEADER = " 2  dev (user2@example.com)  [personal]   ● active"
-GOLDEN_MINI = " 2  dev (user2@example.com)  [personal]   5h 25% · 7d 10%"
+GOLDEN_MINI = " 2  dev (user2@example.com)  [personal]   5h(⟳1h59m):25% · 7d(⟳2d23h):10%"
 GOLDEN_CARD_HEADER_DISABLED = " 3  user3@example.com  [personal]   (disabled)"
-GOLDEN_MINI_DISABLED = " 3  user3@example.com  [personal]  (disabled)   5h 25% · 7d 10%"
+GOLDEN_MINI_DISABLED = (
+    " 3  user3@example.com  [personal]  (disabled)   5h(⟳1h59m):25% · 7d(⟳2d23h):10%"
+)
 
 NOW = 1000.0
 
@@ -54,8 +58,8 @@ def with_policy(acc, **kwargs):
     """Attach an ``AccountPolicy`` to a snapshot from ``tests.test_tui``.
 
     ``make_account`` predates the policy field and takes no ``policy=``
-    argument; ``test_tui.py`` is upstream's and stays byte-unchanged, so the
-    snapshot is rebuilt here instead of the helper being widened.
+    argument, so the snapshot is rebuilt here instead of the helper being
+    widened.
     """
     return dataclasses.replace(acc, policy=AccountPolicy(**kwargs))
 
@@ -65,7 +69,9 @@ def card(acc) -> str:
 
 
 def mini(acc) -> str:
-    return mini_account_text(acc, NOW).plain
+    # The mini row carries each window's reset countdown, and ``make_entry``
+    # stamps the resets off the real clock, so the golden is read on it too.
+    return mini_account_text(acc, time.time()).plain
 
 
 class TestThresholdBadge:
@@ -198,7 +204,9 @@ class TestNextBestRanksEachAccountOnItsOwnLine:
             assert plain.index("user3@example.com") < plain.index(
                 "user2@example.com"
             )
-            assert "5h  50% used (line 60%)" in self._row(plain, "user2@example.com")
+            assert re.search(
+                r"5h\S*:50% \(line 60%\)", self._row(plain, "user2@example.com")
+            )
             assert "(line" not in self._row(plain, "user3@example.com")
 
     async def test_a_session_adjust_moves_only_the_global_line(
@@ -219,4 +227,6 @@ class TestNextBestRanksEachAccountOnItsOwnLine:
             assert plain.index("user3@example.com") < plain.index(
                 "user2@example.com"
             )
-            assert "5h  50% used (line 60%)" in self._row(plain, "user2@example.com")
+            assert re.search(
+                r"5h\S*:50% \(line 60%\)", self._row(plain, "user2@example.com")
+            )

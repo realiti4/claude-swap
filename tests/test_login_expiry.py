@@ -239,7 +239,10 @@ class TestCardAndMiniRow:
         header = widgets.account_card_text(acc, 100, now=now).plain.splitlines()[0]
         assert header.endswith("· Max 20x   re-login in 5h 7m")
         mini = widgets.mini_account_text(acc, now).plain
-        assert mini == " 2  dev (a@example.com)  [personal]  · Max 20x   5h 25% · 7d 10% · re-login in 5h 7m"
+        assert mini == (
+            " 2  dev (a@example.com)  [personal]  · Max 20x"
+            "   5h(⟳1h59m):25% · 7d(⟳2d23h):10% · re-login in 5h 7m"
+        )
 
     def test_quarantined_card_says_it_once(self):
         now = time.time()
@@ -264,10 +267,15 @@ class TestCardAndMiniRow:
 
 
 def _seven(expires_at: float | None) -> list[AccountSnapshot]:
-    """Seven `developerN@example.com` slots, the active one on a plan."""
+    """Seven `developerN@x.io` slots, the active one aliased and on a plan.
+
+    The minis' usage chips carry their reset countdowns, so the addresses are
+    short enough that the short note fits an 88-column mini and the full one
+    does not, while a bare mini still fits at 80.
+    """
     accounts = [
         _replace_login(
-            make_account(n, active=n == 1, email=f"developer{n}@example.com", alias="work" if n in (1, 2) else ""),
+            make_account(n, active=n == 1, email=f"developer{n}@x.io", alias="work" if n == 1 else ""),
             expires_at,
         )
         for n in range(1, 8)
@@ -277,12 +285,14 @@ def _seven(expires_at: float | None) -> list[AccountSnapshot]:
 
 
 def _mixed(expires_at: float | None) -> list[AccountSnapshot]:
-    """One long address and five short ones under a long organisation tag."""
+    """One long address and five short ones under a long organisation tag,
+    every bare mini still within an 80-column dashboard (the chips carry
+    their reset countdowns)."""
     accounts = [
         make_account(1, active=True, email="developer1@example.com"),
-        make_account(2, email="developer-with-long-name2@example.com"),
+        make_account(2, email="long-address-name2@x.io"),
     ] + [
-        dataclasses.replace(make_account(n, email=f"a{n}@example.com"), org_name="Example Engineering Team")
+        dataclasses.replace(make_account(n, email=f"a{n}@x.io"), org_name="Example Engineering Team")
         for n in range(3, 8)
     ]
     return [_replace_login(acc, expires_at) for acc in accounts]
@@ -326,7 +336,7 @@ class TestDashboardFit:
         assert size.height == len(lines)
         minis = [line for line in lines if line.split()[:1] in [[str(n)] for n in range(2, 8)]]
         assert len(minis) == 6
-        assert all(line.endswith("5h 25% · 7d 10% · re-login in 5d") for line in minis)
+        assert all(line.endswith("7d(⟳2d23h):10% · re-login in 5d") for line in minis)
 
     @pytest.mark.asyncio
     async def test_due_note_goes_before_usage_does(self, tmp_path):
@@ -378,21 +388,36 @@ class TestNextBest:
         ]
         plain, _width = await _candidates(tmp_path, accounts, (100, 40))
         assert "re-login" not in plain
-        assert "   2  a@example.com  5h " in plain  # the name is not padded
+        assert "   2  a@example.com  5h(" in plain  # the name is not padded
 
     @pytest.mark.asyncio
     async def test_due_note_ends_the_row_and_steps_down_when_narrow(self, tmp_path, fake_engine):
-        # 40-column addresses at 80 columns: the full note overflows the
-        # 76-column row, the short one fits, and the usage figure stays.
+        # 20-column addresses at 80 columns (the chips carry their reset
+        # countdowns): the full note overflows the 76-column row, the short
+        # one fits, and the usage figure stays.
         expires = time.time() + DUE
         accounts = [make_account(1, active=True, email="active@example.com")] + [
-            _replace_login(make_account(n, email=f"{'x' * 27}{n}@example.com"), expires) for n in (2, 3)
+            _replace_login(make_account(n, email=f"{'x' * 7}{n}@example.com"), expires) for n in (2, 3)
         ]
         plain, width = await _candidates(tmp_path, accounts, (80, 24))
         rows = [line for line in plain.splitlines() if "re-login" in line]
         assert len(rows) == 2
         assert all(cell_len(row) <= width for row in rows)
-        assert all(row.endswith("% used  re-login in 5d") for row in rows)
+        assert all(row.endswith("7d(⟳2d23h):10%  re-login in 5d") for row in rows)
+
+    @pytest.mark.asyncio
+    async def test_an_over_wide_row_leaves_the_others_their_note(self, tmp_path, fake_engine):
+        # Spend beside healthy windows overflows 80 columns even without a note.
+        spend = {"used": 12.5, "limit": 50.0, "pct": 25.0, "currency": "USD", "resets_at": _iso_in(7200)}
+        accounts = [
+            make_account(1, active=True, email="active@example.com"),
+            make_account(2, email="spend@example.com", entry=make_entry(spend=spend)),
+            _replace_login(make_account(3, email="due@example.com"), time.time() + DUE),
+        ]
+        plain, width = await _candidates(tmp_path, accounts, (80, 24))
+        wide, due = (next(line for line in plain.splitlines() if name in line) for name in ("spend@", "due@"))
+        assert cell_len(wide) > width
+        assert due.endswith("re-login in 5d 12h")
 
 
 # ---------------------------------------------------------------------------
