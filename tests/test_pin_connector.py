@@ -705,6 +705,22 @@ def test_add_takes_a_left_name_that_the_stored_login_shows(
     assert read(switcher.sequence_file)["activeAccountNumber"] == 2
 
 
+def test_an_add_judges_a_left_name_by_this_profiles_login_alone(
+        switcher, temp_home, monkeypatch):
+    """Reading the default profile from another swaps ``CLAUDE_CONFIG_DIR``
+    under the TUI's other threads."""
+    sign_in_elsewhere(switcher, monkeypatch, temp_home / "profile")
+    switcher._write_json(
+        switcher._get_claude_config_path(), {"oauthAccount": who("3")})
+    switcher._write_json(switcher.sequence_file, read(switcher.sequence_file) | {
+        "everPinned": [["uuid-3", "org-3"]]})
+    other = []
+    monkeypatch.setattr(SessionManager, "_default_login_account",
+                        lambda *_a: other.append(1))
+    switcher.add_account()
+    assert other == []
+
+
 def pin_args(argv, *, prog):
     return argparse.Namespace(account=argv[0], debug=False)
 

@@ -138,14 +138,15 @@ def _store_elsewhere(path) -> bool:
         store != "" or path != get_default_global_config_path())
 
 
-def _login_names(switcher) -> dict:
+def _login_names(switcher, *, here_only: bool = False) -> dict:
     """``{config path: the oauthAccount of the login its own profile holds}``,
-    None where that login does not say whose it is."""
+    None where that login does not say whose it is. ``here_only`` leaves the
+    default profile unread from another, which changes the environment."""
     from claude_swap.session import SessionManager  # which imports this module
 
     here, default = get_global_config_path(), get_default_global_config_path()
     reads = {here: switcher.live_login_account}
-    if default != here:
+    if default != here and not here_only:
         reads[default] = SessionManager(switcher)._default_login_account
     names = dict.fromkeys(reads)
     for path, read in reads.items():
@@ -287,7 +288,7 @@ def names_once_pinned(switcher, identity: tuple[str, str, str]) -> bool:
     email, org, uuid = identity
     named = {"emailAddress": email, "organizationUuid": org, "accountUuid": uuid}
     return _once_pinned(switcher)(named) and not _same_account(
-        named, _login_names(switcher).get(get_global_config_path()))
+        named, _login_names(switcher, here_only=True)[get_global_config_path()])
 
 
 def _config_names_the_pin(switcher, current, pinned: tuple[str, str]) -> bool:
