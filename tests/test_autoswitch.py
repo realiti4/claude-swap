@@ -2045,6 +2045,71 @@ class TestAdaptiveScheduler:
         assert self._tick(h, counts, usage) is TickOutcome.BLOCKED
         assert counts["2"] == 1
 
+    def test_escalation_leaves_a_spent_account_on_its_poll_plan(
+        self, temp_home, monkeypatch
+    ):
+        h = self._harness(temp_home, monkeypatch)
+        reset = _iso_at(h.clock.now + 86400)
+        usage = {"1": _usage(80), "2": _usage(100, reset), "3": _usage(20)}
+        counts: dict[str, int] = {}
+        self._tick(h, counts, usage)
+        h.clock.advance(300)  # five minutes short of the spent plan
+        self._tick(h, counts, usage)
+        assert (counts["2"], counts["3"]) == (1, 2)
+        h.clock.advance(400)  # past it
+        self._tick(h, counts, usage)
+        assert counts["2"] == 2
+
+        # The active account at its own limit is left on its plan too.
+        usage["1"] = usage["3"] = _usage(100, reset)
+        h.clock.advance(700)
+        assert self._tick(h, counts, usage) is TickOutcome.BLOCKED
+        read = dict(counts)
+        h.clock.advance(300)
+        assert self._tick(h, counts, usage) is TickOutcome.BLOCKED
+        assert counts == read
+
+    def test_all_exhausted_wake_reads_a_plan_due_just_after_it(
+        self, temp_home, monkeypatch
+    ):
+        h = self._harness(temp_home, monkeypatch)
+        reset = _iso_at(h.clock.now + 86400)
+        usage = {num: _usage(100, reset) for num in ("1", "2", "3")}
+        counts: dict[str, int] = {}
+        outcome = self._tick(h, counts, usage)
+        wake = h.engine._next_delay(outcome)
+        assert wake == poll_policy.EXHAUSTED_INTERVAL_S
+
+        # Poll jitter can put a plan a little past that wake.
+        h.switcher._usage_store.set_poll_plan(
+            {"2": (h.clock.now + wake + 30.0, poll_policy.EXHAUSTED_INTERVAL_S)},
+            {"2": ("b@example.com", "")},
+        )
+        h.clock.advance(wake)
+        assert self._tick(h, counts, usage) is TickOutcome.BLOCKED
+        assert counts["2"] == 2
+
+    def test_escalation_reads_a_spent_account_whose_reset_has_passed(
+        self, temp_home, monkeypatch
+    ):
+        h = self._harness(temp_home, monkeypatch)
+        reset = _iso_at(h.clock.now - 5)
+        usage = {"1": _usage(80), "2": _usage(100, reset), "3": _usage(20)}
+        counts: dict[str, int] = {}
+        self._tick(h, counts, usage)
+        h.clock.advance(200)  # past the serve TTL, well short of the plan
+        self._tick(h, counts, usage)
+        assert counts["2"] == 2
+
+        # A wider plan (repeated 429s) still holds past the reset.
+        h.switcher._usage_store.set_poll_plan(
+            {"2": (h.clock.now + 1800.0, 1800.0)},
+            {"2": ("b@example.com", "")},
+        )
+        h.clock.advance(200)
+        self._tick(h, counts, usage)
+        assert counts["2"] == 2
+
     def test_exhausted_candidate_keeps_a_bounded_poll_plan(
         self, temp_home, monkeypatch
     ):
@@ -2458,6 +2523,26 @@ class TestActiveStaleLanding:
         })
         assert outcome is TickOutcome.SWITCHED
         assert h.active_number() == 3
+
+    def test_a_spent_peer_on_its_plan_is_not_read_for_a_landing(self, temp_home):
+        h = self._harness(temp_home, accounts=3)
+        now = h.clock.now
+        entries = {
+            "1": self._blind(_usage(70), now),
+            "2": replace(
+                self._read(_usage(100), now),
+                next_poll_at=now + 300,
+                poll_interval_s=poll_policy.EXHAUSTED_INTERVAL_S,
+            ),
+            "3": self._read(_usage(20), now),
+        }
+        with patch.object(
+            h.switcher, "usage_entries_by_account", return_value=entries
+        ) as read:
+            assert h.engine.tick() is TickOutcome.SWITCHED
+        fetches = [c.kwargs["fetch"] for c in read.call_args_list]
+        assert {"3"} in fetches
+        assert all("2" not in fetch for fetch in fetches)
 
     def test_consume_first_lands_on_the_soonest_weekly_reset(self, temp_home):
         # Every measured account with room qualifies, a later reset than the
