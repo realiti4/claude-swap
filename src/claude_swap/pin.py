@@ -56,8 +56,8 @@ def ask(name: str, *args):
     except (KeyboardInterrupt, SystemExit):
         raise
     except BaseException as e:
-        # A panic in a Rust binding is not an Exception, and one escaping
-        # here would leave a switch half written.
+        # A panic in a Rust binding is not an Exception, and must not break a
+        # command.
         _logger.debug("cswap_pin.%s failed: %r", name, e)
         return None
 
