@@ -2833,13 +2833,12 @@ class AutoSwitchEngine:
 
             result = self.switcher.switch_to(number, json_output=True)
             if not result or not result.get("switched"):
-                reason = (result or {}).get("reason", "")
-                if reason.startswith("target-credential-"):
-                    # A refused login is not "already active": name it.
-                    event = NoSwitchEvent(reason=reason, detail=result["message"])
-                else:
-                    event = NoSwitchEvent(reason="already-active", detail=reason)
-                self._emit(event)
+                self._emit(
+                    NoSwitchEvent(
+                        reason="already-active",
+                        detail=(result or {}).get("reason", ""),
+                    )
+                )
                 return TickOutcome.NO_ACTION
 
             state["schemaVersion"] = STATE_SCHEMA_VERSION
