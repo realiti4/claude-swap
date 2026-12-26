@@ -8284,3 +8284,264 @@ class TestHeaderProbeReadings:
         })
         assert outcome is TickOutcome.SWITCHED
         assert h.active_number() == 3
+
+
+class TestDisabledActiveAccount:
+    """A DISABLED account the engine is sitting on must be left at once.
+
+    `switchable_account_numbers()` keeps disabled slots out of the
+    CANDIDATES; this is the same rule for `current`, which may be a metered
+    account with no 5h/7d window that would otherwise be billed for as long
+    as it sat there.
+    """
+
+    def test_disabled_active_leaves_even_when_its_usage_reads_low(self, harness):
+        """The case no gate can reach: the row reads FINE and reads LOW.
+
+        `unhealthy_ticks` cannot help here, nothing is unhealthy. The engine
+        reports below-threshold and parks on a slot the user withdrew from
+        rotation, indefinitely.
+        """
+        harness.switcher.set_account_disabled("1", True)
+        outcome = harness.tick_with_usage({
+            "1": _usage(50), "2": _usage(40), "3": _usage(10),
+        })
+        reasons = [e.reason for e in harness.events if isinstance(e, NoSwitchEvent)]
+        assert outcome is TickOutcome.SWITCHED, (
+            f"parked on a disabled active; no-switch reasons={reasons}"
+        )
+        assert harness.active_number() == 3, "must land on the best candidate"
+
+    def test_disabled_active_bypasses_cooldown(self, harness):
+        harness.engine._mutate_state(
+            lambda s: s.update(lastSwitchAt=harness.clock() - 10)
+        )
+        harness.switcher.set_account_disabled("1", True)
+        outcome = harness.tick_with_usage({
+            "1": _usage(50), "2": _usage(40), "3": _usage(10),
+        })
+        assert outcome is TickOutcome.SWITCHED
+        assert harness.active_number() == 3
+
+    def test_disabled_active_does_not_route_through_the_transient_gate(self, harness):
+        """Disabled AND no readable window.
+
+        `unhealthy_ticks` is for TRANSIENT unreadability (network, lock
+        contention, a failed refresh). `disabled` is a deterministic fact read
+        from our own sequence.json, and an account with no quota window is
+        unreadable permanently, so waiting the ticks out only spends an account
+        the user asked auto not to use.
+        """
+        harness.switcher.set_account_disabled("1", True)
+        outcome = harness.tick_with_usage({
+            "1": None, "2": _usage(40), "3": _usage(10),
+        })
+        reasons = [e.reason for e in harness.events if isinstance(e, NoSwitchEvent)]
+        assert "active-usage-unknown" not in reasons, (
+            f"disabled must not spend the transient gate; reasons={reasons}"
+        )
+        assert outcome is TickOutcome.SWITCHED
+        assert harness.active_number() == 3
+
+    def test_disabled_active_stays_and_says_why_when_every_peer_is_at_its_limit(
+        self, harness
+    ):
+        harness.switcher.set_account_disabled("1", True)
+        outcome = harness.tick_with_usage({
+            "1": _usage(50), "2": _usage(100), "3": _usage(100),
+        })
+        reasons = [e.reason for e in harness.events if isinstance(e, NoSwitchEvent)]
+        assert [e.kind for e in harness.events if e.kind == "all-exhausted"] == [
+            "all-exhausted"
+        ], f"no-switch reasons={reasons}"
+        assert outcome is TickOutcome.BLOCKED
+        assert harness.active_number() == 1
+
+
+class TestDisableMessageMatchesTheEngine:
+    """`cswap disable` must not promise what the engine does not do.
+
+    "It stays live until you switch away" holds only while no engine runs:
+    a running one leaves a disabled active account on its next tick when
+    another account can take over.
+    """
+
+    def test_disabling_the_active_slot_does_not_promise_it_stays(
+        self, harness, capsys
+    ):
+        harness.switcher.set_account_disabled("1", True)
+        out = capsys.readouterr().out
+        # The contract, not a substring. "stays live until you switch away" is
+        # still TRUE with no engine running, and saying so is useful; the
+        # defect would be stating it UNCONDITIONALLY, which its distinctive
+        # tail is the marker for. Forbidding the
+        # phrase outright would fail a message that is correct.
+        assert "it just won't be an automatic switch target" not in out, (
+            "an unconditional promise:\n" + out
+        )
+        assert "disabled-active" in out, (
+            "the active case must name the trigger that will move off it:\n" + out
+        )
+        assert "next tick" in out, (
+            "must say WHEN, or 'auto will move' reads as someday:\n" + out
+        )
+        assert "if another account can take over" in out, (
+            "with no usable peer the engine stays:\n" + out
+        )
+
+
+class TestDisabledActiveGateCollectorAndTrigger:
+    """Three paths `disabled-active` has to reach."""
+
+    @staticmethod
+    def _mark_api_key(harness, num: int) -> None:
+        data = harness.switcher._get_sequence_data()
+        data["accounts"][str(num)]["kind"] = "api_key"
+        harness.switcher._write_json(harness.switcher.sequence_file, data)
+
+    def test_a_disabled_API_KEY_active_is_left_too(self, harness):
+        """The API-key gate returns NO_ACTION BEFORE the disabled branch.
+
+        `include_api_key_accounts` governs whether an API-key account may be a
+        switch TARGET. It must not govern whether the engine may LEAVE one,
+        and `cswap disable` has just promised the user it will if another
+        account can take over.
+        """
+        self._mark_api_key(harness, 1)
+        harness.switcher.set_account_disabled("1", True)
+        outcome = harness.tick_with_usage({
+            "1": None, "2": _usage(40), "3": _usage(10),
+        })
+        reasons = [e.reason for e in harness.events if isinstance(e, NoSwitchEvent)]
+        assert "active-api-key" not in reasons, (
+            f"stranded on a disabled API-key active; reasons={reasons}"
+        )
+        assert outcome is TickOutcome.SWITCHED
+        assert harness.active_number() == 3
+
+    def test_it_escalates_the_candidate_fetch_before_choosing(self, harness):
+        """`disabled-active` must not decide on a stale candidate snapshot.
+
+        `escalate` keys on the ACTIVE row's headroom, so a disabled active
+        reading comfortably below the band satisfies neither leg, and the switch
+        would be decided on candidate data up to CANDIDATE_MAX_INTERVAL_S old.
+        """
+        harness.switcher.set_account_disabled("1", True)
+        fetch_sets: list[set] = []
+        entries = {
+            n: _entry_for(v, harness.clock.now)
+            for n, v in {"1": _usage(50), "2": _usage(40), "3": _usage(10)}.items()
+        }
+
+        def spying(*args, **kwargs):
+            # Record what the tick ASKED to refresh, then answer with the canned
+            # rows. Wrapping the real collector does not work: it has no
+            # network here, so it fails BLOCKED on "fetch failed", i.e. for the
+            # wrong reason entirely.
+            fetch_sets.append(set(kwargs.get("fetch") or ()))
+            return entries
+
+        with patch.object(
+            harness.switcher, "usage_entries_by_account", side_effect=spying
+        ):
+            outcome = harness.engine.tick()
+
+        every = set().union(*fetch_sets) if fetch_sets else set()
+        assert "3" in every, (
+            "chose a candidate it never refreshed this tick; "
+            f"fetch sets were {fetch_sets}"
+        )
+        assert outcome is TickOutcome.SWITCHED
+
+    def test_the_trigger_string_itself_is_pinned(self, harness):
+        """The trigger's name is a contract, so it is asserted by value.
+
+        The gates that read a trigger list the names they act on, and "at-limit"
+        would also tell `state["leftTrigger"]` that a limit was hit.
+        """
+        harness.switcher.set_account_disabled("1", True)
+        harness.tick_with_usage({
+            "1": _usage(50), "2": _usage(40), "3": _usage(10),
+        })
+        switches = [e for e in harness.events if e.kind == "switch"]
+        assert [e.trigger for e in switches] == ["disabled-active"]
+        assert harness.state()["leftTrigger"] == "disabled-active"
+
+
+class TestDisabledActiveDepartureDoesNotBarTheReEnabledSlot:
+    """A `disabled-active` departure leaves no bar once the slot is back.
+
+    Off an unreadable active it records ``leftHeadroom: null,
+    leftRecoveryAt: null``, and judged by the ordinary legs that record has
+    no baseline to compare against, so the bar would hold. Re-enabling a
+    slot is the user saying they want it back, which is the one moment a
+    bar against it is plainly wrong.
+    """
+
+    def test_the_re_enabled_slot_is_reachable_inside_the_band(self, harness):
+        harness.switcher.set_account_disabled("1", True)
+        first = harness.tick_with_usage({
+            "1": None, "2": _usage(95), "3": _usage(10),
+        })
+        # PREMISE: the active really moved before the verdict is read.
+        assert first is TickOutcome.SWITCHED and harness.active_number() == 3, (
+            "t1 instrument broken, the departure never happened"
+        )
+        st = harness.state()
+        assert st["leftTrigger"] == "disabled-active"
+        assert st["leftHeadroom"] is None and st["leftRecoveryAt"] is None
+
+        harness.switcher.set_account_disabled("1", False)
+        harness.clock.advance(10_000)
+        second = harness.tick_with_usage({
+            "1": _usage(80),   # peer_h = 20
+            "2": _usage(99),   # h = 1, unusable
+            "3": _usage(91),   # active_h = 9 -> proactive
+        })
+        reasons = [e.reason for e in harness.events if isinstance(e, NoSwitchEvent)]
+        assert second is TickOutcome.SWITCHED, (
+            f"barred from a slot the user re-enabled; reasons={reasons}"
+        )
+        assert harness.active_number() == 1
+
+
+class TestDisabledActiveIsRankedAsAnEscape:
+    """A move off a disabled account must leave, so it is ranked as an
+    at-limit or failover escape is."""
+
+    def _harness(self, temp_home, lines=None, **settings) -> EngineHarness:
+        h = EngineHarness(temp_home, **settings)
+        for num in (1, 2, 3):
+            h.seed(num, f"{num}@example.com")
+        h.make_live("1@example.com", 1)
+        for num, line in (lines or {}).items():
+            h.switcher.set_account_threshold(num, line)
+        h.engine = h._make_engine()
+        h.switcher.set_account_disabled("1", True)
+        return h
+
+    def test_consume_first_does_not_land_on_a_nearly_spent_account(
+        self, temp_home
+    ):
+        h = self._harness(temp_home, strategy="consume-first")
+
+        outcome = h.tick_with_usage({
+            "1": _usage7(20, 20, _R_LATEST),
+            "2": _usage7(99, 10, _R_SOON),     # resets first, 1 point left
+            "3": _usage7(1, 10, _R_LATER),
+        })
+
+        assert outcome is TickOutcome.SWITCHED
+        assert h.active_number() == 3
+
+    def test_every_peer_over_its_line_goes_to_the_most_room(self, temp_home):
+        h = self._harness(temp_home, lines={"2": 95, "3": 80}, strategy="best")
+
+        outcome = h.tick_with_usage({
+            "1": _usage(20),
+            "2": _usage(96),   # 4 points, though its line makes it score higher
+            "3": _usage(85),   # 15 points
+        })
+
+        assert outcome is TickOutcome.SWITCHED
+        assert h.active_number() == 3
