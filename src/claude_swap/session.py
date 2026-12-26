@@ -74,7 +74,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, NoReturn
 
-from claude_swap import macos_keychain, pin_package, spawn
+from claude_swap import macos_keychain, pin, spawn
 from claude_swap.claude_locks import proper_lockfile
 from claude_swap.credentials import approve_api_key, looks_like_api_key
 from claude_swap.exceptions import (
@@ -1023,19 +1023,12 @@ class SessionManager:
         The login is read from the default profile, whatever
         ``CLAUDE_CONFIG_DIR`` says, like ``_default_login_signed_out``.
         """
-        if labelled is None:
-            return None
         preset = os.environ.pop("CLAUDE_CONFIG_DIR", None)
         try:
-            data = self.switcher._get_sequence_data() or {}
-            slot, _, confirmed = self.switcher._default_login_slot(data, labelled)
+            return self.switcher.live_login_account(labelled)
         finally:
             if preset is not None:
                 os.environ["CLAUDE_CONFIG_DIR"] = preset
-        if slot is None or confirmed is False:
-            return None
-        account = data.get("accounts", {}).get(slot, {})
-        return account.get("email", ""), account.get("organizationUuid", "") or ""
 
     def _default_login_signed_out(self) -> bool:
         """True only when the default login certainly holds no usable token.
@@ -1116,7 +1109,7 @@ class SessionManager:
         resident as a thin wrapper and mirror claude's exit code.
         """
         argv = [claude_bin, *claude_args]
-        env = pin_package.launch_env(self.switcher, env)
+        env = pin.launch_env(self.switcher, env)
         if sys.platform == "win32":
             try:
                 rc = subprocess.run(argv, env=env).returncode

@@ -25,7 +25,7 @@ It works on the same files and Keychain items Claude Code uses, and takes Claude
 - `autoswitch.py`: `AutoSwitchEngine`. Decides when to switch and reports through typed events; it never prints. `lines.py` holds the per-window switch lines.
 - `session.py`: `SessionManager`, behind `cswap run`. `mappings.py` maps a directory to an account.
 - `signin.py`: runs Claude Code's own sign-in in a scratch profile for `cswap login` and returns what it stored.
-- `pin_package.py`: the calls into the optional `cswap_pin` package, which can pin the account Claude Code is told it is. Without the package every answer is None.
+- `pin.py`: a pin, set by the optional `cswap_pin` package, of the account Claude Code is told it is, and the calls into that package. Without a pin on this machine nothing changes.
 - `desktop.py`: behind `cswap desktop`. Starts a copy of the Claude Desktop app per account on a data folder of its own and finds the running ones.
 - `usage_store.py`: `UsageStore`, the per-account usage table. `poll_policy.py` holds every polling number. `snapshot_source.py` is the read path for dashboards.
 - `oauth.py`: the token, usage and profile endpoints, the header probe, and the formatting of reset times. `subscription.py` reads the plan label; `pace.py` computes the weekly pace marker.
@@ -90,7 +90,7 @@ Read next: the module docstrings of `usage_store.py`, `poll_policy.py` and `snap
 1. backs up the outgoing login into its slot, after `_classify_outgoing_credential` decides whether the live credential really belongs to that slot;
 2. reads the target slot's backup;
 3. writes the target credential to the live store;
-4. replaces `oauthAccount` in the live `.claude.json`, leaving the rest of the file alone. It writes the target's, or the pinned account's when `cswap_pin` remembers one. A pinned account's name, from `cswap_pin` or from the pin record in the settings, says nothing about whose login is live (`_live_account`);
+4. replaces `oauthAccount` in the live `.claude.json` with the target's, or the pinned account's when a pin stands, leaving the rest of the file alone;
 5. records the new active slot in `sequence.json`.
 
 A failure rolls the earlier steps back. Everything under the locks is local I/O; the identity lookup that step 1 needs is fetched before the locks are taken.

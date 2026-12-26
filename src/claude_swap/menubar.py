@@ -951,9 +951,7 @@ def run(switcher) -> int:
             if mtime == self._config_mtime:
                 return
             self._config_mtime = mtime
-            current = self.switcher._account_behind(
-                self.switcher._get_current_account(), lambda: None
-            )
+            current = self.switcher._get_current_account()
             email = current[0] if current else None
             if email and email != self._config_email:
                 self._config_email = email

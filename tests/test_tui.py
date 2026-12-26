@@ -2174,7 +2174,7 @@ class TestWeeklyTick:
 @pytest.mark.parametrize("live", ["1", "3"])  # the card form, the mini form
 async def test_only_the_pinned_organization_is_marked(temp_home, monkeypatch, live):
     from claude_swap.tui.widgets import AccountsPanel
-    from tests.test_pin_package import remembers
+    from tests.test_pin import package
 
     rows = {"1": ("same@example.com", "org-a"),
             "2": ("same@example.com", "org-b"),
@@ -2183,11 +2183,13 @@ async def test_only_the_pinned_organization_is_marked(temp_home, monkeypatch, li
         num: {"email": email, "organizationUuid": org, "organizationName": org}
         for num, (email, org) in rows.items()
     }
-    remembers(monkeypatch, {
+    package(monkeypatch, remembered_pin_identity=lambda certdir: {
         "emailAddress": "same@example.com", "organizationUuid": "org-a",
     })
     switcher = ClaudeAccountSwitcher()
     switcher._setup_directories()
+    (switcher.backup_dir / "pin-proxy").mkdir()
+    (switcher.backup_dir / "pin-proxy" / "pin-identity.json").write_text("{}")
     switcher._write_json(switcher.sequence_file, {
         "activeAccountNumber": int(live), "sequence": [1, 2, 3],
         "accounts": accounts,

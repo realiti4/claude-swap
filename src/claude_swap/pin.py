@@ -1,15 +1,18 @@
-"""The pin, set by another tool: Claude Code's config, and the ids on a login
-it refreshes, name one account whoever is logged in. Without the pin's folder
-nothing here changes anything.
+"""The pin, set by the optional ``cswap_pin`` package: Claude Code's config,
+and the ids on a login it refreshes, name one account whoever is logged in.
+Without the pin's folder nothing here changes anything.
 """
 
 from __future__ import annotations
 
 import json
+import logging
 import os
 
 from claude_swap import oauth
 from claude_swap import settings
+
+_logger = logging.getLogger("claude-swap")
 
 # In the backup folder. The pin makes it, and only `cswap purge` removes it.
 PIN_DIRNAME = "pin-proxy"
@@ -42,6 +45,45 @@ def stands(switcher) -> bool:
         return bool(section["pinnedEmail"])
     except Exception:  # noqa: BLE001 - a hand-edited file must not break a command
         return False
+
+
+def ask(name: str, *args, **kwargs):
+    """``cswap_pin.proxy.<name>(...)``; None with no package or on failure."""
+    try:
+        import importlib.util
+
+        if importlib.util.find_spec("cswap_pin") is None:
+            return None
+        from cswap_pin import proxy
+
+        return getattr(proxy, name)(*args, **kwargs)
+    except (KeyboardInterrupt, SystemExit):
+        raise
+    except BaseException as e:
+        # A panic in a Rust binding is not an Exception, and one escaping
+        # here would leave a switch half written.
+        _logger.debug("cswap_pin.%s failed: %r", name, e)
+        return None
+
+
+def pinned_account(switcher) -> dict | None:
+    """The ``oauthAccount`` the package remembers for a standing pin."""
+    if not stands(switcher):
+        return None
+    account = ask("remembered_pin_identity", switcher.backup_dir / PIN_DIRNAME)
+    if isinstance(account, dict) and account.get("emailAddress"):
+        return account
+    return None
+
+
+def launch_env(switcher, env: dict) -> dict:
+    """``env``, or the environment the package wants claude started with."""
+    answer = ask("launch_env", switcher, env) if stands(switcher) else None
+    if answer and isinstance(answer, dict) and all(
+        isinstance(part, str) for item in answer.items() for part in item
+    ):
+        return answer
+    return env
 
 
 def login_ids(switcher, credentials: str) -> tuple[str, str] | None:

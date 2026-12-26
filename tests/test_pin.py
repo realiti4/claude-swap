@@ -3,15 +3,18 @@ Slot 1 is A, slot 3 is C. A is recorded active unless a case says otherwise."""
 
 from __future__ import annotations
 
+import importlib.machinery
+import importlib.util
 import json
 import logging
 import shutil
-from types import SimpleNamespace
+import sys
+from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock, patch
 
 import pytest
 
-from claude_swap import oauth, transfer
+from claude_swap import oauth, pin, settings, transfer
 from claude_swap import session as session_mod
 from claude_swap.credentials import ActiveCredentials
 from claude_swap.exceptions import ClaudeSwitchError
@@ -889,3 +892,211 @@ def test_add_of_the_pinned_account_keeps_what_the_config_says_of_it(machine):
     machine.s.add_account()
 
     assert json.loads(machine.stored()[2]["2"])["oauthAccount"] == named
+
+
+def test_a_store_emptied_during_a_usage_pass_gets_the_stored_login_back(
+    machine, temp_home, usage
+):
+    usage.return_value = oauth.RefreshOutcome(login("a", 2), None)
+    (temp_home / ".claude" / ".credentials.json").write_text("")
+
+    machine.s._fetch_active_usage(
+        "1", "a@example.com", login("a", expires=1_000), "org-a")
+
+    assert machine.holders(machine.s._read_credentials()) == "1"
+
+
+def test_a_usage_pass_never_spends_a_login_nobody_can_place(machine, usage):
+    live = login("d", expires=1_000)
+    machine.s._write_credentials(live)
+    before = machine.stored()
+
+    machine.s._fetch_active_usage("1", "a@example.com", live, "org-a")
+
+    usage.assert_not_called()
+    assert machine.stored() == before
+    assert machine.s._read_credentials() == live
+
+
+# What the package remembers: more than the roster and the pin's file hold.
+REMEMBERED = identity("b") | {"displayName": "Remembered"}
+
+
+def package(monkeypatch, **functions) -> None:
+    """Make ``cswap_pin.proxy`` a module holding ``functions``."""
+    root = ModuleType("cswap_pin")
+    root.__spec__ = importlib.machinery.ModuleSpec("cswap_pin", None)
+    root.proxy = ModuleType("cswap_pin.proxy")
+    vars(root.proxy).update(functions)
+    monkeypatch.setitem(sys.modules, "cswap_pin", root)
+    monkeypatch.setitem(sys.modules, "cswap_pin.proxy", root.proxy)
+
+
+def remembering(account: dict):
+    def remembered_pin_identity(certdir):
+        assert certdir.name == "pin-proxy"
+        return account
+
+    return remembered_pin_identity
+
+
+class PackagePanic(BaseException):
+    """What a panic in a Rust binding looks like: not an ``Exception``."""
+
+
+def raiser(error: BaseException):
+    def call(*args):
+        raise error
+
+    return call
+
+
+NO_ANSWER = {
+    "absent": None,  # the pin's files stand
+    "function missing": None,
+    "raising": raiser(RuntimeError("boom")),
+    "panicking": raiser(PackagePanic("boom")),
+}
+NO_ACCOUNT = {
+    "none": lambda *args: None,
+    "not a dict": lambda *args: "b@example.com",
+    "no address": lambda *args: {"accountUuid": "uuid-b"},
+}
+
+
+def answer_nothing(monkeypatch, case: str, name: str) -> None:
+    if case == "absent":
+        monkeypatch.setitem(sys.modules, "cswap_pin", None)
+        return
+    behaviour = (NO_ANSWER | NO_ACCOUNT)[case]
+    package(monkeypatch, **({name: behaviour} if behaviour else {}))
+
+
+def switched(machine, monkeypatch, *, force: bool, existing: bool) -> dict:
+    """``cswap switch 3``; the config it left. Without ``existing`` the file
+    is gone by the time it is written, so the stored one is written whole."""
+    config = machine.s._get_claude_config_path()
+    config.write_text(
+        json.dumps({"oauthAccount": identity("b"), "projects": {}}))
+    if not existing:
+        write = machine.s._write_credentials
+
+        def write_then_lose_the_config(credentials):
+            write(credentials)
+            config.unlink()
+
+        monkeypatch.setattr(
+            machine.s, "_write_credentials", write_then_lose_the_config)
+
+    machine.s.switch_to("3", json_output=True, force=force)
+
+    assert token_of(machine.s._read_credentials()) == "rt-c-1"
+    written = json.loads(config.read_text())
+    assert ("projects" in written) is existing
+    return written["oauthAccount"]
+
+
+@pytest.mark.parametrize("existing", [True, False])
+@pytest.mark.parametrize("force", [False, True])
+def test_a_switch_writes_the_pinned_account(
+    machine, monkeypatch, force, existing
+):
+    package(monkeypatch, remembered_pin_identity=remembering(REMEMBERED))
+    stored = machine.stored()[2]["3"]
+
+    named = switched(machine, monkeypatch, force=force, existing=existing)
+
+    assert named == REMEMBERED
+    assert machine.stored()[2]["3"] == stored
+
+
+@pytest.mark.parametrize("force", [False, True])
+@pytest.mark.parametrize("case", [*NO_ANSWER, *NO_ACCOUNT])
+def test_a_switch_without_an_answer_writes_the_targets_name(
+    machine, monkeypatch, case, force
+):
+    answer_nothing(monkeypatch, case, "remembered_pin_identity")
+
+    named = switched(machine, monkeypatch, force=force, existing=True)
+
+    assert named == identity("c")
+
+
+def launched_env(machine, monkeypatch) -> dict:
+    """The env ``cswap run`` hands to claude."""
+    seen: dict = {}
+
+    def hand_over(*args, **kwargs):
+        seen["env"] = kwargs.get("env") or args[2]
+        raise SystemExit(0)
+
+    monkeypatch.setattr(session_mod.os, "execvpe", hand_over)
+    monkeypatch.setattr(session_mod.subprocess, "run", hand_over)
+    with pytest.raises(SystemExit):
+        session_mod.SessionManager(machine.s)._exec("claude", [], {"A": "1"})
+    return seen["env"]
+
+
+def test_a_launch_gets_the_packages_env(machine, monkeypatch):
+    package(
+        monkeypatch,
+        launch_env=lambda by, env: {**env, "BY": str(by is machine.s)},
+    )
+
+    assert launched_env(machine, monkeypatch) == {"A": "1", "BY": "True"}
+
+
+@pytest.mark.parametrize("case", NO_ANSWER)
+def test_a_launch_without_an_answer_keeps_its_env(machine, monkeypatch, case):
+    answer_nothing(monkeypatch, case, "launch_env")
+
+    assert launched_env(machine, monkeypatch) == {"A": "1"}
+
+
+@pytest.mark.parametrize("answer", ["env", ["A"], {"A": 1}, {1: "a"}, {}])
+def test_an_env_that_is_not_text_is_not_used(machine, monkeypatch, answer):
+    package(monkeypatch, launch_env=lambda *args: answer)
+
+    assert launched_env(machine, monkeypatch) == {"A": "1"}
+
+
+@pytest.mark.parametrize("error", [KeyboardInterrupt, SystemExit])
+def test_an_interrupt_goes_through_a_package_call(monkeypatch, error):
+    package(monkeypatch, launch_env=raiser(error()))
+
+    with pytest.raises(error):
+        pin.ask("launch_env")
+
+
+@pytest.mark.parametrize("state", ["no folder", "cleared"])
+def test_without_a_pin_the_package_is_not_asked(temp_home, monkeypatch, state):
+    """A record from a shared settings file names B, and no pin stands."""
+    monkeypatch.setattr(LOOKUP, profile_of)
+    machine = Machine()
+    machine.pin(file=False, cleared=True)
+    if state == "no folder":
+        shutil.rmtree(machine.s.backup_dir / "pin-proxy")
+    machine.name_in_config("a")
+    machine.s._write_credentials(login("a"))
+    asked = Mock(return_value=REMEMBERED)
+    package(monkeypatch, remembered_pin_identity=asked, launch_env=asked)
+    find_spec = Mock(side_effect=importlib.util.find_spec)
+    monkeypatch.setattr(importlib.util, "find_spec", find_spec)
+    read = Mock()
+    monkeypatch.setattr(pin, "settings", read)
+    stored = json.loads(machine.stored()[2]["3"])["oauthAccount"]
+    expected = temp_home / "expected.json"
+    machine.s._write_json(expected, {"oauthAccount": stored})
+
+    machine.s.switch_to("3", json_output=True)
+    snapshot = machine.s.accounts_snapshot(fetch=set())
+    env = launched_env(machine, monkeypatch)
+
+    assert machine.s._get_claude_config_path().read_bytes() == (
+        expected.read_bytes())
+    assert machine.s._read_credentials() == login("c")
+    assert not any(account.cloud_pinned for account in snapshot.accounts)
+    assert env == {"A": "1"}
+    assert "cswap_pin" not in [call.args[0] for call in find_spec.call_args_list]
+    assert not read.mock_calls
+    asked.assert_not_called()
