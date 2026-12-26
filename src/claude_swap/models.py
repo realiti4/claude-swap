@@ -272,6 +272,16 @@ class AccountSnapshot:
         """Org tag for display: the org name, or 'personal'."""
         return self.org_name if self.org_name else "personal"
 
+    @property
+    def row(self) -> dict:
+        """This account in the account list's keys: what a confirmation that
+        shows it hands to remove as ``shown``."""
+        return {
+            "email": self.email,
+            "organizationName": self.org_name,
+            "organizationUuid": self.org_uuid,
+        }
+
 
 @dataclass(frozen=True)
 class AccountsSnapshot:
