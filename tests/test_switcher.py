@@ -11888,6 +11888,32 @@ class TestStashAndRetentionStore:
             "premise: the no-op'd unlink left material behind"
         )
 
+    def test_prev_retention_skips_only_a_tier_only_rewrite(self, temp_home):
+        """One refresh token across generations: a rewrite that changes only the
+        tier keys keeps `.prev`; a new access token (or any other field) is a
+        new generation and retains the replaced bytes."""
+        store = self._switcher(temp_home)._store
+
+        def blob(access="at-1", **extra):
+            return json.dumps({"claudeAiOauth": {
+                "accessToken": access, "refreshToken": "rt-1", **extra}})
+
+        tiered = blob(subscriptionType="max", rateLimitTier="t",
+                      subscriptionTypeSource="profile")
+        refilled = blob(subscriptionType="team", rateLimitTier="t2",
+                        subscriptionTypeSource="sign_in",
+                        subscriptionTypeVerifiedAt=5)
+        store._write_account_credentials("1", "a@b.c", blob())
+        store._write_account_credentials("1", "a@b.c", tiered)
+        store._write_account_credentials("1", "a@b.c", refilled)
+        assert store._read_previous_backup("1", "a@b.c") == ""
+
+        newer = blob("at-2", subscriptionType="team", rateLimitTier="t2",
+                     subscriptionTypeSource="sign_in",
+                     subscriptionTypeVerifiedAt=5)
+        store._write_account_credentials("1", "a@b.c", newer)
+        assert store._read_previous_backup("1", "a@b.c") == refilled
+
 
 @pytest.mark.usefixtures("locked_reads_follow_the_stand_in")
 class TestActiveRefreshProvenance:
@@ -14532,6 +14558,65 @@ class TestConsumeGate:
         assert not s._read_account_credentials("1", "test@example.com"), (
             "resurrected the slot's stored credential from the profile"
         )
+
+    def test_gate_fills_a_tierless_successor_after_it_is_durable(
+        self, temp_home: Path, sample_sequence_data: dict
+    ):
+        """The profile GET runs once the successor is on disk and no lock is
+        held (a kill during it must not lose the spent grant), then the tier
+        is written back to the slot."""
+        from claude_swap.locking import FileLock
+
+        s = self._switcher(sample_sequence_data)
+        s._write_account_credentials("1", "test@example.com", self._OLD)
+        seen = {}
+
+        def profile(token):
+            seen["stored"] = s._read_account_credentials("1", "test@example.com")
+            for name, path in (("slot_lock_free", s.lock_file),
+                               ("consume_lock_free", s.credentials_dir / ".consume-1.lock")):
+                probe = FileLock(path)
+                seen[name] = probe.acquire(timeout=0)
+                probe.release()
+            return {"uuid": "u", "subscriptionType": "max", "rateLimitTier": "t20"}
+
+        with patch("claude_swap.oauth.try_refresh_oauth_credentials",
+                   return_value=oauth.RefreshOutcome(self._NEW, None)), \
+             patch("claude_swap.oauth.fetch_oauth_profile", side_effect=profile):
+            result = s.consume_backup_grant("1", "test@example.com", self._OLD)
+
+        assert seen == {"stored": self._NEW, "slot_lock_free": True,
+                        "consume_lock_free": True}
+        for creds in (result.credentials,
+                      s._read_account_credentials("1", "test@example.com")):
+            blob = json.loads(creds)["claudeAiOauth"]
+            assert (blob["subscriptionType"], blob["rateLimitTier"]) == ("max", "t20")
+            assert blob["refreshToken"] == "rt-new"
+
+    @pytest.mark.parametrize("refresh_token", ["rt-racer", "rt-new"],
+                             ids=["new-refresh-token", "same-refresh-token"])
+    def test_gate_drops_the_tier_fill_when_the_slot_moved_during_the_get(
+        self, temp_home: Path, sample_sequence_data: dict, refresh_token: str
+    ):
+        s = self._switcher(sample_sequence_data)
+        s._write_account_credentials("1", "test@example.com", self._OLD)
+        racer = json.dumps({"claudeAiOauth": {
+            "accessToken": "sk-racer", "refreshToken": refresh_token,
+            "expiresAt": 8888888888000,
+        }})
+
+        def profile(token):
+            s._store._write_account_credentials("1", "test@example.com", racer)
+            return {"uuid": "u", "subscriptionType": "max", "rateLimitTier": "t20"}
+
+        with patch("claude_swap.oauth.try_refresh_oauth_credentials",
+                   return_value=oauth.RefreshOutcome(self._NEW, None)), \
+             patch("claude_swap.oauth.fetch_oauth_profile",
+                   side_effect=profile) as fetch:
+            s.consume_backup_grant("1", "test@example.com", self._OLD)
+
+        assert fetch.call_count == 1  # the race happened
+        assert s._read_account_credentials("1", "test@example.com") == racer
 
 
 class TestInactiveRefreshRoutesThroughGate:

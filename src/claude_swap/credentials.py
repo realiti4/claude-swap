@@ -27,7 +27,7 @@ import time
 from pathlib import Path
 from typing import NamedTuple, Protocol
 
-from claude_swap import macos_keychain
+from claude_swap import macos_keychain, oauth
 from claude_swap.exceptions import (
     CredentialError,
     CredentialReadError,
@@ -1848,7 +1848,9 @@ class CredentialStore:
                 "will exist for this write"
             )
             return
-        if not current or current == new_credentials:
+        # A tier-only rewrite is not a new generation. The same refresh token is
+        # not enough: a new access token is, and it needs the `.prev`.
+        if not current or oauth.equal_but_tier(current, new_credentials):
             return
         username = self._prev_backup_username(account_num, email)
         prev_file = self._prev_backup_path(account_num, email)
