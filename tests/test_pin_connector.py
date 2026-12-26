@@ -704,7 +704,7 @@ def pin_args(argv, *, prog):
     ("second profile", 3, 1),
     # The tokens Claude Code empties when a refresh is rejected.
     ("signed out", 2, 2),
-    ("a login of no slot", 2, None),
+    ("a login of no slot", 2, 2),
     ("pinned already", 2, 2),
 ])
 def test_setting_a_first_pin_records_the_login_in_use(
@@ -732,16 +732,12 @@ def test_setting_a_first_pin_records_the_login_in_use(
     stand_in(monkeypatch, command_args=pin_args,
              command=lambda _s, args: ran.append(args.account) or 0)
 
-    assert pin_command("2") == (after is None)
-    assert ran == ([] if after is None else ["2"])
-    if after in (None, recorded):
+    assert pin_command("2") == 0
+    assert ran == ["2"]
+    if after == recorded:
         assert [file.read_bytes() for file in files] == before
     else:
         assert read(switcher.sequence_file)["activeAccountNumber"] == after
-    if after is None:
-        said = capsys.readouterr()
-        for named in ("not a managed account", "cswap add", "cswap switch"):
-            assert named in said.out + said.err
 
 
 def pinning_package(monkeypatch, command) -> None:
@@ -1095,85 +1091,61 @@ def test_proof_names_a_login_whose_ids_and_config_disagree(
     assert read(switcher.sequence_file)["activeAccountNumber"] == int(whose)
 
 
-@pytest.mark.parametrize("signed_in", ["1", "2"])
-@pytest.mark.parametrize("listed", [True, False])
-def test_a_first_pin_that_cannot_tell_the_login_is_refused_until_a_new_sign_in(
-        switcher, monkeypatch, capsys, listed, signed_in):
-    copied_ids_under_slot_1(switcher, listed=listed, recorded=1)
-    sign_in(switcher, "rotated", **COPIED)
-    before = switcher.sequence_file.read_bytes()
+@pytest.mark.parametrize("why", [
+    "another account's ids", "another account's ids, listed",
+    "a name pinned before", "the package's memo"])
+def test_a_first_pin_that_cannot_tell_the_login_records_nothing_and_goes_ahead(
+        switcher, monkeypatch, why):
+    copied_ids_under_slot_1(switcher, listed="listed" in why, recorded=2)
+    path = switcher._get_claude_config_path()
+    if why == "a name pinned before":
+        data = read(switcher.sequence_file)
+        data["everPinned"] = [["uuid-1", "org-1"]]
+        switcher._write_json(switcher.sequence_file, data)
+        sign_in(switcher, "rotated")
+    else:
+        sign_in(switcher, "rotated", **COPIED)
+    if why == "the package's memo":
+        # A clear on another host left the memo here.
+        switcher._write_json(path, {"oauthAccount": who("2")})
+        data = read(switcher.sequence_file) | {"activeAccountNumber": 1}
+        switcher._write_json(switcher.sequence_file, data)
+    recorded = read(switcher.sequence_file)["activeAccountNumber"]
     ran = []
-    pinning_package(monkeypatch, lambda _s, _a: ran.append(1) or 0)
+    stand_in(
+        monkeypatch, command_args=pin_args,
+        command=lambda _s, _a: ran.append(1) or 0,
+        **({"remembered_pin_identity": lambda _d: who("2")}
+           if why == "the package's memo" else {}))
 
-    assert pin_command("2") == 1
-    said = capsys.readouterr()
-    assert "cannot tell" in said.out + said.err
-    assert "`/login`" in said.out + said.err
-    assert "stored one (which may be older)" in said.out + said.err
-    assert switcher.sequence_file.read_bytes() == before
-    assert ran == []
-
-    # `/login` names the account in the config and puts its ids on the login.
-    switcher._write_json(
-        switcher._get_claude_config_path(), {"oauthAccount": who(signed_in)})
-    sign_in(switcher, "new", accountUuid=f"uuid-{signed_in}",
-            organizationUuid=f"org-{signed_in}")
     assert pin_command("2") == 0
-    assert read(switcher.sequence_file)["activeAccountNumber"] == int(signed_in)
     assert ran == [1]
+    assert read(switcher.sequence_file)["activeAccountNumber"] == recorded
 
 
-@pytest.mark.parametrize("elsewhere", [False, True])
-def test_the_forced_switch_ends_a_refusal_the_packages_memo_holds_up(
-        switcher, temp_home, monkeypatch, capsys, elsewhere):
-    """A clear on another host left the memo here, so signing in again is
-    still read as the recorded slot's."""
-    pinned = record(switcher).read_text()
+@pytest.mark.parametrize("named", ["1", "2"])
+def test_a_first_pin_takes_the_configs_name_where_nothing_speaks_against_it(
+        switcher, monkeypatch, named):
+    """The pinned account's own name too: this pin lists it, no earlier one."""
     record(switcher).write_text("{}")
     switcher._write_json(
-        switcher._get_claude_config_path(), {"oauthAccount": who("2")})
-    memo = switcher.backup_dir / "pin-proxy" / "pin-identity.json"
-    memo.parent.mkdir()
-    memo.write_text(json.dumps(who("2")))
-    sign_in(switcher, "new", **COPIED)
-    live, slot1 = switcher._read_credentials(), stored(switcher, "1")
-    stand_in(
-        monkeypatch, command_args=pin_args, command=pins(switcher, pinned),
-        remembered_pin_identity=lambda _certdir: (
-            read(memo) if memo.exists() else None))
-    if elsewhere:
-        monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(temp_home / "profile"))
-
-    assert pin_command("2") == 1
-    said = capsys.readouterr()
-    way_out = "cswap switch <num> --force"
-    if elsewhere:
-        way_out = f"env -u CLAUDE_CONFIG_DIR {way_out}"
-    for named in ("cannot tell", "default profile", "`/login`", way_out):
-        assert named in said.out + said.err
-    assert ("env -u" in said.out + said.err) is elsewhere
-
-    with monkeypatch.context() as unset:
-        unset.delenv("CLAUDE_CONFIG_DIR", raising=False)
-        switcher.switch_to("2", force=True)
-        assert stored(switcher, "1") == slot1
-        assert live in [
-            switcher._store._read_unclaimed_credential(entry)[0]
-            for entry in switcher.list_unclaimed_credentials()]
+        switcher._get_claude_config_path(), {"oauthAccount": who(named)})
+    data = read(switcher.sequence_file) | {
+        "activeAccountNumber": 3 - int(named)}
+    switcher._write_json(switcher.sequence_file, data)
+    sign_in(switcher, "rotated")
+    pinning_package(monkeypatch, lambda _s, _a: 0)
     assert pin_command("2") == 0
-    assert read(switcher.sequence_file)["activeAccountNumber"] == 2
+    assert read(switcher.sequence_file)["activeAccountNumber"] == int(named)
 
 
-def test_a_stamp_does_not_name_a_slot_the_ids_rule_out(
-        switcher, monkeypatch, capsys):
+def test_a_stamp_does_not_name_a_slot_the_ids_rule_out(switcher, monkeypatch):
     copied_ids_under_slot_1(switcher, listed=True, recorded=2)
     sign_in(switcher, "rotated", accountUuid="uuid-s",
             refreshTokenExpiresAt=STAMP["1"])
     before = switcher.sequence_file.read_bytes()
     pinning_package(monkeypatch, lambda _s, _a: 0)
-    assert pin_command("2") == 1
-    said = capsys.readouterr()
-    assert "not a managed account" in said.out + said.err
+    assert pin_command("2") == 0
     assert switcher.sequence_file.read_bytes() == before
 
 
@@ -1190,17 +1162,6 @@ def test_a_clear_names_a_rotated_login_by_its_stamp_without_a_request(
     assert_undone(path)
     assert pin._raw_pin_record(switcher) is None
     assert asked == []
-
-
-def test_a_refused_pin_lists_nothing(switcher, monkeypatch):
-    record(switcher).write_text("{}")
-    sign_in(switcher, "stranger")
-    switcher._write_json(switcher._get_claude_config_path(), {"oauthAccount": {
-        "emailAddress": "someone@example.org", "accountUuid": "uuid-s"}})
-    before = read(switcher.sequence_file)
-    pinning_package(monkeypatch, lambda _s, _a: 0)
-    assert pin_command("2", on_windows=True) == 1
-    assert read(switcher.sequence_file) == before
 
 
 @pytest.mark.parametrize("fault", ["held", "write fails"])

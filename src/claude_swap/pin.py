@@ -45,9 +45,6 @@ _WIRE_MARK = "_cswapPinWiredKeys"
 # The roster's list of [accountUuid, organizationUuid], one per account pinned.
 _EVER_PINNED = "everPinned"
 
-# Before a command printed for the default profile, from a terminal on another.
-_OUTSIDE_PROFILE = "env -u CLAUDE_CONFIG_DIR "
-
 
 def _raw_pin_record(switcher) -> tuple[str, str] | None:
     """The record, cleared on this host or not, the local overlay applied."""
@@ -640,26 +637,25 @@ def _ever_pinned(switcher) -> list:
         return []
 
 
-def _list_as_pinned(switcher, num: str | None) -> dict | None:
+def _list_as_pinned(switcher, num: str | None) -> None:
     """Put account ``num`` on the roster's list of accounts pinned here, under
-    the roster lock the caller holds. The roster as it was, when this wrote."""
+    the roster lock the caller holds."""
     data = switcher._get_sequence_data() or {}
     row = data.get("accounts", {}).get(num, {})
     entry = row.get("uuid"), row.get("organizationUuid") or ""
     listed = _ever_pinned(switcher)
-    if not entry[0] or entry in listed:
-        return None
-    switcher._write_json(switcher.sequence_file, data | {
-        _EVER_PINNED: [*listed, entry], "lastUpdated": get_timestamp()})
-    return data
+    if entry[0] and entry not in listed:
+        switcher._write_json(switcher.sequence_file, data | {
+            _EVER_PINNED: [*listed, entry], "lastUpdated": get_timestamp()})
 
 
-def _slot_in_use(switcher, sessions) -> tuple[str | None, str | None]:
-    """``(slot, why)`` for the login the default profile holds, read once:
-    its slot, ``(None, None)`` when signed out, else why no slot can be named.
+def _slot_in_use(switcher, sessions, once) -> str | None:
+    """The slot of the login the default profile holds, None when nothing says.
 
-    Proof names the slot (the login's ids, a stored backup, its stamp), else
-    the config's name does. No request: the caller holds the roster lock.
+    Proof names it (the login's ids, a stored backup, its stamp), else the
+    config's name from a clean read, unless the login's ids or an earlier pin
+    (``once``, `_once_pinned`) speak against that name. No request: the caller
+    holds the roster lock.
     """
     data = switcher._get_sequence_data() or {}
     preset = os.environ.pop("CLAUDE_CONFIG_DIR", None)
@@ -667,74 +663,61 @@ def _slot_in_use(switcher, sessions) -> tuple[str | None, str | None]:
         # ("", "") names no slot, so only the ids and the backups answer.
         slot, active = switcher._active_slot(data, ("", ""), cached=False)
         if sessions._default_login_signed_out(active):
-            return None, None
+            return None
     finally:
         if preset is not None:
             os.environ["CLAUDE_CONFIG_DIR"] = preset
     trusted = active and not (active.keychain_unavailable or active.degraded)
     login = (active.value if trusted else None) or ""
     if slot := slot or _stamp_slot(switcher, data, login):
-        return slot, None
+        return slot
     named = switcher._account_behind(
         sessions._default_login_identity(), lambda: login)
-    slot = switcher._find_account_slot(data, *named) if named else None
-    if slot and (ids := oauth.login_account_ids(login)):
-        fits = switcher._login_ids_fit_slot(data["accounts"][slot], *ids)
-        # Ignored ids of another account than the named one: the name may be
-        # another host's, or the ids copied under a pin. Neither is preferred.
-        if fits is not True and (
-                switcher._login_ids_without_pin_stamp(login) is None):
-            outside = _OUTSIDE_PROFILE if preset else ""
-            return None, (
-                "cswap cannot tell which account the default profile is signed "
-                f"in to. Sign in there again (`{outside}claude`, then `/login`) "
-                f"or run `{outside}cswap switch <num> --force`, which replaces "
-                "that login with the account's stored one (which may be older)")
-        if fits is False:
-            slot = None
+    slot = switcher._find_account_slot(data, *named) if named and login else None
     if slot is None:
-        return None, ("The login in use is not a managed account. Run "
-                      "`cswap add` or `cswap switch` first")
-    return slot, None
+        return None
+    row, ids = data["accounts"][slot], oauth.login_account_ids(login)
+    if ids and switcher._login_ids_fit_slot(row, *ids) is False or once({
+            "accountUuid": row.get("uuid"),
+            "organizationUuid": row.get("organizationUuid")}):
+        return None
+    return slot
 
 
-def settle_active_slot(switcher, account: str) -> str | None:
+def settle_active_slot(switcher, account: str) -> None:
     """Before the package pins ``account``: list it as pinned here. Then, over
     no standing pin, record as active the slot whose login the default profile
-    holds: once the pin's name is in the config, the record stands in for it.
-    Why it cannot be pinned yet, else None."""
+    holds, where something says which: once the pin's name is in the config,
+    the record stands in for it. It refuses no pin.
+    """
     from claude_swap.session import SessionManager  # which imports this module
 
     with FileLock(switcher.lock_file):
+        once = _once_pinned(switcher)  # before this pin's own listing
         # An account that cannot be resolved is the package's to refuse.
         num = None
         with contextlib.suppress(Exception):
             num = switcher.resolve_account(account)[0]
         # Listed before the login is judged, which can carry this account's ids.
-        unlisted = _list_as_pinned(switcher, num)
+        _list_as_pinned(switcher, num)
         # Over a standing pin the config's name is not the login's.
         if pinned_identity(switcher) is None:
-            slot, why = _slot_in_use(switcher, SessionManager(switcher))
-            if why:
-                if unlisted:  # a refused pin writes nothing
-                    switcher._write_json(switcher.sequence_file, unlisted)
-                return why
+            slot = _slot_in_use(switcher, SessionManager(switcher), once)
             data = switcher._get_sequence_data()
             if slot and data.get("activeAccountNumber") != int(slot):
                 switcher._write_json(switcher.sequence_file, data | {
                     "activeAccountNumber": int(slot),
                     "lastUpdated": get_timestamp()})
-    return None
 
 
 @contextlib.contextmanager
 def names_kept(switcher, account: str):
     """Around the package's pin of ``account``. It names the account in the
     config before it starts its proxy, and a first pin that fails drops the
-    record with that name left there. While no pin stands the configs' names
-    are true: keep them, and put them back if none stands afterwards. A switch
-    can bring in another login meanwhile, so one that says whose it is comes
-    before the name kept."""
+    record with that name left there. While no pin stands, keep what the configs
+    name, and put it back if none stands afterwards. A switch can bring in
+    another login meanwhile, and a clear can leave an old pin's name, so a login
+    that says whose it is comes before the name kept."""
     kept = None
     if pinned_identity(switcher) is None:
         # An account that cannot be resolved is not pinned: the command says so.
