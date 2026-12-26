@@ -672,8 +672,9 @@ def _list_as_pinned(switcher, *accounts: dict) -> None:
     listed = _ever_pinned(switcher)
     entries = dict.fromkeys(
         keys[0] for account in accounts if (keys := _name_keys(account)))
-    if new := [entry for entry in entries if entry not in listed]:
-        data = switcher._get_sequence_data() or {}
+    new = [entry for entry in entries if entry not in listed]
+    # Into a roster that is there only: the list alone is not one.
+    if new and (data := switcher._get_sequence_data()):
         switcher._write_json(switcher.sequence_file, data | {
             _EVER_PINNED: [*listed, *new], "lastUpdated": get_timestamp()})
 

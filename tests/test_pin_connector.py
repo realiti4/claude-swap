@@ -798,6 +798,16 @@ def test_a_name_the_clear_leaves_is_known_afterwards(
         assert read(path)["oauthAccount"] == who("3")
 
 
+def test_a_clear_starts_no_roster_for_the_name_it_leaves(switcher, port, capsys):
+    """A pin record can come with a settings file from another machine."""
+    switcher.sequence_file.unlink()
+    wire(switcher, switcher._get_claude_config_path(), port())
+    sign_in(switcher, "rotated")
+    assert pin.run(switcher, None, clear=True) == 0
+    assert "still names" in capsys.readouterr().out
+    assert not switcher.sequence_file.exists()
+
+
 def pin_args(argv, *, prog):
     return argparse.Namespace(account=argv[0], debug=False)
 
