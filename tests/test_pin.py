@@ -556,7 +556,7 @@ def test_what_makes_a_pin_stand(temp_home, monkeypatch, sources, stands):
     "mcp sign-ins only", "degraded store", "degraded empty store",
     "unreadable store", "another secure store",
 ])
-def test_nobody_is_named_without_a_proof(machine, monkeypatch, case):
+def test_nobody_is_named_without_a_proof(machine, monkeypatch, temp_home, case):
     machine.stamp_backups()
     live = login("a", 2, stamp="a")
     if case == "two slots carry the stamp":
@@ -571,7 +571,8 @@ def test_nobody_is_named_without_a_proof(machine, monkeypatch, case):
     elif case == "mcp sign-ins only":
         live = json.dumps({"mcpOAuth": {"server": {}}})
     elif case == "another secure store":
-        monkeypatch.setenv("CLAUDE_SECURESTORAGE_CONFIG_DIR", "elsewhere")
+        monkeypatch.setenv(
+            "CLAUDE_SECURESTORAGE_CONFIG_DIR", str(temp_home / "elsewhere"))
     machine.s._write_credentials(live)
     reads = {
         "degraded store": ActiveCredentials(login("a"), False, True),
