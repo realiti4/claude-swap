@@ -461,6 +461,8 @@ class _KeychainStore:
         return (service, account) in self.data
 
     def set_password(self, service: str, account: str, password: str) -> None:
+        if not _macos_keychain.fits_stdin(service, account, password):
+            raise _macos_keychain.KeychainPayloadTooLarge("exceeds the stdin line limit")
         self.data[(service, account)] = password
 
     def delete_password(self, service: str, account: str) -> None:
