@@ -18551,3 +18551,97 @@ class TestStoredConfigNamesItsOwnSlot:
         assert switcher._config_naming_slot(
             "{torn", "1", "one@example.com"
         ) == "{torn"
+
+
+class TestSwitchSkipsRejectedLogins:
+    """A rotation, and a first switch on a new machine, pass over a login
+    already recorded as rejected. Nothing is asked of the API."""
+
+    _setup = TestUsageAwareSwitch._setup
+    _seed = TestUsageAwareSwitch._seed
+    _make_live = TestUsageAwareSwitch._make_live
+
+    def _two(self, temp_home: Path, slots: int = 2) -> ClaudeAccountSwitcher:
+        s = self._setup(temp_home)
+        for num, c in enumerate("abc"[:slots], 1):
+            self._seed(s, num, f"{c}@example.com")
+        self._make_live(temp_home, "a@example.com", 1)
+        return s
+
+    @staticmethod
+    def _strike(s: ClaudeAccountSwitcher, num: str, email: str) -> None:
+        s._usage_store.record(
+            {num: FetchRecord(error="invalid_grant")}, {num: (email, "")}
+        )
+
+    @pytest.mark.parametrize("json_output", [True, False], ids=["json", "text"])
+    def test_a_rotation_skips_a_struck_slot(
+        self, temp_home: Path, capsys, json_output: bool
+    ):
+        s = self._two(temp_home, slots=3)
+        self._strike(s, "2", "b@example.com")
+
+        with patch.object(s, "list_accounts"), patch(
+            "claude_swap.oauth.try_refresh_oauth_credentials"
+        ) as refresh, patch(
+            "claude_swap.oauth.fetch_oauth_profile", return_value=None
+        ) as profile:
+            result = s.switch(json_output=json_output)
+
+        # The struck slot's tokens reach neither call.
+        asked = str(refresh.call_args_list + profile.call_args_list)
+        assert "sk-2" not in asked and "rt-2" not in asked
+        assert s._get_sequence_data()["activeAccountNumber"] == 3
+        said = (
+            " ".join(result["warnings"]) if json_output else capsys.readouterr().out
+        )
+        assert "Account-2 (credential rejected by the API)" in said
+
+    def test_with_no_recorded_rejection_no_credential_is_read(
+        self, temp_home: Path
+    ):
+        """Slot 1 is the active one and slot 2 is idle. Both have a usage row."""
+        s = self._two(temp_home)
+        slots = {"1": "a@example.com", "2": "b@example.com"}
+        for num, email in slots.items():
+            s._usage_store.record(
+                {num: FetchRecord(usage={})}, {num: (email, "")}
+            )
+
+        with patch.object(
+            s, "_read_account_credentials_ex",
+            wraps=s._read_account_credentials_ex,
+        ) as backup, patch.object(
+            s._store, "_read_active_credentials",
+            wraps=s._store._read_active_credentials,
+        ) as live:
+            for num, email in slots.items():
+                assert not s._slot_token_dead(num, email)
+
+        assert (backup.call_count, live.call_count) == (0, 0)
+
+    def test_a_fresh_machine_skips_a_struck_preferred_slot(self, temp_home: Path):
+        s = self._setup(temp_home)
+        self._seed(s, 1, "a@example.com")
+        self._seed(s, 2, "b@example.com")
+        self._strike(s, "1", "a@example.com")
+
+        result = s.switch(json_output=True)
+
+        assert result["to"]["number"] == 2
+        assert result["warnings"] == [
+            "Skipped Account-1 (credential rejected by the API)"
+        ]
+
+    def test_a_fresh_machine_with_only_struck_slots_asks_for_a_login(
+        self, temp_home: Path
+    ):
+        """Not "re-enable one": nothing is disabled."""
+        s = self._setup(temp_home)
+        self._seed(s, 1, "a@example.com")
+        self._seed(s, 2, "b@example.com")
+        self._strike(s, "1", "a@example.com")
+        self._strike(s, "2", "b@example.com")
+
+        with pytest.raises(ConfigError, match="Sign in to a slot again"):
+            s.switch(json_output=True)
