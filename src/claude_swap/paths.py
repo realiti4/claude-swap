@@ -195,8 +195,9 @@ def migrate_legacy_backup_dir(target: Path) -> bool:
 
     A real folder goes through ``shutil.move`` (atomic ``rename`` on same FS;
     copy + unlink across FS). A linked one gets a second link at ``target`` to
-    what it points to, and the old link stays, since the target's own path may
-    run through it. Both are guarded by a ``<target>.migrating`` flag file:
+    what it points to. The old link is then removed, or stays where the
+    target's parent path holds a link, since that path may run through it.
+    Both are guarded by a ``<target>.migrating`` flag file:
     touching the flag *before* the move and removing it *after* lets us tell an
     interrupted migration apart from a foreign collision on the next run:
 
@@ -247,7 +248,7 @@ def migrate_legacy_backup_dir(target: Path) -> bool:
         # Refused before the lock, whose file would lie inside the old folder.
         # A linked old folder is not copied: a new link to what it points to is
         # made, which is safe. The link is read first, since another start may
-        # move it at any moment.
+        # remove it at any moment.
         if not legacy.is_symlink() and legacy.resolve() in target.resolve().parents:
             raise MigrationError(inside_legacy)
         with FileLock(flag.with_suffix(".lock")):
@@ -286,11 +287,13 @@ def migrate_legacy_backup_dir(target: Path) -> bool:
             flag.touch()
             if legacy.is_symlink():
                 # shutil.move keeps a link's text, and a relative one leads
-                # elsewhere from the target. So the target gets a second link,
-                # and the old one stays: the target's path may run through it.
+                # elsewhere from the target. So the target gets a second link.
                 if target.is_symlink() and not target.exists():
                     target.unlink()  # a stopped move left a link to nowhere
                 os.symlink(legacy.parent / os.readlink(legacy), target)
+                if target.parent.resolve() == target.parent:
+                    # Left, it would tie a second data home to this store.
+                    legacy.unlink()
             else:
                 shutil.move(legacy, target)
             flag.unlink(missing_ok=True)

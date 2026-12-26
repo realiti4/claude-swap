@@ -528,8 +528,9 @@ class TestMigrateLegacyBackupDir:
     def test_moved_link_leaves_both_paths_on_the_logins(
         self, isolated_home: Path, data_home: str, relative: bool
     ):
-        """Wherever the data home leads, the old link included. A relative text,
-        as GNU stow writes it, leads elsewhere from the new path."""
+        """Wherever the data home leads, the old link included: it stays only
+        where the data home holds a link. A relative text, as GNU stow writes
+        it, leads elsewhere from the new path."""
         if os.name == "nt":
             pytest.skip("symlinks need a privilege on Windows")
         real = isolated_home / "Dropbox" / "cswap"
@@ -554,9 +555,47 @@ class TestMigrateLegacyBackupDir:
 
         assert migrate_legacy_backup_dir(target) is True
         assert migrate_legacy_backup_dir(target) is False
-        for path in (target, legacy):
-            assert (path / "login").read_text() == "login"
+        assert (target / "login").read_text() == "login"
+        assert os.path.lexists(legacy) is (data_home not in ("apart", "the folder"))
         assert os.readlink(target) == str(real)
+        assert not migration_flag_for(target).exists()
+
+    def test_second_data_home_is_not_linked_to_the_first_ones_logins(
+        self, isolated_home: Path
+    ):
+        """An account removed or purged there would be the first one's."""
+        if os.name == "nt":
+            pytest.skip("symlinks need a privilege on Windows")
+        real = isolated_home / "real"
+        real.mkdir()
+        (real / "login").write_text("login")
+        (isolated_home / LEGACY_BACKUP_DIRNAME).symlink_to(real)
+        first = isolated_home / "first" / "claude-swap"
+        second = isolated_home / "second" / "claude-swap"
+
+        assert migrate_legacy_backup_dir(first) is True
+        assert migrate_legacy_backup_dir(second) is False
+        assert not second.parent.exists()
+        assert (first / "login").read_text() == "login"
+
+    def test_stop_before_the_old_link_is_removed_keeps_the_logins(
+        self, isolated_home: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        if os.name == "nt":
+            pytest.skip("symlinks need a privilege on Windows")
+        real = isolated_home / "real"
+        real.mkdir()
+        (real / "login").write_text("login")
+        legacy = isolated_home / LEGACY_BACKUP_DIRNAME
+        legacy.symlink_to(real)
+        target = isolated_home / ".local" / "share" / "claude-swap"
+        with monkeypatch.context() as stopped:
+            _refuse_unlink(stopped, legacy, errno.EIO)
+            with pytest.raises(MigrationError):
+                migrate_legacy_backup_dir(target)
+
+        assert migrate_legacy_backup_dir(target) is False
+        assert (target / "login").read_text() == "login"
         assert not migration_flag_for(target).exists()
 
     def test_replaces_the_dead_link_a_stopped_move_left(self, isolated_home: Path):
@@ -576,8 +615,8 @@ class TestMigrateLegacyBackupDir:
 
         assert migrate_legacy_backup_dir(target) is True
         assert migrate_legacy_backup_dir(target) is False
-        for path in (target, legacy):
-            assert (path / "login").read_text() == "login"
+        assert (target / "login").read_text() == "login"
+        assert not os.path.lexists(legacy)
         assert not migration_flag_for(target).exists()
 
     def test_refuses_to_resume_a_linked_legacy_into_a_folder_inside_it(
@@ -604,7 +643,8 @@ class TestMigrateLegacyBackupDir:
     def test_linked_legacy_moved_by_another_start_is_not_refused(
         self, isolated_home: Path, monkeypatch: pytest.MonkeyPatch
     ):
-        """The other start finishes just as this one reads the link."""
+        """The other start finishes just as this one reads the link. The rename
+        stands for its new link and its removal of the old one."""
         if os.name == "nt":
             pytest.skip("symlinks need a privilege on Windows")
         real = isolated_home / "real"
