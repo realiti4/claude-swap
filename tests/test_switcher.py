@@ -16307,6 +16307,166 @@ class TestActiveSlotStrikeParity:
         resync.assert_not_called()
 
 
+class TestStrikeUnderAReadThatCannotTell:
+    """A struck slot's "re-login needed" verdict is neither confirmed nor
+    lifted by a read that could not examine the stored credential."""
+
+    EMAIL = "b@example.com"
+    IDENT = {"2": (EMAIL, "")}
+
+    @staticmethod
+    def _cred(name: str) -> str:
+        return json.dumps({"claudeAiOauth": {
+            "accessToken": f"sk-{name}", "refreshToken": f"rt-{name}",
+            "expiresAt": 9999999999000}})
+
+    def _struck(self, sample_sequence_data, struck, backup, **failure):
+        """Slot 2 stores ``backup`` and is struck on ``struck``."""
+        sample_sequence_data["accounts"]["2"]["email"] = self.EMAIL
+        s = ClaudeAccountSwitcher()
+        s.platform = Platform.MACOS
+        s._setup_directories()
+        s._write_json(s.sequence_file, sample_sequence_data)
+        s._write_account_credentials("2", self.EMAIL, self._cred(backup))
+        s._usage_store.record(
+            {"2": FetchRecord(
+                error="invalid_grant",
+                struck_fp=oauth.credential_fingerprint(self._cred(struck)),
+                **failure,
+            )},
+            self.IDENT,
+        )
+        return s
+
+    def _row(self, s):
+        return s._usage_store.entries(self.IDENT)["2"]
+
+    def _collect(self, s, live, *, is_active=True):
+        info = [(2, self.EMAIL, "", "", is_active, live, "")]
+        return s._collect_usage_entries(info, fetch=set())["2"]
+
+    def test_an_unreadable_backup_neither_condemns_nor_heals(
+        self, temp_home: Path, mock_claude_config: Path,
+        sample_sequence_data: dict, monkeypatch, block_real_keychain,
+    ):
+        from claude_swap.json_output import USAGE_RELOGIN_REQUIRED
+        s = self._struck(sample_sequence_data, struck="old", backup="old")
+        monkeypatch.setattr(macos_keychain, "get_password", _raise_locked)
+
+        assert s._entry_token_dead(
+            self._row(s), "2", self.EMAIL, self._cred("live"), True
+        ) is None
+        entry = self._collect(s, self._cred("live"))
+
+        assert entry.sentinel != USAGE_RELOGIN_REQUIRED
+        assert self._row(s).token_dead()
+
+    def test_a_degraded_read_leaves_the_verdict_to_the_backup(
+        self, temp_home: Path, mock_claude_config: Path,
+        sample_sequence_data: dict, monkeypatch, block_real_keychain,
+    ):
+        """The degraded read serves the struck generation, a lagging fallback
+        covering a failed Keychain read, while the backup holds a new one."""
+        from claude_swap.json_output import USAGE_RELOGIN_REQUIRED
+        s = self._struck(sample_sequence_data, struck="old", backup="new")
+        monkeypatch.setattr(
+            s, "_read_active_credentials",
+            lambda: ActiveCredentials(self._cred("old"), False, True),
+        )
+        monkeypatch.setattr(
+            s, "_get_current_account", lambda *a, **k: (self.EMAIL, "")
+        )
+        monkeypatch.setattr(s, "current_account_number", lambda: "2")
+
+        entries = s._collect_usage_entries(s._build_accounts_info(), fetch=set())
+
+        assert entries["2"].sentinel != USAGE_RELOGIN_REQUIRED
+        assert self._row(s).token_dead()
+        # The flag says nothing about an idle slot's backup.
+        assert s._entry_token_dead(
+            self._row(s), "2", self.EMAIL, self._cred("new"), False, True
+        ) is False
+
+        s._write_account_credentials("2", self.EMAIL, self._cred("old"))
+        entries = s._collect_usage_entries(s._build_accounts_info(), fetch=set())
+        assert entries["2"].sentinel == USAGE_RELOGIN_REQUIRED
+
+    def test_an_empty_live_credential_does_not_confirm_a_strike(
+        self, temp_home: Path, mock_claude_config: Path,
+        sample_sequence_data: dict, monkeypatch, block_real_keychain,
+    ):
+        s = self._struck(sample_sequence_data, struck="old", backup="new")
+        monkeypatch.setattr(s, "current_account_number", lambda: "2")
+        assert s._store._read_active_credentials() == ("", False, False)
+
+        assert s._slot_token_dead("2", self.EMAIL) is False
+
+        # With no stored source at all, the strike count answers.
+        s._delete_account_credentials("2", self.EMAIL)
+        assert s._slot_token_dead("2", self.EMAIL) is True
+
+    def test_a_degraded_read_leaves_import_to_the_backup(
+        self, temp_home: Path, mock_claude_config: Path,
+        sample_sequence_data: dict, monkeypatch, block_real_keychain,
+    ):
+        """The degraded read serves the struck generation, so only the backup
+        can confirm the strike."""
+        s = self._struck(sample_sequence_data, struck="old", backup="new")
+        monkeypatch.setattr(s, "current_account_number", lambda: "2")
+        monkeypatch.setattr(
+            s._store, "_read_active_credentials",
+            lambda: ActiveCredentials(self._cred("old"), False, True),
+        )
+
+        assert s._slot_token_dead("2", self.EMAIL) is False
+
+        s._write_account_credentials("2", self.EMAIL, self._cred("old"))
+        assert s._slot_token_dead("2", self.EMAIL) is True
+
+    def test_a_healed_strike_keeps_the_server_backoff(
+        self, temp_home: Path, mock_claude_config: Path,
+        sample_sequence_data: dict, block_real_keychain,
+    ):
+        s = self._struck(
+            sample_sequence_data, struck="old", backup="new",
+            retry_after_s=1800.0,
+        )
+        deadline = self._row(s).backoff_until
+        assert deadline is not None
+
+        self._collect(s, self._cred("new"), is_active=False)
+
+        row = self._row(s)
+        assert row.auth_dead_strikes == 0
+        assert row.backoff_until == deadline
+        assert row.last_error == "invalid_grant"
+
+    def test_a_strike_landing_after_the_read_is_not_cleared(
+        self, temp_home: Path, mock_claude_config: Path,
+        sample_sequence_data: dict, monkeypatch, block_real_keychain,
+    ):
+        s = self._struck(sample_sequence_data, struck="old", backup="new")
+        clear = s._usage_store.clear_dead_token
+
+        def strike_then_clear(nums, identities, **kwargs):
+            s._usage_store.record(
+                {"2": FetchRecord(
+                    error="invalid_grant", struck_fp="sha256:concurrent"
+                )},
+                self.IDENT,
+            )
+            return clear(nums, identities, **kwargs)
+
+        monkeypatch.setattr(
+            s._usage_store, "clear_dead_token", strike_then_clear
+        )
+
+        self._collect(s, self._cred("new"), is_active=False)
+
+        assert self._row(s).struck_fingerprint == "sha256:concurrent"
+        assert self._row(s).token_dead()
+
+
 class TestActiveReloginRecovery:
     """Issue #456: logging in again with Claude Code replaces the live login
     only, so a quarantined active slot's backup keeps the struck generation.
@@ -16394,6 +16554,34 @@ class TestActiveReloginRecovery:
         # Ownership is settled and the backup saved before the usage request.
         assert [c[0] for c in net.mock_calls] == ["profile", "usage"]
         net.profile.assert_called_once_with("at-new")
+
+    def test_new_login_is_saved_over_an_unreadable_backup(
+        self, temp_home: Path, monkeypatch
+    ):
+        old = self._cred("old", -3600)
+        s, net = self._quarantined(temp_home, monkeypatch, old)
+        # Only the ``.enc``, so that macOS has no Keychain copy to answer with.
+        s._delete_account_credentials("1", self.EMAIL)
+        s._write_backup_enc("1", self.EMAIL, old)
+        enc = s._backup_enc_path("1", self.EMAIL)
+        denied_inode, read_bytes = enc.stat().st_ino, Path.read_bytes
+
+        def deny_the_old_file(path):
+            # Injected, as root reads a mode-000 file. A rewrite is readable.
+            if path == enc and path.stat().st_ino == denied_inode:
+                raise PermissionError(13, "Permission denied")
+            return read_bytes(path)
+
+        monkeypatch.setattr(Path, "read_bytes", deny_the_old_file)
+        assert s._read_account_credentials_ex("1", self.EMAIL) == ("", True)
+
+        new = self._cred("new")
+        s._write_credentials(new)
+        entry = self._collect(s)
+
+        assert entry.sentinel is None and entry.last_good == self.USAGE
+        assert s._read_account_credentials("1", self.EMAIL) == new
+        assert not self._row(s).token_dead()
 
     def test_no_attempt_inside_the_backoff(self, temp_home: Path, monkeypatch):
         from claude_swap.json_output import USAGE_RELOGIN_REQUIRED
@@ -16969,12 +17157,8 @@ class TestUnreadableBackupIsNotAbsent:
         """A transient Keychain read must not manufacture a dead verdict
         for a row that was never struck.
 
-        The ``unreadable`` branch's own comment justifies holding a strike
-        because the row "already took AUTH_DEAD_STRIKES invalid_grants" —
-        but the code returns ``True`` unconditionally, with no check that
-        any strike actually exists. A healthy active account (zero
-        ``auth_dead_strikes``) whose backup read merely times out must not
-        be reported as "re-login needed".
+        A healthy active account (zero ``auth_dead_strikes``) whose backup
+        read merely times out must not be reported as "re-login needed".
         """
         s = self._macos_switcher(sample_sequence_data, email="b@example.com")
         live = json.dumps({
@@ -17030,15 +17214,12 @@ class TestUnreadableBackupIsNotAbsent:
         self, temp_home: Path, mock_claude_config: Path,
         sample_sequence_data: dict, monkeypatch, block_real_keychain,
     ):
-        """The ACTIVE half of the same question, which has the opposite
-        safe default from the collectors'.
+        """The ACTIVE half of the same question.
 
         On an active slot ``_slot_token_dead`` delegates to
-        ``_entry_token_dead``, whose backup read is the SECOND source. There,
-        an unreadable backup must HOLD the strike (C-2: erasing it zeroes the
-        persisted quarantine). Here the same True means "replace this slot's
-        credential without --force". So the import's own read has to answer
-        before the delegation, or fixing C-2 re-opens C-3 on the active path.
+        ``_entry_token_dead``, whose backup read is the SECOND source. On an
+        unreadable backup that rule answers None (cannot determine), and the
+        import must read it as "not dead".
         """
         s = self._macos_switcher(sample_sequence_data, email="b@example.com")
         live = json.dumps({
@@ -17068,8 +17249,8 @@ class TestUnreadableBackupIsNotAbsent:
 
         monkeypatch.setattr(macos_keychain, "get_password", _raise_locked)
         assert not s._slot_token_dead("1", "b@example.com"), (
-            "the active path delegates to the collectors' rule, which holds "
-            "an unprovable strike — correct there, destructive here"
+            "the active path delegates to the collectors' rule, which answers "
+            "None on an unreadable backup: the import must read it as not dead"
         )
 
     # -- C-2: `.value or ""` collapses a read ERROR into ABSENT -----------
