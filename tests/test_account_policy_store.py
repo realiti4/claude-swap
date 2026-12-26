@@ -579,6 +579,7 @@ class TestTheJsonListPayloadCarriesPolicy(PolicyStoreBase):
     def _policy_fleet(self, temp_home: Path) -> ClaudeAccountSwitcher:
         s = self._fleet(temp_home)
         s.set_account_threshold("2", 85.0)
+        s.set_account_priority("2", 20)
         return s
 
     @staticmethod
@@ -589,12 +590,27 @@ class TestTheJsonListPayloadCarriesPolicy(PolicyStoreBase):
         payload = self._payload(self._policy_fleet(temp_home))
         row = self._row(payload, 2)
         assert row["threshold"] == pytest.approx(85.0)
+        assert row["priority"] == 20
 
     def test_a_threshold_only_account_carries_only_the_threshold(self, temp_home: Path):
         s = self._fleet(temp_home)
         s.set_account_threshold("1", 60.0)
         row = self._row(self._payload(s), 1)
         assert row["threshold"] == pytest.approx(60.0)
+        assert "priority" not in row
+
+    def test_a_priority_only_account_carries_only_the_priority(self, temp_home: Path):
+        s = self._fleet(temp_home)
+        s.set_account_priority("1", 5)
+        row = self._row(self._payload(s), 1)
+        assert row["priority"] == 5
+        assert "threshold" not in row
+
+    def test_an_unset_priority_leaves_the_row_bare(self, temp_home: Path):
+        s = self._fleet(temp_home)
+        s.set_account_priority("1", 5)
+        s.set_account_priority("1", 0)
+        assert "priority" not in self._row(self._payload(s), 1)
 
     def test_an_untouched_row_in_a_policied_fleet_stays_bare(self, temp_home: Path):
         """The negative half, and the one that makes the pair discriminating.
@@ -604,9 +620,109 @@ class TestTheJsonListPayloadCarriesPolicy(PolicyStoreBase):
         """
         row = self._row(self._payload(self._policy_fleet(temp_home)), 1)
         assert "threshold" not in row
+        assert "priority" not in row
 
     def test_a_fleet_with_no_policy_emits_rows_identical_to_before(self, temp_home: Path):
         """The omit-when-default contract at the caller, not the helper."""
         payload = self._payload(self._fleet(temp_home))
         for row in payload["accounts"]:
             assert "threshold" not in row
+            assert "priority" not in row
+
+
+class TestSettingsComeFromTheRosterThatNamedTheAccount(PolicyStoreBase):
+    """`cswap list --json` reads the roster once, before the usage pass,
+    which can take seconds. Each row's disabled flag, threshold and tier come
+    from that read, the one that named the row's account, whatever lands in
+    `sequence.json` after it."""
+
+    #: email -> (number, disabled, priority, threshold) in the first read.
+    FIRST_READ = {
+        "account-2@example.test": (2, True, 20, 85.0),
+        "account-3@example.test": (3, False, 7, None),
+    }
+
+    def _fleet_with_settings(self, temp_home: Path) -> ClaudeAccountSwitcher:
+        s = self._fleet(temp_home)
+        s.set_account_disabled("2", True)
+        s.set_account_threshold("2", 85.0)
+        s.set_account_priority("2", 20)
+        s.set_account_priority("3", 7)
+        return s
+
+    @staticmethod
+    def _swap(s: ClaudeAccountSwitcher) -> None:
+        s.swap_accounts("2", "3")
+
+    @staticmethod
+    def _remove(s: ClaudeAccountSwitcher) -> None:
+        s.remove_account("2", assume_yes=True)
+
+    def _replace(self, s: ClaudeAccountSwitcher) -> None:
+        """`cswap remove 2`, then another account added into slot 2. The
+        newcomer's record holds none of the removed account's settings:
+        `add_account` carries settings only from a record of the same account."""
+        s.remove_account("2", assume_yes=True)
+        self._seed(s, 2, "someone-else@example.test")
+
+    @staticmethod
+    def _swap_then_edit(s: ClaudeAccountSwitcher) -> None:
+        """Account 2 moves to slot 3, and then its settings change there."""
+        s.swap_accounts("2", "3")
+        s.set_account_disabled("3", False)
+        s.set_account_threshold("3", None)
+        s.set_account_priority("3", 5)
+
+    CHANGES = pytest.mark.parametrize(
+        "change", ["_swap", "_remove", "_replace", "_swap_then_edit"]
+    )
+
+    def _change_after_roster_read(
+        self, s: ClaudeAccountSwitcher, monkeypatch: pytest.MonkeyPatch, change: str,
+    ) -> None:
+        """The change lands right after the roster read, before the rows'
+        identities are built, so a second read there would name other
+        accounts than the settings do."""
+        read = s._get_sequence_data_migrated
+        pending = [change]
+
+        def read_then_change():
+            data = read()
+            if pending:
+                getattr(self, pending.pop())(s)
+            return data
+
+        monkeypatch.setattr(s, "_get_sequence_data_migrated", read_then_change)
+
+    def _change_during_usage_pass(
+        self, s: ClaudeAccountSwitcher, monkeypatch: pytest.MonkeyPatch, change: str,
+    ) -> None:
+        collect = s._collect_usage_entries
+
+        def collect_then_change(*args, **kwargs):
+            entries = collect(*args, **kwargs)
+            getattr(self, change)(s)
+            return entries
+
+        monkeypatch.setattr(s, "_collect_usage_entries", collect_then_change)
+
+    MOMENTS = pytest.mark.parametrize(
+        "moment", ["_change_after_roster_read", "_change_during_usage_pass"]
+    )
+
+    @MOMENTS
+    @CHANGES
+    def test_list_json(
+        self, temp_home: Path, monkeypatch: pytest.MonkeyPatch,
+        moment: str, change: str,
+    ):
+        s = self._fleet_with_settings(temp_home)
+        getattr(self, moment)(s, monkeypatch, change)
+        payload = s.list_accounts(json_output=True, fetch=set())
+        rows = {r["email"]: r for r in payload["accounts"]}
+        for email, first_read in self.FIRST_READ.items():
+            row = rows[email]
+            assert (
+                row["number"], row.get("disabled", False),
+                row.get("priority", 0), row.get("threshold"),
+            ) == first_read, email
