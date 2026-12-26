@@ -60,8 +60,7 @@ def _child_pytest(tmp_path, worker, *opts):
     if worker:
         env["PYTEST_XDIST_WORKER"] = "gw0"
     # The scratch rootdir has no ini file, so the loop scope pyproject sets is
-    # passed here: pytest-asyncio warns when it is unset, and `-W error` turns
-    # that warning into a startup failure.
+    # passed here: pytest-asyncio warns when it is unset.
     done = subprocess.run(
         [sys.executable, "-c", CHILD, "-q", "-p", "no:cacheprovider",
          "-p", "tests.conftest", "-o", "asyncio_default_fixture_loop_scope=function",
@@ -78,6 +77,10 @@ def test_a_non_worker_does_not_freeze_its_heap_at_exit(tmp_path):
 
 def test_the_freeze_leaves_the_final_unraisable_sweep_reporting(tmp_path):
     (tmp_path / "conftest.py").write_text(CYCLE_CONFTEST)
-    rc, last, out = _child_pytest(tmp_path, True, "-W", "error")
+    # Only the sweep's warning is an error: under a bare -W error, one from the
+    # exit cleanup of the shared temp dirs ends the child before its summary.
+    rc, last, out = _child_pytest(
+        tmp_path, True, "-W", "error::pytest.PytestUnraisableExceptionWarning"
+    )
     assert (rc, last) == (1, "True"), out
     assert "boom" in out

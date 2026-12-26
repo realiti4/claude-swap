@@ -1,49 +1,65 @@
-"""The Claude config names the pinned account (B, slot 2), whoever is live.
-Slot 1 is A (recorded active), slot 3 is C."""
+"""A pin keeps the Claude config on account B (slot 2), whoever is logged in.
+Slot 1 is A, slot 3 is C. A is recorded active unless a case says otherwise."""
 
 from __future__ import annotations
 
 import json
-from unittest.mock import Mock
+import logging
+import shutil
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import pytest
 
-from claude_swap import oauth, pin
+from claude_swap import oauth, transfer
+from claude_swap import session as session_mod
+from claude_swap.credentials import ActiveCredentials
 from claude_swap.exceptions import ClaudeSwitchError
 from claude_swap.switcher import ClaudeAccountSwitcher
 
 SLOTS = {"a": "1", "b": "2", "c": "3"}
 FAR = 99_999_999_000_000
-# (refresh token generation, access expiry) per state.
-LOGINS = {"held": (1, FAR), "renewed": (2, FAR + 1_000), "lapsed": (3, 1_000),
-          "own": (1, 1_000)}
-RECORD = {"pinnedEmail": "b@example.com", "pinnedOrganizationUuid": "org-b"}
 LOOKUP = "claude_swap.oauth.fetch_oauth_profile"
+API_KEY = "sk-ant-api03-nobody-stores-this-key"
 
 
-def identity(who: str, org: str | None = None) -> dict:
+def identity(who: str) -> dict:
     return {
         "emailAddress": f"{who}@example.com",
         "accountUuid": f"uuid-{who}",
-        "organizationUuid": org or f"org-{who}",
+        "organizationUuid": f"org-{who}",
         "organizationName": f"Org {who.upper()}",
     }
 
 
 def login(
-    who: str, state: str = "held", ids: str | None = None, stamped: bool = False
+    who: str, generation: int = 1, *, expires: int = FAR, ids: str = "",
+    stamp: str = "",
 ) -> str:
-    generation, expires = LOGINS[state]
+    """Generation 1 is the one the slot's backup holds; a later one is what a
+    refresh left, which only the sign-in's ``stamp`` still ties to it."""
     payload = {
         "accessToken": f"at-{who}-{generation}",
         "refreshToken": f"rt-{who}-{generation}",
-        "expiresAt": expires,
+        "expiresAt": expires + generation,
     }
     if ids:
         payload |= {"accountUuid": f"uuid-{ids}", "organizationUuid": f"org-{ids}"}
-    if stamped:  # as Claude Code writes it; a refresh keeps it
-        payload["refreshTokenExpiresAt"] = 5_000_000_000_000 + 100_000 * int(SLOTS[who])
+    if stamp:
+        payload["refreshTokenExpiresAt"] = (
+            5_000_000_000_000 + 100_000 * int(SLOTS[stamp]))
     return json.dumps({"claudeAiOauth": payload})
+
+
+def emptied() -> str:
+    """What Claude Code leaves after a refused refresh."""
+    return json.dumps({"claudeAiOauth": {"accessToken": "", "refreshToken": ""}})
+
+
+def token_of(credentials: str) -> str:
+    if credentials == API_KEY:
+        return credentials
+    return json.loads(credentials)["claudeAiOauth"]["refreshToken"]
 
 
 def profile_of(token: str) -> dict:
@@ -55,15 +71,17 @@ def profile_of(token: str) -> dict:
     }
 
 
-def add_row(data: dict, num: str, who: str, org: str | None = None) -> None:
-    row = identity(who, org)
-    data["accounts"][num] = {
-        "email": row["emailAddress"],
-        "uuid": row["accountUuid"],
-        "organizationUuid": row["organizationUuid"],
-        "organizationName": row["organizationName"],
-    }
-    data["sequence"].append(int(num))
+def silent(token: str) -> None:
+    return None
+
+
+def sign_in(who: str) -> SimpleNamespace:
+    return SimpleNamespace(
+        email=f"{who}@example.com", organization_uuid=f"org-{who}",
+        organization_name=f"Org {who.upper()}", account_uuid=f"uuid-{who}",
+        credentials=login(who, 9),
+        config=json.dumps({"oauthAccount": identity(who)}),
+    )
 
 
 class Machine:
@@ -71,79 +89,88 @@ class Machine:
         s = self.s = ClaudeAccountSwitcher()
         s._setup_directories()
         s._init_sequence_file()
-        self.change_roster(lambda data: [
-            data.update(activeAccountNumber=1),
-            *(add_row(data, num, who) for who, num in SLOTS.items()),
-        ])
+        data = s._get_sequence_data()
+        data["activeAccountNumber"] = 1
         for who, num in SLOTS.items():
-            email = f"{who}@example.com"
-            s._write_account_credentials(num, email, login(who))
+            account = identity(who)
+            data["accounts"][num] = {
+                "email": account["emailAddress"],
+                "uuid": account["accountUuid"],
+                "organizationUuid": account["organizationUuid"],
+                "organizationName": account["organizationName"],
+            }
+            data["sequence"].append(int(num))
+        s._write_json(s.sequence_file, data)
+        for who, num in SLOTS.items():
+            self.store(who, login(who))
             config = json.dumps({"oauthAccount": identity(who)})
-            s._write_account_config(num, email, config)
+            s._write_account_config(num, f"{who}@example.com", config)
         self.name_in_config("b")
 
-    def name_in_config(self, who: str, org: str | None = None) -> None:
-        config = json.dumps({"oauthAccount": identity(who, org)})
+    def store(self, who: str, credentials: str) -> None:
+        self.s._write_account_credentials(
+            SLOTS[who], f"{who}@example.com", credentials)
+
+    def stamp_backups(self) -> None:
+        for who in SLOTS:
+            self.store(who, login(who, stamp=who))
+
+    def name_in_config(self, who: str) -> None:
+        config = json.dumps({"oauthAccount": identity(who)})
         self.s._get_claude_config_path().write_text(config, encoding="utf-8")
 
-    def pin(self, cleared: bool = False) -> None:
-        settings = json.dumps({"remoteControl": RECORD})
-        (self.s.backup_dir / "settings.json").write_text(settings)
+    def pin(self, *, file=True, record=True, cleared=False) -> None:
+        folder = self.s.backup_dir / "pin-proxy"
+        folder.mkdir(exist_ok=True)
+        if file:
+            (folder / "pin-identity.json").write_text(json.dumps(identity("b")))
+        if record:
+            section = {
+                "pinnedEmail": "b@example.com", "pinnedOrganizationUuid": "org-b"}
+            (self.s.backup_dir / "settings.json").write_text(
+                json.dumps({"remoteControl": section}))
         if cleared:
             (self.s.backup_dir / "pin-cleared").touch()
 
-    def change_roster(self, change) -> None:
+    def set_active(self, who: str) -> None:
         data = self.s._get_sequence_data()
-        change(data)
+        data["activeAccountNumber"] = int(SLOTS[who])
         self.s._write_json(self.s.sequence_file, data)
 
-    def backups(self) -> dict[str, dict]:
-        out = {}
-        for num, row in self.s._get_sequence_data()["accounts"].items():
-            raw = self.s._read_account_credentials(num, row["email"])
-            out[num] = json.loads(raw)["claudeAiOauth"] if raw else {}
-        return out
+    def backup(self, num: str) -> dict:
+        rows = self.s._get_sequence_data()["accounts"]
+        raw = self.s._read_account_credentials(num, rows[num]["email"])
+        return json.loads(raw)["claudeAiOauth"] if raw else {}
+
+    def holders(self, credentials: str) -> str:
+        """The slots whose backup holds this login's refresh token."""
+        rows = self.s._get_sequence_data()["accounts"]
+        return "".join(sorted(
+            num for num in rows
+            if self.backup(num).get("refreshToken") == token_of(credentials)
+        ))
+
+    def set_aside(self) -> str:
+        return "".join(
+            self.s._store._read_unclaimed_credential(entry)[0]
+            for entry in self.s.list_unclaimed_credentials()
+        )
 
     def stored(self) -> tuple:
         rows = self.s._get_sequence_data()["accounts"]
-        configs = {
-            n: self.s._read_account_config(n, r["email"]) for n, r in rows.items()
-        }
-        return rows, self.backups(), configs
+        return (
+            rows,
+            {num: self.backup(num) for num in rows},
+            {n: self.s._read_account_config(n, r["email"]) for n, r in rows.items()},
+        )
 
-    def run(self, op: str, live: str) -> str:
-        """``op``'s outcome: the slots now holding the live login's refresh
-        token, with ``!`` in front when the command refused."""
-        self.s._write_credentials(live)
-        before = self.stored()
-        refused = ""
-        try:
-            if op == "add":
-                self.s.add_account()
-            elif op == "add_slot":
-                self.s.add_account(slot=4, assume_yes=True)
-            else:
-                self.s.switch_to(SLOTS[op[-1]])
-        except ClaudeSwitchError:
-            refused = "!"
-            assert self.stored() == before
-        token = json.loads(live)["claudeAiOauth"]["refreshToken"]
-        holders = "".join(sorted(
-            num for num, stored in self.backups().items()
-            if stored.get("refreshToken") == token
-        ))
-        if not holders:
-            # In no slot: still live, or set aside. Never lost.
-            assert token in (self.s._read_credentials() or "") or any(
-                token in self.s._store._read_unclaimed_credential(entry)[0]
-                for entry in self.s.list_unclaimed_credentials()
-            )
-        return refused + holders
+    def who_is_live(self) -> str:
+        return self.s._get_current_account()[0]
 
 
 @pytest.fixture
-def pinned_machine(temp_home, monkeypatch):
-    """A machine under the record, A's login live, the server answering."""
+def machine(temp_home, monkeypatch):
+    """A machine under the pin, A's login live, the server answering."""
     monkeypatch.setattr(LOOKUP, profile_of)
     machine = Machine()
     machine.pin()
@@ -151,254 +178,714 @@ def pinned_machine(temp_home, monkeypatch):
     return machine
 
 
-# (live login, ids on it, its state), server answers, command,
-# outcome under the pin, outcome without a standing record.
-CELLS = [
-    ("a b renewed", False, "switch_c", "", "2"),
-    ("a b held", False, "switch_c", "1", "1"),
-    ("a - held", False, "switch_b", "1", "1"),
-    ("b b renewed", False, "switch_c", "", "2"),
-    ("a - renewed", True, "add", "1", "!"),
-    ("a - renewed", True, "add_slot", "4", "!"),
-    ("a - renewed", False, "add", "!", "2"),
-    ("a - held", False, "add", "!1", "12"),
-    ("b - renewed", True, "add", "2", "2"),
-    ("b b held", True, "add_slot", "4", "4"),
-]
+@pytest.fixture
+def usage(monkeypatch):
+    """The usage endpoint answering nothing; returns the refresh request."""
+    refresh = Mock()
+    monkeypatch.setattr(oauth, "try_refresh_oauth_credentials", refresh)
+    monkeypatch.setattr(
+        oauth, "try_fetch_usage_for_account",
+        Mock(return_value=oauth.UsageOutcome(None)))
+    return refresh
 
 
-@pytest.mark.parametrize("record", ["pinned", "none", "cleared"])
-@pytest.mark.parametrize("cell, answers, op, pinned, unpinned", CELLS)
-def test_what_a_command_does_with_the_live_login(
-    temp_home, monkeypatch, record, cell, answers, op, pinned, unpinned
-):
-    who, ids, state = cell.split()
-    monkeypatch.setattr(LOOKUP, profile_of if answers else lambda token: None)
-    machine = Machine()
-    if record != "none":
-        machine.pin(cleared=record == "cleared")
-
-    outcome = machine.run(op, login(who, state, None if ids == "-" else ids))
-
-    assert outcome == (pinned if record == "pinned" else unpinned)
-    if record != "pinned":
-        return
+def assert_filed_as_a(machine: Machine, num: str, live: str) -> None:
     rows, backups, configs = machine.stored()
-    for num in rows:
-        if rows[num]["email"] != "b@example.com":
-            assert backups[num].get("accountUuid") != "uuid-b", num
-            assert "b@example.com" not in configs[num], num
-    if op.startswith("add") and not outcome.startswith("!"):
-        row = rows[outcome]
-        assert (row["uuid"], row["organizationName"]) == (
-            f"uuid-{who}", f"Org {who.upper()}"
-        )
+    assert machine.holders(live) == num
+    assert (rows[num]["uuid"], rows[num]["organizationName"]) == ("uuid-a", "Org A")
+    named = json.loads(configs[num])["oauthAccount"]
+    assert named["emailAddress"] == "a@example.com"
+    assert named["accountUuid"] == "uuid-a"
+    assert "accountUuid" not in backups[num]
+    assert "organizationUuid" not in backups[num]
 
 
-@pytest.mark.parametrize("moves", ["config", "login", "store emptied"])
-@pytest.mark.parametrize("slot", [None, 3])
-def test_add_refuses_what_changed_after_the_server_named_it(
-    pinned_machine, monkeypatch, moves, slot
+@pytest.mark.parametrize("slot", [None, 4])
+@pytest.mark.parametrize("live, answers", [
+    (login("a", ids="b"), False),               # a backup holds it
+    # The sign-in's stamp, on a login that expires before the backup's.
+    (login("a", 2, expires=1_000, ids="b", stamp="a"), False),
+    (login("a", 2, ids="b"), True),             # only the server can say
+], ids=["lineage", "stamp", "server"])
+def test_add_files_the_login_under_its_own_account(
+    machine, monkeypatch, live, answers, slot
 ):
-    """The server then goes silent: nothing else can tell a new token is not A's."""
-    def name_once(token):
-        monkeypatch.setattr(LOOKUP, lambda _: None)
-        if moves == "config":
-            pinned_machine.name_in_config("c")
-        else:
-            pinned_machine.s._write_credentials(login("c") if moves == "login" else "")
-        return profile_of(token)
+    monkeypatch.setattr(LOOKUP, profile_of if answers else silent)
+    machine.stamp_backups()
+    if live == login("a", ids="b"):
+        machine.store("a", login("a"))
+    machine.s._write_credentials(live)
 
-    monkeypatch.setattr(LOOKUP, name_once)
-    before = pinned_machine.stored()
+    machine.s.add_account(slot=slot, assume_yes=True)
 
-    with pytest.raises(ClaudeSwitchError):
-        pinned_machine.s.add_account(slot=slot, assume_yes=True)
-
-    assert pinned_machine.stored() == before
+    assert_filed_as_a(machine, str(slot or 1), live)
 
 
 @pytest.mark.parametrize("missing", ["email", "organizationUuid", "the reply"])
-def test_add_refuses_a_login_the_server_does_not_name(
-    pinned_machine, monkeypatch, missing
-):
-    """A reply with no organization block is not a personal account. An
-    expired login gets no reply however often it is asked."""
+def test_add_refuses_a_login_nobody_can_name(machine, monkeypatch, missing):
+    """A reply with no organization block is not a personal account."""
     monkeypatch.setattr(
         LOOKUP,
         lambda token: None
         if missing == "the reply" else {**profile_of(token), missing: None},
     )
-    before = pinned_machine.stored()
+    machine.s._write_credentials(login("a", 2))
+    before = machine.stored()
 
-    with pytest.raises(ClaudeSwitchError, match="pinned account") as refused:
-        pinned_machine.s.add_account()
+    with pytest.raises(ClaudeSwitchError, match="pinned account"):
+        machine.s.add_account()
 
-    assert "log in again" in str(refused.value)
-    assert "when the server can be reached" in str(refused.value)
-    assert "cswap pin" not in str(refused.value)
-    assert pinned_machine.stored() == before
+    assert machine.stored() == before
 
 
-def test_add_over_the_pinned_slot_once_the_config_names_the_login(
-    pinned_machine, monkeypatch
+@pytest.mark.parametrize("live, moves", [
+    (login("a", 2), "nobody"),
+    (login("a", 2), "login"),
+    (login("a", 2), "emptied"),
+    (login("a"), "nobody"),
+    (login("a"), "login"),
+    (login("a"), "torn"),
+], ids=["asked-logout", "asked-login", "asked-emptied", "proven-logout",
+        "proven-login", "proven-torn-config"])
+def test_add_refuses_when_the_login_moves_under_it(
+    machine, monkeypatch, live, moves
 ):
-    """Nothing is asked then. The login can still carry the pinned stamp, and
-    the add removes the row that says whose it is before it writes."""
-    monkeypatch.setattr(LOOKUP, lambda _: None)
-    pinned_machine.name_in_config("a")
-    pinned_machine.s._write_credentials(login("a", "renewed", "b"))
+    """The server answers once, about ``live``, and the machine moves then."""
+    machine.s._write_credentials(live)
 
-    pinned_machine.s.add_account(slot=2, assume_yes=True)
+    def answer_once(token):
+        monkeypatch.setattr(LOOKUP, silent)
+        if moves in ("nobody", "torn"):
+            text = "{}" if moves == "nobody" else "{torn"
+            machine.s._get_claude_config_path().write_text(text)
+        else:
+            machine.s._write_credentials(
+                login("c", 2) if moves == "login" else emptied())
+        return profile_of(token)
 
-    stored = pinned_machine.backups()["2"]
-    assert stored["refreshToken"] == "rt-a-2"
-    assert "accountUuid" not in stored
+    monkeypatch.setattr(LOOKUP, answer_once)
+    before = machine.stored()
 
+    with pytest.raises(ClaudeSwitchError):
+        machine.s.add_account()
 
-def test_one_address_in_two_organizations(pinned_machine, monkeypatch):
-    """One person's two organizations share a uuid; only the pinned one's ids
-    are the pin's, and the server's organization picks the slot."""
-    pinned_machine.change_roster(lambda data: add_row(data, "4", "b", "org-x"))
-    monkeypatch.setattr(LOOKUP, lambda t: {**profile_of(t), "organizationUuid": "org-x"})
-    sibling = login("b", "renewed", "b").replace("org-b", "org-x")
-    pinned_machine.s._write_credentials(sibling)
-
-    pinned_machine.s.add_account()
-
-    stored = pinned_machine.backups()
-    assert stored["4"]["refreshToken"] == "rt-b-2"
-    assert stored["4"]["organizationUuid"] == "org-x"
-    assert stored["2"]["refreshToken"] == "rt-b-1"
+    assert machine.stored() == before
 
 
-@pytest.mark.parametrize("recorded, cell, ids, broken, kept", [
-    (1, "a lapsed", "b", "", "rt-a-3"),
-    (2, "b lapsed", None, "", "rt-b-3"),
-    (2, "a lapsed", None, "", "rt-a-3"),
-    (2, "a lapsed", "b", "", "rt-a-3"),
-    (1, "b own", None, "", "rt-b-1"),
-    (2, "b own", None, "live", "rt-b-2"),
-    (2, "b own", None, "live, new process", "rt-b-2"),
-    (2, "b own", None, "live, new process, no stamp", "rt-b-1"),
-    (2, "a lapsed", None, "another login", "rt-a-3"),
-    (2, "b lapsed", None, "told", "rt-b-1"),
-    (2, "b lapsed", None, "told copy", "rt-b-3"),
-    (2, "b lapsed", None, "told copy backup", "rt-b-2"),
+def test_add_proves_again_what_it_is_about_to_store(machine, monkeypatch):
+    """A sign-in between the proof and the read of the bytes to store."""
+    monkeypatch.setattr(LOOKUP, silent)
+    read = machine.s._read_capture_credentials
+
+    def signed_in_first():
+        machine.s._write_credentials(login("c", 2))
+        return read()
+
+    monkeypatch.setattr(machine.s, "_read_capture_credentials", signed_in_first)
+    before = machine.stored()
+
+    with pytest.raises(ClaudeSwitchError):
+        machine.s.add_account()
+
+    assert machine.stored() == before
+
+
+def test_add_refuses_a_logout_between_its_read_and_its_proof(
+    machine, monkeypatch
+):
+    proofs = iter([machine.s._get_current_identity_triple(), None])
+    monkeypatch.setattr(
+        machine.s, "_get_current_identity_triple", lambda: next(proofs))
+    before = machine.stored()
+
+    with pytest.raises(ClaudeSwitchError):
+        machine.s.add_account()
+
+    assert machine.stored() == before
+
+
+@pytest.mark.parametrize("slot", [None, 4])
+def test_add_asks_once_and_stores_what_it_asked_about(
+    machine, monkeypatch, capsys, slot
+):
+    """The config coming to name someone else meanwhile changes nothing."""
+    live = login("a", 2)
+    machine.s._write_credentials(live)
+
+    def answer_once(token):
+        monkeypatch.setattr(LOOKUP, silent)
+        machine.name_in_config("c")
+        return profile_of(token)
+
+    monkeypatch.setattr(LOOKUP, answer_once)
+
+    machine.s.add_account(slot=slot, assume_yes=True)
+
+    assert_filed_as_a(machine, str(slot or 1), live)
+    assert "could not verify" not in capsys.readouterr().out
+
+
+def test_add_gives_a_new_account_nothing_of_the_pinned_one(machine):
+    machine.s._write_credentials(login("a", 2).replace("at-a-", "at-d-"))
+
+    machine.s.add_account()
+
+    rows, _, configs = machine.stored()
+    assert (rows["4"]["email"], rows["4"]["organizationName"]) == (
+        "d@example.com", "")
+    assert "Org B" not in configs["4"]
+    assert "b@example.com" not in configs["4"]
+
+
+@pytest.mark.parametrize("live, message", [
+    (API_KEY, "add-token"),
+    ("", "No credentials"),
+    (json.dumps({"mcpOAuth": {}}), "pinned account"),  # no token to ask about
+], ids=["api-key", "nothing", "mcp-only"])
+def test_add_says_why_there_is_no_login_to_ask_about(
+    machine, temp_home, live, message
+):
+    """No slot is recorded active, so an empty store names nobody either."""
+    data = machine.s._get_sequence_data()
+    data["activeAccountNumber"] = None
+    machine.s._write_json(machine.s.sequence_file, data)
+    if live:
+        machine.s._write_credentials(live)
+    else:
+        (temp_home / ".claude" / ".credentials.json").write_text("")
+    before = machine.stored()
+
+    with pytest.raises(ClaudeSwitchError, match=message):
+        machine.s.add_account()
+
+    assert machine.stored() == before
+
+
+@pytest.mark.parametrize("target", ["b", "c"])
+@pytest.mark.parametrize("answers", [False, True])
+def test_switch_files_the_live_login_under_its_own_account(
+    machine, monkeypatch, answers, target
+):
+    """A's login was rotated. Its stamp proves it, or else the server names it.
+    The recorded slot is C, the config names B: neither gets it."""
+    monkeypatch.setattr(LOOKUP, profile_of if answers else silent)
+    if not answers:
+        machine.stamp_backups()
+    machine.set_active("c")
+    live = login("a", 2, ids="b", stamp="" if answers else "a")
+    machine.s._write_credentials(live)
+
+    machine.s.switch_to(SLOTS[target])
+
+    assert machine.holders(live) == "1"
+    assert token_of(machine.s._read_credentials()) == f"rt-{target}-1"
+
+
+@pytest.mark.parametrize(
+    "live", [login("a", 2, ids="c"), API_KEY], ids=["oauth", "api-key"])
+def test_switch_sets_aside_a_login_nobody_can_place(
+    machine, monkeypatch, capsys, live
+):
+    monkeypatch.setattr(LOOKUP, silent)
+    machine.s._write_credentials(live)
+    machine.name_in_config("b")
+    if live == API_KEY:
+        machine.s._write_credentials(live)
+    before = machine.stored()[1]
+
+    result = machine.s.switch_to("3", json_output=True)
+
+    assert token_of(live) in machine.set_aside()
+    assert machine.stored()[1] == before
+    assert result["from"] == {"number": 1, "email": "a@example.com"}
+    assert "Account-None" not in json.dumps(result) + capsys.readouterr().out
+
+
+def test_a_forced_switch_pairs_no_slot_with_an_unknown_login(
+    machine, monkeypatch
+):
+    monkeypatch.setattr(LOOKUP, silent)
+    machine.s._write_credentials(login("a", 2))
+
+    result = machine.s.switch_to("3", json_output=True, force=True)
+
+    assert result["from"] == {"number": None, "email": "an unknown account"}
+
+
+def test_switch_goes_ahead_once_the_recorded_slot_is_removed(
+    machine, monkeypatch
+):
+    monkeypatch.setattr(LOOKUP, silent)
+    live = login("a", 2)
+    machine.s._write_credentials(live)
+    machine.s.remove_account("1", assume_yes=True)
+    before = machine.stored()
+
+    machine.s.switch_to("3")
+
+    assert token_of(machine.s._read_credentials()) == "rt-c-1"
+    assert token_of(live) in machine.set_aside()
+    assert machine.stored() == before
+
+
+def test_a_switch_still_stores_a_setup_tokens_shared_fields(machine):
+    """Its equal access token places it, though the shared fields moved. It has
+    no expiry to be newer by, so only the plain write stores them."""
+    token = {"claudeAiOauth": {"accessToken": "at-a-1"}}
+    machine.store("a", json.dumps(token))
+    live = json.dumps(token | {"mcpOAuth": {"server": {}}})
+    machine.s._write_credentials(live)
+
+    machine.s.switch_to("3")
+
+    assert machine.s._read_account_credentials("1", "a@example.com") == live
+
+
+@pytest.mark.parametrize("target", ["1", "3"])
+@pytest.mark.parametrize("generation", [2, 12], ids=["older", "newer"])
+def test_a_switch_keeps_the_newer_of_the_live_login_and_a_later_sign_in(
+    machine, caplog, generation, target
+):
+    """Only the server can say the live login is A's, and A was signed in
+    again (generation 9) while it was live."""
+    live = login("a", generation)
+    machine.s._write_credentials(live)
+    with patch("claude_swap.signin.run", return_value=sign_in("a")):
+        machine.s.login_account("1", open_browser=True)
+    caplog.set_level(logging.INFO)
+
+    result = machine.s.switch_to(target, json_output=True)
+
+    said = " ".join(result["warnings"])
+    kept = f"rt-a-{max(generation, 9)}"
+    assert machine.backup("1")["refreshToken"] == kept
+    assert token_of(machine.s._read_credentials()) == (
+        kept if target == "1" else "rt-c-1")
+    assert "mismatch" not in said + caplog.text
+    assert ("Backed up account 1" in caplog.text) is (generation > 9)
+    if generation > 9:
+        assert not said
+    else:
+        assert token_of(live) in machine.set_aside()
+        assert "is not shown to be the newer login" in said
+        assert result["from"] == {"number": 1, "email": "a@example.com"}
+
+
+@pytest.mark.parametrize("target", ["1", "3"])
+def test_a_failed_write_of_the_recorded_slot_stops_the_switch(
+    machine, monkeypatch, target
+):
+    """Only the server can say the live login is A's, and A's write fails."""
+    live = login("a", 2)
+    machine.s._write_credentials(live)
+    monkeypatch.setattr(
+        machine.s._store, "_write_account_credentials",
+        Mock(side_effect=OSError("disk full")))
+    config = machine.s._get_claude_config_path().read_text()
+
+    with pytest.raises(OSError, match="disk full"):
+        machine.s.switch_to(target, json_output=True)
+
+    assert machine.s._read_credentials() == live
+    assert machine.s._get_claude_config_path().read_text() == config
+
+
+@pytest.mark.parametrize("held, dropped", [
+    ({}, ""),  # a setup token
+    ({"expiresAt": "soon"}, ""), ({"expiresAt": None}, ""),
+    ({"expiresAt": 10**400}, ""),
+    ({"expiresAt": FAR + 2}, ""),  # the live login's own
+    # An earlier expiry, but no refresh token to replace the stored one with.
+    ({"refreshToken": "rt-a-1", "expiresAt": FAR + 1}, "refreshToken"),
+], ids=["none", "text", "null", "too-large", "equal", "no-refresh-token"])
+def test_a_switch_keeps_a_stored_login_not_shown_to_be_older(
+    machine, held, dropped
+):
+    """Only the server can say the live login is A's."""
+    stored = json.dumps({"claudeAiOauth": {"accessToken": "at-a-1"} | held})
+    machine.store("a", stored)
+    payload = json.loads(login("a", 2))["claudeAiOauth"]
+    payload.pop(dropped, None)
+    live = json.dumps({"claudeAiOauth": payload})
+    machine.s._write_credentials(live)
+
+    said = " ".join(machine.s.switch_to("3", json_output=True)["warnings"])
+
+    assert machine.s._read_account_credentials("1", "a@example.com") == stored
+    assert live in machine.set_aside()
+    assert "is not shown to be the newer login" in said
+
+
+def test_a_switch_fills_a_recorded_slot_that_holds_no_login(machine):
+    machine.store("a", "{}")
+    live = login("a", 2)
+    machine.s._write_credentials(live)
+
+    machine.s.switch_to("3")
+
+    assert machine.holders(live) == "1"
+
+
+def test_a_switch_fills_in_the_recorded_slots_missing_uuid(machine):
+    data = machine.s._get_sequence_data()
+    del data["accounts"]["1"]["uuid"]
+    machine.s._write_json(machine.s.sequence_file, data)
+    live = login("a", 2)
+    machine.s._write_credentials(live)
+
+    machine.s.switch_to("3")
+
+    assert machine.s._get_sequence_data()["accounts"]["1"]["uuid"] == "uuid-a"
+    assert machine.holders(live) == "1"
+
+
+def test_a_switch_writes_nothing_into_a_recorded_slot_it_cannot_read(
+    machine, monkeypatch
+):
+    live = login("a", 2)
+    machine.s._write_credentials(live)
+    before = machine.stored()[1]
+    read = machine.s._read_account_credentials_ex
+
+    with monkeypatch.context() as unreadable:
+        unreadable.setattr(
+            machine.s, "_read_account_credentials_ex",
+            lambda num, *a, **k: ("", True) if num == "1" else read(num, *a, **k))
+        said = " ".join(machine.s.switch_to("3", json_output=True)["warnings"])
+
+    assert machine.stored()[1] == before
+    assert token_of(live) in machine.set_aside()
+    assert token_of(machine.s._read_credentials()) == "rt-c-1"
+    assert "is not shown to be the newer login" in said
+
+
+@pytest.mark.parametrize("recorded", ["a", "b"])
+@pytest.mark.parametrize("live", [
+    login("a", 2, expires=1_000, ids="b"),
+    login("a", 2, expires=1_000, stamp="a"),
+], ids=["ids-of-b", "stamped-a"])
+def test_a_usage_pass_never_spends_a_login_as_the_pinned_accounts(
+    machine, usage, live, recorded
+):
+    machine.stamp_backups()
+    machine.set_active(recorded)
+    machine.s._write_credentials(live)
+    before = machine.stored()
+
+    machine.s._fetch_active_usage("2", "b@example.com", live, "org-b")
+
+    usage.assert_not_called()
+    assert machine.stored() == before
+    assert machine.s._read_credentials() == live
+
+
+def test_a_rotated_login_its_stamp_proves_is_resynced_into_its_own_slot(machine):
+    machine.stamp_backups()
+    live = login("a", 2, stamp="a")
+    machine.s._write_credentials(live)
+
+    for who, num in (("b", "2"), ("a", "1")):
+        machine.s._resync_rotated_backup(
+            num, f"{who}@example.com", f"org-{who}", live)
+
+    assert machine.holders(live) == "1"
+
+
+@pytest.mark.parametrize("live", ["", emptied()], ids=["empty", "emptied"])
+def test_a_wiped_store_is_signed_in_again(machine, temp_home, live):
+    (temp_home / ".claude" / ".credentials.json").write_text(live)
+
+    with patch("claude_swap.signin.run", return_value=sign_in("a")):
+        machine.s.login_account("1", open_browser=True)
+
+    assert token_of(machine.s._read_credentials()) == "rt-a-9"
+
+
+@pytest.mark.parametrize("who, in_session", [("a", False), ("b", True)])
+def test_run_goes_by_whose_login_is_live(machine, monkeypatch, who, in_session):
+    launched = []
+    monkeypatch.setattr(session_mod.shutil, "which", lambda name: name)
+    monkeypatch.setattr(
+        session_mod.SessionManager, "setup_session",
+        lambda self, *a, **k: (
+            machine.s.backup_dir / "profile", SLOTS[who], f"{who}@example.com"))
+
+    def fake_exec(self, claude_bin, claude_args, env):
+        launched.append("CLAUDE_CONFIG_DIR" in env)
+        raise SystemExit(0)
+
+    monkeypatch.setattr(session_mod.SessionManager, "_exec", fake_exec)
+    machine.stamp_backups()
+    machine.s._write_credentials(login("a", 2, stamp="a"))
+
+    with pytest.raises(SystemExit):
+        session_mod.SessionManager(machine.s).run(SLOTS[who], [])
+
+    assert launched == [in_session]
+
+
+def test_an_export_takes_the_live_login_without_ids_or_the_pins_name(
+    machine, temp_home
+):
+    machine.stamp_backups()
+    machine.s._write_credentials(login("a", 2, ids="b", stamp="a"))
+    out = temp_home / "export.json"
+
+    transfer.export_accounts(machine.s, str(out))
+
+    entry = json.loads(out.read_text())["accounts"][0]
+    assert entry["email"] == "a@example.com"
+    assert entry["config"]["oauthAccount"]["emailAddress"] == "a@example.com"
+    exported = entry["credentials"]["claudeAiOauth"]
+    assert exported["refreshToken"] == "rt-a-2"
+    assert not {"accountUuid", "organizationUuid"} & set(exported)
+
+
+@pytest.mark.parametrize("pinned", [True, False])
+def test_under_a_pin_another_profile_refreshes_nothing(
+    machine, temp_home, monkeypatch, pinned
+):
+    """An expired backup is only fetched with when it may be refreshed."""
+    fetch = Mock(return_value=oauth.UsageOutcome(None))
+    monkeypatch.setattr(oauth, "try_fetch_usage_for_account", fetch)
+    if not pinned:
+        shutil.rmtree(machine.s.backup_dir / "pin-proxy")
+    other = temp_home / "other"
+    other.mkdir()
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(other))
+    stale = login("c", expires=1_000)
+    machine.store("c", stale)
+
+    machine.s._fetch_account_usage(
+        (3, "c@example.com", "Org C", "org-c", False, stale, ""))
+
+    assert fetch.called is not pinned
+
+
+# (requests, live reads, backup reads) of each command on upstream.
+@pytest.mark.parametrize("command, counts", [
+    ("list", (0, 1, 2)),
+    ("switch from an unmanaged name", (0, 3, 1)),
+    ("switch", (1, 3, 5)),
+    ("add", (1, 2, 2)),
+    ("login", (1, 0, 2)),
 ])
-def test_what_a_usage_collect_does_with_an_expired_live_login(
-    pinned_machine, monkeypatch, recorded, cell, ids, broken, kept
+def test_without_a_pin_folder_a_command_costs_what_it_did(
+    temp_home, monkeypatch, usage, command, counts
 ):
-    """The config names B whoever is live, so only a login proven B's is renewed
-    or replaced: its backup's lineage, or one the server confirmed (``told``).
-    Another lineage is copied aside first, and a failed copy keeps it unless the
-    renewed login is nowhere. The stamp proves it too, so a new process
-    repairs a failed live write. With A recorded, nothing is sent or changed."""
-    stamped = broken in ("live, new process", "another login")
-    usage = oauth.UsageOutcome(None)
-    renewed = oauth.RefreshOutcome(login("b", "renewed", stamped=stamped), None)
-    monkeypatch.setattr(oauth, "try_fetch_usage_for_account", Mock(return_value=usage))
-    refresh = Mock(return_value=renewed)
-    monkeypatch.setattr(oauth, "try_refresh_oauth_credentials", refresh)
-    pinned_machine.change_roster(lambda d: d.update(activeAccountNumber=recorded))
-    s = pinned_machine.s
-    if "backup" in broken:
-        s._write_account_credentials("2", "b@example.com", login("b", "own"))
-        monkeypatch.setattr(s, "_write_account_credentials", Mock(side_effect=OSError))
-    if "copy" in broken:
+    """A record from a shared settings file, and no pin ever run here."""
+    requests = Mock(side_effect=profile_of)
+    monkeypatch.setattr(LOOKUP, requests)
+    machine = Machine()
+    machine.pin()
+    shutil.rmtree(machine.s.backup_dir / "pin-proxy")
+    machine.name_in_config("a")
+    config = machine.s._get_claude_config_path()
+    if command == "switch from an unmanaged name":
+        config.write_text(json.dumps({"oauthAccount": identity("d")}))
+    # Indented, so that a config written again instead of stored shows.
+    config.write_text(json.dumps(json.loads(config.read_text()), indent=2))
+    machine.s._write_credentials(login("a", 2, ids="a"))
+    s = machine.s
+    live = Mock(side_effect=s._store._read_active_credentials)
+    backups = Mock(side_effect=s._store._read_account_credentials)
+    monkeypatch.setattr(s._store, "_read_active_credentials", live)
+    monkeypatch.setattr(s._store, "_read_account_credentials", backups)
+
+    with patch("claude_swap.signin.run", return_value=sign_in("c")):
+        {
+            "list": lambda: s.list_accounts(json_output=True),
+            "switch": lambda: s.switch_to("3", json_output=True),
+            "switch from an unmanaged name": lambda: s.switch_to(
+                "3", json_output=True),
+            "add": s.add_account,
+            "login": lambda: s.login_account("3", open_browser=True),
+        }[command]()
+
+    assert (requests.call_count, live.call_count, backups.call_count) == counts
+    if command == "switch":
+        assert machine.backup("1")["accountUuid"] == "uuid-a"
+    if command == "add":
+        assert s._read_account_config("1", "a@example.com") == config.read_text()
+
+
+@pytest.mark.parametrize("sources, stands", [
+    ({"file": True, "record": False}, True),
+    ({"file": False, "record": True}, True),
+    ({"file": True, "record": True, "cleared": True}, True),
+    ({"file": False, "record": True, "cleared": True}, False),
+    ({"file": False, "record": False}, False),
+])
+def test_what_makes_a_pin_stand(temp_home, monkeypatch, sources, stands):
+    monkeypatch.setattr(LOOKUP, silent)
+    machine = Machine()
+    machine.pin(**sources)
+    machine.s._write_credentials(login("a"))
+
+    assert machine.who_is_live() == ("a@example.com" if stands else "b@example.com")
+
+
+@pytest.mark.parametrize("case", [
+    "two slots carry the stamp", "no stamp", "a slot cannot be read",
+    "mcp sign-ins only", "degraded store", "degraded empty store",
+    "unreadable store", "unreadable file", "another secure store",
+])
+def test_nobody_is_named_without_a_proof(machine, monkeypatch, temp_home, case):
+    machine.stamp_backups()
+    live = login("a", 2, stamp="a")
+    if case == "two slots carry the stamp":
+        machine.store("c", login("c", stamp="a"))
+    elif case == "no stamp":
+        live = login("a", 2)
+    elif case == "a slot cannot be read":
+        read = machine.s._read_account_credentials_ex
         monkeypatch.setattr(
-            s._store, "_write_unclaimed_credential", Mock(side_effect=OSError))
-    if stamped:
-        for who, num in SLOTS.items():
-            backup = login(who, stamped=True)
-            s._write_account_credentials(num, f"{who}@example.com", backup)
-    live = login(*cell.split(), ids, stamped)
-    s._write_credentials(live)
-    roster, backups = s._get_sequence_data(), pinned_machine.backups()
-    if "told" in broken:
-        fingerprint = oauth.credential_fingerprint(live)
-        s._probe_verdicts[s._lineage_key("2", "b@example.com", fingerprint)] = True
-    if broken.startswith("live"):
-        with monkeypatch.context() as failing:
-            failing.setattr(s, "_write_credentials", Mock(side_effect=OSError))
-            s._fetch_active_usage("2", "b@example.com", live, "org-b")
-        if "new process" in broken:
-            s = ClaudeAccountSwitcher()
-    s._fetch_active_usage("2", "b@example.com", live, "org-b")
+            machine.s, "_read_account_credentials_ex",
+            lambda num, *a, **k: ("", True) if num == "3" else read(num, *a, **k))
+    elif case == "mcp sign-ins only":
+        live = json.dumps({"mcpOAuth": {"server": {}}})
+    elif case == "another secure store":
+        monkeypatch.setenv(
+            "CLAUDE_SECURESTORAGE_CONFIG_DIR", str(temp_home / "elsewhere"))
+    machine.s._write_credentials(live)
+    reads = {
+        "degraded store": ActiveCredentials(login("a"), False, True),
+        "degraded empty store": ActiveCredentials("", False, True),
+        "unreadable store": ActiveCredentials(None, True, True),
+        "unreadable file": ActiveCredentials(None, False, False),
+    }
+    if case in reads:
+        monkeypatch.setattr(
+            machine.s, "_read_active_credentials", lambda: reads[case])
 
-    assert json.loads(s._read_credentials())["claudeAiOauth"]["refreshToken"] == kept
-    token = json.loads(live)["claudeAiOauth"]["refreshToken"]
-    aside = any(
-        token in s._store._read_unclaimed_credential(entry)[0]
-        for entry in s.list_unclaimed_credentials()
-    )
-    assert aside is (broken in ("live", "live, new process", "told"))
-    assert s._get_sequence_data() == roster
-    if recorded == 1 or (broken in ("", "another login") and kept == token):
-        assert pinned_machine.backups() == backups
-        refresh.assert_not_called()
+    assert machine.who_is_live() == "an unknown account"
+    assert machine.s.status(json_output=True)["active"] == {
+        "email": "an unknown account", "managed": False}
 
 
-def test_a_stamp_on_a_login_is_not_its_identity(pinned_machine, monkeypatch):
-    s = pinned_machine.s
-    s._write_credentials(login("a", "held", "b"))
-    assert s.live_login_account(s._get_current_account()) == ("a@example.com", "org-a")
+def test_a_logged_out_config_names_nobody(machine):
+    machine.s._get_claude_config_path().write_text("{}")
+
+    assert machine.s._get_current_account() is None
+
+
+def test_a_pin_before_the_first_account_names_nobody(machine):
+    machine.s.sequence_file.unlink()
+
+    assert machine.who_is_live() == "an unknown account"
+
+
+def test_after_a_clear_the_name_is_believed_and_the_ids_are_not(
+    temp_home, monkeypatch
+):
+    monkeypatch.setattr(LOOKUP, silent)
+    machine = Machine()
+    machine.pin(file=False, cleared=True)
+    machine.name_in_config("a")
+    live = login("a", 2, ids="c")
+    machine.s._write_credentials(live)
+
+    machine.s.switch_to("2")
+
+    assert machine.holders(live) == ""
+    assert token_of(live) in machine.set_aside()
+
+
+def test_an_adopted_session_login_is_stored_without_ids(machine, monkeypatch):
+    s = machine.s
     monkeypatch.setattr("claude_swap.session.profile_is_quiescent", lambda _: True)
     monkeypatch.setattr("claude_swap.session.read_session_identity", lambda _: {})
-    profile = login("a", "renewed", "b")
+    profile = login("a", 2, ids="b")
     monkeypatch.setattr(s, "_session_profile_ahead", lambda *_: profile)
 
     assert s._adopt_session_credential_locked("1", "a@example.com", "org-a")
 
-    assert "accountUuid" not in pinned_machine.backups()["1"]
+    assert "accountUuid" not in machine.backup("1")
 
 
-@pytest.mark.parametrize("settings, local, expected", [
-    ({"remoteControl": RECORD}, None, ("b@example.com", "org-b")),
-    ({"remoteControl": RECORD},
-     {"remoteControl": {"pinnedEmail": "c@example.com"}},
-     ("c@example.com", "org-b")),
-    ({"remoteControl": {"pinnedEmail": "b@example.com"}}, None,
-     ("b@example.com", "")),
-    ({"remoteControl": {"pinnedEmail": 5}}, None, None),
-    ("{not json", None, None),
-])
-def test_the_pin_record(temp_home, settings, local, expected):
-    s = ClaudeAccountSwitcher()
-    s._setup_directories()
-    for name, content in (("settings.json", settings), ("settings.local.json", local)):
-        if content is not None:
-            text = content if isinstance(content, str) else json.dumps(content)
-            (s.backup_dir / name).write_text(text)
+def test_a_login_without_ids_is_stored_as_it_came(machine):
+    spaced = json.dumps(json.loads(login("a", 2)), indent=2)
 
-    assert pin.pinned_identity(s) == expected
+    machine.store("a", spaced)
+
+    assert machine.s._read_account_credentials("1", "a@example.com") == spaced
 
 
-@pytest.mark.parametrize("row, named, ids, stripped", [
-    ("gone", "b", "b", True),
-    ("no uuid", "b", "b", True),
-    ("gone", "a", "a", False),
-    ("whole", "b", "a", False),
-])
-def test_whose_ids_are_the_pinned_ones(temp_home, row, named, ids, stripped):
-    """The roster says which uuid is the pinned account's, else the config
-    while it names that account. A colleague in its organization keeps theirs."""
-    machine = Machine()
-    machine.pin()
-    if row != "whole":
-        machine.change_roster(
-            lambda data: data["accounts"].pop("2") if row == "gone"
-            else data["accounts"]["2"].update(uuid="")
-        )
-    machine.name_in_config(named, "org-b")
-    colleague = login("a", "renewed", ids).replace("org-a", "org-b")
+def test_a_view_proves_a_stamp_from_the_cached_reads(machine, monkeypatch):
+    """The other slots are read again only beside the one whose stamp fits."""
+    machine.stamp_backups()
+    machine.s._write_credentials(login("c", 2, stamp="c"))
+    read = Mock(side_effect=machine.s._store._read_account_credentials)
+    monkeypatch.setattr(machine.s._store, "_read_account_credentials", read)
 
-    machine.s._write_account_credentials("1", "a@example.com", colleague)
+    assert machine.who_is_live() == "c@example.com"
 
-    assert ("accountUuid" not in machine.backups()["1"]) is stripped
+    # Each slot for the lineage and for the stamp, A and B again beside C.
+    assert sorted(call.args[0] for call in read.call_args_list) == list(
+        "11122233")
+    assert all(call.kwargs["cached"] for call in read.call_args_list)
 
 
-def test_a_login_without_ids_reads_no_settings(monkeypatch):
-    monkeypatch.setattr(pin, "pinned_identity", lambda _: pytest.fail("read"))
+@pytest.mark.parametrize("stored, recorded", [
+    (None, "uuid-a"), ("uuid-old", "uuid-a"), (None, None),
+], ids=["no-uuid", "old-uuid", "no-uuid-anywhere"])
+def test_add_names_the_rosters_uuid_over_a_stored_config(
+    machine, stored, recorded
+):
+    kept = identity("a") | {"displayName": "Stored A", "accountUuid": stored}
+    if stored is None:
+        del kept["accountUuid"]
+    machine.s._write_account_config(
+        "1", "a@example.com", json.dumps({"oauthAccount": kept}))
+    data = machine.s._get_sequence_data()
+    if recorded is None:
+        del data["accounts"]["1"]["uuid"]
+    machine.s._write_json(machine.s.sequence_file, data)
 
-    assert pin.without_pinned_ids(None, login("a")) == login("a")
+    machine.s.add_account()
+
+    named = json.loads(machine.stored()[2]["1"])["oauthAccount"]
+    assert named == identity("a") | {
+        "displayName": "Stored A", "accountUuid": recorded or ""}
+
+
+@pytest.mark.parametrize("slot", [None, 4])
+@pytest.mark.parametrize("who", ["a", "b"])  # b: the pinned account's own login
+def test_add_keeps_the_account_id_an_old_row_lacks(machine, who, slot):
+    data = machine.s._get_sequence_data()
+    del data["accounts"][SLOTS[who]]["uuid"]
+    machine.s._write_json(machine.s.sequence_file, data)
+    machine.s._write_credentials(login(who))
+
+    machine.s.add_account(slot=slot, assume_yes=True)
+
+    num = str(slot or SLOTS[who])
+    rows, _, configs = machine.stored()
+    assert json.loads(configs[num])["oauthAccount"]["accountUuid"] == f"uuid-{who}"
+    if slot:
+        assert rows[num]["uuid"] == f"uuid-{who}"
+
+
+def test_add_never_fills_a_missing_id_with_the_pinned_accounts(machine):
+    """The slot's stored config, where the id would come from, cannot be read."""
+    data = machine.s._get_sequence_data()
+    del data["accounts"]["1"]["uuid"]
+    machine.s._write_json(machine.s.sequence_file, data)
+    (machine.s.configs_dir / ".claude-config-1-a@example.com.json").write_bytes(
+        b"\xff")
+    machine.s._write_credentials(login("a"))
+
+    machine.s.add_account()
+
+    assert json.loads(machine.stored()[2]["1"])["oauthAccount"]["accountUuid"] == ""
+
+
+def test_add_of_the_pinned_account_keeps_what_the_config_says_of_it(machine):
+    named = identity("b") | {"displayName": "Live B"}
+    machine.s._get_claude_config_path().write_text(
+        json.dumps({"oauthAccount": named}))
+    machine.s._write_credentials(login("b"))
+
+    machine.s.add_account()
+
+    assert json.loads(machine.stored()[2]["2"])["oauthAccount"] == named

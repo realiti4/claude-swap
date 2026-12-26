@@ -81,6 +81,7 @@ def make_account(
     email: str | None = None,
     alias: str = "",
     disabled: bool = False,
+    access_token_fp: str | None = None,
 ) -> AccountSnapshot:
     return AccountSnapshot(
         number=str(number),
@@ -93,6 +94,7 @@ def make_account(
         usage=entry if entry is not None else make_entry(),
         alias=alias,
         disabled=disabled,
+        access_token_fp=access_token_fp,
     )
 
 
@@ -439,12 +441,18 @@ class TestSnapshotSource:
         assert fake.fetch_sets == [set()]
 
     def test_expired_sentinel_retained_until_fetched_at_advances(self, tmp_path):
+        # The credential is still the rejected bytes (same access_token_fp on
+        # both passes): the worker just has not produced a new fetch yet.
         expired = make_account(
             1,
             active=True,
             entry=make_usage_at(100.0, sentinel=USAGE_TOKEN_EXPIRED),
+            access_token_fp="fp-rejected",
         )
-        fresh_same_stamp = make_account(1, active=True, entry=make_usage_at(100.0))
+        fresh_same_stamp = make_account(
+            1, active=True, entry=make_usage_at(100.0),
+            access_token_fp="fp-rejected",
+        )
         fresh_new_stamp = make_account(1, active=True, entry=make_usage_at(101.0))
         fake, source = self._source(tmp_path, [expired])
 
@@ -452,6 +460,25 @@ class TestSnapshotSource:
         fake._accounts = [fresh_same_stamp]
         assert source.take(store_only=True).accounts[0].usage.sentinel == USAGE_TOKEN_EXPIRED
         fake._accounts = [fresh_new_stamp]
+        assert source.take(store_only=True).accounts[0].usage.sentinel is None
+
+    def test_expired_sentinel_clears_once_credential_is_healthy_again(self, tmp_path):
+        # Claude Code refreshed the rejected credential (a new fingerprint)
+        # while a 429 backoff held `fetched_at` still: the badge must go.
+        expired = make_account(
+            1,
+            active=True,
+            entry=make_usage_at(100.0, sentinel=USAGE_TOKEN_EXPIRED),
+            access_token_fp="fp-rejected",
+        )
+        healthy_same_stamp = make_account(
+            1, active=True, entry=make_usage_at(100.0),
+            access_token_fp="fp-refreshed",
+        )
+        fake, source = self._source(tmp_path, [expired])
+
+        assert source.take().accounts[0].usage.sentinel == USAGE_TOKEN_EXPIRED
+        fake._accounts = [healthy_same_stamp]
         assert source.take(store_only=True).accounts[0].usage.sentinel is None
 
     def test_expired_sentinel_clears_on_superseding_sentinel(self, tmp_path):
@@ -1135,6 +1162,39 @@ class TestDashboard:
             await pilot.press("n")
             await settle(pilot)
             assert not fake.calls
+
+    async def test_an_unexpected_sign_in_error_keeps_the_dashboard_open(
+        self, tmp_path, monkeypatch
+    ):
+        """Reported like the error of any other action, once the app has the
+        terminal back."""
+        import contextlib
+
+        fake = FakeSwitcher([make_account(1, active=True)], tmp_path)
+        app = make_app(fake)
+        resumed: list[bool] = []
+
+        @contextlib.contextmanager
+        def suspend():
+            yield
+            resumed.append(True)
+
+        def login_account():
+            raise OSError(28, "No space left on device")
+
+        monkeypatch.setattr(app, "suspend", suspend)
+        monkeypatch.setattr(fake, "login_account", login_account)
+        async with app.run_test(size=(100, 32)) as pilot:
+            await settle(pilot)
+            app._on_signin_confirm(True)
+            await settle(pilot)
+            from claude_swap.tui.dashboard import DashboardScreen
+
+            assert resumed == [True]
+            assert isinstance(app.screen, DashboardScreen)
+            assert [n.message for n in app._notifications] == [
+                "Action failed: [Errno 28] No space left on device"
+            ]
 
     async def test_sign_in_where_the_terminal_cannot_be_handed_over(self, tmp_path):
         """No sign-in is started; the notice names the command to run."""
