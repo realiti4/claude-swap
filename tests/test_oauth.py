@@ -3094,3 +3094,72 @@ class TestLoginExpiresAtIso:
     ])
     def test_anything_but_a_positive_epoch_is_unknown(self, creds):
         assert oauth.login_expires_at_iso(creds) is None
+
+
+@pytest.mark.no_policy_limits_fake
+class TestThePolicyFetchActuallyCarriesItsBudget:
+    """THE ONE LINE THAT DELIVERS THE BUDGET.
+
+    `_perform_switch` blocks on this fetch after its locked body returns, so
+    the timeout bounds the tail of a switch. The seam and the call site have
+    their own tests, but those spy on `fetch_policy_limits` itself and never
+    on what it hands `open_no_redirect`, so a literal in place of
+    `timeout=timeout_s` passes all of them. A seam that passes 2.0 to a
+    function that ignores it is a budget in name only.
+    """
+
+    def _run(self, monkeypatch, timeout_s):
+        import claude_swap.oauth as oauth
+
+        seen = {}
+
+        class _Resp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def read(self):
+                return b"{}"
+
+        def _fake_urlopen(req, timeout=None, **_kw):
+            seen["timeout"] = timeout
+            return _Resp()
+
+        monkeypatch.setattr(oauth.urllib.request, "urlopen", _fake_urlopen)
+        oauth.fetch_policy_limits("tok", timeout_s=timeout_s)
+        return seen
+
+    def test_the_caller_s_budget_reaches_urlopen(self, monkeypatch):
+        assert self._run(monkeypatch, 0.25)["timeout"] == 0.25, (
+            "the request went out on some other deadline, so the switch can "
+            "block for longer than the budget it was given")
+
+    def test_a_second_value_proves_it_is_not_hardcoded(self, monkeypatch):
+        """THE CONTROL. One value can be matched by a literal that happens to
+        agree; two cannot."""
+        assert self._run(monkeypatch, 3.5)["timeout"] == 3.5
+
+
+@pytest.mark.no_policy_limits_fake
+class TestThePolicyFetchFollowsNoRedirect:
+    """The login's token goes to the policy address only, and what another
+    address answers is never taken for the organization's policy."""
+
+    def test_a_redirect_is_no_answer_and_reaches_no_second_address(
+        self, real_open_no_redirect, monkeypatch
+    ):
+        import urllib.request
+
+        # The suite replaces urlopen with a guard. A request sent through
+        # urlopen has to meet the opener it stands in for, or it would fail
+        # here for the guard's reason rather than follow the redirect.
+        stock = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        monkeypatch.setattr(oauth.urllib.request, "urlopen", stock.open)
+        policy = (200, b'{"restrictions": {}}')
+        with _redirecting_pair(302, elsewhere_answer=policy) as (url, received):
+            monkeypatch.setattr(oauth, "_POLICY_LIMITS_URL", url)
+            document = oauth.fetch_policy_limits("tok", timeout_s=5)
+        assert received == {"first": ["Bearer tok"], "elsewhere": []}
+        assert document is None
