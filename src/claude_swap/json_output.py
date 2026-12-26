@@ -334,7 +334,7 @@ def usage_failure_fields(
     """Additive ``usageError``/``usageRetryAt`` fields for a row that is
     ``unavailable`` with nothing else to say for itself: the last fetch
     failure by kind (``http-429``, ``timeout``, ...) and, while the store is
-    backing off from it, when the next attempt is due. Every other status
+    waiting after it, when the next attempt is due. Every other status
     already explains the null ``usage``, so nothing is added to it."""
     if status != "unavailable" or not last_error:
         return {}
@@ -403,8 +403,8 @@ def account_row(
     subscription_plan: dict | None = None,
     usable_at: str | None = None,
 ) -> dict:
-    """A full account row for ``--list``. ``backoff_until`` is the live
-    backoff only; a lapsed one is the caller's to withhold. ``usable_at`` is
+    """A full account row for ``--list``. ``backoff_until`` is a wait still
+    ahead; a lapsed one is the caller's to withhold. ``usable_at`` is
     ``oauth.Availability.resets_at`` for an account at its limit."""
     status, usage = usage_fields(usage_entry, usage_fetched_at)
     row = {

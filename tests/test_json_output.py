@@ -801,6 +801,31 @@ class TestAccountRowFailure:
         assert row["usageError"] == "http-429"
         assert row["usageRetryAt"] == "2027-01-15T08:00:00Z"
 
+    def test_a_no_plan_row_reports_the_end_of_its_day_long_plan(
+        self, temp_home: Path, mock_claude_config: Path,
+        sample_sequence_data: dict,
+    ):
+        from claude_swap.poll_policy import NO_PLAN_ERROR
+        from claude_swap.usage_store import UsageEntry
+
+        sample_sequence_data["accounts"]["1"]["email"] = "test@example.com"
+        active_creds = json.dumps({"claudeAiOauth": {"accessToken": "sk-active"}})
+        switcher = ClaudeAccountSwitcher()
+        switcher._setup_directories()
+        switcher._write_json(switcher.sequence_file, sample_sequence_data)
+        # The backoff has lapsed; the plan is what holds the next ask.
+        entry = UsageEntry(last_error=NO_PLAN_ERROR, next_poll_at=4_000_000_000.0)
+
+        with patch.object(switcher, "_read_active_credentials",
+                          return_value=ActiveCredentials(active_creds, False)), \
+             patch.object(switcher, "_active_account_usage", return_value=(entry, None)), \
+             patch.object(switcher, "_collect_usage_entries",
+                          return_value={"1": entry, "2": entry}):
+            rows = [switcher.status(json_output=True)["active"]]
+            rows += switcher.list_accounts(json_output=True)["accounts"]
+
+        assert [r.get("usageRetryAt") for r in rows] == ["2096-10-02T07:06:40Z"] * 3
+
     def test_lapsed_backoff_leaves_only_the_error(self):
         row = account_row(2, "b@example.com", "", "", False, None, last_error="timeout")
         assert row["usageError"] == "timeout"

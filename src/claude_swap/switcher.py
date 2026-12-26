@@ -7154,6 +7154,10 @@ class ClaudeAccountSwitcher:
                 # gap to idle-hold over. The fetch path refreshes the token
                 # once the hold lapses.
                 continue
+            if entries[num].no_plan_until(now) is not None:
+                # A day is too long to idle-hold: the row reads like any
+                # failing one, so the engine can leave the account.
+                continue
             active_oauth = oauth.extract_oauth_data(info[5])
             if active_oauth and oauth.is_oauth_token_expired(
                 active_oauth.get("expiresAt")
@@ -7499,7 +7503,11 @@ class ClaudeAccountSwitcher:
             before = pre.get(num)
             recent_429 = before is not None and before.recent_429(now)
             plans[num] = poll_policy.plan_after_fetch(
-                prev_interval_s=before.poll_interval_s if before else None,
+                # A no-plan row's day-long interval is not a cadence to halve
+                # or grow from: its first success starts from the default.
+                prev_interval_s=None
+                if before is None or before.last_error == poll_policy.NO_PLAN_ERROR
+                else before.poll_interval_s,
                 prev_usage=before.last_good if before else None,
                 new_usage=rec.usage,
                 is_active=bool(info_by_num[num][4]),
@@ -7820,9 +7828,7 @@ class ClaudeAccountSwitcher:
                     usage_age_s=entry.age_s,
                     last_good_usage=entry.last_good,
                     last_error=entry.last_error,
-                    backoff_until=(
-                        entry.backoff_until if entry.in_backoff(now) else None
-                    ),
+                    backoff_until=entry.retry_at(now),
                     alias=alias,
                     disabled=self._disabled_from_data(seq_data, str(num)),
                     policy=self._policy_from_data(seq_data, str(num)),
@@ -8118,8 +8124,7 @@ class ClaudeAccountSwitcher:
             )
             now = self._usage_store.clock()
             active.update(usage_failure_fields(
-                status, entry.last_error,
-                entry.backoff_until if entry.in_backoff(now) else None,
+                status, entry.last_error, entry.retry_at(now),
             ))
         return {
             "schemaVersion": SCHEMA_VERSION,
