@@ -283,6 +283,16 @@ def _once_pinned(switcher):
         account.get("accountUuid"), account.get("organizationUuid") or "") in listed
 
 
+def names_once_pinned(switcher, identity: tuple[str, str, str]) -> bool:
+    """Whether ``identity``, what this terminal's config names, is an account
+    once pinned here that nothing on this machine shows the live login to be.
+    A clear can leave such a name."""
+    email, org, uuid = identity
+    named = {"emailAddress": email, "organizationUuid": org, "accountUuid": uuid}
+    return _once_pinned(switcher)(named) and not _same_account(
+        named, _login_names(switcher).get(get_global_config_path()))
+
+
 def _config_names_the_pin(switcher, current, pinned: tuple[str, str]) -> bool:
     """`_names`, in the call the package makes."""
     return _names(switcher, pinned)(current)

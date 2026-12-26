@@ -4978,10 +4978,12 @@ class ClaudeAccountSwitcher:
         server was asked about (None when it was not asked).
 
         ``identity`` is what ``.claude.json`` names, and it answers unless it
-        names the pinned account: it does so whoever signed in, so only the
-        server can tell. No lock is held here.
+        names the pinned account, which it does whoever signed in, or one
+        pinned before that nothing shows to be logged in. Only the server can
+        tell then. No lock is held here.
         """
-        if pin.pinned_identity(self) != identity[:2]:
+        pinned = pin.pinned_identity(self) == identity[:2]
+        if not pinned and not pin.names_once_pinned(self, identity):
             return identity, None
         creds = self._read_capture_credentials()
         if not creds:
@@ -4995,8 +4997,12 @@ class ClaudeAccountSwitcher:
         org_uuid = profile.get("organizationUuid")
         if not email or org_uuid is None:
             raise ConfigError(
-                f"The Claude config names {identity[0]}, the pinned account, "
-                "whichever account is logged in, and the server could not say "
+                f"The Claude config names {identity[0]}, "
+                + ("the pinned account, whichever account is logged in"
+                   if pinned else
+                   "an account pinned here before, which a cleared pin can "
+                   "leave behind")
+                + ", and the server could not say "
                 "whose login this is. Nothing was changed. The login may have "
                 "expired: start Claude Code once or log in again. Otherwise "
                 "run the command again when the server can be reached."

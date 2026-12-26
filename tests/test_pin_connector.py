@@ -14,6 +14,7 @@ from unittest.mock import patch
 import pytest
 
 from claude_swap import claude_locks, cli, oauth, pin
+from claude_swap.exceptions import ClaudeSwitchError
 from claude_swap.locking import FileLock
 from claude_swap.session import SessionManager
 from claude_swap.switcher import ClaudeAccountSwitcher
@@ -648,6 +649,49 @@ def test_removing_the_pinned_account_goes_through_a_clear_that_names_nobody(
     assert pin.run(switcher, None, clear=True) == 0
     assert read(path)["oauthAccount"] == who("1")
     assert pin._raw_pin_record(switcher) is None
+
+
+def left_by_a_clear(switcher, port, monkeypatch, login: str) -> None:
+    """``login`` is signed in and the server says nothing: the clear leaves the
+    config naming slot 2, the old pin."""
+    add_third_slot(switcher)
+    sign_in(switcher, login)
+    path = switcher._get_claude_config_path()
+    wire(switcher, path, port())
+    server(monkeypatch, {})
+    assert pin.run(switcher, None, clear=True) == 0
+    assert read(path)["oauthAccount"] == who("2")
+
+
+@pytest.mark.parametrize("slot", [None, 2])
+# A third account's new login, and the old pin's own.
+@pytest.mark.parametrize("login, owner", [("3x", "3"), ("2x", "2")])
+def test_add_after_a_clear_asks_whose_login_the_left_name_covers(
+        switcher, port, monkeypatch, login, owner, slot):
+    left_by_a_clear(switcher, port, monkeypatch, login)
+    before = {num: stored(switcher, num) for num in "123"}
+
+    with pytest.raises(ClaudeSwitchError) as refused:
+        switcher.add_account(slot=slot, assume_yes=True)
+
+    assert {num: stored(switcher, num) for num in "123"} == before
+    said = str(refused.value)
+    assert "pinned here before" in said
+    assert "run the command again when the server can be reached" in said
+    assert "cswap pin" not in said
+
+    server(monkeypatch, {f"sk-{login}": says(owner)})
+    switcher.add_account()
+    after = {num: stored(switcher, num) for num in "123"}
+    assert f"rt-{login}" in after.pop(owner)
+    assert after == {num: before[num] for num in after}
+
+
+def test_add_takes_a_left_name_that_the_stored_login_shows(
+        switcher, port, monkeypatch):
+    left_by_a_clear(switcher, port, monkeypatch, "2")
+    switcher.add_account()
+    assert read(switcher.sequence_file)["activeAccountNumber"] == 2
 
 
 def pin_args(argv, *, prog):
