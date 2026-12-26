@@ -1403,6 +1403,12 @@ class AutoSwitchEngine:
             return TickOutcome.NO_ACTION
 
         # -- candidate selection ------------------------------------------
+        # Refresh due subscription plans first (own TTL, store-paced, no lock
+        # held), so a lapsed account leaves rotation and a renewed one rejoins.
+        try:
+            self.switcher.refresh_subscription_plans()
+        except Exception:
+            _logger.debug("plan refresh before candidate selection failed", exc_info=True)
         switchable = self.switcher.switchable_account_numbers()
         candidates = [
             num

@@ -19,6 +19,7 @@ import pytest
 
 from claude_swap import macos_keychain
 from claude_swap import oauth
+from claude_swap import subscription
 from claude_swap.json_output import USAGE_FOREIGN_CREDENTIAL, USAGE_TOKEN_EXPIRED
 from claude_swap.exceptions import (
     AccountNotFoundError,
@@ -7674,6 +7675,39 @@ class TestSwitchSkipsBrokenSlots:
         assert s._account_is_switchable("3") is False
         # Stale sequence reference to a missing account record.
         assert s._account_is_switchable("99") is False
+
+    def test_lapsed_plan_held_out_of_rotation_until_renewed(self, temp_home: Path):
+        s = self._setup(temp_home)
+        self._seed(s, 1, "a@example.com")
+        self._seed(s, 2, "b@example.com")
+        self._seed(s, 3, "c@example.com")
+        lapsed = {
+            "tier": subscription.FREE_TIER,
+            "subscriptionStatus": "canceled",
+            "billingType": "none",
+        }
+        active = {
+            "tier": "default_claude_max_5x",
+            "subscriptionStatus": "active",
+            "billingType": "stripe_subscription",
+        }
+        store = s._subscription_store()
+        now = time.time()
+        # Slot 3 is never read: an unknown plan must not block it.
+        store.save({
+            subscription.identity_key("a@example.com", ""): {"plan": active, "fetchedAt": now},
+            subscription.identity_key("b@example.com", ""): {"plan": lapsed, "fetchedAt": now},
+        })
+
+        assert s.lapsed_account_numbers() == {"2"}
+        assert s.switchable_account_numbers() == ["1", "3"]
+        assert s.is_account_disabled("2") is False
+
+        store.save({
+            subscription.identity_key("b@example.com", ""): {"plan": active, "fetchedAt": now},
+        })
+        assert s.lapsed_account_numbers() == set()
+        assert s.switchable_account_numbers() == ["1", "2", "3"]
 
     def test_rotation_skips_broken_next_slot(self, temp_home: Path, capsys):
         """Three accounts, active=1, slot 2 broken — rotation must land on 3."""
