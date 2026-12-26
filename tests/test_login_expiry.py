@@ -191,7 +191,7 @@ class TestCliList:
     def test_quarantined_block_says_it_once(self):
         now = time.time()
         lines = _usage_entry_lines(UsageEntry(sentinel=USAGE_RELOGIN_REQUIRED), now - 60)
-        assert lines[0].startswith("re-login needed")
+        assert lines[0].startswith("re-login may be needed")
         assert len(lines) == 1
 
     def test_age_note_stays_on_the_last_usage_row(self):
@@ -248,7 +248,7 @@ class TestCardAndMiniRow:
         )
         lines = widgets.account_card_text(acc, 100, now=now).plain.splitlines()
         assert "re-login" not in lines[0]
-        assert lines[1].lstrip().startswith("⚠ re-login needed")
+        assert lines[1].lstrip().startswith("⚠ re-login may be needed")
         mini = widgets.mini_account_text(acc, now).plain
         assert mini.count("re-login") == 1
 

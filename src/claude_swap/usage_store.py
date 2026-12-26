@@ -213,19 +213,35 @@ RETRY_AFTER_MARGIN_S = 900.0
 # the cap silently shorten the margin.
 RETRY_AFTER_FLOOR_CAP_S = 4500.0
 
-# A dead refresh-token lineage (the token endpoint answered ``invalid_grant``,
-# e.g. "Refresh token not found or invalid") can never recover on its own —
-# only a re-login helps. One such answer is already definitive: the server
-# explicitly rejected the grant, which no transient 429/timeout/network blip
-# does, so there is nothing to gain by retrying (and each retry with a dead
-# token just draws a fresh 401/429). At this many strikes the account is
-# quarantined: no more fetches, and the collector surfaces "re-login needed".
-# (``reserve``'s ``struck_ok`` is how a replacement login gets its attempt.)
-# A single success — or a credential refresh via login/add — resets the count
-# and lifts the quarantine. Raise to 2 if a buffer against a one-off
-# misclassification is ever wanted; the trade-off is a ~10-min-slower verdict
-# (the failure backoff between the two strikes).
+# A refused grant (``invalid_grant``) never recovers on its own: only a new
+# login, or the live client rotating past the struck generation, replaces it.
+# No timeout or 429 produces it, and each retry with a dead token draws another
+# 401/429. At this many strikes the slot is quarantined until a success, a new
+# credential or a rotation off the struck generation; ``reserve``'s
+# ``struck_ok`` gives a replacement login its attempt. A row with a reading
+# needs a second refusal (``_strike_is_suspected_race``).
 AUTH_DEAD_STRIKES = 1
+
+
+def _strike_is_suspected_race(
+    strikes: int, fetched_at: float | None, struck_fp: str | None
+) -> bool:
+    """Whether to doubt this row's first strike because the row has a reading.
+
+    A concurrent client can rotate a token between cswap's read and its POST,
+    so one retry settles it: a success clears the count, a second strike
+    condemns, a transient failure changes nothing. The reading's age does not
+    matter, and an adopted reading newer than the strike says nothing about
+    this machine's login. A row with no ``fetchedAt`` gets no doubt. Nor does
+    a ``sha256-full:`` strike: that credential has no refresh token, so no
+    request was sent for another client to race.
+    """
+    return (
+        strikes <= AUTH_DEAD_STRIKES
+        and fetched_at is not None
+        and not (struck_fp or "").startswith("sha256-full:")
+    )
+
 
 # Fetch errors that prove the stored credential is permanently unusable (vs.
 # transient 429/timeout/network). Only these advance the dead-token strike
@@ -295,7 +311,7 @@ class UsageEntry:
     # passed, giving the saturated rolling-hour window time to age out.
     last_429_at: float | None = None
     # Consecutive permanent-auth failures (``invalid_grant``). At or above
-    # AUTH_DEAD_STRIKES the token is treated as dead: see ``token_dead``.
+    # AUTH_DEAD_STRIKES the token can be treated as dead: see ``token_dead``.
     auth_dead_strikes: int = 0
     # Fingerprint of the generation the strikes condemned (absent on legacy
     # rows → strikes bind unconditionally). See ``token_dead``.
@@ -370,8 +386,10 @@ class UsageEntry:
         """Whether the stored credential's refresh-token lineage is provably dead.
 
         True once ``invalid_grant`` has recurred ``threshold`` times without an
-        intervening success. Such an account is quarantined: not fetched (see
-        ``due_candidate`` and the collector) and surfaced as "re-login needed".
+        intervening success; a row with a reading needs a second refusal (see
+        ``_strike_is_suspected_race``). Such an account is quarantined: not
+        fetched (see ``due_candidate`` and the collector) and surfaced as
+        "re-login may be needed".
 
         Strikes condemn the GENERATION that was POSTed, not the slot: when
         the caller passes the currently-stored credential's fingerprint and
@@ -381,6 +399,10 @@ class UsageEntry:
         before fingerprints were recorded binds unconditionally.
         """
         if self.auth_dead_strikes < threshold:
+            return False
+        if _strike_is_suspected_race(
+            self.auth_dead_strikes, self.fetched_at, self.struck_fingerprint
+        ):
             return False
         if (
             stored_fp is not None
@@ -397,7 +419,16 @@ class UsageEntry:
         (≤ ``STALE_OK_S``, or ``trust_extended`` for deliberate staleness);
         else None (unknown). Display code reads ``last_good``/``age_s``
         directly instead — it may show older data, annotated with its age.
+
+        A struck row is unknown even while the strike is doubted: the doubt
+        keeps the slot fetchable, not a basis for a switch. That covers "token
+        expired" too, which would hold the engine on a refused active slot.
         """
+        # Imported here: json_output imports models, which imports this module.
+        from claude_swap.json_output import USAGE_TOKEN_EXPIRED
+
+        if self.auth_dead_strikes and self.sentinel in (None, USAGE_TOKEN_EXPIRED):
+            return None
         if self.sentinel is not None:
             return self.sentinel
         if (
@@ -1392,7 +1423,17 @@ def _row_eligible(
     """Fetch eligibility of a stored row, evaluated under the write lock
     (see :meth:`UsageStore.reserve` for the two caller modes and
     ``struck_ok``)."""
-    if not struck_ok and int(row.get("authDeadStrikes") or 0) >= AUTH_DEAD_STRIKES:
+    # A suspected race stays eligible: only a fetch can clear the strike.
+    # Backoff below paces the retry.
+    if (
+        not struck_ok
+        and int(row.get("authDeadStrikes") or 0) >= AUTH_DEAD_STRIKES
+        and not _strike_is_suspected_race(
+            int(row.get("authDeadStrikes") or 0),
+            _num_or_none(row.get("fetchedAt")),
+            row.get("struckFingerprint"),
+        )
+    ):
         return False
     backoff_until = _num_or_none(row.get("backoffUntil"))
     if backoff_until is not None and now < backoff_until:

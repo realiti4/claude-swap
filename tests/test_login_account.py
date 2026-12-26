@@ -19,7 +19,9 @@ from claude_swap.exceptions import (
     SwitchError,
     ValidationError,
 )
+from claude_swap.oauth import credential_fingerprint
 from claude_swap.switcher import ClaudeAccountSwitcher
+from claude_swap.usage_store import FetchRecord
 
 REQUIRE_CODE_INPUT = signin.require_code_input
 
@@ -434,6 +436,29 @@ def test_the_live_account_with_a_healthy_login_is_left_alone(
     assert "the new sign-in was not saved" in out
     assert "private window" in out
     assert "cswap login 1" in out
+
+
+def test_one_refused_refresh_is_enough_to_replace_the_live_accounts_login(
+    temp_home: Path,
+):
+    """A row with a reading gets a second try from the collectors. A login in
+    hand does not wait for it."""
+    s = _switcher(temp_home)
+    s._write_credentials(_creds("old1"))
+    ident = {"1": ("a@example.com", "org-a")}
+    s._usage_store.record(
+        {"1": FetchRecord(usage={"five_hour": {"pct": 1.0}})}, ident
+    )
+    s._usage_store.record({"1": FetchRecord(
+        error="invalid_grant",
+        struck_fp=credential_fingerprint(_creds("old1")),
+    )}, ident)
+    assert not s._usage_store.entries(ident)["1"].token_dead()  # premise
+
+    with patch.object(s, "_activate_stored_login"):
+        _login(s, _sign_in(*A))
+
+    assert s._read_account_credentials("1", "a@example.com") == _creds("new")
 
 
 def test_renewing_the_live_account_rewrites_the_live_login_from_the_slot(

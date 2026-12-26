@@ -645,17 +645,17 @@ def import_accounts(
                     # blob has no refresh token and fingerprints by content.
                     _eprint(
                         "  └ this import holds the same credential "
-                        "generation the strike condemned; another permanent "
-                        "auth failure will quarantine it again — recover "
-                        "with a newer export or a re-login"
+                        "generation the strike condemned; permanent auth "
+                        "failures can quarantine it again. Recover with a "
+                        "newer export or a re-login"
                     )
             overwritten += 1
         elif outcome == "replaced":
-            # Describe the observed trigger (the quarantine verdict), not the
-            # token itself — a stale verdict can sit over newer working creds.
+            # Describe the observed trigger (the failed refresh), not the
+            # token itself: a stale verdict can sit over newer working creds.
             _eprint(
-                f"Replaced {entry['email']} (slot {target_num} was "
-                "quarantined: refresh token dead)"
+                f"Replaced {entry['email']} (slot {target_num}: a refresh of "
+                "its stored login failed)"
             )
             replaced += 1
         else:

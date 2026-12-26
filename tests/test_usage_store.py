@@ -1376,6 +1376,20 @@ class TestDeadTokenQuarantine:
         assert store.clear_dead_token(["1"], IDENT) == {"1"}
         assert store.record(self.OUTCOME, IDENT, claims) == set()
 
+    def test_a_credential_with_no_refresh_token_gets_no_second_try(
+        self, store, clock
+    ):
+        """No request is sent for it, so no race explains the strike, however
+        recently the row was read."""
+        store.record({"1": FetchRecord(usage=USAGE)}, IDENT)
+        store.record({"1": FetchRecord(error="no_refresh_token",
+                                       struck_fp="sha256-full:deadbeef")},
+                     IDENT)
+        clock.advance(100_000)  # past the failure backoff
+
+        assert store.entries(IDENT)["1"].token_dead()
+        assert store.reserve(["1"], IDENT, respect_plans=False) == {}
+
 
 class TestReserve:
     """Atomic fetch reservation: eligibility re-checked under the lock."""
