@@ -1136,6 +1136,39 @@ class TestDashboard:
             await settle(pilot)
             assert not fake.calls
 
+    async def test_an_unexpected_sign_in_error_keeps_the_dashboard_open(
+        self, tmp_path, monkeypatch
+    ):
+        """Reported like the error of any other action, once the app has the
+        terminal back."""
+        import contextlib
+
+        fake = FakeSwitcher([make_account(1, active=True)], tmp_path)
+        app = make_app(fake)
+        resumed: list[bool] = []
+
+        @contextlib.contextmanager
+        def suspend():
+            yield
+            resumed.append(True)
+
+        def login_account():
+            raise OSError(28, "No space left on device")
+
+        monkeypatch.setattr(app, "suspend", suspend)
+        monkeypatch.setattr(fake, "login_account", login_account)
+        async with app.run_test(size=(100, 32)) as pilot:
+            await settle(pilot)
+            app._on_signin_confirm(True)
+            await settle(pilot)
+            from claude_swap.tui.dashboard import DashboardScreen
+
+            assert resumed == [True]
+            assert isinstance(app.screen, DashboardScreen)
+            assert [n.message for n in app._notifications] == [
+                "Action failed: [Errno 28] No space left on device"
+            ]
+
     async def test_sign_in_where_the_terminal_cannot_be_handed_over(self, tmp_path):
         """No sign-in is started; the notice names the command to run."""
         fake = FakeSwitcher([make_account(1, active=True)], tmp_path)

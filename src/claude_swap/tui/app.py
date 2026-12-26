@@ -384,14 +384,25 @@ class CswapApp(App):
         if self.busy:
             self.notify("Another action is still running", severity="warning")
             return
+        error: Exception | None = None
         try:
             with self.suspend():
-                result = run_action(self.switcher.login_account)
+                # Caught in here: ``suspend`` takes the terminal back only
+                # when its body returns.
+                try:
+                    result = run_action(self.switcher.login_account)
+                except Exception as exc:
+                    error = exc
         except SuspendNotSupported:
             self.notify(
                 "This terminal cannot be handed over. Run: cswap login",
                 severity="warning",
             )
+            return
+        if error is not None:
+            # The other actions run in a worker, and on_worker_state_changed
+            # reports what it raised. Raised here, it would end the app.
+            self.notify(f"Action failed: {error}", severity="error")
             return
         self._action_done("Sign in to another account", result, True)
 
