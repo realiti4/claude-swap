@@ -894,15 +894,14 @@ class TestActiveSlotFromLogin:
     @pytest.mark.parametrize("answer, renewed", [
         (True, {}),
         (False, {"account_uuid": "uuid-1", "live_ends": 1_000}),
-        (True, {"stored_sign_in": _SIGN_IN + 86_400_000,
-                "stored_ends": 7_000_000_000_000}),
+        (True, {"live_sign_in": _SIGN_IN + 600}),
         (True, {"live_sign_in": None, "stored_sign_in": None}),
         (True, {"live_sign_in": None}),
         (True, {"stored_sign_in": None}),
         (True, {"stored_sign_in": float("nan")}),
     ], ids=[
         "the-lookup-names-it", "only-its-ids-and-expired",
-        "a-later-sign-in-that-ends-sooner", "no-sign-in-dates",
+        "a-live-date-later-within-the-jitter", "no-sign-in-dates",
         "a-sign-in-date-on-the-stored-login-only",
         "a-sign-in-date-on-the-live-login-only", "a-nan-sign-in-date",
     ])
@@ -999,12 +998,21 @@ class TestActiveSlotFromLogin:
         ({"stamp": _SIGN_IN}, _TEXT_END, False, True),
         ({"stamp": _SIGN_IN}, {"stamp": "9000000000300"}, False, False),
         ({"expires_at": None}, {}, False, False),
+        ({"stamp": _SIGN_IN},
+         {"stamp": _SIGN_IN + 86_400_000, "expires_at": 7_000_000_000_000},
+         False, False),
+        ({"stamp": _SIGN_IN - 60_000, "expires_at": 9_999_999_999_500},
+         {"stamp": _SIGN_IN}, False, False),
+        ({"stamp": _SIGN_IN - 60_000, "expires_at": 9_999_999_999_500},
+         {"stamp": _SIGN_IN}, False, True),
     ], ids=[
         "a-later-sign-in-that-ends-sooner", "the-live-login-ends-later",
         "one-sign-in-date-and-the-live-login-ends-later",
         "another-accounts-ids", "another-accounts-by-the-lookup",
         "text-expiry-switch", "text-expiry-usage-pass",
         "a-text-sign-in-date", "a-live-login-without-an-expiry",
+        "a-later-stored-sign-in-that-ends-sooner",
+        "a-lowered-sign-in-date-switch", "a-lowered-sign-in-date-usage-pass",
     ])
     def test_the_live_login_is_still_stored(
         self, temp_home, sample_sequence_data, live, stored, foreign_by_lookup,
@@ -1029,6 +1037,20 @@ class TestActiveSlotFromLogin:
 
         assert self._backup(s, "1") == live
         assert self._stash_rows(s) == []
+
+    def test_a_damaged_usage_cache_does_not_stop_a_switch_from_a_newer_login(
+        self, temp_home, sample_sequence_data
+    ):
+        live = self._login("rt-live")
+        stored = self._login("rt-stored", expires_at=8_000_000_000_000)
+        s = self._switcher(sample_sequence_data, live, backups={"1": stored})
+        with self._lookup(True), patch.object(
+            s._usage_store, "entries", side_effect=ValueError("damaged cache"),
+        ):
+            s.switch_to("2", json_output=True)
+
+        assert self._backup(s, "1") == live
+        assert s._get_sequence_data()["activeAccountNumber"] == 2
 
     def test_a_usage_pass_leaves_the_newer_stored_login(
         self, temp_home, sample_sequence_data

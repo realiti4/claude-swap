@@ -585,17 +585,13 @@ _LINEAGE_STAMP_JITTER_MS = 5_000
 
 def _is_later_copy(stored: str, live: str) -> bool:
     """Whether ``stored`` is a later copy of an account's login than ``live``:
-    a later sign-in (``refreshTokenExpiresAt``, which a refresh does not
-    move), else, where that date does not tell two sign-ins apart (it is the
-    same one, or a side has none or NaN), a later access-token expiry, both of
-    them known.
+    a later access-token expiry, both of them known. The sign-in date
+    (``refreshTokenExpiresAt``) can only rule ``stored`` out, when ``live``'s
+    is later by more than the jitter. A later one on ``stored`` proves
+    nothing, since a refresh can lower the date within one sign-in.
 
     A date that is text orders nothing, so the answer is no and ``live`` may
     replace ``stored``.
-
-    A later sign-in that the server gave an earlier end date would be taken
-    for the older one, and the credential carries no sign-in time to check
-    that against.
     """
     old, new = (oauth.extract_oauth_data(c) or {} for c in (stored, live))
     try:
@@ -608,8 +604,8 @@ def _is_later_copy(stored: str, live: str) -> bool:
     except (TypeError, OverflowError):
         return False
     # NaN fails the comparison too, so the expiry decides.
-    if at and live_at and abs(at - live_at) > _LINEAGE_STAMP_JITTER_MS:
-        return at > live_at
+    if at and live_at and live_at - at > _LINEAGE_STAMP_JITTER_MS:
+        return False
     return ends > live_ends > 0
 
 
@@ -9544,6 +9540,8 @@ class ClaudeAccountSwitcher:
             )
         if not self._has_oauth_token_pair(backup):
             return False
+        if not _is_later_copy(backup, live):
+            return False
         account = self.account_identity(account_num)
         ids = oauth.login_account_ids(backup)
         if ids and self._login_ids_fit_slot(account, *ids) is False:
@@ -9555,7 +9553,7 @@ class ClaudeAccountSwitcher:
         row = self._usage_store.entries({account_num: identity})[account_num]
         if row.token_dead(stored_fp=fingerprint):
             return False
-        return _is_later_copy(backup, live)
+        return True
 
     def _perform_switch(
         self,
