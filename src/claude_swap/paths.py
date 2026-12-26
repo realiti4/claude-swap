@@ -232,6 +232,7 @@ def migrate_legacy_backup_dir(target: Path) -> bool:
     if not legacy.exists():
         # Successful prior run that died before unlinking the flag. Looked up
         # first: a read-only file system refuses the unlink of an absent file.
+        # Another start may remove the flag in between.
         if flag.exists():
             flag.unlink(missing_ok=True)
         return False

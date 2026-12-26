@@ -461,6 +461,26 @@ class TestMigrateLegacyBackupDir:
 
         assert migrate_legacy_backup_dir(target) is False
 
+    def test_flag_removed_by_another_start_before_the_unlink(
+        self, isolated_home: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        target = isolated_home / ".local" / "share" / "claude-swap"
+        target.mkdir(parents=True)
+        flag = target.parent / f".{target.name}.migrating"
+        flag.touch()
+        real_exists = Path.exists
+
+        def exists(path: Path, **kwargs) -> bool:
+            if path == flag:
+                flag.unlink()
+                return True
+            return real_exists(path, **kwargs)
+
+        monkeypatch.setattr(Path, "exists", exists)
+
+        assert migrate_legacy_backup_dir(target) is False
+        assert not real_exists(flag)
+
     @pytest.mark.parametrize("code", [errno.EROFS, errno.EPERM])
     def test_flag_that_cannot_be_removed_stops_the_start(
         self, isolated_home: Path, monkeypatch, code
