@@ -524,7 +524,8 @@ class TestMigrateLegacyBackupDir:
     def test_moves_a_linked_legacy_into_what_it_points_to(
         self, isolated_home: Path, interrupted: bool
     ):
-        """A new link is made, which works even into its own folder."""
+        """A new link is made, which works even into its own folder. The old
+        link stays, since both paths are then one folder."""
         if os.name == "nt":
             pytest.skip("symlinks need a privilege on Windows")
         real = isolated_home / "real"
@@ -537,8 +538,33 @@ class TestMigrateLegacyBackupDir:
             migration_flag_for(target).touch()
 
         assert migrate_legacy_backup_dir(target) is True
-        assert not os.path.lexists(legacy)
+        assert legacy.is_symlink()
         assert (target / "login").read_text() == "legacy"
+        assert not migration_flag_for(target).exists()
+
+    @pytest.mark.parametrize("through", ["the old link", "a link to it"])
+    def test_keeps_the_old_link_the_new_path_runs_through(
+        self, isolated_home: Path, through: str
+    ):
+        """The data home is the linked old folder: without that link the new
+        path leads nowhere."""
+        if os.name == "nt":
+            pytest.skip("symlinks need a privilege on Windows")
+        real = isolated_home / "real"
+        real.mkdir()
+        (real / "login").write_text("login")
+        legacy = isolated_home / LEGACY_BACKUP_DIRNAME
+        legacy.symlink_to(real)
+        data_home = legacy
+        if through == "a link to it":
+            data_home = isolated_home / "data"
+            data_home.symlink_to(legacy)
+        target = data_home / "claude-swap"
+
+        assert migrate_legacy_backup_dir(target) is True
+        assert (target / "login").read_text() == "login"
+        assert migrate_legacy_backup_dir(target) is False
+        assert (target / "login").read_text() == "login"
         assert not migration_flag_for(target).exists()
 
     @pytest.mark.parametrize("relative", [True, False])

@@ -195,10 +195,10 @@ def migrate_legacy_backup_dir(target: Path) -> bool:
 
     A real folder goes through ``shutil.move`` (atomic ``rename`` on same FS;
     copy + unlink across FS). A linked one is replaced by a link at ``target``
-    to what it points to. Both are guarded by a ``<target>.migrating`` flag
-    file: touching the flag *before* the move and removing it *after* lets us
-    tell an interrupted migration apart from a foreign collision on the next
-    run:
+    to what it points to; the old link stays when ``target`` is inside that
+    folder. Both are guarded by a ``<target>.migrating`` flag file: touching
+    the flag *before* the move and removing it *after* lets us tell an
+    interrupted migration apart from a foreign collision on the next run:
 
     * Flag present, legacy still there → resume (copy what legacy still has
       over the target, then delete legacy, or only the link if it is one).
@@ -245,9 +245,9 @@ def migrate_legacy_backup_dir(target: Path) -> bool:
     try:
         # shutil.move can miss this through a link, then delete both folders.
         # Refused before the lock, whose file would lie inside the old folder.
-        # A linked old folder is not copied: a new link to what it points to
-        # takes its place, which is safe. The link is read first, since another
-        # start may move it at any moment.
+        # A linked old folder is not copied: a new link to what it points to is
+        # made, which is safe. The link is read first, since another start may
+        # move it at any moment.
         if not legacy.is_symlink() and legacy.resolve() in target.resolve().parents:
             raise MigrationError(inside_legacy)
         with FileLock(flag.with_suffix(".lock")):
@@ -290,8 +290,13 @@ def migrate_legacy_backup_dir(target: Path) -> bool:
                 # one is removed, so a stop keeps the logins at one of them.
                 if target.is_symlink() and not target.exists():
                     target.unlink()  # a stopped move left a link to nowhere
+                # A target inside the folder may run through the old link, so that
+                # link stays: both paths end on one folder. Asked before the new
+                # link, which makes the target resolve to the folder itself.
+                keep_legacy = legacy.resolve() in target.resolve().parents
                 os.symlink(legacy.parent / os.readlink(legacy), target)
-                legacy.unlink()
+                if not keep_legacy:
+                    legacy.unlink()
             else:
                 shutil.move(legacy, target)
             flag.unlink(missing_ok=True)
