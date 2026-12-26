@@ -213,9 +213,14 @@ def _refresh_token_expires_at_ms(credentials: str) -> float | None:
     if (
         isinstance(value, bool)
         or not isinstance(value, (int, float))
-        or not math.isfinite(value)
-        or value <= 0
+        or not value > 0  # NaN too
     ):
+        return None
+    try:
+        # A stamp no datetime can hold (infinity included) is as unknown as
+        # any other malformed value; which error says so depends on the platform.
+        datetime.fromtimestamp(value / 1000, tz=timezone.utc)
+    except (OverflowError, ValueError, OSError):
         return None
     return float(value)
 
