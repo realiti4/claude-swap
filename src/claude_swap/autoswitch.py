@@ -827,10 +827,22 @@ class AutoSwitchEngine:
     def _quarantine(self, number: str, email: str, reason: str) -> None:
         creds = self.switcher.read_account_credentials(number, email)
         fingerprint = _refresh_fingerprint(creds) if creds else None
+        # THE MIGRATED ROSTER. The plain one has no `organizationUuid` on a
+        # pre-org row, so the backfill any ordinary command runs would make a
+        # standing bar read as "the account moved" and release it with a false
+        # `account-replaced`. Read before the state lock, because the backfill
+        # writes the roster.
+        row = ((self.switcher._get_sequence_data_migrated() or {})
+               .get("accounts", {}).get(number) or {})
 
         def add(state: dict) -> None:
             state.setdefault("quarantine", {})[number] = {
                 "email": email,
+                # THE COMPOSITE, because an address alone is not an account:
+                # the personal/org pattern puts one address in two slots, and
+                # a carry that matches on the address moves the bar onto the
+                # sibling. A record already on disk may not have this key.
+                "organizationUuid": row.get("organizationUuid") or "",
                 "reason": reason,
                 "at": _now_iso(),
                 "refreshTokenFingerprint": fingerprint,
@@ -845,33 +857,95 @@ class AutoSwitchEngine:
         A changed refresh-token fingerprint (or a removed/re-added slot) means
         the user re-logged in and re-captured the account — the dead lineage
         is gone, so it re-enters rotation.
+
+        A bar whose account moved to another slot (``swap``, ``move``) is
+        moved there with it.
         """
         quarantine = state.get("quarantine")
         if not isinstance(quarantine, dict) or not quarantine:
             return state
         to_release: list[tuple[str, str, str]] = []
+        to_rekey: list[tuple[str, str]] = []
+        roster = (
+            self.switcher._get_sequence_data_migrated() or {}
+        ).get("accounts", {})
+
+        def _identity(num: str) -> tuple[str, str] | None:
+            row = roster.get(num)
+            if not isinstance(row, dict):
+                return None
+            return (row.get("email") or "", row.get("organizationUuid") or "")
+
+        def _recorded(e: dict) -> tuple[str, str | None]:
+            org = e.get("organizationUuid")
+            return (e.get("email", ""), org if isinstance(org, str) else None)
+
+        def _is(now: tuple[str, str] | None, rec: tuple[str, str | None]) -> bool:
+            if now is None or not rec[0]:
+                return False
+            # A record written before the org was captured can only match on
+            # the address, which is why it is never carried below.
+            return now[0] == rec[0] if rec[1] is None else now == (rec[0], rec[1])
+
         for number, entry in quarantine.items():
-            email_now = self.switcher.account_email(number)
-            if not email_now or email_now != entry.get("email"):
+            recorded = _recorded(entry)
+            barred_email = recorded[0]
+            if not _is(_identity(number), recorded):
+                # THE BAR IS ON A SLOT AND THE ACCOUNT CAN MOVE. `swap` and
+                # `move` take the roster row AND the credentials to another
+                # number, so released here the barred login is straight back
+                # in rotation, and nothing re-checks an identity conflict
+                # before the switch. Carry only when exactly one slot holds the
+                # account: two would be a guess.
+                # A LEGACY RECORD NEVER CARRIES. It names an address, not an
+                # account, so on the personal/org pair it cannot say which
+                # slot now holds the barred one, and on the address alone the
+                # bar could land on another account with the same address.
+                elsewhere = [] if recorded[1] is None else [
+                    n for n in roster if _is(_identity(n), recorded)
+                ]
+                if barred_email and len(elsewhere) == 1:
+                    to_rekey.append((number, elsewhere[0]))
+                    continue
                 to_release.append(
-                    (number, entry.get("email", ""), "account-replaced")
+                    (number, barred_email, "account-replaced")
                 )
                 continue
+            # Past the identity test, the slot holds the account the record
+            # names.
+            email_now = barred_email
             creds = self.switcher.read_account_credentials(number, email_now)
             fingerprint = _refresh_fingerprint(creds) if creds else None
             if fingerprint != entry.get("refreshTokenFingerprint"):
                 to_release.append((number, email_now, "credentials-replaced"))
-        if not to_release:
+        if not to_release and not to_rekey:
             return state
+
+        released: list[tuple[str, str, str]] = []
 
         def drop(s: dict) -> None:
             q = s.get("quarantine")
             if isinstance(q, dict):
-                for number, _, _ in to_release:
-                    q.pop(number, None)
+                # Touch a record only while it is the one decided on: another
+                # engine may have made the same decision already, or written a
+                # newer record.
+                # Releases first: a released slot can be a carry target.
+                for release in to_release:
+                    number = release[0]
+                    if q.get(number) == quarantine[number]:
+                        del q[number]
+                        released.append(release)
+                # Pop every source before writing any target: two slots that
+                # exchanged are each other's target.
+                carried: dict[str, dict] = {}
+                for old_num, new_num in to_rekey:
+                    if q.get(old_num) == quarantine[old_num]:
+                        carried[new_num] = q.pop(old_num)
+                for new_num, row in carried.items():
+                    q.setdefault(new_num, row)
 
         state = self._mutate_state(drop)
-        for number, email, reason in to_release:
+        for number, email, reason in released:
             self._emit(UnquarantineEvent(number=number, email=email, reason=reason))
         return state
 

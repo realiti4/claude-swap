@@ -2906,6 +2906,151 @@ class TestQuarantineLifecycle:
         assert state["lastSwitchAt"] == 123.0
         assert "3" in state["quarantine"]
 
+    def test_a_swap_carries_the_bar_to_the_account_s_new_slot(self, harness):
+        """The bar is on a slot; `swap` and `move` move the account.
+
+        Both exchange the roster rows AND the credentials, so the barred
+        login lands on another number. Released there, it is back in rotation
+        at once, and `_freshen_target` answers "ok" without consuming a grant,
+        so nothing re-checks the identity before the engine switches into it.
+        """
+        harness.engine._quarantine("2", "b@example.com", "identity-conflict")
+        assert "2" in (harness.state().get("quarantine") or {}), "premise: slot 2 barred"
+
+        harness.switcher.swap_accounts("2", "3")
+        roster = harness.switcher._get_sequence_data()["accounts"]
+        # PREMISE: the barred ACCOUNT is now at slot 3.
+        assert roster["3"]["email"] == "b@example.com"
+
+        harness.events.clear()
+        harness.tick_with_usage({"1": _usage(95), "2": _usage(100), "3": _usage(0)})
+        q = harness.state().get("quarantine") or {}
+        assert set(q) == {"3"}, f"the bar belongs on slot 3 only: {list(q)}"
+        assert harness.active_number() != 3, (
+            "the engine must not switch into the account it barred"
+        )
+
+    def test_two_barred_slots_that_exchanged_keep_both_bars(
+        self, harness, temp_home
+    ):
+        """A slot that is vacating is a place a bar may move to.
+
+        Two barred slots that exchanged are each other's destination.
+        """
+        _seed_org_twin(harness, 4, "b@example.com", "org-acme")
+
+        harness.engine._quarantine("2", "b@example.com", "identity-conflict")
+        harness.engine._quarantine("3", "c@example.com", "identity-conflict")
+        q0 = harness.state().get("quarantine") or {}
+        assert set(q0) == {"2", "3"}, f"premise: both barred, got {list(q0)}"
+
+        harness.switcher.swap_accounts("2", "3")
+        harness.events.clear()
+        harness.tick_with_usage({"1": _usage(95), "2": _usage(0), "3": _usage(0), "4": _usage(100)})
+
+        q = harness.state().get("quarantine") or {}
+        assert set(q) == {"2", "3"}, (
+            f"each bar must follow its account to the other slot: {list(q)}"
+        )
+        assert q["2"]["email"] == "c@example.com"
+        assert q["3"]["email"] == "b@example.com"
+
+    @pytest.mark.parametrize("remove, barred, released", [
+        (True, {"3": "b@example.com"}, ["c@example.com"]),
+        (False, {"2": "c@example.com", "3": "b@example.com"}, []),
+    ])
+    def test_the_same_decision_made_twice_keeps_the_carried_bar(
+        self, harness, remove, barred, released
+    ):
+        """Two engines (loop and ``--once``) can read one state and both act."""
+        harness.engine._quarantine("2", "b@example.com", "identity-conflict")
+        harness.engine._quarantine("3", "c@example.com", "identity-conflict")
+        harness.switcher.swap_accounts("2", "3")
+        if remove:
+            harness.switcher.remove_account("2", assume_yes=True)
+        harness.events.clear()
+
+        stale = harness.engine._read_state()
+        harness.engine._release_recovered_quarantines(stale)
+        harness.engine._release_recovered_quarantines(stale)
+
+        q = harness.state().get("quarantine") or {}
+        assert {n: e["email"] for n, e in q.items()} == barred
+        assert [e.email for e in harness.events
+                if isinstance(e, UnquarantineEvent)] == released
+
+    def test_a_slot_s_own_record_wins_over_a_carried_one(self, harness):
+        """One account can be barred again at its new slot before the carry."""
+        harness.engine._quarantine("2", "b@example.com", "invalid_grant")
+        harness.switcher.swap_accounts("2", "3")
+        harness.engine._quarantine("3", "b@example.com", "identity-conflict")
+
+        harness.engine._release_recovered_quarantines(harness.engine._read_state())
+
+        q = harness.state().get("quarantine") or {}
+        assert {n: e["reason"] for n, e in q.items()} == {"3": "identity-conflict"}
+
+    def test_a_legacy_record_is_released_not_carried(self, harness):
+        """A record with no organization names an address, not an account."""
+        _seed_org_twin(harness, 4, "b@example.com", "org-acme")
+        harness.engine._quarantine("2", "b@example.com", "identity-conflict")
+        harness.engine._mutate_state(
+            lambda s: s["quarantine"]["2"].pop("organizationUuid")
+        )
+        harness.switcher.remove_account("2", assume_yes=True)
+        harness.events.clear()
+
+        harness.tick_with_usage({"1": _usage(95), "3": _usage(0), "4": _usage(100)})
+
+        assert [(e.number, e.reason) for e in harness.events
+                if isinstance(e, UnquarantineEvent)] == [("2", "account-replaced")]
+        assert not harness.state().get("quarantine")
+
+    def test_a_bar_on_a_pre_org_row_survives_the_org_backfill(self, harness):
+        data = harness.switcher._get_sequence_data()
+        del data["accounts"]["2"]["organizationUuid"]
+        harness.switcher._write_json(harness.switcher.sequence_file, data)
+        harness.switcher._write_account_config(
+            "2",
+            "b@example.com",
+            json.dumps({"oauthAccount": {
+                "emailAddress": "b@example.com",
+                "organizationUuid": "org-acme",
+            }}),
+        )
+
+        harness.engine._quarantine("2", "b@example.com", "identity-conflict")
+        harness.switcher._get_sequence_data_migrated()
+        harness.tick_with_usage({"1": _usage(95), "2": _usage(0), "3": _usage(0)})
+
+        assert "2" in (harness.state().get("quarantine") or {})
+
+    def test_a_release_does_not_eat_a_bar_carried_onto_the_same_slot(
+        self, harness
+    ):
+        """A slot whose own record has nowhere to go is released, and the same
+        slot is a legal destination, so the release must not take the bar that
+        just arrived."""
+        _seed_org_twin(harness, 4, "b@example.com", "org-acme")
+        harness.engine._quarantine("2", "b@example.com", "identity-conflict")
+        harness.engine._quarantine("3", "c@example.com", "identity-conflict")
+        assert set(harness.state()["quarantine"]) == {"2", "3"}, "premise"
+
+        harness.switcher.swap_accounts("2", "3")
+        harness.switcher.remove_account("2", assume_yes=True)   # c@ leaves
+        r = harness.switcher._get_sequence_data()["accounts"]
+        assert "3" in r and r["3"]["email"] == "b@example.com", "premise: b@ is at slot 3"
+        harness.events.clear()
+        harness.tick_with_usage({"1": _usage(95), "3": _usage(0), "4": _usage(100)})
+
+        q = harness.state().get("quarantine") or {}
+        unq = [(e.number, e.email, e.reason) for e in harness.events
+               if isinstance(e, UnquarantineEvent)]
+        assert "3" in q, f"the bar on b@ must survive slot 3's own release; unq={unq}"
+        assert harness.active_number() != 3, (
+            "the engine must not switch into the account it barred"
+        )
+
 
 class TestDryRunAndNoOp:
     def test_dry_run_mutates_nothing(self, temp_home):
@@ -8284,3 +8429,11 @@ class TestHeaderProbeReadings:
         })
         assert outcome is TickOutcome.SWITCHED
         assert h.active_number() == 3
+
+
+def _seed_org_twin(h, num, email, org):
+    """Seed a slot, then give its roster row an organizationUuid."""
+    h.seed(num, email)
+    d = h.switcher._get_sequence_data()
+    d["accounts"][str(num)]["organizationUuid"] = org
+    h.switcher._write_json(h.switcher.sequence_file, d)
