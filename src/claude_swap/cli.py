@@ -718,11 +718,12 @@ def _print_tokens_report(hours: float, totals: dict, prompts: list) -> None:
 def _unclaimed_command(argv: list[str]) -> None:
     """Handle `cswap unclaimed [--purge ID]` — inspect or drop a stash row.
 
-    The stash holds credential bytes a switch or a consume gate could not
-    attribute to a slot. Rows normally clear themselves (the next gate pass
-    adopts or retires them), but three states need a human: a row whose bytes
-    are unreadable until a keychain is unlocked or a mode is fixed, one whose
-    metadata was lost, which no pass can ever adopt, and one already adopted
+    The stash holds credential bytes a switch or a consume gate did not store
+    in the slot it was working on. A gate's rows normally clear themselves (a
+    later pass adopts or retires them), but four states need a human: a
+    switch's safety copy, which no pass adopts; a row whose bytes are
+    unreadable until a keychain is unlocked or a mode is fixed; one whose
+    metadata was lost, which no pass can ever adopt; and one already adopted
     whose removal failed, which keeps its bytes. ``--json`` lists only bare
     ids, so without this there is nothing to look at and nothing to drop short
     of hand-editing the manifest.

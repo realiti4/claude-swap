@@ -373,6 +373,25 @@ def approved_form(api_key: str) -> str:
     return api_key.strip()[-20:]
 
 
+def approve_api_key(config: dict, api_key: str) -> None:
+    """Add *api_key* to ``config``'s ``customApiKeyResponses.approved`` in place.
+
+    Earlier approvals stay, as Claude Code keeps them; a malformed
+    ``customApiKeyResponses`` is replaced.
+    """
+    responses = config.get("customApiKeyResponses")
+    if not isinstance(responses, dict):
+        responses = {}
+    approved = responses.get("approved")
+    if not isinstance(approved, list):
+        approved = []
+    if approved_form(api_key) not in approved:
+        approved.append(approved_form(api_key))
+    responses["approved"] = approved
+    responses.setdefault("rejected", [])
+    config["customApiKeyResponses"] = responses
+
+
 class _StoreHost(Protocol):
     """The live configuration view ``CredentialStore`` reads from its owner.
 
@@ -1029,20 +1048,8 @@ class CredentialStore:
             else:
                 wrote_to_keychain = True
 
-        approved = approved_form(api_key)
-
         def _mutate(cfg: dict) -> None:
-            responses = cfg.get("customApiKeyResponses")
-            if not isinstance(responses, dict):
-                responses = {}
-            approved_list = responses.get("approved")
-            if not isinstance(approved_list, list):
-                approved_list = []
-            if approved not in approved_list:
-                approved_list.append(approved)
-            responses["approved"] = approved_list
-            responses.setdefault("rejected", [])
-            cfg["customApiKeyResponses"] = responses
+            approve_api_key(cfg, api_key)
             if wrote_to_keychain:
                 # Keychain holds the key; keep it out of plaintext config.
                 cfg.pop("primaryApiKey", None)
@@ -1907,8 +1914,8 @@ class CredentialStore:
 
     # -- internal safety copies (unclaimed credentials) ----------------------
     #
-    # Write-only preservation for live credential bytes a switch positively
-    # attributed to someone other than the outgoing slot (invariant: never
+    # Write-only preservation for live credential bytes a switch replaces
+    # without storing them in the slot it leaves (invariant: never
     # overwrite the live store without preserving what was in it — the bytes
     # may be the only live copy of some account's refresh token). Entries are
     # append-only base64 files with a JSON manifest carrying the
