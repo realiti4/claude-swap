@@ -53,7 +53,7 @@ from pathlib import Path
 from typing import ClassVar
 
 from claude_swap import oauth, poll_policy
-from claude_swap.exceptions import ClaudeSwitchError
+from claude_swap.exceptions import ClaudeSwitchError, LockError
 from claude_swap.json_output import SCHEMA_VERSION, USAGE_TOKEN_EXPIRED
 from claude_swap.lines import BindingWindow, binding_window, line_room, window_line
 from claude_swap.locking import FileLock
@@ -79,6 +79,8 @@ from claude_swap.usage_store import (
 
 STATE_FILENAME = "autoswitch_state.json"
 STATE_SCHEMA_VERSION = 1
+# Held for the lifetime of a LIVE engine; a second one starts dry-run.
+LIVE_LOCK_FILENAME = ".auto-live.lock"
 
 _logger = logging.getLogger("claude-swap")
 
@@ -189,6 +191,17 @@ def _all_above_margin_met(candidate_headroom: float, active_headroom: float) -> 
         active_headroom + SPENT_HEADROOM_PCT,
     )
     return candidate_headroom >= required
+
+
+_STOP_SWITCH_WAIT_S = 30.0
+# Wait slice: `stop()` re-reads the emit gate between slices rather than
+# blocking for the whole ceiling on a check it took once.
+_STOP_WAIT_SLICE_S = 0.05
+
+
+class _EngineStopped(Exception):
+    """``stop()`` landed mid-tick: ``tick`` abandons it and says
+    ``engine-stopped`` rather than reporting a switch or a failure."""
 
 
 # Adaptive scheduling: the baseline request volume is O(1) per tick — the
@@ -771,10 +784,47 @@ class AutoSwitchEngine:
         self.dry_run = dry_run
         self.state_path = state_path or (switcher.backup_dir / STATE_FILENAME)
         self.clock = clock
+        # Only one LIVE engine per machine: at-limit and failover skip the
+        # cooldown, so a second one would undo the first's switch. It is
+        # demoted to dry-run, not refused, so a second TUI still shows its
+        # dashboard. The OS drops the lock of a killed holder.
+        self._live_lock: FileLock | None = None
+        self.demoted_from_live = False
+        # Why the lock could not be taken; None when another engine holds it.
+        self._live_lock_error: OSError | LockError | None = None
+        if not self.dry_run:
+            lock = FileLock(switcher.backup_dir / LIVE_LOCK_FILENAME, timeout=0)
+            try:
+                got = lock.acquire()
+            except (OSError, LockError) as exc:
+                # An unwritable backup_dir demotes rather than raising over
+                # `cswap auto`'s documented exit codes.
+                got = False
+                self._live_lock_error = exc
+            if got:
+                self._live_lock = lock
+            else:
+                self.dry_run = True
+                self.demoted_from_live = True
         self._stop = threading.Event()
         # Cuts the current inter-tick sleep short (a session threshold change
         # from the TUI should show a fresh decision now, not next interval).
         self._wake = threading.Event()
+        # Clear for the whole tick: `stop()` waits on it before freeing the
+        # LIVE lock, so a successor cannot act while this tick still does.
+        self._tick_in_flight = threading.Event()
+        self._tick_in_flight.set()
+        # The thread running the tick: `stop()` on that thread must not wait.
+        self._tick_thread_id: int | None = None
+        # Set while inside `on_event`: in the TUI that callback runs on the
+        # thread calling `stop()`, so waiting for it would deadlock.
+        self._emit_in_flight = threading.Event()
+        # A `stop()` on the switching thread leaves the release to `_perform`.
+        self._release_pending = False
+        # True only while `switch_to` rewrites credentials.
+        self._switch_in_flight = False
+        # `stop()` is a SIGTERM handler and a TUI callback, so it can re-enter.
+        self._stop_lock = threading.RLock()
         self._unhealthy_ticks = 0
         # Set once the network cause of an expired active token is logged;
         # cleared when the outage ends so the next one is logged again.
@@ -795,6 +845,34 @@ class AutoSwitchEngine:
         # warned) on the first tick where every relevant account has readable
         # usage — adaptive polling legitimately leaves gaps before that.
         self._model_check_done = not self._models
+        self._demotion_announced = not self.demoted_from_live
+
+    def _announce_demotion(self) -> None:
+        """Say once, from the first tick, that this engine lost the LIVE lock.
+
+        Not from ``__init__``: the TUI cannot take an event from the thread
+        that built it. ``tick`` rather than ``run_loop``, so ``--once`` says
+        it too.
+        """
+        if self._demotion_announced:
+            return
+        self._demotion_announced = True
+        if self._live_lock_error is not None:
+            self._emit(
+                ConfigWarningEvent(
+                    message=f"the LIVE auto-switch lock could not be taken "
+                            f"({self._live_lock_error}), this one is watching "
+                            f"only (dry-run), and it will keep retrying"
+                )
+            )
+            return
+        self._emit(
+            ConfigWarningEvent(
+                message="another LIVE auto-switch engine is already running "
+                        "on this machine: this one is watching only "
+                        "(dry-run) and takes over when that one exits"
+            )
+        )
 
     # -- state file ---------------------------------------------------------
 
@@ -993,12 +1071,62 @@ class AutoSwitchEngine:
 
     # -- tick -----------------------------------------------------------------
 
+    def _release_live(self) -> None:
+        """Drop the LIVE lock if held. ``stop()`` detaches it itself, so a
+        nested ``stop()`` returns at once instead of waiting a second time."""
+        lock, self._live_lock = self._live_lock, None
+        if lock is not None:
+            lock.release()
+
+    def _retry_live_promotion(self) -> None:
+        """Take LIVE once the holder exits: a demotion is contention, not a
+        preference. ``timeout=0``, so a held lock costs one attempt per tick.
+        """
+        if not self.demoted_from_live or self._stop.is_set():
+            return
+        lock = FileLock(self.switcher.backup_dir / LIVE_LOCK_FILENAME, timeout=0)
+        try:
+            if not lock.acquire():
+                return
+        except (OSError, LockError):
+            return  # this runs before tick()'s try, and tick() never raises
+        # Publish, then ask, under `stop()`'s lock: a `stop()` between the two
+        # would otherwise leave a stopped engine holding the flock. The emit
+        # stays outside, since the consumer's callback may call `stop()`.
+        with self._stop_lock:
+            self._live_lock = lock
+            self.dry_run = False
+            self.demoted_from_live = False
+            # Or this same tick would go on to announce the demotion.
+            self._demotion_announced = True
+            if self._stop.is_set():
+                self._release_live()
+                self.dry_run = True
+                self.demoted_from_live = True
+                return
+        self._emit(
+            ConfigWarningEvent(
+                message="the LIVE auto-switch lock is free: this engine is "
+                        "now LIVE"
+            )
+        )
+
     def tick(self) -> TickOutcome:
         """Evaluate once: poll usage, maybe switch. Never raises."""
+        # Retry first: a promotion must not be followed by the demotion notice.
+        self._retry_live_promotion()
+        self._announce_demotion()
+        # ID first, then clear: a signal handler runs inside the frame it
+        # interrupts and must not see a running tick with no thread id.
+        self._tick_thread_id = threading.get_ident()
+        self._tick_in_flight.clear()
         try:
             outcome = self._tick_inner()
             self._persist_health_counters(self._health_account)
             return outcome
+        except _EngineStopped:
+            self._emit(NoSwitchEvent(reason="engine-stopped"))
+            return TickOutcome.NO_ACTION
         except ClaudeSwitchError as e:
             self._emit(ErrorEvent(message=str(e), transient=True))
             return TickOutcome.ERROR
@@ -1007,6 +1135,10 @@ class AutoSwitchEngine:
                 ErrorEvent(message=f"{type(e).__name__}: {e}", transient=True)
             )
             return TickOutcome.ERROR
+        finally:
+            # Set first on the way out, for the same reason.
+            self._tick_in_flight.set()
+            self._tick_thread_id = None
 
     def _resolve_thresholds(
         self, settings: AutoSwitchSettings | None = None,
@@ -2791,6 +2923,10 @@ class AutoSwitchEngine:
         trigger: str,
         left: tuple[float | None, float],
     ) -> TickOutcome:
+        # `_stop`, not `dry_run`: `stop()` sets `dry_run`, and the branch
+        # below would report SWITCHED for a switch that never happened.
+        if self._stop.is_set():
+            raise _EngineStopped()
         if self.dry_run:
             current = self.switcher.current_account_number()
             current_email = self.switcher.account_email(current) if current else ""
@@ -2802,7 +2938,13 @@ class AutoSwitchEngine:
                     dry_run=True,
                 )
             )
-            return TickOutcome.SWITCHED
+            # A demoted engine changed nothing, so `--once` must not exit 0;
+            # `--dry-run` asked what would happen.
+            return (
+                TickOutcome.NO_ACTION
+                if self.demoted_from_live
+                else TickOutcome.SWITCHED
+            )
 
         # Hold the state lock across the whole recheck -> switch -> record
         # sequence so two concurrent engines (loop + cron --once) make one
@@ -2831,7 +2973,21 @@ class AutoSwitchEngine:
                 )
                 return TickOutcome.NO_ACTION
 
-            result = self.switcher.switch_to(number, json_output=True)
+            # Armed before the `_stop` test: a signal between the two would
+            # otherwise free the LIVE lock mid-switch.
+            self._switch_in_flight = True
+            try:
+                # A stopped engine must not switch. Tested under the state
+                # lock, so a successor cannot switch between this and ours.
+                if self._stop.is_set():
+                    raise _EngineStopped()
+                result = self.switcher.switch_to(number, json_output=True)
+            finally:
+                self._switch_in_flight = False
+                if self._release_pending:
+                    # A `stop()` on this thread mid-switch deferred to here.
+                    self._release_pending = False
+                    self._release_live()
             if not result or not result.get("switched"):
                 self._emit(
                     NoSwitchEvent(
@@ -2995,16 +3151,65 @@ class AutoSwitchEngine:
         return datetime.fromtimestamp(earliest, tz=timezone.utc)
 
     def _emit(self, event: AutoSwitchEvent) -> None:
-        self.on_event(event)
+        # Flag first, then call, so `stop()` never reads a worker that is
+        # entering the callback as idle.
+        self._emit_in_flight.set()
+        try:
+            self.on_event(event)
+        finally:
+            self._emit_in_flight.clear()
 
     # -- loop -------------------------------------------------------------------
 
     def stop(self) -> None:
         """Ask ``run_loop`` to exit; wakes it from any sleep. Safe to call
         before the loop starts — the stop is never cleared, so the loop
-        exits immediately (engines are single-use)."""
+        exits immediately (engines are single-use).
+
+        Frees the LIVE lock here, not in ``run_loop``, so a successor built in
+        the same call (the TUI's mode toggle) can take it. Waits up to
+        ``_STOP_SWITCH_WAIT_S`` for a tick running on another thread first.
+        """
         self._stop.set()
         self._wake.set()
+        with self._stop_lock:
+            if self._live_lock is None:
+                return          # already released; idempotent and reentrant
+            lock, self._live_lock = self._live_lock, None
+            # A stopped engine is not LIVE: the TUI badge reads `dry_run`.
+            self.dry_run = True
+            # Waiting on the tick's own thread would never be satisfied.
+            own_tick = self._tick_thread_id == threading.get_ident()
+            # That does not make the release safe: a SIGTERM handler interrupts
+            # `switch_to` on this very thread, so `_perform` releases it.
+            if own_tick and self._switch_in_flight:
+                self._live_lock = lock
+                self._release_pending = True
+                return
+            # A tick parked in `on_event` may be waiting for this thread (the
+            # TUI). Sliced, as the worker can enter it after the first check.
+            finished = own_tick or self._tick_in_flight.is_set()
+            deadline = time.monotonic() + _STOP_SWITCH_WAIT_S
+            while not finished and not self._emit_in_flight.is_set():
+                if time.monotonic() >= deadline:
+                    break
+                finished = self._tick_in_flight.wait(_STOP_WAIT_SLICE_S)
+            if not finished and not self._emit_in_flight.is_set():
+                # Releasing beats hanging a toggle or a SIGTERM, but say so,
+                # in the log too: the TUI refuses `on_event` from its own
+                # thread.
+                message = (
+                    f"a tick did not finish within "
+                    f"{_STOP_SWITCH_WAIT_S:.0f}s of stop(); releasing the LIVE "
+                    "lock anyway, so two engines may act once"
+                )
+                _logger.warning(message)
+                # Not `_emit`: `_emit_in_flight` is the worker's flag.
+                try:
+                    self.on_event(ErrorEvent(message=message, transient=True))
+                except Exception as exc:  # noqa: BLE001 (the lock comes first)
+                    _logger.warning(f"auto-switch event consumer raised: {exc}")
+            lock.release()
 
     def wake(self) -> None:
         """Cut the current inter-tick sleep short and tick now."""
@@ -3076,33 +3281,55 @@ class AutoSwitchEngine:
             return delay
 
     def run_loop(self) -> int:
-        """Tick forever (until :meth:`stop`); a failing tick never kills it."""
-        # Once per loop, not per tick: a settings key nothing reads would
-        # otherwise leave the loop running on a default with no trace of why.
-        log_unrecognized_keys(self.switcher.backup_dir)
-        while True:
-            # Clear at the top, not after the wait: a wake() racing a wait
-            # timeout is then never lost — the tick right after this clear
-            # already sees whatever settings that wake announced.
-            self._wake.clear()
-            if self._stop.is_set():
-                return 0
-            try:
-                outcome = self.tick()
-            except Exception as e:  # pragma: no cover - tick() already guards
+        """Tick forever (until :meth:`stop`); a failing tick never kills it.
+
+        Any other way out marks the engine off and drops the LIVE lock.
+        """
+        try:
+            # Once per loop, not per tick: a settings key nothing reads would
+            # otherwise leave the loop running on a default with no trace of why.
+            log_unrecognized_keys(self.switcher.backup_dir)
+            while True:
+                # Clear at the top, not after the wait: a wake() racing a wait
+                # timeout is then never lost: the tick right after this clear
+                # already sees whatever settings that wake announced.
+                self._wake.clear()
+                if self._stop.is_set():
+                    return 0
+                try:
+                    outcome = self.tick()
+                except Exception as e:  # pragma: no cover - tick() already guards
+                    self._emit(
+                        ErrorEvent(message=f"{type(e).__name__}: {e}", transient=True)
+                    )
+                    outcome = TickOutcome.ERROR
+                delay = self._next_delay(outcome)
+                if delay > self.settings.interval_seconds * 1.5:
+                    until = datetime.now(timezone.utc) + timedelta(seconds=delay)
+                    self._emit(
+                        SleepEvent(
+                            seconds=delay,
+                            until=until.isoformat(timespec="seconds").replace(
+                                "+00:00", "Z"
+                            ),
+                        )
+                    )
+                self._wake.wait(delay)
+        except BaseException as exc:
+            # Under `stop()`'s lock, so both cannot detach the LIVE lock at once.
+            with self._stop_lock:
+                stopped = self._stop.is_set()  # `stop()` does both itself
+                if not stopped:
+                    # Flipped first: the TUI redraws its badge on the event below.
+                    self.dry_run = True
+                    self.demoted_from_live = False
+                    self._release_live()
+            # Not for the user's Ctrl-C.
+            if not stopped and isinstance(exc, Exception):
                 self._emit(
-                    ErrorEvent(message=f"{type(e).__name__}: {e}", transient=True)
-                )
-                outcome = TickOutcome.ERROR
-            delay = self._next_delay(outcome)
-            if delay > self.settings.interval_seconds * 1.5:
-                until = datetime.now(timezone.utc) + timedelta(seconds=delay)
-                self._emit(
-                    SleepEvent(
-                        seconds=delay,
-                        until=until.isoformat(timespec="seconds").replace(
-                            "+00:00", "Z"
-                        ),
+                    ErrorEvent(
+                        message="engine stopped: unhandled error",
+                        transient=False,
                     )
                 )
-            self._wake.wait(delay)
+            raise

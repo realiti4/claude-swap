@@ -1863,6 +1863,21 @@ class TestAutoCommand:
         assert self._run([], temp_home) == 0
         assert self.FakeEngine.instances  # loop path constructed the engine
 
+    def test_the_banner_says_dry_run_for_a_demoted_engine(
+        self, temp_home, capsys, monkeypatch
+    ):
+        # A second `cswap auto` demotes itself: the engine is dry-run while
+        # the request was not.
+        init = self.FakeEngine.__init__
+
+        def demoted(engine, *args, **kwargs):
+            init(engine, *args, **kwargs)
+            engine.dry_run = True
+
+        monkeypatch.setattr(self.FakeEngine, "__init__", demoted)
+        assert self._run([], temp_home) == 0
+        assert "(dry-run)" in capsys.readouterr().out
+
     DIALOG_VAR = "CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG"
 
     def test_loop_mode_mentions_the_account_dialog_setting(

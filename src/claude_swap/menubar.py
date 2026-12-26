@@ -290,21 +290,22 @@ def health_label(
     engine_running: bool,
     usage_age: float | None,
     refresh_interval: int,
+    dry_run: bool = False,
 ) -> tuple[str, bool]:
     """The menu's first row: ``(label, attention)``.
 
     Four states hide behind "the icon is there": auto-switch off in settings,
-    enabled with the engine running, enabled with no engine (it failed to
-    start or its thread died), and usage that stopped being read. The row
-    names the first three and dates the fourth from the active account's last
-    reading (:func:`active_usage_age`); ``attention`` is True for the state
-    that needs a click, so the caller can wire a restart to the row and flag
-    the title.
+    enabled with the engine running (or only dry-running, when it lost the live
+    lock: ``dry_run``), enabled with no engine (it failed to start or its
+    thread died), and usage that stopped being read. The row names the first
+    three and dates the fourth from the active account's last reading
+    (:func:`active_usage_age`); ``attention`` is True for the state that needs
+    a click, so the caller can wire a restart to the row and flag the title.
     """
     if not auto_enabled:
         status, attention = "Auto-switch off", False
     elif engine_running:
-        status, attention = "Auto-switch running", False
+        status, attention = f"Auto-switch {'dry run' if dry_run else 'running'}", False
     else:
         status, attention = "⚠ Auto-switch stopped, click to restart", True
     stale_after = max(STALE_REFRESH_INTERVALS * refresh_interval, STALE_USAGE_FLOOR_S)
@@ -431,6 +432,16 @@ def format_account_label(
     return f"{row} · {note}" if note else row
 
 
+def auto_switch_item(enabled: bool, engine) -> tuple[str, int]:
+    """Title and rumps state for the auto-switch item; -1 is the mixed state.
+
+    An engine that lost the live lock only dry-runs, so it is not shown as on.
+    """
+    if enabled and getattr(engine, "demoted_from_live", False):
+        return "Auto-switch accounts (dry run)", -1
+    return "Auto-switch accounts", int(enabled)
+
+
 def _local_part(email: str, limit: int = 12) -> str:
     """Email text before '@', truncated with a trailing '*' marker."""
     local = email.split("@", 1)[0]
@@ -551,7 +562,9 @@ def should_surface_engine_error(event, surfaced: dict, now: float) -> bool:
     message, so two errors alternating tick by tick can't defeat the limit.
     """
     message = getattr(event, "message", None)
-    if not message:
+    # A non-transient error is run_loop's own "engine stopped"; the menu bar's
+    # EngineStoppedEvent follows it with the cause, so one stop is one notice.
+    if not message or not getattr(event, "transient", True):
         return False
     # Only the first line, because the lines after it can describe running
     # sessions, whose status and age change from one tick to the next. Digits
@@ -909,6 +922,7 @@ def run(switcher) -> int:
             return health_label(
                 auto_enabled=self.settings.auto_switch_enabled,
                 engine_running=self._engine is not None,
+                dry_run=getattr(self._engine, "demoted_from_live", False),
                 usage_age=active_usage_age(self.snapshot),
                 refresh_interval=self.settings.refresh_interval,
             )
@@ -1025,6 +1039,7 @@ def run(switcher) -> int:
                     # engine emits it once per run; dropping it would leave a
                     # menu-bar user with a silently inert filter.
                     rumps.notification("claude-swap", "Configuration warning", ev.human())
+                    self._dirty = True  # a promotion changes the auto-switch item
                 elif ev.kind == "error":
                     # A failed tick. The engine retries by itself, so dropping
                     # this hid a switch that could never succeed; say it once
@@ -1233,8 +1248,9 @@ def run(switcher) -> int:
                 interval.add(choice)
             menu.add(interval)
 
-            auto_item = rumps.MenuItem("Auto-switch accounts", callback=self.on_toggle_autoswitch)
-            auto_item.state = 1 if self.settings.auto_switch_enabled else 0
+            auto_title, auto_state = auto_switch_item(self.settings.auto_switch_enabled, self._engine)
+            auto_item = rumps.MenuItem(auto_title, callback=self.on_toggle_autoswitch)
+            auto_item.state = auto_state
             menu.add(auto_item)
 
             threshold_menu = rumps.MenuItem("Auto-switch threshold")

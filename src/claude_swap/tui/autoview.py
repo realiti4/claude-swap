@@ -226,6 +226,8 @@ class AutoScreen(Screen):
             dry_run=dry_run,
         )
         self._engine = engine
+        # A demoted engine refused a LIVE request: report what started.
+        dry_run = engine.dry_run
         self.run_worker(
             engine.run_loop,
             thread=True,
@@ -256,13 +258,19 @@ class AutoScreen(Screen):
             return
         palette = Palette.from_theme(self.app.current_theme)
         self.query_one("#event-log", RichLog).write(event_text(event, palette=palette))
+        # A demoted engine can promote itself mid-run.
+        self._update_badge()
         if event.kind == "switch":
             self.app.request_refresh()
 
     def action_toggle_live(self) -> None:
         if self._engine is None:
             return
-        if self._engine.dry_run:
+        # A demoted engine has asked for LIVE already: the key withdraws that.
+        # Demotion read first: a promotion clears `dry_run` before it.
+        if self._engine.demoted_from_live or not self._engine.dry_run:
+            self._restart_engine(dry_run=True)
+        else:
             self.app.push_screen(
                 ConfirmModal(
                     "Go live? claude-swap will switch your active account "
@@ -273,8 +281,6 @@ class AutoScreen(Screen):
                 ),
                 self._on_live_confirm,
             )
-        else:
-            self._restart_engine(dry_run=True)
 
     def _on_live_confirm(self, confirmed: bool | None) -> None:
         if confirmed:

@@ -5,7 +5,10 @@ from __future__ import annotations
 import json
 import logging
 import os
+import subprocess
+import sys
 import threading
+import time
 from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
@@ -29,7 +32,9 @@ from claude_swap.autoswitch import (
     UnquarantineEvent,
     pct_label,
 )
+from claude_swap.exceptions import LockError
 from claude_swap.json_output import USAGE_FOREIGN_CREDENTIAL, USAGE_TOKEN_EXPIRED
+from claude_swap.locking import FileLock
 from claude_swap.usage_store import BACKOFF_CAP_S, FetchRecord, UsageEntry
 from claude_swap.models import Platform
 from claude_swap.settings import AutoSwitchSettings, settings_path
@@ -2858,6 +2863,7 @@ class TestQuarantineLifecycle:
     def test_quarantine_persists_across_engine_instances(self, harness):
         harness.engine._quarantine("2", "b@example.com", "invalid_grant")
         harness.events.clear()
+        harness.engine.stop()  # a restart: a second live engine would be demoted
         fresh_engine = harness._make_engine()
         usage = {"1": _usage(95), "2": _usage(0), "3": _usage(50)}
         with patch.object(
@@ -3912,7 +3918,13 @@ class TestConsumeFirstStrategy:
         double-switching inside the cooldown window.
         """
         h = self._harness(temp_home)  # default cooldown 300s
+        # A demoted loser never takes the state lock, so hand both the LIVE
+        # lock in turn, without `stop()`, which would end the loser.
+        h.engine.stop()
         loser = h._make_engine()
+        loser._release_live()
+        h.engine = h._make_engine()
+        assert not loser.dry_run and not h.engine.dry_run
         # Winner: 1 -> 2 (soonest reset), records lastSwitchAt.
         h.tick_with_usage({
             "1": _usage7(20, 20, _R_LATER),
@@ -8284,3 +8296,367 @@ class TestHeaderProbeReadings:
         })
         assert outcome is TickOutcome.SWITCHED
         assert h.active_number() == 3
+
+
+def _spent_active(h: EngineHarness) -> dict[str, UsageEntry]:
+    """Readings under which a LIVE engine moves from slot 1 to slot 2."""
+    return {
+        num: _entry_for(value, h.clock.now)
+        for num, value in {"1": _usage(95), "2": _usage(5)}.items()
+    }
+
+
+class _StubLock:
+    def __init__(self):
+        self.released = 0
+
+    def release(self):
+        self.released += 1
+
+
+class TestLiveLock:
+    """Only one LIVE engine per machine: at-limit and failover skip the
+    cooldown, so a second one would undo the first's switch."""
+
+    def test_second_live_engine_demotes_to_dry_run(self, harness):
+        second = harness._make_engine()
+        assert second.demoted_from_live is True
+        assert second.dry_run is True
+        assert harness.engine.dry_run is False
+
+    def test_a_demoted_engine_does_not_switch(self, harness):
+        second = harness._make_engine()
+        with patch.object(
+            harness.switcher, "usage_entries_by_account",
+            return_value=_spent_active(harness),
+        ):
+            outcome = second.tick()
+        # NO_ACTION: `--once` exit 0 would claim a switch this process did not
+        # make. The event still shows the decision.
+        assert outcome is TickOutcome.NO_ACTION
+        assert harness.active_number() == 1
+        assert any(e.dry_run for e in harness.events if isinstance(e, SwitchEvent))
+
+    def test_demotion_is_announced_once(self, harness):
+        second = harness._make_engine()
+        with patch.object(
+            harness.switcher, "usage_entries_by_account", return_value={}
+        ):
+            second.tick()
+            second.tick()
+        warned = [e for e in harness.events if isinstance(e, ConfigWarningEvent)]
+        assert len(warned) == 1
+        assert "already running" in warned[0].message
+
+    def test_an_unwritable_dir_demotes_and_is_not_called_contention(self, harness):
+        harness.engine.stop()
+        with patch(
+            "claude_swap.locking.FileLock.acquire",
+            side_effect=OSError(13, "Permission denied"),
+        ), patch.object(
+            harness.switcher, "usage_entries_by_account", return_value={}
+        ):
+            engine = harness._make_engine()
+            engine.tick()
+        assert engine.demoted_from_live and engine.dry_run
+        said = [e.message for e in harness.events if isinstance(e, ConfigWarningEvent)]
+        assert len(said) == 1 and "Permission denied" in said[0], said
+        assert "already running" not in said[0]
+
+    def test_a_retry_that_cannot_take_the_lock_does_not_raise(self, harness):
+        # The retry runs before tick()'s try, and tick() never raises.
+        second = harness._make_engine()
+        with patch(
+            "claude_swap.locking.FileLock.acquire",
+            side_effect=LockError("no locking here"),
+        ), patch.object(
+            harness.switcher, "usage_entries_by_account", return_value={}
+        ):
+            outcome = second.tick()
+        assert isinstance(outcome, TickOutcome)
+        assert second.demoted_from_live
+
+    def test_a_demoted_engine_takes_live_once_the_holder_releases_it(self, harness):
+        second = harness._make_engine()
+        harness.engine.stop()  # the holder exits before the first tick
+        with patch.object(
+            harness.switcher, "usage_entries_by_account", return_value={}
+        ):
+            second.tick()
+        assert not second.dry_run and not second.demoted_from_live
+        # One notice, the promotion's: not a stale "already running" after it.
+        said = [e.message for e in harness.events if isinstance(e, ConfigWarningEvent)]
+        assert len(said) == 1 and "now LIVE" in said[0], said
+
+    def test_a_promotion_after_a_lock_error_names_no_holder(self, harness):
+        harness.engine.stop()
+        with patch.object(
+            harness.switcher, "usage_entries_by_account", return_value={}
+        ):
+            with patch(
+                "claude_swap.locking.FileLock.acquire",
+                side_effect=OSError(13, "Permission denied"),
+            ):
+                engine = harness._make_engine()
+                engine.tick()
+            engine.tick()  # the lock file can be written again
+        assert not engine.dry_run
+        said = [e.message for e in harness.events if isinstance(e, ConfigWarningEvent)]
+        assert "now LIVE" in said[-1] and "holder" not in said[-1], said
+
+    def test_a_stopped_demoted_engine_makes_no_lock_attempt(self, harness):
+        # An attempt could win, and a successor's would then lose to it.
+        second = harness._make_engine()
+        second.stop()
+        with patch("claude_swap.locking.FileLock.acquire") as acquire:
+            second._retry_live_promotion()
+        acquire.assert_not_called()
+
+    def test_a_stop_during_the_promotion_does_not_strand_the_lock(self, harness):
+        demoted = harness._make_engine()
+        harness.engine.stop()
+        real_acquire = FileLock.acquire
+
+        def acquire_then_stop(lock, *a, **kw):
+            got = real_acquire(lock, *a, **kw)
+            demoted.stop()  # lands before the lock is published
+            return got
+
+        with patch.object(FileLock, "acquire", acquire_then_stop):
+            demoted._retry_live_promotion()
+        assert demoted.dry_run
+        assert harness._make_engine().demoted_from_live is False
+
+    def test_an_explicit_dry_run_engine_never_takes_the_lock(self, harness):
+        harness.engine.stop()
+        watcher = harness._make_engine(dry_run=True)
+        assert watcher.demoted_from_live is False
+        assert harness._make_engine().dry_run is False  # the lock was free
+
+    def test_stop_releases_the_lock_for_the_next_engine(self, harness):
+        # The TUI's mode toggle stops one engine and builds the next at once.
+        harness.engine.stop()
+        assert harness.engine.dry_run is True  # the badge reads this
+        assert harness._make_engine().demoted_from_live is False
+
+    def test_stop_is_reentrant(self, harness):
+        # A second SIGTERM runs `stop()` on top of the first one's wait.
+        engine = harness.engine
+        lock = engine._live_lock = _StubLock()
+        engine._tick_in_flight.clear()
+
+        def second_signal(timeout=None):
+            engine.stop()
+            return True
+
+        with patch.object(engine._tick_in_flight, "wait", second_signal):
+            engine.stop()
+        assert lock.released == 1
+
+    def test_the_lock_is_cross_process(self, harness):
+        lock_path = harness.switcher.backup_dir / ".auto-live.lock"
+        code = (
+            "from pathlib import Path\n"
+            "from claude_swap.locking import FileLock\n"
+            f"print(FileLock(Path({str(lock_path)!r}), timeout=0).acquire())\n"
+        )
+        assert lock_path.exists()
+        out = subprocess.run(
+            [sys.executable, "-c", code], capture_output=True, text=True
+        )
+        assert out.stdout.strip() == "False", out.stderr
+
+
+class TestStopWhileATickRuns:
+    """`stop()` frees the LIVE lock, so what still runs must not act."""
+
+    def test_stop_waits_for_a_switch_in_flight(self, harness):
+        entered, release, stopped = (threading.Event() for _ in range(3))
+        real_switch = harness.switcher.switch_to
+
+        def blocking_switch(number, **kw):
+            entered.set()
+            release.wait(5)
+            return real_switch(number, **kw)
+
+        def stop():
+            harness.engine.stop()
+            stopped.set()
+
+        with patch.object(harness.switcher, "switch_to", blocking_switch), \
+                patch.object(
+                    harness.switcher, "usage_entries_by_account",
+                    return_value=_spent_active(harness),
+                ):
+            worker = threading.Thread(target=harness.engine.tick)
+            worker.start()
+            assert entered.wait(5)
+            stopper = threading.Thread(target=stop)
+            stopper.start()
+            try:
+                assert not stopped.wait(0.05)
+                assert harness._make_engine().demoted_from_live
+            finally:
+                release.set()
+                worker.join(10)
+                stopper.join(10)
+
+    def test_stop_does_not_wait_for_a_worker_that_waits_for_it(self, harness):
+        # The TUI: `on_event` parks the worker until the thread calling
+        # `stop()` runs it, and it gets there only after the wait has begun.
+        engine = harness.engine
+        in_tick, emit_now, ui_free = (threading.Event() for _ in range(3))
+        engine.on_event = lambda event: ui_free.wait(10)
+        entries = _spent_active(harness)
+
+        def slow_usage(*a, **kw):
+            in_tick.set()
+            emit_now.wait(10)
+            return entries
+
+        with patch.object(
+            harness.switcher, "usage_entries_by_account", slow_usage
+        ), patch("claude_swap.autoswitch._STOP_SWITCH_WAIT_S", 3.0):
+            worker = threading.Thread(target=engine.tick)
+            worker.start()
+            assert in_tick.wait(10)
+            threading.Timer(0.05, emit_now.set).start()
+            started = time.monotonic()
+            engine.stop()
+            blocked = time.monotonic() - started
+            ui_free.set()
+            worker.join(10)
+        assert blocked < 2.0
+
+    def test_stop_on_the_tick_thread_does_not_wait_for_itself(self, harness):
+        # A SIGTERM inside a freshen: no emit and no switch to exempt it.
+        engine = harness.engine
+        took: list[float] = []
+
+        def freshen_then_sigterm(number, email):
+            started = time.monotonic()
+            engine.stop()
+            took.append(time.monotonic() - started)
+            return "ok"
+
+        engine._freshen_target = freshen_then_sigterm
+        with patch("claude_swap.autoswitch._STOP_SWITCH_WAIT_S", 2.0):
+            harness.tick_with_usage({"1": _usage(95), "2": _usage(5)})
+        assert took and took[0] < 1.0, took
+
+    def test_a_sigterm_inside_the_switch_frees_the_lock_only_after_it(
+        self, harness
+    ):
+        engine = harness.engine
+        lock = engine._live_lock = _StubLock()
+        released_mid_switch: list[int] = []
+        real_switch = harness.switcher.switch_to
+
+        def switch_then_sigterm(number, **kw):
+            engine.stop()
+            released_mid_switch.append(lock.released)
+            return real_switch(number, **kw)
+
+        with patch.object(harness.switcher, "switch_to", switch_then_sigterm):
+            harness.tick_with_usage({"1": _usage(95), "2": _usage(5)})
+        assert released_mid_switch == [0]
+        assert lock.released == 1
+
+    def test_an_expired_wait_releases_and_says_so(self, harness, caplog):
+        # The TUI refuses `on_event` from its own thread, so the log has to
+        # carry the warning when the consumer raises.
+        engine = harness.engine
+        told: list = []
+
+        def refuse(event):
+            told.append(event)
+            raise RuntimeError("must run in a different thread")
+
+        engine.on_event = refuse
+        lock = engine._live_lock = _StubLock()
+        engine._tick_in_flight.clear()
+        with caplog.at_level(logging.WARNING, logger="claude-swap"), \
+                patch("claude_swap.autoswitch._STOP_SWITCH_WAIT_S", 0.05):
+            engine.stop()
+        assert lock.released == 1
+        assert "two engines may act once" in caplog.text
+        assert [type(e) for e in told] == [ErrorEvent]
+
+    def test_a_stop_before_perform_reports_no_switch(self, harness):
+        # `stop()` sets `dry_run`, which must not read as "would switch".
+        engine = harness.engine
+        real_perform = engine._perform
+
+        def stop_then_perform(*a, **kw):
+            engine.stop()
+            return real_perform(*a, **kw)
+
+        engine._perform = stop_then_perform
+        outcome = harness.tick_with_usage({"1": _usage(95), "2": _usage(5)})
+        assert outcome is TickOutcome.NO_ACTION
+        assert [
+            e.reason for e in harness.events if isinstance(e, NoSwitchEvent)
+        ] == ["engine-stopped"]
+        assert not any(isinstance(e, SwitchEvent) for e in harness.events)
+
+    def test_a_stop_at_the_state_lock_does_not_switch(self, harness):
+        engine = harness.engine
+        real_lock = engine._state_lock
+
+        def stop_then_lock():
+            engine.stop()
+            return real_lock()
+
+        with patch.object(engine, "_state_lock", stop_then_lock), \
+                patch.object(harness.switcher, "switch_to") as switch_to:
+            outcome = harness.tick_with_usage({"1": _usage(95), "2": _usage(5)})
+        switch_to.assert_not_called()
+        assert outcome is TickOutcome.NO_ACTION
+
+
+class TestAnEndedLoopDropsTheLock:
+    def test_a_failing_loop_is_off_before_it_says_so(self, harness):
+        engine = harness.engine
+        seen: list = []
+
+        def refuse(event):
+            seen.append((event, engine.dry_run, engine._live_lock))
+            raise RuntimeError("consumer gone")
+
+        engine.on_event = refuse
+        with patch.object(
+            harness.switcher, "usage_entries_by_account", return_value={}
+        ), pytest.raises(RuntimeError):
+            engine.run_loop()
+        event, dry_run, lock = seen[-1]
+        assert event.message == "engine stopped: unhandled error"
+        assert not event.transient
+        assert dry_run is True and lock is None
+
+    def test_an_interrupted_loop_drops_the_lock_and_says_nothing(self, harness):
+        engine = harness.engine
+        seen: list = []
+
+        def interrupt(event):
+            seen.append(event)
+            raise KeyboardInterrupt
+
+        engine.on_event = interrupt
+        with patch.object(
+            harness.switcher, "usage_entries_by_account", return_value={}
+        ), pytest.raises(KeyboardInterrupt):
+            engine.run_loop()
+        assert len(seen) == 1
+        assert engine._live_lock is None and engine.dry_run is True
+
+    def test_stop_initiated_exit_does_not_also_touch_the_live_lock(
+        self, harness, monkeypatch
+    ):
+        # A second release from `run_loop` would race `stop()` for the lock.
+        calls: list = []
+        monkeypatch.setattr(
+            harness.engine, "_release_live", lambda: calls.append(1)
+        )
+        harness.engine.stop()
+        assert harness.engine.run_loop() == 0
+        assert calls == []

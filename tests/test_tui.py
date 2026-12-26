@@ -19,7 +19,7 @@ from pathlib import Path
 
 import pytest
 
-from claude_swap.autoswitch import NoSwitchEvent, SwitchEvent
+from claude_swap.autoswitch import ConfigWarningEvent, NoSwitchEvent, SwitchEvent
 from claude_swap.json_output import USAGE_API_KEY, USAGE_TOKEN_EXPIRED
 from claude_swap.models import AccountSnapshot, AccountsSnapshot
 from claude_swap.switcher import ClaudeAccountSwitcher
@@ -142,6 +142,12 @@ class FakeSwitcher:
 
     def current_account_number(self) -> str | None:
         return self.active
+
+    def account_policies(self) -> dict:
+        return {}
+
+    def switchable_account_numbers(self) -> list[str]:
+        return []
 
     def switch_to(
         self, identifier: str, json_output: bool = False, force: bool = False
@@ -1537,6 +1543,7 @@ class _FakeEngine:
         self.settings = settings
         self.on_event = on_event
         self.dry_run = dry_run
+        self.demoted_from_live = False
         self.stopped = False
         self.applied_thresholds: list[float] = []
         self.wakes = 0
@@ -1873,6 +1880,245 @@ class TestAutoScreen:
             assert plain.index("user3@example.com") < plain.index(
                 "user2@example.com"
             )
+
+    async def test_a_promoted_engine_updates_the_badge(
+        self, tmp_path, contended_fake_engine
+    ):
+        """Another engine holds the lock, then exits: the screen says dry-run
+        for the refused LIVE request, and LIVE once the engine promotes."""
+        from textual.widgets import RichLog, Static
+
+        fake = FakeSwitcher(
+            [make_account(1, active=True), make_account(2)], tmp_path
+        )
+        app = make_app(fake)
+        async with app.run_test(size=(100, 40)) as pilot:
+            await self._open(pilot)
+            await pilot.press("l")
+            await pilot.pause()
+            await pilot.press("y")
+            await settle(pilot)
+            engine = contended_fake_engine.instances[-1]
+            badge = app.screen.query_one("#mode-badge", Static)
+            log = app.screen.query_one("#event-log", RichLog)
+            assert badge.has_class("dry")
+            assert "LIVE (will" not in "".join(line.text for line in log.lines)
+
+            engine.promote.set()
+            await wait_event(engine.promoted)
+
+            assert badge.has_class("live")
+
+    async def test_a_dead_engine_does_not_keep_the_live_badge(
+        self, tmp_path, monkeypatch
+    ):
+        """The real engine, ending on an error rather than by `stop()`: the
+        badge redraws on the event the exit emits."""
+        from textual.widgets import Static
+
+        from claude_swap.autoswitch import AutoSwitchEngine, TickOutcome
+
+        die = threading.Event()
+
+        def tick(engine):
+            die.wait(5)
+            return TickOutcome.NO_ACTION
+
+        def next_delay(engine, outcome):
+            raise RuntimeError("boom")
+
+        monkeypatch.setattr(AutoSwitchEngine, "tick", tick)
+        monkeypatch.setattr(AutoSwitchEngine, "_next_delay", next_delay)
+        fake = FakeSwitcher([make_account(1, active=True)], tmp_path)
+        app = make_app(fake)
+        async with app.run_test(size=(100, 40)) as pilot:
+            await self._open(pilot)
+            await pilot.press("l")
+            await pilot.pause()
+            await pilot.press("y")
+            await settle(pilot)
+            engine = app.screen._engine
+            badge = app.screen.query_one("#mode-badge", Static)
+            assert badge.has_class("live")
+
+            die.set()
+            for _ in range(200):
+                if badge.has_class("dry"):
+                    break
+                await asyncio.sleep(0.01)
+
+            assert engine.dry_run is True
+            assert badge.has_class("dry")
+
+    async def test_the_key_asks_again_after_a_demoted_engine_dies(
+        self, tmp_path, monkeypatch
+    ):
+        """A crashed engine waits for no lock, so there is no request to
+        withdraw."""
+        from textual.widgets import RichLog
+
+        from claude_swap.autoswitch import (
+            LIVE_LOCK_FILENAME,
+            AutoSwitchEngine,
+            TickOutcome,
+        )
+        from claude_swap.locking import FileLock
+        from claude_swap.tui.modals import ConfirmModal
+
+        die = threading.Event()
+
+        def tick(engine):
+            die.wait(5)
+            return TickOutcome.NO_ACTION
+
+        def next_delay(engine, outcome):
+            raise RuntimeError("boom")
+
+        monkeypatch.setattr(AutoSwitchEngine, "tick", tick)
+        monkeypatch.setattr(AutoSwitchEngine, "_next_delay", next_delay)
+        fake = FakeSwitcher([make_account(1, active=True)], tmp_path)
+        holder = FileLock(fake.backup_dir / LIVE_LOCK_FILENAME, timeout=0)
+        assert holder.acquire()
+        app = make_app(fake)
+        async with app.run_test(size=(100, 40)) as pilot:
+            await self._open(pilot)
+            await pilot.press("l")
+            await pilot.pause()
+            await pilot.press("y")
+            await settle(pilot)
+            engine = app.screen._engine
+            assert engine.demoted_from_live
+
+            log = app.screen.query_one("#event-log", RichLog)
+            die.set()
+            for _ in range(200):
+                if "engine stopped" in "".join(line.text for line in log.lines):
+                    break
+                await asyncio.sleep(0.01)
+            assert "engine stopped" in "".join(line.text for line in log.lines)
+
+            await pilot.press("l")
+            await pilot.pause()
+
+            assert isinstance(app.screen, ConfirmModal)
+        holder.release()
+
+    async def test_the_key_withdraws_a_waiting_live_request(
+        self, tmp_path, monkeypatch
+    ):
+        """The real engine, demoted by a held lock: the key returns it to a
+        plain dry run, which does not take over when the lock comes free."""
+        from textual.widgets import Static
+
+        from claude_swap.autoswitch import (
+            LIVE_LOCK_FILENAME,
+            AutoSwitchEngine,
+            TickOutcome,
+        )
+        from claude_swap.locking import FileLock
+        from claude_swap.tui.modals import ConfirmModal
+
+        monkeypatch.setattr(
+            AutoSwitchEngine, "tick", lambda engine: TickOutcome.NO_ACTION
+        )
+        fake = FakeSwitcher([make_account(1, active=True)], tmp_path)
+        holder = FileLock(fake.backup_dir / LIVE_LOCK_FILENAME, timeout=0)
+        assert holder.acquire()
+        app = make_app(fake)
+        async with app.run_test(size=(100, 40)) as pilot:
+            await self._open(pilot)
+            await pilot.press("l")
+            await pilot.pause()
+            await pilot.press("y")
+            await settle(pilot)
+            assert app.screen._engine.demoted_from_live
+
+            await pilot.press("l")
+            await pilot.pause()
+
+            assert not isinstance(app.screen, ConfirmModal)
+            engine = app.screen._engine
+            holder.release()
+            engine._retry_live_promotion()
+            assert engine.dry_run and not engine.demoted_from_live
+            assert app.screen.query_one("#mode-badge", Static).has_class("dry")
+
+    async def test_the_key_withdraws_a_request_being_promoted(
+        self, tmp_path, monkeypatch, fake_engine
+    ):
+        """A promotion landing while the key reads the flags: still a
+        withdrawal, with no question asked."""
+        from claude_swap.tui.modals import ConfirmModal
+
+        class Promoting(fake_engine):
+            armed = False
+
+            @property
+            def dry_run(self):
+                value = self._dry_run
+                if self.armed:
+                    self._dry_run = self.demoted_from_live = False
+                return value
+
+            @dry_run.setter
+            def dry_run(self, value):
+                self._dry_run = value
+
+        monkeypatch.setattr(
+            "claude_swap.tui.autoview.AutoSwitchEngine", Promoting
+        )
+        fake = FakeSwitcher([make_account(1, active=True)], tmp_path)
+        app = make_app(fake)
+        async with app.run_test(size=(100, 40)) as pilot:
+            await self._open(pilot)
+            await settle(pilot)
+            engine = app.screen._engine
+            engine.demoted_from_live = engine.armed = True
+
+            await pilot.press("l")
+            await pilot.pause()
+
+            assert not isinstance(app.screen, ConfirmModal)
+            assert engine.stopped and app.screen._engine.dry_run
+
+
+class _ContendedFakeEngine:
+    """An engine that always starts demoted, as one does while another holds
+    the LIVE lock; setting ``promote`` makes it take over from its worker."""
+
+    instances: list["_ContendedFakeEngine"] = []
+
+    def __init__(self, switcher, settings, on_event, *, dry_run=False, **kwargs):
+        self.settings = settings
+        self.on_event = on_event
+        self.dry_run = True
+        self.demoted_from_live = not dry_run
+        self.promote = threading.Event()
+        # set once the UI has handled the promotion's event
+        self.promoted = threading.Event()
+        self._stop = threading.Event()
+        _ContendedFakeEngine.instances.append(self)
+
+    def run_loop(self) -> int:
+        while not self._stop.is_set():
+            if self.promote.wait(0.05):
+                self.promote.clear()
+                self.dry_run = self.demoted_from_live = False
+                self.on_event(ConfigWarningEvent(message="now LIVE"))
+                self.promoted.set()
+        return 0
+
+    def stop(self) -> None:
+        self._stop.set()
+
+
+@pytest.fixture
+def contended_fake_engine(monkeypatch):
+    _ContendedFakeEngine.instances = []
+    monkeypatch.setattr(
+        "claude_swap.tui.autoview.AutoSwitchEngine", _ContendedFakeEngine
+    )
+    return _ContendedFakeEngine
 
 
 class TestEventText:
