@@ -144,10 +144,10 @@ def get_backup_root() -> Path:
 
 
 # Names that any prior cswap run may have created in the backup root without
-# user data being present (logger output, update-check + usage cache). The
-# migration treats a target containing only these as effectively empty, since
-# wiping them loses no real state.
-_THROWAWAY_NAMES = {"cache"}
+# user data being present (logger output, update-check + usage cache, the lock
+# file). The migration treats a target containing only these as effectively
+# empty, since wiping them loses no real state.
+_THROWAWAY_NAMES = {"cache", ".lock"}
 _THROWAWAY_PREFIXES = ("claude-swap.log",)
 
 
@@ -203,7 +203,7 @@ def migrate_legacy_backup_dir(target: Path) -> bool:
     * Flag present, legacy gone → previous run completed but didn't get to
       clean the flag; just unlink it.
     * No flag, both paths exist → genuine collision, refuse — *unless* the
-      target only holds throwaway artifacts (cache/, log files) that any
+      target only holds throwaway artifacts (cache/, log files, .lock) that any
       prior cswap run may have laid down before legacy reappeared (e.g.
       first run on a fresh box, then legacy synced in from another machine).
       In that case wipe the artifacts and migrate normally.
