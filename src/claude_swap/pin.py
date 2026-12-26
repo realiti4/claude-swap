@@ -6,7 +6,8 @@ so the ids Claude Code writes on a login (``oauth.login_account_ids``) can be
 that account's too. Neither says whose login it is. cswap's own profile
 requests are answered for the token they carry. Claude Code copies those ids
 on at each refresh, so the roster lists each account cswap pins or unpins here,
-and that account's ids say nothing from then on. Without the record, the wiring
+and each name a clear leaves. A listed account's ids say nothing from then on.
+Without the record, the wiring
 and that list nothing here changes anything.
 
 The tool is the optional ``cswap_pin`` package: it takes some names from here and
@@ -42,7 +43,8 @@ _logger = logging.getLogger("claude-swap")
 # The receipt's keys: the env keys the package wrote, and what they displaced.
 _WIRE_MARK = "_cswapPinWiredKeys"
 
-# The roster's list of [accountUuid, organizationUuid], one per account pinned.
+# The roster's list of [accountUuid, organizationUuid], one per account pinned
+# or name left, with the address where no account id is known.
 _EVER_PINNED = "everPinned"
 
 
@@ -274,11 +276,19 @@ def _same_account(one, other) -> bool:
         one.get("organizationUuid") or "") == (other.get("organizationUuid") or "")
 
 
+def _name_keys(account: dict) -> list:
+    """The entries `everPinned` may hold for an ``oauthAccount``: by its
+    account id, which it is listed under where it has one, and by address."""
+    org = account.get("organizationUuid") or ""
+    return [(key, org) for key in
+            (account.get("accountUuid"), _config_address(account)) if key]
+
+
 def _once_pinned(switcher):
     """A test of whether an ``oauthAccount`` names an account once pinned here."""
     listed = _ever_pinned(switcher)
-    return lambda account: isinstance(account, dict) and (
-        account.get("accountUuid"), account.get("organizationUuid") or "") in listed
+    return lambda account: isinstance(account, dict) and any(
+        key in listed for key in _name_keys(account))
 
 
 def names_once_pinned(switcher, identity: tuple[str, str, str]) -> bool:
@@ -537,13 +547,9 @@ def clear_pin(
     # A record can come from elsewhere than `cswap pin` here, and its account's
     # ids stay on logins after it: list it while the record still says which.
     if pinned and not purging:
-        try:
-            with FileLock(switcher.lock_file):
-                data = switcher._get_sequence_data() or {}
-                _list_as_pinned(
-                    switcher, switcher._find_account_slot(data, *pinned))
-        except Exception as e:  # noqa: BLE001 - the clear goes on
-            _logger.warning("The pinned account was not listed: %s", e)
+        _list_at_clear(switcher, lambda: [_row_name(
+            switcher, switcher._find_account_slot(
+                switcher._get_sequence_data() or {}, *pinned))])
     before = wired_env_keys(switcher)
     names = _names(switcher, pinned) if pinned else _once_pinned(switcher)
     logins = _login_names(switcher)
@@ -561,6 +567,12 @@ def clear_pin(
     # goes by the receipt, and can take a proxy set since.
     if not env_keys_survive(before) and not held:
         pin_package.ask("clear_pin", switcher, everywhere)
+    # A name left can have what the roster's row lacks, an account id or an
+    # organization. The add guard and a second clear have to know it.
+    left = [raw.get("oauthAccount") for path in _still_named(names, logins)
+            if (raw := _read(path))]
+    if left and not purging:
+        _list_at_clear(switcher, lambda: left)
     try:
         _drop_record(switcher, everywhere)
         if everywhere:
@@ -640,16 +652,33 @@ def _ever_pinned(switcher) -> list:
         return []
 
 
-def _list_as_pinned(switcher, num: str | None) -> None:
-    """Put account ``num`` on the roster's list of accounts pinned here, under
-    the roster lock the caller holds."""
-    data = switcher._get_sequence_data() or {}
-    row = data.get("accounts", {}).get(num, {})
-    entry = row.get("uuid"), row.get("organizationUuid") or ""
+def _row_name(switcher, num: str | None) -> dict:
+    """Slot ``num``'s row, under the keys of an ``oauthAccount``."""
+    row = (switcher._get_sequence_data() or {}).get("accounts", {}).get(num, {})
+    return {"accountUuid": row.get("uuid"), "emailAddress": row.get("email"),
+            "organizationUuid": row.get("organizationUuid")}
+
+
+def _list_as_pinned(switcher, *accounts: dict) -> None:
+    """Put each ``oauthAccount`` on the roster's list of accounts pinned here,
+    under the roster lock the caller holds."""
     listed = _ever_pinned(switcher)
-    if entry[0] and entry not in listed:
+    entries = dict.fromkeys(
+        keys[0] for account in accounts if (keys := _name_keys(account)))
+    if new := [entry for entry in entries if entry not in listed]:
+        data = switcher._get_sequence_data() or {}
         switcher._write_json(switcher.sequence_file, data | {
-            _EVER_PINNED: [*listed, entry], "lastUpdated": get_timestamp()})
+            _EVER_PINNED: [*listed, *new], "lastUpdated": get_timestamp()})
+
+
+def _list_at_clear(switcher, accounts) -> None:
+    """`_list_as_pinned` of what ``accounts()`` reads under the roster lock. A
+    clear goes on without it."""
+    try:
+        with FileLock(switcher.lock_file):
+            _list_as_pinned(switcher, *accounts())
+    except Exception as e:  # noqa: BLE001 - the clear goes on
+        _logger.warning("The pinned account was not listed: %s", e)
 
 
 def _slot_in_use(switcher, sessions, once) -> str | None:
@@ -680,9 +709,8 @@ def _slot_in_use(switcher, sessions, once) -> str | None:
     if slot is None:
         return None
     row, ids = data["accounts"][slot], oauth.login_account_ids(login)
-    if ids and switcher._login_ids_fit_slot(row, *ids) is False or once({
-            "accountUuid": row.get("uuid"),
-            "organizationUuid": row.get("organizationUuid")}):
+    if ids and switcher._login_ids_fit_slot(row, *ids) is False or once(
+            _row_name(switcher, slot)):
         return None
     return slot
 
@@ -702,7 +730,7 @@ def settle_active_slot(switcher, account: str) -> None:
         with contextlib.suppress(Exception):
             num = switcher.resolve_account(account)[0]
         # Listed before the login is judged, which can carry this account's ids.
-        _list_as_pinned(switcher, num)
+        _list_as_pinned(switcher, _row_name(switcher, num))
         # Over a standing pin the config's name is not the login's.
         if pinned_identity(switcher) is None:
             slot = _slot_in_use(switcher, SessionManager(switcher), once)

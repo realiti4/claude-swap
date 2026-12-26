@@ -721,6 +721,42 @@ def test_an_add_judges_a_left_name_by_this_profiles_login_alone(
     assert other == []
 
 
+@pytest.mark.parametrize("then", ["add", "clear"])
+@pytest.mark.parametrize("pinned", ["a token", "no organization in its row"])
+def test_a_name_the_clear_leaves_is_known_afterwards(
+        switcher, port, monkeypatch, pinned, then):
+    """The row has no account id (`cswap add-token`), or no organization where
+    Claude Code has filled one into the config."""
+    data = read(switcher.sequence_file)
+    data["accounts"]["2"]["organizationUuid"] = ""
+    named = who("2")
+    if pinned == "a token":
+        data["accounts"]["2"]["uuid"] = ""
+        named = {"emailAddress": named["emailAddress"], "accountUuid": "",
+                 "organizationUuid": None}
+        switcher._write_account_config(
+            "2", named["emailAddress"], json.dumps({"oauthAccount": named}))
+    switcher._write_json(switcher.sequence_file, data)
+    record(switcher).write_text(json.dumps({"remoteControl": {
+        "pinnedEmail": named["emailAddress"]}}))
+    add_third_slot(switcher)
+    sign_in(switcher, "3x")
+    path = switcher._get_claude_config_path()
+    wire(switcher, path, port())
+    switcher._write_json(path, read(path) | {"oauthAccount": named})
+    server(monkeypatch, {})
+    assert pin.run(switcher, None, clear=True) == 0
+    assert read(path)["oauthAccount"] == named
+
+    if then == "add":
+        with pytest.raises(ClaudeSwitchError, match="pinned here before"):
+            switcher.add_account()
+    else:
+        server(monkeypatch, {"sk-3x": says("3")})
+        assert pin.run(switcher, None, clear=True) == 0
+        assert read(path)["oauthAccount"] == who("3")
+
+
 def pin_args(argv, *, prog):
     return argparse.Namespace(account=argv[0], debug=False)
 
@@ -1330,9 +1366,10 @@ def test_an_account_is_listed_as_pinned_before_the_package_runs(
     assert seen == [[["uuid-2", "org-2"]]] * 2
 
 
-@pytest.mark.parametrize("account", ["9", "no uuid"])
-def test_nothing_is_listed_for_an_account_without_an_id(
-        switcher, monkeypatch, account):
+@pytest.mark.parametrize("account, listed", [
+    ("9", None), ("no uuid", [["user2@example.com", "org-2"]])])
+def test_an_account_without_an_id_is_listed_by_its_address(
+        switcher, monkeypatch, account, listed):
     if account == "no uuid":
         account = "2"
         data = read(switcher.sequence_file)
@@ -1344,7 +1381,7 @@ def test_nothing_is_listed_for_an_account_without_an_id(
     pinning_package(monkeypatch, lambda _s, args: ran.append(args.account) or 0)
     assert pin_command(account) == 0
     assert ran == [account]
-    assert "everPinned" not in read(switcher.sequence_file)
+    assert read(switcher.sequence_file).get("everPinned") == listed
 
 
 @pytest.mark.parametrize("listed, ids, stripped", [
@@ -1354,6 +1391,8 @@ def test_nothing_is_listed_for_an_account_without_an_id(
     # The same person's account in another organization.
     ([["uuid-2", "org-2"]], ("uuid-2", "org-other"), False),
     ([["uuid-2", "org-2"]], ("uuid-1", "org-1"), False),
+    # Listed by its address, for want of an account id.
+    ([["user2@example.com", "org-2"]], ("uuid-2", "org-2"), False),
     ([["uuid-1", "org-1"], ["uuid-2", "org-2"]], ("uuid-2", "org-2"), True),
     # Not what cswap writes: read as none.
     ("uuid-2", ("uuid-2", "org-2"), False),
