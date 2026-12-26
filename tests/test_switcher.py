@@ -8,6 +8,7 @@ import json
 import logging
 import os
 import socket
+import subprocess
 import sys
 import time
 import urllib.error
@@ -8757,6 +8758,31 @@ class TestMacosKeychainFallback:
         assert s._read_account_credentials("1", "a@example.com") == "FILE-CREDS"
         # Stale keychain copy cleared (best-effort) so it can't resurface.
         assert (SECURITY_SERVICE, "account-1-a@example.com") not in block_real_keychain.data
+
+    @pytest.mark.no_keychain_fake
+    def test_backup_uses_enc_when_no_user_keychain_is_searched(
+        self, temp_home: Path, monkeypatch
+    ):
+        """A job outside the login session: ``security`` finds nothing and
+        cannot store anything, because only the System keychain is searched."""
+        monkeypatch.setattr(macos_keychain, "_user_keychain_seen", False)
+
+        def security(cmd, **_kwargs):
+            if cmd[1] == "list-keychains":
+                listed = '    "/Library/Keychains/System.keychain"\n'
+                return subprocess.CompletedProcess(cmd, 0, listed, "")
+            rc = 44 if cmd[1] in ("find-generic-password", "delete-generic-password") else 1
+            return subprocess.CompletedProcess(cmd, rc, "", "")
+
+        monkeypatch.setattr("claude_swap.macos_keychain.subprocess.run", security)
+        s = self._macos_switcher()
+        assert s._read_account_credentials_ex("1", "a@example.com") == ("", True)
+        assert s._keychain_usable_cache is False
+        p1, p2 = self._no_session(s)
+        with p1, p2:
+            s._write_account_credentials("1", "a@example.com", "FILE-CREDS")
+        assert s._backup_enc_path("1", "a@example.com").exists()
+        assert s._read_account_credentials("1", "a@example.com") == "FILE-CREDS"
 
     @pytest.mark.parametrize("bad", ["corrupt", "", "!!!!", "   ", "\n"])
     def test_backup_bad_enc_falls_back_to_keychain(

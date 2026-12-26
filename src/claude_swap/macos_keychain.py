@@ -37,7 +37,9 @@ The read/write/delete shapes mirror Claude Code's own implementation
   way. Other Security.framework calls were not measured.
 - ``get_password`` uses ``find-generic-password ... -w`` and treats exit code 44
   as "not found" (returns ``None``); any *other* non-zero exit raises so callers
-  can tell a genuine miss apart from a locked/denied/unavailable Keychain.
+  can tell a genuine miss apart from a locked/denied/unavailable Keychain. Exit
+  code 44 raises too when the session searches no keychain of the user's, see
+  ``_searches_user_keychain``.
 
 Caveat: values must be printable text. ``find-generic-password -w`` prints the
 stored data raw only when it is printable; data with non-printable bytes comes
@@ -63,6 +65,14 @@ from claude_swap import spawn
 SECURITY_STDIN_LINE_LIMIT = 4096 - 64
 
 _NOT_FOUND_RC = 44  # errSecItemNotFound surfaced by find/delete-generic-password
+
+# Where macOS keeps the keychains that belong to the machine, not to a user.
+_SYSTEM_KEYCHAIN_DIRS = ("/Library/Keychains/", "/System/Library/Keychains/")
+
+# Set once the search list was seen to name a user keychain, so a process asks
+# at most once in the normal case. The opposite answer is not kept: the caller
+# backs off and asks again.
+_user_keychain_seen = False
 
 # Bound every ``security`` spawn so a wedged Keychain (a locked login keychain
 # prompting for an unlock that never comes on a headless/SSH host) can't hang the
@@ -126,14 +136,56 @@ def _quote(value: str) -> str:
     return f'"{escaped}"'
 
 
+def _searches_user_keychain() -> bool:
+    """Whether this session's keychain search list names a user keychain.
+
+    ``security`` looks only in the keychains on that list. A process that runs
+    as the user but outside their login session, such as a job that a root
+    LaunchDaemon starts under the user's uid, has only the System keychain on
+    it. Every item in the login keychain then answers rc 44, though it exists.
+
+    Any keychain outside the system directories counts, because the login
+    keychain can be renamed or replaced. A list that cannot be read is no
+    evidence that the keychain is missing, so it counts as well.
+    """
+    global _user_keychain_seen
+    if _user_keychain_seen:
+        return True
+    try:
+        result = spawn.run(
+            [_SECURITY, "list-keychains"],
+            capture_output=True,
+            text=True,
+            timeout=_TIMEOUT,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        return True
+    if result.returncode != 0:
+        return True
+    paths = [line.strip().strip('"') for line in result.stdout.splitlines()]
+    _user_keychain_seen = any(
+        path and not path.startswith(_SYSTEM_KEYCHAIN_DIRS) for path in paths
+    )
+    return _user_keychain_seen
+
+
+def _require_user_keychain() -> None:
+    """Raise unless a "not found" answer covers the user's own keychain."""
+    if not _searches_user_keychain():
+        raise KeychainError(
+            "the login keychain is not in this session's keychain search list"
+        )
+
+
 def get_password(
     service: str, account: str, timeout: float | None = None
 ) -> str | None:
     """Return the stored password, or ``None`` if no such item exists (rc 44).
 
     Raises :class:`KeychainError` on any other non-zero exit (locked / denied /
-    unavailable) and :class:`KeychainTimeout` on a timeout, so a genuine miss is
-    not confused with a transient failure.
+    unavailable), or when the session searches no user keychain, and
+    :class:`KeychainTimeout` on a timeout, so a genuine miss is not confused
+    with a Keychain that could not be asked.
 
     ``timeout`` replaces the default bound for a read that waits on a person
     (see :func:`claude_swap.migrations.migrate_macos_keyring_to_security`).
@@ -155,6 +207,7 @@ def get_password(
         # values with meaningful leading/trailing whitespace survive intact.
         return result.stdout.removesuffix("\n")
     if result.returncode == _NOT_FOUND_RC:
+        _require_user_keychain()
         return None
     raise KeychainError(
         f"security find-generic-password failed (rc={result.returncode}): "
@@ -253,8 +306,9 @@ def set_password(service: str, account: str, password: str) -> None:
 def delete_password(service: str, account: str) -> None:
     """Delete a generic-password item. rc 44 (already absent) counts as success.
 
-    Raises :class:`KeychainError` on any other non-zero exit and
-    :class:`KeychainTimeout` on a timeout.
+    Raises :class:`KeychainError` on any other non-zero exit, or when the
+    session searches no user keychain, where rc 44 does not show that the item
+    is gone. Raises :class:`KeychainTimeout` on a timeout.
     """
     try:
         result = spawn.run(
@@ -267,7 +321,10 @@ def delete_password(service: str, account: str) -> None:
         raise KeychainTimeout(
             f"security delete-generic-password timed out after {_TIMEOUT}s"
         ) from e
-    if result.returncode in (0, _NOT_FOUND_RC):
+    if result.returncode == 0:
+        return
+    if result.returncode == _NOT_FOUND_RC:
+        _require_user_keychain()
         return
     raise KeychainError(
         f"security delete-generic-password failed (rc={result.returncode}): "
