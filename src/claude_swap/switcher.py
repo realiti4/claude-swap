@@ -4095,7 +4095,7 @@ class ClaudeAccountSwitcher:
 
         The config decides (``_live_identity_matches``) when the ids settle
         nothing: a login without them, an empty or non-OAuth store, a slot
-        with no recorded uuid.
+        with no recorded uuid. Under a pin the config is not enough, below.
         """
         ids = self._login_ids_without_pin_stamp(live)
         if ids:
@@ -4106,12 +4106,25 @@ class ClaudeAccountSwitcher:
             account = data.get("accounts", {}).get(str(account_num), {})
             if self._login_ids_fit_slot(account, *ids) is False:
                 return False
-        # The config names the pinned account whoever is signed in. A login
-        # refused here is left for Claude Code to renew at its next use.
+        # The config names the pinned account whoever is signed in, and the
+        # recorded slot can be stale, so a login must also be shown to be this
+        # slot's. One refused here is left for Claude Code to renew.
         if pin.pinned_identity(self) == (email, org_uuid):
             data = self._get_sequence_data() or {}
             if str(data.get("activeAccountNumber")) != str(account_num):
                 return False
+            if (oauth.extract_oauth_data(live) or {}).get("refreshToken"):
+                fingerprint = oauth.credential_fingerprint(live)
+                backup = self._read_account_credentials(account_num, email)
+                if not (
+                    fingerprint == oauth.credential_fingerprint(backup)
+                    or self._probe_verdicts.get(
+                        self._lineage_key(account_num, email, fingerprint))
+                    # Swapped on purpose: is the backup the newer generation?
+                    or self._live_is_own_newer_generation(
+                        str(account_num), oauth.extract_oauth_data(backup), live, data)
+                ):
+                    return False
         return self._live_identity_matches(email, org_uuid)
 
     def _is_default_login_from_another_profile(
@@ -4393,7 +4406,7 @@ class ClaudeAccountSwitcher:
         return "api_key" if record.get("kind") == "api_key" else "oauth"
 
     def _reject_identity_drift_since_verify(
-        self, verified: tuple[str, str, str], config: str
+        self, verified: tuple[str, str, str], config: str, server_named: bool = False
     ) -> None:
         """Refuse when the active identity moved during the ownership check.
 
@@ -4407,6 +4420,8 @@ class ClaudeAccountSwitcher:
         ``_reject_foreign_credential_capture`` exists to close, by a different
         door. BOTH write paths need this: ``slot=None`` on a registered account
         is the branch the menu bar, the TUI and a bare ``--add-account`` take.
+
+        ``server_named``: the server settled whose login it is, so any name will do.
         """
         try:
             data = json.loads(config)
@@ -4418,7 +4433,7 @@ class ClaudeAccountSwitcher:
                 f"being verified. Nothing was changed. Run the command again."
             )
         now = self._identity_triple_of(data)
-        if now == verified:
+        if now == verified or (server_named and now):
             return
         raise ConfigError(
             f"The active account changed while {verified[0]} was being "
@@ -4842,8 +4857,7 @@ class ClaudeAccountSwitcher:
             raise CredentialReadError("No credentials found for current account")
         self._reject_live_api_key_capture(creds)
         token = oauth.extract_access_token(creds)
-        profile = oauth.fetch_oauth_profile(token) if token else None
-        profile = profile or {}
+        profile = (oauth.fetch_oauth_profile(token) if token else None) or {}
         email = profile.get("email")
         # None is a reply with no organization block, not a personal account.
         org_uuid = profile.get("organizationUuid")
@@ -4937,13 +4951,11 @@ class ClaudeAccountSwitcher:
             # describes no real account -- so the guard would compare it against
             # what the file says, never match, and refuse every time instead of
             # only on a race.
-            self._reject_identity_drift_since_verify(identity, current_config)
+            self._reject_identity_drift_since_verify(identity, current_config, asked is not None)
 
             self._write_account_credentials(account_num, current_email, current_creds)
-            self._write_account_config(
-                account_num, current_email,
-                self._config_naming_slot(current_config, account_num, current_email),
-            )
+            self._write_account_config(account_num, current_email, self._config_naming_slot(
+                current_config, account_num, current_email))
             self._usage_store.clear_dead_token(
                 [account_num], {account_num: (current_email, current_org_uuid)}
             )
@@ -5063,13 +5075,14 @@ class ClaudeAccountSwitcher:
         except PermissionError:
             raise ConfigError("Permission denied reading Claude config")
 
-        self._reject_identity_drift_since_verify(identity, current_config)
+        self._reject_identity_drift_since_verify(identity, current_config, asked is not None)
 
         account_uuid, organization_uuid = current_account_uuid, current_org_uuid
-        # The organization name is in the same text, unless that names the pinned
+        # The organization name is in the same text, unless that names another
         # account: then only a slot already holding this login knows it.
-        named = json.loads(current_config)["oauthAccount"]
-        if login[:2] != identity[:2]:
+        text = json.loads(current_config)
+        named = text["oauthAccount"]
+        if self._identity_triple_of(text)[:2] != login[:2]:
             seq = self._get_sequence_data()
             own = self._find_account_slot(seq, current_email, current_org_uuid)
             named = seq["accounts"].get(own, {})
@@ -5106,12 +5119,8 @@ class ClaudeAccountSwitcher:
 
         # Store backups
         self._write_account_credentials(account_num, current_email, current_creds)
-        self._write_account_config(
-            account_num, current_email,
-            self._config_naming_slot(
-                current_config, account_num, current_email, record
-            ),
-        )
+        self._write_account_config(account_num, current_email, self._config_naming_slot(
+            current_config, account_num, current_email, record))
         self._usage_store.clear_dead_token(
             [account_num], {account_num: (current_email, organization_uuid)}
         )
@@ -6572,23 +6581,6 @@ class ClaudeAccountSwitcher:
                                     live_write = self._prepare_credentials_for_activation(
                                         working, current
                                     )
-                                # The config names the pinned account whoever
-                                # signed in: this may be another's login.
-                                held = oauth.extract_oauth_data(current) or {}
-                                if (
-                                    pin.pinned_identity(self) == (email, org_uuid)
-                                    and held.get("refreshToken")
-                                    and oauth.credential_fingerprint(current) not in (
-                                        backup_fp, oauth.credential_fingerprint(refresh_input))
-                                ):
-                                    try:
-                                        self._stash_live_credential(
-                                            current, "pinned-slot", account_num, None)
-                                    except Exception:
-                                        # A successor the slot's backup lacks
-                                        # must still reach the live store.
-                                        if backup_ok:
-                                            raise
                                 self._write_credentials(live_write)  # active store — CC reads this
                     except Exception:
                         live_ok = False
