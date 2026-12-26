@@ -1296,9 +1296,7 @@ class TestADepartureOnTheAccountsOwnLineKeepsTheTargetLoopExits:
         # crossed here at 60%.
         live.switcher.set_account_threshold("1", 50.0)
         live.engine = live._make_engine()
-        with patch.object(
-            live.switcher, "live_session_pids_for", return_value=[4242]
-        ):
+        with patch("claude_swap.session.scan_live_sessions", return_value=([4242], 0)):
             outcome, _ = _tick(live, [self._snapshot(active=60.0)])
         assert outcome is TickOutcome.BLOCKED
         assert "no-viable-target" in _reasons(live)

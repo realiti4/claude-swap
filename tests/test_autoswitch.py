@@ -32,6 +32,7 @@ from claude_swap.autoswitch import (
 from claude_swap.json_output import USAGE_FOREIGN_CREDENTIAL, USAGE_TOKEN_EXPIRED
 from claude_swap.usage_store import BACKOFF_CAP_S, FetchRecord, UsageEntry
 from claude_swap.models import Platform
+from claude_swap.process_detection import ClaudeSession
 from claude_swap.settings import AutoSwitchSettings, settings_path
 from claude_swap.switcher import ClaudeAccountSwitcher
 
@@ -72,6 +73,13 @@ def _entry_for(value: dict | str | None, now: float) -> UsageEntry:
     if isinstance(value, str):
         return UsageEntry(sentinel=value)
     return UsageEntry()
+
+
+def _live_session(pid: int) -> ClaudeSession:
+    return ClaudeSession(
+        pid=pid, session_id="s", cwd="/", started_at=0,
+        kind="interactive", entrypoint="cli",
+    )
 
 
 class EngineHarness:
@@ -2640,6 +2648,27 @@ class TestActiveStaleLanding:
             e.trigger for e in h.events if isinstance(e, SwitchEvent)
         ] == ["active-stale", "proactive"]
 
+    def test_a_stopped_engine_does_not_read_the_landings(self, temp_home):
+        # The landing read may POST refresh grants, like any other fetch.
+        h = self._harness(temp_home)
+        now = h.clock.now
+        entries = {
+            "1": self._blind(_usage(70), now), "2": self._read(_usage(10), now),
+        }
+        late: list = []
+
+        def read(**kw):
+            if h.engine._stop.is_set() and kw.get("fetch"):
+                late.append(kw["fetch"])
+            if "scheduled" in kw:  # the plan read, the last before the tick decides
+                h.engine.stop()
+            return entries
+
+        with patch.object(h.switcher, "usage_entries_by_account", side_effect=read):
+            h.engine.tick()
+        assert late == []
+        assert h.active_number() == 1
+
 
 class TestApiKeyAccounts:
     def _mark_api_key(self, harness, num: int) -> None:
@@ -2780,9 +2809,12 @@ class TestFreshening:
         h.seed(1, "a@example.com")
         h.seed(2, "b@example.com", expires_at=int(h.clock() * 1000) + 3_600_000)
         h.make_live("a@example.com", 1)
-        with patch.object(
-            h.switcher, "live_session_pids_for", return_value=[4242]
-        ), patch(
+        target_session_dir = h.switcher._session_dir("2", "b@example.com")
+        (target_session_dir / "sessions").mkdir(parents=True)
+        (target_session_dir / "sessions" / "s1.json").write_text(
+            json.dumps({"pid": os.getpid()}), encoding="utf-8"
+        )
+        with patch(
             "claude_swap.autoswitch.oauth.try_refresh_oauth_credentials"
         ) as mock_refresh:
             outcome = h.tick_with_usage({"1": _usage(95), "2": _usage(10)})
@@ -2795,9 +2827,12 @@ class TestFreshening:
         h.seed(1, "a@example.com")
         h.seed(2, "b@example.com", expires_at=1)  # long expired
         h.make_live("a@example.com", 1)
-        with patch.object(
-            h.switcher, "live_session_pids_for", return_value=[4242]
-        ), patch(
+        target_session_dir = h.switcher._session_dir("2", "b@example.com")
+        (target_session_dir / "sessions").mkdir(parents=True)
+        (target_session_dir / "sessions" / "s1.json").write_text(
+            json.dumps({"pid": os.getpid()}), encoding="utf-8"
+        )
+        with patch(
             "claude_swap.autoswitch.oauth.try_refresh_oauth_credentials"
         ) as mock_refresh:
             outcome = h.tick_with_usage({"1": _usage(95), "2": _usage(10)})
@@ -2832,19 +2867,24 @@ class TestFreshening:
                 finally:
                     in_lock = False
 
+        target_dir = h.switcher._session_dir("2", "b@example.com")
         calls = 0
 
-        def racing_pids(number: str, email: str) -> list[int]:
+        # _freshen_target and the recheck both read the profile through
+        # scan_live_sessions.
+        def racing_scan(session_dir: Path):
             nonlocal calls
+            if session_dir != target_dir:
+                return [], 0
             calls += 1
             if calls == 1:
                 assert not in_lock  # pre-lock check in _freshen_target
-                return []
+                return [], 0
             lock_held_at_recheck.append(in_lock)
-            return [4242]
+            return [_live_session(4242)], 0
 
         with patch.object(h.engine, "_state_lock", side_effect=tracking_state_lock), \
-             patch.object(h.switcher, "live_session_pids_for", side_effect=racing_pids), \
+             patch("claude_swap.session.scan_live_sessions", side_effect=racing_scan), \
              patch.object(h.switcher, "switch_to", wraps=h.switcher.switch_to) as spy_switch:
             outcome = h.tick_with_usage({"1": _usage(95), "2": _usage(10)})
 
@@ -2867,8 +2907,12 @@ class TestFreshening:
         h.seed(2, "b@example.com", expires_at=int(h.clock() * 1000) + 3_600_000)
         h.make_live("a@example.com", 1)
 
-        with patch.object(
-            h.switcher, "live_session_pids_for", side_effect=[[], [9001]]
+        target_dir = h.switcher._session_dir("2", "b@example.com")
+        scans = iter([([], 0), ([_live_session(9001)], 0)])
+
+        with patch(
+            "claude_swap.session.scan_live_sessions",
+            side_effect=lambda d: next(scans) if d == target_dir else ([], 0),
         ), patch.object(
             h.switcher, "switch_to", wraps=h.switcher.switch_to
         ) as spy_switch:
@@ -2883,6 +2927,53 @@ class TestFreshening:
             and e.detail == "account 2"
             for e in h.events
         )
+
+    def test_record_unreadable_by_the_recheck_blocks_the_switch(
+        self, temp_home, caplog
+    ):
+        """A session record that turns unreadable while the target's login is
+        being refreshed is caught by the recheck inside _state_lock()."""
+        h = EngineHarness(temp_home)
+        h.seed(1, "a@example.com")
+        h.seed(2, "b@example.com", expires_at=1)  # long expired
+        h.make_live("a@example.com", 1)
+        sessions_dir = h.switcher._session_dir("2", "b@example.com") / "sessions"
+        sessions_dir.mkdir(parents=True)
+        record = sessions_dir / "s1.json"
+        # A pid that is not running: the first look reads it and finds nobody.
+        record.write_text(json.dumps({"pid": 2**22 + 12345}), encoding="utf-8")
+        fresh = json.dumps({"claudeAiOauth": {
+            "accessToken": "sk-2f", "refreshToken": "rt-2f",
+            "expiresAt": 99_999_999_999_000,
+        }})
+
+        def refresh_as_the_record_breaks(*args, **kwargs):
+            record.write_text("{ not json", encoding="utf-8")
+            return oauth.RefreshOutcome(fresh, None)
+
+        with patch(
+            "claude_swap.autoswitch.oauth.try_refresh_oauth_credentials",
+            side_effect=refresh_as_the_record_breaks,
+        ) as mock_refresh, patch.object(
+            h.switcher, "switch_to", wraps=h.switcher.switch_to
+        ) as spy_switch, caplog.at_level(logging.INFO, logger="claude-swap"):
+            outcome = h.tick_with_usage({"1": _usage(95), "2": _usage(10)})
+
+        mock_refresh.assert_called_once()
+        spy_switch.assert_not_called()
+        assert outcome is TickOutcome.NO_ACTION
+        assert h.active_number() == 1
+        assert any(
+            isinstance(e, NoSwitchEvent)
+            and e.reason == "live-session"
+            and e.detail == "account 2"
+            for e in h.events
+        )
+        messages = [r.getMessage() for r in caplog.records]
+        assert any(
+            "Account-2 (b@example.com)" in m and str(sessions_dir) in m
+            for m in messages
+        ), f"no warning names the account and the folder: {messages}"
 
 
 class TestQuarantineLifecycle:
@@ -3190,6 +3281,173 @@ class TestRunLoop:
             harness.engine._next_delay(TickOutcome.BLOCKED)
             == poll_policy.EXHAUSTED_INTERVAL_S
         )
+
+
+class TestStoppedEngineDoesNotAct:
+    """``stop()`` leaves a tick in progress running, and the caller may have
+    started the next engine already."""
+
+    def test_a_stopped_engine_writes_no_state_at_all(self, harness):
+        engine = harness.engine
+        engine.stop()
+        with (
+            patch.object(engine, "_release_recovered_quarantines") as release,
+            patch.object(engine, "_collect_scheduled_usage") as collect,
+        ):
+            outcome = engine.tick()
+
+        release.assert_not_called()
+        collect.assert_not_called()
+        assert outcome is TickOutcome.NO_ACTION
+        assert [e.reason for e in harness.events] == ["engine-stopped"]
+        assert harness.events[0].detail == "this check was stopped before it finished"
+
+    def test_stopping_mid_tick_aborts_the_switch(self, harness):
+        """The tick has decided and is entering ``_perform`` when it is
+        stopped."""
+        real_lock = harness.engine._state_lock
+
+        def stop_then_lock():
+            harness.engine.stop()
+            return real_lock()
+
+        with (
+            patch.object(harness.engine, "_state_lock", side_effect=stop_then_lock),
+            patch.object(harness.switcher, "switch_to") as switch_to,
+        ):
+            outcome = harness.tick_with_usage({"1": _usage(95), "2": _usage(5)})
+
+        switch_to.assert_not_called()
+        assert outcome is TickOutcome.NO_ACTION
+
+    def test_the_last_candidates_stop_writes_no_quarantine(self, harness):
+        """The last candidate has no next loop iteration to notice the stop."""
+        engine = harness.engine
+
+        def freshen_then_stop(number, email):
+            engine.stop()  # lands inside the refresh POST
+            return "invalid_grant"
+
+        engine._freshen_target = freshen_then_stop
+        harness.tick_with_usage({"1": _usage(95), "2": _usage(5)})
+
+        assert harness.state().get("quarantine", {}) == {}
+
+    def test_a_stop_keeps_the_identity_conflict_quarantine(self, harness):
+        """Only the refresh that just ran can tell. Its token is saved and
+        fresh, so the next engine would switch onto the slot."""
+        engine = harness.engine
+
+        def freshen_then_stop(number, email):
+            engine.stop()
+            return "identity-conflict"
+
+        engine._freshen_target = freshen_then_stop
+        harness.tick_with_usage({"1": _usage(95), "2": _usage(5)})
+
+        assert set(harness.state().get("quarantine", {})) == {"2"}
+        assert [
+            e.reason for e in harness.events if isinstance(e, NoSwitchEvent)
+        ] == ["engine-stopped"]
+
+    def test_stop_between_candidates_freshens_no_further_candidate(
+        self, harness
+    ):
+        harness.seed(4, "d@example.com")
+        engine = harness.engine
+        calls: list[str] = []
+        real_quarantine = engine._quarantine
+
+        def freshen(number, email):
+            calls.append(number)
+            return "invalid_grant" if number == "3" else "ok"
+
+        def quarantine_then_stop(number, email, reason):
+            real_quarantine(number, email, reason)
+            engine.stop()  # lands right before the loop's next candidate
+
+        engine._freshen_target = freshen
+        engine._quarantine = quarantine_then_stop
+        harness.tick_with_usage({
+            "1": _usage(95), "2": _usage(50), "3": _usage(10), "4": _usage(80),
+        })
+
+        assert calls == ["3"]
+
+    def test_a_stop_mid_collection_is_not_an_unhealthy_tick(self, harness):
+        """A stop in the collector is neither followed by a fetch nor counted
+        as a failed usage read."""
+        engine = harness.engine
+        fetches: list[list[str]] = []
+
+        def stop_at_the_first_read(fetch=None, **kw):
+            if fetch:
+                fetches.append(sorted(fetch))
+            engine.stop()
+            return {}
+
+        with patch.object(
+            harness.switcher, "usage_entries_by_account",
+            side_effect=stop_at_the_first_read,
+        ):
+            engine.tick()
+
+        assert fetches == []
+        assert engine._unhealthy_ticks == 0
+        assert [
+            e.reason for e in harness.events if isinstance(e, NoSwitchEvent)
+        ] == ["engine-stopped"]
+
+    def test_stop_inside_phase1_fetch_blocks_the_escalation_refetch(
+        self, harness
+    ):
+        engine = harness.engine
+        fetches: list[list[str]] = []
+        canned = {
+            num: _entry_for(_usage(pct), harness.clock.now)
+            for num, pct in {"1": 80, "2": 10, "3": 10}.items()
+        }
+
+        def spy(fetch=None, **kw):
+            if fetch:
+                fetches.append(sorted(fetch))
+                engine.stop()  # lands inside the fetch
+            return canned
+
+        with patch.object(
+            harness.switcher, "usage_entries_by_account", side_effect=spy
+        ):
+            engine.tick()
+
+        assert fetches == [["2"]]
+
+    def test_stop_inside_phase1_fetch_blocks_the_consume_first_recheck(
+        self, harness
+    ):
+        """Below the escalation band, so only consume-first's refetch is
+        left to gate."""
+        harness.settings = replace(harness.settings, strategy="consume-first")
+        engine = harness._make_engine()
+        fetches: list[list[str]] = []
+        canned = {
+            num: _entry_for(_usage7(pct, pct, reset), harness.clock.now)
+            for num, pct, reset in (
+                ("1", 20, _R_LATER), ("2", 10, _R_SOON), ("3", 10, _R_LATEST),
+            )
+        }
+
+        def spy(fetch=None, **kw):
+            if fetch:
+                fetches.append(sorted(fetch))
+                engine.stop()  # lands inside the fetch
+            return canned
+
+        with patch.object(
+            harness.switcher, "usage_entries_by_account", side_effect=spy
+        ):
+            engine.tick()
+
+        assert fetches == [["2"]]
 
 
 class TestLoopObeysThePollPlan:
@@ -7857,6 +8115,31 @@ class TestFreshenRoutesThroughGate:
         assert verdict == "ok"
         assert gate_calls["args"][0] == "2"
         assert "called" not in direct, "freshen must not POST outside the gate"
+
+    def test_unreadable_session_record_skip_names_the_slot_and_record(
+        self, temp_home, caplog
+    ):
+        """The fail-closed skip on an unreadable record is silent otherwise:
+        nothing names the slot or the stuck record, so an account can sit out
+        of the fleet forever with no lead to a human. The diagnostic must name
+        both -- and must be VISIBLE on the daemon's default run, which is INFO
+        (logging_config.setup_logging with debug=False), not only under a
+        caplog level forced down to DEBUG."""
+        harness = EngineHarness(temp_home)
+        harness.seed(2, "b@example.com", expires_at=1)  # near-expiry
+        session_dir = harness.switcher._session_dir("2", "b@example.com")
+        (session_dir / "sessions").mkdir(parents=True)
+        (session_dir / "sessions" / "s1.json").write_text(
+            "{ not json", encoding="utf-8"
+        )
+        with caplog.at_level(logging.INFO, logger="claude-swap"):
+            status = harness.engine._freshen_target("2", "b@example.com")
+        assert status == "skip-live-session"
+        messages = [r.getMessage() for r in caplog.records]
+        assert any(
+            "2" in m and "b@example.com" in m and str(session_dir / "sessions") in m
+            for m in messages
+        ), f"skip left no diagnostic naming the slot and the record: {messages}"
 
 
 
