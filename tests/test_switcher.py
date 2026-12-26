@@ -6318,128 +6318,6 @@ class TestDeadTokenQuarantine:
         run.assert_called_once()  # it was fetch-eligible, not pre-quarantined
         assert entries["2"].sentinel == USAGE_RELOGIN_REQUIRED
 
-    def test_the_collector_hands_the_trust_bound_its_configured_models(
-        self, temp_home
-    ):
-        """`models=models` at the record call site, not the default `()`.
-
-        `entries()` honours the configured per-model windows when it bounds
-        429 trust, so a scoped window that ENDS the trust must be visible
-        wherever that trust is computed. Defaulted to `()` the window is
-        invisible and the row keeps serving data its own reset already killed.
-
-        Store-level tests pass `models=` themselves, so they hold with the
-        wiring cut. Measured: mutating this call site to `models=()` left the
-        whole suite green. This drives `_collect_usage_entries`, the only path
-        production reaches.
-
-        Unscoped windows sit far out; the Fable window resets in 30 minutes.
-        Asserted on what the row SERVES, not on the wait: the wait is the
-        server's deadline plus the margin either way. An earlier revision
-        trimmed it back to the deadline when the trust expired first, which was
-        measured wrong — see `test_the_trust_bound_never_shortens_a_429_wait`.
-        """
-        from datetime import datetime, timezone
-
-        from claude_swap.usage_store import SERVE_TTL_S, FetchRecord
-
-        switcher = ClaudeAccountSwitcher()
-        switcher._setup_directories()
-        switcher._poll_inputs_override = (90.0, None, ("Fable",))
-        store = switcher._usage_store
-        now = time.time()
-
-        def iso(ahead):
-            return (
-                datetime.fromtimestamp(now + ahead, tz=timezone.utc)
-                .isoformat()
-                .replace("+00:00", "Z")
-            )
-
-        live = json.dumps({"claudeAiOauth": {
-            "accessToken": "at", "refreshToken": "rt",
-            "expiresAt": (now + 86400) * 1000,
-        }})
-        info = [(2, "test@example.com", "Org", "", False, live, "")]
-        ident = {"2": ("test@example.com", "")}
-        store.record({"2": FetchRecord(usage={
-            "five_hour": {"pct": 25.0, "resets_at": iso(100 * 3600.0)},
-            "seven_day": {"pct": 10.0, "resets_at": iso(100 * 3600.0)},
-            "scoped": [{"name": "Fable", "pct": 90.0, "resets_at": iso(1800.0)}],
-        })}, ident)
-        # Age the row past the serve TTL so it is fetch-eligible, without
-        # advancing the clock (which would move the scoped reset with it).
-        with store.path.open() as fh:
-            table = json.load(fh)
-        table["accounts"]["2"]["fetchedAt"] -= SERVE_TTL_S * 4
-        store.path.write_text(json.dumps(table))
-
-        with patch.object(
-            switcher, "_run_usage_fetches",
-            return_value={"2": FetchRecord(error="http-429", retry_after_s=3600.0)},
-        ) as run:
-            switcher._collect_usage_entries(info, fetch={"2"})
-        run.assert_called_once()   # premise: the 429 actually went through record()
-
-        assert store.entries(ident, ("Fable",))["2"].backoff_until is not None, (
-            "premise: a backoff was recorded"
-        )
-        # Move the scoped window's reset into the PAST — the state a real
-        # clock reaches 30 minutes later — while the unscoped windows stay far
-        # ahead. Only a bound that sees the configured models ends the trust.
-        with store.path.open() as fh:
-            table = json.load(fh)
-        row = table["accounts"]["2"]
-        row["lastGood"]["scoped"][0]["resets_at"] = iso(-60.0 / 3600.0)
-        row["fetchedAt"] -= 1860.0
-        store.path.write_text(json.dumps(table))
-
-        # BOTH RETURN PATHS, and the FETCHING one first. `_collect_usage_entries`
-        # has two `store.entries(identities, models)` sites: :3520 on the
-        # no-fetch path and :3581 on the post-fetch re-read. On a tick that
-        # actually fetched — every 429 tick, which is this one — :3520's value
-        # is discarded and :3581 is what comes back. Asserting only on a
-        # follow-up `fetch=set()` call covered the line that does NOT run:
-        # measured, mutating :3581 alone left the whole suite green.
-        #
-        # `record()` is what makes this hard to reach. `models` only changes an
-        # answer while `lastError == "http-429"`, and any second fetch rewrites
-        # that row — a usage payload clears it, a fresh 429 resets `fetchedAt`
-        # so the window is no longer past. Four earlier revisions of this
-        # assertion each passed with the wiring cut, each for a different one
-        # of those reasons.
-        #
-        # BACKOFF MUST BE PAST, or `reserve` refuses and `if claims:` never
-        # opens — measured, `claims={}` on the second call and :3581 was
-        # unreachable through six earlier shapes of this assertion. The row's
-        # own backoff is cleared here rather than by advancing a clock the
-        # store does not share with the test.
-        with store.path.open() as fh:
-            table = json.load(fh)
-        table["accounts"]["2"]["backoffUntil"] = None
-        store.path.write_text(json.dumps(table))
-
-        # And the fetch answers with NOTHING: the slot is claimed so the block
-        # opens and :3581 runs, but `record()` gets an empty `records`, touches
-        # no row, and the re-read sees exactly the state staged above.
-        with patch.object(
-            switcher, "_run_usage_fetches", return_value={},
-        ):
-            fetched = switcher._collect_usage_entries(info, fetch={"2"})["2"]
-        assert fetched.decision_value() is None, (
-            f"the FETCHING path returned a row still serving last_good "
-            f"(trust_extended={fetched.trust_extended}) although its scoped "
-            "window has reset — :3581 never got the configured models"
-        )
-
-        returned = switcher._collect_usage_entries(info, fetch=set())["2"]
-        assert returned.decision_value() is None, (
-            f"the collector RETURNED a row still serving last_good "
-            f"(trust_extended={returned.trust_extended}) although its scoped "
-            "window has reset — it never handed its configured models to the "
-            "bound"
-        )
-
     def test_readd_clears_quarantine(self, temp_home):
         # Re-adding an account (fresh credential) must lift the quarantine, so
         # the disabled fetches don't leave it stuck at "re-login needed" forever.
@@ -8220,6 +8098,37 @@ class TestUsageAwareSwitch:
 
         assert s._get_sequence_data()["activeAccountNumber"] == 2
 
+    def test_next_available_skips_a_spent_account_whose_checks_keep_failing(
+        self, temp_home: Path
+    ):
+        s = self._setup(temp_home)
+        emails = {"1": "a@example.com", "2": "b@example.com", "3": "c@example.com"}
+        for num, email in emails.items():
+            self._seed(s, int(num), email)
+        self._make_live(temp_home, "a@example.com", 1)
+        identities = {num: (email, "") for num, email in emails.items()}
+        spent = self._usage(100)
+        spent["five_hour"]["resets_at"] = (
+            datetime.now(timezone.utc) + timedelta(hours=1)
+        ).isoformat()
+        store = s._usage_store
+        then = time.time() - 600
+        store.clock = lambda: then
+        store.record({"2": FetchRecord(usage=spent)}, identities)
+        store.record(
+            {"2": FetchRecord(error="http-429", retry_after_s=3600.0)}, identities
+        )
+        store.clock = time.time
+        store.record(
+            {n: FetchRecord(usage=self._usage(20)) for n in ("1", "3")}, identities
+        )
+
+        with patch.object(s, "_run_usage_fetches", return_value={}), \
+             patch.object(s, "list_accounts"):
+            s.switch(strategy="next-available")
+
+        assert s._get_sequence_data()["activeAccountNumber"] == 3
+
     def test_next_available_anchors_on_live_account_under_drift(
         self, temp_home: Path
     ):
@@ -9087,13 +8996,13 @@ class TestUsageEntryLinesAge:
         assert "in 0m" not in five and not any("ago" in row for row in (five, seven, fable))
 
     def test_failed_fetch_heads_a_reading_the_engine_still_trusts(self):
-        # A 429-frozen reading stays decision-trusted until its window resets;
-        # a person reading the list is told at once.
+        # A person reading the list is told of the failure at once, while the
+        # engine trusts the reading up to the poll period after its last success.
         entry = self._entry(
-            90 * 60, last_error="http-429", consecutive_failures=3, trust_extended=True
+            330, last_error="http-429", consecutive_failures=3, trust_extended=True
         )
         assert entry.decision_value() is not None
-        assert _usage_entry_lines(entry)[0] == "last read 1h ago (http-429)"
+        assert _usage_entry_lines(entry)[0] == "last read 5m ago (http-429)"
 
     def test_failure_is_worded_as_the_unavailable_line_words_it(self):
         entry = self._entry(600, last_error="tls-cert", consecutive_failures=1)
@@ -15109,7 +15018,7 @@ class TestHealedStrikeUnblocksFetching:
         info = [(2, "b@example.com", "", "", False, fresh, "")]
         s._collect_usage_entries(info, fetch=set())
         # strike row cleared → account fetch-eligible again
-        entry = store.entries(identities, [])["2"]
+        entry = store.entries(identities)["2"]
         assert entry.auth_dead_strikes == 0
 
 
@@ -16230,7 +16139,7 @@ class TestActiveSlotStrikeParity:
         )
         # active slot: the stored source is the LIVE credential (different
         # lineage from the backup the strike is bound to)
-        entry = s._usage_store.entries(identities, [])["2"]
+        entry = s._usage_store.entries(identities)["2"]
         assert s._entry_token_dead(entry, "2", "b@example.com", live, True), (
             "backup-bound strike must hold while the backup still stores "
             "the condemned generation"
@@ -16256,7 +16165,7 @@ class TestActiveSlotStrikeParity:
             {"2": FR(error="invalid_grant", struck_fp="sha256:deadbeef")},
             identities,
         )
-        entry = s._usage_store.entries(identities, [])["2"]
+        entry = s._usage_store.entries(identities)["2"]
         assert not s._entry_token_dead(
             entry, "2", "b@example.com", replaced, False
         )
@@ -16941,7 +16850,7 @@ class TestUnreadableBackupIsNotAbsent:
                     struck_fp=oauth.credential_fingerprint(dead_backup))},
                 identities,
             )
-        entry = s._usage_store.entries(identities, [])["1"]
+        entry = s._usage_store.entries(identities)["1"]
         assert entry.token_dead(), "the row must be struck to begin with"
 
         info = [(1, "b@example.com", "", "", True, live, "")]
@@ -16952,7 +16861,7 @@ class TestUnreadableBackupIsNotAbsent:
         monkeypatch.setattr(macos_keychain, "get_password", _raise_locked)
         s._collect_usage_entries(info, fetch=set())
 
-        after = s._usage_store.entries(identities, [])["1"]
+        after = s._usage_store.entries(identities)["1"]
         assert after.auth_dead_strikes > 0, (
             "one unreadable pass erased the persisted strike count"
         )
@@ -16982,7 +16891,7 @@ class TestUnreadableBackupIsNotAbsent:
                               "refreshToken": "rt-live",
                               "expiresAt": 9999999999000}})
         identities = {"1": ("b@example.com", "")}
-        entry = s._usage_store.entries(identities, [])["1"]
+        entry = s._usage_store.entries(identities)["1"]
         assert entry.auth_dead_strikes == 0, "the row must never have been struck"
 
         monkeypatch.setattr(macos_keychain, "get_password", _raise_locked)
@@ -17015,7 +16924,7 @@ class TestUnreadableBackupIsNotAbsent:
                                   struck_fp="sha256:condemnedgen")},
                 identities,
             )
-        assert s._usage_store.entries(identities, [])["1"].token_dead()
+        assert s._usage_store.entries(identities)["1"].token_dead()
         assert not s._slot_token_dead("1", "b@example.com"), (
             "with a readable backup the strike is healed by the fingerprint"
         )
@@ -17063,7 +16972,7 @@ class TestUnreadableBackupIsNotAbsent:
                                   struck_fp="sha256:condemnedgen")},
                 identities,
             )
-        assert s._usage_store.entries(identities, [])["1"].token_dead()
+        assert s._usage_store.entries(identities)["1"].token_dead()
         assert not s._slot_token_dead("1", "b@example.com")
 
         monkeypatch.setattr(macos_keychain, "get_password", _raise_locked)
@@ -17113,7 +17022,7 @@ class TestUnreadableBackupIsNotAbsent:
                                   struck_fp=oauth.credential_fingerprint(dead))},
                 identities,
             )
-        assert s._usage_store.entries(identities, [])["1"].token_dead(), (
+        assert s._usage_store.entries(identities)["1"].token_dead(), (
             "premise: the row must be struck to begin with"
         )
 

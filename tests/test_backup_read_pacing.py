@@ -423,7 +423,7 @@ class TestStrikeBindingReadsFresh:
         s._usage_store.record(
             {"2": FetchRecord(error="invalid_grant", struck_fp=fp)}, identities
         )
-        assert s._usage_store.entries(identities, [])["2"].token_dead()
+        assert s._usage_store.entries(identities)["2"].token_dead()
         return identities
 
     def _spy_clear(self, s: ClaudeAccountSwitcher, monkeypatch) -> list:
@@ -455,7 +455,7 @@ class TestStrikeBindingReadsFresh:
             "cannot see"
         )
         assert cleared == []
-        assert s._usage_store.entries(identities, [])["2"].auth_dead_strikes > 0
+        assert s._usage_store.entries(identities)["2"].auth_dead_strikes > 0
 
     def test_a_replaced_backup_heals_with_one_fresh_read(
         self, temp_home: Path, block_real_keychain, keychain: _Keychain, monkeypatch
@@ -473,7 +473,7 @@ class TestStrikeBindingReadsFresh:
         row = {a.number: a for a in snap.accounts}["2"]
         assert row.usage.sentinel is None
         assert cleared == [["2"]]
-        assert s._usage_store.entries(identities, [])["2"].auth_dead_strikes == 0
+        assert s._usage_store.entries(identities)["2"].auth_dead_strikes == 0
         assert keychain.backup_calls(2) == 1, "healing takes one fresh read"
 
     def test_a_matching_cached_fingerprint_holds_without_a_read(

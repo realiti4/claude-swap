@@ -1244,10 +1244,10 @@ class TestAdaptiveScheduler:
 
     _EMAILS = {"1": "a@example.com", "2": "b@example.com", "3": "c@example.com"}
 
-    def _refuse(self, h, num, retry_after_s=3600.0):
+    def _refuse(self, h, num, retry_after_s=3600.0, error="http-429"):
         """Record a usage 429 for one account, as a refused refresh does."""
         h.switcher._usage_store.record(
-            {num: FetchRecord(error="http-429", retry_after_s=retry_after_s)},
+            {num: FetchRecord(error=error, retry_after_s=retry_after_s)},
             {num: (self._EMAILS[num], "")},
         )
 
@@ -1264,17 +1264,18 @@ class TestAdaptiveScheduler:
         ]
 
     @pytest.mark.parametrize(
-        "shape, pct, known",
+        "shape, pct, gap, known",
         [
-            ("far from its line", 50, "5h 50% read 8m ago"),
+            # +350 s: past STALE_OK_S, still within the 360 s trust of a failed row.
+            ("far from its line", 50, 290, "5h 50% read 6m ago"),
             # Inside the band where a readable active has every peer refetched.
-            ("near its line", 86, "5h 86% read 8m ago"),
-            # Its window reset inside the backoff: the store drops the reading.
-            ("reading lapsed", 50, "no current reading"),
+            ("near its line", 86, 290, "5h 86% read 6m ago"),
+            # +460 s: the failed row's trust and the window's reset have lapsed.
+            ("reading lapsed", 50, 400, "no current reading"),
         ],
     )
     def test_a_blind_active_counts_without_refetching_its_peers(
-        self, temp_home, monkeypatch, shape, pct, known
+        self, temp_home, monkeypatch, shape, pct, gap, known
     ):
         # The active account's refreshes are being refused (429 with a long
         # Retry-After) and its last reading has aged past STALE_OK_S. The
@@ -1290,7 +1291,7 @@ class TestAdaptiveScheduler:
         h.clock.advance(60)
         self._tick(h, counts, usage)
         self._refuse(h, "1", 600.0)
-        h.clock.advance(400)
+        h.clock.advance(gap)
         counts.clear()
         h.events.clear()
         outcome = self._tick(h, counts, usage)
@@ -1334,6 +1335,161 @@ class TestAdaptiveScheduler:
         assert reasons.count("below-threshold") == len(reasons) - 2
         assert self._switches(h) == [(1, 2, "active-stale")]
 
+    def _spent_active_beside_an_unread_peer(
+        self, temp_home, monkeypatch, *, peer=None, third=None, active_pct=100,
+        active_resets_in=4 * 3600, error="http-429", before_refusal=None,
+        **settings
+    ):
+        """Account 2 is active. Account 1 was read once, at ``peer``, and every
+        check of it since gets ``error``; 420 s later account 2 reads
+        ``active_pct``. Returns the harness, the usage map and that tick's
+        outcome."""
+        h = self._harness(
+            temp_home, monkeypatch, accounts=3 if third else 2, **settings
+        )
+        h.make_live("b@example.com", 2)
+        data = h.switcher._get_sequence_data()
+        data["activeAccountNumber"] = 2
+        h.switcher._write_json(h.switcher.sequence_file, data)
+        resets = _iso_at(h.clock.now + active_resets_in)
+        usage = {
+            "1": peer or _usage(20, _iso_at(h.clock.now + 6 * 3600)),
+            "2": _usage(50, resets),
+            **({"3": third} if third else {}),
+        }
+        self._tick(h, {}, usage)
+        if before_refusal:
+            before_refusal(h)
+        self._refuse(h, "1", error=error)
+        h.clock.advance(420)
+        usage["2"] = _usage(active_pct, resets)
+        h.events.clear()
+        return h, usage, self._tick(h, {}, usage, {"1": error})
+
+    def test_a_spent_active_leaves_for_the_last_reading_of_a_rate_limited_peer(
+        self, temp_home, monkeypatch
+    ):
+        h, _, outcome = self._spent_active_beside_an_unread_peer(
+            temp_home, monkeypatch
+        )
+        assert outcome is TickOutcome.SWITCHED
+        assert h.active_number() == 1
+        assert self._switches(h) == [(2, 1, "at-limit")]
+
+    @pytest.mark.parametrize(
+        "active_resets_in", [3600, 4 * 3600], ids=["reset-inside", "reset-after"]
+    )
+    def test_the_move_onto_an_unread_peer_is_not_undone(
+        self, temp_home, monkeypatch, active_resets_in
+    ):
+        h, usage, _ = self._spent_active_beside_an_unread_peer(
+            temp_home, monkeypatch, active_resets_in=active_resets_in
+        )
+        for _ in range(120):
+            h.clock.advance(60)
+            self._tick(h, {}, usage, {"1": "http-429", "2": "http-429"})
+        assert self._switches(h) == [(2, 1, "at-limit")]
+        assert h.active_number() == 1
+
+    @pytest.mark.parametrize(
+        "case",
+        [
+            "window-reset", "no-reset-known", "full", "model-full",
+            "model-window-reset", "not-a-429",
+        ],
+    )
+    def test_a_spent_active_stays_when_the_old_reading_does_not_qualify(
+        self, temp_home, monkeypatch, case
+    ):
+        now = FakeClock().now
+        kwargs: dict = {}
+        if case == "window-reset":
+            kwargs["peer"] = _usage(20, _iso_at(now + 300))
+        elif case == "no-reset-known":
+            kwargs["peer"] = _usage(20)
+        elif case == "full":
+            kwargs["peer"] = _usage(100, _iso_at(now + 6 * 3600))
+            # Past the hour a full reading is trusted for, so it reads unknown.
+            kwargs["before_refusal"] = lambda h: h.clock.advance(3600)
+        elif case.startswith("model-"):
+            pct, resets_in = (
+                (100, 6 * 3600) if case == "model-full" else (20, 300)
+            )
+            kwargs["model"] = "Fable"
+            kwargs["peer"] = {
+                **_usage(20, _iso_at(now + 6 * 3600)),
+                "scoped": [{
+                    "name": "Fable", "pct": pct,
+                    "resets_at": _iso_at(now + resets_in),
+                }],
+            }
+        else:
+            kwargs["error"] = "timeout"
+        h, _, outcome = self._spent_active_beside_an_unread_peer(
+            temp_home, monkeypatch, **kwargs
+        )
+        assert outcome is TickOutcome.BLOCKED
+        assert self._switches(h) == []
+        assert h.active_number() == 2
+        assert self._reasons(h) == ["no-comparison"]
+
+    @pytest.mark.parametrize(
+        "peer_pct, third_pct, lands",
+        [(20, 100, 1), (5, 60, 3)],
+        ids=["measured-peer-full", "measured-peer-with-room"],
+    )
+    def test_an_old_reading_is_judged_only_after_the_measured_peers(
+        self, temp_home, monkeypatch, peer_pct, third_pct, lands
+    ):
+        h, _, outcome = self._spent_active_beside_an_unread_peer(
+            temp_home, monkeypatch,
+            peer=_usage(peer_pct, _iso_at(FakeClock().now + 6 * 3600)),
+            third=_usage(third_pct),
+        )
+        assert outcome is TickOutcome.SWITCHED
+        assert self._switches(h) == [(2, lands, "at-limit")]
+
+    @pytest.mark.parametrize(
+        "active_pct, strategy, reason",
+        [
+            (95, "best", "no-comparison"),
+            (100, "priority-consume-first", "no-qualifying-candidate"),
+        ],
+        ids=["not-spent", "priority"],
+    )
+    def test_only_a_spent_active_outside_priority_takes_an_old_reading(
+        self, temp_home, monkeypatch, active_pct, strategy, reason
+    ):
+        h, _, outcome = self._spent_active_beside_an_unread_peer(
+            temp_home, monkeypatch, active_pct=active_pct, strategy=strategy
+        )
+        assert outcome is TickOutcome.BLOCKED
+        assert self._switches(h) == []
+        assert self._reasons(h) == [reason]
+
+    @pytest.mark.parametrize(
+        "held, lands", [(False, 1), (True, 3)], ids=["free", "held"]
+    )
+    def test_an_old_reading_is_taken_before_an_api_key(
+        self, temp_home, monkeypatch, held, lands
+    ):
+        def third_is_an_api_key(h):
+            data = h.switcher._get_sequence_data()
+            data["accounts"]["3"]["kind"] = "api_key"
+            h.switcher._write_json(h.switcher.sequence_file, data)
+            if held:  # a session runs on account 1, so it cannot be taken
+                monkeypatch.setattr(
+                    h.switcher, "live_session_pids_for",
+                    lambda num, email: [1] if num == "1" else [],
+                )
+
+        h, _, outcome = self._spent_active_beside_an_unread_peer(
+            temp_home, monkeypatch, third=_usage(0),
+            before_refusal=third_is_an_api_key, include_api_key_accounts=True,
+        )
+        assert outcome is TickOutcome.SWITCHED
+        assert self._switches(h) == [(2, lands, "at-limit")]
+
     def test_two_rate_limited_accounts_do_not_swap(self, temp_home, monkeypatch):
         # Both accounts hold a reading and a refused refresh. Neither can be
         # measured, so neither is a reason to leave the other: nine ticks, no
@@ -1360,11 +1516,11 @@ class TestAdaptiveScheduler:
     def test_a_window_reset_during_the_backoff_still_needs_a_measured_account(
         self, temp_home, monkeypatch
     ):
-        # The active account's window resets inside the 429's backoff, so the
-        # store stops trusting its reading and the account reads as unknown.
-        # The refusal is the same one: the engine still leaves only for a
-        # measured account with room, never onto the 98% peer the failover
-        # escape would take.
+        # The active account's reading is past the poll period, so the store
+        # stops trusting it and the account reads as unknown (its window has
+        # reset too). The refusal is the same one: the engine still leaves only
+        # for a measured account with room, never onto the 98% peer the
+        # failover escape would take.
         h = self._harness(temp_home, monkeypatch, accounts=2)
         usage = {
             "1": _usage(50, _iso_at(h.clock.now + 600)),
@@ -1507,7 +1663,7 @@ class TestAdaptiveScheduler:
             {"1": FetchRecord(usage=reading)}, {"1": ("a@example.com", "")}
         )
         self._refuse(h, "1")
-        h.clock.advance(400)
+        h.clock.advance(340)  # past STALE_OK_S, inside the 360 s trust of a failed row
         counts: dict[str, int] = {}
         outcome = self._tick(
             h, counts, {"1": reading, "2": _usage(40), "3": _usage(10)}
@@ -1538,33 +1694,15 @@ class TestAdaptiveScheduler:
             "below-threshold"
         ]
 
-    def test_a_non_429_ask_is_bounded_at_its_own_trust_ceiling(
+    def test_a_non_429_ask_is_bounded_at_trust_max_age(
         self, temp_home, monkeypatch
     ):
-        """A non-429 ask passes through untouched below its own trust ceiling,
-        and is bounded AT it above — never left to park a row past the point
-        `entries()` already reads it unknown.
+        """A non-429 ask passes through untouched below `TRUST_MAX_AGE_S` and
+        is bounded at it above: any HTTP error can carry Retry-After (an edge
+        proxy's 503 does), and `inf` would park the row for good.
 
-        This test used to assert the opposite (`other == ask` at every ask up
-        to 20000, i.e. no bound at all — `test_a_non_429_ask_passes_through_
-        uncapped`). That was wrong: `_classify_usage_error` (oauth.py) parses
-        Retry-After for ANY HTTPError code, not just 429, and the usage
-        endpoint sits behind Cloudflare, which routinely emits Retry-After on
-        503s. A `503 Retry-After: 86400` parked a row 24h with no bound at
-        all — reproduced end-to-end (PR #197).
-
-        A LATER FIX bounded it at `RETRY_AFTER_FLOOR_CAP_S` (4500) —
-        reasoning "one ceiling for how long any ask can park a row" — but
-        that is the 429 arm's ceiling, not this one's: `entries()` reads a
-        non-429 row unknown once `TRUST_MAX_AGE_S` (3600) elapses past the
-        last success, so a non-429 ask between 3600 and 4500 parked the row
-        past its own trust for up to 900s (a regression against
-        upstream/main introduced by this PR). The bound is now
-        `TRUST_MAX_AGE_S`, the ceiling this arm's trust actually uses.
-
-        Asks below the ceiling are asserted with `==`, not `<=`, so a
-        reintroduced blanket clamp to something shorter still fails this
-        test.
+        Asks below the bound are asserted with `==`, so a shorter blanket clamp
+        still fails this test.
         """
         from claude_swap.usage_store import TRUST_MAX_AGE_S, _failure_backoff_s
 
@@ -1572,15 +1710,14 @@ class TestAdaptiveScheduler:
             other = _failure_backoff_s(1, ask, rate_limited=False)
             assert other == ask, (
                 f"non-429 ask={ask:.0f} backs off {other:.0f}s — an ask below "
-                "the trust ceiling must pass through untouched"
+                "TRUST_MAX_AGE_S must pass through untouched"
             )
 
         for ask in (3601.0, 4500.0, 7200.0, 10_000.0, 20_000.0, 86_400.0, float("inf")):
             other = _failure_backoff_s(1, ask, rate_limited=False)
             assert other == TRUST_MAX_AGE_S, (
                 f"non-429 ask={ask} backs off {other}s, not the "
-                f"{TRUST_MAX_AGE_S:.0f}s trust ceiling — a non-429 Retry-After "
-                "can park a row past its own trust again"
+                f"{TRUST_MAX_AGE_S:.0f}s bound"
             )
 
         # `float("inf")` and an overflow literal parse to the same IEEE inf
@@ -1600,84 +1737,6 @@ class TestAdaptiveScheduler:
         assert _failure_backoff_s(1, float("inf"), rate_limited=True) == 4500.0, (
             "the 429 arm's own inf handling regressed"
         )
-
-    def test_shortening_a_429_wait_cannot_move_when_the_row_goes_unknown(
-        self, temp_home
-    ):
-        """Un-pollable and unknown are independent axes, and this is why.
-
-        A previous round clipped the 429 wait to `min(earliest reset, fetchedAt
-        + ceiling) - now`, reading the row's remaining trust as a second
-        deadline the wait had to respect. The reasoning was that a wait running
-        past that instant leaves the row un-pollable AND unknown, which the
-        unhealthy-tick counter converts into a failover.
-
-        The blind window is real. Shortening the wait does not touch it.
-        `entries()` decides trust from `lastGood`/`fetchedAt`, and `record()`
-        writes both in the SUCCESS branch only — a 429 refreshes neither. So
-        the instant the row goes unknown is fixed by the last SUCCESSFUL fetch,
-        and no choice of backoff can move it by one second. A shorter wait only
-        samples that same instant more often, at one request each.
-
-        Asserted by driving two histories that differ ONLY in how long they
-        waited, and reading `decision_value()` at fixed, cadence-independent
-        instants either side of the window's own reset boundary — NOT by
-        polling in a loop and reporting the first sample that observes the
-        flip. A loop's report is only as precise as its own stride, so a
-        stride that happens to divide the reset boundary (1800 % 1800 == 0)
-        agrees with a finer one by coincidence, not because the mechanism was
-        exercised: pick a stride of 2000 instead of 1800 and the same true
-        mechanism reports a different (later, sampling-limited) instant,
-        making the comparison look broken when nothing moved. Checking the
-        same two fixed instants for every cadence removes the coincidence.
-        """
-        from datetime import datetime, timezone
-
-        from claude_swap.usage_store import FetchRecord
-
-        def _at(base, seconds):
-            return (
-                datetime.fromtimestamp(base + seconds, tz=timezone.utc)
-                .isoformat()
-                .replace("+00:00", "Z")
-            )
-
-        def decision_at(home, stride, checkpoint):
-            """`decision_value() is None`, landing the clock EXACTLY on
-            `checkpoint` (never overshooting it), having recorded a 429 every
-            `stride` seconds up to that point — so every cadence is sampled
-            at the identical absolute instant, not at "whenever the loop
-            happens to next check"."""
-            h = EngineHarness(home)
-            h.seed(1, "a@example.com")
-            store = h.switcher._usage_store
-            ids = {"1": ("a@example.com", "")}
-            t0 = h.clock.now
-            store.record({"1": FetchRecord(usage=_usage(50, _at(t0, 1800)))}, ids)
-            elapsed = 0.0
-            while elapsed < checkpoint:
-                store.record(
-                    {"1": FetchRecord(error="http-429", retry_after_s=3600.0)}, ids
-                )
-                step = min(stride, checkpoint - elapsed)
-                h.clock.advance(step)
-                elapsed += step
-            assert h.clock.now - t0 == checkpoint  # landed exactly, not past it
-            return store.entries(ids)["1"].decision_value() is None
-
-        # A 37s stride and an 1801s one (effectively one big wait) do not
-        # share a divisor with 1800 or with each other, unlike the pre-fix
-        # pairing (1800 vs 1800) — a cadence that moved the lapse instant
-        # could no longer hide behind stride alignment.
-        for checkpoint, expect_unknown in ((1799.0, False), (1801.0, True)):
-            hammered = decision_at(temp_home / f"short{checkpoint}", 37.0, checkpoint)
-            honored = decision_at(temp_home / f"long{checkpoint}", 1801.0, checkpoint)
-            assert hammered == honored == expect_unknown, (
-                f"at +{checkpoint:.0f}s: hammered saw unknown={hammered}, "
-                f"honored saw unknown={honored}, expected {expect_unknown} — "
-                "the backoff cadence moved a deadline that belongs to the "
-                "last successful fetch"
-            )
 
     def test_a_re_block_chain_spends_one_request_per_block(self, temp_home):
         """A chain of blocks costs one request each, however long it runs.
@@ -1735,8 +1794,6 @@ class TestAdaptiveScheduler:
         excluded from both numerator and denominator).
 
         So the wait stays deadline + margin whatever the scoped window says.
-        What the scoped window still decides is whether the row SERVES its
-        last_good, which `entries(models=...)` answers.
         """
         from claude_swap.usage_store import FetchRecord
 
@@ -1752,7 +1809,7 @@ class TestAdaptiveScheduler:
                         "resets_at": _iso_at(t0 + 1800)}],
         })}, ident)
         st.record({"1": FetchRecord(error="http-429", retry_after_s=3600.0)}, ident)
-        waited = st.entries(ident, models=("Fable",))["1"].backoff_until - t0
+        waited = st.entries(ident)["1"].backoff_until - t0
         assert waited == 4500.0, (
             f"waited {waited:.0f}s — the wait is the server's deadline plus "
             "the margin, and a dead scoped window does not buy it back"
@@ -1819,7 +1876,7 @@ class TestAdaptiveScheduler:
                 {"1": FetchRecord(error="http-429", retry_after_s=remaining)},
                 ident,
             )
-            h.clock.now = st.entries(ident, models=("Fable",))["1"].backoff_until
+            h.clock.now = st.entries(ident)["1"].backoff_until
 
         landed = h.clock.now - t0
         assert requests <= 2, (
@@ -1917,7 +1974,7 @@ class TestAdaptiveScheduler:
         st.record(
             {"1": FetchRecord(error="http-429", retry_after_s=3600.0)}, ident
         )
-        waited = st.entries(ident, models=("Fable",))["1"].backoff_until - t0
+        waited = st.entries(ident)["1"].backoff_until - t0
         assert waited >= 3600.0 + MEASURED_BAND_S, (
             f"waited {waited:.0f}s, {waited - 3600:.0f}s past the deadline — "
             f"short of the measured {MEASURED_BAND_S:.0f}s re-block band"
@@ -1926,19 +1983,11 @@ class TestAdaptiveScheduler:
     def test_a_re_block_chain_does_not_shorten_its_own_waits(self, temp_home):
         """Every block waits deadline + margin, however deep into the chain.
 
-        A previous round rewrote this to `max(min(4500, trust_left), floor)`,
-        on the reasoning that the row's own trust shrinks as the chain runs and
-        a wait past it buys no data. The shrinking is real; acting on it is
-        what was wrong. The stored trust is not a second deadline the wait must
-        respect — see
-        `test_shortening_a_429_wait_cannot_move_when_the_row_goes_unknown` —
-        and clipping to it only drops later waits onto (or short of) the
-        server's deadline, which is the 21-of-36 re-block band this PR exists
-        to clear (re-measured 2026-08-03).
-
-        So the invariant is a constant again. The five-hour window here resets
-        at +16000 and the ceiling would bind at +7200, both well inside the
-        chain: a wait that honors neither is the point.
+        The row's trust ending is not a second deadline the wait must respect:
+        only a success moves `fetchedAt`, and clipping to it drops later waits
+        onto (or short of) the server's deadline, where a probe often
+        re-blocks. The five-hour window here resets at +16000, inside the
+        chain.
         """
         from claude_swap.usage_store import FetchRecord
 
@@ -1989,8 +2038,7 @@ class TestAdaptiveScheduler:
 
         The ask is chosen strictly between `TRUST_MAX_AGE_S` (3600) and
         `RETRY_AFTER_FLOOR_CAP_S` (4500). Above `TRUST_MAX_AGE_S`, the
-        correct non-429 wiring clips the wait to `TRUST_MAX_AGE_S` (its own
-        trust ceiling, so a non-429 park never outlasts it). The buggy
+        correct non-429 wiring clips the wait to `TRUST_MAX_AGE_S`. The buggy
         wiring (defaulting to `rate_limited=True`) takes the 429-only margin
         instead: `min(ask + 900, RETRY_AFTER_FLOOR_CAP_S)`
         = 4500 for any ask at or above 3600. The two provably disagree (3600
@@ -2020,7 +2068,7 @@ class TestAdaptiveScheduler:
         entry = st.entries(ident)["1"]
         waited = entry.backoff_until - t1
         assert waited == TRUST_MAX_AGE_S, (
-            f"a non-429 backed off {waited:.0f}s, not its own trust ceiling "
+            f"a non-429 backed off {waited:.0f}s, not TRUST_MAX_AGE_S "
             f"{TRUST_MAX_AGE_S:.0f}s — it took the 429-only margin at the "
             "record() call site"
         )
@@ -2382,11 +2430,12 @@ class TestActiveStaleLanding:
 
     @staticmethod
     def _blind(
-        value: dict, now: float, age: float = 900.0, trusted: bool = True
+        value: dict, now: float, age: float = 360.0, trusted: bool = True
     ) -> UsageEntry:
         """The active account: read ``age`` seconds ago, refused since.
         ``trusted`` is whether the store still serves that reading; it stops
-        once the reading's window has reset."""
+        once a reading below its limits is older than
+        ``POST_429_MIN_INTERVAL_S``."""
         return UsageEntry(
             last_good=value, fetched_at=now - age, age_s=age,
             consecutive_failures=3, last_error="http-429",
@@ -2444,7 +2493,7 @@ class TestActiveStaleLanding:
             hold = [e for e in h.events if isinstance(e, NoSwitchEvent)]
             assert [e.reason for e in hold] == ["no-verified-target"]
             assert hold[0].detail == (
-                "5h 70% read 15m ago, usage refresh rate-limited; staying: "
+                "5h 70% read 6m ago, usage refresh rate-limited; staying: "
                 "no other account has a recent reading with room to spare"
             )
 
@@ -2487,19 +2536,19 @@ class TestActiveStaleLanding:
         assert h.active_number() == 3
 
     @pytest.mark.parametrize(
-        "trusted, known",
-        [(True, "5h 70% read 15m ago"), (False, "no current reading")],
+        "trusted, age, known",
+        [(True, 360.0, "5h 70% read 6m ago"), (False, 900.0, "no current reading")],
     )
     def test_a_blind_account_with_no_peer_says_why_it_stays(
-        self, temp_home, trusted, known
+        self, temp_home, trusted, age, known
     ):
         # Nowhere to go: "nothing to do" (exit code 2), never a "blocked" a
         # cron wrapper would act on, and not a bare "below-threshold" on a
         # reading that cannot show it. The same before and after the
-        # reading's window resets inside the backoff.
+        # reading's trust ends inside the backoff.
         h = self._harness(temp_home, accounts=1)
         outcome = h.tick_with_entries(
-            {"1": self._blind(_usage(70), h.clock.now, trusted=trusted)}
+            {"1": self._blind(_usage(70), h.clock.now, age=age, trusted=trusted)}
         )
         assert outcome is TickOutcome.NO_ACTION
         hold = [e for e in h.events if isinstance(e, NoSwitchEvent)]
@@ -2525,9 +2574,10 @@ class TestActiveStaleLanding:
         self, temp_home
     ):
         # Account 1 was left on a frozen 70% and is still refused when
-        # account 2 crosses its line. That 70% is the number nobody trusted,
-        # so it is no landing for an ordinary move. The escape at the limit
-        # keeps its rule: any account with quota beats a spent one.
+        # account 2 crosses its line. By then the store no longer trusts that
+        # 70%, so there is nothing to compare account 2 with and the engine
+        # stays. At account 2's limit too: the reading names no reset, so
+        # nothing shows its window is still running.
         h = self._harness(temp_home)
         now = h.clock.now
         assert h.tick_with_entries({
@@ -2538,23 +2588,24 @@ class TestActiveStaleLanding:
         h.events.clear()
         now = h.clock.now
         outcome = h.tick_with_entries({
-            "1": self._blind(_usage(70), now, age=1300.0),
+            "1": self._blind(_usage(70), now, age=1300.0, trusted=False),
             "2": self._read(_usage(91), now),
         })
         assert outcome is TickOutcome.BLOCKED
         assert h.active_number() == 2
         assert [e.reason for e in h.events if isinstance(e, NoSwitchEvent)] == [
-            "no-qualifying-candidate"
+            "no-comparison"
         ]
+        h.events.clear()
         outcome = h.tick_with_entries({
-            "1": self._blind(_usage(70), now, age=1300.0),
+            "1": self._blind(_usage(70), now, age=1300.0, trusted=False),
             "2": self._read(_usage(100), now),
         })
-        assert outcome is TickOutcome.SWITCHED
-        assert h.active_number() == 1
-        assert [
-            e.trigger for e in h.events if isinstance(e, SwitchEvent)
-        ] == ["at-limit"]
+        assert outcome is TickOutcome.BLOCKED
+        assert h.active_number() == 2
+        assert [e.reason for e in h.events if isinstance(e, NoSwitchEvent)] == [
+            "no-comparison"
+        ]
 
     def test_a_refresh_landing_while_the_peers_are_read_cancels_the_move(
         self, temp_home
