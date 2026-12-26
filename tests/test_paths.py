@@ -451,6 +451,47 @@ class TestMigrateLegacyBackupDir:
         assert os.readlink(target / "dir-link") == "sub"
         assert (target / "only-in-target").read_text() == "kept"
 
+    def test_resumes_from_a_linked_legacy(self, isolated_home: Path):
+        """The link is removed. The folder it points to is not ours to delete."""
+        if os.name == "nt":
+            pytest.skip("symlinks need a privilege on Windows")
+        real = isolated_home / "real"
+        (real / "credentials").mkdir(parents=True)
+        (real / "credentials" / "a.enc").write_text("login")
+        (real / "sequence.json").write_text('{"src": "legacy"}')
+        legacy = isolated_home / LEGACY_BACKUP_DIRNAME
+        legacy.symlink_to(real)
+        target = isolated_home / ".local" / "share" / "claude-swap"
+        target.mkdir(parents=True)
+        (target / "sequence.json").write_text('{"sr')
+        migration_flag_for(target).touch()
+
+        assert migrate_legacy_backup_dir(target) is True
+        assert not os.path.lexists(legacy)
+        for folder in (real, target):
+            assert (folder / "credentials" / "a.enc").read_text() == "login"
+            assert (folder / "sequence.json").read_text() == '{"src": "legacy"}'
+        assert not migration_flag_for(target).exists()
+
+    def test_both_paths_on_one_folder_leaves_no_flag(self, isolated_home: Path):
+        """A flag left here would turn a later collision into a resume."""
+        if os.name == "nt":
+            pytest.skip("symlinks need a privilege on Windows")
+        real = isolated_home / "real"
+        real.mkdir()
+        (real / "login").write_text("login")
+        legacy = isolated_home / LEGACY_BACKUP_DIRNAME
+        legacy.symlink_to(real)
+        target = isolated_home / ".local" / "share" / "claude-swap"
+        target.parent.mkdir(parents=True)
+        target.symlink_to(real)
+        migration_flag_for(target).touch()
+
+        assert migrate_legacy_backup_dir(target) is False
+        assert (legacy / "login").read_text() == "login"
+        assert (target / "login").read_text() == "login"
+        assert not migration_flag_for(target).exists()
+
     @pytest.mark.parametrize("interrupted", [True, False])
     def test_refuses_a_target_inside_legacy(
         self, isolated_home: Path, interrupted: bool
