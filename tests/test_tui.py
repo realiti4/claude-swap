@@ -20,7 +20,11 @@ from pathlib import Path
 import pytest
 
 from claude_swap.autoswitch import NoSwitchEvent, SwitchEvent
-from claude_swap.json_output import USAGE_API_KEY, USAGE_TOKEN_EXPIRED
+from claude_swap.json_output import (
+    USAGE_API_KEY,
+    USAGE_RELOGIN_REQUIRED,
+    USAGE_TOKEN_EXPIRED,
+)
 from claude_swap.models import AccountSnapshot, AccountsSnapshot
 from claude_swap.switcher import ClaudeAccountSwitcher
 from claude_swap.tui import data as tui_data
@@ -1873,6 +1877,170 @@ class TestAutoScreen:
             assert plain.index("user3@example.com") < plain.index(
                 "user2@example.com"
             )
+
+    async def _panel(
+        self, tmp_path, strategy: str, accounts: list, quarantined: tuple = (),
+        **autoswitch,
+    ) -> list[str]:
+        """The 'Next best' panel's lines."""
+        from textual.widgets import Static
+
+        (tmp_path / "settings.json").write_text(json.dumps({
+            "schemaVersion": 1,
+            "autoswitch": {"strategy": strategy, **autoswitch},
+        }))
+        (tmp_path / "autoswitch_state.json").write_text(json.dumps({
+            "quarantine": {n: {"reason": "invalid_grant"} for n in quarantined},
+        }))
+        app = make_app(FakeSwitcher(accounts, tmp_path))
+        async with app.run_test(size=(100, 40)) as pilot:
+            await self._open(pilot)
+            await settle(pilot)
+            return app.screen.query_one("#candidates", Static).render().plain.split("\n")
+
+    async def test_candidates_list_the_ranked_first_then_why_not(
+        self, tmp_path, fake_engine
+    ):
+        def entry(pct5: float, days: float) -> UsageEntry:
+            entry = make_entry(pct5, 10.0)
+            entry.last_good["seven_day"]["resets_at"] = _iso_in(days * 86400)
+            return entry
+
+        lines = await self._panel(
+            tmp_path, "weekly-first",
+            [
+                make_account(1, active=True, entry=entry(95.0, 5)),
+                make_account(2, entry=entry(10.0, 4)),  # most room
+                make_account(3, entry=entry(40.0, 1)),  # soonest reset
+                make_account(4, entry=entry(100.0, 2)),
+                make_account(5, entry=entry(5.0, 1)),
+                make_account(6, entry=entry(5.0, 1), disabled=True),
+            ],
+            quarantined=("5",),
+        )
+
+        assert lines[0] == "Next best"
+        assert [line.split()[1] for line in lines[1:]] == [
+            f"user{n}@example.com" for n in (3, 2, 5, 6, 4)
+        ]
+        assert lines[1].endswith("40% used")
+        assert lines[3].endswith("· quarantined")
+        assert lines[4].endswith("· disabled")
+        assert lines[5].endswith("· at its limit")
+
+    @pytest.mark.parametrize(
+        ("strategy", "order"), [("best", (3, 2)), ("weekly-first", (2, 3))]
+    )
+    async def test_candidates_below_the_line_say_the_engine_stays(
+        self, tmp_path, fake_engine, strategy, order
+    ):
+        def entry(pct5: float, days: float) -> UsageEntry:
+            entry = make_entry(pct5, 10.0)
+            entry.last_good["seven_day"]["resets_at"] = _iso_in(days * 86400)
+            return entry
+
+        lines = await self._panel(
+            tmp_path, strategy,
+            [
+                make_account(1, active=True, entry=entry(20.0, 3)),
+                make_account(2, entry=entry(60.0, 1)),
+                make_account(3, entry=entry(10.0, 5), disabled=True),
+            ],
+        )
+
+        assert lines[1] == "  active account below its line: staying"
+        assert [line.split()[1] for line in lines[2:]] == [
+            f"user{n}@example.com" for n in order
+        ]
+        assert all(line.endswith("% used") for line in lines[2:]), lines
+
+    async def test_candidates_say_when_none_qualifies(self, tmp_path, fake_engine):
+        lines = await self._panel(
+            tmp_path, "best",
+            [
+                make_account(1, active=True, entry=make_entry(95.0, 10.0)),
+                make_account(2, entry=make_entry(100.0, 10.0)),
+                make_account(3, entry=make_entry(sentinel=USAGE_TOKEN_EXPIRED)),
+                make_account(4, entry=UsageEntry()),
+            ],
+        )
+
+        assert lines[1] == "  no candidate qualifies"
+        assert lines[2].endswith("· at its limit")
+        # A row that already says its usage is missing is not told twice.
+        assert not any("usage unreadable" in line for line in lines), lines
+
+    async def test_candidates_do_not_rule_out_a_peer_the_tick_reads_again(
+        self, tmp_path, fake_engine
+    ):
+        blind = dataclasses.replace(
+            make_entry(70.0, 10.0, age_s=3600),
+            last_error="http-429", consecutive_failures=1, trust_extended=True,
+        )
+
+        lines = await self._panel(
+            tmp_path, "best",
+            [
+                make_account(1, active=True, entry=blind),
+                make_account(2, entry=make_entry(10.0, 10.0, age_s=250)),
+                make_account(3, entry=make_entry(100.0, 10.0, age_s=250)),
+                make_account(
+                    4, kind="api_key", entry=make_entry(sentinel=USAGE_API_KEY)
+                ),
+                make_account(5, entry=make_entry(sentinel=USAGE_RELOGIN_REQUIRED)),
+            ],
+            includeApiKeyAccounts=True,
+        )
+
+        assert lines[1] == "  no candidate qualifies on the last readings"
+        assert all(line.endswith("· no recent reading") for line in lines[2:4]), lines
+        # An active-stale move never falls back to an API key.
+        assert lines[4].endswith("· API key: last resort only"), lines
+        # Nothing follows the login command a dead login's row gives to copy.
+        assert lines[5].endswith("cswap login 5"), lines
+
+    @pytest.mark.parametrize(
+        ("kind", "heading"),
+        [
+            ("oauth", "  no managed active account: nothing judged"),
+            ("api_key", "  active account is an API key with no quota to watch: "
+                        "nothing judged"),
+        ],
+    )
+    async def test_candidates_say_when_nothing_is_judged(
+        self, tmp_path, fake_engine, kind, heading
+    ):
+        lines = await self._panel(
+            tmp_path, "best",
+            [
+                make_account(1, active=kind == "api_key", kind=kind),
+                make_account(2),
+            ],
+        )
+
+        assert lines[1] == heading
+
+    @pytest.mark.parametrize(
+        ("included", "cause"),
+        [(False, "API key, not included"), (True, "API key: last resort only")],
+    )
+    async def test_candidates_say_why_an_api_key_is_left_out(
+        self, tmp_path, fake_engine, included, cause
+    ):
+        api_key = make_entry(sentinel=USAGE_API_KEY)
+        lines = await self._panel(
+            tmp_path, "best",
+            [
+                make_account(1, active=True, entry=make_entry(95.0, 10.0)),
+                make_account(2, entry=make_entry(10.0, 10.0)),
+                make_account(3, kind="api_key", entry=api_key),
+                make_account(4, kind="api_key", entry=api_key, disabled=True),
+            ],
+            includeApiKeyAccounts=included,
+        )
+
+        assert lines[2].endswith(f"· {cause}"), lines
+        assert lines[3].endswith("· disabled"), lines
 
 
 class TestEventText:

@@ -28,12 +28,18 @@ from claude_swap.autoswitch import (
     TickOutcome,
     UnquarantineEvent,
     pct_label,
+    rank_candidates_pass,
 )
-from claude_swap.json_output import USAGE_FOREIGN_CREDENTIAL, USAGE_TOKEN_EXPIRED
+from claude_swap.json_output import (
+    USAGE_API_KEY,
+    USAGE_FOREIGN_CREDENTIAL,
+    USAGE_TOKEN_EXPIRED,
+)
 from claude_swap.usage_store import BACKOFF_CAP_S, FetchRecord, UsageEntry
 from claude_swap.models import Platform
 from claude_swap.settings import AutoSwitchSettings, settings_path
 from claude_swap.switcher import ClaudeAccountSwitcher
+from claude_swap.tui import data as tui_data
 
 
 class FakeClock:
@@ -8284,3 +8290,164 @@ class TestHeaderProbeReadings:
         })
         assert outcome is TickOutcome.SWITCHED
         assert h.active_number() == 3
+
+
+_DAY = 86400.0
+
+
+def _weekly(h, pct5: float, pct7: float, days: float) -> UsageEntry:
+    """A current reading whose weekly window resets ``days`` ahead."""
+    value = _usage7(pct5, pct7, _iso_at(h.clock.now + days * _DAY))
+    return _entry_for(value, h.clock.now)
+
+
+def _screen_ranking(h: EngineHarness, entries: dict, **kwargs) -> list[str]:
+    """What a screen ranks from a snapshot of the harness's roster."""
+    with patch.object(h.switcher, "_collect_usage_entries", return_value=entries):
+        snap = h.switcher.accounts_snapshot(fetch=set())
+    ordered, _note = tui_data.rank_switch_candidates(
+        snap, h.settings, h.clock.now, snap.active_number, state=h.state(), **kwargs
+    )
+    return ordered
+
+
+def _write_state(h: EngineHarness, **state) -> None:
+    (h.switcher.backup_dir / "autoswitch_state.json").write_text(json.dumps(state))
+
+
+# id: (settings, "5h pct / 7d pct / days to the weekly reset" per account,
+#      the account the tick takes)
+_PARITY = {
+    "best": ({}, ["95/20/5", "40/40/1", "10/10/3"], "3"),
+    "weekly-first": (
+        {"strategy": "weekly-first"}, ["95/20/5", "40/40/1", "10/10/3"], "2"),
+    "consume-first": (
+        {"strategy": "consume-first"}, ["20/20/5", "40/40/1", "10/10/3"], "2"),
+    "priority": (
+        {"strategy": "priority-consume-first"},
+        ["95/20/5", "40/40/1", "10/10/3"], "3"),
+    "disabled-peer": ({}, ["95/20/5", "40/40/1", "10/10/3"], "2"),
+    "quarantined-peer": ({}, ["95/20/5", "40/40/1", "10/10/3"], "2"),
+    "just-left": (
+        {"strategy": "consume-first"}, ["20/20/5", "10/10/1", "40/10/3"], "3"),
+    "bar-leaves-nothing": (
+        {"strategy": "consume-first"}, ["20/20/5", "18/10/1", "96/10/3"], "2"),
+    "all-over-the-lines": ({}, ["96/20/5", "97/20/1", "92/20/3"], "3"),
+    "api-key-last": (
+        {"include_api_key_accounts": True},
+        ["100/20/5", "100/20/1", "api"], "3"),
+    "unreadable-active": (
+        {"unhealthy_ticks": 1}, ["none", "40/40/1", "10/10/3"], "3"),
+    "rate-limited-active": (
+        {"unhealthy_ticks": 1, "strategy": "weekly-first"},
+        ["blind", "40/40/1", "10/10/3"], "2"),
+}
+
+
+@pytest.mark.parametrize("case", _PARITY)
+def test_the_screen_ranks_first_what_a_tick_takes(temp_home: Path, case: str):
+    settings, readings, expected = _PARITY[case]
+    h = EngineHarness(temp_home, **settings)
+    for num in (1, 2, 3):
+        h.seed(num, f"user{num}@example.com")
+    h.make_live("user1@example.com", 1)
+    h.engine = h._make_engine(dry_run=True)
+    entries = {}
+    for num, reading in zip("123", readings):
+        if reading == "api":
+            data = h.switcher._get_sequence_data()
+            data["accounts"][num]["kind"] = "api_key"
+            h.switcher._write_json(h.switcher.sequence_file, data)
+            entries[num] = UsageEntry(sentinel=USAGE_API_KEY)
+        elif reading == "none":
+            entries[num] = UsageEntry()
+        elif reading == "blind":
+            entries[num] = UsageEntry(
+                last_good=_usage(30.0), fetched_at=h.clock.now - 3600,
+                age_s=3600.0, last_error="http-429", consecutive_failures=1,
+                trust_extended=True,
+            )
+        else:
+            entries[num] = _weekly(h, *map(float, reading.split("/")))
+    h.switcher.set_account_priority("3", 100)
+    if case == "disabled-peer":
+        h.switcher.set_account_disabled("3", True)
+    elif case == "quarantined-peer":
+        _write_state(h, quarantine={"3": {"reason": "invalid_grant"}})
+    elif case in ("just-left", "bar-leaves-nothing"):
+        # Left "2" at what it holds now ("just-left"), or at less, so it has
+        # recovered and the bar lifts once nothing else ranks.
+        _write_state(
+            h, lastSwitchFrom=2, lastSwitchTo="1", lastSwitchAt=0,
+            leftTrigger="consume-first",
+            leftHeadroom=90.0 if case == "just-left" else 50.0,
+            leftRecoveryAt=h.clock.now + 3600,
+        )
+
+    ordered = _screen_ranking(h, entries)
+    h.tick_with_entries(entries)
+
+    picked = [str(e.to_ref["number"]) for e in h.events if isinstance(e, SwitchEvent)]
+    assert picked == [expected], h.events
+    assert ordered[:1] == picked, ordered
+
+
+def test_asking_why_does_not_change_the_order(harness: EngineHarness):
+    entries = {
+        "1": _weekly(harness, 95.0, 20.0, 5),
+        "2": _weekly(harness, 100.0, 20.0, 1),
+        "3": _weekly(harness, 10.0, 10.0, 3),
+    }
+    usage = {num: entry.decision_value() for num, entry in entries.items()}
+    args = dict(
+        trigger="proactive", consume_first=False, oauth_candidates=["2", "3"],
+        no_return=None, usage=usage, current="1", active_headroom=5.0,
+        headroom={"1": 5.0, "2": 0.0, "3": 90.0},
+        settings=harness.settings, now=harness.clock.now,
+    )
+    why: dict[str, str] = {}
+
+    assert rank_candidates_pass(models=(), reasons=why, **args) == (
+        harness.engine._rank_candidates(**args)
+    )
+    assert why == {"2": "at its limit"}
+
+
+def test_an_unknown_active_weekly_reset_is_not_blamed_on_the_peer(
+    harness: EngineHarness,
+):
+    peer = _weekly(harness, 10.0, 10.0, 3).decision_value()
+    why: dict[str, str] = {}
+
+    rank_candidates_pass(
+        models=(), reasons=why, trigger="consume-first", consume_first=True,
+        oauth_candidates=["2"], no_return=None, current="1",
+        usage={"1": _usage(20.0), "2": peer},
+        headroom={"1": 80.0, "2": 90.0}, active_headroom=80.0,
+        settings=harness.settings, now=harness.clock.now,
+    )
+
+    assert why == {"2": "active account's weekly reset unknown"}
+
+
+def test_a_priority_list_says_why_each_account_is_left_out(temp_home: Path):
+    h = EngineHarness(temp_home, strategy="priority-consume-first")
+    for num in range(1, 6):
+        h.seed(num, f"user{num}@example.com")
+    h.make_live("user1@example.com", 1)
+    entries = {
+        "1": _weekly(h, 20.0, 20.0, 1),
+        "2": _weekly(h, 95.0, 20.0, 1),
+        "3": _weekly(h, 100.0, 20.0, 1),
+        "4": _weekly(h, 10.0, 20.0, 3),  # resets after the active one
+        "5": UsageEntry(),
+    }
+    why: dict[str, str] = {}
+
+    assert _screen_ranking(h, entries, reasons_out=why) == []
+    assert why == {
+        "2": "over the switch threshold",
+        "3": "at its limit",
+        "4": "ranks after the active account",
+        "5": "usage unreadable",
+    }

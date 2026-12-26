@@ -14,6 +14,7 @@ snapshot poller runs store-only: the engine is the only fetcher.
 
 from __future__ import annotations
 
+import time
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
@@ -28,6 +29,7 @@ from claude_swap import oauth
 from claude_swap.autoswitch import (
     AutoSwitchEngine,
     AutoSwitchEvent,
+    _seven_day_reset_ts,
     pct_label,
 )
 from claude_swap.lines import binding_window
@@ -306,14 +308,13 @@ class AutoScreen(Screen):
     def _candidates_text(
         self, snap: AccountsSnapshot, active_number: str | None
     ) -> Text:
-        """Switch targets ranked by headroom against their own switch lines
-        (best first) — the engine's own ordering."""
-        # Same window set AND the same lines as the engine: autoswitch.model,
-        # each account's own line (its policy threshold, else the session
-        # threshold — `_settings` is what `_set_threshold` replaces), the
-        # weekly line, and the session threshold as the ruler every account is
-        # scored on, so the displayed ranking can never disagree with the
-        # account it picks.
+        """The accounts the engine would switch to, in its own order, then the
+        other switchable ones by headroom against their own switch lines (all
+        by soonest weekly reset while a weekly-first tick is staying)."""
+        # The rows' figures read the same window set and lines as the engine:
+        # autoswitch.model, each account's own line (its policy threshold, else
+        # the session threshold, `_settings` being what `_set_threshold`
+        # replaces) and the weekly line.
         palette = Palette.from_theme(self.app.current_theme)
         settings = self._settings
         models = parse_model_names(settings.model) if settings else ()
@@ -323,6 +324,13 @@ class AutoScreen(Screen):
             acc for acc in snap.accounts
             if acc.number != active_number and acc.switchable
         ]
+        now = time.time()
+        reasons: dict[str, str] = {}
+        ordered, note = data.rank_switch_candidates(
+            snap, settings, now, active_number,
+            state=data.read_engine_state(self.app.switcher.backup_dir),
+            reasons_out=reasons,
+        )
         ranked: list[tuple[float, str]] = []  # (sort key: -policy headroom, number)
         lines: dict[str, tuple[AccountSnapshot, Text, Text]] = {}  # (acc, name, the rest)
         for acc in candidates:
@@ -360,6 +368,13 @@ class AutoScreen(Screen):
                         f" (line {pct_label(binding.line)}%)", style=palette.muted
                     )
                 ranked.append((-binding.line_headroom, acc.number))
+            why = reasons.get(acc.number)
+            # A row with a sentinel or no window already says usage is missing.
+            if why and not (
+                why in ("usage unreadable", "no recent reading")
+                and (acc.usage.sentinel is not None or binding is None)
+            ):
+                entry.append(f" · {why}", style=palette.muted)
             lines[acc.number] = (acc, head, entry)
 
         text = Text()
@@ -367,7 +382,18 @@ class AutoScreen(Screen):
         if not ranked:
             text.append("\n  no other switchable accounts", style=palette.muted)
             return text
-        order = [lines[number] for _pct, number in sorted(ranked)]
+        place = {number: i for i, number in enumerate(ordered)}
+
+        def position(row: tuple[float, str]) -> tuple:
+            headroom_key, number = row
+            if note == data.STAYING and settings.strategy == "weekly-first":
+                reset = _seven_day_reset_ts(lines[number][0].usage.last_good, now)
+                return (reset or float("inf"), headroom_key, number)
+            return (place.get(number, len(place)), headroom_key, number)
+
+        if note:
+            text.append(f"\n  {note}", style=palette.muted)
+        order = [lines[number] for _key, number in sorted(ranked, key=position)]
         # The box has no width before its first layout; its CSS padding is 2 a side.
         budget = self.query_one("#candidates", Static).size.width or self.app.size.width - 4
         for row in fit_login(
