@@ -21,7 +21,7 @@ import pytest
 
 from claude_swap.autoswitch import NoSwitchEvent, SwitchEvent
 from claude_swap.json_output import USAGE_API_KEY, USAGE_TOKEN_EXPIRED
-from claude_swap.models import AccountSnapshot, AccountsSnapshot
+from claude_swap.models import AccountPolicy, AccountSnapshot, AccountsSnapshot
 from claude_swap.switcher import ClaudeAccountSwitcher
 from claude_swap.tui import data as tui_data
 from claude_swap.usage_store import UsageEntry
@@ -840,6 +840,23 @@ class TestDashboard:
             # the mini line has no bars — bar glyphs only in the active card
             mini_part = panel.split("user2@example.com", 1)[1]
             assert "━" not in mini_part
+
+    async def test_the_active_cards_tick_is_at_the_accounts_own_line(self, tmp_path):
+        from claude_swap.tui.widgets import AccountsPanel
+        from claude_swap.usage_bars import bar_cells
+
+        active = dataclasses.replace(
+            make_account(1, active=True), policy=AccountPolicy(threshold=50.0)
+        )
+        app = make_app(FakeSwitcher([active, make_account(2)], tmp_path))
+        async with app.run_test(size=(80, 40)) as pilot:
+            await settle(pilot)
+            card = app.screen.query_one(AccountsPanel).render().plain
+        line = next(ln for ln in card.splitlines() if ln.strip().startswith("5h"))
+        bar = line.split()[1]
+        width = len(bar)
+        assert bar == bar_cells(25.0, width, threshold=50.0).plain
+        assert bar != bar_cells(25.0, width, threshold=90.0).plain
 
     async def test_disabled_marker_on_active_card_and_mini(self, tmp_path):
         # A disabled account is still shown; it's just annotated so the user

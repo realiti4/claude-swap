@@ -72,8 +72,8 @@ class CswapApp(App):
         self._last_refresh_error = ""
         # The auto-switch lines, drawn as ticks on the status strip's bars
         # everywhere: the threshold on the 5h row, the weekly line (when
-        # set) on the 7d and per-model rows. Missing/invalid settings fall
-        # back to the default.
+        # set) on the 7d and per-model rows. An account's own threshold goes
+        # before the global one. Missing/invalid settings fall back to the default.
         try:
             loaded = load_settings(switcher.backup_dir)
             self.threshold_pct: float | None = loaded.threshold
