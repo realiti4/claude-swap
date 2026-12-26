@@ -282,6 +282,7 @@ def test_a_clear_takes_effect_over_a_login_that_says_nothing(
     for named in (str(path), *STILL_NAMED):
         assert named in said
     assert "cannot tell" not in said
+    assert "another `cswap pin --clear`" not in said  # it would prove nothing
     assert read(path)["oauthAccount"] == who("2")
     assert read(path)["env"] == RECEIPT_UNDO
     assert pin._raw_pin_record(switcher) is None
@@ -409,22 +410,56 @@ def test_the_package_runs_after_the_undo_so_a_changed_proxy_stays(
     assert read(path)["env"] == {"HTTPS_PROXY": mine, "KEEP": "1"}
 
 
-@pytest.mark.parametrize("why", ["a stale receipt", "a held lock"])
 def test_the_package_is_not_asked_over_what_the_undo_left(
-        switcher, port, monkeypatch, why):
+        switcher, port, monkeypatch):
     """Its own undo goes by the receipt and takes a proxy set since."""
     path = switcher._get_claude_config_path()
     wire(switcher, path, port())
-    if why == "a held lock":
-        (path.parent / (path.name + ".lock")).mkdir()
-        monkeypatch.setattr(claude_locks, "DEFAULT_TIMEOUT_S", 0.1)
-    else:
-        switcher._write_json(path, {"oauthAccount": who("1"), "env": USERS_PROXY})
+    (path.parent / (path.name + ".lock")).mkdir()
+    monkeypatch.setattr(claude_locks, "DEFAULT_TIMEOUT_S", 0.1)
     asked = []
     stand_in(monkeypatch, clear_pin=lambda *a: asked.append(a))
     pin.run(switcher, None, clear=True)
     assert asked == []
     assert pin._raw_pin_record(switcher) is None
+
+
+@pytest.mark.parametrize("config", ["without the wiring", "gone"])
+def test_a_leftover_receipt_is_emptied_before_the_package_is_asked(
+        switcher, port, monkeypatch, config):
+    """A write cut short between the two files leaves one. 0.1.446 removes
+    every key a receipt lists, so it must not see this one."""
+    path = switcher._get_claude_config_path()
+    wire(switcher, path, port())
+    if config == "gone":
+        path.unlink()
+    else:
+        switcher._write_json(path, {"oauthAccount": who("1"), "env": USERS_PROXY})
+    seen = []
+    stand_in(monkeypatch, clear_pin=lambda *_a: seen.append(
+        read(pin._receipt(switcher, path))))
+    assert pin.run(switcher, None, clear=True) == 0
+    assert seen == [{MARK: []}]
+
+
+@pytest.mark.parametrize("stuck", ["the pin record", "pin-identity.json"])
+def test_what_still_leads_to_the_pin_is_said_whatever_else_failed(
+        switcher, port, monkeypatch, capsys, stuck):
+    path = switcher._get_claude_config_path()
+    wire(switcher, path, port())
+    (path.parent / (path.name + ".lock")).mkdir()
+    monkeypatch.setattr(claude_locks, "DEFAULT_TIMEOUT_S", 0.1)
+    if stuck == "pin-identity.json":
+        (switcher.backup_dir / "pin-proxy" / stuck).mkdir(parents=True)
+    else:
+        def refuse(*_a):
+            raise OSError("read-only")
+
+        monkeypatch.setattr(pin, "_drop_record", refuse)
+    assert pin.run(switcher, None, clear=True) == 1
+    said = capsys.readouterr().out
+    for named in (stuck, str(path), "still leads to the pin", "CSWAP_PIN_PORT"):
+        assert named in said
 
 
 def test_a_config_that_cannot_be_read_is_named(switcher, port, capsys):
@@ -640,7 +675,13 @@ def test_a_name_that_could_not_be_written_after_the_record_went_is_said(
     stand_in(monkeypatch,
              clear_pin=lambda _s, _e=False: (record(switcher).unlink(), "done"))
     assert pin.run(switcher, None, clear=True) == 0
-    assert "still names the pinned account" in capsys.readouterr().out
+    said = capsys.readouterr().out
+    assert "still names the pinned account" in said
+    assert "another `cswap pin --clear`" in said
+
+    (path.parent / (path.name + ".lock")).rmdir()
+    assert pin.run(switcher, None, clear=True) == 0
+    assert read(path)["oauthAccount"] == who("1")
 
 
 def test_removing_the_pinned_account_goes_through_a_clear_that_names_nobody(
@@ -655,8 +696,8 @@ def test_removing_the_pinned_account_goes_through_a_clear_that_names_nobody(
     assert pin._raw_pin_record(switcher) is None
     assert "CSWAP_PIN_PORT" not in read(path)["env"]
 
-    # The record says slot 1 is logged in already, so only --force rewrites it.
-    switcher.switch_to("1", force=True)
+    # No slot has the name left, so a plain switch to the live slot rewrites it.
+    switcher.switch_to("1")
     assert pin.run(switcher, None, clear=True) == 0
     assert read(path)["oauthAccount"] == who("1")
     assert pin._raw_pin_record(switcher) is None

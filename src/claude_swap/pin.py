@@ -458,7 +458,7 @@ def undo_wiring(
             with proper_lockfile(path.parent / (path.name + ".lock"), timeout=wait):
                 raw = _read(path)
                 # Re-wired since it was probed: left to the next run.
-                if not raw or (dead_only and _port(path) != ports[path]):
+                if raw is None or (dead_only and _port(path) != ports[path]):
                     continue
                 wiring = _wiring(switcher, path, raw)
                 new = dict(raw)
@@ -483,10 +483,12 @@ def undo_wiring(
                         del new["env"]
                 if new != raw:
                     switcher._write_json(path, new)
-                if wiring:
+                receipt = _receipt(switcher, path)
+                # One over a config without a wiring is left of a write cut
+                # short, and is emptied like a used one.
+                if wiring or (_read(receipt) or {}).get(_WIRE_MARK):
                     # Emptied, not deleted: the package reads a missing
                     # receipt as "look in the config".
-                    receipt = _receipt(switcher, path)
                     receipt.parent.mkdir(parents=True, exist_ok=True)
                     switcher._write_json(receipt, {_WIRE_MARK: []})
         except Exception as e:  # noqa: BLE001 - never skip the other config
@@ -595,10 +597,6 @@ def clear_pin(
                 f"{' and '.join(map(str, files))}; signing in again in Claude "
                 "Code (`/login`) corrects it")
         return not left, ". ".join(left) or "Unpinned the cloud account"
-    if record(switcher):
-        return False, "Could not remove the pin record; run `cswap pin --clear` again"
-    if failed := _forget_name(switcher):
-        return failed
     todo, again = [], []
     for path, keys in by_hand.items():
         raw = _read(path)
@@ -613,12 +611,21 @@ def clear_pin(
             said += ":"
         again.append(path)
         todo.append(f"{said} run `cswap pin --clear` again")
+    # Whatever else failed, a config that still leads to the pin is named.
+    if record(switcher):
+        return False, "; ".join([
+            "Could not remove the pin record; run `cswap pin --clear` again", *todo])
+    if failed := _forget_name(switcher):
+        return False, "; ".join([failed[1], *todo])
     if files := [path for path in _still_named(names, logins)
                  if path not in again and _read(path) is not None]:
+        # A login that says whose a config is says it to a second clear too.
+        ways = ("a switch, `/login` in Claude Code, or another `cswap pin --clear`,"
+                if all(map(logins.get, files))
+                else "a switch, or `/login` in Claude Code,")
         todo.append(
             f"{' and '.join(map(str, files))} still names the pinned account as "
-            "logged in: it stays until a switch, or `/login` in Claude Code, "
-            "corrects it")
+            f"logged in: it stays until {ways} corrects it")
     if by_hand:
         said = "Removed the pin record" if pinned else "No cloud account pinned"
     else:
