@@ -746,7 +746,7 @@ def test_the_guard_receives_the_triple_THAT_WAS_READ_not_a_rebuild(
     got: list = []
     monkeypatch.setattr(
         type(s), "_reject_identity_drift_since_verify",
-        lambda self, verified, config: got.append(verified),
+        lambda self, verified, config=None: got.append(verified),
     )
     monkeypatch.setattr(type(s), "_get_current_identity_triple", lambda self: read)
     with patch.object(s, "_read_capture_credentials", return_value=CREDS), \
@@ -758,8 +758,8 @@ def test_the_guard_receives_the_triple_THAT_WAS_READ_not_a_rebuild(
         except Exception:
             pass
 
-    assert got, "the guard was never called"
-    assert got[0] is read, (
+    assert len(got) == 2, "premise: the guard runs before the lock and under it"
+    assert all(verified is read for verified in got), (
         "the guard was handed a REBUILT tuple; it must receive the object "
         "_get_current_identity_triple returned, or a sibling change that "
         "overwrites one of the unpacked names silently poisons it"
