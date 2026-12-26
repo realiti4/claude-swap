@@ -2907,6 +2907,50 @@ class TestFreshening:
             for e in h.events
         )
 
+    def test_record_unreadable_by_the_recheck_blocks_the_switch(
+        self, temp_home, caplog
+    ):
+        """A session record that turns unreadable while the target's login is
+        being refreshed is caught by the recheck inside _state_lock()."""
+        h = EngineHarness(temp_home)
+        h.seed(1, "a@example.com")
+        h.seed(2, "b@example.com", expires_at=1)  # long expired
+        h.make_live("a@example.com", 1)
+        sessions_dir = h.switcher._session_dir("2", "b@example.com") / "sessions"
+        fresh = json.dumps({"claudeAiOauth": {
+            "accessToken": "sk-2f", "refreshToken": "rt-2f",
+            "expiresAt": 99_999_999_999_000,
+        }})
+
+        def refresh_as_the_record_breaks(*args, **kwargs):
+            sessions_dir.mkdir(parents=True)
+            (sessions_dir / "s1.json").write_text("{ not json", encoding="utf-8")
+            return oauth.RefreshOutcome(fresh, None)
+
+        with patch(
+            "claude_swap.autoswitch.oauth.try_refresh_oauth_credentials",
+            side_effect=refresh_as_the_record_breaks,
+        ) as mock_refresh, patch.object(
+            h.switcher, "switch_to", wraps=h.switcher.switch_to
+        ) as spy_switch, caplog.at_level(logging.INFO, logger="claude-swap"):
+            outcome = h.tick_with_usage({"1": _usage(95), "2": _usage(10)})
+
+        mock_refresh.assert_called_once()
+        spy_switch.assert_not_called()
+        assert outcome is TickOutcome.NO_ACTION
+        assert h.active_number() == 1
+        assert any(
+            isinstance(e, NoSwitchEvent)
+            and e.reason == "live-session"
+            and e.detail == "account 2"
+            for e in h.events
+        )
+        messages = [r.getMessage() for r in caplog.records]
+        assert any(
+            "Account-2 (b@example.com)" in m and str(sessions_dir) in m
+            for m in messages
+        ), f"no warning names the account and the folder: {messages}"
+
 
 class TestQuarantineLifecycle:
     def test_quarantine_persists_across_engine_instances(self, harness):

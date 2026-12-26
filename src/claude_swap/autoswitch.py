@@ -877,6 +877,33 @@ class AutoSwitchEngine:
 
     # -- freshening -----------------------------------------------------------
 
+    def _session_blocks_switch(self, number: str, email: str) -> bool:
+        """True when the account has a live `cswap run` session, or a session
+        record that could not be read.
+
+        A live session owns this account's token in its own profile, so making
+        it the default login too would put one rotating refresh token in two
+        config dirs with nobody reading the warning, and the session is already
+        using its quota. An unreadable record is not evidence that nothing is
+        live. Manual switch_to warns and proceeds; auto skips.
+        """
+        from claude_swap.session import scan_live_sessions
+
+        session_dir = self.switcher._session_dir(number, email)
+        sessions, unreadable = scan_live_sessions(session_dir)
+        if unreadable and not sessions:
+            # No live pid was found, so only this line tells the user why the
+            # account sits out. The record is Claude Code's, so cswap does not
+            # delete it. WARNING because the default log level is INFO.
+            _logger.warning(
+                "Account-%s (%s): %d session record(s) in %s could not be "
+                "read, so whether a Claude instance is live cannot be "
+                "determined; auto-switch passes over the account until the "
+                "record can be read or is removed",
+                number, email, unreadable, session_dir / "sessions",
+            )
+        return bool(sessions or unreadable)
+
     def _freshen_target(self, number: str, email: str) -> str:
         """Ensure a candidate's stored token outlives Claude Code's 5-min
         refresh buffer before it gets activated.
@@ -891,36 +918,9 @@ class AutoSwitchEngine:
         """
         if self.switcher.account_kind_for(number) == "api_key":
             return "ok"  # API keys don't expire/refresh
-        from claude_swap.session import scan_live_sessions
-
-        session_dir = self.switcher._session_dir(number, email)
-        # One scan carries both the live pids and the unreadable count, so
-        # a record that cannot be parsed is never lost behind a pid-only
-        # check: either signal alone is enough to skip below.
-        sessions, unreadable = scan_live_sessions(session_dir)
-        if sessions or unreadable:
-            # A live `cswap run` session owns this account's token in its own
-            # profile -- or its record could not be read, which is not
-            # evidence that nothing is live, and a live claude may already
-            # have rotated past the stored backup grant this freshen would
-            # otherwise consume. Auto-activating it as the default login too
-            # would put one rotating refresh token in two config dirs (the
-            # stale-copy failure class) with nobody reading the warning, and
-            # its quota is already being consumed by that session anyway.
-            # Manual switch_to keeps its warn-and-proceed behavior; auto
-            # skips.
-            if unreadable and not sessions:
-                # No live pid was found, so only this line tells the user why
-                # the account sits out. The record is Claude Code's, so cswap
-                # does not delete it. WARNING because the default log level
-                # is INFO.
-                _logger.warning(
-                    "Account-%s (%s): %d session record(s) in %s could "
-                    "not be read, so whether a Claude instance is live "
-                    "cannot be determined; skipping as a freshen "
-                    "candidate until repaired",
-                    number, email, unreadable, session_dir / "sessions",
-                )
+        # Before the refresh below: a live session may already have rotated
+        # past the stored grant that a freshen would consume.
+        if self._session_blocks_switch(number, email):
             return "skip-live-session"
         creds = self.switcher.read_account_credentials(number, email)
         if not creds:
@@ -2848,12 +2848,12 @@ class AutoSwitchEngine:
                 self._emit(NoSwitchEvent(reason="cooldown"))
                 return TickOutcome.NO_ACTION
 
-            # Recheck live `cswap run` sessions under the state lock so a
-            # session registered after `_freshen_target` ran outside the lock
-            # cannot be activated as the default login too.
+            # Recheck `cswap run` sessions under the state lock: one may have
+            # registered, or a record become unreadable, since
+            # `_freshen_target` looked outside the lock.
             if (
                 self.switcher.account_kind_for(number) != "api_key"
-                and self.switcher.live_session_pids_for(number, email)
+                and self._session_blocks_switch(number, email)
             ):
                 self._emit(
                     NoSwitchEvent(reason="live-session", detail=f"account {number}")
