@@ -5872,16 +5872,6 @@ class ClaudeAccountSwitcher:
                 print(dimmed("Cancelled"))
                 return
 
-        # The pin first, while the slot is there for a clear to name a config
-        # by. A clear that cannot finish does not stop the removal.
-        pinned = (email, account_info.get("organizationUuid", "") or "")
-        if pin.has_run(self) and pin.pinned_identity(self) == pinned:
-            try:
-                warning(f"Cloud pin: {pin.clear_pin(self)[1]}")
-            except Exception as e:  # noqa: BLE001
-                warning(f"Cloud pin not cleared ({pin._safe(e)}); "
-                        "run `cswap pin --clear`")
-
         # The desktop folder goes first: a window opened since the check
         # above stops the removal here, before anything else is deleted.
         try:
@@ -5891,6 +5881,16 @@ class ClaudeAccountSwitcher:
                 f"Could not delete {desktop_dir}: {e}. "
                 f"Account-{account_num} was not removed."
             ) from e
+
+        # The pin next, while the slot is there for a clear to name a config
+        # by. A clear that cannot finish does not stop the removal.
+        pinned = (email, account_info.get("organizationUuid", "") or "")
+        if pin.has_run(self) and pin.pinned_identity(self) == pinned:
+            try:
+                warning(f"Cloud pin: {pin.clear_pin(self)[1]}")
+            except Exception as e:  # noqa: BLE001
+                warning(f"Cloud pin not cleared ({pin._safe(e)}); "
+                        "run `cswap pin --clear`")
 
         # Remove backup files
         self._delete_account_files(account_num, email)

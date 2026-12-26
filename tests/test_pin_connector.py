@@ -347,6 +347,23 @@ def test_no_switch_comes_between_the_login_read_and_the_name_written(
     assert free == [False]
 
 
+def test_the_packages_clear_gets_what_it_asks_cswap_for(machine, monkeypatch):
+    """The calls 0.1.447 makes while it clears, under the roster lock here."""
+    seen = []
+
+    def clear_pin(switcher, everywhere=False):
+        pinned = pin._pinned_email_now(switcher)
+        seen.append((
+            pinned,
+            pin._live_login_for_config(switcher),
+            pin._config_names_the_pin(switcher, identity("b"), pinned)))
+        return True, "done"
+
+    package(monkeypatch, clear_pin=clear_pin)
+    pin.clear_pin(machine.s)
+    assert seen == [(("b@example.com", "org-b"), identity("a"), True)]
+
+
 @pytest.mark.parametrize("fault", ["held", "unreadable"])
 def test_a_config_that_cannot_be_named_leaves_the_pin_standing(
         machine, port, monkeypatch, fault):
@@ -646,23 +663,21 @@ def test_ensure_is_silent_whatever_fails(machine, monkeypatch, capsys, fault):
 # -- a launch ----------------------------------------------------------------
 
 
-@pytest.mark.parametrize("case", ["not routed", "routed", "session", "no folder"])
+@pytest.mark.parametrize(
+    "case", ["no package", "not routed", "routed", "session", "no folder"])
 def test_a_launch_the_package_did_not_route_undoes_a_dead_wiring(
         machine, port, monkeypatch, case):
     path = wire(machine, port())
-    package(monkeypatch, launch_env=lambda _s, env: (
-        env | {"ROUTED": "1"} if case == "routed" else env))
+    if case != "no package":
+        package(monkeypatch, launch_env=lambda _s, env: (
+            env | {"ROUTED": "1"} if case == "routed" else env))
     if case == "no folder":
         memo(machine).unlink()
         memo(machine).parent.rmdir()
     env = {"PATH": "/bin"}
     if case == "session":
         env["CLAUDE_CONFIG_DIR"] = str(machine.s.backup_dir / "sessions" / "2")
-    launched_env_of(monkeypatch, machine, env)
-    assert ("CSWAP_PIN_PORT" in read(path)["env"]) is (case != "not routed")
 
-
-def launched_env_of(monkeypatch, machine, env: dict) -> None:
     def hand_over(*args, **kwargs):
         raise SystemExit(0)
 
@@ -670,6 +685,9 @@ def launched_env_of(monkeypatch, machine, env: dict) -> None:
     monkeypatch.setattr("claude_swap.session.subprocess.run", hand_over)
     with pytest.raises(SystemExit):
         SessionManager(machine.s)._exec("claude", [], env)
+
+    undone = case in ("no package", "not routed")
+    assert ("CSWAP_PIN_PORT" in read(path)["env"]) is not undone
 
 
 # -- remove, purge, requests -------------------------------------------------

@@ -46,14 +46,19 @@ def has_run(switcher) -> bool:
     return os.path.isdir(switcher.backup_dir / PIN_DIRNAME)
 
 
+def _identity_file(switcher):
+    """Where the package remembers the pinned ``oauthAccount``."""
+    return switcher.backup_dir / PIN_DIRNAME / PIN_IDENTITY_FILENAME
+
+
 def stands(switcher) -> bool:
     """Whether the config's account name may be the pin's. Never raises. Either
     source alone counts: a failed re-pin drops the identity file, another
     machine drops the record."""
     if not has_run(switcher):
         return False
-    identity = switcher.backup_dir / PIN_DIRNAME / PIN_IDENTITY_FILENAME
-    return identity.exists() or pinned_identity(switcher) is not None
+    return (os.path.exists(_identity_file(switcher))
+            or pinned_identity(switcher) is not None)
 
 
 def installed() -> bool:
@@ -232,8 +237,7 @@ def _pinned_accounts(switcher, record: tuple[str, str] | None) -> list:
         uuid = rows.get(_slot_for(switcher, email, org), {}).get("uuid")
         accounts.append(
             {"emailAddress": email, "organizationUuid": org, "accountUuid": uuid})
-    if remembered := _read(
-            switcher.backup_dir / PIN_DIRNAME / PIN_IDENTITY_FILENAME):
+    if remembered := _read(_identity_file(switcher)):
         accounts.append(remembered)
     return accounts
 
@@ -533,7 +537,7 @@ def clear_pin(switcher, everywhere: bool = False) -> tuple[bool, str]:
                 f"{settings.settings_path(switcher.backup_dir)}; run "
                 "`cswap pin --clear` again")
         # A switch writes the file's name for as long as the file is there.
-        identity = switcher.backup_dir / PIN_DIRNAME / PIN_IDENTITY_FILENAME
+        identity = _identity_file(switcher)
         with contextlib.suppress(OSError):
             identity.unlink(missing_ok=True)
         if os.path.lexists(identity):
