@@ -7760,7 +7760,10 @@ class TestSwitchSkipsBrokenSlots:
             },
         }))
 
-        with pytest.raises(SwitchError, match="has no stored credentials"):
+        with pytest.raises(
+            SwitchError,
+            match=r"has no stored credentials\. Sign in again with: cswap login 2",
+        ):
             s.switch_to("2")
 
     def test_switch_to_missing_config_actionable_error(self, temp_home: Path):
@@ -7785,7 +7788,10 @@ class TestSwitchSkipsBrokenSlots:
             },
         }))
 
-        with pytest.raises(SwitchError, match="has no stored config backup"):
+        with pytest.raises(
+            SwitchError,
+            match=r"has no stored config backup\. Sign in again with: cswap login 2",
+        ):
             s.switch_to("2")
 
     def test_fresh_machine_skips_broken_preferred_target(self, temp_home: Path, capsys):
@@ -8114,6 +8120,30 @@ class TestUsageAwareSwitch:
         assert "Using configured model limits" not in out
         assert "Skipping" not in out
         assert s._get_sequence_data()["activeAccountNumber"] == 2
+
+    def test_switch_given_no_models_uses_the_configured_limits(
+        self, temp_home: Path, capsys
+    ):
+        """The TUI and the menu bar pass no models."""
+        s = self._setup(temp_home)
+        self._seed(s, 1, "a@example.com")
+        self._seed(s, 2, "b@example.com")
+        self._seed(s, 3, "c@example.com")
+        self._make_live(temp_home, "a@example.com", 1)
+        set_setting(s.backup_dir, "autoswitch.model", "Fable")
+
+        usage = {
+            "1": self._model_usage(0, 10),
+            "2": self._model_usage(5, 100),
+            "3": self._model_usage(20, 20),
+        }
+        with patch.object(s, "_usage_by_account", return_value=usage), \
+             patch.object(s, "list_accounts"):
+            s.switch(strategy="next-available")
+
+        out = capsys.readouterr().out
+        assert "Using configured model limits: Fable (from autoswitch.model)" in out
+        assert s._get_sequence_data()["activeAccountNumber"] == 3
 
     def test_best_noop_json_keeps_inert_model_warning(self, temp_home: Path):
         """The typo warning must survive into the JSON payload even when
@@ -13958,6 +13988,107 @@ class TestConsumeGate:
             f"Refresh starting for account 1 ({old}).",
             "Refresh for account 1 ended without a successor (invalid_grant).",
         ]
+
+    @staticmethod
+    def _row(s: ClaudeAccountSwitcher) -> UsageEntry:
+        return s._usage_store.entries({"1": ("test@example.com", "")})["1"]
+
+    def test_a_refused_login_strikes_the_slot(
+        self, temp_home: Path, sample_sequence_data: dict
+    ):
+        s = self._switcher(sample_sequence_data)
+        s._write_account_credentials("1", "test@example.com", self._OLD)
+
+        with patch("claude_swap.oauth.try_refresh_oauth_credentials",
+                   return_value=oauth.RefreshOutcome(None, "invalid_grant")):
+            s.consume_backup_grant("1", "test@example.com", self._OLD)
+
+        row = self._row(s)
+        assert row.auth_dead_strikes == 1
+        assert row.token_dead(stored_fp=oauth.credential_fingerprint(self._OLD))
+        assert not row.token_dead(stored_fp=oauth.credential_fingerprint(self._NEW))
+
+    @pytest.mark.parametrize("error", ["transient", "invalid_client"])
+    def test_a_failure_that_is_no_verdict_on_the_login_does_not_strike(
+        self, temp_home: Path, sample_sequence_data: dict, error: str
+    ):
+        s = self._switcher(sample_sequence_data)
+        s._write_account_credentials("1", "test@example.com", self._OLD)
+
+        with patch("claude_swap.oauth.try_refresh_oauth_credentials",
+                   return_value=oauth.RefreshOutcome(None, error)):
+            s.consume_backup_grant("1", "test@example.com", self._OLD)
+
+        assert self._row(s) == UsageEntry()
+
+    def test_a_refusal_of_a_login_replaced_meanwhile_does_not_strike(
+        self, temp_home: Path, sample_sequence_data: dict
+    ):
+        """A new login reaches the slot while the old one is being refused."""
+        s = self._switcher(sample_sequence_data)
+        s._write_account_credentials("1", "test@example.com", self._OLD)
+
+        def refuse(credentials, **kw):
+            s._store._write_account_credentials(
+                "1", "test@example.com", self._NEW
+            )
+            return oauth.RefreshOutcome(None, "invalid_grant")
+
+        with patch("claude_swap.oauth.try_refresh_oauth_credentials",
+                   side_effect=refuse):
+            s.consume_backup_grant("1", "test@example.com", self._OLD)
+
+        assert self._row(s) == UsageEntry()
+
+    def test_a_refused_backup_does_not_strike_under_a_live_session(
+        self, temp_home: Path, sample_sequence_data: dict
+    ):
+        """The running claude refreshed its own copy, which spent the
+        backup's refresh token: the account itself is signed in."""
+        s = self._switcher(sample_sequence_data)
+        s._write_account_credentials("1", "test@example.com", self._OLD)
+        records = s._session_dir("1", "test@example.com") / "sessions"
+        records.mkdir(parents=True)
+        (records / f"{os.getpid()}.json").write_text(
+            json.dumps({"pid": os.getpid()})
+        )
+
+        with patch("claude_swap.oauth.try_refresh_oauth_credentials",
+                   return_value=oauth.RefreshOutcome(None, "invalid_grant")):
+            s.consume_backup_grant("1", "test@example.com", self._OLD)
+
+        assert self._row(s) == UsageEntry()
+
+    def test_a_refusal_met_by_a_usage_check_counts_once(
+        self, temp_home: Path, sample_sequence_data: dict
+    ):
+        """The collector holds the row's lease and records the outcome of the
+        refresh it asked the gate for."""
+        s = self._switcher(sample_sequence_data)
+        s._write_account_credentials("1", "test@example.com", self._OLD)
+        refused = urllib.error.HTTPError("u", 401, "no", {}, None)
+
+        with patch("claude_swap.oauth.request_usage_data", side_effect=refused), \
+             patch("claude_swap.oauth.try_refresh_oauth_credentials",
+                   return_value=oauth.RefreshOutcome(None, "invalid_grant")) as post:
+            s._collect_usage_entries(s._build_accounts_info(), fetch={"1"})
+
+        post.assert_called_once()
+        row = self._row(s)
+        assert (row.auth_dead_strikes, row.consecutive_failures) == (1, 1)
+
+    def test_a_refusal_that_cannot_be_recorded_does_not_raise(
+        self, temp_home: Path, sample_sequence_data: dict
+    ):
+        s = self._switcher(sample_sequence_data)
+        s._write_account_credentials("1", "test@example.com", self._OLD)
+
+        with patch("claude_swap.oauth.try_refresh_oauth_credentials",
+                   return_value=oauth.RefreshOutcome(None, "invalid_grant")), \
+             patch.object(s._usage_store, "record", side_effect=OSError("full")):
+            result = s.consume_backup_grant("1", "test@example.com", self._OLD)
+
+        assert result.error == "invalid_grant"
 
     def test_an_interrupted_refresh_leaves_only_its_start_line(
         self, temp_home: Path, sample_sequence_data: dict, caplog
