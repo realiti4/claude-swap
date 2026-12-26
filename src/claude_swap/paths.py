@@ -194,17 +194,17 @@ def migrate_legacy_backup_dir(target: Path) -> bool:
     """Move the legacy backup directory to ``target`` if needed.
 
     A real folder goes through ``shutil.move`` (atomic ``rename`` on same FS;
-    copy + unlink across FS). A linked one is replaced by a link at ``target``
-    to what it points to; the old link stays when ``target`` is inside that
-    folder. Both are guarded by a ``<target>.migrating`` flag file: touching
-    the flag *before* the move and removing it *after* lets us tell an
+    copy + unlink across FS). A linked one gets a second link at ``target`` to
+    what it points to, and the old link stays, since the target's own path may
+    run through it. Both are guarded by a ``<target>.migrating`` flag file:
+    touching the flag *before* the move and removing it *after* lets us tell an
     interrupted migration apart from a foreign collision on the next run:
 
     * Flag present, legacy still there → resume (copy what legacy still has
       over the target, then delete legacy, or only the link if it is one).
     * Flag present, legacy gone or the same folder as the target → nothing is
       left to move; a previous run didn't get to clean the flag, so unlink it.
-    * No flag, both paths exist → genuine collision, refuse — *unless* the
+    * No flag, two different folders → genuine collision, refuse, *unless* the
       target only holds throwaway artifacts (cache/, log files) that any
       prior cswap run may have laid down before legacy reappeared (e.g.
       first run on a fresh box, then legacy synced in from another machine).
@@ -251,8 +251,8 @@ def migrate_legacy_backup_dir(target: Path) -> bool:
         if not legacy.is_symlink() and legacy.resolve() in target.resolve().parents:
             raise MigrationError(inside_legacy)
         with FileLock(flag.with_suffix(".lock")):
-            # Another start may have moved the folder since it was seen, or
-            # stopped in a move of a link with both paths on the same folder.
+            # Since it was seen, another start may have moved the folder, or
+            # linked both paths to it.
             if not legacy.exists() or (target.exists() and legacy.samefile(target)):
                 flag.unlink(missing_ok=True)
                 return False
@@ -286,17 +286,11 @@ def migrate_legacy_backup_dir(target: Path) -> bool:
             flag.touch()
             if legacy.is_symlink():
                 # shutil.move keeps a link's text, and a relative one leads
-                # elsewhere from the target. The new link is made before the old
-                # one is removed, so a stop keeps the logins at one of them.
+                # elsewhere from the target. So the target gets a second link,
+                # and the old one stays: the target's path may run through it.
                 if target.is_symlink() and not target.exists():
                     target.unlink()  # a stopped move left a link to nowhere
-                # A target inside the folder may run through the old link, so that
-                # link stays: both paths end on one folder. Asked before the new
-                # link, which makes the target resolve to the folder itself.
-                keep_legacy = legacy.resolve() in target.resolve().parents
                 os.symlink(legacy.parent / os.readlink(legacy), target)
-                if not keep_legacy:
-                    legacy.unlink()
             else:
                 shutil.move(legacy, target)
             flag.unlink(missing_ok=True)
