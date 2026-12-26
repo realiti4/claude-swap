@@ -2069,6 +2069,47 @@ class TestUnclaimedCommand:
             cli._unclaimed_command(["--purge", "no-such-entry"])
         assert exc.value.code == 1
 
+    def test_purge_deletes_nothing_when_the_list_is_unreadable(
+        self, temp_home, capsys, monkeypatch
+    ):
+        switcher, entry_id = self._stashed(temp_home)
+        manifest = switcher._store._stash_manifest_path()
+        entry = switcher._store._stash_entry_path(entry_id)
+        before = manifest.read_bytes(), entry.read_bytes()
+
+        def _deny(real):
+            def denied(self_path, *a, **kw):
+                if self_path.name == ".unclaimed-manifest.json":
+                    raise PermissionError(13, "Permission denied")
+                return real(self_path, *a, **kw)
+            return denied
+
+        with monkeypatch.context() as m, \
+             patch("os.geteuid", return_value=1000, create=True):
+            m.setattr(Path, "read_bytes", _deny(Path.read_bytes))
+            m.setattr(Path, "read_text", _deny(Path.read_text))
+            with pytest.raises(SystemExit) as exc:
+                cli._unclaimed_command(["--purge", entry_id])
+
+        assert exc.value.code == 1
+        assert (manifest.read_bytes(), entry.read_bytes()) == before
+        assert capsys.readouterr().err.strip() == (
+            "Error: the list of stashed logins (.unclaimed-manifest.json) "
+            "cannot be read, so nothing was deleted."
+        )
+
+    def test_purge_deletes_nothing_while_the_list_is_locked(self, temp_home):
+        switcher, entry_id = self._stashed(temp_home)
+        manifest = switcher._store._stash_manifest_path()
+        entry = switcher._store._stash_entry_path(entry_id)
+        before = manifest.read_bytes(), entry.read_bytes()
+        with patch("claude_swap.locking.FileLock.acquire", return_value=False), \
+             patch("os.geteuid", return_value=1000, create=True), \
+             pytest.raises(SystemExit) as exc:
+            cli._unclaimed_command(["--purge", entry_id])
+        assert exc.value.code == 1
+        assert (manifest.read_bytes(), entry.read_bytes()) == before
+
     def test_dispatched_from_main(self, temp_home):
         with patch("claude_swap.cli._unclaimed_command") as fn, \
              patch.object(sys, "argv", ["claude-swap", "unclaimed", "--purge", "x"]):

@@ -11,7 +11,12 @@ import sys
 from datetime import datetime, timezone
 
 from claude_swap import __version__, paths, printer
-from claude_swap.exceptions import ClaudeSwitchError, ConfigError, SessionError
+from claude_swap.exceptions import (
+    ClaudeSwitchError,
+    ConfigError,
+    CredentialReadError,
+    SessionError,
+)
 from claude_swap.json_output import error_envelope
 from claude_swap.models import (
     ACCOUNT_PRIORITY_MAX,
@@ -715,11 +720,12 @@ def _unclaimed_command(argv: list[str]) -> None:
 
     The stash holds credential bytes a switch or a consume gate could not
     attribute to a slot. Rows normally clear themselves (the next gate pass
-    adopts or retires them), but two states need a human: a row whose bytes
-    are unreadable until a keychain is unlocked or a mode is fixed, and one
-    whose metadata was lost, which no pass can ever adopt. ``--json`` lists
-    only bare ids, so without this there is nothing to look at and nothing to
-    drop short of hand-editing the manifest.
+    adopts or retires them), but three states need a human: a row whose bytes
+    are unreadable until a keychain is unlocked or a mode is fixed, one whose
+    metadata was lost, which no pass can ever adopt, and one already adopted
+    whose removal failed, which keeps its bytes. ``--json`` lists only bare
+    ids, so without this there is nothing to look at and nothing to drop short
+    of hand-editing the manifest.
     """
     parser = argparse.ArgumentParser(
         prog=f"{_prog_name()} unclaimed",
@@ -745,7 +751,14 @@ def _unclaimed_command(argv: list[str]) -> None:
             if args.purge not in entries:
                 error(f"Error: no unclaimed entry {args.purge}")
                 sys.exit(1)
-            switcher._store._remove_unclaimed_credential(args.purge)
+            try:
+                switcher._store._remove_unclaimed_credential(args.purge)
+            except CredentialReadError:
+                error(
+                    "Error: the list of stashed logins (.unclaimed-manifest.json) "
+                    "cannot be read, so nothing was deleted."
+                )
+                sys.exit(1)
             print(f"{accent('Purged')} {args.purge}")
             return
 
