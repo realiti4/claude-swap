@@ -4389,7 +4389,9 @@ class ClaudeAccountSwitcher:
 
         While a pin stands, neither label nor ids are asked: a backup, else
         the sign-in's stamp. The recorded active slot answers only for a store
-        read for certain that holds no login, where nothing can be lost.
+        read for certain that holds no login, where nothing can be lost. Once
+        a pin has run and none stands, the stamp is asked before the label,
+        which then answers only if the login's ids do not rule its slot out.
 
         ``cached`` picks the backup reads: the display cache for views and
         the engine, fresh reads for a caller that acts on the answer. The
@@ -4451,8 +4453,15 @@ class ClaudeAccountSwitcher:
         ]
         if len(holders) == 1:
             return holders[0], active
-        if pinned:
-            return self._login_stamp_slot(live, data, cached=cached), active
+        if pinned or pin.has_run(self):
+            stamped = self._login_stamp_slot(live, data, cached=cached)
+            if pinned or stamped is not None:
+                return stamped, active
+            # A cleared pin's ids stay on a login: they rule out, never name.
+            ids = oauth.login_account_ids(live)
+            if ids and label_slot is not None and self._login_ids_fit_slot(
+                    accounts[label_slot], *ids) is False:
+                return None, active
         return (None if label_slot in ruled_out else label_slot), active
 
     def _account_exists(self, email: str, organization_uuid: str) -> bool:
