@@ -59,6 +59,17 @@ The active account is the exception while its usage checks are being rate-limite
 
 An account whose refresh token has died is quarantined and reported until you either sign it in again with `cswap login N`, or replace its stored credentials from a known-good export — a plain `cswap import backup.cswap` replaces dead-token slots on its own (`--force` is still required to replace other existing accounts; note a stale export can carry an already-superseded token). When the new login is the active one, a later usage check saves it without `cswap add`, once the profile endpoint confirms it belongs to that account; until then the account stays reported and the check is retried with the usual backoff. API-key accounts are never rotated onto unless you pass `--include-api-key-accounts`.
 
+## Five-hour warm-up
+
+Opt-in, and it spends quota: each warm request is one minimal Haiku prompt (`claude-haiku-4-5`, low effort, tools disabled, no session persistence). Turn it on with `cswap config set autoswitch.warmupFiveHour true` (then `cswap auto` runs it every ten minutes, after its switch decision, even when the poll interval is longer) or run `cswap warmup` on its own. Both use the same lock and state file, so run only one.
+
+- Only enabled OAuth accounts that can be switched to are warmed. API-key accounts, disabled accounts, and accounts whose account-wide or selected-model weekly window is known to be exhausted are skipped.
+- A fresh positive five-hour percentage, or a future five-hour reset, means the window is live and the account is skipped. Stale data only counts when it carries a future reset time.
+- When usage is missing, errored, or hollow after a fresh probe, one request is sent rather than leaving the window cold.
+- Every account is warmed through its own session profile, so the global Claude login never changes. Before sending, `claude --safe-mode auth status --json` must show the expected first-party OAuth identity; cloud-provider routing is refused.
+- `warmup_state.json` records each account by `(organization UUID, email)` for the full five-hour window after a request that may have been accepted, including timeouts and crashes, so a second pass or process cannot spend twice.
+- `--dry-run` spends nothing in either mode.
+
 ## Running alongside Claude Code
 
 Runs safely alongside Claude Code: switches take the same credential locks Claude Code uses, so a swap never collides with a token refresh.
