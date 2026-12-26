@@ -12,7 +12,9 @@ import shutil
 import threading
 import sys
 import time
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -61,7 +63,7 @@ from claude_swap.fsutil import (
     atomic_write_text,
     read_text_with_retry,
 )
-from claude_swap.locking import FileLock
+from claude_swap.locking import FileLock, held_by_current_thread
 from claude_swap.logging_config import setup_logging
 from claude_swap.models import (
     AccountPolicy,
@@ -1398,7 +1400,8 @@ class ClaudeAccountSwitcher:
         Raises:
             AccountNotFoundError: identifier doesn't match any account.
             ValidationError: alias format is invalid.
-            ConfigError: the normalized alias is already used by another account.
+            ConfigError: the normalized alias is already used by another
+                account, or no accounts are managed yet.
         """
         self._refuse_session_shell()
         try:
@@ -1406,24 +1409,16 @@ class ClaudeAccountSwitcher:
         except ValueError as e:
             raise ValidationError(str(e)) from e
 
-        self._get_sequence_data_migrated()
-        account_num = self._resolve_account_identifier(identifier)
-        if not account_num:
-            raise AccountNotFoundError(
-                f"No account found with identifier: {identifier}"
-            )
-        data = self._get_sequence_data() or {}
-        record = data.get("accounts", {}).get(account_num)
-        if not record:
-            raise AccountNotFoundError(f"Account-{account_num} does not exist")
+        with self._policy_write(identifier) as (account_num, _, data, record):
+            conflict = self._alias_in_use(normalized, exclude_num=account_num)
+            if conflict is not None:
+                raise ConfigError(
+                    f"Alias '{normalized}' is already used by account {conflict}"
+                )
 
-        conflict = self._alias_in_use(normalized, exclude_num=account_num)
-        if conflict is not None:
-            raise ConfigError(f"Alias '{normalized}' is already used by account {conflict}")
-
-        record["alias"] = normalized
-        data["lastUpdated"] = get_timestamp()
-        self._write_json(self.sequence_file, data)
+            record["alias"] = normalized
+            data["lastUpdated"] = get_timestamp()
+            self._write_json(self.sequence_file, data)
         return account_num, normalized
 
     def unset_alias(self, identifier: str) -> str:
@@ -1435,23 +1430,14 @@ class ClaudeAccountSwitcher:
 
         Raises:
             AccountNotFoundError: identifier doesn't match any account.
+            ConfigError: no accounts are managed yet.
         """
         self._refuse_session_shell()
-        self._get_sequence_data_migrated()
-        account_num = self._resolve_account_identifier(identifier)
-        if not account_num:
-            raise AccountNotFoundError(
-                f"No account found with identifier: {identifier}"
-            )
-        data = self._get_sequence_data() or {}
-        record = data.get("accounts", {}).get(account_num)
-        if not record:
-            raise AccountNotFoundError(f"Account-{account_num} does not exist")
-
-        if "alias" in record:
-            del record["alias"]
-            data["lastUpdated"] = get_timestamp()
-            self._write_json(self.sequence_file, data)
+        with self._policy_write(identifier) as (account_num, _, data, record):
+            if "alias" in record:
+                del record["alias"]
+                data["lastUpdated"] = get_timestamp()
+                self._write_json(self.sequence_file, data)
         return account_num
 
     def list_aliases(self) -> list[tuple[str, str, str]]:
@@ -2601,31 +2587,46 @@ class ClaudeAccountSwitcher:
             if self._disabled_from_data(data, str(num))
         ]
 
-    def _resolve_for_policy_write(self, identifier: str) -> tuple[str, str, dict, dict]:
-        """Resolve an identifier and fetch its record, ready for a policy write.
+    @contextmanager
+    def _policy_write(self, identifier: str) -> Iterator[tuple[str, str, dict, dict]]:
+        """Resolve an identifier and hand over its record, under the account lock.
 
-        Called by :meth:`set_account_threshold`. Every
-        raising path here happens **before** any write, so a rejected call
-        leaves ``sequence.json`` byte-identical.
+        Every per-account setting (alias, threshold, priority, disabled) is a
+        read of the whole ``sequence.json``, a change to one record and a
+        rewrite of the whole file. A switch rewrites the same file under
+        ``self.lock_file``, so a setter outside that lock could write back the
+        ``activeAccountNumber`` it read before the switch, or have its own
+        change overwritten by the switch. The body runs with the lock held and
+        does its write there. FileLock is not reentrant, so nothing in the
+        body may take it; the org-field migration in ``resolve_account``
+        sees it held and does not take it again. Every raising path here
+        comes before the setter's write, so a rejected call leaves every
+        record's settings as they were. On a roster from before organisation
+        support, ``resolve_account`` first backfills the organisation fields
+        and ``lastUpdated``, as any read through
+        ``_get_sequence_data_migrated`` does, and that write stays even when
+        the identifier is then rejected.
 
-        Returns:
+        Yields:
             ``(account_num, email, data, record)``.
 
         Raises:
             ConfigError: No accounts are managed yet, or the email is ambiguous.
             AccountNotFoundError: The identifier matches no managed account.
+            LockError: Another cswap process held the lock past its timeout.
         """
         if not self.sequence_file.exists():
             raise ConfigError("No accounts are managed yet")
 
-        # resolve_account migrates org fields and hard-errors on ambiguity.
-        account_num, email, _ = self.resolve_account(identifier)
+        with FileLock(self.lock_file):
+            # resolve_account migrates org fields and hard-errors on ambiguity.
+            account_num, email, _ = self.resolve_account(identifier)
 
-        data = self._get_sequence_data() or {}
-        record = data.get("accounts", {}).get(account_num)
-        if not record:
-            raise AccountNotFoundError(f"Account-{account_num} does not exist")
-        return account_num, email, data, record
+            data = self._get_sequence_data() or {}
+            record = data.get("accounts", {}).get(account_num)
+            if not record:
+                raise AccountNotFoundError(f"Account-{account_num} does not exist")
+            yield account_num, email, data, record
 
     def set_account_threshold(self, identifier: str, threshold: object | None) -> None:
         """Set or clear one account's own switch-away threshold.
@@ -2657,27 +2658,27 @@ class ClaudeAccountSwitcher:
         # order matters only in that both checks precede the single write.
         normalized = None if threshold is None else normalize_account_threshold(threshold)
 
-        account_num, email, data, record = self._resolve_for_policy_write(identifier)
-
-        current = record.get("threshold")
-        if normalized is None and "threshold" not in record:
-            print(dimmed(
-                f"Account-{account_num} ({email}) has no threshold override "
-                f"— already using the global default."
-            ))
+        unchanged = None
+        with self._policy_write(identifier) as (account_num, email, data, record):
+            if normalized is None and "threshold" not in record:
+                unchanged = (
+                    f"Account-{account_num} ({email}) has no threshold override "
+                    f"— already using the global default."
+                )
+            elif normalized is not None and record.get("threshold") == normalized:
+                unchanged = (
+                    f"Account-{account_num} ({email}) is already at {normalized:g}%."
+                )
+            else:
+                if normalized is None:
+                    record.pop("threshold", None)
+                else:
+                    record["threshold"] = normalized
+                data["lastUpdated"] = get_timestamp()
+                self._write_json(self.sequence_file, data)
+        if unchanged is not None:
+            print(dimmed(unchanged))
             return
-        if normalized is not None and current == normalized:
-            print(dimmed(
-                f"Account-{account_num} ({email}) is already at {normalized:g}%."
-            ))
-            return
-
-        if normalized is None:
-            record.pop("threshold", None)
-        else:
-            record["threshold"] = normalized
-        data["lastUpdated"] = get_timestamp()
-        self._write_json(self.sequence_file, data)
 
         if normalized is None:
             self._logger.info(f"Cleared threshold for account {account_num}: {email}")
@@ -2693,16 +2694,16 @@ class ClaudeAccountSwitcher:
     def set_account_priority(self, identifier: str, priority: object | None) -> None:
         """Set a priority tier, or remove it with None/0. Validate before writing."""
         normalized = 0 if priority is None else normalize_account_priority(priority)
-        account_num, email, data, record = self._resolve_for_policy_write(identifier)
-        if normalized:
-            changed = record.get("priority") != normalized
-            record["priority"] = normalized
-        else:
-            changed = "priority" in record
-            record.pop("priority", None)
-        if changed:
-            data["lastUpdated"] = get_timestamp()
-            self._write_json(self.sequence_file, data)
+        with self._policy_write(identifier) as (account_num, email, data, record):
+            if normalized:
+                changed = record.get("priority") != normalized
+                record["priority"] = normalized
+            else:
+                changed = "priority" in record
+                record.pop("priority", None)
+            if changed:
+                data["lastUpdated"] = get_timestamp()
+                self._write_json(self.sequence_file, data)
         print(f"Account-{account_num} ({email}) priority: {normalized} "
               "(used by priority-consume-first).")
 
@@ -2720,28 +2721,19 @@ class ClaudeAccountSwitcher:
             ConfigError: no accounts are managed yet, or the email is ambiguous.
             AccountNotFoundError: identifier doesn't match any account.
         """
-        if not self.sequence_file.exists():
-            raise ConfigError("No accounts are managed yet")
-
-        # resolve_account migrates org fields and hard-errors on ambiguity.
-        account_num, email, _ = self.resolve_account(identifier)
-
-        data = self._get_sequence_data() or {}
-        record = data.get("accounts", {}).get(account_num)
-        if not record:
-            raise AccountNotFoundError(f"Account-{account_num} does not exist")
-
         verb = "disabled" if disabled else "enabled"
-        if bool(record.get("disabled")) == disabled:
+        with self._policy_write(identifier) as (account_num, email, data, record):
+            unchanged = bool(record.get("disabled")) == disabled
+            if not unchanged:
+                if disabled:
+                    record["disabled"] = True
+                else:
+                    record.pop("disabled", None)
+                data["lastUpdated"] = get_timestamp()
+                self._write_json(self.sequence_file, data)
+        if unchanged:
             print(dimmed(f"Account-{account_num} ({email}) is already {verb}."))
             return
-
-        if disabled:
-            record["disabled"] = True
-        else:
-            record.pop("disabled", None)
-        data["lastUpdated"] = get_timestamp()
-        self._write_json(self.sequence_file, data)
         self._logger.info(f"{verb.capitalize()} account {account_num}: {email}")
 
         print(f"{accent(verb.capitalize())} Account-{account_num} ({email}).")
@@ -4754,7 +4746,18 @@ class ClaudeAccountSwitcher:
         For the currently active account, reads org info from the live config
         (which is authoritative). For inactive accounts, falls back to backup
         configs. Writes updated fields back to sequence.json.
+
+        The read-change-write takes ``self.lock_file`` unless this thread
+        already holds it, so a reader on a pre-org roster (``cswap list``)
+        cannot write back a stale copy over a switch or a policy change.
         """
+        if held_by_current_thread(self.lock_file):
+            self._migrate_org_fields_locked()
+        else:
+            with FileLock(self.lock_file):
+                self._migrate_org_fields_locked()
+
+    def _migrate_org_fields_locked(self) -> None:
         data = self._get_sequence_data()
         if not data:
             return
@@ -4834,7 +4837,7 @@ class ClaudeAccountSwitcher:
         self._refuse_session_shell()
         self._setup_directories()
         self._init_sequence_file()
-        self._migrate_org_fields()
+        self._get_sequence_data_migrated()
 
         if alias is not None:
             try:
@@ -5126,7 +5129,7 @@ class ClaudeAccountSwitcher:
 
         self._setup_directories()
         self._init_sequence_file()
-        self._migrate_org_fields()
+        self._get_sequence_data_migrated()
 
         # Synthesize a placeholder email when one isn't provided. These tokens
         # have no real email metadata, so requiring users to invent one is
@@ -5371,7 +5374,7 @@ class ClaudeAccountSwitcher:
         self._refuse_session_shell()
         self._setup_directories()
         self._init_sequence_file()
-        self._migrate_org_fields()
+        self._get_sequence_data_migrated()
 
         if alias is not None:
             try:

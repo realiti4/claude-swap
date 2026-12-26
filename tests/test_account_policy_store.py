@@ -12,12 +12,16 @@ there is a P0 stop.
 
 from __future__ import annotations
 
+import contextlib
 import json
+import threading
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
 
-from claude_swap.exceptions import AccountNotFoundError, ConfigError
+from claude_swap.exceptions import AccountNotFoundError, ConfigError, LockError
+from claude_swap.locking import FileLock, held_by_current_thread
 from claude_swap.models import AccountPolicy, Platform
 from claude_swap.switcher import ClaudeAccountSwitcher
 
@@ -154,7 +158,7 @@ class TestSetAccountThreshold(PolicyStoreBase):
         s.set_account_threshold("account-3@example.test", 90.0)
         assert self._record(s, "3")["threshold"] == pytest.approx(90.0)
 
-    def test_unknown_identifier_raises_and_writes_nothing(self, temp_home: Path):
+    def test_unknown_identifier_on_a_migrated_roster_raises_and_writes_nothing(self, temp_home: Path):
         s = self._fleet(temp_home)
         before = s.sequence_file.read_bytes()
         with pytest.raises(AccountNotFoundError):
@@ -162,6 +166,30 @@ class TestSetAccountThreshold(PolicyStoreBase):
         assert s.sequence_file.read_bytes() == before, (
             "a failed resolve must leave sequence.json byte-identical"
         )
+
+    def test_unknown_identifier_on_a_pre_org_roster_keeps_only_the_backfill(
+        self, temp_home: Path
+    ):
+        """Resolving the identifier backfills the organisation fields first,
+        as any read does, and that write stays when the identifier is then
+        rejected. Nothing else in the file changes."""
+        s = self._fleet(temp_home)
+        data = s._get_sequence_data() or {}
+        for record in data["accounts"].values():
+            record.pop("organizationUuid")
+            record.pop("organizationName")
+        s._write_json(s.sequence_file, data)
+
+        with pytest.raises(AccountNotFoundError):
+            s.set_account_threshold("nope@example.test", 85.0)
+
+        after = s._get_sequence_data() or {}
+        for record in after["accounts"].values():
+            assert record.pop("organizationUuid") == ""
+            assert record.pop("organizationName") == ""
+        after.pop("lastUpdated")
+        data.pop("lastUpdated")
+        assert after == data
 
     def test_no_managed_accounts_raises_config_error(self, temp_home: Path):
         s = self._setup(temp_home)
@@ -610,3 +638,269 @@ class TestTheJsonListPayloadCarriesPolicy(PolicyStoreBase):
         payload = self._payload(self._fleet(temp_home))
         for row in payload["accounts"]:
             assert "threshold" not in row
+
+
+def _set_priority(s: ClaudeAccountSwitcher) -> None:
+    s.set_account_priority("2", 3)
+
+
+def _set_threshold(s: ClaudeAccountSwitcher) -> None:
+    s.set_account_threshold("2", 85.0)
+
+
+def _disable(s: ClaudeAccountSwitcher) -> None:
+    s.set_account_disabled("2", True)
+
+
+def _set_alias(s: ClaudeAccountSwitcher) -> None:
+    s.set_alias("2", "work")
+
+
+def _unset_alias(s: ClaudeAccountSwitcher) -> None:
+    s.unset_alias("2")
+
+
+class TestPolicyWritesHoldTheAccountLock(PolicyStoreBase):
+    """Every policy setter rewrites the whole `sequence.json`, so it must hold
+    the account lock a switch holds while it rewrites the same file.
+
+    The lock here is a real `FileLock` on `switcher.lock_file`, held by the
+    test the way `_perform_switch` holds it: read the file, change
+    `activeAccountNumber`, write it back. The setter runs in a thread while
+    the lock is held, and the test waits until that thread reaches the
+    contested point: its attempt to take the lock, or, without the lock, its
+    write. Without the lock the setter has written by then, and the switch's
+    write drops the new setting; with it, the setter waits and writes on top
+    of the switch.
+    """
+
+    @staticmethod
+    def _signal_contested_point(
+        monkeypatch: pytest.MonkeyPatch,
+        s: ClaudeAccountSwitcher,
+        worker: threading.Thread,
+        reached: threading.Event,
+        go: threading.Event | None = None,
+    ) -> None:
+        """Set ``reached`` when ``worker`` tries to take ``s.lock_file`` or
+        has written ``sequence.json``. With ``go``, the worker signals before
+        its write and holds the write until ``go``, so a write that read before
+        the lock holder lands after the holder has written."""
+        acquire = FileLock.acquire
+
+        def watched_acquire(lock: FileLock, timeout: float | None = None) -> bool:
+            if threading.current_thread() is worker and lock.lock_path == s.lock_file:
+                reached.set()
+            return acquire(lock, timeout)
+
+        write = s._write_json
+
+        def watched_write(path, data) -> None:
+            ours = threading.current_thread() is worker and path == s.sequence_file
+            if ours and go is not None:
+                reached.set()
+                assert go.wait(timeout=10)
+            write(path, data)
+            if ours:
+                reached.set()
+
+        monkeypatch.setattr(FileLock, "acquire", watched_acquire)
+        monkeypatch.setattr(s, "_write_json", watched_write)
+
+    @pytest.mark.parametrize(
+        ("setter", "applied"),
+        [
+            (_set_priority, lambda r: r.get("priority") == 3),
+            (_set_threshold, lambda r: r.get("threshold") == 85.0),
+            (_disable, lambda r: r.get("disabled") is True),
+            (_set_alias, lambda r: r.get("alias") == "work"),
+            (_unset_alias, lambda r: "alias" not in r),
+        ],
+        ids=["priority", "threshold", "disable", "alias", "unalias"],
+    )
+    def test_a_switch_and_a_policy_write_both_survive(
+        self, temp_home: Path, monkeypatch: pytest.MonkeyPatch, setter, applied
+    ):
+        s = self._fleet(temp_home)
+        s.set_alias("2", "old")
+        errors: list[BaseException] = []
+
+        def run() -> None:
+            try:
+                setter(s)
+            except BaseException as e:  # surfaced on the main thread below
+                errors.append(e)
+
+        worker = threading.Thread(target=run)
+        reached = threading.Event()
+        self._signal_contested_point(monkeypatch, s, worker, reached)
+        with FileLock(s.lock_file):
+            data = s._get_sequence_data() or {}
+            worker.start()
+            assert reached.wait(timeout=10)
+            data["activeAccountNumber"] = 2
+            s._write_json(s.sequence_file, data)
+        worker.join(timeout=10)
+
+        assert not worker.is_alive()
+        assert errors == []
+        after = s._get_sequence_data() or {}
+        assert after["activeAccountNumber"] == 2
+        assert applied(after["accounts"]["2"])
+
+    def test_an_unlocked_org_field_migration_keeps_a_locked_policy_write(
+        self, temp_home: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """`cswap list` backfills org fields on a pre-org roster. A migration
+        that read the roster before `cswap priority` wrote a tier under the
+        lock must not write that stale copy back afterwards."""
+        s = self._fleet(temp_home)
+        data = s._get_sequence_data() or {}
+        for record in data["accounts"].values():
+            record.pop("organizationUuid")
+        s._write_json(s.sequence_file, data)
+        errors: list[BaseException] = []
+
+        def run() -> None:
+            try:
+                s._get_sequence_data_migrated()
+            except BaseException as e:  # surfaced on the main thread below
+                errors.append(e)
+
+        worker = threading.Thread(target=run)
+        reached = threading.Event()
+        go = threading.Event()
+        self._signal_contested_point(monkeypatch, s, worker, reached, go)
+        with FileLock(s.lock_file):
+            worker.start()
+            assert reached.wait(timeout=10)
+            data = s._get_sequence_data() or {}
+            data["accounts"]["2"]["priority"] = 3
+            s._write_json(s.sequence_file, data)
+        go.set()
+        worker.join(timeout=10)
+
+        assert not worker.is_alive()
+        assert errors == []
+        record = self._record(s, "2")
+        assert record.get("priority") == 3
+        assert "organizationUuid" in record
+
+    @pytest.mark.parametrize(
+        ("before", "noop"),
+        [
+            (lambda s: s.set_account_threshold("2", 85.0),
+             lambda s: s.set_account_threshold("2", 85.0)),
+            (lambda s: None, lambda s: s.set_account_threshold("2", None)),
+            (lambda s: s.set_account_disabled("2", True),
+             lambda s: s.set_account_disabled("2", True)),
+            (lambda s: None, lambda s: s.set_account_disabled("2", False)),
+        ],
+        ids=["same-threshold", "clear-absent-threshold", "already-disabled",
+             "already-enabled"],
+    )
+    def test_an_unchanged_setting_prints_after_releasing_the_lock(
+        self, temp_home: Path, monkeypatch: pytest.MonkeyPatch, before, noop
+    ):
+        """A print can block on a stalled terminal, and a switch waiting on
+        the lock would time out behind it."""
+        s = self._fleet(temp_home)
+        before(s)
+        held_while_printing: list[bool] = []
+        monkeypatch.setattr(
+            "builtins.print",
+            lambda *a, **k: held_while_printing.append(
+                held_by_current_thread(s.lock_file)
+            ),
+        )
+
+        noop(s)
+
+        assert held_while_printing == [False]
+
+    def test_the_org_field_migration_inside_the_lock_does_not_deadlock(
+        self, temp_home: Path
+    ):
+        """Resolving the identifier backfills org fields and writes
+        `sequence.json` while the setter holds the lock. FileLock is not
+        reentrant, so a migration that took the lock itself would time out
+        here with a LockError."""
+        s = self._fleet(temp_home)
+        data = s._get_sequence_data() or {}
+        for record in data["accounts"].values():
+            record.pop("organizationUuid")
+        s._write_json(s.sequence_file, data)
+
+        s.set_account_priority("2", 3)
+
+        record = self._record(s, "2")
+        assert record["priority"] == 3
+        assert "organizationUuid" in record
+
+    @staticmethod
+    @contextlib.contextmanager
+    def _lock_held_elsewhere(
+        monkeypatch: pytest.MonkeyPatch, s: ClaudeAccountSwitcher
+    ) -> Iterator[None]:
+        """Another thread holds the account lock, as `cswap auto` does through
+        a token refresh, and every FileLock gives up after 0.2 s instead of 10."""
+        init = FileLock.__init__
+        monkeypatch.setattr(
+            FileLock, "__init__",
+            lambda lock, path, timeout=10.0: init(lock, path, timeout=0.2),
+        )
+        taken, done = threading.Event(), threading.Event()
+
+        def hold() -> None:
+            with FileLock(s.lock_file):
+                taken.set()
+                done.wait(timeout=10)
+
+        holder = threading.Thread(target=hold)
+        holder.start()
+        try:
+            assert taken.wait(timeout=10)
+            yield
+        finally:
+            done.set()
+            holder.join(timeout=10)
+
+    _ADDS = pytest.mark.parametrize(
+        "add",
+        [
+            lambda s, home: s.add_account_from_token(
+                "token-new", "new@example.test", slot=4
+            ),
+            lambda s, home: (
+                TestPolicySurvivesSlotReadd._make_live(home, "new@example.test", 4),
+                s.add_account(slot=4),
+            ),
+        ],
+        ids=["add-token", "add"],
+    )
+
+    @_ADDS
+    def test_an_add_with_nothing_to_migrate_does_not_wait_for_the_lock(
+        self, temp_home: Path, monkeypatch: pytest.MonkeyPatch, add
+    ):
+        """`cswap add` and `add-token` run the org-field migration first. On a
+        roster that has nothing to migrate it writes nothing, so it must not
+        wait out a lock held through a token refresh, or fail behind one."""
+        s = self._fleet(temp_home)
+        with self._lock_held_elsewhere(monkeypatch, s):
+            add(s, temp_home)
+        assert self._record(s, "4")["email"] == "new@example.test"
+
+    @_ADDS
+    def test_an_add_on_a_pre_org_roster_still_migrates_under_the_lock(
+        self, temp_home: Path, monkeypatch: pytest.MonkeyPatch, add
+    ):
+        """The other half: a migration that writes still waits for the lock."""
+        s = self._fleet(temp_home)
+        data = s._get_sequence_data() or {}
+        for record in data["accounts"].values():
+            record.pop("organizationUuid")
+        s._write_json(s.sequence_file, data)
+        with self._lock_held_elsewhere(monkeypatch, s), pytest.raises(LockError):
+            add(s, temp_home)
+        assert "organizationUuid" not in self._record(s, "1")
