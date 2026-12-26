@@ -621,9 +621,9 @@ class TestDisableAccountDialogCli:
 
 
 class TestConfigPinRecord:
-    """``remoteControl`` holds the pin record: read, but not a setting."""
+    """``remoteControl`` is another tool's section: no key in it is flagged."""
 
-    def test_the_two_keys_read_are_not_called_ignored(self, temp_home, capsys):
+    def test_no_key_in_it_is_called_ignored(self, temp_home, capsys):
         path = _settings_file(capsys)
         path.parent.mkdir(parents=True, exist_ok=True)
         record = {"pinnedEmail": "b@example.com", "pinnedOrganizationUuid": "org-b"}
@@ -631,5 +631,4 @@ class TestConfigPinRecord:
         code, out, err = _run([], capsys)
         assert code == 0
         assert "remoteControl" not in out
-        assert err.count("is not a key this version reads") == 1
-        assert "'remoteControl.futureKnob' is not a key this version reads" in err
+        assert "is not a key this version reads" not in err
