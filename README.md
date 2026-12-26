@@ -209,7 +209,7 @@ If an account's login expires or its refresh token dies (auto-switch quarantines
 cswap login 2
 ```
 
-This replaces the stored login without creating a duplicate, whether or not it is the account you are using. You can also replace its stored credentials from a known-good export: a plain `cswap import backup.cswap` replaces dead-token slots on its own (a stale export can carry an already-superseded token).
+This replaces the stored login without creating a duplicate, whether or not it is the account you are using. You can also replace its stored credentials from a known-good export: a plain `cswap import backup.cswap` replaces dead-token slots on its own, unless the export's refresh token has expired too (a stale export can carry an already-superseded token).
 
 ### Other commands
 

@@ -2904,7 +2904,8 @@ class ClaudeAccountSwitcher:
         under the slot lock, POST outside it, then CAS on the refresh-token
         fingerprint and either persist or stash. A grant the live login also
         holds is not POSTed (``live-login``): its successor would reach the
-        backup only. A consumed generation is
+        backup only. Nor is one past its own expiry (``invalid_grant``). A
+        consumed generation is
         never discarded — a stash is adopted by the next pass — and the gate
         never raises after the grant is consumed, since callers run in the
         never-raises collect pass.
@@ -3186,6 +3187,13 @@ class ClaudeAccountSwitcher:
                 "renewal to Claude Code.", account_num,
             )
             return oauth.RefreshOutcome(None, "live-login", None, consumed_fp)
+
+        if oauth.refresh_token_spent(refresh_input, buffer_ms=0):
+            self._logger.info(
+                "Account %s's stored refresh token is past its own expiry; "
+                "reporting invalid_grant without sending it.", account_num,
+            )
+            return oauth.RefreshOutcome(None, "invalid_grant", None, consumed_fp)
 
         # Every POST is bracketed in the log: this line, then one line for how
         # it ended (saved, stashed, or no successor). A start with no line
@@ -3880,6 +3888,17 @@ class ClaudeAccountSwitcher:
             stored_fp=oauth.credential_fingerprint(profile)
         ):
             return False
+        if entry is not None:
+            # A spent grant heals nothing and would clear an accurate
+            # quarantine; ids naming another slot are another account's login.
+            if oauth.refresh_token_spent(profile):
+                return False
+            ids = oauth.login_account_ids(profile)
+            owner = ids and self._slot_for_login_ids(
+                self._get_sequence_data() or {}, *ids
+            )
+            if owner and owner != account_num:
+                return False
         if read_session_identity(session_dir) is None:
             return None
         self._store._write_account_credentials(account_num, email, profile)
@@ -7015,7 +7034,8 @@ class ClaudeAccountSwitcher:
                 if saved_info is None:
                     self._logger.info(
                         "Account %s's renewed session profile was not taken "
-                        "up this pass (incomplete or struck credential, live "
+                        "up this pass (incomplete or struck credential, "
+                        "expired refresh token, another slot's login, live "
                         "session, store busy, or lease lost); the next "
                         "attempt waits for the backoff.",
                         num,

@@ -858,6 +858,31 @@ class TestBootstrap:
         assert not (session_dir / ".credentials.json").exists()
         assert (session_dir / "keep.txt").read_text() == "the profile's own file"
 
+    def test_an_expired_stored_login_refuses_without_posting_it(
+        self, manager, seeded_switcher, auth_status_tracks_seed, token_endpoint
+    ):
+        """The stored login's refresh token is past its own end date: the run
+        stops without sending it and leaves the profile alone."""
+        stored = json.loads(
+            seeded_switcher.read_account_credentials(ACCOUNT_NUM, ACCOUNT_EMAIL)
+        )
+        stored["claudeAiOauth"]["refreshTokenExpiresAt"] = 1_600_000_000_000
+        seeded_switcher._write_account_credentials(
+            ACCOUNT_NUM, ACCOUNT_EMAIL, json.dumps(stored)
+        )
+        session_dir = session_dir_for(
+            seeded_switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
+        )
+        session_dir.mkdir(parents=True, exist_ok=True)
+        (session_dir / "keep.txt").write_text("the profile's own file")
+
+        with pytest.raises(SessionError, match="can no longer be renewed"):
+            manager.setup_session("2", share=False)
+
+        assert token_endpoint.posted == []
+        assert not (session_dir / ".credentials.json").exists()
+        assert (session_dir / "keep.txt").read_text() == "the profile's own file"
+
     def test_new_login_stored_while_a_session_ran_replaces_its_later_refresh(
         self, manager, seeded_switcher, auth_status_tracks_seed, token_endpoint
     ):

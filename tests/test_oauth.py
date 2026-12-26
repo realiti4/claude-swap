@@ -2505,15 +2505,18 @@ class TestInvalidGrantPropagation:
         }})
 
     @staticmethod
-    def _valid_credentials() -> str:
+    def _valid_credentials(refresh_token_expires_at=None) -> str:
         from datetime import timedelta
         future_ms = int(
             (datetime.now(timezone.utc) + timedelta(hours=1)).timestamp() * 1000
         )
-        return json.dumps({"claudeAiOauth": {
+        blob = {"claudeAiOauth": {
             "accessToken": "good-access", "refreshToken": "dead-refresh",
             "expiresAt": future_ms,
-        }})
+        }}
+        if refresh_token_expires_at is not None:
+            blob["claudeAiOauth"]["refreshTokenExpiresAt"] = refresh_token_expires_at
+        return json.dumps(blob)
 
     def test_expired_token_with_a_dead_refresh_is_permanent(self):
         """Expired token, server 401, dead refresh: invalid_grant, and the
@@ -2562,6 +2565,31 @@ class TestInvalidGrantPropagation:
                 "1", "a@b.c", self._valid_credentials(), is_active=False,
             )
         assert outcome.error == "refresh-failed"
+
+    def test_401_retry_skips_post_when_grant_genuinely_expired(self):
+        """Valid-looking access token, server 401, but the refresh grant is
+        already past expiry: the 401-retry refresh must not POST either. A
+        grant with a minute left is still sent."""
+        from datetime import timedelta
+        soon_ms = int(
+            (datetime.now(timezone.utc) + timedelta(seconds=60)).timestamp() * 1000
+        )
+        creds = self._valid_credentials(refresh_token_expires_at=1_600_000_000_000)
+        with patch("claude_swap.oauth.urllib.request.urlopen",
+                   side_effect=_usage_refused()), \
+             patch("claude_swap.oauth.try_refresh_oauth_credentials",
+                   return_value=oauth.RefreshOutcome(None, "invalid_grant")) as refresh:
+            oauth.try_fetch_usage_for_account(
+                "1", "a@b.c", self._valid_credentials(soon_ms), is_active=False,
+            )
+            refresh.assert_called_once()
+            refresh.reset_mock()
+            outcome = oauth.try_fetch_usage_for_account(
+                "1", "a@b.c", creds, is_active=False,
+            )
+        refresh.assert_not_called()
+        assert outcome.error == "invalid_grant"
+        assert outcome.struck_fp == oauth.credential_fingerprint(creds)
 
 
 class TestCredentialFingerprint:
@@ -3088,9 +3116,18 @@ class TestLoginExpiresAtIso:
         json.dumps({"claudeAiOauth": {"refreshTokenExpiresAt": "soon"}}),
         json.dumps({"claudeAiOauth": {"refreshTokenExpiresAt": True}}),
         json.dumps({"claudeAiOauth": {"refreshTokenExpiresAt": 0}}),
+        # Epoch seconds, not milliseconds.
+        json.dumps({"claudeAiOauth": {"refreshTokenExpiresAt": 1_791_421_596}}),
         json.dumps({"claudeAiOauth": {"refreshTokenExpiresAt": float("nan")}}),
         json.dumps({"claudeAiOauth": {"refreshTokenExpiresAt": float("inf")}}),
         json.dumps({"other": {}}),
     ])
     def test_anything_but_a_positive_epoch_is_unknown(self, creds):
         assert oauth.login_expires_at_iso(creds) is None
+
+
+class TestIsOauthTokenExpired:
+    """A non-finite numeric stamp must answer like a missing one, not raise."""
+
+    def test_infinity_is_not_expired(self):
+        assert oauth.is_oauth_token_expired(float("inf")) is False

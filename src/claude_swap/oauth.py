@@ -204,17 +204,21 @@ def login_account_ids(credentials: str) -> tuple[str, str] | None:
     return account.strip(), org.strip() if isinstance(org, str) else ""
 
 
+# Outside these a number is not epoch milliseconds: the floor is 1973 (epoch
+# seconds fall below it), the ceiling keeps the date printable.
+_EPOCH_MS_FLOOR = 1e11
+_EPOCH_MS_CEILING = 1e14
+
+
 def _refresh_token_expires_at_ms(credentials: str) -> float | None:
     """Raw ``refreshTokenExpiresAt`` (epoch milliseconds), or ``None`` when
-    absent/unreadable. Shared parse behind :func:`login_expires_at_iso` and
-    :func:`login_expires_at_epoch` so there is one reader of the field."""
+    absent or unusable."""
     data = extract_oauth_data(credentials)
     value = data.get("refreshTokenExpiresAt") if data else None
     if (
         isinstance(value, bool)
         or not isinstance(value, (int, float))
-        or not math.isfinite(value)
-        or value <= 0
+        or not _EPOCH_MS_FLOOR <= value < _EPOCH_MS_CEILING
     ):
         return None
     return float(value)
@@ -305,13 +309,27 @@ def login_expiry_clock(expires_at: float, now: float | None = None) -> str:
     return reset_clock_string(datetime.fromtimestamp(expires_at, tz=timezone.utc), now_utc)
 
 
-def is_oauth_token_expired(expires_at: object) -> bool:
+def is_oauth_token_expired(expires_at: object, *, buffer_ms: int = OAUTH_EXPIRY_BUFFER_MS) -> bool:
     """Return whether an OAuth token is expired or about to expire."""
-    if not isinstance(expires_at, (int, float)):
+    if not isinstance(expires_at, (int, float)) or (
+        isinstance(expires_at, float) and not math.isfinite(expires_at)
+    ):
         return False
 
     now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
-    return now_ms + OAUTH_EXPIRY_BUFFER_MS >= int(expires_at)
+    return now_ms + buffer_ms >= int(expires_at)
+
+
+def refresh_token_spent(credentials: str, *, buffer_ms: int = OAUTH_EXPIRY_BUFFER_MS) -> bool:
+    """Has this credential's own refresh token expired?
+
+    Unknown is not expired: non-JSON, JSON with no ``claudeAiOauth`` object,
+    and a missing or unusable stamp all answer False. ``None`` raises
+    ``TypeError``.
+    """
+    return is_oauth_token_expired(
+        _refresh_token_expires_at_ms(credentials), buffer_ms=buffer_ms
+    )
 
 
 @dataclass(frozen=True)
@@ -324,8 +342,9 @@ class RefreshOutcome:
     (transient: retry later):
 
     - ``None`` — success (``credentials`` is set)
-    - ``"invalid_grant"`` — the token endpoint rejected the grant; this refresh
-      token is dead and re-login is required
+    - ``"invalid_grant"``: the token endpoint rejected the grant, or its own
+      end date has passed and it was not sent; this refresh token is dead and
+      re-login is required
     - ``"no_refresh_token"`` — the stored credential carries no usable refresh
       token (also permanent for retry purposes)
     - ``"foreign-lineage"``: the caller's ``condemned`` check confirmed these
@@ -342,10 +361,10 @@ class RefreshOutcome:
     credentials: str | None
     error: str | None
     token_account: dict | None = None
-    # Fingerprint of the generation actually consumed (POSTed). Set by the
+    # Fingerprint of the generation consumed or judged. Set by the
     # consume gate, which may substitute a fresher re-read or a session
     # profile for the caller's snapshot — strike binding must follow the
-    # POSTed bytes, not the snapshot.
+    # gate's bytes, not the snapshot.
     consumed_fp: str | None = None
     # Did the consumed successor actually reach the stash? Only meaningful on
     # a demoted (`transient` WITH credentials) outcome from the consume gate.
@@ -1698,7 +1717,11 @@ def try_fetch_usage_for_account(
         # (not the generic "refresh-failed") so the store can quarantine
         # instead of retrying a dead token forever.
         if refresh_via is not None:
+            # The gate judges an expired refresh token itself, on the login
+            # the slot holds now.
             refresh = refresh_via(account_num, email, working_credentials)
+        elif refresh_token_spent(working_credentials, buffer_ms=0):
+            refresh = RefreshOutcome(None, "invalid_grant")
         else:
             refresh = try_refresh_oauth_credentials(working_credentials)
         if not refresh.credentials:
