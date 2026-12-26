@@ -1618,7 +1618,7 @@ def fetch_usage(access_token: str) -> dict | None:
 _DETERMINISTIC_REFRESH_ERRORS = (
     "store-unmirrored", "invalid_client", "consume-busy", "stash-unreadable",
     "foreign-lineage",
-    "live-login",
+    "live-login", "profile-unreadable",
 )
 
 

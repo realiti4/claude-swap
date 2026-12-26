@@ -12,7 +12,8 @@ from unittest.mock import patch
 
 import pytest
 
-from claude_swap import oauth, poll_policy
+from claude_swap import macos_keychain, oauth, poll_policy
+from claude_swap import session as session_mod
 from claude_swap.autoswitch import (
     IDLE_HOLD_MAX_S,
     NO_RESET_FALLBACK_S,
@@ -7783,6 +7784,93 @@ class TestFreshenRoutesThroughGate:
         assert "CLAUDE_SECURESTORAGE_CONFIG_DIR" in msg, (
             f"got {msg!r}: the self-clearing cause hid the one needing a human"
         )
+
+    @staticmethod
+    def _lock_the_profile_of(h, monkeypatch, num: str, email: str) -> None:
+        """Give the slot a session profile whose Keychain item is locked."""
+        monkeypatch.setattr(
+            Platform, "detect", classmethod(lambda cls: Platform.MACOS)
+        )
+        monkeypatch.setattr(session_mod, "_STRICT_KEYCHAIN_RETRY_DELAY", 0)
+        session_dir = session_mod.session_dir_for(
+            h.switcher.backup_dir, num, email
+        )
+        session_dir.mkdir(parents=True)
+        item = session_mod.keychain_service_name(session_dir)
+        read, delete = macos_keychain.get_password, macos_keychain.delete_password
+
+        def get_password(service: str, account: str) -> str | None:
+            if service == item:
+                raise macos_keychain.KeychainError("keychain is locked")
+            return read(service, account)
+
+        def delete_password(service: str, account: str) -> None:
+            if service == item:
+                raise macos_keychain.KeychainError("keychain is locked")
+            delete(service, account)
+
+        monkeypatch.setattr(macos_keychain, "get_password", get_password)
+        monkeypatch.setattr(macos_keychain, "delete_password", delete_password)
+
+    def test_a_refreshed_candidate_whose_item_stays_is_switched_to(
+        self, temp_home, monkeypatch
+    ):
+        """Saving the new login cannot delete the profile's item, so the
+        profile stays marked stale and does not stop the switch."""
+        h = EngineHarness(temp_home)
+        h.seed(1, "a@example.com")
+        h.seed(2, "b@example.com", expires_at=1)
+        h.seed(3, "c@example.com")
+        h.make_live("a@example.com", 1)
+        self._lock_the_profile_of(h, monkeypatch, "2", "b@example.com")
+        session_mod.mark_session_stale(session_mod.session_dir_for(
+            h.switcher.backup_dir, "2", "b@example.com"
+        ))
+        new_login = json.dumps({"claudeAiOauth": {
+            "accessToken": "sk-new", "refreshToken": "rt-new",
+            "expiresAt": 9999999999000,
+        }})
+        monkeypatch.setattr(
+            oauth, "try_refresh_oauth_credentials",
+            lambda *a, **k: oauth.RefreshOutcome(new_login, None),
+        )
+
+        outcome = h.tick_with_usage(
+            {"1": _usage(100), "2": _usage(10), "3": _usage(50)}
+        )
+
+        assert outcome == TickOutcome.SWITCHED, h.events
+        assert h.active_number() == 2
+
+    def test_an_unreadable_profile_passes_to_the_next_candidate(
+        self, harness, monkeypatch
+    ):
+        self._lock_the_profile_of(harness, monkeypatch, "2", "b@example.com")
+
+        outcome = harness.tick_with_usage(
+            {"1": _usage(100), "2": _usage(10), "3": _usage(50)}
+        )
+
+        assert outcome == TickOutcome.SWITCHED, harness.events
+        assert harness.active_number() == 3
+
+    def test_an_unreadable_profile_with_no_other_candidate_is_reported(
+        self, temp_home, monkeypatch
+    ):
+        h = EngineHarness(temp_home)
+        h.seed(1, "a@example.com")
+        h.seed(2, "b@example.com")
+        h.make_live("a@example.com", 1)
+        self._lock_the_profile_of(h, monkeypatch, "2", "b@example.com")
+
+        outcome = h.tick_with_usage({"1": _usage(100), "2": _usage(10)})
+
+        assert outcome == TickOutcome.ERROR
+        assert h.active_number() == 1
+        errors = [e for e in h.events if isinstance(e, ErrorEvent)]
+        assert errors[-1].message.startswith(
+            "could not freshen: a session profile's Keychain item"
+        ), errors[-1].message
 
     def test_a_real_transient_still_reads_transient(self, temp_home):
         from claude_swap import oauth as oauth_mod

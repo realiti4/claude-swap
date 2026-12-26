@@ -13,6 +13,7 @@ import unicodedata
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -909,6 +910,272 @@ class TestBootstrap:
         merged = json.loads((session_dir / ".claude.json").read_text())
         assert merged["projects"] == {"/some/project": {"history": ["x"]}}
         assert merged["oauthAccount"]["emailAddress"] == ACCOUNT_EMAIL
+
+    @staticmethod
+    def _lock_the_profile_item(
+        monkeypatch, session_dir: Path | str,
+    ):
+        """The profile's Keychain item is locked: it refuses reads and deletes.
+        Returns the unlocked read."""
+        monkeypatch.setattr(session_mod, "_STRICT_KEYCHAIN_RETRY_DELAY", 0)
+        item = keychain_service_name(session_dir)
+        read, delete = macos_keychain.get_password, macos_keychain.delete_password
+
+        def get_password(service: str, account: str) -> str | None:
+            if service == item:
+                raise macos_keychain.KeychainError("keychain is locked")
+            return read(service, account)
+
+        def delete_password(service: str, account: str) -> None:
+            if service == item:
+                raise macos_keychain.KeychainError("keychain is locked")
+            delete(service, account)
+
+        monkeypatch.setattr(macos_keychain, "get_password", get_password)
+        monkeypatch.setattr(macos_keychain, "delete_password", delete_password)
+        return read
+
+
+class TestRelocationReadsTheProfile:
+    """Swap and move carry the backup to another slot key. They read the
+    profile's login strictly first: the older seed file must not stand in for
+    a Keychain item that cannot be read."""
+
+    @staticmethod
+    def _profile(switcher, num: str, email: str, login: str) -> Path:
+        """A profile that has run: ``login`` in its Keychain item over the
+        older seed file."""
+        session_dir = session_dir_for(switcher.backup_dir, num, email)
+        session_dir.mkdir(parents=True)
+        (session_dir / ".claude.json").write_text(CONFIG)
+        (session_dir / ".credentials.json").write_text(CREDS)
+        macos_keychain.set_password(
+            keychain_service_name(session_dir),
+            session_mod._keychain_account_name(), login,
+        )
+        return session_dir
+
+    @staticmethod
+    def _slots(switcher) -> tuple:
+        return (
+            switcher.sequence_file.read_text(),
+            switcher.read_account_credentials("1", "account1@example.com"),
+            switcher.read_account_credentials(ACCOUNT_NUM, ACCOUNT_EMAIL),
+            switcher.read_account_credentials("5", ACCOUNT_EMAIL),
+        )
+
+    def test_an_unreadable_profile_item_refuses_a_move(
+        self, seeded_switcher, monkeypatch
+    ):
+        session_dir = self._profile(
+            seeded_switcher, ACCOUNT_NUM, ACCOUNT_EMAIL, ROTATED_CREDS
+        )
+        before = self._slots(seeded_switcher)
+        read = TestBootstrap._lock_the_profile_item(monkeypatch, session_dir)
+
+        with pytest.raises(SessionError, match="nothing was moved"):
+            seeded_switcher.move_account(ACCOUNT_NUM, "5")
+
+        assert self._slots(seeded_switcher) == before
+        assert read(
+            keychain_service_name(session_dir),
+            session_mod._keychain_account_name(),
+        ) == ROTATED_CREDS
+        assert not session_mod.is_session_stale(session_dir)
+
+    def test_a_swap_reads_both_profiles_before_its_first_write(
+        self, seeded_switcher, monkeypatch
+    ):
+        """The first slot's newer login is not adopted into its backup when
+        the second slot then refuses the swap."""
+        self._profile(seeded_switcher, ACCOUNT_NUM, ACCOUNT_EMAIL, ROTATED_CREDS)
+        second = self._profile(
+            seeded_switcher, "1", "account1@example.com", CREDS
+        )
+        before = self._slots(seeded_switcher)
+        TestBootstrap._lock_the_profile_item(monkeypatch, second)
+
+        with pytest.raises(SessionError, match="nothing was moved"):
+            seeded_switcher.swap_accounts(ACCOUNT_NUM, "1")
+
+        assert self._slots(seeded_switcher) == before
+
+    def test_a_profile_marked_stale_does_not_stop_a_move(
+        self, seeded_switcher, monkeypatch
+    ):
+        session_dir = self._profile(
+            seeded_switcher, ACCOUNT_NUM, ACCOUNT_EMAIL, ROTATED_CREDS
+        )
+        _mark_stale(session_dir)
+        TestBootstrap._lock_the_profile_item(monkeypatch, session_dir)
+
+        seeded_switcher.move_account(ACCOUNT_NUM, "5")
+
+        assert seeded_switcher.read_account_credentials(
+            "5", ACCOUNT_EMAIL
+        ) == CREDS
+
+    def test_a_linked_profile_whose_targets_item_is_locked_is_marked(
+        self, seeded_switcher, monkeypatch, tmp_path
+    ):
+        """The profile's own item is deleted; the target's is not its own."""
+        if not _host_can_symlink(tmp_path):
+            pytest.skip("this host cannot create symlinks")
+        session_dir = session_dir_for(
+            seeded_switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
+        )
+        session_dir.parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / "leased").mkdir()
+        session_dir.symlink_to(tmp_path / "leased")
+        TestBootstrap._lock_the_profile_item(
+            monkeypatch, os.readlink(session_dir)
+        )
+
+        seeded_switcher._invalidate_session_credentials(
+            ACCOUNT_NUM, ACCOUNT_EMAIL
+        )
+
+        assert session_mod.is_session_stale(session_dir)
+
+
+class TestAnUnreadableProfileItemStopsTheRefreshAndTheSwitch:
+    """The item may hold a newer login than the backup, so the backup's grant
+    is neither sent nor activated."""
+
+    @staticmethod
+    def _post(monkeypatch) -> MagicMock:
+        post = MagicMock(
+            return_value=oauth.RefreshOutcome(None, "invalid_grant")
+        )
+        monkeypatch.setattr(oauth, "try_refresh_oauth_credentials", post)
+        return post
+
+    @staticmethod
+    def _locked(switcher, monkeypatch):
+        """A newer login in the locked item over a seed level with the backup.
+        Returns the profile and the unlocked read."""
+        session_dir = TestRelocationReadsTheProfile._profile(
+            switcher, ACCOUNT_NUM, ACCOUNT_EMAIL, ROTATED_CREDS
+        )
+        return session_dir, TestBootstrap._lock_the_profile_item(
+            monkeypatch, session_dir
+        )
+
+    @staticmethod
+    def _assert_kept(switcher, session_dir: Path, read) -> None:
+        assert switcher.read_account_credentials(
+            ACCOUNT_NUM, ACCOUNT_EMAIL
+        ) == CREDS
+        assert read(
+            keychain_service_name(session_dir),
+            session_mod._keychain_account_name(),
+        ) == ROTATED_CREDS
+        assert (session_dir / ".credentials.json").read_text() == CREDS
+        assert not session_mod.is_session_stale(session_dir)
+
+    @pytest.mark.parametrize(
+        "live", [False, True], ids=["no-session", "live-session"]
+    )
+    def test_the_refresh_gate_sends_nothing(
+        self, seeded_switcher, monkeypatch, live
+    ):
+        session_dir, read = self._locked(seeded_switcher, monkeypatch)
+        if live:
+            make_live(session_dir)
+        post = self._post(monkeypatch)
+
+        outcome = seeded_switcher.consume_backup_grant(
+            ACCOUNT_NUM, ACCOUNT_EMAIL, CREDS
+        )
+
+        post.assert_not_called()
+        assert outcome.error == "profile-unreadable"
+        self._assert_kept(seeded_switcher, session_dir, read)
+
+    def test_cswap_run_refuses_with_the_remedy(
+        self, manager, seeded_switcher, monkeypatch, capsys
+    ):
+        session_dir, read = self._locked(seeded_switcher, monkeypatch)
+        post = self._post(monkeypatch)
+        monkeypatch.setattr(
+            SessionManager, "_session_validity", lambda *a: "invalid"
+        )
+
+        with pytest.raises(SessionError, match="do not re-add"):
+            manager.setup_session(ACCOUNT_NUM, share=False)
+
+        post.assert_not_called()
+        assert "continuing with" not in capsys.readouterr().out
+        self._assert_kept(seeded_switcher, session_dir, read)
+
+    def test_a_stale_launch_that_stopped_is_not_refused_when_run_again(
+        self, manager, seeded_switcher, auth_status_tracks_seed, monkeypatch
+    ):
+        session_dir, _ = self._locked(seeded_switcher, monkeypatch)
+        _mark_stale(session_dir)
+        self._post(monkeypatch).return_value = oauth.RefreshOutcome(
+            None, "transient"
+        )
+        seeded_switcher._write_account_config(ACCOUNT_NUM, ACCOUNT_EMAIL, "{}")
+        with pytest.raises(SessionError, match="no stored config"):
+            manager.setup_session("2", share=False)
+        seeded_switcher._write_account_config(ACCOUNT_NUM, ACCOUNT_EMAIL, CONFIG)
+
+        manager.setup_session("2", share=False)
+
+        assert not session_mod.is_session_stale(session_dir)
+
+    @pytest.mark.parametrize(
+        "live", [False, True], ids=["no-session", "live-session"]
+    )
+    def test_a_switch_changes_nothing(self, seeded_switcher, monkeypatch, live):
+        get_global_config_path().write_text(json.dumps({"oauthAccount": {
+            "emailAddress": "account1@example.com", "accountUuid": "uuid-1",
+            "organizationUuid": "org-uuid-1",
+        }}))
+        login = json.dumps({"claudeAiOauth": {
+            "accessToken": "live-access", "refreshToken": "live-refresh",
+            "expiresAt": 9999999999999,
+        }})
+        seeded_switcher._write_credentials(login)
+        seeded_switcher._write_account_credentials(
+            "1", "account1@example.com", login
+        )
+        session_dir, read = self._locked(seeded_switcher, monkeypatch)
+        if live:
+            make_live(session_dir)
+
+        def state() -> tuple:
+            return (
+                seeded_switcher._read_credentials(),
+                get_global_config_path().read_text(),
+                seeded_switcher.sequence_file.read_text(),
+            )
+
+        before = state()
+
+        with pytest.raises(SwitchError, match="Nothing was changed"):
+            seeded_switcher._perform_switch(ACCOUNT_NUM, emit_output=False)
+
+        assert state() == before
+        self._assert_kept(seeded_switcher, session_dir, read)
+
+    @pytest.mark.parametrize("profile", ["marked-stale", "other-account"])
+    def test_the_gate_does_not_wait_for_a_login_that_is_not_the_slots(
+        self, seeded_switcher, monkeypatch, profile
+    ):
+        session_dir, _ = self._locked(seeded_switcher, monkeypatch)
+        if profile == "marked-stale":
+            _mark_stale(session_dir)
+        else:
+            (session_dir / ".claude.json").write_text(json.dumps(
+                {"oauthAccount": {"emailAddress": "other@example.com"}}
+            ))
+        post = self._post(monkeypatch)
+
+        seeded_switcher.consume_backup_grant(ACCOUNT_NUM, ACCOUNT_EMAIL, CREDS)
+
+        post.assert_called_once()
 
 
 # ---------------------------------------------------------------------------
