@@ -991,8 +991,8 @@ class TestIdleHold:
 
 
 class TestAdaptiveScheduler:
-    """End-to-end through the real store: O(1) baseline, escalations,
-    skip-to-reset, movement-based cadence."""
+    """End-to-end through the real store: every due alternate polled,
+    escalations, skip-to-reset, movement-based cadence."""
 
     @pytest.fixture(autouse=True)
     def _no_profile_probe(self):
@@ -1034,21 +1034,20 @@ class TestAdaptiveScheduler:
         ):
             return h.engine.tick()
 
-    def test_baseline_fetches_active_plus_one_candidate(self, temp_home, monkeypatch):
+    def test_baseline_fetches_active_plus_every_due_candidate(
+        self, temp_home, monkeypatch
+    ):
         h = self._harness(temp_home, monkeypatch)
         usage = {"1": _usage(50), "2": _usage(10), "3": _usage(20)}
         counts: dict[str, int] = {}
-        # t0: active (never fetched) + the stalest candidate.
-        self._tick(h, counts, usage)
-        assert counts == {"1": 1, "2": 1}
-        # t60: active planned MIN_INTERVAL_S out; the never-fetched candidate
-        # is the due one.
-        h.clock.advance(60)
+        # t0: active (never fetched) + EVERY due candidate, so none reads
+        # "usage unreadable" in the ranking while it queues.
         self._tick(h, counts, usage)
         assert counts == {"1": 1, "2": 1, "3": 1}
-        # t120: nobody due — everyone served from the store.
-        h.clock.advance(60)
-        self._tick(h, counts, usage)
+        # t60, t120: nobody due: everyone served from the store.
+        for _ in range(2):
+            h.clock.advance(60)
+            self._tick(h, counts, usage)
         assert counts == {"1": 1, "2": 1, "3": 1}
         # t180: the active account's plan comes due.
         h.clock.advance(60)
@@ -1291,6 +1290,12 @@ class TestAdaptiveScheduler:
         self._tick(h, counts, usage)
         self._refuse(h, "1", 600.0)
         h.clock.advance(400)
+        # Every due peer is polled, and by now both are due. Push their
+        # plans out so a fetch of either can only be an escalation.
+        h.switcher._usage_store.set_poll_plan(
+            {n: (h.clock.now + 600.0, 600.0) for n in ("2", "3")},
+            {n: (self._EMAILS[n], "") for n in ("2", "3")},
+        )
         counts.clear()
         h.events.clear()
         outcome = self._tick(h, counts, usage)
@@ -1302,8 +1307,7 @@ class TestAdaptiveScheduler:
             f"{known}, usage refresh rate-limited; 1/3 before "
             "moving to an account with a recent reading"
         )
-        assert "1" not in counts  # backoff respected
-        assert sum(counts.values()) == 1  # baseline slot only, no escalate-all
+        assert counts == {}  # backoff respected, peers on their plan: no escalate-all
 
     def test_a_429_frozen_active_reading_moves_to_a_measured_account(
         self, temp_home, monkeypatch
@@ -2122,7 +2126,7 @@ class TestAdaptiveScheduler:
         # locked refresh (the fix's whole point); when it fails transiently
         # (network down), the row enters a failure backoff and subsequent
         # ticks surface the expired sentinel statically → idle-hold, with no
-        # candidate slot spent.
+        # candidate polled.
         (h.temp_home / ".claude" / ".credentials.json").write_text(json.dumps({
             "claudeAiOauth": {
                 "accessToken": "sk-live", "refreshToken": "rt-live",
@@ -2143,7 +2147,7 @@ class TestAdaptiveScheduler:
             counts.clear()
             # Backoff established → the next tick polls nothing at all: the
             # active row is gated, the sentinel surfaces statically, and no
-            # candidate slot is spent.
+            # candidate is polled.
             assert self._tick(h, counts, usage) is TickOutcome.NO_ACTION
         assert counts == {}
         reasons = [e.reason for e in h.events if isinstance(e, NoSwitchEvent)]
@@ -2170,7 +2174,7 @@ class TestAdaptiveScheduler:
         for _ in range(3):
             self._tick(h, counts, usage)
             h.clock.advance(60)
-        # The alternate slot always went to account 3; 2 is dead weight.
+        # Account 3 was polled; 2 is quarantined and never is.
         assert "2" not in counts
         assert counts["3"] >= 1
 
@@ -2181,7 +2185,7 @@ class TestAdaptiveScheduler:
         h.switcher.set_account_disabled("3", True)
         usage = {"1": _usage(50), "2": _usage(10), "3": _usage(20)}
         counts: dict[str, int] = {}
-        # t0: switchable candidate 2 takes priority for the alternate slot.
+        # t0: a switchable candidate is due, so no disabled account is polled.
         self._tick(h, counts, usage)
         assert counts == {"1": 1, "2": 1}
         # t60: candidate 2 is not due yet, so disabled account 3 is polled
@@ -2228,7 +2232,7 @@ class TestAdaptiveScheduler:
         self, temp_home, monkeypatch
     ):
         """Flat-traffic guard: a below-threshold consume-first tick that ends
-        in a hold (no switch would fire) keeps the O(1) baseline — the
+        in a hold (no switch would fire) polls only what is due: the
         phase-2 escalation is reserved for ticks that would actually switch.
         The fetch-set spy also catches an accidental all-candidates request
         that reserve() would have served from the store without HTTP."""
@@ -2257,8 +2261,9 @@ class TestAdaptiveScheduler:
                 h.clock.advance(60)
         # (a) HTTP volume identical to the baseline cadence under `best`.
         assert counts == {"1": 2, "2": 1, "3": 1}
-        # (b) no collection ever requested the all-candidates escalation set.
-        assert {"1", "2", "3"} not in fetch_sets
+        # (b) only the two baseline fetches ran (t0: the active and both due
+        # candidates; t180: the active). An escalation would add a third.
+        assert [f for f in fetch_sets if f] == [{"1", "2", "3"}, {"1"}]
 
     def test_consume_first_stale_target_holds_then_switches(
         self, temp_home, monkeypatch
@@ -2275,9 +2280,9 @@ class TestAdaptiveScheduler:
             "2": _usage7(10, 10, _R_LATER),
             "3": _usage7(10, 10, _R_LATEST),
         }
-        self._tick(h, counts, view_a)          # t0: fetches 1, 2
+        self._tick(h, counts, view_a)          # t0: fetches all three
         h.clock.advance(60)
-        self._tick(h, counts, view_a)          # t60: fetches 3
+        self._tick(h, counts, view_a)          # t60: nobody due
         assert counts == {"1": 1, "2": 1, "3": 1}
         # #2 enters a Retry-After backoff; its stored entry ages past the
         # serve TTL (180s) while staying inside decision trust (300s).
@@ -2314,12 +2319,9 @@ class TestAdaptiveScheduler:
         self, temp_home, monkeypatch
     ):
         """A live session's refused credential makes #2 a fetch-path sentinel
-        every tick (stamped, no request). A sentinel record moves none of
-        the staleness the picker used to key on, so #2 was the stalest due
-        row forever and #3 never got the one alternate poll per tick. The
-        picker keys on the last attempt instead, which reserve() stamps on
-        every claim, so the no-op pick rotates to the back of the queue and
-        the healthy alternate is polled when due."""
+        every tick (stamped, no request). A sentinel record moves neither its
+        measurement nor its plan, so #2 stays due. Every due alternate is
+        polled in one pass, so the healthy alternate is polled when due."""
         import time
 
         h = self._harness(temp_home, monkeypatch)
@@ -2368,11 +2370,12 @@ class TestAdaptiveScheduler:
                 h.clock.advance(60)
         # The refused credential drew exactly one request, then its stamp held.
         assert counts["2"] == 1
-        # The healthy alternate was polled (first at t60, again once due).
+        # The healthy alternate was polled (first at t0, again once due).
         assert counts.get("3", 0) >= 1
         # An idle tick still re-derives the stamped slot at zero request cost,
         # so a rotated credential is noticed on the next tick, not minutes later.
-        assert fetch_sets[:3] == [{"1", "2"}, {"3"}, {"2"}]  # t0, t60, t120
+        # Every due alternate is polled in one pass, so t0 fetches #3 too.
+        assert fetch_sets[:3] == [{"1", "2", "3"}, {"2"}, {"2"}]  # t0, t60, t120
 
 
 
@@ -3221,6 +3224,29 @@ class TestLoopObeysThePollPlan:
         harness.engine.switcher.usage_entries_by_account = boom
         delay = harness.engine._next_delay(TickOutcome.NO_ACTION)
         assert 0.9 * 60 <= delay <= 1.1 * 60
+
+    def test_a_capped_active_row_never_pins_the_floor(self, harness):
+        """At its hourly cap the row cannot be fetched, so its past plan stays
+        put and must not hold every sleep at the floor."""
+        harness.engine.settings = replace(
+            harness.engine.settings, interval_seconds=360.0
+        )
+        path = harness.switcher._usage_store.path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        now = harness.clock.now
+        path.write_text(json.dumps({
+            "schemaVersion": 2,
+            "accounts": {
+                "1": {
+                    "email": "a@example.com",
+                    "organizationUuid": "",
+                    "attempts": [now - 10.0] * poll_policy.ATTEMPTS_PER_HOUR_MAX,
+                    "nextPollAt": now - 500.0,
+                }
+            },
+        }))
+        delay = harness.engine._next_delay(TickOutcome.NO_ACTION)
+        assert 0.9 * 360 <= delay <= 1.1 * 360
 
 
 class TestSessionThreshold:

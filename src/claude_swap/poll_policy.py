@@ -116,6 +116,13 @@ MOVEMENT_DELTA_PCT = 1.0
 # (watch + menu bar + auto) drift apart instead of fetching in lockstep.
 JITTER_FRAC = 0.1
 
+# Cap on fetch attempts per identity per trailing hour, on top of every cadence
+# and backoff rule, so no caller can push a burst past what the endpoint admits
+# (30 from a rested identity, see the module docstring). The steady cadence
+# stays well under it.
+ATTEMPTS_PER_HOUR_MAX = 28
+ATTEMPT_WINDOW_S = 3600.0
+
 # Reaction to a 429 with ``Retry-After: 0`` (the saturated-window edge):
 # probe at most every 5 minutes (≤12/hour) so aging-out — up to ~30/hour —
 # outpaces the probing (used by the usage store's failure backoff)...

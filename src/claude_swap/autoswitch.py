@@ -73,7 +73,7 @@ from claude_swap.switcher import ClaudeAccountSwitcher
 from claude_swap.usage_store import (
     STALE_OK_S,
     UsageEntry,
-    due_candidate,
+    due_candidates,
     plan_oversleeps_interval,
 )
 
@@ -191,8 +191,8 @@ def _all_above_margin_met(candidate_headroom: float, active_headroom: float) -> 
     return candidate_headroom >= required
 
 
-# Adaptive scheduling: the baseline request volume is O(1) per tick — the
-# active account plus ONE due candidate (stalest data first) — instead of
+# Adaptive scheduling: the baseline request volume is the active account plus
+# every DUE candidate (stalest data first), not
 # every account in parallel, and the per-account cadence itself (movement,
 # threshold distance, urgent mode, 429 recovery) lives in poll_policy, is
 # persisted in the usage store by whichever collector fetched, and is shared
@@ -2616,13 +2616,14 @@ class AutoSwitchEngine:
         threshold: float | None = None,
         weekly_threshold: float | None = None,
     ) -> tuple[dict, dict[str, dict | str | None], dict[str, float | None]]:
-        """Two-phase usage collection with an O(1) baseline.
+        """Two-phase usage collection with a due-only baseline.
 
         Phase A fetches the active account (when its persisted poll plan says
         it is due — poll_policy's urgent mode is what tightens that cadence
-        near the band) plus ONE due candidate (the one with the stalest data
-        — never-fetched first, then oldest fetch); everyone else is served
-        from the usage store. Phase B refetches ALL candidates and recomputes
+        near the band) plus every due candidate (stalest data first:
+        never-fetched, then oldest fetch; a due row has no decision value, so
+        one left queued would drop out of the ranking); everyone else is
+        served from the usage store. Phase B refetches ALL candidates and recomputes
         before any switch decision when a switch could be near: one of the
         active account's windows within ``ESCALATION_MARGIN_PCT`` of its own
         switch line, or active usage unknown (failover must not run on stale
@@ -2652,8 +2653,8 @@ class AutoSwitchEngine:
         decision values and ``headroom`` the derived headroom per account.
         """
         now = self.clock()
-        # Quarantined accounts can never be switch targets, so spending the
-        # single alternate poll slot (or an escalation fetch) on one is wasted.
+        # Quarantined accounts can never be switch targets, so spending a
+        # baseline poll (or an escalation fetch) on one is wasted.
         candidates = [
             n
             for n in self.switcher.switchable_account_numbers()
@@ -2699,16 +2700,18 @@ class AutoSwitchEngine:
         ):
             plan.add(current)
         if self._idle_hold_since is None:
-            pick = due_candidate(candidates, pre, now)
-            if pick is None:
+            due = due_candidates(candidates, pre, now)
+            if not due:
+                # Disabled accounts are never ranked; one is polled per tick,
+                # and only when no switchable candidate is due, for the
+                # store-only display surfaces (menu bar, TUI auto screen).
                 disabled = [
                     n
                     for n in self.switcher.disabled_account_numbers()
                     if n != current and n not in quarantined
                 ]
-                pick = due_candidate(disabled, pre, now)
-            if pick is not None:
-                plan.add(pick)
+                due = due_candidates(disabled, pre, now)[:1]
+            plan.update(due)
         entries = self.switcher.usage_entries_by_account(
             fetch=plan,
             # A candidate-style plan on the active slot is deliberately
@@ -3061,7 +3064,13 @@ class AutoSwitchEngine:
             if current is None:
                 return delay
             entry = self.switcher.usage_entries_by_account(fetch=set()).get(current)
-            if entry is None or entry.next_poll_at is None:
+            # At its hourly cap the row cannot be fetched, so its past plan
+            # would hold every sleep at the floor.
+            if (
+                entry is None
+                or entry.next_poll_at is None
+                or entry.attempts_in_window >= poll_policy.ATTEMPTS_PER_HOUR_MAX
+            ):
                 return delay
             due_in = entry.next_poll_at - self.clock()
             # Clamp the DEADLINE, not the result. max(min(delay, due_in), U)

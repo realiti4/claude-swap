@@ -19,6 +19,7 @@ from claude_swap.usage_store import (
     UsageEntry,
     UsageStore,
     due_candidate,
+    due_candidates,
     with_sentinel,
 )
 
@@ -145,14 +146,30 @@ class TestExtendedTrust:
         assert entry.decision_value() == USAGE
 
     def test_within_poll_plan_past_stale_ok_is_trusted(self, store, clock):
-        store.record({"1": FetchRecord(usage=USAGE)}, IDENT)
-        store.set_poll_plan({"1": (clock.now + 600.0, 600.0)}, IDENT)
+        store.record(
+            {"1": FetchRecord(usage=USAGE), "2": FetchRecord(usage=USAGE)}, IDENT
+        )
+        due = clock.now + 600.0
+        store.set_poll_plan({n: (due, 600.0) for n in ("1", "2")}, IDENT)
         clock.advance(400)
         entry = store.entries(IDENT)["1"]
         assert entry.consecutive_failures == 0
         assert entry.decision_value() == USAGE
-        # Once overdue, the staleness is no longer scheduler-chosen.
+        # Past nextPollAt the poll is due but may not have been tried yet (a
+        # tick is up to 360s long): the staleness is still scheduler-chosen.
         clock.advance(250)
+        assert store.entries(IDENT)["1"].decision_value() == USAGE
+        # Once the poll was attempted and no fresh fetch landed, it is not.
+        store.claim(["2"], IDENT)
+        clock.advance(CLAIM_TTL_S + 1)
+        entries = store.entries(IDENT)
+        assert entries["1"].decision_value() == USAGE
+        assert entries["2"].decision_value() is None
+        # Nor does an untried poll (a tick never reached it, or the hourly
+        # attempt cap refused it) outlive one poll interval past nextPollAt.
+        clock.now = due + 600.0 - 1
+        assert store.entries(IDENT)["1"].decision_value() == USAGE
+        clock.now = due + 600.0 + 1
         assert store.entries(IDENT)["1"].decision_value() is None
 
     def test_trust_ceiling_wins_over_non_429_failure_state(self, store, clock):
@@ -1155,7 +1172,7 @@ class TestPollPlan:
 
 
 class TestDueCandidate:
-    """The auto engine's one-alternate-per-tick candidate pick."""
+    """Which alternates are due, and in what order: the engine polls every one."""
 
     NOW = 1_000_000.0
 
@@ -1176,6 +1193,7 @@ class TestDueCandidate:
             "3": UsageEntry(fetched_at=self.NOW - 300, age_s=300.0),
         }
         assert due_candidate(["2", "3"], entries, self.NOW) == "3"
+        assert due_candidates(["2", "3"], entries, self.NOW) == ["3", "2"]
 
     def test_sentinel_accounts_skipped(self):
         entries = {"2": UsageEntry(sentinel="api-key")}
@@ -1193,6 +1211,7 @@ class TestDueCandidate:
         }
         # "2" is stalest but not yet due per auto's learned plan → "3" wins.
         assert due_candidate(["2", "3"], entries, self.NOW) == "3"
+        assert due_candidates(["2", "3"], entries, self.NOW) == ["3"]
 
     def test_reset_parked_exhausted_plan_is_due_for_repair(self):
         exhausted = {"seven_day": {"pct": 100.0}}
@@ -2027,3 +2046,107 @@ class TestAdopt:
         store.adopt({"2": (USAGE, 0.0)}, IDENT)
         row = json.loads(store.path.read_text(encoding="utf-8"))["accounts"]["2"]
         assert (row["email"], row["organizationUuid"]) == IDENT["2"]
+
+
+class TestAttemptLedger:
+    """The hourly attempt cap: refuses reserve() outright, in every caller
+    mode, once a row already holds ATTEMPTS_PER_HOUR_MAX attempts inside
+    the trailing ATTEMPT_WINDOW_S, independent of backoff/plan state."""
+
+    def _seed(self, store, num, **fields):
+        store.path.parent.mkdir(parents=True, exist_ok=True)
+        rows = {}
+        if store.path.exists():
+            rows = json.loads(store.path.read_text(encoding="utf-8")).get(
+                "accounts", {}
+            )
+        row = {"email": IDENT[num][0], "organizationUuid": IDENT[num][1]}
+        row.update(fields)
+        rows[num] = row
+        store.path.write_text(
+            json.dumps({"schemaVersion": 2, "accounts": rows}), encoding="utf-8"
+        )
+
+    def test_at_cap_blocks_reserve_in_both_modes(self, store, clock):
+        now = clock.now
+        self._seed(
+            store,
+            "1",
+            fetchedAt=now - SERVE_TTL_S - 1,  # stale
+            nextPollAt=now - 1,  # poll-due
+            attempts=[now - i * 10 for i in range(usage_store.ATTEMPTS_PER_HOUR_MAX)],
+        )
+        assert store.reserve(["1"], IDENT, respect_plans=True) == {}
+        assert store.reserve(["1"], IDENT, respect_plans=False) == {}
+
+    def test_due_candidate_skips_a_row_at_the_attempt_cap(self, store, clock):
+        # due_candidate must not spend a poll on a row reserve() would then
+        # refuse outright.
+        now = clock.now
+        self._seed(
+            store,
+            "1",
+            fetchedAt=now - SERVE_TTL_S - 1,  # stale, most due
+            nextPollAt=now - 1,  # poll-due
+            attempts=[now - i * 10 for i in range(usage_store.ATTEMPTS_PER_HOUR_MAX)],
+        )
+        entries = store.entries(IDENT)
+        assert usage_store.due_candidate(["1"], entries, now) is None
+
+        # Control: the refusal tracks the trailing window, not something
+        # permanent: once the OLDEST attempt ages past ATTEMPT_WINDOW_S,
+        # exactly one slot frees and the row is picked again.
+        window = usage_store.ATTEMPT_WINDOW_S
+        oldest = now - (usage_store.ATTEMPTS_PER_HOUR_MAX - 1) * 10
+        clock.advance(oldest + window + 1 - now)
+        entries = store.entries(IDENT)
+        assert usage_store.due_candidate(["1"], entries, clock.now) == "1"
+
+    def test_an_aged_out_attempt_frees_a_slot_and_is_recorded(self, store, clock):
+        now = clock.now
+        window = usage_store.ATTEMPT_WINDOW_S
+        attempts = [now - window - 1] + [
+            now - i * 10 for i in range(usage_store.ATTEMPTS_PER_HOUR_MAX - 1)
+        ]
+        self._seed(
+            store,
+            "1",
+            fetchedAt=now - SERVE_TTL_S - 1,
+            nextPollAt=now - 1,
+            attempts=attempts,
+        )
+        assert set(store.reserve(["1"], IDENT, respect_plans=True)) == {"1"}
+        recorded = json.loads(store.path.read_text(encoding="utf-8"))["accounts"][
+            "1"
+        ]["attempts"]
+        assert now in recorded
+        assert all(t > now - window for t in recorded)  # the stale one is pruned
+
+    def _sentinel_pass(self, store, **fields):
+        claims = store.reserve(["1"], IDENT, respect_plans=False)
+        if claims:
+            record = FetchRecord(sentinel="token expired", **fields)
+            store.record({"1": record}, IDENT, claims)
+        return claims
+
+    def test_a_sentinel_that_sent_nothing_is_not_counted(self, store, clock):
+        for tick in range(usage_store.ATTEMPTS_PER_HOUR_MAX + 12):
+            assert self._sentinel_pass(store), f"pass {tick} was refused"
+            clock.advance(60)
+        assert store.entries(IDENT)["1"].attempts_in_window == 0
+        # So a renewed token is read at once.
+        assert store.reserve(["1"], IDENT, respect_plans=False)
+
+    def test_a_sentinel_after_a_request_still_counts(self, store, clock):
+        assert self._sentinel_pass(store, sent=True)
+        assert store.entries(IDENT)["1"].attempts_in_window == 1
+        clock.advance(60)
+        # An unfenced record reserved nothing, so it takes nothing back.
+        store.record({"1": FetchRecord(sentinel="token expired")}, IDENT)
+        assert store.entries(IDENT)["1"].attempts_in_window == 1
+
+    def test_stamps_ahead_of_the_clock_do_not_count(self, store, clock):
+        cap = usage_store.ATTEMPTS_PER_HOUR_MAX
+        self._seed(store, "1", attempts=[clock.now + 100 + i for i in range(cap)])
+        assert store.entries(IDENT)["1"].attempts_in_window == 0
+        assert store.reserve(["1"], IDENT, respect_plans=False)

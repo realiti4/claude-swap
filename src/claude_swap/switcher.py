@@ -5946,8 +5946,10 @@ class ClaudeAccountSwitcher:
         # server-401'd one (force_refresh set) must surface its 401 record —
         # the store then paces retries with backoff/strike accounting instead
         # of "token expired" mislabeling an unexpired token.
+        sent = False  # whether this pass has sent a request for the account
+
         def _defer(record: "FetchRecord | None") -> "FetchRecord":
-            return record or FetchRecord(sentinel=USAGE_TOKEN_EXPIRED)
+            return record or FetchRecord(sentinel=USAGE_TOKEN_EXPIRED, sent=sent)
 
         # The CONSUME LOCK, taken in the gate's own order (consume -> global).
         # This path can POST the slot's BACKUP refresh token — refresh_input
@@ -6000,7 +6002,7 @@ class ClaudeAccountSwitcher:
                         # failover switch stashes the foreign credential
                         # and restores the slot's backup — the repair.
                         return FetchRecord(
-                            sentinel=USAGE_FOREIGN_CREDENTIAL
+                            sentinel=USAGE_FOREIGN_CREDENTIAL, sent=True
                         )
                 return FetchRecord(
                     usage=outcome.usage,
@@ -6019,6 +6021,7 @@ class ClaudeAccountSwitcher:
             force_refresh = FetchRecord(
                 error=outcome.error, retry_after_s=outcome.retry_after_s,
             )
+            sent = True
 
         # Expired (or server-rejected). Before any recovery that would
         # CONSUME a refresh token: a degraded read (the OAuth Keychain
@@ -6191,7 +6194,7 @@ class ClaudeAccountSwitcher:
                         # idle-holding — the switch is what repairs the
                         # drift.
                         return FetchRecord(
-                            sentinel=USAGE_FOREIGN_CREDENTIAL
+                            sentinel=USAGE_FOREIGN_CREDENTIAL, sent=sent
                         )
                     working = live
                     if live_verdict or (
@@ -6337,6 +6340,7 @@ class ClaudeAccountSwitcher:
                                 account_num, email, fp
                             ),
                         )
+                        sent = True
                         if result.error is not None or not result.credentials:
                             self._logger.info(
                                 "Refresh for account %s ended without a "
@@ -6586,7 +6590,9 @@ class ClaudeAccountSwitcher:
                     if not live_ok:
                         # Live still holds the dead token — don't serve
                         # usage for a credential CC can't currently use.
-                        return FetchRecord(sentinel=USAGE_TOKEN_EXPIRED)
+                        return FetchRecord(
+                            sentinel=USAGE_TOKEN_EXPIRED, sent=sent
+                        )
         except LockError:
             # A live holder — Claude Code mid-refresh (ClaudeCodeLockTimeout)
             # or another cswap operation holding the account FileLock. Either
@@ -6961,7 +6967,9 @@ class ClaudeAccountSwitcher:
             **self._probe_options(last_usage),
         )
         if outcome.error == "http-401":
-            return FetchRecord(sentinel=USAGE_TOKEN_EXPIRED, rejected_fp=stamp)
+            return FetchRecord(
+                sentinel=USAGE_TOKEN_EXPIRED, rejected_fp=stamp, sent=True
+            )
         return FetchRecord(
             usage=outcome.usage,
             error=outcome.error,
@@ -7022,10 +7030,14 @@ class ClaudeAccountSwitcher:
                     )
                     return num, FetchRecord(error="login-unverified")
                 info = saved_info
-            return num, self._fetch_account_usage(
+            record = self._fetch_account_usage(
                 info,
                 entry.rejected_fingerprint if entry else None,
                 entry.last_good if entry else None,
+            )
+            # Saving a new active login asks the profile endpoint first.
+            return num, dataclasses.replace(
+                record, sent=record.sent or num in relogged
             )
 
         with ThreadPoolExecutor() as executor:
