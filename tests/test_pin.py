@@ -15,6 +15,7 @@ from claude_swap import oauth, transfer
 from claude_swap import session as session_mod
 from claude_swap.credentials import ActiveCredentials
 from claude_swap.exceptions import ClaudeSwitchError
+from claude_swap.paths import get_credentials_path
 from claude_swap.switcher import ClaudeAccountSwitcher
 
 SLOTS = {"a": "1", "b": "2", "c": "3"}
@@ -114,6 +115,12 @@ class Machine:
     def stamp_backups(self) -> None:
         for who in SLOTS:
             self.store(who, login(who, stamp=who))
+
+    def leave_in_store(self, text: str) -> None:
+        """Clear the live store, the Keychain item too, then leave ``text`` in
+        the credentials file."""
+        self.s._store._clear_oauth_credential()
+        get_credentials_path().write_text(text)
 
     def name_in_config(self, who: str) -> None:
         config = json.dumps({"oauthAccount": identity(who)})
@@ -342,9 +349,7 @@ def test_add_gives_a_new_account_nothing_of_the_pinned_one(machine):
     ("", "No credentials"),
     (json.dumps({"mcpOAuth": {}}), "pinned account"),  # no token to ask about
 ], ids=["api-key", "nothing", "mcp-only"])
-def test_add_says_why_there_is_no_login_to_ask_about(
-    machine, temp_home, live, message
-):
+def test_add_says_why_there_is_no_login_to_ask_about(machine, live, message):
     """No slot is recorded active, so an empty store names nobody either."""
     data = machine.s._get_sequence_data()
     data["activeAccountNumber"] = None
@@ -352,7 +357,7 @@ def test_add_says_why_there_is_no_login_to_ask_about(
     if live:
         machine.s._write_credentials(live)
     else:
-        (temp_home / ".claude" / ".credentials.json").write_text("")
+        machine.leave_in_store("")
     before = machine.stored()
 
     with pytest.raises(ClaudeSwitchError, match=message):
@@ -592,8 +597,8 @@ def test_a_rotated_login_its_stamp_proves_is_resynced_into_its_own_slot(machine)
 
 
 @pytest.mark.parametrize("live", ["", emptied()], ids=["empty", "emptied"])
-def test_a_wiped_store_is_signed_in_again(machine, temp_home, live):
-    (temp_home / ".claude" / ".credentials.json").write_text(live)
+def test_a_wiped_store_is_signed_in_again(machine, live):
+    machine.leave_in_store(live)
 
     with patch("claude_swap.signin.run", return_value=sign_in("a")):
         machine.s.login_account("1", open_browser=True)
@@ -889,3 +894,27 @@ def test_add_of_the_pinned_account_keeps_what_the_config_says_of_it(machine):
     machine.s.add_account()
 
     assert json.loads(machine.stored()[2]["2"])["oauthAccount"] == named
+
+
+def test_a_store_emptied_during_a_usage_pass_gets_the_stored_login_back(
+    machine, usage
+):
+    usage.return_value = oauth.RefreshOutcome(login("a", 2), None)
+    machine.leave_in_store("")
+
+    machine.s._fetch_active_usage(
+        "1", "a@example.com", login("a", expires=1_000), "org-a")
+
+    assert machine.holders(machine.s._read_credentials()) == "1"
+
+
+def test_a_usage_pass_never_spends_a_login_nobody_can_place(machine, usage):
+    live = login("d", expires=1_000)
+    machine.s._write_credentials(live)
+    before = machine.stored()
+
+    machine.s._fetch_active_usage("1", "a@example.com", live, "org-a")
+
+    usage.assert_not_called()
+    assert machine.stored() == before
+    assert machine.s._read_credentials() == live
