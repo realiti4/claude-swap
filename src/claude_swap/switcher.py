@@ -668,6 +668,8 @@ class ClaudeAccountSwitcher:
         self._probe_verdicts: dict[
             tuple[str, str, str, str, str, str], bool
         ] = {}
+        # Fingerprints already logged by `_log_ignored_degraded_login`.
+        self._ignored_logins: set[str | None] = set()
 
         # When each quarantined slot's session profile was last looked at for
         # a renewed login, and what was found, keyed by (slot, email). See
@@ -1103,6 +1105,36 @@ class ClaudeAccountSwitcher:
         self, account_num: str, email: str, *, cached: bool = False
     ) -> str:
         return self._store._read_account_credentials(account_num, email, cached=cached)
+
+    def _log_ignored_degraded_login(
+        self, account_num: str, email: str, creds: str
+    ) -> None:
+        """Log that a live login which differs from this slot's backup, or
+        cannot be compared with it, is not saved because the read of it was
+        degraded. Once per login in this process: every pass sees the same one
+        until the Keychain answers.
+
+        The display cache is enough for a log line and spares a failing
+        Keychain another read.
+        """
+        fingerprint = oauth.credential_fingerprint(creds)
+        if fingerprint in self._ignored_logins:
+            return
+        # A failed Keychain read would time this pin out and serve the leftover item.
+        if self._store._residual_verdict is False:
+            backup, unreadable = "", True
+        else:
+            backup, unreadable = self._read_account_credentials_ex(
+                account_num, email, cached=True
+            )
+        if not unreadable and fingerprint == oauth.credential_fingerprint(backup):
+            return
+        self._ignored_logins.add(fingerprint)
+        self._logger.info(
+            "login: account %s, %s not saved: degraded read%s",
+            account_num, _fingerprint_head(fingerprint),
+            " (could not be compared with the backup)" if unreadable else "",
+        )
 
     def _write_account_credentials(
         self, account_num: str, email: str, credentials: str
@@ -5987,7 +6019,8 @@ class ClaudeAccountSwitcher:
                         self._resync_rotated_backup(
                             account_num, email, org_uuid, creds
                         )
-
+                    else:
+                        self._log_ignored_degraded_login(account_num, email, creds)
                     if self._confirmed_foreign(
                         account_num, email,
                         oauth.credential_fingerprint(creds) or "",
@@ -7159,6 +7192,8 @@ class ClaudeAccountSwitcher:
                 active_oauth.get("expiresAt")
             ):
                 sentinels[num] = USAGE_TOKEN_EXPIRED
+                if self._active_read_degraded:
+                    self._log_ignored_degraded_login(num, info[1], info[5])
 
         accepted: set[str] = set()
         if claims:
