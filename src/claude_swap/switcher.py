@@ -2445,6 +2445,9 @@ class ClaudeAccountSwitcher:
                     login_expires_at=oauth.login_expires_at_epoch(creds),
                     policy=self._policy_from_data(seq_data, n),
                     subscription_plan=plans.get(n),
+                    account_uuid=(
+                        seq_data.get("accounts", {}).get(n) or {}
+                    ).get("uuid") or "",
                 )
             )
         return AccountsSnapshot(
