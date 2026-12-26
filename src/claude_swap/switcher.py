@@ -9867,10 +9867,24 @@ class ClaudeAccountSwitcher:
                     provenance, data,
                     disputed=candidate_slot != str(active_account),
                 )
+                why = "its ownership could not be verified"
                 if kind == "own-rotated" and unplaced:
                     # Only the server places it here, and the slot may hold a
-                    # later sign-in: stored only if newer.
-                    kind, foreign_slot = "foreign", current_account
+                    # later sign-in.
+                    backup, unreadable = self._read_account_credentials_ex(
+                        current_account, current_email
+                    )
+                    stored = oauth.extract_oauth_data(backup) or {}
+                    try:
+                        live = oauth.extract_oauth_data(original_creds)
+                        newer = float(live["expiresAt"]) > float(stored["expiresAt"])
+                    except (KeyError, TypeError, ValueError, OverflowError):
+                        newer = False
+                    if unreadable or not newer and (
+                        stored.get("accessToken") or stored.get("refreshToken")
+                    ):
+                        kind = "unresolved"
+                        why = "is not shown to be the newer login"
                 if foreign_slot is not None:
                     # The login being left is that slot's, whichever account
                     # the config names.
@@ -9905,13 +9919,9 @@ class ClaudeAccountSwitcher:
                             f"credential belongs to Account-{foreign_slot} "
                             "and is newer than its stored backup, so Account-"
                             f"{foreign_slot}'s backup was updated to it (a "
-                            "safety copy is kept)."
+                            "safety copy is kept). Nothing was written into "
+                            f"Account-{current_account}."
                         )
-                        if foreign_slot != current_account:
-                            msg += (
-                                " Nothing was written into Account-"
-                                f"{current_account}."
-                            )
                     elif kind == "foreign":
                         msg = (
                             "Credential ownership mismatch detected. The live "
@@ -10015,7 +10025,7 @@ class ClaudeAccountSwitcher:
                     else:
                         warnings_out.append(msg)
                 elif kind == "unresolved":
-                    # Ownership could not be established. The live bytes can
+                    # Nothing licenses a write. The live bytes can
                     # be another slot's single-use refresh token, so preserve
                     # them and write no slot. The stash carries no consumedFp:
                     # unverified bytes must not be adoptable.
@@ -10038,9 +10048,9 @@ class ClaudeAccountSwitcher:
                     )
                     msg = (
                         "The live credential diverges from Account-"
-                        f"{current_account}'s stored backup and its "
-                        "ownership could not be verified. It was preserved "
-                        f"and not written into Account-{current_account}"
+                        f"{current_account}'s stored backup and {why}. "
+                        "It was preserved and not written into "
+                        f"Account-{current_account}"
                         f"{named}. If Account-{current_account} later cannot "
                         f"authenticate, {fix}"
                     )
