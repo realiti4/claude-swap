@@ -997,13 +997,14 @@ class TestActiveSlotFromLogin:
         ({"stamp": _SIGN_IN}, {"stamp": _SIGN_IN + 300}, True, False),
         ({"stamp": _SIGN_IN}, _TEXT_END, False, False),
         ({"stamp": _SIGN_IN}, _TEXT_END, False, True),
+        ({"stamp": _SIGN_IN}, {"stamp": "9000000000300"}, False, False),
         ({"expires_at": None}, {}, False, False),
     ], ids=[
         "a-later-sign-in-that-ends-sooner", "the-live-login-ends-later",
         "one-sign-in-date-and-the-live-login-ends-later",
         "another-accounts-ids", "another-accounts-by-the-lookup",
         "text-expiry-switch", "text-expiry-usage-pass",
-        "a-live-login-without-an-expiry",
+        "a-text-sign-in-date", "a-live-login-without-an-expiry",
     ])
     def test_the_live_login_is_still_stored(
         self, temp_home, sample_sequence_data, live, stored, foreign_by_lookup,
