@@ -8057,14 +8057,31 @@ class TestAddAccountFromToken:
         switcher._init_sequence_file()
         return switcher
 
-    def test_a_closed_stdin_cancels_the_overwrite_question(
-        self, temp_home, monkeypatch, capsys
+    @pytest.mark.parametrize("stdin", ["closed", "ended"])
+    def test_an_overwrite_question_with_no_answer_is_an_error(
+        self, temp_home, monkeypatch, stdin
     ):
         switcher = _managing(_TWO)
         before = _state(switcher)
-        monkeypatch.setattr(sys, "stdin", None)  # input() raises RuntimeError
+        if stdin == "closed":
+            monkeypatch.setattr(sys, "stdin", None)  # input() raises RuntimeError
+        else:
+            monkeypatch.setattr("builtins.input", MagicMock(side_effect=EOFError))
 
-        switcher.add_account_from_token("tok-d", "d@x.com", slot=2)
+        with pytest.raises(ClaudeSwitchError) as refused:
+            switcher.add_account_from_token("tok-d", "d@x.com", slot=2)
+
+        assert str(refused.value) == (
+            "Nothing was changed: this add needs a yes, and no answer could be read."
+        )
+        assert _state(switcher) == before
+
+    def test_ctrl_c_at_the_overwrite_question_cancels(self, temp_home, capsys):
+        switcher = _managing(_TWO)
+        before = _state(switcher)
+
+        with patch("builtins.input", side_effect=KeyboardInterrupt):
+            switcher.add_account_from_token("tok-d", "d@x.com", slot=2)
 
         assert "Cancelled" in capsys.readouterr().out
         assert _state(switcher) == before

@@ -5373,9 +5373,15 @@ class ClaudeAccountSwitcher:
                 if not assume_yes:
                     try:
                         answer = input(f"Overwrite slot {slot}? [y/N] ").strip().lower()
-                    except (EOFError, KeyboardInterrupt, RuntimeError):
+                    except KeyboardInterrupt:
                         print(f"\n{dimmed('Cancelled')}")
                         return
+                    except (EOFError, RuntimeError):  # RuntimeError: stdin closed
+                        print()
+                        raise ClaudeSwitchError(
+                            "Nothing was changed: this add needs a yes, and no "
+                            "answer could be read."
+                        ) from None
                     if answer not in ("y", "yes"):
                         print(dimmed("Cancelled"))
                         return
