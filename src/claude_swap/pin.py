@@ -326,13 +326,18 @@ def _wiring(switcher, path, raw: dict) -> tuple[list[str], dict] | None:
 
 def _port_keys() -> dict:
     """``{config path: env keys that are the pin's}`` for each config whose env
-    block names its port, receipt or none."""
-    envs = {path: (_read(path) or {}).get("env") for path in _configs()}
-    return {
-        path: [k for k, v in env.items()
-               if _pins_own(k, v, env["CSWAP_PIN_PORT"])]
-        for path, env in envs.items()
-        if isinstance(env, dict) and "CSWAP_PIN_PORT" in env}
+    block names its port, receipt or none, and ``[]`` for one that cannot be
+    read: nothing says it is unwired."""
+    left = {}
+    for path in _configs():
+        raw = _read(path)
+        env = (raw or {}).get("env")
+        if raw is None:
+            left[path] = []
+        elif isinstance(env, dict) and "CSWAP_PIN_PORT" in env:
+            left[path] = [k for k, v in env.items()
+                          if _pins_own(k, v, env["CSWAP_PIN_PORT"])]
+    return left
 
 
 def _port(path) -> int | None:
@@ -437,7 +442,7 @@ def _name_configs(switcher, pinned: list) -> list:
     """Take the pin's name out of both configs. Returns those that may still
     carry it: unreadable, or not written."""
     left = []
-    for path in _configs() if pinned else ():
+    for path in _configs():
         if _read(path) is None:
             left.append(path)
             continue
@@ -453,6 +458,11 @@ def _name_configs(switcher, pinned: list) -> list:
             _logger.warning("%s could not be renamed: %s", path, _safe(e))
             left.append(path)
     return left
+
+
+def _may_name(left: list) -> str:
+    return (f"{' and '.join(map(str, left))} may still name the pinned account "
+            "as logged in: switch to the account you want")
 
 
 def _drop_record(switcher, everywhere: bool) -> None:
@@ -485,18 +495,22 @@ def clear_pin(switcher, everywhere: bool = False) -> tuple[bool, str]:
         pinned = _pinned_accounts(switcher, record(switcher))
         if left := _name_configs(switcher, pinned):
             return False, (
-                f"Could not read or lock {' and '.join(map(str, left))}, so the "
-                "pin still stands. Repair the file if it is damaged, then run "
+                f"Could not read or lock {' and '.join(map(str, left))}, so a "
+                "pin may still stand. Repair the file if it is damaged, then run "
                 "`cswap pin --clear` again")
         before = _port_keys()
         if ask("clear_pin", switcher, everywhere) is None:
             undo_wiring(switcher)
         if wired := _port_keys():
             # The package can be past its record and identity file by now.
-            if not stands(switcher):
-                _name_configs(switcher, pinned)
+            named = [] if stands(switcher) else _name_configs(switcher, pinned)
             todo = []
             for path, keys in wired.items():
+                if not keys:
+                    todo.append(
+                        f"{path} could not be read and may still lead to the pin, "
+                        "repair it and run `cswap pin --clear` again")
+                    continue
                 how = (
                     "run `cswap pin --clear` again"
                     if _wiring(switcher, path, _read(path) or {}) else
@@ -504,6 +518,8 @@ def clear_pin(switcher, everywhere: bool = False) -> tuple[bool, str]:
                     "its \"env\" block")
                 todo.append(f"{path} still leads to the pin (wiring: "
                             f"{', '.join(keys)}), {how}")
+            if named:
+                todo.append(_may_name(named))
             return False, f"The pin was not cleared: {'; '.join(todo)}"
         try:
             _drop_record(switcher, everywhere)
@@ -526,9 +542,7 @@ def clear_pin(switcher, everywhere: bool = False) -> tuple[bool, str]:
                 "at the next switch. Delete it")
         # Again: a daemon that runs writes the name back while that file is there.
         if left := _name_configs(switcher, pinned):
-            return False, (
-                f"{' and '.join(map(str, left))} still names the pinned account "
-                "as logged in: switch to the account you want")
+            return False, _may_name(left)
     if pinned or before:
         return True, "Unpinned the cloud account"
     return True, "No cloud account pinned"
@@ -570,7 +584,7 @@ def run(
             left = _port_keys() or pinned_identity(switcher)
             # A package that is there and said nothing has judged nothing.
             word = "UNKNOWN" if installed() else "NOT-OK"
-            answer = (word, "a pin is left that cannot be checked") if left \
+            answer = (word, "a pin may be left that cannot be checked") if left \
                 else ("OK", "nothing wired, nothing recorded")
         print(answer[0])
         print(answer[1], file=sys.stderr)

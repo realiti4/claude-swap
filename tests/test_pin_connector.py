@@ -398,16 +398,17 @@ def test_a_name_that_could_not_be_corrected_at_the_end_says_to_switch(
     packages_clear(machine, monkeypatch, write_back)
     ok, message = pin.clear_pin(machine.s)
     assert ok is False
-    assert "still names" in message and "switch to the account" in message
+    assert "may still name" in message and "switch to the account" in message
     assert "pin --clear" not in message
     assert not memo(machine).exists()
 
 
-@pytest.mark.parametrize("over", [True, False])
+@pytest.mark.parametrize("over, held", [
+    (True, False), (False, False), (True, True)])
 def test_a_name_written_back_is_corrected_before_a_wiring_is_reported(
-        machine, port, monkeypatch, over):
+        machine, port, monkeypatch, over, held):
     """Once the package has dropped the record and the file. While they are
-    there the pin's name is the right one."""
+    there the pin's name is the right one. A rename that fails is said."""
     path = wire(machine, port())
     pin._receipt(machine.s, path).unlink()
 
@@ -416,6 +417,8 @@ def test_a_name_written_back_is_corrected_before_a_wiring_is_reported(
         if over:
             (switcher.backup_dir / "settings.json").unlink()
             memo(machine).unlink()
+        if held:
+            hold_lock(path)
         return True, "done"
 
     package(monkeypatch, clear_pin=clear_pin)
@@ -423,7 +426,65 @@ def test_a_name_written_back_is_corrected_before_a_wiring_is_reported(
     ok, message = pin.clear_pin(machine.s)
 
     assert ok is False and "still leads to the pin" in message
-    assert named(path) == identity("a" if over else "b")
+    assert named(path) == identity("a" if over and not held else "b")
+    switch = f"{path} may still name the pinned account as logged in: switch to"
+    assert (switch in message) is held
+
+
+def test_a_config_damaged_during_the_clear_is_to_be_repaired(
+        machine, port, monkeypatch):
+    path = wire(machine, port())
+
+    def clear_pin(switcher, everywhere=False):
+        path.write_text("{")
+        return True, "done"
+
+    package(monkeypatch, clear_pin=clear_pin)
+
+    ok, message = pin.clear_pin(machine.s)
+
+    assert ok is False
+    assert f"{path} could not be read and may still lead to the pin" in message
+    assert "delete those entries" not in message
+    assert pin._raw_pin_record(machine.s) is not None
+
+
+def test_a_damaged_config_keeps_the_receipt_that_undoes_its_wiring(
+        machine, port, monkeypatch, capsys):
+    """Also with no record and no identity file to say that a pin stands."""
+    path = wire(machine, port())
+    memo(machine).unlink()
+    (machine.s.backup_dir / "settings.json").unlink()
+    wired = path.read_bytes()
+    path.write_text("{")
+    monkeypatch.setattr("builtins.input", lambda *_a: "y")
+
+    ok, message = pin.clear_pin(machine.s)
+    assert ok is False
+    assert str(path) in message and "a pin may still stand" in message
+    with pytest.raises(ClaudeSwitchError):
+        machine.s.purge()
+    assert pin._receipt(machine.s, path).exists()
+    capsys.readouterr()
+    assert pin_command("--ensure") == 0
+    assert capsys.readouterr() == ("", "")
+    assert pin.run(machine.s, None, state=True) == 0
+    said = capsys.readouterr()
+    assert said.out == "NOT-OK\n"
+    assert "a pin may be left that cannot be checked" in said.err
+
+    path.write_bytes(wired)
+    assert pin.clear_pin(machine.s)[0] is True
+    assert read(path)["env"] == RESTORED
+
+
+def test_heal_does_not_call_a_config_it_could_no_longer_read_unwired(
+        machine, port, monkeypatch, capsys):
+    path = wire(machine, port())
+    # Between the probe of its port and its lock.
+    monkeypatch.setattr("time.sleep", lambda _s: path.write_text("{"))
+    assert pin.run(machine.s, None, heal_only=True) == 0
+    assert "could not be removed" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize("fault", ["no receipt", "unreadable receipt", "held"])
@@ -841,6 +902,8 @@ def test_without_the_folder_remove_and_purge_leave_the_pin_alone(
         machine, monkeypatch, verb):
     memo(machine).unlink()
     memo(machine).parent.rmdir()
+    if verb == "purge":
+        machine.s._get_claude_config_path().write_text("{")
     clear = Mock()
     monkeypatch.setattr(pin, "clear_pin", clear)
     monkeypatch.setattr("builtins.input", lambda *_a: "y")
