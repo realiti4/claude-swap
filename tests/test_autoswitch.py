@@ -784,6 +784,37 @@ class TestIdleHold:
         switch = next(e for e in harness.events if isinstance(e, SwitchEvent))
         assert switch.trigger == "failover"
 
+    def test_past_the_idle_hold_the_peers_are_read_again(self, harness):
+        # While the hold lasts no candidate is polled, so by its end every
+        # stored reading has aged out: without a read there is nowhere to fail
+        # over to, ever.
+        harness.engine.settings = replace(
+            harness.engine.settings, unhealthy_ticks=1
+        )
+        read: set[str] = set()
+        asked: list[set[str]] = []
+
+        def entries(fetch=None, **_kw):
+            now = harness.clock.now
+            asked.append(set(fetch or ()))
+            read.update(fetch or ())
+            return {
+                "1": UsageEntry(sentinel=USAGE_TOKEN_EXPIRED),
+                "2": _entry_for(_usage(5), now) if "2" in read else UsageEntry(),
+                "3": UsageEntry(),
+            }
+
+        with patch.object(
+            harness.switcher, "usage_entries_by_account", side_effect=entries
+        ):
+            harness.engine._idle_hold_since = harness.clock.now
+            harness.engine._health_account = "1"
+            assert harness.engine.tick() is TickOutcome.NO_ACTION
+            assert set().union(*asked) <= {"1"}  # held: no candidate polled
+            harness.clock.advance(IDLE_HOLD_MAX_S + 1)
+            assert harness.engine.tick() is TickOutcome.SWITCHED
+        assert harness.active_number() == 2
+
     def test_recovery_resets_the_hold_clock(self, harness):
         healthy = {"1": _usage(50), "2": _usage(10), "3": _usage(20)}
         harness.tick_with_usage(self._HELD)
@@ -7827,6 +7858,88 @@ class TestFreshenRoutesThroughGate:
         assert gate_calls["args"][0] == "2"
         assert "called" not in direct, "freshen must not POST outside the gate"
 
+
+
+class TestLoginRefusedBySessionLaunch:
+    """`cswap run` refreshes the stored login before it seeds a profile. A
+    refusal there holds for auto-switch too, even though the stored access
+    token has not reached its expiry and the last usage reading is fresh."""
+
+    FAR = 9_999_999_999_000
+    IDENTITIES = {
+        "1": ("a@example.com", ""),
+        "2": ("b@example.com", ""),
+        "3": ("c@example.com", ""),
+    }
+
+    @pytest.fixture
+    def fleet(self, temp_home, monkeypatch):
+        """Account 1 is live and over its line, 2 has the most room, 3 less.
+        ``fleet.refresh`` is what the token endpoint answers."""
+        h = EngineHarness(temp_home)
+        for num, (email, _org) in self.IDENTITIES.items():
+            h.seed(int(num), email, expires_at=self.FAR)
+        h.make_live("a@example.com", 1)
+        h.refresh = oauth.RefreshOutcome(None, "invalid_grant")
+        monkeypatch.setattr(
+            oauth, "try_refresh_oauth_credentials", lambda *a, **k: h.refresh
+        )
+        h.switcher._usage_store.record(
+            {"1": FetchRecord(usage=_usage(95)), "2": FetchRecord(usage=_usage(10)),
+             "3": FetchRecord(usage=_usage(40))},
+            self.IDENTITIES,
+            plans={num: (h.clock.now + 300, 300.0) for num in self.IDENTITIES},
+        )
+        h.engine = h._make_engine(dry_run=True)
+        return h
+
+    @staticmethod
+    def _launch(h: EngineHarness, monkeypatch) -> None:
+        """`cswap run 2` up to the point where it would start claude."""
+        from claude_swap.exceptions import SessionError
+        from claude_swap.session import SessionManager
+
+        verdicts = iter(["invalid", "invalid"])
+        monkeypatch.setattr(
+            SessionManager, "_session_validity",
+            lambda self, *a: next(verdicts, "valid"),
+        )
+        try:
+            SessionManager(h.switcher).setup_session("2", share=False)
+        except SessionError:
+            pass  # whether the launch goes on is not what these tests ask
+
+    @staticmethod
+    def _target(h: EngineHarness) -> int:
+        h.events.clear()
+        assert h.engine.tick() is TickOutcome.SWITCHED
+        return next(e for e in h.events if isinstance(e, SwitchEvent)).to_ref["number"]
+
+    def test_the_refused_account_is_not_a_target(self, fleet, monkeypatch):
+        assert self._target(fleet) == 2
+        self._launch(fleet, monkeypatch)
+        assert self._target(fleet) == 3
+
+    def test_a_login_stored_after_the_refusal_is_a_target_at_once(
+        self, fleet, monkeypatch
+    ):
+        self._launch(fleet, monkeypatch)
+        fleet.switcher._write_account_credentials(
+            "2", "b@example.com",
+            json.dumps({"claudeAiOauth": {
+                "accessToken": "sk-renewed", "refreshToken": "rt-renewed",
+                "expiresAt": self.FAR,
+            }}),
+        )
+        assert self._target(fleet) == 2
+
+    @pytest.mark.parametrize("offline", [True, False])
+    def test_a_refresh_that_got_no_verdict_keeps_the_account(
+        self, fleet, monkeypatch, offline
+    ):
+        fleet.refresh = oauth.RefreshOutcome(None, "transient", offline=offline)
+        self._launch(fleet, monkeypatch)
+        assert self._target(fleet) == 2
 
 
 class TestWeeklyThreshold:

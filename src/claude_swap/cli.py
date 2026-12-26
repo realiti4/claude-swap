@@ -112,101 +112,6 @@ def _translate_subcommand(argv: list[str]) -> list[str]:
     return argv
 
 
-def _install_pin(*, broken: bool = False) -> str:
-    """The command that adds the ``pin`` extra to an install that is already
-    there, which uv and pipx leave alone without ``--force``. A damaged package
-    that satisfies the requirement is replaced only by a reinstall."""
-    from claude_swap.update_check import _detect_install_method
-
-    command = {
-        "uv": "uv tool install --force" + (" --reinstall" if broken else ""),
-        "pipx": "pipx install --force",
-    }.get(_detect_install_method() or "",
-          "pip install" + (" --force-reinstall" if broken else ""))
-    return f"{command} 'claude-swap[pin]'"
-
-
-def _load_pin_package():
-    """``(cswap_pin.proxy, None)``, or ``(None, why it cannot be used)``."""
-    from claude_swap.pin import _safe
-
-    try:
-        from cswap_pin import proxy
-
-        proxy.command_args, proxy.command  # an older package has neither
-        return proxy, None
-    except (KeyboardInterrupt, SystemExit):
-        raise
-    except ModuleNotFoundError as e:
-        if e.name == "cswap_pin":
-            return None, f"The cloud pin needs the 'pin' extra: {_install_pin()}"
-        why = _safe(e)
-    except BaseException as e:  # noqa: BLE001 - a Rust panic is no Exception
-        why = _safe(e)
-    return None, (f"cswap-pin is installed but not usable ({why}). Reinstall: "
-                  f"{_install_pin(broken=True)}")
-
-
-def _pin_command(argv: list[str]) -> None:
-    """Handle `cswap pin ...`: the ``cswap_pin`` package parses and runs it.
-    Without a usable package only the undo of its wiring is here."""
-    if sys.platform == "win32":
-        if "--ensure" in argv:
-            sys.exit(0)
-        error("The cloud pin is not available on Windows: it needs POSIX file "
-              "locks and FIFOs.")
-        sys.exit(1)
-    prog = f"{_prog_name()} pin"
-    ensure = "--ensure" in argv
-    try:
-        package, why = _load_pin_package()
-        if package:
-            args = package.command_args(argv, prog=prog)
-            command = package.command
-        else:
-            from claude_swap import pin
-
-            parser = argparse.ArgumentParser(prog=prog, epilog=why)
-            for flag in ("--clear", "--everywhere", "--heal", "--ensure",
-                         "--state", "--debug"):
-                parser.add_argument(flag, action="store_true")
-            args, rest = parser.parse_known_args(argv)
-            if rest or not (args.clear or args.heal or args.ensure or args.state):
-                error(why)
-                sys.exit(1)
-
-            def command(switcher, args):
-                return pin.run(
-                    switcher, None, clear=args.clear, heal_only=args.heal,
-                    ensure=args.ensure, everywhere=args.everywhere, state=args.state)
-
-        switcher = ClaudeAccountSwitcher(debug=args.debug)
-        # Asked, not guarded: the guard prints, and `--ensure` is silent.
-        if ensure and _is_refused_root(switcher):
-            sys.exit(0)
-        _guard_root(switcher)
-        # Only the package's parser takes an account to pin.
-        if account := getattr(args, "account", None):
-            from claude_swap import pin
-
-            pin.settle_active_slot(switcher, account)
-            with pin.names_kept(switcher, account):
-                sys.exit(command(switcher, args))
-        sys.exit(command(switcher, args))
-    except KeyboardInterrupt:
-        print(f"\n{dimmed('Operation cancelled')}")
-        sys.exit(130)
-    except BaseException as e:  # noqa: BLE001 - a launch hook never fails
-        if ensure:
-            sys.exit(0)
-        if isinstance(e, SystemExit):
-            raise
-        from claude_swap.pin import _safe
-
-        error(f"Error: {_safe(e)}")
-        sys.exit(1)
-
-
 def _run_command(argv: list[str]) -> None:
     """Handle `cswap run NUM|EMAIL [--no-share] [-- <claude args>]`.
 
@@ -479,16 +384,12 @@ def _run_launch(args: argparse.Namespace, tail: list[str]) -> None:
         sys.exit(130)
 
 
-def _is_refused_root(switcher: ClaudeAccountSwitcher) -> bool:
-    return (sys.platform != "win32" and os.geteuid() == 0
-            and not switcher._is_running_in_container())
-
-
 def _guard_root(switcher: ClaudeAccountSwitcher) -> None:
     """Refuse to run as root outside a container (shared by run/map/unmap)."""
-    if _is_refused_root(switcher):
-        error("Error: Do not run this script as root (unless running in a container)")
-        sys.exit(1)
+    if sys.platform != "win32":
+        if os.geteuid() == 0 and not switcher._is_running_in_container():
+            error("Error: Do not run this script as root (unless running in a container)")
+            sys.exit(1)
 
 
 def _person_at_terminal(args: argparse.Namespace) -> bool:
@@ -2116,9 +2017,6 @@ def main() -> None:
         pass  # theme is cosmetic; never block the CLI on it
 
     # `run`, `rc` and `auto` keep their dedicated pre-dispatch parsers.
-    if argv and argv[0] == "pin":
-        _pin_command(argv[1:])
-        return  # only reachable in tests where sys.exit is mocked
     if argv and argv[0] == "run":
         _run_command(argv[1:])
         return  # only reachable in tests where exec/exit is mocked
@@ -2204,7 +2102,6 @@ Commands:
   %(prog)s map <num|email> [path]     map a directory to an account
   %(prog)s map                        list directory mappings
   %(prog)s unmap [path]               remove a directory mapping
-  %(prog)s pin <num|email>            keep Remote Control on one account
   %(prog)s alias <num|email> <name>   set a short alias for an account
   %(prog)s alias <num|email> --unset  remove an account's alias
   %(prog)s alias                      list all aliases

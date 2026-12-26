@@ -173,14 +173,13 @@ def cli_should_probe(argv: list[str], *, colors_enabled: bool) -> bool:
 
     False when colors are off (nothing will render the theme anyway), when
     the first token is ``run``, ``rc`` or ``remote-control`` (each execs a
-    child that takes over the terminal) or ``pin`` (a shell's rc file runs
-    ``pin --ensure``, which is silent and does not wait),
+    child that takes over the terminal),
     or when ``--json`` is present (the OSC query must never precede
     machine-readable output on stdout).
     """
     if not colors_enabled:
         return False
-    if argv and argv[0] in ("run", "rc", "remote-control", "pin"):
+    if argv and argv[0] in ("run", "rc", "remote-control"):
         return False
     if "--json" in argv:
         return False

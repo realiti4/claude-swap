@@ -13,7 +13,7 @@ import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from claude_swap import __version__
+from claude_swap import __version__, pin
 from claude_swap.credentials import looks_like_api_key
 from claude_swap.exceptions import (
     ConfigError,
@@ -225,16 +225,9 @@ def export_accounts(
     active_num: str | None = None
     live_login = None
     if current_identity is not None:
-        active_num, live_login, confirmed = switcher._default_login_slot(
-            sequence_data, current_identity
+        active_num, live_login = switcher._active_slot(
+            sequence_data, current_identity, cached=False
         )
-        if not confirmed:
-            if confirmed is None and active_num in target_nums:
-                _eprint(
-                    "Notice: the server did not say whose the live login is, "
-                    f"so Account-{active_num} is exported from its stored backup."
-                )
-            active_num = None
 
     accounts_payload: list[dict[str, Any]] = []
     for num in target_nums:
@@ -283,6 +276,7 @@ def export_accounts(
         if not full:
             config_obj = _slim_config(config_obj, f"config for {email}")
 
+        creds_text = pin.without_ids(switcher, creds_text)
         # API-key accounts store the credential as a raw ``sk-ant-…`` string,
         # not OAuth JSON — carry it verbatim (and tag the kind) so the JSON parse
         # below doesn't choke and import can restore it as-is.
@@ -679,12 +673,6 @@ def import_accounts(
         final is not None
         and final.get("activeAccountNumber") in (None, 0)
         and resolved_active_slot is not None
-        # Under a pin the record says who is logged in, and an import does not
-        # know that of a live login.
-        and (
-            not switcher._pin_stands()
-            or not (switcher.has_live_login() or switcher._read_credentials())
-        )
     ):
         final["activeAccountNumber"] = int(resolved_active_slot)
         final["lastUpdated"] = get_timestamp()
@@ -704,7 +692,7 @@ def import_accounts(
     # live login, a plain switch would back the (possibly stale) live
     # credentials up over it (issue #79) — point at the explicit activation
     # path instead.
-    identity = switcher._live_account()
+    identity = switcher._get_current_account()
     if identity is not None and final is not None:
         live_slot = switcher._active_slot(final, identity)[0]
         if live_slot is not None and live_slot in written_slots:
