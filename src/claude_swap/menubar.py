@@ -1291,7 +1291,10 @@ def run(switcher) -> int:
                             "Active account is not managed; use "
                             "Add account > From current login"
                         )
-                    rumps.alert(title="claude-swap", message=message)
+                    rumps.alert(
+                        title="claude-swap",
+                        message="\n".join([message, *result["warnings"]]),
+                    )
                 self.refresh_async()
 
         def _make_switch_to(self, num):
