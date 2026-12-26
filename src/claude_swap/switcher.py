@@ -6031,6 +6031,8 @@ class ClaudeAccountSwitcher:
         # by. A clear that cannot finish does not stop the removal.
         pinned = (email, account_info.get("organizationUuid", "") or "")
         if pin.has_run(self) and pin.pinned_identity(self) == pinned:
+            # The deletion below refuses a live session, so ask before the clear.
+            self._ensure_no_live_session(account_num, email, "--remove-account")
             try:
                 warning(f"Cloud pin: {pin._clear_pin_locked(self)[1]}")
             except Exception as e:  # noqa: BLE001

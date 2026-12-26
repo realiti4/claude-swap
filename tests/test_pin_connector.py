@@ -28,6 +28,7 @@ from tests.test_pin import (
     package,
     unimportable,
 )
+from tests.test_session import make_live
 
 MARK = "_cswapPinWiredKeys"
 USERS_PROXY = {"HTTPS_PROXY": "http://user:s3cret@proxy.example.com:3128"}
@@ -886,10 +887,7 @@ def test_removing_the_pinned_account_clears_the_pin_first(
         machine, port, capsys, case):
     path = wire(machine, port())
     if case == "slot refilled":
-        data = read(machine.s.sequence_file)
-        shown = data["accounts"]["2"]
-        data["accounts"]["2"] = shown | {"email": "c@example.com"}
-        machine.s._write_json(machine.s.sequence_file, data)
+        shown = read(machine.s.sequence_file)["accounts"]["3"]
         before = path.read_bytes()
         with pytest.raises(ClaudeSwitchError):
             machine.s.remove_account("2", assume_yes=True, shown=shown)
@@ -910,6 +908,23 @@ def test_removing_the_pinned_account_clears_the_pin_first(
     assert ("Cloud pin" in said) is (case != "another org")
     assert ("CSWAP_PIN_PORT" in read(path)["env"]) is (case != "pinned")
     assert (str(path) in said) is (case == "clear fails")
+
+
+def test_a_session_opened_during_the_question_leaves_the_pin(
+        machine, port, monkeypatch):
+    path = wire(machine, port())
+    before = path.read_bytes()
+
+    def answer(_question):
+        make_live(machine.s._session_dir("2", "b@example.com"))
+        return "y"
+
+    monkeypatch.setattr("builtins.input", answer)
+    with pytest.raises(ClaudeSwitchError, match="live session"):
+        machine.s.remove_account("2")
+
+    assert path.read_bytes() == before
+    assert pin.pinned_identity(machine.s) == ("b@example.com", "org-b")
 
 
 def test_a_removal_goes_on_when_the_clear_raises(machine, monkeypatch, capsys):
