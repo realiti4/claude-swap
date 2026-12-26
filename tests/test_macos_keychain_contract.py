@@ -578,8 +578,6 @@ class TestOurOwnFileModeIsNotAKeychainFailure:
         Code rotates keychain-only. Capturing it files a spent refresh token
         against the slot and `add_account` then clears the dead-token strike.
         """
-        import json
-
         from claude_swap import macos_keychain as _kc
         from claude_swap.exceptions import CredentialReadError
         from claude_swap.paths import get_credentials_path
@@ -602,7 +600,48 @@ class TestOurOwnFileModeIsNotAKeychainFailure:
 
         with pytest.raises(CredentialReadError) as exc:
             macos_switcher._read_capture_credentials()
-        assert "superseded generation" in str(exc.value), exc.value
+        # "possibly": the plaintext copy is not always a spent one.
+        assert "possibly superseded generation" in str(exc.value), exc.value
+
+    def test_a_managed_api_key_is_not_refused_by_the_degraded_guard(
+        self, macos_switcher, monkeypatch
+    ):
+        """A managed API key read through a locked Keychain passes the guard.
+
+        The guard is about OAuth generations, and a key has none. `add_account`
+        refuses the key right afterwards with the message that names
+        `cswap add-token`; a refusal here would replace that message with one
+        about the Keychain.
+        """
+        from claude_swap import macos_keychain as _kc
+        from claude_swap.paths import get_credentials_path, get_global_config_path
+
+        store = macos_switcher._store
+        store._keychain_usable_cache = True
+        monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+
+        def locked(*_a, **_kw):
+            raise _kc.KeychainError("locked")
+
+        for fn in ("get_password", "set_password", "delete_password"):
+            monkeypatch.setattr(_kc, fn, locked)
+
+        # No OAuth login anywhere and a managed key in the config, so the
+        # active credential is the API key.
+        cred = get_credentials_path()
+        cred.parent.mkdir(parents=True, exist_ok=True)
+        if cred.exists():
+            cred.unlink()
+        cfg = get_global_config_path()
+        cfg.parent.mkdir(parents=True, exist_ok=True)
+        cfg.write_text(json.dumps({"primaryApiKey": "sk-ant-api03-EXAMPLE"}))
+
+        active = macos_switcher._read_active_credentials()
+        assert active.degraded and active.value == "sk-ant-api03-EXAMPLE", (
+            "premise: this arm did not produce a degraded read of the managed "
+            f"key, so it is not the arm under test: {active!r}"
+        )
+        assert macos_switcher._read_capture_credentials() == active.value
 
     def test_a_real_keychain_failure_still_reports_unreadable(
         self, macos_switcher, monkeypatch

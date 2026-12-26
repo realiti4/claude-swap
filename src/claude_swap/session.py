@@ -61,6 +61,7 @@ session-aware guards); it receives a ``ClaudeAccountSwitcher`` instance.
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import os
@@ -75,6 +76,7 @@ from typing import TYPE_CHECKING, NoReturn
 
 from claude_swap import macos_keychain, spawn
 from claude_swap.claude_locks import proper_lockfile
+from claude_swap.credentials import approve_api_key, looks_like_api_key
 from claude_swap.exceptions import (
     AccountNotFoundError,
     ClaudeCodeLockTimeout,
@@ -847,9 +849,7 @@ class SessionManager:
         # The guards and the fast path below judge this account, so it is the
         # one setup_session has to find under ``identifier`` as well.
         identity = (email, org_uuid)
-        # Guard before the same-account direct-launch fast path below (which
-        # _exec's claude and never returns) — and before setup_session.
-        self._ensure_not_api_key(account_num, email)
+        api_key = self.switcher._account_kind(account_num) == "api_key"
 
         config_dir_preset = os.environ.get("CLAUDE_CONFIG_DIR")
         # Same-account fast path: never create a second credential copy
@@ -864,8 +864,10 @@ class SessionManager:
         else:
             labelled = self.switcher._get_current_account()
         # The config only names an account. Which account the default login
-        # is, the login itself says.
-        current = self._default_login_account(labelled)
+        # is, the login itself says. An API key is handed to claude, never
+        # copied into the profile, so there is no second copy to drift, and
+        # only a session keeps the shell's base URL and keys away from it.
+        current = None if api_key else self._default_login_account(labelled)
         # A default login with no usable token cannot run claude, and holds no
         # refresh token a session could spend twice, so the account's session
         # profile is the launch that works.
@@ -927,15 +929,21 @@ class SessionManager:
                 "credential store than the selected account's profile."
             )
 
-        session_dir, account_num, email = self.setup_session(
-            identifier, share, requested_history, expected_identity=identity
-        )
+        if api_key:
+            session_dir, env = self._setup_api_key_session(
+                account_num, email, identity, share, share_history
+            )
+        else:
+            session_dir, account_num, email = self.setup_session(
+                identifier, share, requested_history, expected_identity=identity
+            )
+            env = _probe_env(session_dir)
 
         print(
             f"{accent('Launching')} Account-{account_num} ({email}) "
             f"{muted('[session mode]')}"
         )
-        self._exec(claude_bin, claude_args, env=_probe_env(session_dir))
+        self._exec(claude_bin, claude_args, env=env)
 
     def _history_on_the_fast_path(
         self, session_dir: Path, share_history: bool
@@ -1046,7 +1054,6 @@ class SessionManager:
         an empty result would say nothing about the login claude uses.
         """
         from claude_swap import oauth as _oauth
-        from claude_swap.credentials import looks_like_api_key
 
         if os.environ.get("CLAUDE_SECURESTORAGE_CONFIG_DIR"):
             return False
@@ -1112,18 +1119,136 @@ class SessionManager:
         raise AssertionError("unreachable")  # pragma: no cover
 
     def _ensure_not_api_key(self, account_num: str, email: str) -> None:
-        """Reject API-key accounts in session mode (not supported yet).
+        """Reject API-key accounts where a session needs an OAuth login.
 
-        Session bootstrap is OAuth-shaped — it seeds ``.credentials.json`` and
-        ``_is_session_valid`` requires ``authMethod == "claude.ai"`` — so an API-key
-        account would otherwise fail validation opaquely. Raise early with guidance.
+        ``setup_session`` seeds ``.credentials.json`` and ``_is_session_valid``
+        requires ``authMethod == "claude.ai"``, so an API-key account would
+        otherwise fail validation opaquely. ``run`` does not come here: it
+        launches such an account through ``_setup_api_key_session``.
         """
         if self.switcher._account_kind(account_num) == "api_key":
             raise SessionError(
                 f"Account-{account_num} ({email}) is an API-key account; "
-                "'cswap run' (session mode) does not support API-key accounts yet. "
-                "Use 'cswap --switch-to' to make it your default login instead."
+                "a login-seeded session profile does not support API-key "
+                "accounts. Launch it with 'cswap run' instead."
             )
+
+    def _setup_api_key_session(
+        self,
+        account_num: str,
+        email: str,
+        identity: tuple[str, str],
+        share: bool,
+        share_history: bool,
+    ) -> tuple[Path, dict[str, str]]:
+        """Prepare a session profile for an API-key account; returns it and
+        the launch env.
+
+        An API key has no login to seed, so the profile holds only the
+        onboarding state and the key's approval (``customApiKeyResponses``,
+        which Claude Code asks about otherwise). The key itself goes to the
+        launched claude as ``ANTHROPIC_API_KEY`` and is written nowhere new:
+        Claude Code 2.1.346 reports ``authMethod: api_key`` from it in a fresh
+        profile (``claude auth status --json``). The other auth overrides are
+        dropped as in ``_probe_env``.
+        """
+        session_dir = session_dir_for(self.switcher.backup_dir, account_num, email)
+        with FileLock(self.switcher.lock_file, timeout=_BOOTSTRAP_LOCK_TIMEOUT):
+            # Swap and move renumber slots under this lock: once the slot is
+            # seen to hold this account, the key read below is its own.
+            self._resolve_expecting(account_num, identity)
+            stored, unreadable = self.switcher._read_account_credentials_ex(
+                account_num, email
+            )
+            key = stored.strip()
+            if not key and unreadable:
+                # Same reason as in _bootstrap: a locked Keychain holds a
+                # valid key, and a re-add would overwrite it.
+                raise SessionError(
+                    f"Account-{account_num}'s API key is in the macOS Keychain "
+                    f"but it is unreadable right now (locked or no GUI "
+                    f"session). Retry from a GUI terminal; do not re-add."
+                )
+            if not looks_like_api_key(key):
+                raise SessionError(
+                    f"Account-{account_num} has no stored API key. "
+                    f"Re-add with: cswap add-token --slot {account_num}"
+                )
+            session_dir.mkdir(parents=True, exist_ok=True)
+            if sys.platform != "win32":
+                os.chmod(session_dir, 0o700)
+            self._approve_api_key(session_dir, key)
+            self._sync_sharing(session_dir, share, share_history)
+        env = _probe_env(session_dir)
+        env["ANTHROPIC_API_KEY"] = key
+        # The key belongs to Anthropic's endpoint: a base URL from the shell
+        # would hand it to whatever host that names.
+        if env.pop("ANTHROPIC_BASE_URL", None):
+            warning(
+                "Ignoring ANTHROPIC_BASE_URL for this session: it would send "
+                "the account's API key to another provider."
+            )
+        return session_dir, env
+
+    def _approve_api_key(self, session_dir: Path, key: str) -> None:
+        """Record onboarding and *key*'s approval in the profile's ``.claude.json``.
+
+        A claude may be running in this profile (several terminals share it),
+        so the read-modify-write holds the lock that claude takes for its own
+        writes to that file, and nothing is written when the file already
+        says it. As in ``_sync_mcp_servers``, a profile that already says it
+        is seen without the lock: claude replaces the file atomically, and
+        a lock held by a running claude would otherwise stall every launch.
+        Fail-open as there too: a file that is not a regular JSON object
+        (unreadable, torn, symlinked) or a lock that stays held is left as
+        it is, with a warning, and the launch goes on: claude then asks
+        about the key itself.
+        """
+        config_path = session_dir / ".claude.json"
+
+        def approved(config: dict) -> dict:
+            updated = copy.deepcopy(config)
+            approve_api_key(updated, key)
+            updated["hasCompletedOnboarding"] = True
+            # No ``theme``: Claude Code 2.1.358 starts without onboarding
+            # when the file has none, and it drops a theme that equals its
+            # default ("dark") each time it saves this file, so a default
+            # written here would count as a change on every later launch.
+            return updated
+
+        lock_dir = config_path.parent / (config_path.name + ".lock")
+        try:
+            # is_file() first: reading a FIFO would hang the launch.
+            if config_path.is_file() and not config_path.is_symlink():
+                current = self._load_json_object(config_path)
+                if current is not None and approved(current) == current:
+                    return
+            with proper_lockfile(lock_dir):
+                # Type-checked under the lock: the file may have been swapped
+                # while this waited. A symlink must never be replaced.
+                if config_path.is_symlink() or (
+                    config_path.exists() and not config_path.is_file()
+                ):
+                    warning(
+                        f"Not approving the API key: {config_path} is not a "
+                        f"regular file."
+                    )
+                    return
+                config: dict = {}
+                if config_path.exists():
+                    loaded = self._load_json_object(config_path)
+                    if loaded is None:
+                        warning(
+                            f"Not approving the API key: {config_path} cannot "
+                            f"be read as JSON, so cswap leaves it as it is."
+                        )
+                        return
+                    config = loaded
+                updated = approved(config)
+                if updated != config:
+                    atomic_write_text(config_path, json.dumps(updated, indent=2))
+        except (ClaudeCodeLockTimeout, OSError) as e:
+            warning(f"Could not approve the API key in {config_path} ({e}).")
 
     @staticmethod
     def _account_changed_error(identifier: str, email: str) -> SessionError:
