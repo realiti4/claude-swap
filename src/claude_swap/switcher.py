@@ -5598,13 +5598,14 @@ class ClaudeAccountSwitcher:
         command line, which the caller has checked the sign-in against as
         that slot was when the command started.
 
-        A slot is the account's when the address and the organization match,
-        and so is the live login. When both sides also carry an account id,
-        the ids must agree: an address can pass to a new account, and the
-        switch's backup treats that one as a different account
-        (``_attribute_live_credential`` compares the id first), so its login
-        belongs neither in the slot nor over that live login. A slot without
-        an id gets the one that came back.
+        A slot is the account's when the address and the organization match.
+        When both sides also carry an account id, the ids must agree: an
+        address can pass to a new account, and the switch's backup treats that
+        one as a different account (``_attribute_live_credential`` compares
+        the id first), so its login belongs neither in the slot nor over that
+        live login. A slot without an id gets the one that came back. Whether
+        the account is the one Claude Code is using is
+        :meth:`_sign_in_is_live`.
 
         An existing slot's credential is its last write: a write that fails
         before it leaves the slot with the login it had, and nothing can fail
@@ -5645,13 +5646,7 @@ class ClaudeAccountSwitcher:
                 f"If that account no longer exists, run: cswap remove {slot}, "
                 "then cswap login"
             )
-        live = self._get_current_identity_triple()
-        is_live = (
-            live is not None
-            and live[:2] == (result.email, result.organization_uuid)
-            and (not live[2] or not result.account_uuid
-                 or live[2] == result.account_uuid)
-        )
+        is_live = self._sign_in_is_live(data, slot, result)
         if slot is None and is_live:
             return "unmanaged", None, True
         if (
@@ -5692,6 +5687,37 @@ class ClaudeAccountSwitcher:
         if slot is not None:
             self._write_account_credentials(account_num, result.email, credentials)
         return ("added" if slot is None else "updated"), account_num, is_live
+
+    def _sign_in_is_live(self, data: dict, slot: str | None, result) -> bool:
+        """Whether the signed-in account is the one Claude Code is using.
+
+        The login decides, as for a switch (:meth:`_active_slot`), not the
+        account ``.claude.json`` names: Claude Desktop's Code tab, signed in
+        to another account, can rename that label while the command line's
+        login stays. Going by the label, renewing the account Desktop named
+        would write it over the login in use.
+
+        A saved account is live when the live login is its slot's. An unsaved
+        one is live when the label names it and the live login is no saved
+        account's. Either way it is not live when the label names its address
+        and organization under another account id: that login belongs to
+        another account under the same address.
+        """
+        live = self._get_current_identity_triple()
+        if live is None:
+            return False
+        names_it = live[:2] == (result.email, result.organization_uuid)
+        if (
+            names_it
+            and live[2]
+            and result.account_uuid
+            and live[2] != result.account_uuid
+        ):
+            return False
+        active, _ = self._active_slot(data, live[:2], cached=False)
+        if slot is None:
+            return names_it and active is None
+        return active == slot
 
     def remove_account(self, identifier: str, assume_yes: bool = False) -> None:
         """Remove account from managed accounts.

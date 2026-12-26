@@ -697,3 +697,107 @@ def test_the_relogin_note_names_the_account_when_it_is_known():
     assert sentinel_note(USAGE_RELOGIN_REQUIRED).endswith("run: cswap login")
     assert sentinel_note(USAGE_API_KEY, 3) == SENTINEL_NOTES[USAGE_API_KEY]
     assert sentinel_note("some other state", 3) == "some other state"
+
+
+# -- a label another host rewrote --------------------------------------------
+#
+# Claude Desktop's Code tab, signed in to another account, renames the account
+# .claude.json names while the command line's login stays. The login decides
+# which account is in use, as it does for a switch.
+
+
+def _relabelled(temp_home: Path, *, label=A, stored=((1, A), (2, B))):
+    """The config names ``label`` while the live login is Account 2's (B)."""
+    s = _switcher(temp_home, live=label, stored=stored)
+    s._write_credentials(_creds("old2"))
+    return s
+
+
+def test_renewing_the_account_the_label_names_leaves_the_live_login_alone(
+    temp_home: Path, capsys
+):
+    s = _relabelled(temp_home)
+
+    with patch.object(s, "_activate_stored_login") as activate:
+        _login(s, _sign_in(*A), "1")
+
+    activate.assert_not_called()
+    assert s._read_account_credentials("1", "a@example.com") == _creds("new")
+    assert s._read_active_credentials().value == _creds("old2")
+    out = capsys.readouterr().out
+    assert "Updated credentials" in out
+    assert "now uses the new login" not in out
+
+
+def test_renewing_the_account_whose_login_is_live_rewrites_it_and_the_label(
+    temp_home: Path, capsys
+):
+    s = _relabelled(temp_home)
+
+    _login(s, _sign_in(*B), "2")
+
+    assert s._read_account_credentials("2", "b@example.com") == _creds("new")
+    assert s._read_active_credentials().value == _creds("new")
+    live = json.loads(s._get_claude_config_path().read_text(encoding="utf-8"))
+    assert live["oauthAccount"]["emailAddress"] == "b@example.com"
+    assert "now uses the new login" in capsys.readouterr().out
+
+
+def test_without_naming_it_the_account_whose_login_is_live_is_kept(
+    temp_home: Path, capsys
+):
+    s = _relabelled(temp_home)
+
+    with patch.object(s, "_activate_stored_login") as activate:
+        _login(s, _sign_in(*B))
+
+    activate.assert_not_called()
+    assert s._read_account_credentials("2", "b@example.com") == _creds("old2")
+    assert "the new sign-in was not saved" in capsys.readouterr().out
+
+
+def test_without_naming_it_the_account_the_label_names_is_renewed_as_idle(
+    temp_home: Path,
+):
+    s = _relabelled(temp_home)
+
+    with patch.object(s, "_activate_stored_login") as activate:
+        _login(s, _sign_in(*A))
+
+    activate.assert_not_called()
+    assert s._read_account_credentials("1", "a@example.com") == _creds("new")
+    assert s._read_active_credentials().value == _creds("old2")
+
+
+def test_an_unsaved_account_the_label_names_over_a_saved_login_is_added(
+    temp_home: Path, capsys
+):
+    """The label names C, which cswap does not hold, but the login is
+    Account 2's: C is not the account in use, so its sign-in is saved."""
+    s = _relabelled(temp_home, label=C)
+
+    _login(s, _sign_in(*C))
+
+    data = s._get_sequence_data()
+    assert data["accounts"]["3"]["email"] == "c@example.com"
+    assert s._read_account_credentials("3", "c@example.com") == _creds("new")
+    assert s._read_active_credentials().value == _creds("old2")
+    assert "Added" in capsys.readouterr().out
+
+
+def test_a_refreshed_live_login_is_known_by_the_account_ids_it_carries(
+    temp_home: Path,
+):
+    """Claude Code refreshed Account 2's login after cswap last copied it, so
+    no backup matches it; the account ids it carries still name Account 2."""
+    s = _relabelled(temp_home)
+    refreshed = json.loads(_creds("refreshed2"))
+    refreshed["claudeAiOauth"].update(accountUuid="u-b", organizationUuid="org-b")
+    s._write_credentials(json.dumps(refreshed))
+
+    with patch.object(s, "_activate_stored_login") as activate:
+        _login(s, _sign_in(*A), "1")
+
+    activate.assert_not_called()
+    assert s._read_account_credentials("1", "a@example.com") == _creds("new")
+    assert s._read_active_credentials().value == json.dumps(refreshed)
