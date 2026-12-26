@@ -23,6 +23,7 @@ from claude_swap.exceptions import (
     ClaudeSwitchError,
     ConfigError,
     CredentialReadError,
+    CredentialWriteError,
     LockError,
     SessionError,
     SignInError,
@@ -244,6 +245,10 @@ ERROR_NOTES = {
     "stash-unreadable": (
         "this slot's stashed successor is unreadable — unlock the keychain "
         "or fix the file, then retry; `cswap unclaimed` inspects it"
+    ),
+    "stash-write-failed": (
+        "a refreshed login set aside for this slot could not be written "
+        "back; fix the storage failure, then retry"
     ),
     "foreign-lineage": (
         "this slot's stored login is confirmed another account's: log in to "
@@ -668,6 +673,13 @@ class ClaudeAccountSwitcher:
         self._probe_verdicts: dict[
             tuple[str, str, str, str, str, str], bool
         ] = {}
+        # A consume-gate successor that no file holds yet: the last resort
+        # when neither the slot backup nor the unclaimed stash takes it (disk
+        # full, a read-only mount). Keyed by slot, with the fingerprint of
+        # the grant it replaced; dropped once a durable write lands.
+        # `_adopt_stashed_successor` checks it before any POST. In memory
+        # only, so it cannot outlive this process.
+        self._unpersisted: dict[str, tuple[str, str]] = {}
 
         # When each quarantined slot's session profile was last looked at for
         # a renewed login, and what was found, keyed by (slot, email). See
@@ -1530,6 +1542,12 @@ class ClaudeAccountSwitcher:
                 f"so whether Account-{account_num} has a newer login waiting "
                 "cannot be told. Nothing was changed. Retry once they are "
                 "readable again, or see `cswap unclaimed`."
+            ) from e
+        except CredentialWriteError as e:
+            raise ConfigError(
+                f"A login set aside for Account-{account_num} by an earlier "
+                "refresh could not be saved to it. Nothing was changed. Fix "
+                "the storage failure, then retry."
             ) from e
         return adopted or creds
 
@@ -2986,6 +3004,9 @@ class ClaudeAccountSwitcher:
         """Body of ``consume_backup_grant``; caller holds the consume lock."""
         from claude_swap.session import (
             is_session_stale,
+            mark_session_stale,
+            profile_is_quiescent,
+            read_config_dir_credentials,
             read_session_credentials,
             session_dir_for,
             session_identity_drifted,
@@ -3034,6 +3055,18 @@ class ClaudeAccountSwitcher:
                         "deferring the refresh.", account_num, exc_info=True,
                     )
                     return oauth.RefreshOutcome(None, "stash-unreadable")
+                except CredentialWriteError:
+                    # Distinct from the read failure above: the successor
+                    # IS readable, it just could not be written
+                    # back to the store. A keychain-unlock remedy would be
+                    # the wrong advice here: the fault is the write, not
+                    # the read.
+                    self._logger.info(
+                        "Account %s's set-aside successor could not be "
+                        "written back; deferring the refresh.",
+                        account_num, exc_info=True,
+                    )
+                    return oauth.RefreshOutcome(None, "stash-write-failed")
                 if adopted_creds is not None:
                     current = adopted_creds
                 if not current:
@@ -3195,6 +3228,47 @@ class ClaudeAccountSwitcher:
             "Refresh starting for account %s (%s).",
             account_num, _fingerprint_head(consumed_fp),
         )
+        # Everything the handling of a successor needs is set up before the
+        # POST, so that only the check of its answer stands between the
+        # server spending the grant and the try that protects the successor.
+        stashed_reason = ""
+        early_entry_id: str | None = None
+        slot_took_successor = False
+
+        def successor_landed() -> None:
+            # A durable write holds it now: drop the placeholder, and the
+            # copy in memory, which kept past this would be written back over
+            # an older backup restored later.
+            if early_entry_id is not None:
+                self._retire_stash_entry(early_entry_id, account_num)
+            if self._unpersisted.get(account_num) == (
+                consumed_fp, result.credentials
+            ):
+                del self._unpersisted[account_num]
+
+        def stash_successor(reason: str, note: str) -> None:
+            # A consumed generation is never discarded: park the successor
+            # where the next gate pass adopts it (see
+            # ``_adopt_stashed_successor``; ``consumedFp`` is the adoption
+            # key: the generation this successor superseded). Retiring the
+            # placeholder only AFTER this write lands means a failure here
+            # leaves the placeholder as the surviving copy, never neither.
+            self._store._write_unclaimed_credential(
+                result.credentials,
+                {
+                    "reason": reason,
+                    "configSlot": account_num,
+                    "consumedFp": consumed_fp,
+                    "fingerprint": oauth.credential_fingerprint(
+                        result.credentials
+                    ),
+                },
+            )
+            nonlocal stashed_reason
+            stashed_reason = reason
+            self._logger.warning(note, account_num)
+            successor_landed()
+
         result = oauth.try_refresh_oauth_credentials(
             refresh_input, timeout_s=oauth.GATE_REFRESH_TIMEOUT_S,
             condemned=lambda fp: self._confirmed_foreign(account_num, email, fp),
@@ -3210,30 +3284,43 @@ class ClaudeAccountSwitcher:
             # strike.
             return dataclasses.replace(result, consumed_fp=consumed_fp)
 
-        stashed_reason = ""
-
-        def stash_successor(reason: str, note: str) -> None:
-            # A consumed generation is never discarded: park the successor
-            # where the next gate pass adopts it (see
-            # ``_adopt_stashed_successor``; ``consumedFp`` is the adoption
-            # key — the generation this successor superseded).
-            self._store._write_unclaimed_credential(
-                result.credentials,
-                {
-                    "reason": reason,
-                    "configSlot": account_num,
-                    "consumedFp": consumed_fp,
-                    "fingerprint": oauth.credential_fingerprint(
-                        result.credentials
-                    ),
-                },
-            )
-            nonlocal stashed_reason
-            stashed_reason = reason
-            self._logger.warning(note, account_num)
-
-        outcome_creds = result.credentials
         try:
+            # The grant is spent once the server answers, and its successor
+            # is on no disk until one of the writes below lands. So a
+            # placeholder is stashed first, before the slot lock, and retired
+            # once the slot or a reasoned stash holds the successor. An
+            # interrupt inside this try stashes it before it propagates.
+            # Where the successor can still be lost: an interrupt between the
+            # server's answer and this try (in the request function or the
+            # check above); and the process ending before any write lands (a
+            # signal with no handler, a frozen daemon thread, or storage that
+            # takes none).
+            outcome_creds = result.credentials
+            try:
+                early_entry_id = self._store._write_unclaimed_credential(
+                    result.credentials,
+                    {
+                        "reason": "consume-gate-post-window",
+                        "configSlot": account_num,
+                        "consumedFp": consumed_fp,
+                        "fingerprint": oauth.credential_fingerprint(
+                            result.credentials
+                        ),
+                    },
+                )
+            except Exception:
+                self._logger.warning(
+                    "Could not stash account %s's successor immediately "
+                    "after the refresh POST; the kill window is unbounded "
+                    "for this pass.", account_num, exc_info=True,
+                )
+            finally:
+                # No entry on disk: this process holds the successor, so no
+                # exit below, an interrupt included, leaves it stored nowhere.
+                if early_entry_id is None:
+                    self._unpersisted[account_num] = (
+                        consumed_fp, result.credentials
+                    )
             try:
                 with FileLock(self.lock_file):
                     store_now, store_unreadable = (
@@ -3282,6 +3369,7 @@ class ClaudeAccountSwitcher:
                         self._write_account_credentials(
                             account_num, email, result.credentials
                         )
+                        slot_took_successor = True
                         self._logger.info(
                             "Refresh for account %s saved its successor (%s).",
                             account_num,
@@ -3289,6 +3377,7 @@ class ClaudeAccountSwitcher:
                                 oauth.credential_fingerprint(result.credentials)
                             ),
                         )
+                        successor_landed()
             except LockError:
                 # The grant IS consumed — the successor must survive even
                 # though the persist lock is unavailable. The token works;
@@ -3302,8 +3391,8 @@ class ClaudeAccountSwitcher:
             # The grant IS consumed and callers (the thread-pooled collect
             # pass) promise never to raise: a persist OR stash failure must
             # not escape. Last resort is the stash; if that also fails
-            # (same-dir I/O error, e.g. disk full), the successor survives
-            # only in this return value — say so loudly.
+            # (same-dir I/O error, e.g. disk full), the successor is held
+            # by this process alone, so say so loudly.
             self._logger.warning(
                 "Persisting account %s's refreshed credential failed; "
                 "stashing instead.", account_num, exc_info=True,
@@ -3315,17 +3404,107 @@ class ClaudeAccountSwitcher:
                     "successor stashed for the next pass.",
                 )
             except Exception:
-                # Both the persist and the stash failed. stash_successor sets
-                # stashed_reason after its write, so a raising write left it
-                # empty and the guard below reported success on a spent grant
-                # with nothing stashed.
-                stashed_reason = "consume-gate-unpersisted"
-                self._logger.error(
-                    "Account %s's consumed successor could not be persisted "
-                    "or stashed — it survives only for this pass. Fix the "
-                    "storage failure, then `cswap login %s` if the slot "
-                    "strikes.", account_num, account_num, exc_info=True,
+                if early_entry_id is not None:
+                    # The reasoned stash write failed, but the placeholder
+                    # written before the slot lock already landed on disk
+                    # with these exact bytes and
+                    # `consumed_fp`: the successor is NOT lost, only the
+                    # more specific entry failed to replace it. Keep a
+                    # demoting reason other than `consume-gate-unpersisted`
+                    # so the caller still reports `stashed=True`
+                    # (session.py reads it).
+                    stashed_reason = "consume-gate-persist-failed"
+                    self._logger.warning(
+                        "Account %s's reasoned stash write failed after a "
+                        "persist failure; the placeholder written before "
+                        "the slot lock already holds the successor; "
+                        "nothing lost, the next pass adopts it.",
+                        account_num, exc_info=True,
+                    )
+                else:
+                    # Both the persist and the stash failed, and no
+                    # placeholder landed either. The placeholder's `finally`
+                    # kept the successor in process memory, so
+                    # `_adopt_stashed_successor` can still write it back on a
+                    # later pass in THIS process. The reason is set here
+                    # because `stash_successor` sets it only after its write.
+                    stashed_reason = "consume-gate-unpersisted"
+                    self._logger.error(
+                        "Account %s's consumed successor could not be "
+                        "persisted or stashed. It survives only while this "
+                        "process runs. Fix the storage failure, then `cswap "
+                        "login %s` if the slot strikes.",
+                        account_num, account_num, exc_info=True,
+                    )
+        except BaseException:
+            # The grant IS consumed (the POST above already happened), and
+            # `except Exception` above cannot see this: a Ctrl-C or
+            # SystemExit while the FileLock is held or the store is read is
+            # a BaseException, not an Exception. Stash before it propagates
+            # (same last resort as the branch above), then re-raise so the
+            # interrupt still reaches the caller unchanged.
+            try:
+                stash_successor(
+                    "consume-gate-interrupted",
+                    "Account %s's refresh grant was consumed but an "
+                    "interrupt raced the persist; successor stashed for "
+                    "the next pass.",
                 )
+            except BaseException:
+                # BaseException, not Exception: a SECOND Ctrl-C landing
+                # while this stash attempt is itself blocked (a contended
+                # stash-manifest lock) is invisible to a plain `except
+                # Exception` here: the same gap this whole arm exists to
+                # close. Do not let it replace the ORIGINAL interrupt below;
+                # only log.
+                if early_entry_id is not None:
+                    # The placeholder written before the slot lock already
+                    # landed with these exact bytes: the second interrupt
+                    # only stopped the more specific reasoned stash. The next
+                    # pass adopts the successor.
+                    self._logger.warning(
+                        "Account %s's second interrupt stopped the "
+                        "reasoned stash, but the placeholder written "
+                        "before the slot lock already holds the "
+                        "successor; the next pass adopts it.",
+                        account_num, exc_info=True,
+                    )
+                else:
+                    self._logger.error(
+                        "Account %s's consumed successor could not be "
+                        "stashed before an interrupt propagated. It "
+                        "survives only while this process runs. Fix the "
+                        "storage failure, then `cswap login %s` if the "
+                        "slot strikes.",
+                        account_num, account_num, exc_info=True,
+                    )
+            raise
+        finally:
+            # The slot missed the successor, and `setup_session` checks a
+            # profile for reuse before the gate that would adopt it.
+            if not slot_took_successor:
+                fault = None
+                try:
+                    sdir = session_dir_for(self.backup_dir, account_num, email)
+                    unmarked = (
+                        oauth.credential_fingerprint(result.credentials)
+                        != consumed_fp
+                        and profile_is_quiescent(sdir)
+                        and oauth.credential_fingerprint(
+                            read_config_dir_credentials(
+                                str(sdir), strict_keychain=True
+                            )
+                        ) == consumed_fp
+                        and not mark_session_stale(sdir)
+                    )
+                except Exception as e:
+                    unmarked, fault = True, e
+                if unmarked:
+                    self._logger.error(
+                        "Account %s's session profile could not be marked "
+                        "stale; it may stay reusable on a spent grant if the "
+                        "persist fails.", account_num, exc_info=fault,
+                    )
         if stashed_reason in _DEMOTING_STASH_REASONS:
             # The successor is parked, not persisted: the slot still holds the
             # generation whose grant we just spent. Callers read `error is
@@ -3387,9 +3566,10 @@ class ClaudeAccountSwitcher:
     def _retire_stash_entry(self, entry_id: str, account_num: str) -> None:
         """Drop one stash entry as housekeeping. Never fatal.
 
-        Every call site is inside the adopt scan, and the one that matters
-        runs AFTER ``_write_account_credentials`` has already advanced the
-        slot. ``_remove_unclaimed_credential`` can raise there -- its manifest
+        Every call site is in the adopt scan, or in the gate once a durable
+        write holds the successor. The one that matters runs AFTER
+        ``_write_account_credentials`` has already advanced the slot.
+        ``_remove_unclaimed_credential`` can raise there -- its manifest
         rewrite ends in ``atomic_write_json`` (``OSError`` on a full disk or a
         read-only mount) under a lock that can time out (``LockError``) -- and
         a raise escaping a COMPLETED adoption is read by
@@ -3413,18 +3593,52 @@ class ClaudeAccountSwitcher:
     def _adopt_stashed_successor(
         self, account_num: str, email: str, current: str
     ) -> str | None:
-        """Complete a prior gate's failed persist from the unclaimed stash.
+        """Complete a prior pass's failed persist from the unclaimed stash.
 
-        A stash entry records ``consumedFp`` — the generation its credential
-        superseded. When the slot still stores exactly that generation, the
-        stored rt is already consumed and the stash holds its live
-        successor: write it back (the pending persist) and drop the entry.
-        Returns the adopted credentials, or None when nothing applies.
-        Caller holds the slot FileLock.
+        ``current`` is the caller's read of the slot backup, and no caller
+        proves ownership before the call: the proof is this function's OWN
+        match, verdict-free in both its forms: the in-memory CAS
+        (``pending[0] == cur_fp``) or the on-disk scan's own row
+        (``configSlot`` names this slot, ``consumedFp`` == ``cur_fp``). A
+        stash entry records ``consumedFp``, the generation its credential
+        superseded. When ``current`` fingerprints to exactly that generation,
+        the stored rt is already consumed and the stash holds its live
+        successor: write it back (the pending persist) and drop the entry. Returns the adopted
+        credentials, or None when nothing applies. Caller holds the slot FileLock.
         """
         cur_fp = oauth.credential_fingerprint(current)
         if not cur_fp:
             return None
+        # A successor that could not be persisted to disk at all (see
+        # `_consume_backup_grant_locked`'s both-fail arm) survives only in
+        # this process's memory. Try it first, before any POST: the slot
+        # still holding the generation it superseded means writing it back
+        # IS the pending persist, same as an on-disk stash entry. A second
+        # write failure means the storage fault is still live -- defer
+        # rather than fall through to POST the slot's already-spent
+        # generation again.
+        pending = self._unpersisted.get(account_num)
+        if pending is not None and pending[0] == cur_fp:
+            try:
+                self._write_account_credentials(account_num, email, pending[1])
+            except Exception:
+                # A WRITE failure, not a read one: the successor is sitting
+                # right here in memory, readable. Its own exception type so
+                # callers don't conflate it with an unreadable on-disk
+                # stash (a keychain-unlock remedy is the wrong advice for a
+                # storage write fault).
+                raise CredentialWriteError(
+                    f"account {account_num}'s in-memory successor could not "
+                    "be persisted; deferring adoption rather than "
+                    "discarding its generation"
+                ) from None
+            del self._unpersisted[account_num]
+            self._logger.info(
+                "Adopted account %s's in-memory successor: the stored "
+                "generation was already consumed by a gate pass that could "
+                "not persist it to disk.", account_num,
+            )
+            return pending[1]
         # A row that is merely unreadable THIS instant (locked keychain,
         # transient EIO) must not abort the scan before a later, readable
         # sibling on the same generation is tried (repeated persist-failures
@@ -3544,7 +3758,13 @@ class ClaudeAccountSwitcher:
             # cannot raise past its own store write. Open-coding the split
             # here made this one call site safe and left the other two — the
             # resync and the post-POST persist — carrying the defect.
-            self._write_account_credentials(account_num, email, creds)
+            try:
+                self._write_account_credentials(account_num, email, creds)
+            except Exception as e:
+                raise CredentialWriteError(
+                    f"account {account_num}'s stashed successor could not be "
+                    "written back; it stays stashed"
+                ) from e
             # Housekeeping, and non-fatal for the same reason: the slot is
             # advanced, so a raise would report a failed refresh for a
             # credential the store holds. A stale row is retried next pass or

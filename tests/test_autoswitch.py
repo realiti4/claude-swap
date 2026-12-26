@@ -7796,6 +7796,20 @@ class TestFreshenRoutesThroughGate:
             status = harness.engine._freshen_target("2", "b@example.com")
         assert status == "transient"
 
+    def test_a_failed_write_back_is_not_reported_as_network_trouble(
+        self, temp_home
+    ):
+        from claude_swap import oauth as oauth_mod
+
+        harness = EngineHarness(temp_home)
+        harness.seed(2, "b@example.com", expires_at=1)
+        with patch.object(
+            harness.switcher, "consume_backup_grant",
+            return_value=oauth_mod.RefreshOutcome(None, "stash-write-failed"),
+        ):
+            status = harness.engine._freshen_target("2", "b@example.com")
+        assert status == "stash-write-failed"
+
     def test_freshen_calls_consume_gate(self, temp_home, monkeypatch):
         from claude_swap import oauth as oauth_mod
         harness = EngineHarness(temp_home)

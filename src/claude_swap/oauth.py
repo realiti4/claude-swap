@@ -350,8 +350,8 @@ class RefreshOutcome:
     # Did the consumed successor actually reach the stash? Only meaningful on
     # a demoted (`transient` WITH credentials) outcome from the consume gate.
     # False there means the `consume-gate-unpersisted` corner: BOTH the
-    # persist and the stash write failed, so the successor survives only in
-    # `credentials` and retrying POSTs the spent predecessor. Callers that
+    # persist and the stash write failed, so no file holds the successor, and
+    # a retry from a new process POSTs the spent predecessor. Callers that
     # tell the user what to do next must not promise a stash that never
     # happened.
     stashed: bool = False
@@ -1617,6 +1617,7 @@ def fetch_usage(access_token: str) -> dict | None:
 # `live-login` is the gate declining a grant the live login also holds.
 _DETERMINISTIC_REFRESH_ERRORS = (
     "store-unmirrored", "invalid_client", "consume-busy", "stash-unreadable",
+    "stash-write-failed",
     "foreign-lineage",
     "live-login",
 )
