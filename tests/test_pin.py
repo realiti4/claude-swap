@@ -899,7 +899,6 @@ def test_add_of_the_pinned_account_keeps_what_the_config_says_of_it(machine):
 def test_a_store_emptied_during_a_usage_pass_gets_the_stored_login_back(
     machine, usage
 ):
-    usage.return_value = oauth.RefreshOutcome(login("a", 2), None)
     machine.leave_in_store("")
 
     machine.s._fetch_active_usage(
