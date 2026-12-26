@@ -365,13 +365,11 @@ def _dead_ports(ports: set, timeout: float) -> set:
 def undo_wiring(
     switcher, *, dead_only: bool = False, connect_timeout: float = 2.0,
     lock_timeout: float | None = None,
-) -> dict | None:
-    """Put each wired config's env back as it was before the package wired it.
+) -> bool:
+    """Put back each config's env from before its wiring; True if one was.
 
     ``dead_only`` leaves a wiring whose port answers, or cannot be read.
-    ``lock_timeout`` is the wait for each config's lock. None when there was
-    nothing to do, else what may still be the pin's: the keys left in the configs
-    taken on, and ``[]`` for a config that cannot be read."""
+    ``lock_timeout`` is the wait for each config's lock."""
     found = [path for path in _configs()
              if _wiring(switcher, path, _read(path) or {})]
     ports: dict = {}
@@ -379,6 +377,7 @@ def undo_wiring(
         ports = {path: _port(path) for path in found}
         dead = _dead_ports({p for p in ports.values() if p}, connect_timeout)
         found = [path for path in found if ports[path] in dead]
+    undone = False
     for path in found:
         try:
             with proper_lockfile(
@@ -398,6 +397,7 @@ def undo_wiring(
                 if not new["env"]:
                     del new["env"]
                 switcher._write_json(path, new)
+                undone = True
                 # Only after the config. Emptied, not deleted: the package
                 # reads a missing receipt as "look in the config".
                 receipt = _receipt(switcher, path)
@@ -405,9 +405,7 @@ def undo_wiring(
                 switcher._write_json(receipt, {_WIRE_MARK: []})
         except Exception as e:  # noqa: BLE001 - never skip the other config
             _logger.warning("%s could not be unwired: %s", path, _safe(e))
-    left = {path: keys for path, keys in _port_keys().items()
-            if path in found or not keys}
-    return left if found or left else None
+    return undone
 
 
 def undo_before_launch(switcher) -> None:
@@ -463,7 +461,8 @@ def _name_configs(switcher, pinned: list) -> list:
 
 def _may_name(left: list) -> str:
     return (f"{' and '.join(map(str, left))} may still name the pinned account "
-            "as logged in: switch to another account and back")
+            "as logged in: in a terminal that uses that config, switch to "
+            "another account and back")
 
 
 def _drop_record(switcher, everywhere: bool) -> None:
@@ -594,12 +593,13 @@ def run(
         if answer:
             print(answer[1])
         else:
-            left = undo_wiring(switcher, dead_only=True)
+            undone = undo_wiring(switcher, dead_only=True)
             print(
-                "Nothing to heal" if left is None else
-                "A cloud pin wiring may be left that could not be removed; "
-                "run `cswap pin --heal --debug` for the reason" if left else
-                "Removed a cloud pin wiring whose proxy was gone")
+                "A cloud pin wiring is left: its proxy still answers, or it "
+                "could not be undone. `cswap pin --clear` removes it or says "
+                "how" if _port_keys() else
+                "Removed a cloud pin wiring whose proxy was gone"
+                if undone else "Nothing to heal")
     elif clear:
         ok, message = clear_pin(switcher, everywhere)
         print(message)

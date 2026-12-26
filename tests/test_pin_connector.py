@@ -388,23 +388,31 @@ def test_a_config_that_cannot_be_named_leaves_the_pin_standing(
     ran.assert_not_called()
 
 
+@pytest.mark.parametrize("profiles", ["one", "two"])
 def test_a_name_that_could_not_be_corrected_at_the_end_says_to_switch(
-        machine, monkeypatch):
+        machine, temp_home, monkeypatch, profiles):
     """A second clear would no longer know whose name it was."""
-    def write_back(path):
-        machine.name_in_config("b")
+    path = get_default_global_config_path()
+    if profiles == "two":
+        second_profile(
+            machine, temp_home, monkeypatch, named_as="c", signed_in="c")
+
+    def write_back(_path):
+        machine.s._write_json(
+            path, read(path) | {"oauthAccount": identity("b")})
         hold_lock(path)
 
     packages_clear(machine, monkeypatch, write_back)
     ok, message = pin.clear_pin(machine.s)
     assert ok is False
-    assert "may still name" in message
-    assert "switch to another account and back" in message
+    assert f"{path} may still name" in message
+    assert ("in a terminal that uses that config, switch to another account "
+            "and back") in message
     assert "pin --clear" not in message
     assert not memo(machine).exists()
 
-    # Following it: A is logged in, so a switch to A alone writes nothing.
-    path = machine.s._get_claude_config_path()
+    # Following it: A is logged in there, and a switch to A writes nothing.
+    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
     (path.parent / (path.name + ".lock")).rmdir()
     machine.s.switch_to("3")
     machine.s.switch_to("1")
@@ -435,8 +443,8 @@ def test_a_name_written_back_is_corrected_before_a_wiring_is_reported(
 
     assert ok is False and "still leads to the pin" in message
     assert named(path) == identity("a" if over and not held else "b")
-    switch = f"{path} may still name the pinned account as logged in: switch to"
-    assert (switch in message) is held
+    said = f"{path} may still name the pinned account as logged in"
+    assert (said in message) is held
 
 
 def test_a_config_damaged_during_the_clear_is_to_be_repaired(
@@ -486,23 +494,32 @@ def test_a_damaged_config_keeps_the_receipt_that_undoes_its_wiring(
     assert read(path)["env"] == RESTORED
 
 
-@pytest.mark.parametrize("damaged", ["before the command", "before its lock"])
-def test_heal_does_not_call_a_config_it_could_no_longer_read_unwired(
-        machine, port, monkeypatch, capsys, damaged):
-    path = wire(machine, port())
-    if damaged == "before the command":
+@pytest.mark.parametrize("case, says", [
+    ("dead port", "Removed a cloud pin wiring"),
+    ("no receipt", "A cloud pin wiring is left"),
+    ("live port", "A cloud pin wiring is left"),
+    ("damaged before the command", "A cloud pin wiring is left"),
+    ("damaged before its lock", "A cloud pin wiring is left"),
+    ("nothing wired", "Nothing to heal"),
+])
+def test_heal_says_whether_a_wiring_is_left(
+        machine, port, monkeypatch, capsys, case, says):
+    path = machine.s._get_claude_config_path()
+    if case != "nothing wired":
+        wire(machine, port(live=case == "live port"))
+    if case == "no receipt":
+        pin._receipt(machine.s, path).unlink()
+    elif case == "damaged before the command":
         path.write_text("{")
-    else:
+    elif case == "damaged before its lock":
         # Between the probe of its port and its lock.
         monkeypatch.setattr("time.sleep", lambda _s: path.write_text("{"))
-    assert pin.run(machine.s, None, heal_only=True) == 0
-    said = capsys.readouterr().out
-    assert "may be left that could not be removed" in said
 
-
-def test_heal_finds_nothing_in_a_config_that_is_not_wired(machine, capsys):
     assert pin.run(machine.s, None, heal_only=True) == 0
-    assert capsys.readouterr().out == "Nothing to heal\n"
+
+    assert capsys.readouterr().out.startswith(says)
+    if case == "dead port":
+        assert read(path)["env"] == RESTORED
 
 
 @pytest.mark.parametrize("fault", ["no receipt", "unreadable receipt", "held"])
