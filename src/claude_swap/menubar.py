@@ -933,7 +933,7 @@ def run(switcher) -> int:
         def _detect_active_change(self):
             # Reflect account switches from any source (menu, CLI, auto engine)
             # within ~1s. A switch rewrites the account ~/.claude.json names,
-            # and reading that is cheap -- no Keychain or usage API -- so we can
+            # and that is cheap (no usage API, Keychain only under a pin), so we can
             # do it on every tick. We gate the read on the file's mtime (a cheap
             # stat) so a large config isn't parsed each second, and only kick a
             # refresh when the named email actually changed (Claude Code rewrites

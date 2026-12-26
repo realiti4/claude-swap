@@ -4102,7 +4102,8 @@ class ClaudeAccountSwitcher:
         config_path = self._get_claude_config_path()
         if not config_path.exists():
             return None
-        named = self._identity_triple_of(self._read_json(config_path))
+        config = self._read_json(config_path)
+        named = self._identity_triple_of(config)
         if named is None or not pin.stands(self):
             return named
         data = self._get_sequence_data() or {}
@@ -4110,7 +4111,14 @@ class ClaudeAccountSwitcher:
         if slot is None:
             return pin.UNKNOWN
         row = data["accounts"][slot]
-        return tuple(row.get(k) or "" for k in ("email", "organizationUuid", "uuid"))
+        known = tuple(row.get(k) or "" for k in ("email", "organizationUuid", "uuid"))
+        if known[2]:
+            return known
+        # An older row: ``add`` must not store an empty id over a real one.
+        text = self._config_naming_slot(json.dumps(config), slot, known[0])
+        found = self._identity_triple_of(json.loads(text))
+        # A failed read leaves the pin's name, which is not this slot's.
+        return found if found[:2] == known[:2] else known
 
     @staticmethod
     def _identity_triple_of(data: dict | None) -> tuple[str, str, str] | None:
@@ -4947,9 +4955,7 @@ class ClaudeAccountSwitcher:
         if named[:2] != (email, org_uuid):
             data["oauthAccount"] = {}  # nothing of the pinned account
             slot = self._find_account_slot(self._get_sequence_data(), email, org_uuid)
-            if slot:
-                bare = json.dumps(data)
-                data = json.loads(self._config_naming_slot(bare, slot, email))
+            data = json.loads(self._config_naming_slot(json.dumps(data), slot, email))
         data["oauthAccount"].update(
             emailAddress=email, organizationUuid=org_uuid, accountUuid=account_uuid
         )
@@ -9429,6 +9435,7 @@ class ClaudeAccountSwitcher:
     ) -> bool:
         """Advance the owning slot's backup when the displaced live credential
         is its newer generation. Returns whether the backup was written.
+        Under a pin also for a recorded slot only the server places it in.
 
         The ``"foreign"`` verdict is uuid-positive ownership by
         ``foreign_slot``, and that slot's stored lineage differs (otherwise it
@@ -9772,8 +9779,9 @@ class ClaudeAccountSwitcher:
                 # managed slot as the outgoing one only with a resolved lookup
                 # or a backup that matches the live bytes.
                 # A login nobody can place is judged against the recorded slot.
+                unplaced = current_identity == pin.UNKNOWN[:2]
                 if (
-                    current_identity != pin.UNKNOWN[:2]
+                    not (unplaced and current_account in data["accounts"])
                     and candidate_slot != current_account
                     and (
                         candidate_slot is None
@@ -10047,9 +10055,20 @@ class ClaudeAccountSwitcher:
                         "credentials unchanged)"
                     )
                 else:  # own-family / own-rotated
-                    self._write_account_credentials(
-                        current_account, current_email, original_creds
-                    )
+                    if kind == "own-rotated" and unplaced:
+                        # Only the server places it here, and the slot may
+                        # hold a later sign-in.
+                        self._stash_live_credential(
+                            original_creds, kind, current_account,
+                            provenance.get("resolved"),
+                        )
+                        self._rescue_foreign_successor(
+                            current_account, data, original_creds
+                        )
+                    else:
+                        self._write_account_credentials(
+                            current_account, current_email, original_creds
+                        )
                     self._write_account_config(
                         current_account, current_email, original_config
                     )

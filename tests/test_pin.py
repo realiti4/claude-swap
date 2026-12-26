@@ -408,7 +408,57 @@ def test_a_forced_switch_pairs_no_slot_with_an_unknown_login(
 
     result = machine.s.switch_to("3", json_output=True, force=True)
 
-    assert result["from"] == {"number": None, "email": "unknown"}
+    assert result["from"] == {"number": None, "email": "an unknown account"}
+
+
+def test_switch_goes_ahead_once_the_recorded_slot_is_removed(
+    machine, monkeypatch
+):
+    monkeypatch.setattr(LOOKUP, silent)
+    live = login("a", 2)
+    machine.s._write_credentials(live)
+    machine.s.remove_account("1", assume_yes=True)
+    before = machine.stored()
+
+    machine.s.switch_to("3")
+
+    assert token_of(machine.s._read_credentials()) == "rt-c-1"
+    assert token_of(live) in machine.set_aside()
+    assert machine.stored() == before
+
+
+def test_a_switch_still_stores_a_setup_tokens_shared_fields(machine):
+    """No lineage places it (the shared fields moved), so only the server does,
+    and it has no expiry to be newer by."""
+    token = {"claudeAiOauth": {"accessToken": "at-a-1"}}
+    machine.store("a", json.dumps(token))
+    live = json.dumps(token | {"mcpOAuth": {"server": {}}})
+    machine.s._write_credentials(live)
+
+    machine.s.switch_to("3")
+
+    assert machine.s._read_account_credentials("1", "a@example.com") == live
+
+
+@pytest.mark.parametrize("target", ["1", "3"])
+@pytest.mark.parametrize("generation", [2, 12], ids=["older", "newer"])
+def test_a_switch_keeps_the_newer_of_the_live_login_and_a_later_sign_in(
+    machine, generation, target
+):
+    """Only the server can say the live login is A's, and A was signed in
+    again (generation 9) while it was live."""
+    live = login("a", generation)
+    machine.s._write_credentials(live)
+    with patch("claude_swap.signin.run", return_value=sign_in("a")):
+        machine.s.login_account("1", open_browser=True)
+
+    machine.s.switch_to(target)
+
+    kept = f"rt-a-{max(generation, 9)}"
+    assert machine.backup("1")["refreshToken"] == kept
+    assert token_of(live) in machine.set_aside()
+    assert token_of(machine.s._read_credentials()) == (
+        kept if target == "1" else "rt-c-1")
 
 
 @pytest.mark.parametrize("recorded", ["a", "b"])
@@ -610,9 +660,9 @@ def test_nobody_is_named_without_a_proof(machine, monkeypatch, temp_home, case):
         monkeypatch.setattr(
             machine.s, "_read_active_credentials", lambda: reads[case])
 
-    assert machine.who_is_live() == "unknown"
+    assert machine.who_is_live() == "an unknown account"
     assert machine.s.status(json_output=True)["active"] == {
-        "email": "unknown", "managed": False}
+        "email": "an unknown account", "managed": False}
 
 
 def test_a_logged_out_config_names_nobody(machine):
@@ -624,7 +674,7 @@ def test_a_logged_out_config_names_nobody(machine):
 def test_a_pin_before_the_first_account_names_nobody(machine):
     machine.s.sequence_file.unlink()
 
-    assert machine.who_is_live() == "unknown"
+    assert machine.who_is_live() == "an unknown account"
 
 
 def test_after_a_clear_the_name_is_believed_and_the_ids_are_not(
@@ -699,6 +749,37 @@ def test_add_names_the_rosters_uuid_over_a_stored_config(
     named = json.loads(machine.stored()[2]["1"])["oauthAccount"]
     assert named == identity("a") | {
         "displayName": "Stored A", "accountUuid": recorded or ""}
+
+
+@pytest.mark.parametrize("slot", [None, 4])
+@pytest.mark.parametrize("who", ["a", "b"])  # b: the pinned account's own login
+def test_add_keeps_the_account_id_an_old_row_lacks(machine, who, slot):
+    data = machine.s._get_sequence_data()
+    del data["accounts"][SLOTS[who]]["uuid"]
+    machine.s._write_json(machine.s.sequence_file, data)
+    machine.s._write_credentials(login(who))
+
+    machine.s.add_account(slot=slot, assume_yes=True)
+
+    num = str(slot or SLOTS[who])
+    rows, _, configs = machine.stored()
+    assert json.loads(configs[num])["oauthAccount"]["accountUuid"] == f"uuid-{who}"
+    if slot:
+        assert rows[num]["uuid"] == f"uuid-{who}"
+
+
+def test_add_never_fills_a_missing_id_with_the_pinned_accounts(machine):
+    """The slot's stored config, where the id would come from, cannot be read."""
+    data = machine.s._get_sequence_data()
+    del data["accounts"]["1"]["uuid"]
+    machine.s._write_json(machine.s.sequence_file, data)
+    (machine.s.configs_dir / ".claude-config-1-a@example.com.json").write_bytes(
+        b"\xff")
+    machine.s._write_credentials(login("a"))
+
+    machine.s.add_account()
+
+    assert json.loads(machine.stored()[2]["1"])["oauthAccount"]["accountUuid"] == ""
 
 
 def test_add_of_the_pinned_account_keeps_what_the_config_says_of_it(machine):

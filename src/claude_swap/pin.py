@@ -18,7 +18,7 @@ PIN_IDENTITY_FILENAME = "pin-identity.json"
 PIN_CLEARED_FILENAME = "pin-cleared"
 
 # The live login fits no slot that can be proven.
-UNKNOWN = ("unknown", "", "")
+UNKNOWN = ("an unknown account", "", "")
 
 
 def has_run(switcher) -> bool:
