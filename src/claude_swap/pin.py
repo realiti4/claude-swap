@@ -551,14 +551,19 @@ def clear_pin(
     follows."""
     record = _raw_pin_record if everywhere else _pinned_email_now
     pinned = record(switcher)
+    names = _names(switcher, pinned) if pinned else _once_pinned(switcher)
     # A record can come from elsewhere than `cswap pin` here, and its account's
     # ids stay on logins after it: list it while the record still says which.
-    if pinned and not purging:
+    # A config's name can have what the roster's row lacks, an account id or an
+    # organization, and the undo may correct it: list what the configs say now,
+    # for the add guard and a second clear.
+    named = [current for path in _configs()
+             if names(current := (_read(path) or {}).get("oauthAccount"))]
+    if (pinned or named) and not purging:
         _list_at_clear(switcher, lambda: [_row_name(
-            switcher, switcher._find_account_slot(
-                switcher._get_sequence_data() or {}, *pinned))])
+            switcher, pinned and switcher._find_account_slot(
+                switcher._get_sequence_data() or {}, *pinned)), *named])
     before = wired_env_keys(switcher)
-    names = _names(switcher, pinned) if pinned else _once_pinned(switcher)
     logins = _login_names(switcher)
     asked = {}
     for path, login in logins.items():
@@ -574,12 +579,6 @@ def clear_pin(
     # goes by the receipt, and can take a proxy set since.
     if not env_keys_survive(before) and not held:
         pin_package.ask("clear_pin", switcher, everywhere)
-    # A name left can have what the roster's row lacks, an account id or an
-    # organization. The add guard and a second clear have to know it.
-    left = [raw.get("oauthAccount") for path in _still_named(names, logins)
-            if (raw := _read(path))]
-    if left and not purging:
-        _list_at_clear(switcher, lambda: left)
     try:
         _drop_record(switcher, everywhere)
         if everywhere:

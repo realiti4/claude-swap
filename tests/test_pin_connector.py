@@ -14,6 +14,7 @@ from unittest.mock import patch
 import pytest
 
 from claude_swap import claude_locks, cli, oauth, pin, signin
+from claude_swap.credentials import ActiveCredentials
 from claude_swap.exceptions import ClaudeSwitchError
 from claude_swap.locking import FileLock
 from claude_swap.session import SessionManager
@@ -1454,6 +1455,8 @@ def test_a_sign_in_as_the_left_name_leaves_another_accounts_login_live(
     said = capsys.readouterr().out
     assert "Updated credentials" in said
     assert "Claude Code now uses" not in said
+    # Said only where nothing shows whose the login is.
+    assert ("cswap switch 2 --force" in said) is not answers
 
 
 @pytest.mark.parametrize("by_number", [False, True])
@@ -1471,6 +1474,19 @@ def test_a_sign_in_as_the_account_in_use_under_a_left_name_knows_it_is(
         assert "rt-3n" in switcher._read_credentials()
     else:
         assert stored(switcher, "3") == before
+
+
+def test_a_sign_in_as_the_pinned_account_offers_no_switch(
+        switcher, monkeypatch, capsys):
+    """Under a pin the config's name is meant to differ from the login."""
+    switcher._write_json(
+        switcher._get_claude_config_path(), {"oauthAccount": who("2")})
+    sign_in(switcher, "rotated")
+    server(monkeypatch, {})
+
+    signs_in(switcher, monkeypatch, "2", "2")
+
+    assert "--force" not in capsys.readouterr().out
 
 
 def test_a_sign_in_as_the_left_names_own_login_replaces_it_on_the_servers_word(
@@ -1493,6 +1509,69 @@ def test_a_live_store_that_cannot_be_read_is_not_the_left_names_login(
 
     assert "rt-2n" in stored(switcher, "2")
     assert "Claude Code is using" not in capsys.readouterr().out
+
+
+# The second is what Claude Code leaves when a refresh is rejected.
+NO_TOKEN = {"signed out": "", "emptied": json.dumps(
+    {"claudeAiOauth": {"accessToken": "", "refreshToken": ""}})}
+
+
+def leave_no_token(switcher, how: str) -> str:
+    if NO_TOKEN[how]:
+        switcher._write_credentials(NO_TOKEN[how])
+    else:
+        sign_out(switcher)
+    return switcher._read_credentials()
+
+
+@pytest.mark.parametrize("by_number", [False, True])
+@pytest.mark.parametrize("store", NO_TOKEN)
+def test_a_sign_in_as_the_left_name_over_no_token_goes_live(
+        switcher, port, monkeypatch, capsys, store, by_number):
+    left_by_a_clear(switcher, port, monkeypatch, "3x")
+    leave_no_token(switcher, store)
+    # Without its number, only a login marked dead is replaced.
+    monkeypatch.setattr(switcher, "_slot_token_dead", lambda *_a: True)
+    capsys.readouterr()
+
+    signs_in(switcher, monkeypatch, "2", *["2"] * by_number)
+
+    assert "rt-2n" in switcher._read_credentials()
+    assert "Claude Code now uses" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("read_as", [
+    ActiveCredentials(None, False),
+    ActiveCredentials("", True, True),
+    ActiveCredentials(NO_TOKEN["emptied"], False, True),
+], ids=["read error", "keychain unavailable", "a fallback's"])
+def test_a_store_not_read_for_certain_is_not_taken_to_hold_no_token(
+        switcher, port, monkeypatch, read_as):
+    left_by_a_clear(switcher, port, monkeypatch, "3x")
+    before = leave_no_token(switcher, "signed out")
+    monkeypatch.setattr(switcher, "_read_active_credentials", lambda: read_as)
+
+    signs_in(switcher, monkeypatch, "2", "2")
+
+    assert switcher._read_credentials() == before
+    assert "rt-2n" in stored(switcher, "2")
+
+
+def test_a_clear_lists_the_account_id_only_the_config_had(
+        switcher, port, monkeypatch):
+    """The pinned row has no account id, and the clear corrects the name."""
+    data = read(switcher.sequence_file)
+    data["accounts"]["2"]["uuid"] = ""
+    switcher._write_json(switcher.sequence_file, data)
+    path = switcher._get_claude_config_path()
+    wire(switcher, path, port())
+    switcher._write_json(path, read(path) | {"oauthAccount": who("2")})
+    server(monkeypatch, {})
+
+    assert pin.run(switcher, None, clear=True) == 0
+
+    assert read(path)["oauthAccount"] == who("1")
+    assert ["uuid-2", "org-2"] in read(switcher.sequence_file)["everPinned"]
 
 
 def test_another_profile_spends_no_grant_the_default_login_holds_under_a_left_name(

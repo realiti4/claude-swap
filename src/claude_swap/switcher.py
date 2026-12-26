@@ -4114,6 +4114,15 @@ class ClaudeAccountSwitcher:
             return None
         return None if active.keychain_unavailable or active.degraded else active.value
 
+    def _live_holds_no_token(self) -> bool:
+        """Whether the live store, read for certain, holds no access or refresh
+        token: nothing stored, or both emptied by Claude Code."""
+        live = self._certain_live_login()
+        login = oauth.extract_oauth_data(live) if live else None
+        return live == "" or login is not None and not (
+            login.get("accessToken") or login.get("refreshToken")
+        )
+
     def _pin_stands(self) -> bool:
         """Whether an account is pinned, by the pin record or by the package:
         either can be there without the other."""
@@ -5696,6 +5705,7 @@ class ClaudeAccountSwitcher:
         # and the server may have to. It is asked here, before the locks.
         theirs: str | None = None  # the live login, confirmed as the name's
         not_theirs: str | None = None
+        unproven = False  # the name is this account's; the login may not be
         named = self._get_current_account()
         if named is not None and self._name_is_a_pins(named):
             data = self._get_sequence_data() or {}
@@ -5711,6 +5721,8 @@ class ClaudeAccountSwitcher:
                     account.get("organizationUuid", "") or "",
                 ):
                     not_theirs = asked
+            elif confirmed is None:
+                unproven = identity == named and not self._pin_named(named)
 
         activation_error: Exception | None = None
         activation_warnings: list[str] = []
@@ -5783,6 +5795,11 @@ class ClaudeAccountSwitcher:
         print(f"{accent('Updated credentials')} for Account {account_num} ({who}).")
         if is_live:
             print(dimmed("Claude Code now uses the new login."))
+        elif unproven:
+            print(dimmed(
+                "Claude Code's own login was not changed; to replace it, run: "
+                f"cswap switch {account_num} --force"
+            ))
         if target is None:
             print(dimmed(self._OTHER_ACCOUNT_HINT))
 
@@ -5862,7 +5879,11 @@ class ClaudeAccountSwitcher:
             and (not live[2] or not result.account_uuid
                  or live[2] == result.account_uuid)
         )
-        if live is not None and self._name_is_a_pins(live[:2]):
+        if live is not None and (
+            self._pin_named(live[:2])
+            # A left name stands over a store with no token to lose.
+            or self._name_is_a_pins(live[:2]) and not self._live_holds_no_token()
+        ):
             # The config's name is a pin's: the login says who is live. A name
             # a clear left has no switch's record behind it, only proof.
             behind = (
