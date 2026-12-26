@@ -490,59 +490,64 @@ def clear_pin(switcher, everywhere: bool = False) -> tuple[bool, str]:
 
     Under the roster lock, so that no switch comes between a login read and the
     name written for it."""
-    record = _raw_pin_record if everywhere else _pinned_email_now
     with FileLock(switcher.lock_file):
-        pinned = _pinned_accounts(switcher, record(switcher))
-        if left := _name_configs(switcher, pinned):
-            return False, (
-                f"Could not read or lock {' and '.join(map(str, left))}, so a "
-                "pin may still stand. Repair the file if it is damaged, then run "
-                "`cswap pin --clear` again")
-        before = _port_keys()
-        if ask("clear_pin", switcher, everywhere) is None:
-            undo_wiring(switcher)
-        if wired := _port_keys():
-            # The package can be past its record and identity file by now.
-            named = [] if stands(switcher) else _name_configs(switcher, pinned)
-            todo = []
-            for path, keys in wired.items():
-                if not keys:
-                    todo.append(
-                        f"{path} could not be read and may still lead to the pin, "
-                        "repair it and run `cswap pin --clear` again")
-                    continue
-                how = (
-                    "run `cswap pin --clear` again"
-                    if _wiring(switcher, path, _read(path) or {}) else
-                    "and nothing says how to undo it: delete those entries from "
-                    "its \"env\" block")
-                todo.append(f"{path} still leads to the pin (wiring: "
-                            f"{', '.join(keys)}), {how}")
-            if named:
-                todo.append(_may_name(named))
-            return False, f"The pin was not cleared: {'; '.join(todo)}"
-        try:
-            _drop_record(switcher, everywhere)
-            if everywhere:
-                (switcher.backup_dir / PIN_CLEARED_FILENAME).unlink(missing_ok=True)
-        except Exception as e:  # noqa: BLE001 - the record is read again below
-            _logger.warning("The pin record could not be removed: %s", e)
-        if record(switcher):
-            return False, (
-                "Could not remove the pin record from "
-                f"{settings.settings_path(switcher.backup_dir)}; run "
-                "`cswap pin --clear` again")
-        # A switch writes the file's name for as long as the file is there.
-        identity = _identity_file(switcher)
-        with contextlib.suppress(OSError):
-            identity.unlink(missing_ok=True)
-        if os.path.lexists(identity):
-            return False, (
-                f"Could not remove {identity}, which brings the pinned name back "
-                "at the next switch. Delete it")
-        # Again: a daemon that runs writes the name back while that file is there.
-        if left := _name_configs(switcher, pinned):
-            return False, _may_name(left)
+        return _clear_pin_locked(switcher, everywhere)
+
+
+def _clear_pin_locked(switcher, everywhere: bool = False) -> tuple[bool, str]:
+    """:func:`clear_pin`'s body; the caller holds ``switcher.lock_file``."""
+    record = _raw_pin_record if everywhere else _pinned_email_now
+    pinned = _pinned_accounts(switcher, record(switcher))
+    if left := _name_configs(switcher, pinned):
+        return False, (
+            f"Could not read or lock {' and '.join(map(str, left))}, so a "
+            "pin may still stand. Repair the file if it is damaged, then run "
+            "`cswap pin --clear` again")
+    before = _port_keys()
+    if ask("clear_pin", switcher, everywhere) is None:
+        undo_wiring(switcher)
+    if wired := _port_keys():
+        # The package can be past its record and identity file by now.
+        named = [] if stands(switcher) else _name_configs(switcher, pinned)
+        todo = []
+        for path, keys in wired.items():
+            if not keys:
+                todo.append(
+                    f"{path} could not be read and may still lead to the pin, "
+                    "repair it and run `cswap pin --clear` again")
+                continue
+            how = (
+                "run `cswap pin --clear` again"
+                if _wiring(switcher, path, _read(path) or {}) else
+                "and nothing says how to undo it: delete those entries from "
+                "its \"env\" block")
+            todo.append(f"{path} still leads to the pin (wiring: "
+                        f"{', '.join(keys)}), {how}")
+        if named:
+            todo.append(_may_name(named))
+        return False, f"The pin was not cleared: {'; '.join(todo)}"
+    try:
+        _drop_record(switcher, everywhere)
+        if everywhere:
+            (switcher.backup_dir / PIN_CLEARED_FILENAME).unlink(missing_ok=True)
+    except Exception as e:  # noqa: BLE001 - the record is read again below
+        _logger.warning("The pin record could not be removed: %s", e)
+    if record(switcher):
+        return False, (
+            "Could not remove the pin record from "
+            f"{settings.settings_path(switcher.backup_dir)}; run "
+            "`cswap pin --clear` again")
+    # A switch writes the file's name for as long as the file is there.
+    identity = _identity_file(switcher)
+    with contextlib.suppress(OSError):
+        identity.unlink(missing_ok=True)
+    if os.path.lexists(identity):
+        return False, (
+            f"Could not remove {identity}, which brings the pinned name back "
+            "at the next switch. Delete it")
+    # Again: a daemon that runs writes the name back while that file is there.
+    if left := _name_configs(switcher, pinned):
+        return False, _may_name(left)
     if pinned or before:
         return True, "Unpinned the cloud account"
     return True, "No cloud account pinned"

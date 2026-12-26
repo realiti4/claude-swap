@@ -6032,7 +6032,7 @@ class ClaudeAccountSwitcher:
         pinned = (email, account_info.get("organizationUuid", "") or "")
         if pin.has_run(self) and pin.pinned_identity(self) == pinned:
             try:
-                warning(f"Cloud pin: {pin.clear_pin(self)[1]}")
+                warning(f"Cloud pin: {pin._clear_pin_locked(self)[1]}")
             except Exception as e:  # noqa: BLE001
                 warning(f"Cloud pin not cleared ({pin._safe(e)}); "
                         "run `cswap pin --clear`")

@@ -880,10 +880,22 @@ def test_a_launch_the_package_did_not_route_undoes_a_dead_wiring(
 # -- remove, purge, requests -------------------------------------------------
 
 
-@pytest.mark.parametrize("case", ["pinned", "clear fails", "another org"])
+@pytest.mark.parametrize(
+    "case", ["pinned", "clear fails", "another org", "slot refilled"])
 def test_removing_the_pinned_account_clears_the_pin_first(
         machine, port, capsys, case):
     path = wire(machine, port())
+    if case == "slot refilled":
+        data = read(machine.s.sequence_file)
+        shown = data["accounts"]["2"]
+        data["accounts"]["2"] = shown | {"email": "c@example.com"}
+        machine.s._write_json(machine.s.sequence_file, data)
+        before = path.read_bytes()
+        with pytest.raises(ClaudeSwitchError):
+            machine.s.remove_account("2", assume_yes=True, shown=shown)
+        assert path.read_bytes() == before
+        assert pin.pinned_identity(machine.s) == ("b@example.com", "org-b")
+        return
     if case == "clear fails":
         pin._receipt(machine.s, path).unlink()
     if case == "another org":
@@ -901,7 +913,8 @@ def test_removing_the_pinned_account_clears_the_pin_first(
 
 
 def test_a_removal_goes_on_when_the_clear_raises(machine, monkeypatch, capsys):
-    monkeypatch.setattr(pin, "clear_pin", Mock(side_effect=OSError("disk full")))
+    monkeypatch.setattr(
+        pin, "_clear_pin_locked", Mock(side_effect=OSError("disk full")))
     machine.s.remove_account("2", assume_yes=True)
     assert "2" not in read(machine.s.sequence_file)["accounts"]
     assert "Cloud pin not cleared (disk full)" in capsys.readouterr().out
@@ -940,7 +953,8 @@ def test_without_the_folder_remove_and_purge_leave_the_pin_alone(
     if verb == "purge":
         machine.s._get_claude_config_path().write_text("{")
     clear = Mock()
-    monkeypatch.setattr(pin, "clear_pin", clear)
+    # Both verbs reach the body: a removal directly, a purge through clear_pin.
+    monkeypatch.setattr(pin, "_clear_pin_locked", clear)
     monkeypatch.setattr("builtins.input", lambda *_a: "y")
     if verb == "remove":
         machine.s.remove_account("2", assume_yes=True)
