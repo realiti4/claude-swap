@@ -7,7 +7,10 @@ every few seconds and a one-shot ``cswap list`` produce identical network
 behavior. This class therefore just runs the same on-demand pass as ``cswap
 list`` (``fetch=None``) each take — the store decides which accounts, if
 any, may actually be fetched — and offers ``store_only`` for shells that
-host an auto engine (which already collects on its own schedule).
+host an auto engine (which already collects on its own schedule). The user's
+explicit refresh (``full=True``) is the one pass that does more: it asks for
+every account whose reading is older than the serve TTL, without waiting for
+its poll plan.
 
 ``take()`` is blocking (file locks, keychain subprocesses, network): call it
 from a background thread, never a UI event loop.
@@ -30,10 +33,12 @@ _logger = logging.getLogger("claude-swap")
 class SnapshotSource:
     """Takes one coherent snapshot per call; the store paces the network.
 
-    ``full=True`` (the user's explicit refresh) is accepted for API
-    stability but is no faster than a normal pass: even an explicit refresh
-    is capped by the store's serve TTL and poll plans. ``store_only=True``
-    reads the store without any network eligibility.
+    ``full=True`` (the user's explicit refresh) fetches every account whose
+    reading is older than the store's serve TTL, without waiting for its poll
+    plan; failure backoff, holds, another process's claim, a recent 429 and
+    the dead-token quarantine still hold it back (``UsageStore.reserve``).
+    ``store_only=True`` reads the store without any network eligibility and
+    wins over ``full``.
     """
 
     def __init__(self, switcher: ClaudeAccountSwitcher) -> None:
@@ -47,7 +52,9 @@ class SnapshotSource:
     ) -> AccountsSnapshot:
         """Blocking snapshot pass; call from a thread worker."""
         fetch: set[str] | None = set() if store_only else None
-        snap = self.switcher.accounts_snapshot(fetch=fetch)
+        snap = self.switcher.accounts_snapshot(
+            fetch=fetch, explicit=full and not store_only
+        )
         with self._lock:
             snap = self._reconcile(snap)
             self._last = snap

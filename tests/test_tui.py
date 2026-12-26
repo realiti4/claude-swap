@@ -123,6 +123,7 @@ class FakeSwitcher:
         )
         self.calls: list[tuple] = []
         self.fetch_sets: list[set[str] | None] = []
+        self.explicit_flags: list[bool] = []
         self.plan_refreshes = 0
         self.desktop_notes: dict[str, str] = {}
 
@@ -134,8 +135,11 @@ class FakeSwitcher:
     def refresh_subscription_plans(self) -> None:
         self.plan_refreshes += 1
 
-    def accounts_snapshot(self, fetch: set[str] | None = None) -> AccountsSnapshot:
+    def accounts_snapshot(
+        self, fetch: set[str] | None = None, *, explicit: bool = False
+    ) -> AccountsSnapshot:
         self.fetch_sets.append(fetch)
+        self.explicit_flags.append(explicit)
         return AccountsSnapshot(
             active_number=self.active,
             accounts=tuple(self._accounts),
@@ -232,7 +236,9 @@ class BlockingSnapshotSwitcher(FakeSwitcher):
         self.store_done = threading.Event()
         self.block_store = False
 
-    def accounts_snapshot(self, fetch: set[str] | None = None) -> AccountsSnapshot:
+    def accounts_snapshot(
+        self, fetch: set[str] | None = None, *, explicit: bool = False
+    ) -> AccountsSnapshot:
         self.fetch_sets.append(fetch)
         if fetch is None:
             self.normal_started.set()
@@ -427,18 +433,21 @@ class TestSnapshotSource:
     def test_every_pass_is_store_governed(self, tmp_path):
         # Pacing lives in the usage store (poll plans + freshness + atomic
         # reservation), so every take is the same on-demand pass `cswap list`
-        # runs — including the user's explicit refresh, which cannot bypass
-        # the store's per-account cadence.
+        # runs. The user's explicit refresh is that pass too, marked explicit
+        # so the store stops waiting for poll plans (UsageStore.reserve).
         fake, source = self._source(tmp_path)
         source.take()
         source.take()
         source.take(full=True)
         assert fake.fetch_sets == [None, None, None]
+        assert fake.explicit_flags == [False, False, True]
 
     def test_store_only_never_fetches(self, tmp_path):
         fake, source = self._source(tmp_path)
         source.take(store_only=True)
-        assert fake.fetch_sets == [set()]
+        source.take(full=True, store_only=True)
+        assert fake.fetch_sets == [set(), set()]
+        assert fake.explicit_flags == [False, False]
 
     def test_expired_sentinel_retained_until_fetched_at_advances(self, tmp_path):
         # The credential is still the rejected bytes (same access_token_fp on
