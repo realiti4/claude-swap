@@ -614,6 +614,7 @@ def _account_display_usage(entry, account_num: str | int | None = None) -> dict 
 
 EMPTY_SNAPSHOT: dict = {
     "accounts": [],
+    "rows": {},
     "active_email": None,
     "active_usage": None,
     "active_alias": None,
@@ -625,7 +626,8 @@ def _adapt_snapshot(snap) -> dict:
 
     Shape: ``{"accounts": [(num, email, is_active, display_usage, last_good, alias, disabled, fetched_at, login_expires_at, quarantined), ...],
     "active_email": str | None, "active_usage": dict | str | None,
-    "active_alias": str | None}``. The snapshot itself is produced by
+    "active_alias": str | None, "rows": {num: AccountSnapshot.row}}``.
+    The snapshot itself is produced by
     ``SnapshotSource`` (the paced read path), so this is a pure transform — no
     fetching, no I/O. Per-account ``fetched_at`` is the underlying
     measurement's fetch time, used only for the pace marker (issue #125).
@@ -650,6 +652,7 @@ def _adapt_snapshot(snap) -> dict:
             active_email, active_usage, active_alias = acc.email, display, acc.alias
     return {
         "accounts": accounts,
+        "rows": {acc.number: acc.row for acc in snap.accounts},
         "active_email": active_email,
         "active_usage": active_usage,
         "active_alias": active_alias,
@@ -1158,7 +1161,8 @@ def run(switcher) -> int:
 
         def _remove_menu(self, rumps):
             menu = rumps.MenuItem("Remove account")
-            accounts = self.snapshot["accounts"]
+            snap = self.snapshot  # labels and rows from one read
+            accounts = snap["accounts"]
             if not accounts:
                 menu.add(rumps.MenuItem("No managed accounts", callback=None))
             for (
@@ -1166,7 +1170,8 @@ def run(switcher) -> int:
                 _login_expires_at, _quarantined,
             ) in accounts:
                 label = f"{num}  {alias}  ({email})" if alias else f"{num}  {email}"
-                menu.add(rumps.MenuItem(label, callback=self._make_remove(num)))
+                row = snap["rows"][num]
+                menu.add(rumps.MenuItem(label, callback=self._make_remove(num, row)))
             return menu
 
         def _disable_menu(self, rumps):
@@ -1307,18 +1312,22 @@ def run(switcher) -> int:
                 self._run_switch(self.switcher.switch, strategy=strategy)
             return cb
 
-        def _make_remove(self, num):
+        def _make_remove(self, num, row):
             def cb(_sender):
+                tag = row["organizationName"] or "personal"
                 desktop_note = self.switcher.desktop_removal_note(str(num))
                 if rumps.alert(
                     title="Remove account",
-                    message=f"Remove account {num}?"
+                    message=f"Remove account {num} ({row['email']} [{tag}])?"
                     + (f"\n\n{desktop_note}" if desktop_note else ""),
                     ok="Remove",
                     cancel="Cancel",
                 ) == 1:  # 1 == OK
-                    if self._guard(lambda: self.switcher.remove_account(str(num), assume_yes=True)):
-                        self.refresh_async()
+                    self._guard(lambda: self.switcher.remove_account(
+                        str(num), assume_yes=True, shown=row
+                    ))
+                    # After a refusal too: the menu shows a list that moved.
+                    self.refresh_async()
             return cb
 
         def _make_toggle_disabled(self, num, disabled):

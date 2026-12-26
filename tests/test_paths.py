@@ -387,6 +387,7 @@ class TestMigrateLegacyBackupDir:
         (target / "cache" / "update_check.json").write_text("{}")
         (target / "claude-swap.log").write_text("noise")
         (target / "claude-swap.log.1").write_text("rotated")
+        (target / ".lock").write_text("")
 
         assert migrate_legacy_backup_dir(target) is True
         assert not legacy.exists()

@@ -23,6 +23,7 @@ from claude_swap.exceptions import (
 from claude_swap.fsutil import atomic_write_text, read_text_with_retry
 from claude_swap.json_output import SCHEMA_VERSION as JSON_SCHEMA_VERSION
 from claude_swap.json_output import usage_from_json
+from claude_swap.locking import FileLock
 from claude_swap.models import Platform, get_timestamp, normalize_alias
 from claude_swap.oauth import credential_fingerprint
 
@@ -418,14 +419,6 @@ def import_accounts(
 
     # Pass 1: validate every account before any writes. A malformed account
     # later in the list must not leave earlier accounts half-imported.
-    local_data = switcher._get_sequence_data_migrated() or {}
-    local_aliases: dict[str, tuple[str, str]] = {
-        (acc.get("alias") or "").lower(): (
-            acc.get("email", ""), acc.get("organizationUuid", "") or "",
-        )
-        for acc in local_data.get("accounts", {}).values()
-        if acc.get("alias")
-    }
     normalized: list[dict[str, Any]] = []
     seen_keys: set[tuple[str, str]] = set()
     seen_aliases: set[str] = set()
@@ -461,19 +454,10 @@ def import_accounts(
 
         alias = raw.get("alias") or None
         if alias:
-            alias_key = normalize_alias(alias)  # already validated in pass-1 above
-            if alias_key in seen_aliases:
-                raise TransferError(f"duplicate alias in export: {alias_key}")
-            seen_aliases.add(alias_key)
-            owner = local_aliases.get(alias_key)
-            if owner is not None and owner != (email, org_uuid):
-                _eprint(
-                    f"Warning: alias '{alias_key}' for {email} already used by an "
-                    "existing account, dropping the imported alias"
-                )
-                alias = None
-            else:
-                alias = alias_key
+            alias = normalize_alias(alias)  # already validated in pass-1 above
+            if alias in seen_aliases:
+                raise TransferError(f"duplicate alias in export: {alias}")
+            seen_aliases.add(alias)
 
         normalized.append(
             {
@@ -493,7 +477,6 @@ def import_accounts(
     # Pass 2: writes. Validation is complete; remaining failures (disk I/O,
     # Keychain) are environmental and don't reflect on the file's integrity.
     switcher._setup_directories()
-    switcher._init_sequence_file()
 
     imported = 0
     skipped = 0
@@ -509,15 +492,16 @@ def import_accounts(
     envelope_active_str = (
         str(envelope_active) if isinstance(envelope_active, int) else None
     )
-    resolved_active_slot: str | None = None
+    active_entry = next(
+        (e for e in normalized if e["exported_num"] == envelope_active_str), None
+    )
 
-    for entry in normalized:
-        is_envelope_active = (
-            envelope_active_str is not None
-            and entry["exported_num"] == envelope_active_str
-        )
+    def import_entry(entry: dict) -> None:
+        """One account's read, decision and write; the caller holds
+        ``switcher.lock_file``."""
+        nonlocal imported, skipped, overwritten, replaced
 
-        # Re-read sequence each iteration so per-account writes see prior updates
+        # Read sequence per account so its writes see every update before it
         data = switcher._get_sequence_data_migrated() or {
             "activeAccountNumber": None,
             "lastUpdated": get_timestamp(),
@@ -563,11 +547,7 @@ def import_accounts(
                     f"Skipped {entry['email']} (already exists, use --force)"
                 )
                 skipped += 1
-                # Even when skipped, the envelope's active account exists
-                # locally — record where so we can seed activeAccountNumber.
-                if is_envelope_active:
-                    resolved_active_slot = existing_slot
-                continue
+                return
             target_num = existing_slot
             # The credential write below invalidates the slot's non-live
             # session profile (chokepoint in _write_account_credentials), so
@@ -618,8 +598,14 @@ def import_accounts(
         }
         if entry["kind"] == "api_key":
             new_record["kind"] = "api_key"
-        if entry.get("alias"):
-            new_record["alias"] = entry["alias"]
+        alias = entry.get("alias")
+        if alias and switcher._alias_in_use(alias, exclude_num=target_num) is not None:
+            _eprint(
+                f"Warning: alias '{alias}' for {entry['email']} already used by an "
+                "existing account, dropping the imported alias"
+            )
+        elif alias:
+            new_record["alias"] = alias
         data["accounts"][target_num] = new_record
         if int(target_num) not in data["sequence"]:
             data["sequence"].append(int(target_num))
@@ -627,8 +613,6 @@ def import_accounts(
         data["lastUpdated"] = get_timestamp()
         switcher._write_json(switcher.sequence_file, data)
 
-        if is_envelope_active:
-            resolved_active_slot = target_num
         written_slots.add(target_num)
 
         if outcome == "overwrote":
@@ -662,20 +646,29 @@ def import_accounts(
             _eprint(f"Imported {entry['email']} → slot {target_num}")
             imported += 1
 
+    for entry in normalized:
+        with FileLock(switcher.lock_file):
+            import_entry(entry)
+
     # Migration UX: if the destination has no recorded active account
     # (clean home, no prior preference), seed activeAccountNumber from the
-    # *resolved* slot of the envelope's active account — not the envelope's
+    # *local* slot of the envelope's active account, not the envelope's
     # raw slot number, which may already be occupied locally by an unrelated
     # account. If the user already has an active selection locally, leave it.
-    final = switcher._get_sequence_data()
-    if (
-        final is not None
-        and final.get("activeAccountNumber") in (None, 0)
-        and resolved_active_slot is not None
-    ):
-        final["activeAccountNumber"] = int(resolved_active_slot)
-        final["lastUpdated"] = get_timestamp()
-        switcher._write_json(switcher.sequence_file, final)
+    with FileLock(switcher.lock_file):
+        final = switcher._get_sequence_data()
+        if (
+            final is not None
+            and final.get("activeAccountNumber") in (None, 0)
+            and active_entry is not None
+        ):
+            slot = switcher._find_account_slot(
+                final, active_entry["email"], active_entry["org_uuid"]
+            )
+            if slot is not None:
+                final["activeAccountNumber"] = int(slot)
+                final["lastUpdated"] = get_timestamp()
+                switcher._write_json(switcher.sequence_file, final)
 
     # "replaced" gets its own count — the user must be able to distinguish
     # "I forced this" from "cswap healed this". Appended only when it
