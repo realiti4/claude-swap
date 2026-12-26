@@ -191,7 +191,8 @@ def proper_lockfile(
     Blocks up to ``timeout`` seconds (default ``DEFAULT_TIMEOUT_S``, resolved
     at call time so tests can shorten it), taking over locks whose mtime is
     older than ``staleness``, touches the directory mtime while held so other
-    holders don't deem us stale, and removes it on exit.
+    holders don't deem us stale, and removes it on exit. A directory that was
+    taken over meanwhile is neither touched nor removed.
 
     Raises:
         ClaudeCodeLockTimeout: The lock stayed held past ``timeout``.
@@ -235,15 +236,26 @@ def proper_lockfile(
             continue
         _nap(0.25 + random.random() * 0.25, start, timeout)
 
+    # The stamp says the directory is still ours: a takeover needs one older
+    # than `staleness`, so a new directory cannot carry it by chance.
+    try:
+        ours = os.stat(lock_dir).st_mtime_ns
+    except OSError:
+        ours = None  # matches nothing, so the directory is left to go stale
     stop_touching = threading.Event()
     warned = False
     last_ok = time.time()
 
     def _touch() -> None:
-        nonlocal warned, last_ok
+        nonlocal ours, warned, last_ok
         while not stop_touching.wait(TOUCH_INTERVAL_S):
             try:
-                os.utime(lock_dir)
+                if os.stat(lock_dir).st_mtime_ns != ours:
+                    return  # taken over; the new holder keeps its own fresh
+                # Our own value, not a read-back that could be a new holder's.
+                stamp = int(time.time()) * 1_000_000_000
+                os.utime(lock_dir, ns=(stamp, stamp))
+                ours = stamp
                 # THE LATCH IS PER FREEZE, NOT PER HOLD: a refresh that lands
                 # ends the episode the warning describes, so the next freeze
                 # is a new fact and the takeover it precedes needs saying.
@@ -276,7 +288,12 @@ def proper_lockfile(
         stop_touching.set()
         toucher.join(timeout=1.0)
         try:
-            os.rmdir(lock_dir)
+            if os.stat(lock_dir).st_mtime_ns == ours:
+                os.rmdir(lock_dir)
+            else:
+                _logger.warning(
+                    "Lock %s changed while held (taken over as stale?)", lock_dir
+                )
         except FileNotFoundError:
             _logger.warning(
                 "Lock %s vanished while held (taken over as stale?)", lock_dir
