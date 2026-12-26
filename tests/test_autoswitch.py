@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import io
 import json
 import logging
 import os
 import threading
 from dataclasses import replace
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 import pytest
 
@@ -29,6 +30,7 @@ from claude_swap.autoswitch import (
     UnquarantineEvent,
     pct_label,
 )
+from claude_swap.exceptions import LockError
 from claude_swap.json_output import USAGE_FOREIGN_CREDENTIAL, USAGE_TOKEN_EXPIRED
 from claude_swap.usage_store import BACKOFF_CAP_S, FetchRecord, UsageEntry
 from claude_swap.models import Platform
@@ -2922,6 +2924,228 @@ class TestQuarantineLifecycle:
         assert outcome is TickOutcome.SWITCHED
         assert harness.active_number() == 2
         assert "2" not in (harness.state().get("quarantine") or {})
+
+    @staticmethod
+    def _store_login(harness, token: str, *, expires_at=99_999_999_999_000, **ids):
+        harness.switcher._write_account_credentials(
+            "2", "b@example.com",
+            json.dumps({"claudeAiOauth": {
+                "accessToken": f"sk-{token}", "refreshToken": f"rt-{token}",
+                "expiresAt": expires_at, **ids,
+            }}),
+        )
+
+    @staticmethod
+    def _tick_beside_2(harness, active_pct: float = 95) -> TickOutcome:
+        """Slot 2 is the only target: it is switched to unless set aside."""
+        return harness.tick_with_usage({
+            "1": _usage(active_pct), "2": _usage(10), "3": _usage(95),
+        })
+
+    @staticmethod
+    def _record_slot_2(harness, **fields) -> None:
+        data = harness.switcher._get_sequence_data()
+        data["accounts"]["2"].update(fields)
+        harness.switcher._write_json(harness.switcher.sequence_file, data)
+
+    def test_renewing_another_accounts_login_keeps_the_slot_out(self, harness):
+        def token_reply(refresh_token):
+            return lambda *_a, **_kw: io.BytesIO(json.dumps({
+                "access_token": f"sk-{refresh_token}",
+                "refresh_token": refresh_token,
+                "expires_in": 3600,
+                "account": {"uuid": "uuid-other"},
+            }).encode())
+
+        self._store_login(harness, "2", expires_at=0, accountUuid="uuid-other")
+        with patch("claude_swap.oauth.open_no_redirect", token_reply("rt-2b")):
+            self._tick_beside_2(harness)
+        assert harness.state()["quarantine"]["2"]["reason"] == "identity-conflict"
+
+        # It expires, and a usage listing renews it through the consume gate.
+        stored = json.loads(
+            harness.switcher.read_account_credentials("2", "b@example.com")
+        )
+        stored["claudeAiOauth"]["expiresAt"] = 0
+        expired = json.dumps(stored)
+        harness.switcher._write_account_credentials("2", "b@example.com", expired)
+        with patch("claude_swap.oauth.open_no_redirect", token_reply("rt-2c")):
+            renewed = harness.switcher.consume_backup_grant(
+                "2", "b@example.com", expired
+            )
+        assert "rt-2c" in renewed.credentials
+
+        with patch(
+            "claude_swap.oauth.fetch_oauth_profile", return_value=None
+        ) as profile:
+            self._tick_beside_2(harness)
+        assert harness.active_number() == 1
+        assert "2" in harness.state()["quarantine"]
+        profile.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "login, released",
+        [
+            ({"accessToken": "a", "refreshToken": "r",
+              "accountUuid": "uuid-2"}, True),
+            # No renewal makes a login without a refresh token.
+            ({"accessToken": "a"}, True),
+            # Both tokens emptied: no login at all.
+            ({"accessToken": "", "refreshToken": ""}, False),
+            # Expired and naming nobody: nothing to ask with.
+            ({"accessToken": "a", "refreshToken": "r", "expiresAt": 0}, False),
+            # No login read.
+            (None, False),
+            # Bytes that are no login.
+            ("{cut off", False),
+            # An API-key slot holds a key a person stored.
+            ("sk-ant-api03-new", True),
+        ],
+    )
+    def test_conflict_judged_without_a_request(self, harness, login, released):
+        if str(login).startswith("sk-ant-api"):
+            self._record_slot_2(harness, kind="api_key")
+        harness.engine._quarantine("2", "b@example.com", "identity-conflict")
+        if login is None:
+            harness.switcher._delete_account_credentials("2", "b@example.com")
+        else:
+            if isinstance(login, dict):
+                login = json.dumps({"claudeAiOauth": login})
+            harness.switcher._write_account_credentials(
+                "2", "b@example.com", login
+            )
+        with patch(
+            "claude_swap.oauth.fetch_oauth_profile", return_value=None
+        ) as profile:
+            self._tick_beside_2(harness, active_pct=10)
+        assert ("2" not in harness.state()["quarantine"]) is released
+        profile.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "answer_uuid, released",
+        [("uuid-2", True), ("uuid-other", False), (None, False)],
+    )
+    def test_profile_judges_a_login_without_ids(
+        self, harness, answer_uuid, released
+    ):
+        harness.engine._quarantine("2", "b@example.com", "identity-conflict")
+        self._store_login(harness, "new")
+        answer = answer_uuid and {
+            "uuid": answer_uuid, "email": None, "organizationUuid": None,
+        }
+        with patch(
+            "claude_swap.oauth.fetch_oauth_profile", return_value=answer
+        ) as profile:
+            self._tick_beside_2(harness, active_pct=10)
+            self._tick_beside_2(harness, active_pct=10)
+        assert ("2" not in harness.state()["quarantine"]) is released
+        assert profile.call_args_list == [call("sk-new")]
+        assert not any(isinstance(e, ErrorEvent) for e in harness.events)
+
+    @pytest.mark.parametrize(
+        "answer",
+        # No answer, and one too partial for a slot with no recorded uuid.
+        [None, {"uuid": "uuid-2", "email": None, "organizationUuid": None}],
+    )
+    def test_unanswered_lookup_waits_before_asking_again(self, harness, answer):
+        self._record_slot_2(harness, uuid="")
+        harness.engine._quarantine("2", "b@example.com", "identity-conflict")
+        self._store_login(harness, "new")
+        with patch(
+            "claude_swap.oauth.fetch_oauth_profile", return_value=answer
+        ) as profile:
+            self._tick_beside_2(harness, active_pct=10)
+            harness.clock.advance(599)
+            self._tick_beside_2(harness, active_pct=10)
+            assert profile.call_args_list == [call("sk-new")]
+            harness.clock.advance(1)
+            self._tick_beside_2(harness, active_pct=10)
+            assert profile.call_args_list == [call("sk-new")] * 2
+            self._store_login(harness, "newer")
+            self._tick_beside_2(harness, active_pct=10)
+            assert profile.call_args_list[2:] == [call("sk-newer")]
+            # A clock set back does not hold the lookup.
+            harness.clock.advance(-3600)
+            self._tick_beside_2(harness, active_pct=10)
+            assert profile.call_args_list[2:] == [call("sk-newer")] * 2
+
+    def test_failed_uuid_backfill_keeps_the_slot_out(self, harness):
+        # A slot with no recorded uuid records the one the lookup names.
+        self._record_slot_2(harness, uuid="")
+        harness.engine._quarantine("2", "b@example.com", "identity-conflict")
+        self._store_login(harness, "new")
+        with patch(
+            "claude_swap.oauth.fetch_oauth_profile",
+            return_value={"uuid": "uuid-2", "email": "b@example.com",
+                          "organizationUuid": ""},
+        ), patch.object(
+            harness.switcher, "backfill_account_uuid",
+            side_effect=LockError("held"),
+        ) as backfill:
+            outcome = self._tick_beside_2(harness, active_pct=10)
+            self._tick_beside_2(harness, active_pct=10)
+        backfill.assert_called_once()
+        assert outcome is not TickOutcome.ERROR
+        assert "2" in harness.state()["quarantine"]
+
+    def test_release_leaves_an_entry_written_during_the_request(self, harness):
+        harness.engine._quarantine("2", "b@example.com", "identity-conflict")
+        self._store_login(harness, "new")
+
+        def answer(_token):
+            harness.engine._quarantine("2", "b@example.com", "invalid_grant")
+            return {"uuid": "uuid-2", "email": None, "organizationUuid": None}
+
+        with patch("claude_swap.oauth.fetch_oauth_profile", side_effect=answer):
+            self._tick_beside_2(harness, active_pct=10)
+        assert harness.state()["quarantine"]["2"]["reason"] == "invalid_grant"
+        assert not any(isinstance(e, UnquarantineEvent) for e in harness.events)
+
+    @pytest.mark.parametrize(
+        "slot, ids, answer_org, released",
+        [
+            # The login names no organisation and the slot does.
+            ({"organizationUuid": "org-b"}, {"accountUuid": "uuid-2"},
+             "org-other", False),
+            # The slot records no account uuid to hold the login's against.
+            ({"organizationUuid": "org-b", "uuid": ""},
+             {"accountUuid": "uuid-2", "organizationUuid": "org-b"},
+             "org-b", True),
+        ],
+    )
+    def test_ids_that_cannot_settle_a_conflict_ask_the_profile(
+        self, harness, slot, ids, answer_org, released
+    ):
+        self._record_slot_2(harness, **slot)
+        harness.engine._quarantine("2", "b@example.com", "identity-conflict")
+        self._store_login(harness, "new", **ids)
+        with patch(
+            "claude_swap.oauth.fetch_oauth_profile",
+            return_value={"uuid": "uuid-2", "email": "b@example.com",
+                          "organizationUuid": answer_org},
+        ) as profile:
+            self._tick_beside_2(harness, active_pct=10)
+        assert ("2" not in harness.state()["quarantine"]) is released
+        profile.assert_called_once()
+
+    def test_refusal_leaves_an_entry_written_during_the_request(self, harness):
+        harness.engine._quarantine("2", "b@example.com", "identity-conflict")
+        self._store_login(harness, "new")
+
+        def answer(_token):
+            harness.engine._quarantine("2", "b@example.com", "invalid_grant")
+            harness.engine._mutate_state(
+                lambda s: s["quarantine"]["2"].update(
+                    refreshTokenFingerprint="other"
+                )
+            )
+            return {"uuid": "uuid-other", "email": None,
+                    "organizationUuid": None}
+
+        with patch("claude_swap.oauth.fetch_oauth_profile", side_effect=answer):
+            self._tick_beside_2(harness)
+        entry = harness.state()["quarantine"]["2"]
+        assert entry["refreshTokenFingerprint"] == "other"
 
     def test_state_lock_preserves_concurrent_writes(self, harness):
         # Simulate another engine writing between our read and our write: the
