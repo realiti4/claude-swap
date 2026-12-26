@@ -720,13 +720,14 @@ def _unclaimed_command(argv: list[str]) -> None:
 
     The stash holds credential bytes a switch or a consume gate did not store
     in the slot it was working on. A gate's rows normally clear themselves (a
-    later pass adopts or retires them), but four states need a human: a
-    switch's safety copy, which no pass adopts; a row whose bytes are
-    unreadable until a keychain is unlocked or a mode is fixed; one whose
-    metadata was lost, which no pass can ever adopt; and one already adopted
-    whose removal failed, which keeps its bytes. ``--json`` lists only bare
-    ids, so without this there is nothing to look at and nothing to drop short
-    of hand-editing the manifest.
+    later pass adopts or retires them), but some need a human: a switch's
+    safety copy, which no pass adopts; a row whose bytes are unreadable until
+    a keychain is unlocked or a mode is fixed; one whose metadata was lost,
+    which no pass can ever adopt; and one, other than a CAS conflict's, whose
+    slot has moved on, by an adoption whose removal failed or by a new login,
+    which keeps its bytes. ``--json`` lists only bare ids, so without this
+    there is nothing to look at and nothing to drop short of hand-editing the
+    manifest.
     """
     parser = argparse.ArgumentParser(
         prog=f"{_prog_name()} unclaimed",
