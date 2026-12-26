@@ -897,9 +897,14 @@ class TestActiveSlotFromLogin:
         (True, {"stored_sign_in": _SIGN_IN + 86_400_000,
                 "stored_ends": 7_000_000_000_000}),
         (True, {"live_sign_in": None, "stored_sign_in": None}),
+        (True, {"live_sign_in": None}),
+        (True, {"stored_sign_in": None}),
+        (True, {"stored_sign_in": float("nan")}),
     ], ids=[
         "the-lookup-names-it", "only-its-ids-and-expired",
         "a-later-sign-in-that-ends-sooner", "no-sign-in-dates",
+        "a-sign-in-date-on-the-stored-login-only",
+        "a-sign-in-date-on-the-live-login-only", "a-nan-sign-in-date",
     ])
     def test_a_switch_away_keeps_the_successor_only_the_backup_holds(
         self, temp_home, sample_sequence_data, answer, renewed
@@ -986,20 +991,19 @@ class TestActiveSlotFromLogin:
     @pytest.mark.parametrize("live, stored, foreign_by_lookup, usage_pass", [
         ({"stamp": _SIGN_IN + 86_400_000}, {"stamp": _SIGN_IN}, False, False),
         ({"expires_at": 9_999_999_999_500}, {}, False, False),
-        ({}, {"stamp": _SIGN_IN}, False, False),
+        ({"expires_at": 9_999_999_999_500}, {"stamp": _SIGN_IN}, False, False),
         ({"stamp": _SIGN_IN},
          {"stamp": _SIGN_IN + 300, "account_uuid": "uuid-2"}, False, False),
         ({"stamp": _SIGN_IN}, {"stamp": _SIGN_IN + 300}, True, False),
         ({"stamp": _SIGN_IN}, _TEXT_END, False, False),
         ({"stamp": _SIGN_IN}, _TEXT_END, False, True),
         ({"expires_at": None}, {}, False, False),
-        ({"stamp": _SIGN_IN}, {"stamp": float("nan")}, False, False),
     ], ids=[
         "a-later-sign-in-that-ends-sooner", "the-live-login-ends-later",
-        "a-sign-in-date-on-one-side", "another-accounts-ids",
-        "another-accounts-by-the-lookup", "text-expiry-switch",
-        "text-expiry-usage-pass", "a-live-login-without-an-expiry",
-        "a-nan-sign-in-date",
+        "one-sign-in-date-and-the-live-login-ends-later",
+        "another-accounts-ids", "another-accounts-by-the-lookup",
+        "text-expiry-switch", "text-expiry-usage-pass",
+        "a-live-login-without-an-expiry",
     ])
     def test_the_live_login_is_still_stored(
         self, temp_home, sample_sequence_data, live, stored, foreign_by_lookup,

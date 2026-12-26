@@ -586,11 +586,12 @@ _LINEAGE_STAMP_JITTER_MS = 5_000
 def _is_later_copy(stored: str, live: str) -> bool:
     """Whether ``stored`` is a later copy of an account's login than ``live``:
     a later sign-in (``refreshTokenExpiresAt``, which a refresh does not
-    move), else, with that date on both as one sign-in's or on neither, a
-    later access-token expiry, both of them known.
+    move), else, where that date does not tell two sign-ins apart (it is the
+    same one, or a side has none or NaN), a later access-token expiry, both of
+    them known.
 
-    A sign-in date on one side only, or a date that is no number (text, NaN),
-    orders nothing, so the answer is no and ``live`` may replace ``stored``.
+    A date that is text orders nothing, so the answer is no and ``live`` may
+    replace ``stored``.
 
     A later sign-in that the server gave an earlier end date would be taken
     for the older one, and the credential carries no sign-in time to check
@@ -606,10 +607,8 @@ def _is_later_copy(stored: str, live: str) -> bool:
         )
     except (TypeError, OverflowError):
         return False
-    if bool(at) != bool(live_at):
-        return False
-    # Negated so that NaN, which fails every comparison, gets no further.
-    if not abs(at - live_at) <= _LINEAGE_STAMP_JITTER_MS:
+    # NaN fails the comparison too, so the expiry decides.
+    if at and live_at and abs(at - live_at) > _LINEAGE_STAMP_JITTER_MS:
         return at > live_at
     return ends > live_ends > 0
 
