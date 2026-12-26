@@ -14127,6 +14127,63 @@ class TestConsumeGate:
 
         assert posted["creds"] == profile_newer
 
+    def test_a_profile_naming_no_account_still_supersedes_the_backup(
+        self, temp_home: Path, sample_sequence_data: dict
+    ):
+        """A ``.claude.json`` without ``oauthAccount`` is absent, not
+        unreadable."""
+        from claude_swap.session import session_dir_for
+        s = self._switcher(sample_sequence_data)
+        s._write_account_credentials("1", "test@example.com", self._OLD)
+        sdir = session_dir_for(s.backup_dir, "1", "test@example.com")
+        sdir.mkdir(parents=True, exist_ok=True)
+        (sdir / ".credentials.json").write_text(self._NEW)
+        (sdir / ".claude.json").write_text('{"theme": "dark"}')
+
+        with patch("claude_swap.oauth.try_refresh_oauth_credentials",
+                   return_value=oauth.RefreshOutcome(self._NEW, None)) as post, \
+             patch.object(s, "_live_session_pids", return_value=[]):
+            s.consume_backup_grant("1", "test@example.com", self._OLD)
+
+        post.assert_not_called()
+        assert s._read_account_credentials("1", "test@example.com") == self._NEW
+
+    def test_an_unreadable_profile_keychain_item_defers_an_unreadable_identity(
+        self, temp_home: Path, sample_sequence_data: dict, monkeypatch
+    ):
+        """No plaintext seed, as after claude moved it into the Keychain: the
+        item may be ahead of the backup, so nothing is posted or marked."""
+        from claude_swap import session
+        s = self._switcher(sample_sequence_data)
+        s.platform = Platform.MACOS  # the backup goes to the Keychain fake
+        s._write_account_credentials("1", "test@example.com", self._NEW)
+        sdir = session.session_dir_for(s.backup_dir, "1", "test@example.com")
+        sdir.mkdir(parents=True, exist_ok=True)
+        (sdir / ".claude.json").write_text("not json")
+        profile_item = session.keychain_service_name(sdir)
+        store_read = macos_keychain.get_password
+
+        def locked(service: str, *args, **kwargs):
+            if service == profile_item:
+                raise macos_keychain.KeychainError("locked")
+            return store_read(service, *args, **kwargs)
+
+        monkeypatch.setattr(macos_keychain, "get_password", locked)
+        monkeypatch.setattr(session, "_STRICT_KEYCHAIN_RETRY_DELAY", 0)
+        monkeypatch.setattr(
+            session, "Platform", MagicMock(detect=lambda: Platform.MACOS,
+                                           MACOS=Platform.MACOS),
+        )
+
+        with patch("claude_swap.oauth.try_refresh_oauth_credentials",
+                   return_value=oauth.RefreshOutcome(self._NEW, None)) as post, \
+             patch.object(s, "_live_session_pids", return_value=[]):
+            out = s.consume_backup_grant("1", "test@example.com", self._NEW)
+
+        post.assert_not_called()
+        assert out.error == "identity-unreadable"
+        assert not session.is_session_stale(sdir)
+
     def test_gate_invalid_grant_returns_error_without_persist(
         self, temp_home: Path, sample_sequence_data: dict
     ):
@@ -15679,6 +15736,121 @@ class TestGateUltraReviewFixes:
             "the gate POSTed the profile's older, already-superseded "
             "generation instead of the backup"
         )
+
+    # -- session-profile precedence: an identity that cannot be read -------
+
+    def _behind_an_unreadable_identity(
+        self, sample_sequence_data, profile: dict
+    ):
+        """A slot whose backup expires at 1000, and a profile holding
+        ``profile`` beside a ``.claude.json`` that cannot be read."""
+        from claude_swap.session import session_dir_for
+        s = self._switcher(sample_sequence_data)
+        backup = json.dumps({"claudeAiOauth": {
+            "accessToken": "sk-bk", "refreshToken": "rt-bk",
+            "expiresAt": 1000}})
+        s._write_account_credentials("1", "test@example.com", backup)
+        sdir = session_dir_for(s.backup_dir, "1", "test@example.com")
+        sdir.mkdir(parents=True, exist_ok=True)
+        (sdir / ".credentials.json").write_text(json.dumps(profile))
+        (sdir / ".claude.json").write_text("not json")
+        return s, backup, sdir
+
+    def test_an_unreadable_identity_with_a_possible_self_rotation_never_posts_the_backup(
+        self, temp_home: Path, sample_sequence_data: dict
+    ):
+        """A profile ahead of the backup may hold this slot's own rotation,
+        so it is not marked and every pass defers."""
+        from claude_swap.session import is_session_stale
+        s, backup, sdir = self._behind_an_unreadable_identity(
+            sample_sequence_data,
+            {"claudeAiOauth": {"accessToken": "sk-pf", "refreshToken": "rt-pf",
+                               "expiresAt": 999999}},
+        )
+
+        with patch("claude_swap.oauth.try_refresh_oauth_credentials",
+                   return_value=oauth.RefreshOutcome(self._NEW, None)) as post, \
+             patch.object(s, "_live_session_pids", return_value=[]):
+            first = s.consume_backup_grant("1", "test@example.com", backup)
+            second = s.consume_backup_grant("1", "test@example.com", backup)
+
+        post.assert_not_called()
+        assert first.error == second.error == "identity-unreadable"
+        assert not is_session_stale(sdir)
+
+    @pytest.mark.parametrize(
+        "login",
+        [
+            {"refreshToken": "rt-pf", "expiresAt": 500},
+            {"refreshToken": "rt-bk", "expiresAt": 999999},
+        ],
+        ids=["older", "same-login"],
+    )
+    def test_an_unreadable_identity_not_ahead_self_clears_and_consumes_the_backup(
+        self, temp_home: Path, sample_sequence_data: dict, login: dict
+    ):
+        """A profile not ahead of the backup is marked stale, and the next
+        pass posts the backup."""
+        from claude_swap.session import is_session_stale
+        s, backup, sdir = self._behind_an_unreadable_identity(
+            sample_sequence_data,
+            {"claudeAiOauth": {"accessToken": "sk-pf", **login}},
+        )
+
+        with patch("claude_swap.oauth.try_refresh_oauth_credentials",
+                   return_value=oauth.RefreshOutcome(self._NEW, None)) as post, \
+             patch.object(s, "_live_session_pids", return_value=[]):
+            first = s.consume_backup_grant("1", "test@example.com", backup)
+            assert is_session_stale(sdir)
+            second = s.consume_backup_grant("1", "test@example.com", backup)
+
+        assert first.error == "identity-unreadable"
+        assert second.error is None
+        post.assert_called_once()
+
+    def test_an_unreadable_identity_reports_when_the_stale_mark_fails(
+        self, temp_home: Path, sample_sequence_data: dict, caplog
+    ):
+        """A mark that does not land leaves the deferral standing, so it is
+        logged."""
+        s, backup, _ = self._behind_an_unreadable_identity(
+            sample_sequence_data,
+            {"claudeAiOauth": {"accessToken": "sk-pf", "refreshToken": "rt-pf",
+                               "expiresAt": 500}},
+        )
+
+        with patch(
+            "claude_swap.session.mark_session_stale", return_value=False,
+        ), patch.object(s, "_live_session_pids", return_value=[]), \
+             caplog.at_level(logging.ERROR, logger="claude-swap"):
+            outcome = s.consume_backup_grant("1", "test@example.com", backup)
+
+        assert outcome.error == "identity-unreadable"
+        assert "could not be marked stale" in caplog.text
+
+    @pytest.mark.parametrize(
+        "expiry", [{}, {"expiresAt": True}], ids=["no-expiry", "bool-expiry"]
+    )
+    def test_an_unreadable_identity_with_an_unknown_profile_generation_still_defers(
+        self, temp_home: Path, sample_sequence_data: dict, expiry: dict
+    ):
+        """An unknown expiry is not "not ahead": nothing is marked or
+        posted."""
+        from claude_swap.session import is_session_stale
+        s, backup, sdir = self._behind_an_unreadable_identity(
+            sample_sequence_data,
+            {"claudeAiOauth": {"accessToken": "sk-pf", "refreshToken": "rt-pf",
+                               **expiry}},
+        )
+
+        with patch("claude_swap.oauth.try_refresh_oauth_credentials",
+                   return_value=oauth.RefreshOutcome(self._NEW, None)) as post, \
+             patch.object(s, "_live_session_pids", return_value=[]):
+            outcome = s.consume_backup_grant("1", "test@example.com", backup)
+
+        post.assert_not_called()
+        assert outcome.error == "identity-unreadable"
+        assert not is_session_stale(sdir)
 
     # -- unreadable backup defers ----------------------------------------
 

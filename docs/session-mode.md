@@ -82,7 +82,7 @@ A bare `cswap run` in a directory with no mapping also starts plain `claude` on 
 
 ## Tokens
 
-A session refreshes its own copy of the account's token while it runs. After it exits, cswap captures the refreshed login back into the account's stored backup before a switch, swap, move or usage check uses it, so the two do not drift apart.
+A session refreshes its own copy of the account's token while it runs. After it exits, cswap captures the refreshed login back into the account's stored backup before a switch, swap, move or usage check uses it, so the two do not drift apart. While a session profile's `.claude.json` cannot be read, cswap leaves the login in that profile alone: a `cswap run` that would have to set the profile up again stops, and a usage check does not refresh the account's stored login. When that login is the stored one, or is provably no newer and nothing runs there, the profile is set up again and both go ahead. `cswap login N` gets past it too once no session runs there (for an account added from a token, `cswap add-token` with a new token).
 
 While a session is running, switching your default login onto the same account is allowed with a warning: two live copies of one login can invalidate each other. `cswap switch` refuses outright when the session has already refreshed past the stored backup, because activating that backup could only fail. Exit the session first, or pick another account.
 

@@ -241,6 +241,10 @@ ERROR_NOTES = {
     "consume-busy": (
         "another cswap surface holds the slot — retries next pass"
     ),
+    "identity-unreadable": (
+        "the session profile's .claude.json cannot be read, so the refresh is "
+        "held back; `cswap login` with the slot's number gets past it"
+    ),
     "stash-unreadable": (
         "this slot's stashed successor is unreadable — unlock the keychain "
         "or fix the file, then retry; `cswap unclaimed` inspects it"
@@ -2986,9 +2990,11 @@ class ClaudeAccountSwitcher:
         """Body of ``consume_backup_grant``; caller holds the consume lock."""
         from claude_swap.session import (
             is_session_stale,
+            mark_session_stale,
             read_session_credentials,
             session_dir_for,
             session_identity_drifted,
+            unidentified_session_login,
         )
 
         try:
@@ -3070,6 +3076,35 @@ class ClaudeAccountSwitcher:
                 )
                 if not self._live_session_pids(account_num, email):
                     sdir = session_dir_for(self.backup_dir, account_num, email)
+                    # A login in a profile whose .claude.json cannot be read
+                    # may be this slot's own rotation, and posting the backup
+                    # would then spend a used grant. So defer, and mark the
+                    # profile only when its login is provably not ahead.
+                    try:
+                        unnamed = (
+                            None if is_session_stale(sdir)
+                            else unidentified_session_login(sdir)
+                        )
+                    except CredentialReadError:
+                        return oauth.RefreshOutcome(None, "identity-unreadable")
+                    if unnamed:
+                        exp = (oauth.extract_oauth_data(unnamed) or {}).get(
+                            "expiresAt"
+                        )
+                        not_ahead = oauth.credential_fingerprint(
+                            unnamed
+                        ) == oauth.credential_fingerprint(refresh_input) or (
+                            type(exp) in (int, float)
+                            and exp <= ((input_oauth or {}).get("expiresAt") or 0)
+                        )
+                        if not_ahead and not mark_session_stale(sdir):
+                            self._logger.error(
+                                "Account %s's session profile identity could "
+                                "not be read and the profile could not be "
+                                "marked stale; it may keep deferring the "
+                                "refresh.", account_num,
+                            )
+                        return oauth.RefreshOutcome(None, "identity-unreadable")
                     profile = read_session_credentials(sdir)
                     if (
                         profile
