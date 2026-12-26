@@ -7,12 +7,16 @@ cswap will read the wrong files and misattribute accounts (see issue #16).
 
 from __future__ import annotations
 
+import errno
 import os
+import shutil
+import threading
 from pathlib import Path
 from unittest.mock import patch
 
 import pytest
 
+from claude_swap import cli
 from claude_swap.exceptions import MigrationError
 from claude_swap.models import Platform
 from claude_swap.paths import (
@@ -38,6 +42,18 @@ def isolated_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("USERPROFILE", str(home))
     with patch("pathlib.Path.home", return_value=home):
         yield home
+
+
+def _refuse_unlink(monkeypatch: pytest.MonkeyPatch, flag: Path, code: int) -> None:
+    """Make ``unlink`` of ``flag`` alone fail with ``code``."""
+    real = Path.unlink
+
+    def unlink(self, missing_ok=False):
+        if self == flag:
+            raise OSError(code, os.strerror(code), str(self))
+        return real(self, missing_ok=missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", unlink)
 
 
 class TestGetClaudeConfigHome:
@@ -227,6 +243,95 @@ class TestMigrateLegacyBackupDir:
         target = isolated_home / ".local" / "share" / "claude-swap"
         assert migrate_legacy_backup_dir(target) is False
         assert not target.exists()
+        assert not (target.parent / f".{target.name}.lock").exists()
+
+    def test_move_finished_by_another_start_is_left_alone(
+        self, isolated_home: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """The old folder was there when asked and is moved right after, while
+        the other process's flag is still on disk.
+        """
+        legacy = isolated_home / LEGACY_BACKUP_DIRNAME
+        legacy.mkdir()
+        (legacy / "sequence.json").write_text("{}")
+        target = isolated_home / ".local" / "share" / "claude-swap"
+        target.parent.mkdir(parents=True)
+        real_exists = Path.exists
+        other_start_ran = False
+
+        def exists(path: Path, **kwargs) -> bool:
+            nonlocal other_start_ran
+            answer = real_exists(path, **kwargs)
+            if path == legacy and not other_start_ran:
+                other_start_ran = True
+                (target.parent / f".{target.name}.migrating").touch()
+                shutil.move(legacy, target)
+            return answer
+
+        monkeypatch.setattr(Path, "exists", exists)
+
+        assert migrate_legacy_backup_dir(target) is False
+        assert (target / "sequence.json").read_text() == "{}"
+        assert not (target.parent / f".{target.name}.migrating").exists()
+
+    def test_second_start_waits_for_a_slow_move(
+        self, isolated_home: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """A move across file systems copies before it deletes the old folder."""
+        legacy = isolated_home / LEGACY_BACKUP_DIRNAME
+        legacy.mkdir()
+        (legacy / "sequence.json").write_text("{}")
+        target = isolated_home / ".local" / "share" / "claude-swap"
+        copied, finish = threading.Event(), threading.Event()
+        moves = []
+
+        def slow_move(src: Path, dst: Path) -> None:
+            moves.append(src)
+            shutil.copytree(src, dst)
+            copied.set()
+            finish.wait(5)
+            shutil.rmtree(src)
+
+        monkeypatch.setattr("claude_swap.paths.shutil.move", slow_move)
+        results = {}
+
+        def start(name: str) -> None:
+            results[name] = migrate_legacy_backup_dir(target)
+
+        first = threading.Thread(target=start, args=("first",), daemon=True)
+        second = threading.Thread(target=start, args=("second",), daemon=True)
+        first.start()
+        assert copied.wait(5)
+        second.start()
+        second.join(0.5)
+        assert second.is_alive()
+        assert len(moves) == 1
+        finish.set()
+        first.join(5)
+        second.join(5)
+
+        assert results == {"first": True, "second": False}
+        assert (target / "sequence.json").read_text() == "{}"
+
+    def test_flag_removed_by_a_third_start_during_the_move(
+        self, isolated_home: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        legacy = isolated_home / LEGACY_BACKUP_DIRNAME
+        legacy.mkdir()
+        (legacy / "sequence.json").write_text("{}")
+        target = isolated_home / ".local" / "share" / "claude-swap"
+        real_move = shutil.move
+        third = []
+
+        def move_then_third_start(src: Path, dst: Path) -> None:
+            real_move(src, dst)
+            third.append(migrate_legacy_backup_dir(target))
+
+        monkeypatch.setattr("claude_swap.paths.shutil.move", move_then_third_start)
+
+        assert migrate_legacy_backup_dir(target) is True
+        assert third == [False]
+        assert (target / "sequence.json").read_text() == "{}"
 
     def test_target_equals_legacy_is_noop(self, isolated_home: Path):
         # macOS/Windows: backup_root == legacy. Migration must not touch it.
@@ -344,6 +449,73 @@ class TestMigrateLegacyBackupDir:
         assert not flag.exists()
         # Target is untouched.
         assert (target / "sequence.json").read_text() == '{"complete": true}'
+
+    def test_absent_flag_on_a_read_only_parent_does_not_stop_the_start(
+        self, isolated_home: Path, monkeypatch
+    ):
+        """A read-only parent answers EROFS even for an absent file."""
+        target = isolated_home / ".local" / "share" / "claude-swap"
+        target.mkdir(parents=True)
+        flag = target.parent / f".{target.name}.migrating"
+        _refuse_unlink(monkeypatch, flag, errno.EROFS)
+
+        assert migrate_legacy_backup_dir(target) is False
+
+    def test_flag_removed_by_another_start_before_the_unlink(
+        self, isolated_home: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        target = isolated_home / ".local" / "share" / "claude-swap"
+        target.mkdir(parents=True)
+        flag = target.parent / f".{target.name}.migrating"
+        flag.touch()
+        real_exists = Path.exists
+
+        def exists(path: Path, **kwargs) -> bool:
+            if path == flag:
+                flag.unlink()
+                return True
+            return real_exists(path, **kwargs)
+
+        monkeypatch.setattr(Path, "exists", exists)
+
+        assert migrate_legacy_backup_dir(target) is False
+        assert not real_exists(flag)
+
+    @pytest.mark.parametrize("code", [errno.EROFS, errno.EPERM])
+    def test_flag_that_cannot_be_removed_stops_the_start(
+        self, isolated_home: Path, monkeypatch, code
+    ):
+        target = isolated_home / ".local" / "share" / "claude-swap"
+        target.mkdir(parents=True)
+        flag = target.parent / f".{target.name}.migrating"
+        flag.touch()
+        _refuse_unlink(monkeypatch, flag, code)
+
+        with pytest.raises(OSError) as raised:
+            migrate_legacy_backup_dir(target)
+
+        assert raised.value.errno == code
+        assert flag.exists()
+
+    def test_status_starts_under_a_read_only_parent(
+        self, temp_home: Path, monkeypatch, capsys
+    ):
+        monkeypatch.setattr(Platform, "detect", staticmethod(lambda: Platform.LINUX))
+        monkeypatch.delenv("XDG_DATA_HOME", raising=False)
+        target = get_backup_root()
+        target.mkdir(parents=True)
+        _refuse_unlink(
+            monkeypatch, target.parent / f".{target.name}.migrating", errno.EROFS
+        )
+        monkeypatch.setattr("sys.argv", ["cswap", "status"])
+        monkeypatch.setattr("os.geteuid", lambda: 1000, raising=False)
+        monkeypatch.setattr(
+            "claude_swap.update_check.check_for_update", lambda *a, **k: None
+        )
+
+        cli.main()  # an exit other than 0 raises SystemExit
+
+        assert "Status" in capsys.readouterr().out
 
     def test_oserror_is_wrapped(self, isolated_home, monkeypatch):
         """Filesystem errors surface as MigrationError, not raw OSError."""
