@@ -13,6 +13,7 @@ import json
 import plistlib
 import sys
 from pathlib import Path
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -1050,3 +1051,63 @@ def test_format_title_attention_prefix():
     assert menubar.format_title(None, None, settings, attention=True) == "⚠ ⇄"
     assert menubar.format_title("loc@papaya.asia", _USAGE, settings, attention=True).startswith("⚠ ⇄ ")
     assert not menubar.format_title("loc@papaya.asia", _USAGE, settings).startswith("⚠")
+
+
+@pytest.mark.parametrize(
+    "item, arg, method",
+    [("_make_switch_to", 2, "switch_to"), ("_switch", "best", "switch")],
+)
+def test_the_menu_does_not_say_it_switched_when_nothing_was_activated(
+    monkeypatch, tmp_path, item, arg, method
+):
+    rumps = MagicMock()
+    apps = []
+
+    class App:
+        def __init__(self, *args, **kwargs):
+            self.menu = MagicMock()
+
+        def run(self):
+            apps.append(self)
+
+    rumps.App = App
+    monkeypatch.setitem(sys.modules, "rumps", rumps)
+    monkeypatch.setitem(sys.modules, "AppKit", MagicMock())
+    monkeypatch.setattr("claude_swap.app_bundle.maybe_reexec", lambda _dir: None)
+    monkeypatch.setattr("claude_swap.app_bundle.in_bundle", lambda: True)
+    monkeypatch.setattr(menubar, "launch_agent", MagicMock())
+    monkeypatch.setattr(menubar.threading, "Thread", MagicMock())
+    switcher = MagicMock()
+    switcher.backup_dir = tmp_path
+    switcher._get_claude_config_path.return_value = tmp_path / ".claude.json"
+    getattr(switcher, method).return_value = {
+        "switched": False, "reason": "already-active",
+        "message": "Already on Account-2 (b@example.com)",
+    }
+
+    menubar.run(switcher)
+    callback = getattr(apps[0], item)(arg)
+    callback(None)
+
+    rumps.notification.assert_not_called()
+    rumps.alert.assert_called_once_with(
+        title="claude-swap", message="Already on Account-2 (b@example.com)"
+    )
+
+    # An unmanaged login is answered with the menu's own entry, not a command.
+    getattr(switcher, method).return_value = {
+        "switched": False, "reason": "unmanaged-account",
+        "message": "Active account is not managed; run cswap --add-account",
+    }
+    callback(None)
+    rumps.alert.assert_called_with(
+        title="claude-swap",
+        message=(
+            "Active account is not managed; use "
+            "Add account > From current login"
+        ),
+    )
+
+    getattr(switcher, method).return_value = {"switched": True}
+    callback(None)
+    rumps.notification.assert_called_once()
