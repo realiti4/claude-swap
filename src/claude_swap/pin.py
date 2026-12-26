@@ -59,13 +59,10 @@ def login_ids(switcher, credentials: str) -> tuple[str, str] | None:
 
 def without_ids(switcher, credentials: str) -> str:
     """``credentials`` as stored or exported: without the account ids once a
-    pin has run. Returns the input on any failure."""
-    try:
-        if not has_run(switcher) or oauth.login_account_ids(credentials) is None:
-            return credentials
-        payload = json.loads(credentials)
-        for key in ("accountUuid", "organizationUuid"):
-            payload["claudeAiOauth"].pop(key, None)
-        return json.dumps(payload)
-    except Exception:  # noqa: BLE001 - never block a write
+    pin has run. Anything that carries none is returned as it came."""
+    if not has_run(switcher) or oauth.login_account_ids(credentials) is None:
         return credentials
+    payload = json.loads(credentials)
+    for key in ("accountUuid", "organizationUuid"):
+        payload["claudeAiOauth"].pop(key, None)
+    return json.dumps(payload)

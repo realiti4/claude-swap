@@ -12,6 +12,7 @@ import pytest
 
 from claude_swap import oauth, transfer
 from claude_swap import session as session_mod
+from claude_swap.credentials import ActiveCredentials
 from claude_swap.exceptions import ClaudeSwitchError
 from claude_swap.switcher import ClaudeAccountSwitcher
 
@@ -241,8 +242,9 @@ def test_add_refuses_a_login_nobody_can_name(machine, monkeypatch, missing):
     (login("a", 2), "emptied"),
     (login("a"), "nobody"),
     (login("a"), "login"),
+    (login("a"), "torn"),
 ], ids=["asked-logout", "asked-login", "asked-emptied", "proven-logout",
-        "proven-login"])
+        "proven-login", "proven-torn-config"])
 def test_add_refuses_when_the_login_moves_under_it(
     machine, monkeypatch, live, moves
 ):
@@ -251,8 +253,9 @@ def test_add_refuses_when_the_login_moves_under_it(
 
     def answer_once(token):
         monkeypatch.setattr(LOOKUP, silent)
-        if moves == "nobody":
-            machine.s._get_claude_config_path().write_text("{}")
+        if moves in ("nobody", "torn"):
+            text = "{}" if moves == "nobody" else "{torn"
+            machine.s._get_claude_config_path().write_text(text)
         else:
             machine.s._write_credentials(
                 login("c", 2) if moves == "login" else emptied())
@@ -285,8 +288,9 @@ def test_add_proves_again_what_it_is_about_to_store(machine, monkeypatch):
     assert machine.stored() == before
 
 
+@pytest.mark.parametrize("slot", [None, 4])
 def test_add_asks_once_and_stores_what_it_asked_about(
-    machine, monkeypatch, capsys
+    machine, monkeypatch, capsys, slot
 ):
     """The config coming to name someone else meanwhile changes nothing."""
     live = login("a", 2)
@@ -299,10 +303,45 @@ def test_add_asks_once_and_stores_what_it_asked_about(
 
     monkeypatch.setattr(LOOKUP, answer_once)
 
+    machine.s.add_account(slot=slot, assume_yes=True)
+
+    assert_filed_as_a(machine, str(slot or 1), live)
+    assert "could not verify" not in capsys.readouterr().out
+
+
+def test_add_gives_a_new_account_nothing_of_the_pinned_one(machine):
+    machine.s._write_credentials(login("a", 2).replace("at-a-", "at-d-"))
+
     machine.s.add_account()
 
-    assert_filed_as_a(machine, "1", live)
-    assert "could not verify" not in capsys.readouterr().out
+    rows, _, configs = machine.stored()
+    assert (rows["4"]["email"], rows["4"]["organizationName"]) == (
+        "d@example.com", "")
+    assert "Org B" not in configs["4"]
+    assert "b@example.com" not in configs["4"]
+
+
+@pytest.mark.parametrize("live, message", [
+    (API_KEY, "add-token"),
+    ("", "No credentials"),
+], ids=["api-key", "nothing"])
+def test_add_says_why_there_is_no_login_to_ask_about(
+    machine, temp_home, live, message
+):
+    """No slot is recorded active, so an empty store names nobody either."""
+    data = machine.s._get_sequence_data()
+    data["activeAccountNumber"] = None
+    machine.s._write_json(machine.s.sequence_file, data)
+    if live:
+        machine.s._write_credentials(live)
+    else:
+        (temp_home / ".claude" / ".credentials.json").write_text("")
+    before = machine.stored()
+
+    with pytest.raises(ClaudeSwitchError, match=message):
+        machine.s.add_account()
+
+    assert machine.stored() == before
 
 
 @pytest.mark.parametrize("target", ["b", "c"])
@@ -514,7 +553,8 @@ def test_what_makes_a_pin_stand(temp_home, monkeypatch, sources, stands):
 
 @pytest.mark.parametrize("case", [
     "two slots carry the stamp", "no stamp", "a slot cannot be read",
-    "mcp sign-ins only",
+    "mcp sign-ins only", "degraded store", "degraded empty store",
+    "unreadable store", "another secure store",
 ])
 def test_nobody_is_named_without_a_proof(machine, monkeypatch, case):
     machine.stamp_backups()
@@ -528,9 +568,19 @@ def test_nobody_is_named_without_a_proof(machine, monkeypatch, case):
         monkeypatch.setattr(
             machine.s, "_read_account_credentials_ex",
             lambda num, *a, **k: ("", True) if num == "3" else read(num, *a, **k))
-    else:
+    elif case == "mcp sign-ins only":
         live = json.dumps({"mcpOAuth": {"server": {}}})
+    elif case == "another secure store":
+        monkeypatch.setenv("CLAUDE_SECURESTORAGE_CONFIG_DIR", "elsewhere")
     machine.s._write_credentials(live)
+    reads = {
+        "degraded store": ActiveCredentials(login("a"), False, True),
+        "degraded empty store": ActiveCredentials("", False, True),
+        "unreadable store": ActiveCredentials(None, True, True),
+    }
+    if case in reads:
+        monkeypatch.setattr(
+            machine.s, "_read_active_credentials", lambda: reads[case])
 
     assert machine.who_is_live() == "unknown"
     assert machine.s.status(json_output=True)["active"] == {
@@ -569,3 +619,25 @@ def test_an_adopted_session_login_is_stored_without_ids(machine, monkeypatch):
     assert s._adopt_session_credential_locked("1", "a@example.com", "org-a")
 
     assert "accountUuid" not in machine.backup("1")
+
+
+def test_a_login_without_ids_is_stored_as_it_came(machine):
+    spaced = json.dumps(json.loads(login("a", 2)), indent=2)
+
+    machine.store("a", spaced)
+
+    assert machine.s._read_account_credentials("1", "a@example.com") == spaced
+
+
+def test_a_stamp_that_is_not_the_slots_own_reads_no_other_slot(
+    temp_home, monkeypatch
+):
+    machine = Machine()
+    read = Mock()
+    monkeypatch.setattr(machine.s, "_read_account_credentials_ex", read)
+    live = json.loads(login("a", 2, stamp="a"))["claudeAiOauth"]
+
+    assert not machine.s._live_is_own_newer_generation(
+        "3", live, login("c", stamp="c"), machine.s._get_sequence_data())
+
+    read.assert_not_called()

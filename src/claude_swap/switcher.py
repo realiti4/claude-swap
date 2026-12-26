@@ -4930,8 +4930,9 @@ class ClaudeAccountSwitcher:
         """``.claude.json``'s text for ``add_account`` to store.
 
         While a pin stands, the login's account is put in place of the pinned
-        one. The drift check then finds ``identity`` there only if the login is
-        still the one proven, or the one ``asked`` about.
+        one. A proven login is proven again here, so the drift check sees a
+        sign-in made meanwhile. An ``asked`` one is stored as the bytes the
+        server answered for, and only the store can tell that it moved.
         """
         try:
             text = self._get_claude_config_path().read_text(encoding="utf-8")
@@ -4947,14 +4948,7 @@ class ClaudeAccountSwitcher:
             named = None
         if named is None:
             return text  # the drift check refuses it
-        if asked is None:
-            login = self._get_current_identity_triple()
-        elif oauth.credential_fingerprint(
-            self._read_capture_credentials() or ""
-        ) == oauth.credential_fingerprint(asked):
-            login = identity
-        else:
-            login = pin.UNKNOWN
+        login = identity if asked else self._get_current_identity_triple()
         email, org_uuid, account_uuid = login
         slot = self._find_account_slot(self._get_sequence_data(), email, org_uuid)
         if slot is not None:
