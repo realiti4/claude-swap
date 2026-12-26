@@ -550,6 +550,68 @@ class TestStatusJson:
 
         assert payload["active"]["alias"] == "dev"
 
+    def test_read_only_finds_an_account_without_organization_fields(
+        self, temp_home: Path, sample_sequence_data: dict,
+    ):
+        """A roster saved before those fields existed, an organization login,
+        and a live token that has rotated past the backup: listed and active,
+        and the roster file is left as it was."""
+        (temp_home / ".claude.json").write_text(json.dumps({"oauthAccount": {
+            "emailAddress": "test@example.com",
+            "organizationUuid": "org-a", "organizationName": "A",
+        }}))
+        sample_sequence_data["accounts"]["1"]["email"] = "test@example.com"
+        for account in sample_sequence_data["accounts"].values():
+            account.pop("organizationUuid", None)
+            account.pop("organizationName", None)
+        live = json.dumps({"claudeAiOauth": {"accessToken": "sk-new"}})
+        backup = json.dumps({"claudeAiOauth": {"accessToken": "sk-old"}})
+        switcher = ClaudeAccountSwitcher()
+        switcher._setup_directories()
+        switcher._write_json(switcher.sequence_file, sample_sequence_data)
+        before = switcher.sequence_file.read_bytes()
+
+        with patch.object(switcher, "_read_active_credentials",
+                          return_value=ActiveCredentials(live, False)), \
+             patch.object(switcher, "_read_account_credentials", return_value=backup):
+            listed = switcher.list_accounts(json_output=True, read_only=True)
+            status = switcher.status(json_output=True, read_only=True)
+
+        assert [a["number"] for a in listed["accounts"]] == [1, 2]
+        assert listed["activeAccountNumber"] == 1
+        assert (status["active"]["managed"], status["active"]["number"]) == (True, 1)
+        assert switcher.sequence_file.read_bytes() == before
+
+    def test_read_only_list_with_no_store_asks_nothing(
+        self, temp_home: Path, mock_claude_config: Path, capsys,
+    ):
+        switcher = ClaudeAccountSwitcher()
+        with patch("builtins.input", side_effect=AssertionError("asked")):
+            assert switcher.list_accounts(read_only=True) is None
+        assert "No accounts are managed yet." in capsys.readouterr().out
+
+    def test_a_read_only_pass_surfaces_an_expired_active_token(
+        self, temp_home: Path, mock_claude_config: Path,
+        sample_sequence_data: dict,
+    ):
+        """Expiry is a pure read, so read-only reports it rather than serving
+        the last reading as current."""
+        from claude_swap.json_output import USAGE_TOKEN_EXPIRED
+
+        sw = ClaudeAccountSwitcher()
+        sw._setup_directories()
+        sw._write_json(sw.sequence_file, sample_sequence_data)
+        expired = json.dumps({"claudeAiOauth": {
+            "accessToken": "old-access", "refreshToken": "old-refresh",
+            "expiresAt": int((time.time() - 3600) * 1000),
+        }})
+        info = (1, "owner@example.com", "", "", True, expired, "")
+
+        entries = sw._collect_usage_entries([info], read_only=True)
+
+        assert entries["1"].sentinel == USAGE_TOKEN_EXPIRED
+        assert entries["1"].last_attempt_at is None  # no fetch was claimed
+
 
 # --------------------------------------------------------------------------- #
 # --switch / --switch-to --json
