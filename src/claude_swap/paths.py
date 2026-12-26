@@ -238,26 +238,31 @@ def migrate_legacy_backup_dir(target: Path) -> bool:
             flag.unlink(missing_ok=True)
         return False
 
+    inside_legacy = (
+        f"The new backup path ({target}) is inside the old one ({legacy}), "
+        f"so the folder cannot be moved there. Set XDG_DATA_HOME to a "
+        f"folder outside {legacy} and re-run."
+    )
     try:
         # shutil.move can miss this through a link, then delete both folders.
         # Refused before the lock, whose file would lie inside the old folder.
-        if legacy.resolve() in target.resolve().parents and (
-            flag.exists() or not legacy.is_symlink()
-        ):
-            raise MigrationError(
-                f"The new backup path ({target}) is inside the old one ({legacy}), "
-                f"so the folder cannot be moved there. Set XDG_DATA_HOME to a "
-                f"folder outside {legacy} and re-run."
-            )
+        # A linked old folder moves as a link, which is safe. The link is read
+        # first, since another start may move it at any moment.
+        if not legacy.is_symlink() and legacy.resolve() in target.resolve().parents:
+            raise MigrationError(inside_legacy)
         with FileLock(flag.with_suffix(".lock")):
-            # Another start may have moved the folder since it was seen.
-            if not legacy.exists():
+            # Another start may have moved the folder since it was seen, or
+            # stopped in a move of a link with both paths on the same folder.
+            if not legacy.exists() or (target.exists() and legacy.samefile(target)):
                 flag.unlink(missing_ok=True)
                 return False
             if flag.exists():
                 # Prior run was interrupted, in the copy or in the delete: a file
                 # may be whole only in the target, so never delete the target.
                 if target.exists():
+                    # Only a linked old folder gets here with the target inside.
+                    if legacy.resolve() in target.resolve().parents:
+                        raise MigrationError(inside_legacy)
                     # copytree replaces neither a symlink nor a read-only file.
                     for path in legacy.rglob("*"):
                         if path.is_symlink() or not path.is_dir():
