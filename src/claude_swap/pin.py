@@ -110,13 +110,18 @@ def identity_for_config(
             email, org_uuid = pinned_identity(switcher)
             num = num or _slot_for(switcher, email, org_uuid)
         num = str(num or switcher._resolve_account_identifier(email))
+        row = switcher._get_sequence_data()["accounts"][num]
         config = switcher._read_account_config(num, email)
         stored = json.loads(config).get("oauthAccount") if config else None
-        if isinstance(stored, dict) and stored.get("accountUuid"):
+        # A stored config can name another account, the pinned one too.
+        if not isinstance(stored, dict) or (
+                stored.get("emailAddress"), stored.get("organizationUuid") or ""
+        ) != (row.get("email"), row.get("organizationUuid") or ""):
+            stored = None
+        if stored and stored.get("accountUuid"):
             return stored
-        row = switcher._get_sequence_data()["accounts"][num]
         if not row.get("uuid"):
-            return stored or None
+            return stored
         named = {"emailAddress": email, "accountUuid": row["uuid"],
                  "organizationUuid": row.get("organizationUuid") or ""}
         # Left out when unknown, so that Claude Code fills it in.
@@ -258,6 +263,26 @@ def _names(switcher, pinned: tuple[str, str]):
     return names
 
 
+def _same_account(one, other) -> bool:
+    """Whether two ``oauthAccount`` are one account. One person's accounts can
+    share an address and an account uuid, so an organization that only one of
+    the two has tells them apart."""
+    if not isinstance(one, dict) or not isinstance(other, dict):
+        return False
+    ids = one.get("accountUuid"), other.get("accountUuid")
+    if not all(ids):
+        ids = _config_address(one), _config_address(other)
+    return ids[0] == ids[1] and (
+        one.get("organizationUuid") or "") == (other.get("organizationUuid") or "")
+
+
+def _once_pinned(switcher):
+    """A test of whether an ``oauthAccount`` names an account once pinned here."""
+    listed = _ever_pinned(switcher)
+    return lambda account: isinstance(account, dict) and (
+        account.get("accountUuid"), account.get("organizationUuid") or "") in listed
+
+
 def _config_names_the_pin(switcher, current, pinned: tuple[str, str]) -> bool:
     """`_names`, in the call the package makes."""
     return _names(switcher, pinned)(current)
@@ -380,16 +405,16 @@ def _dead_ports(ports: set, timeout: float) -> set:
 
 def undo_wiring(
     switcher, *, dead_only: bool = False, connect_timeout: float = 2.0,
-    lock_timeout: float | None = None, pinned: tuple[str, str] | None = None,
+    lock_timeout: float | None = None, names=None,
     logins: dict | None = None, asked: dict | None = None,
 ) -> dict | None:
     """Put each wired config back as it was before the package wired it, and
     give a config that names the pinned account its own login's name again.
 
     ``dead_only`` leaves a wiring whose port answers, or cannot be read.
-    ``lock_timeout`` is the total wait for the config locks. ``pinned`` and
-    ``logins`` (`_login_names`) were read before the record was dropped, while
-    it still told the pinned account's ids from a login's own; `names_kept`
+    ``lock_timeout`` is the total wait for the config locks. ``names`` tests
+    whether a config names the pinned account, by default as the record says.
+    ``logins`` (`_login_names`) is what to name such a config; `names_kept`
     passes its own, where ``{}`` removes the name. ``asked`` is
     ``{config path: access token}`` for the names the server gave: where the
     login has changed since, nothing is named and ``logins`` gets None. None
@@ -402,12 +427,12 @@ def undo_wiring(
         found = {path: w for path, w in found.items() if ports[path] in dead}
         if not found:
             return None
-    pinned = pinned or _raw_pin_record(switcher)
-    if not found and pinned is None:
+    if names is None and (pinned := _raw_pin_record(switcher)):
+        names = _names(switcher, pinned)
+    if not found and names is None:
         return None
-    names = _names(switcher, pinned) if pinned else None
     if logins is None:
-        logins = _login_names(switcher) if pinned else {}
+        logins = _login_names(switcher) if names else {}
     deadline = None if lock_timeout is None else time.monotonic() + lock_timeout
     for path in found if dead_only else _configs():
         try:
@@ -477,12 +502,13 @@ def _drop_record(switcher, everywhere: bool) -> None:
 
 
 def _still_named(names, logins: dict) -> list:
-    """The configs that name the pin while their login does not. One that cannot
-    be read counts."""
+    """The configs that name the pin while their login is not shown to be that
+    account. One that cannot be read counts."""
     return [
         path for path, login in logins.items()
         if (raw := _read(path)) is None
-        or (names(raw.get("oauthAccount")) and not names(login))]
+        or (names(current := raw.get("oauthAccount"))
+            and not _same_account(current, login))]
 
 
 def clear_pin(
@@ -490,10 +516,12 @@ def clear_pin(
 ) -> tuple[bool, str]:
     """Remove the pin and its wiring. ``(ok, message)``.
 
-    The package's answer stands when the files show the work done. Else the
-    undo here finishes it, and the files decide the message. A login that does
-    not say whose it is, under the pin's name, is put to the server.
-    ``purging``: the record is deleted next, so no message may count on it."""
+    It always takes effect. A config under the pin's name takes its own login's
+    only on proof: what the login says, else the server. Without a record the
+    accounts once pinned here say which names are a pin's, so a second clear can
+    correct one the first left. ``ok`` is False while a config may still lead to
+    the pin. ``purging``: the backup directory goes next, so no second clear
+    follows."""
     record = _raw_pin_record if everywhere else _pinned_email_now
     pinned = record(switcher)
     # A record can come from elsewhere than `cswap pin` here, and its account's
@@ -507,48 +535,37 @@ def clear_pin(
         except Exception as e:  # noqa: BLE001 - the clear goes on
             _logger.warning("The pinned account was not listed: %s", e)
     before = wired_env_keys(switcher)
-    names = _names(switcher, pinned) if pinned else None
-    logins = _login_names(switcher) if pinned else {}
-
-    def untold() -> list:
-        """The configs no true name can be put into: one that cannot be read,
-        or that names the pin over a login that does not say whose it is."""
-        return [
-            path for path, login in logins.items()
-            if (raw := _read(path)) is None
-            or (login is None and names(raw.get("oauthAccount")))]
-
+    names = _names(switcher, pinned) if pinned else _once_pinned(switcher)
+    logins = _login_names(switcher)
     asked = {}
-    # The package is not asked over such a config, even once the server has
-    # named it: its clear drops the record and cannot write that name.
-    if unknown := untold():
-        for path in unknown:
-            if _read(path) is None or not (token := _own_token(switcher, path)):
-                continue
-            if name := _server_name(switcher, token):
-                logins[path], asked[path] = name, token
-    else:
-        answer = pin_package.ask("clear_pin", switcher, everywhere)
-        if (answer and answer[0] and record(switcher) is None
-                and not left_wiring(before) and not _still_named(names, logins)):
-            return _forget_name(switcher) or answer
-    undo_wiring(switcher, pinned=pinned, logins=logins or None, asked=asked)
-    survivors = env_keys_survive(before)
+    for path, login in logins.items():
+        if (login is None and (raw := _read(path))
+                and names(raw.get("oauthAccount"))
+                and (token := _own_token(switcher, path))
+                and (name := _server_name(switcher, token))):
+            logins[path], asked[path] = name, token
+    undo_wiring(switcher, names=names, logins=logins, asked=asked)
+    held = [path for path in _configs()
+            if (_read(_receipt(switcher, path)) or {}).get(_WIRE_MARK)]
+    # For what else the package keeps. Not over what the undo left: its own
+    # goes by the receipt, and can take a proxy set since.
+    if not env_keys_survive(before) and not held:
+        pin_package.ask("clear_pin", switcher, everywhere)
+    try:
+        _drop_record(switcher, everywhere)
+        if everywhere:
+            (switcher.backup_dir / PIN_CLEARED_FILENAME).unlink(missing_ok=True)
+    except Exception as e:  # noqa: BLE001 - the record is read again below
+        _logger.warning("The pin record could not be removed: %s", e)
     by_hand = left_wiring(before)
-    # The record goes last, and stays while a config is left naming the pin: a
-    # second clear can then finish, and the guards that keep a login from being
-    # filed under the pinned account stay on.
-    if not by_hand and not _still_named(names, logins):
-        try:
-            _drop_record(switcher, everywhere)
-            if everywhere:
-                (switcher.backup_dir / PIN_CLEARED_FILENAME).unlink(missing_ok=True)
-        except Exception as e:  # noqa: BLE001 - the record is read again below
-            _logger.warning("The pin record could not be removed: %s", e)
+    # One that cannot be read may hold the wiring and the name.
+    for path in _configs() if pinned else held:
+        if _read(path) is None:
+            by_hand.setdefault(path, [])
     if purging:
         # No second clear can follow. Purge prints the env keys itself.
         left = []
-        if survivors or by_hand:
+        if by_hand:
             left.append("Could not remove the pin's wiring")
         if files := _still_named(names, logins):
             left.append(
@@ -556,49 +573,36 @@ def clear_pin(
                 f"{' and '.join(map(str, files))}; signing in again in Claude "
                 "Code (`/login`) corrects it")
         return not left, ". ".join(left) or "Unpinned the cloud account"
-    again = (
-        "Could not remove the pin and its wiring; run `cswap pin --clear` again")
-    if survivors:
-        return False, again
-    if by_hand:
-        return False, "; ".join(
-            f"{path} has no receipt to undo the cloud pin by. Delete from its "
-            f"\"env\" block: {', '.join(keys)}" for path, keys in by_hand.items()
-        ) + "; then run `cswap pin --clear` again"
-    if files := untold():
-        if any(map(_store_elsewhere, files)):
-            # An empty value, or this terminal's own config directory, names
-            # no store of the user's. Any other may.
-            plain = os.environ["CLAUDE_SECURESTORAGE_CONFIG_DIR"] in (
-                "", os.environ.get("CLAUDE_CONFIG_DIR"))
-            condition = ("To finish, " if plain else
-                         "If you did not set CLAUDE_SECURESTORAGE_CONFIG_DIR "
-                         "yourself, ")
-            way_out = (f"{condition}run `env -u CLAUDE_SECURESTORAGE_CONFIG_DIR "
-                       "cswap pin --clear`")
-        else:
-            outside = "" if get_global_config_path() in files else _OUTSIDE_PROFILE
-            # A `cswap run` shell refuses a switch, unless run `outside` it.
-            switch = "" if not outside and switcher._in_session_shell() else (
-                f" or run `{outside}cswap switch <num> --force`, which replaces "
-                "the login with that account's stored one (which may be older)")
-            way_out = (
-                f"Start Claude Code once (`{outside}claude` renews the login)"
-                f"{switch}, then `cswap pin --clear` again")
-        return False, (
-            f"Kept the cloud pin record: cswap cannot tell which account is "
-            f"signed in for {' and '.join(map(str, files))}. {way_out}")
     if record(switcher):
-        return False, again
+        return False, "Could not remove the pin record; run `cswap pin --clear` again"
     if failed := _forget_name(switcher):
         return failed
-    if _still_named(names, logins):
-        return True, (
-            "Unpinned the cloud account, but a config still names it as the "
-            "logged-in account. Switch to the account you want")
-    if pinned is None and not before:
-        return True, "No cloud account pinned"
-    return True, "Unpinned the cloud account"
+    todo, again = [], []
+    for path, keys in by_hand.items():
+        raw = _read(path)
+        said = f"{path} still leads to the pin (wiring: {', '.join(keys)})"
+        if raw is None:
+            said = f"{path} cannot be read: repair it, then"
+        elif not _wiring(switcher, path, raw):
+            todo.append(f"{said} and nothing says how to undo it: delete those "
+                        "entries from its \"env\" block")
+            continue
+        else:
+            said += ":"
+        again.append(path)
+        todo.append(f"{said} run `cswap pin --clear` again")
+    if files := [path for path in _still_named(names, logins)
+                 if path not in again and _read(path) is not None]:
+        todo.append(
+            f"{' and '.join(map(str, files))} still names the pinned account as "
+            "logged in: it stays until a switch, or `/login` in Claude Code, "
+            "corrects it")
+    if by_hand:
+        said = "Removed the pin record" if pinned else "No cloud account pinned"
+    else:
+        said = ("Unpinned the cloud account" if pinned or before
+                else "No cloud account pinned")
+    return not by_hand, f"{said}, but {'; '.join(todo)}" if todo else said
 
 
 def _forget_name(switcher) -> tuple[bool, str] | None:
@@ -737,8 +741,9 @@ def names_kept(switcher, account: str):
                 logins = _login_names(switcher)
                 owed = {path: logins.get(path) or name
                         for path, name in kept.items()}
-                undo_wiring(switcher, pinned=asked, logins=owed)
-                if files := _still_named(_names(switcher, asked), owed):
+                names = _names(switcher, asked)
+                undo_wiring(switcher, names=names, logins=owed)
+                if files := _still_named(names, owed):
                     # `switch` without --force leaves the name where the slot
                     # is the current one, and refuses on a signed-out machine.
                     warning(

@@ -168,13 +168,14 @@ def sign_in_elsewhere(switcher, monkeypatch, profile, signed_in="3") -> None:
 
 
 def one_answer_package(switcher, monkeypatch, *paths) -> None:
-    """A package that writes the one answer it is given into each of ``paths``
-    without looking, then drops the wiring and the record."""
+    """A package that drops the wiring of each of ``paths`` and the record, and
+    writes the one answer it is given over this terminal's name without
+    looking."""
     def clear_pin(switcher, everywhere=False):
         answer = pin._live_login_for_config(switcher)
         for path in paths:
             raw = read(path) | {"env": {**USERS_PROXY, "KEEP": "1"}}
-            if answer:
+            if answer and path == switcher._get_claude_config_path():
                 raw["oauthAccount"] = answer
             switcher._write_json(path, raw)
         record(switcher).unlink()
@@ -203,8 +204,7 @@ def test_each_config_takes_the_name_of_its_own_login(
         switcher, port, temp_home, monkeypatch, capsys, verb, package, session,
         signed_in):
     """A second profile or a session profile, with the pin on slot 2. A login
-    that nothing names leaves its config as it is, and a clear keeps the
-    record."""
+    that nothing names leaves its config as it is, and a clear says so."""
     default = switcher._get_claude_config_path()
     profile = (switcher.backup_dir / "sessions" / "2" if session
                else temp_home / "profile")
@@ -214,13 +214,13 @@ def test_each_config_takes_the_name_of_its_own_login(
         wire(switcher, path, port())
     if package:
         one_answer_package(switcher, monkeypatch, *paths)
-    kept = signed_in == "nobody" and verb == "clear"
-    assert pin.run(switcher, None, **{verb: True}) == kept
+    left = signed_in == "nobody" and verb == "clear"
+    assert pin.run(switcher, None, **{verb: True}) == 0
     assert read(default)["oauthAccount"] == who("1")
     assert read(paths[1])["oauthAccount"] == who(
         "2" if signed_in == "nobody" else signed_in)
-    assert ("cannot tell" in capsys.readouterr().out) is kept
-    assert (pin.pinned_identity(switcher) is not None) is (kept or verb == "ensure")
+    assert ("still names" in capsys.readouterr().out) is left
+    assert (pin.pinned_identity(switcher) is not None) is (verb == "ensure")
 
 
 def remembering_package(switcher, monkeypatch, *paths) -> list:
@@ -254,14 +254,14 @@ def server(monkeypatch, answers: dict) -> list:
     return asked
 
 
-NO_ANSWER_TEXT = (
-    "cannot tell", "Start Claude Code once", "cswap switch <num> --force",
-    "cswap pin --clear")
+STILL_NAMED = (
+    "still names the pinned account as logged in", "until a switch", "`/login`")
+RECEIPT_UNDO = {**USERS_PROXY, "KEEP": "1"}
 
 
-@pytest.mark.parametrize("way", ["switch", "renewed"])
+@pytest.mark.parametrize("way", ["switch", "renewed", "its backup"])
 @pytest.mark.parametrize("package", [False, True])
-def test_a_login_that_says_nothing_keeps_the_record_until_it_can_be_told(
+def test_a_clear_takes_effect_over_a_login_that_says_nothing(
         switcher, port, temp_home, monkeypatch, capsys, package, way):
     """One profile. A second one left slot 3 recorded as active, slot 1's
     login, without ids, has been rotated past its backup, and no answer
@@ -272,62 +272,168 @@ def test_a_login_that_says_nothing_keeps_the_record_until_it_can_be_told(
     sign_in(switcher, "rotated")
     wire(switcher, path, port())
     memo = switcher.backup_dir / "pin-proxy" / "pin-identity.json"
-    asked = remembering_package(switcher, monkeypatch, path) if package else []
+    if package:
+        remembering_package(switcher, monkeypatch, path)
     server(monkeypatch, {})
 
-    assert pin.run(switcher, None, clear=True) == 1
+    assert pin.run(switcher, None, clear=True) == 0
     said = capsys.readouterr().out
-    for named in (str(path), *NO_ANSWER_TEXT):
+    for named in (str(path), *STILL_NAMED):
         assert named in said
-    assert "Already on" not in said
+    assert "cannot tell" not in said
     assert read(path)["oauthAccount"] == who("2")
-    assert read(path)["env"] == {**USERS_PROXY, "KEEP": "1"}
-    assert pin.pinned_identity(switcher) is not None
-    assert memo.exists() is package
-    assert asked == []
+    assert read(path)["env"] == RECEIPT_UNDO
+    assert pin._raw_pin_record(switcher) is None
+    assert not memo.exists()
 
     if way == "switch":
         switcher.switch_to("1")
     else:
-        sign_in(switcher, "renewed")
-        server(monkeypatch, {"sk-renewed": says("1")})
+        # A second clear has no record: the accounts pinned here say which name.
+        if way == "renewed":
+            sign_in(switcher, "renewed")
+            server(monkeypatch, {"sk-renewed": says("1")})
+        else:
+            sign_in(switcher, "1")
+        assert pin.run(switcher, None, clear=True) == 0
+        assert "still names" not in capsys.readouterr().out
+    assert read(path)["oauthAccount"] == who("1")
+
+
+@pytest.mark.parametrize("stored", ["2", "3"])
+def test_a_stored_config_that_names_another_account_gives_no_name(
+        switcher, port, stored):
+    add_third_slot(switcher)
+    switcher._write_account_config(
+        "1", who("1")["emailAddress"],
+        json.dumps({"oauthAccount": who(stored)}))
+    path = switcher._get_claude_config_path()
+    wire(switcher, path, port())
     assert pin.run(switcher, None, clear=True) == 0
     assert read(path)["oauthAccount"] == who("1")
-    assert pin._raw_pin_record(switcher) is None
-    assert not memo.exists()
 
 
-@pytest.mark.parametrize("own", [False, True])
-@pytest.mark.parametrize("session", [False, True])
-def test_a_clear_sends_the_forced_switch_to_the_default_profile(
-        switcher, port, temp_home, monkeypatch, capsys, session, own):
-    """This terminal reads another profile. The refused login is the default
-    one's, or that profile's own, which a ``cswap run`` shell cannot switch."""
+def one_person(switcher, blank: str | None) -> dict:
+    """Slot 1, live, is slot 2's person in another organization, and ``blank``
+    is the slot of the two that records none. The config names slot 2, the
+    pin. ``{slot: its identity}``."""
+    data = read(switcher.sequence_file)
+    names = {}
+    for num in ("1", "2"):
+        org = "" if num == blank else f"org-{num}"
+        names[num] = who("2") | {"organizationUuid": org}
+        if not org:
+            del names[num]["organizationUuid"]
+        data["accounts"][num] |= {
+            "email": names[num]["emailAddress"], "uuid": "uuid-2",
+            "organizationUuid": org}
+        switcher._write_account_config(
+            num, names[num]["emailAddress"],
+            json.dumps({"oauthAccount": names[num]}))
+        switcher._write_account_credentials(
+            num, names[num]["emailAddress"], json.dumps({"claudeAiOauth": {
+                "accessToken": f"sk-{num}", "refreshToken": f"rt-{num}"}}))
+    switcher._write_json(switcher.sequence_file, data)
+    record(switcher).write_text(json.dumps({"remoteControl": {
+        "pinnedEmail": names["2"]["emailAddress"],
+        "pinnedOrganizationUuid": names["2"].get("organizationUuid", "")}}))
+    switcher._write_json(
+        switcher._get_claude_config_path(), {"oauthAccount": names["2"]})
+    return names
+
+
+@pytest.mark.parametrize("removed", [False, True])
+@pytest.mark.parametrize("blank", ["1", "2", None])
+def test_one_persons_other_organization_gets_its_own_name(
+        switcher, capsys, blank, removed):
+    names = one_person(switcher, blank)
+    if removed:
+        switcher.remove_account("2", assume_yes=True)
+    else:
+        assert pin.run(switcher, None, clear=True) == 0
+    assert read(switcher._get_claude_config_path())["oauthAccount"] == names["1"]
+    assert "still names" not in capsys.readouterr().out
+
+
+def test_a_name_left_after_the_pinned_row_went_is_said(
+        switcher, monkeypatch, capsys):
+    """The row is gone and the record still stands, so only the organization
+    tells the pin's name from the login's."""
+    one_person(switcher, "1")
+    data = read(switcher.sequence_file)
+    del data["accounts"]["2"]
+    data["sequence"] = [1]
+    switcher._write_json(switcher.sequence_file, data)
     path = switcher._get_claude_config_path()
-    profile = (switcher.backup_dir / "sessions" / "2" if session
-               else temp_home / "profile")
-    sign_in(switcher, "1" if own else "rotated")
-    sign_in_elsewhere(
-        switcher, monkeypatch, profile, "rotated" if own else "3")
-    wire(switcher, profile / ".claude.json" if own else path, port())
-    server(monkeypatch, {})
+    (path.parent / (path.name + ".lock")).mkdir()
+    monkeypatch.setattr(claude_locks, "DEFAULT_TIMEOUT_S", 0.1)
+    assert pin.run(switcher, None, clear=True) == 0
+    assert "still names" in capsys.readouterr().out
 
+
+def test_the_package_runs_after_the_undo_so_a_changed_proxy_stays(
+        switcher, port, monkeypatch):
+    path = switcher._get_claude_config_path()
+    wire(switcher, path, port())
+    mine = "http://mine.example.com:8080"
+    raw = read(path)
+    raw["env"]["HTTPS_PROXY"] = mine
+    switcher._write_json(path, raw)
+
+    def clear_pin(switcher, everywhere=False):
+        # As 0.1.446 does: every key its receipt lists goes, and what they
+        # displaced comes back.
+        receipt = read(pin._receipt(switcher, path))
+        if receipt[MARK]:
+            raw = read(path)
+            env = {k: v for k, v in raw["env"].items() if k not in receipt[MARK]}
+            raw["env"] = env | receipt[f"{MARK}Saved"]
+            switcher._write_json(path, raw)
+        record(switcher).unlink()
+        return True, "done"
+
+    stand_in(monkeypatch, clear_pin=clear_pin)
+    assert pin.run(switcher, None, clear=True) == 0
+    assert read(path)["env"] == {"HTTPS_PROXY": mine, "KEEP": "1"}
+
+
+@pytest.mark.parametrize("why", ["a stale receipt", "a held lock"])
+def test_the_package_is_not_asked_over_what_the_undo_left(
+        switcher, port, monkeypatch, why):
+    """Its own undo goes by the receipt and takes a proxy set since."""
+    path = switcher._get_claude_config_path()
+    wire(switcher, path, port())
+    if why == "a held lock":
+        (path.parent / (path.name + ".lock")).mkdir()
+        monkeypatch.setattr(claude_locks, "DEFAULT_TIMEOUT_S", 0.1)
+    else:
+        switcher._write_json(path, {"oauthAccount": who("1"), "env": USERS_PROXY})
+    asked = []
+    stand_in(monkeypatch, clear_pin=lambda *a: asked.append(a))
+    pin.run(switcher, None, clear=True)
+    assert asked == []
+    assert pin._raw_pin_record(switcher) is None
+
+
+def test_a_config_that_cannot_be_read_is_named(switcher, port, capsys):
+    path = switcher._get_claude_config_path()
+    wire(switcher, path, port())
+    path.write_text("{")
     assert pin.run(switcher, None, clear=True) == 1
     said = capsys.readouterr().out
-    outside = "" if own else "env -u CLAUDE_CONFIG_DIR "
-    switch = not (session and own)
-    assert f"`{outside}claude`" in said
-    assert (f"`{outside}cswap switch <num> --force`" in said) is switch
-    assert ("cswap switch" in said) is switch
-    assert ("stored one (which may be older)" in said) is switch
-    if own:
-        return
+    assert str(path) in said and "run `cswap pin --clear` again" in said
+    assert pin._raw_pin_record(switcher) is None
 
-    with monkeypatch.context() as unset:
-        unset.delenv("CLAUDE_CONFIG_DIR")
-        switcher.switch_to("1", force=True)
-    assert pin.run(switcher, None, clear=True) == 0
-    assert read(path)["oauthAccount"] == who("1")
+
+def test_purge_says_nothing_of_a_name_the_server_confirmed(
+        switcher, port, monkeypatch, capsys):
+    wire(switcher, switcher._get_claude_config_path(), port())
+    sign_in(switcher, "2new")
+    asked = server(monkeypatch, {"sk-2new": says("2")})
+    monkeypatch.setattr("builtins.input", lambda *_a: "y")
+    switcher.purge()
+    assert "still named" not in capsys.readouterr().out
+    assert asked == ["sk-2new"]
 
 
 @pytest.mark.parametrize("package", [False, True])
@@ -358,7 +464,7 @@ def test_a_clear_takes_the_servers_word_for_a_login_that_does_not_say(
     assert pin._raw_pin_record(switcher) is None
     assert not memo.exists()
     assert asked == ["sk-rotated"]
-    assert ran == []
+    assert len(ran) == package
 
 
 def test_the_pinned_accounts_own_rotated_login_finishes_a_clear(
@@ -405,13 +511,13 @@ def test_an_answer_that_proves_nothing_names_nobody(
     wire(switcher, path, port())
     sign_in(switcher, "rotated")
     asked = server(monkeypatch, {"sk-rotated": answer})
-    assert pin.run(switcher, None, clear=True) == 1
+    assert pin.run(switcher, None, clear=True) == 0
     said = capsys.readouterr().out
-    for named in NO_ANSWER_TEXT:
+    for named in STILL_NAMED:
         assert named in said
     assert asked == ["sk-rotated"]
     assert read(path)["oauthAccount"] == who("2")
-    assert pin.pinned_identity(switcher) is not None
+    assert pin._raw_pin_record(switcher) is None
 
 
 # The pinned account's answer writes nothing new, and is void all the same.
@@ -429,14 +535,10 @@ def test_a_sign_in_after_the_answer_voids_it(
         return says(answered)
 
     monkeypatch.setattr(oauth, "fetch_oauth_profile", fetch)
-    assert pin.run(switcher, None, clear=True) == 1
-    assert "cannot tell" in capsys.readouterr().out
+    assert pin.run(switcher, None, clear=True) == 0
+    assert "still names" in capsys.readouterr().out
     assert asked == ["sk-rotated"]
     assert read(path)["oauthAccount"] == who("2")
-    assert pin.pinned_identity(switcher) is not None
-
-
-OTHER_TERMINAL = "run `env -u CLAUDE_SECURESTORAGE_CONFIG_DIR cswap pin --clear`"
 
 
 @pytest.mark.parametrize("default_login", ["1", "rotated"])
@@ -462,27 +564,19 @@ def test_a_store_variable_leaves_no_login_to_be_read_for_another_profile(
     sent = ["sk-rotated"] if default_login == "rotated" else []
     named = ["1", "3"] if store is None else ["1", "2"] if not store else ["2", "2"]
 
-    assert pin.run(switcher, None, clear=True) == (store is not None)
+    assert pin.run(switcher, None, clear=True) == 0
     assert [read(path)["oauthAccount"] for path in paths] == [
         who(num) for num in named]
     assert sorted(asked) == sorted(
         sent + ["sk-other"] if store is None else sent if not store else [])
-    said = capsys.readouterr().out.strip()
-    assert said.endswith(OTHER_TERMINAL) is (store is not None)
-    # A value the user may have set names a store of theirs.
-    condition = "If you did not set CLAUDE_SECURESTORAGE_CONFIG_DIR yourself, "
-    assert said.endswith(condition + OTHER_TERMINAL) is (store == "store")
-    assert said.endswith("To finish, " + OTHER_TERMINAL) is (
-        store in ("", "profile"))
-    assert "Start Claude Code once" not in said
+    assert ("still names" in capsys.readouterr().out) is (store is not None)
 
-    # The advised command: the same shell, without the variable.
+    # A second clear, without the variable.
     if store is not None:
         monkeypatch.delenv("CLAUDE_SECURESTORAGE_CONFIG_DIR")
         assert pin.run(switcher, None, clear=True) == 0
         assert [read(path)["oauthAccount"] for path in paths] == [
             who("1"), who("3")]
-        assert pin._raw_pin_record(switcher) is None
 
 
 @pytest.mark.parametrize("verb, case", [
@@ -521,13 +615,12 @@ def test_no_request_is_sent(
     assert asked == []
     if case == "another credential store":
         assert read(path)["oauthAccount"] == who("2")
-        assert capsys.readouterr().out.strip().endswith(OTHER_TERMINAL)
+        assert "still names" in capsys.readouterr().out
 
 
 def test_a_name_that_could_not_be_written_after_the_record_went_is_said(
         switcher, monkeypatch, capsys):
-    """The login says whose the config is, the package drops the record and
-    writes no name, and the lock is then held."""
+    """The login says whose the config is, and its lock is held."""
     path = switcher._get_claude_config_path()
     switcher._write_json(path, {"oauthAccount": who("2")})
     (path.parent / (path.name + ".lock")).mkdir()
@@ -535,19 +628,19 @@ def test_a_name_that_could_not_be_written_after_the_record_went_is_said(
     stand_in(monkeypatch,
              clear_pin=lambda _s, _e=False: (record(switcher).unlink(), "done"))
     assert pin.run(switcher, None, clear=True) == 0
-    assert "still names it" in capsys.readouterr().out
+    assert "still names the pinned account" in capsys.readouterr().out
 
 
-def test_removing_the_pinned_account_goes_through_a_clear_that_cannot_finish(
+def test_removing_the_pinned_account_goes_through_a_clear_that_names_nobody(
         switcher, port, capsys):
     path = switcher._get_claude_config_path()
     wire(switcher, path, port())
     sign_in(switcher, "rotated")
 
     switcher.remove_account("2", assume_yes=True)
-    assert "cannot tell" in capsys.readouterr().out
+    assert "still names the pinned account" in capsys.readouterr().out
     assert "2" not in read(switcher.sequence_file)["accounts"]
-    assert pin.pinned_identity(switcher) is not None
+    assert pin._raw_pin_record(switcher) is None
     assert "CSWAP_PIN_PORT" not in read(path)["env"]
 
     # The record says slot 1 is logged in already, so only --force rewrites it.
@@ -1315,7 +1408,7 @@ def test_a_clear_removes_the_packages_memo_of_the_pinned_name(
 
     ok = how in ("package", "undo")
     assert pin.run(switcher, None, clear=True) == (0 if ok else 1)
-    assert memo.exists() is not ok
+    assert memo.exists() is (how == "stuck")
     assert (str(memo) in capsys.readouterr().out) is (how == "stuck")
 
 
@@ -1391,21 +1484,32 @@ def test_a_port_without_a_receipt_is_named_and_never_called_cleared(
     for named in (str(path), "HTTPS_PROXY", "https_proxy", "CSWAP_PIN_PORT"):
         assert named in said
     assert str(dead) not in said and "127.0.0.1" not in said
-    assert said.strip().endswith("then run `cswap pin --clear` again")
+    assert "delete those entries from its \"env\" block" in said
+    assert "again" not in said
     assert read(path)["env"] == env
-    assert (pin._raw_pin_record(switcher) is not None) is recorded
+    assert pin._raw_pin_record(switcher) is None
 
 
-def test_a_held_lock_keeps_the_record_and_the_wiring(switcher, port, monkeypatch, capsys):
+def test_a_second_clear_finishes_what_a_held_lock_left(
+        switcher, port, monkeypatch, capsys):
     path = switcher._get_claude_config_path()
     wire(switcher, path, port())
     before = path.read_bytes()
-    (path.parent / (path.name + ".lock")).mkdir()
+    lock = path.parent / (path.name + ".lock")
+    lock.mkdir()
     monkeypatch.setattr(claude_locks, "DEFAULT_TIMEOUT_S", 0.1)
     assert pin.run(switcher, None, clear=True) == 1
-    assert "Could not remove" in capsys.readouterr().out
+    said = capsys.readouterr().out
+    for named in (str(path), "still leads to the pin", "HTTPS_PROXY",
+                  "CSWAP_PIN_PORT", "run `cswap pin --clear` again"):
+        assert named in said
+    assert "127.0.0.1" not in said
     assert path.read_bytes() == before
-    assert pin.pinned_identity(switcher) is not None
+    assert pin._raw_pin_record(switcher) is None
+
+    lock.rmdir()
+    assert pin.run(switcher, None, clear=True) == 0
+    assert_undone(path)
 
 
 @pytest.mark.parametrize("pinned", [True, False])
@@ -1469,30 +1573,26 @@ def test_a_clear_the_package_only_reports_done_is_finished_here(switcher, port, 
     assert read(path)["env"] == {**USERS_PROXY, "KEEP": "1"}
 
 
-def test_the_packages_unsplice_finds_what_it_asks_the_host_for(
+def test_the_packages_clear_finds_what_it_asks_the_host_for(
         switcher, port, monkeypatch, capsys):
-    """When its first lock wait ran out the record still stands, so it takes
-    the name out per file and swallows whatever that raises."""
+    """It runs after the undo, while the record stands."""
     path = switcher._get_claude_config_path()
     wire(switcher, path, port())
+    seen = []
 
     def clear_pin(switcher, everywhere=False):
         pinned = pin._pinned_email_now(switcher)
-        back_to = pin._live_login_for_config(switcher)
-        try:
-            raw = read(path)
-            if pin._config_names_the_pin(switcher, raw["oauthAccount"], pinned):
-                raw["oauthAccount"] = back_to
-            raw["env"] = {**USERS_PROXY, "KEEP": "1"}
-            switcher._write_json(path, raw)
-            record(switcher).unlink()
-        except Exception:  # noqa: BLE001 - the package skips the file
-            return False, "Could not remove the wiring"
+        seen.append((
+            pin._live_login_for_config(switcher),
+            pin._config_names_the_pin(
+                switcher, read(path)["oauthAccount"], pinned),
+            pin._config_names_the_pin(switcher, who("2"), pinned)))
         return True, "the package's own clear"
 
     stand_in(monkeypatch, clear_pin=clear_pin)
     assert pin.run(switcher, None, clear=True) == 0
-    assert capsys.readouterr().out == "the package's own clear\n"
+    assert seen == [(None, False, True)]
+    assert capsys.readouterr().out == "Unpinned the cloud account\n"
     assert_undone(path)
 
 
