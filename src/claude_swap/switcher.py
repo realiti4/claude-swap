@@ -9739,7 +9739,7 @@ class ClaudeAccountSwitcher:
         if not _is_later_copy(backup, live):
             return False
         account = self.account_identity(account_num)
-        ids = oauth.login_account_ids(backup)
+        ids = pin.login_ids(self, backup)
         if ids and self._login_ids_fit_slot(account, *ids) is False:
             return False
         fingerprint = oauth.credential_fingerprint(backup)

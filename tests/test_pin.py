@@ -472,6 +472,19 @@ def test_a_switch_keeps_the_newer_of_the_live_login_and_a_later_sign_in(
         assert token_of(live) in machine.set_aside()
 
 
+def test_a_switch_keeps_a_later_login_stored_with_the_pins_ids(machine):
+    """A backup written before ids were stripped from it."""
+    live = login("a", 2)
+    machine.s._write_credentials(live)
+    machine.s._store._write_account_credentials(
+        "1", "a@example.com", login("a", 9, ids="b"))
+
+    machine.s.switch_to("3")
+
+    assert machine.backup("1")["refreshToken"] == "rt-a-9"
+    assert token_of(live) in machine.set_aside()
+
+
 @pytest.mark.parametrize("target", ["1", "3"])
 def test_a_failed_write_of_the_recorded_slot_stops_the_switch(
     machine, monkeypatch, target
@@ -639,7 +652,8 @@ def test_under_a_pin_another_profile_refreshes_nothing(
 
 
 @pytest.mark.parametrize("command", [
-    "list", "switch from an unmanaged name", "switch", "add", "login"])
+    "list", "list a login no slot holds", "switch from an unmanaged name",
+    "switch", "add", "login"])
 def test_without_a_pin_folder_a_command_costs_what_it_did(
     temp_home, monkeypatch, usage, command
 ):
@@ -655,7 +669,8 @@ def test_without_a_pin_folder_a_command_costs_what_it_did(
         config.write_text(json.dumps({"oauthAccount": identity("d")}))
     # Indented, so that a config written again instead of stored shows.
     config.write_text(json.dumps(json.loads(config.read_text()), indent=2))
-    machine.s._write_credentials(login("a", 2, ids="a"))
+    ids = "" if command == "list a login no slot holds" else "a"
+    machine.s._write_credentials(login("a", 2, ids=ids))
     s = machine.s
     ours = Mock()
     for name in ("_login_stamp_slot", "_ask_whose_login"):
@@ -664,6 +679,8 @@ def test_without_a_pin_folder_a_command_costs_what_it_did(
     with patch("claude_swap.signin.run", return_value=sign_in("c")):
         {
             "list": lambda: s.list_accounts(json_output=True),
+            "list a login no slot holds": lambda: s.list_accounts(
+                json_output=True),
             "switch": lambda: s.switch_to("3", json_output=True),
             "switch from an unmanaged name": lambda: s.switch_to(
                 "3", json_output=True),
