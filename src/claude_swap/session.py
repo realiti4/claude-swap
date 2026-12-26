@@ -74,7 +74,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, NoReturn
 
-from claude_swap import macos_keychain, spawn
+from claude_swap import macos_keychain, pin, spawn
 from claude_swap.claude_locks import proper_lockfile
 from claude_swap.credentials import approve_api_key, looks_like_api_key
 from claude_swap.exceptions import (
@@ -1109,6 +1109,7 @@ class SessionManager:
         resident as a thin wrapper and mirror claude's exit code.
         """
         argv = [claude_bin, *claude_args]
+        env = pin.launch_env(self.switcher, env)
         if sys.platform == "win32":
             try:
                 rc = subprocess.run(argv, env=env).returncode

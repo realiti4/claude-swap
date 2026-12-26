@@ -10,7 +10,7 @@ import os
 import sys
 from datetime import datetime, timezone
 
-from claude_swap import __version__, paths, printer
+from claude_swap import __version__, paths, pin, printer
 from claude_swap.exceptions import ClaudeSwitchError, ConfigError, SessionError
 from claude_swap.json_output import error_envelope
 from claude_swap.models import (
@@ -110,6 +110,79 @@ def _translate_subcommand(argv: list[str]) -> list[str]:
         return [flag, *rest]
 
     return argv
+
+
+def _install_pin() -> str:
+    """The command that adds the ``pin`` extra to an install that is already
+    there, which uv and pipx leave alone without ``--force``. A damaged package
+    that satisfies the requirement is replaced only by a reinstall."""
+    from claude_swap.update_check import _detect_install_method
+
+    command = {
+        "uv": "uv tool install --force --reinstall",
+        "pipx": "pipx install --force",
+    }.get(_detect_install_method() or "", "pip install --force-reinstall")
+    return f"{command} 'claude-swap[pin]'"
+
+
+def _load_pin_package():
+    """``(cswap_pin.proxy, None)``, or ``(None, why it cannot be used)``."""
+    try:
+        from cswap_pin import proxy
+
+        proxy.command_args, proxy.command  # an older package has neither
+        return proxy, None
+    except (KeyboardInterrupt, SystemExit):
+        raise
+    except BaseException as e:  # noqa: BLE001 - a Rust panic is no Exception
+        return None, (f"The cloud pin needs a working cswap-pin ({pin._safe(e)}). "
+                      f"Install it with: {_install_pin()}")
+
+
+def _pin_command(argv: list[str]) -> None:
+    """Handle `cswap pin ...`: the ``cswap_pin`` package parses and runs it.
+    Without a usable package only the undo of its wiring is here."""
+    if sys.platform == "win32":
+        if "--ensure" in argv:
+            sys.exit(0)
+        error("The cloud pin is not available on Windows: it needs POSIX file "
+              "locks and FIFOs.")
+        sys.exit(1)
+    prog = f"{_prog_name()} pin"
+    ensure = "--ensure" in argv
+    try:
+        package, why = _load_pin_package()
+        if package:
+            args = package.command_args(argv, prog=prog)
+            command = package.command
+        else:
+            parser = argparse.ArgumentParser(prog=prog, epilog=why)
+            for flag in ("--clear", "--everywhere", "--heal", "--ensure",
+                         "--state", "--debug"):
+                parser.add_argument(flag, action="store_true")
+            args, rest = parser.parse_known_args(argv)
+            if rest or not (args.clear or args.heal or args.ensure or args.state):
+                error(why)
+                sys.exit(1)
+
+            def command(switcher, args):
+                return pin.run(
+                    switcher, None, clear=args.clear, heal_only=args.heal,
+                    ensure=args.ensure, everywhere=args.everywhere, state=args.state)
+
+        switcher = ClaudeAccountSwitcher(debug=args.debug)
+        _guard_root(switcher, quiet=ensure)
+        sys.exit(command(switcher, args))
+    except KeyboardInterrupt:
+        print(f"\n{dimmed('Operation cancelled')}")
+        sys.exit(130)
+    except BaseException as e:  # noqa: BLE001 - a launch hook never fails
+        if ensure:
+            sys.exit(0)
+        if isinstance(e, SystemExit):
+            raise
+        error(f"Error: {pin._safe(e)}")
+        sys.exit(1)
 
 
 def _run_command(argv: list[str]) -> None:
@@ -384,11 +457,12 @@ def _run_launch(args: argparse.Namespace, tail: list[str]) -> None:
         sys.exit(130)
 
 
-def _guard_root(switcher: ClaudeAccountSwitcher) -> None:
+def _guard_root(switcher: ClaudeAccountSwitcher, *, quiet: bool = False) -> None:
     """Refuse to run as root outside a container (shared by run/map/unmap)."""
     if sys.platform != "win32":
         if os.geteuid() == 0 and not switcher._is_running_in_container():
-            error("Error: Do not run this script as root (unless running in a container)")
+            if not quiet:
+                error("Error: Do not run this script as root (unless running in a container)")
             sys.exit(1)
 
 
@@ -2005,6 +2079,11 @@ def main() -> None:
     force_utf8_output()
     _use_native_tls()
     argv = sys.argv[1:]
+    # Ahead of the theme: loading a damaged settings file warns, and
+    # `pin --ensure` is silent.
+    if argv[:1] == ["pin"] and "--ensure" in argv:
+        _pin_command(argv[1:])
+        return  # only reachable in tests where sys.exit is mocked
     try:
         from claude_swap.appearance import cli_should_probe, cli_theme
         # `run` execs a child that takes over the terminal, and `--json`
@@ -2017,6 +2096,9 @@ def main() -> None:
         pass  # theme is cosmetic; never block the CLI on it
 
     # `run`, `rc` and `auto` keep their dedicated pre-dispatch parsers.
+    if argv and argv[0] == "pin":
+        _pin_command(argv[1:])
+        return  # only reachable in tests where sys.exit is mocked
     if argv and argv[0] == "run":
         _run_command(argv[1:])
         return  # only reachable in tests where exec/exit is mocked
@@ -2102,6 +2184,7 @@ Commands:
   %(prog)s map <num|email> [path]     map a directory to an account
   %(prog)s map                        list directory mappings
   %(prog)s unmap [path]               remove a directory mapping
+  %(prog)s pin <num|email>            keep Remote Control on one account
   %(prog)s alias <num|email> <name>   set a short alias for an account
   %(prog)s alias <num|email> --unset  remove an account's alias
   %(prog)s alias                      list all aliases
