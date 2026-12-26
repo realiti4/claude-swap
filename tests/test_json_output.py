@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 import pytest
 
-from claude_swap import oauth
+from claude_swap import json_output, oauth
 from claude_swap.exceptions import ConfigError, SwitchError
 from claude_swap.json_output import (
     SCHEMA_VERSION,
@@ -975,3 +975,36 @@ class TestUsageFromJson:
 
         with pytest.raises(ValueError):
             usage_from_json(usage)
+
+
+class TestLiveUsageFields:
+    def test_absent_without_live_reading(self):
+        assert json_output.live_usage_fields(None, 1_700_000_000.0, 30.0) == {}
+
+    def test_live_time_and_age(self):
+        fields = json_output.live_usage_fields(1_700_000_100.0, 1_700_000_000.0, 130.0)
+        assert fields == {
+            "usageLiveAt": "2023-11-14T22:15:00Z",
+            "usageLiveAgeSeconds": 30.0,
+        }
+
+    def test_account_row_carries_them_with_usage(self):
+        usage = {"five_hour": {"pct": 10.0}, "seven_day": {"pct": 20.0}}
+        row = json_output.account_row(
+            1, "a@x.com", "", "", True, usage,
+            usage_fetched_at=1_700_000_000.0, usage_age_s=130.0,
+            usage_live_at=1_700_000_100.0, last_good_usage=usage,
+        )
+        assert row["usageLiveAt"] == "2023-11-14T22:15:00Z"
+        assert row["usageLiveAgeSeconds"] == 30.0
+
+    def test_last_good_rows_use_their_prefix(self):
+        usage = {"five_hour": {"pct": 10.0}, "seven_day": {"pct": 20.0}}
+        row = json_output.account_row(
+            1, "a@x.com", "", "", True, None,
+            usage_fetched_at=1_700_000_000.0, usage_age_s=900.0,
+            usage_live_at=1_700_000_100.0, last_good_usage=usage,
+        )
+        assert "usageLiveAt" not in row
+        assert row["lastGoodLiveAt"] == "2023-11-14T22:15:00Z"
+        assert row["lastGoodLiveAgeSeconds"] == 800.0
