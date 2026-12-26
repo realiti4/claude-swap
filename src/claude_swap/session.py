@@ -1477,6 +1477,19 @@ class SessionManager:
                 self._sync_sharing(session_dir, share, share_history)
                 return session_dir, account_num, email
 
+            # Seeding would overwrite another account's login a session is using.
+            if session_identity_drifted(session_dir, email, org_uuid) and (
+                live := scan_live_sessions(session_dir)[0]
+            ):
+                raise SessionError(
+                    f"Account-{account_num} ({email}): a Claude session signed "
+                    "in to another account runs in its session profile (PID "
+                    f"{', '.join(str(s.pid) for s in live)}), so nothing in the "
+                    "profile was changed. Exit it and run this again to sign "
+                    f"the profile in as Account-{account_num}. cswap does not "
+                    "copy the other account's login out: to store that account, "
+                    f"sign in to it with cswap login.{session_details(live)}"
+                )
             self._bootstrap(session_dir, account_num, email, org_uuid)
             self._sync_sharing(session_dir, share, share_history)
 
