@@ -1117,20 +1117,21 @@ class ClaudeAccountSwitcher:
         (history is preserved). A LIVE session keeps its own copy untouched — claude
         manages it; pulling credentials out from under a running process would be
         worse than the drift caveat — but gets a stale marker so setup_session
-        re-bootstraps it once it is no longer live.
+        re-bootstraps it once it is no longer live. A profile with a session
+        record that cannot be read is treated as live.
         """
-        if self._live_session_pids(account_num, email):
-            from claude_swap.session import mark_session_stale
+        from claude_swap.session import mark_session_stale, profile_is_quiescent
 
-            if not mark_session_stale(self._session_dir(account_num, email)):
-                self._logger.error(
-                    "Account %s's backup credentials changed but its live "
-                    "session profile could not be marked stale; it may keep "
-                    "serving the superseded generation once it exits.",
-                    account_num,
-                )
-        else:
+        session_dir = self._session_dir(account_num, email)
+        if profile_is_quiescent(session_dir):
             self._invalidate_session_credentials(account_num, email)
+        elif not mark_session_stale(session_dir):
+            self._logger.error(
+                "Account %s's backup credentials changed but its live "
+                "session profile could not be marked stale; it may keep "
+                "serving the superseded generation once it exits.",
+                account_num,
+            )
 
     def _read_account_credentials(
         self, account_num: str, email: str, *, cached: bool = False

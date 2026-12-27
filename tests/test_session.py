@@ -901,6 +901,42 @@ class TestBootstrap:
         assert creds.read_text() == ROTATED_CREDS
         assert read_session_identity(session_dir) == (ACCOUNT_EMAIL, ORG_UUID)
 
+    def test_an_unreadable_session_record_keeps_another_accounts_login(
+        self, manager, seeded_switcher, auth_status_reads_profile, refresh_rotates
+    ):
+        """A record that cannot be read is not proof that no session runs, so
+        the login made in the session stays, as with a readable record."""
+        session_dir = session_dir_for(
+            seeded_switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
+        )
+        (session_dir / "sessions").mkdir(parents=True)
+        (session_dir / "sessions" / "4242.json").write_text("{")
+        creds = session_dir / ".credentials.json"
+        creds.write_text("the login made in the session")
+        config = session_dir / ".claude.json"
+        config.write_text(
+            json.dumps(
+                {
+                    "oauthAccount": {
+                        "emailAddress": "other@example.com",
+                        "organizationUuid": "other-org",
+                    }
+                }
+            )
+        )
+        before = creds.read_bytes(), config.read_bytes()
+
+        with pytest.raises(SessionError, match="could not be read"):
+            manager.setup_session("2", share=False)
+
+        assert (creds.read_bytes(), config.read_bytes()) == before
+
+        shutil.rmtree(session_dir / "sessions")  # the record is gone
+        manager.setup_session("2", share=False)
+
+        assert creds.read_text() == ROTATED_CREDS
+        assert read_session_identity(session_dir) == (ACCOUNT_EMAIL, ORG_UUID)
+
     def test_a_live_profile_on_its_own_account_with_no_login_is_seeded(
         self, manager, seeded_switcher, auth_status_tracks_seed, refresh_rotates,
         monkeypatch,
