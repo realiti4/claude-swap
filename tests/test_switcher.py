@@ -7600,12 +7600,17 @@ class TestAddAccountSlot:
 
         def disable_then_yes(_prompt):
             switcher.set_account_disabled("1", True)
+            data = switcher._get_sequence_data()
+            data["accounts"]["1"]["organizationName"] = "Renamed Org"
+            switcher._write_json(switcher.sequence_file, data)
             return "y"
 
         with patch.object(ClaudeAccountSwitcher, "_delete_account_files"):
             self._add(temp_home, "a@example.com", 5, side_effect=disable_then_yes)
 
-        assert switcher._get_sequence_data()["accounts"]["5"]["disabled"] is True
+        moved = switcher._get_sequence_data()["accounts"]["5"]
+        assert moved["disabled"] is True
+        assert moved["organizationName"] == "Renamed Org"
 
     def test_slot_must_be_positive(self, temp_home):
         """Slot number must be >= 1."""
@@ -8231,22 +8236,6 @@ class TestAddAccountFromToken:
         assert len(data["accounts"]) == 1
         out = capsys.readouterr().out
         assert "Updated token" in out
-
-    @pytest.mark.parametrize("new_slot", [3, 4])
-    def test_readd_with_slot_keeps_stored_org_name(self, temp_home, new_slot):
-        """A slot-named re-add (same slot, or moving) keeps the roster's org name."""
-        switcher = self._make_switcher(temp_home)
-        with patch.object(switcher, "_write_account_credentials"), \
-             patch.object(switcher, "_write_account_config"):
-            switcher.add_account_from_token("token-v1", "user@example.com", slot=3)
-            data = switcher._get_sequence_data()
-            data["accounts"]["3"]["organizationName"] = "Stored Org"
-            switcher._write_json(switcher.sequence_file, data)
-            switcher.add_account_from_token("token-v2", "user@example.com", slot=new_slot)
-
-        accounts = switcher._get_sequence_data()["accounts"]
-        assert list(accounts) == [str(new_slot)]
-        assert accounts[str(new_slot)]["organizationName"] == "Stored Org"
 
     def test_update_in_place_writes_scopes(self, temp_home):
         """Refreshing an existing account in place must also seed default scopes."""

@@ -5118,7 +5118,7 @@ class ClaudeAccountSwitcher:
                   Re-adding the account that already holds the slot (or
                   moving it there from another) refreshes the login and
                   keeps the settings the user put on it: alias, disabled
-                  flag, threshold and priority.
+                  flag, threshold, priority and organization name.
             assume_yes: Skip that confirmation (callers with their own
                   confirmation UI, e.g. the TUI, confirm before calling).
             alias: Optional short display alias to set on this account.
@@ -5556,7 +5556,6 @@ class ClaudeAccountSwitcher:
 
         displace_slot = None
         migrate_from = None
-        existing_org_name = ""
 
         if slot is not None:
             if slot < 1:
@@ -5566,8 +5565,6 @@ class ClaudeAccountSwitcher:
 
             if self._account_exists(email, ""):
                 old_num = self._find_account_slot(data, email, "")
-                if old_num:
-                    existing_org_name = data["accounts"][old_num].get("organizationName") or ""
                 if old_num and old_num != account_num:
                     migrate_from = old_num
 
@@ -5650,7 +5647,7 @@ class ClaudeAccountSwitcher:
             "email": email,
             "uuid": "",
             "organizationUuid": "",
-            "organizationName": existing_org_name,
+            "organizationName": "",
             "added": get_timestamp(),
         }
         if is_api_key:
