@@ -978,20 +978,21 @@ def test_without_the_folder_remove_and_purge_leave_the_pin_alone(
     clear.assert_not_called()
 
 
-@pytest.mark.parametrize("url, folder, trusted", [
+@pytest.mark.parametrize("url, pinned_session, trusted", [
     ("https://api.anthropic.com/api/oauth/usage", True, True),
     (oauth.OAUTH_TOKEN_URL, True, False),
     ("https://api.anthropic.com/api/oauth/usage", False, False),
 ])
 def test_only_the_api_host_takes_the_packages_certificate(
-        real_open_no_redirect, machine, monkeypatch, url, folder, trusted):
+        real_open_no_redirect, machine, monkeypatch, url, pinned_session,
+        trusted):
+    """The pin's folder stands in every case."""
     context = oauth.ssl.create_default_context()
-    if folder:
+    if pinned_session:
+        monkeypatch.setenv("CSWAP_PIN_PORT", "1234")
         package(monkeypatch, client_ssl_context=lambda: context)
         asked = []
     else:
-        memo(machine).unlink()
-        memo(machine).parent.rmdir()
         asked = unimportable(monkeypatch)
     with patch("urllib.request.build_opener") as build:
         build.return_value.open.return_value = "answer"

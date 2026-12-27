@@ -131,15 +131,15 @@ def open_no_redirect(req: urllib.request.Request, timeout: float):
     server's token, as that server answered.
     """
     context = None
-    # A pin's proxy re-signs the API host, and only its package knows what to
-    # trust there. The token refresh goes to another host.
-    if req.host == "api.anthropic.com":
-        # Both import this module.
+    # A pinned session's environment sends the call through the pin's proxy,
+    # which re-signs the API host, and only its package knows what to trust
+    # there. Any other environment goes past the proxy. The token refresh goes
+    # to another host.
+    if req.host == "api.anthropic.com" and "CSWAP_PIN_PORT" in os.environ:
+        # It imports this module.
         from claude_swap import pin
-        from claude_swap.paths import get_backup_root
 
-        if os.path.isdir(get_backup_root() / pin.PIN_DIRNAME):
-            context = pin.ask("client_ssl_context")
+        context = pin.ask("client_ssl_context")
     if context is None:
         return _no_redirect_opener().open(req, timeout=timeout)
     return urllib.request.build_opener(
