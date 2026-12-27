@@ -17,6 +17,7 @@ from pathlib import Path
 
 import pytest
 
+from claude_swap import oauth
 from claude_swap.exceptions import AccountNotFoundError, ConfigError
 from claude_swap.models import AccountPolicy, Platform
 from claude_swap.switcher import ClaudeAccountSwitcher
@@ -289,6 +290,13 @@ class TestSnapshotCarriesPolicy(PolicyStoreBase):
         s = self._fleet(temp_home)
         snapshot = s.accounts_snapshot()
         assert next(a for a in snapshot.accounts if a.number == "1").policy == AccountPolicy()
+
+    def test_snapshot_row_carries_the_access_token_fingerprint(self, temp_home: Path):
+        s = self._fleet(temp_home)
+        row = s.accounts_snapshot(fetch=set()).accounts[1]
+        assert row.access_token_fp == oauth.access_token_fingerprint(
+            json.dumps({"claudeAiOauth": {"accessToken": "sk-2"}})
+        )
 
     def test_json_row_omits_policy_when_unset(self, temp_home: Path):
         """Additive-field convention, exactly as `disabled` uses it.
