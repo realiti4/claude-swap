@@ -293,15 +293,15 @@ If several machines share your home directory, run cswap on only one of them at 
 
 ### Menu bar (macOS)
 
-<details>
-<summary>See usage at a glance and switch accounts with a click</summary>
-
-Needs the `menubar` extra (macOS only):
+See usage at a glance and switch accounts with a click.
 
 ```bash
 uv tool install 'claude-swap[menubar]'   # or: pipx install 'claude-swap[menubar]'
 cswap menubar
 ```
+
+<details>
+<summary>How it runs, auto-switch & service commands</summary>
 
 Shows every account's 5h / 7d / spend usage and switches with a click (specific / rotate / best / next-available), plus the TUI's add / disable-enable / remove / refresh actions. `cswap menubar` hands it to launchd and returns: it keeps running after you close the terminal, comes back at login, and is restarted if it crashes. *Quit* in the menu stops it until the next login; *Settings → Start at login* turns the login start off.
 
@@ -320,7 +320,7 @@ cswap menubar --foreground          # run attached to this terminal, for debuggi
 
 ### Pin Remote Control and Artifacts to one account
 
-With [`cswap-pin`](https://github.com/codeslake/cswap-pin), Remote Control and Artifacts stay on the account you choose while `cswap switch` and `cswap auto` change which account handles your requests. Available on macOS and Linux.
+With [`cswap-pin`](https://github.com/codeslake/cswap-pin), Remote Control and Artifacts stay on the account you choose while `cswap switch` and `cswap auto` change which account handles your requests. It works through a local proxy on your machine. Available on macOS and Linux.
 
 ```bash
 uv tool install --force 'claude-swap[pin]'   # or: pipx install --force 'claude-swap[pin]'
