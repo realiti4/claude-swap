@@ -62,6 +62,8 @@ An account whose refresh token has died is quarantined and reported until you ei
 
 Auto-switch passes over an account that a running `cswap run` session uses, or one whose session records cannot be read. In the second case the log names the folder.
 
+An account that cannot be switched to because its stored config is damaged, or its session profile is newer than its stored login, is reported as an error and passed over for the next one. It is not quarantined, and is tried again at the next switch.
+
 ## Running alongside Claude Code
 
 Runs safely alongside Claude Code: switches take the same credential locks Claude Code uses, so a swap never collides with a token refresh.
@@ -76,7 +78,7 @@ This behaviour is recent and still changing; Claude Code's [changelog](https://g
 
 ## Cron and systemd timers
 
-For cron/systemd timers, `--once` reports the outcome in its exit code (`0` switched, `1` error, `2` nothing to do, `3` blocked — no viable target), and `--json` emits one JSON event per line:
+For cron/systemd timers, `--once` reports the outcome in its exit code (`0` switched, `1` error, `2` nothing to do, `3` blocked: no viable target, `130`/`143` check stopped by Ctrl-C/SIGTERM), and `--json` emits one JSON event per line:
 
 ```bash
 */5 * * * * cswap auto --once --json >> ~/.cswap-auto.log 2>&1

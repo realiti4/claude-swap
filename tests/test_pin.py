@@ -7,6 +7,7 @@ import json
 import logging
 import shutil
 import sys
+from importlib.machinery import ModuleSpec
 from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -345,6 +346,15 @@ def test_add_gives_a_new_account_nothing_of_the_pinned_one(machine):
     assert "b@example.com" not in configs["4"]
 
 
+def test_add_asks_under_the_logins_own_organization(machine, monkeypatch):
+    ask = Mock(return_value="n")
+    monkeypatch.setattr("builtins.input", ask)
+
+    machine.s.add_account(slot=4)
+
+    assert "Add a@example.com [Org A] to slot 4?" in ask.call_args.args[0]
+
+
 @pytest.mark.parametrize("live, message", [
     (API_KEY, "add-token"),
     ("", "No credentials"),
@@ -444,6 +454,140 @@ def test_a_switch_still_stores_a_setup_tokens_shared_fields(machine):
     machine.s.switch_to("3")
 
     assert machine.s._read_account_credentials("1", "a@example.com") == live
+
+
+@pytest.mark.parametrize("case", ["one slot", "two slots", "no pin folder"])
+def test_a_setup_token_beside_mcp_sign_ins_keeps_its_slot(
+    machine, monkeypatch, case
+):
+    """It has no sign-in stamp and the server cannot name it, and a switch adds
+    the MCP sign-ins to the live store."""
+    monkeypatch.setattr(LOOKUP, silent)
+    token = {"claudeAiOauth": {"accessToken": "at-a-1"}}
+    machine.store("a", json.dumps(token))
+    if case == "two slots":
+        machine.store("c", json.dumps(token))
+    if case == "no pin folder":
+        shutil.rmtree(machine.s.backup_dir / "pin-proxy")
+    machine.s._write_credentials(json.dumps(token | {"mcpOAuth": {"server": {}}}))
+
+    # Without a pin the config's name (B) answers.
+    assert machine.s.current_account_number() == {
+        "one slot": "1", "two slots": None, "no pin folder": "2"}[case]
+    if case == "one slot":
+        result = machine.s.switch(json_output=True)
+        assert (result["from"]["number"], result["to"]["number"]) == (1, 2)
+
+
+@pytest.mark.parametrize("case", [
+    "silent", "server names another", "cleared", "no pin folder",
+])
+def test_a_switch_to_the_recorded_slot_does_not_lose_an_unplaced_login(
+    machine, monkeypatch, case
+):
+    """No stored login places the live one. ``cleared``: the pin's ids stay on
+    it and rule out the config's own name."""
+    answers = case == "server names another"
+    monkeypatch.setattr(LOOKUP, profile_of if answers else silent)
+    ids = {"cleared": "b", "no pin folder": "d"}.get(case, "")
+    live = login("c" if answers else "a", 2, ids=ids)
+    if case in ("cleared", "no pin folder"):
+        machine.name_in_config("a")
+    if case == "cleared":
+        (machine.s.backup_dir / "pin-proxy" / "pin-identity.json").unlink()
+        (machine.s.backup_dir / "pin-cleared").touch()
+    if case == "no pin folder":
+        shutil.rmtree(machine.s.backup_dir / "pin-proxy")
+    machine.s._write_credentials(live)
+    before = machine.stored()
+
+    result = machine.s.switch_to("1", json_output=True)
+
+    now = machine.s._read_credentials()
+    if case in ("silent", "cleared"):
+        assert result["reason"] == "already-active"
+        assert now == live
+        assert machine.stored() == before
+        assert machine.set_aside() == ""
+        assert machine.s._get_sequence_data()["activeAccountNumber"] == 1
+    else:
+        # The switch runs: ids of an account no slot holds are evidence.
+        assert token_of(now) == "rt-a-1"
+        assert token_of(live) in machine.set_aside()
+
+
+def test_a_switch_over_a_login_of_no_managed_account_is_reported(machine):
+    """The server names it as nobody cswap manages, and the switch replaces it."""
+    machine.s._write_credentials(login("x", 2))
+
+    result = machine.s.switch_to("1", json_output=True)
+
+    assert result["switched"] is True
+    assert result["from"]["number"] is None
+    assert token_of(machine.s._read_credentials()) == "rt-a-1"
+
+
+@pytest.mark.parametrize(
+    "case", ["mcp only", "api key", "emptied after a clear", "setup token"])
+def test_a_switch_to_the_recorded_slot_restores_it_over_nothing_to_lose(
+    machine, monkeypatch, case
+):
+    """The live store holds no refresh token that a stored login could cost."""
+    monkeypatch.setattr(LOOKUP, silent)
+    mcp = {"mcpOAuth": {"server": {}}}
+    ids = {"accountUuid": "uuid-b", "organizationUuid": "org-b"}
+    live = {
+        "mcp only": json.dumps(mcp),
+        "api key": API_KEY,
+        "emptied after a clear": json.dumps(
+            {"claudeAiOauth": json.loads(emptied())["claudeAiOauth"] | ids}),
+        "setup token": json.dumps({"claudeAiOauth": {"accessToken": "at-x-1"}}),
+    }[case]
+    if case == "emptied after a clear":
+        machine.name_in_config("a")
+        (machine.s.backup_dir / "pin-proxy" / "pin-identity.json").unlink()
+        (machine.s.backup_dir / "pin-cleared").touch()
+    if case == "api key":
+        machine.s._write_credentials(live)
+    else:
+        machine.leave_in_store(live)
+
+    result = machine.s.switch_to("1", json_output=True)
+
+    now = json.loads(machine.s._read_credentials())
+    assert now["claudeAiOauth"]["refreshToken"] == "rt-a-1"
+    # With the pin cleared, the config's own name still answers who was left.
+    assert result["switched"] is (case != "emptied after a clear")
+    if case == "mcp only":
+        assert now["mcpOAuth"] == mcp["mcpOAuth"]
+    if case == "api key":
+        assert API_KEY in machine.set_aside()
+    if case == "setup token":
+        assert "at-x-1" in machine.set_aside()
+
+
+@pytest.mark.parametrize("read", ["degraded", "keychain unavailable", "failed"])
+def test_a_switch_to_the_recorded_slot_writes_nothing_on_an_uncertain_read(
+    machine, monkeypatch, read
+):
+    monkeypatch.setattr(LOOKUP, silent)
+    live = json.dumps({"mcpOAuth": {}})
+    machine.leave_in_store(live)
+    uncertain = {
+        "degraded": ActiveCredentials(live, False, True),
+        "keychain unavailable": ActiveCredentials(live, True, True),
+        "failed": ActiveCredentials(None, False),
+    }[read]
+    monkeypatch.setattr(
+        machine.s, "_read_active_credentials", lambda: uncertain)
+    before = machine.stored()
+
+    result = machine.s.switch_to("1", json_output=True)
+
+    assert result["reason"] == "already-active"
+    assert get_credentials_path().read_text() == live
+    assert machine.stored() == before
+    assert machine.set_aside() == ""
 
 
 @pytest.mark.parametrize("target", ["1", "3"])
@@ -941,6 +1085,7 @@ REMEMBERED = identity("b") | {"displayName": "Remembered"}
 def package(monkeypatch, **functions) -> None:
     """Make ``cswap_pin.proxy`` a module holding ``functions``."""
     root = ModuleType("cswap_pin")
+    root.__spec__ = ModuleSpec("cswap_pin", None)
     root.proxy = ModuleType("cswap_pin.proxy")
     vars(root.proxy).update(functions)
     monkeypatch.setitem(sys.modules, "cswap_pin", root)
