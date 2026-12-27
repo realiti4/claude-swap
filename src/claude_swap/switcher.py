@@ -7637,6 +7637,10 @@ class ClaudeAccountSwitcher:
                 # gap to idle-hold over. The fetch path refreshes the token
                 # once the hold lapses.
                 continue
+            if entries[num].last_error == poll_policy.NO_PLAN_ERROR:
+                # A day is too long to idle-hold: the row reads like any
+                # failing one, so the engine can leave the account.
+                continue
             active_oauth = oauth.extract_oauth_data(info[5])
             if active_oauth and oauth.is_oauth_token_expired(
                 active_oauth.get("expiresAt")

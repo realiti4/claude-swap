@@ -2421,6 +2421,66 @@ class TestAdaptiveScheduler:
         sw = next(e for e in h.events if isinstance(e, SwitchEvent))
         assert sw.trigger == "consume-first"
 
+    def test_all_exhausted_escalation_skips_a_no_plan_slot(
+        self, temp_home, monkeypatch
+    ):
+        h = self._harness(temp_home, monkeypatch)
+        usage = {"1": _usage(100), "3": _usage(100)}
+        errors = {"2": poll_policy.NO_PLAN_ERROR}
+        counts: dict[str, int] = {}
+        assert self._tick(h, counts, usage, errors) is TickOutcome.BLOCKED
+        assert counts == {"1": 1, "2": 1, "3": 1}
+
+        # Every account is exhausted again. An ordinary failure's backoff would
+        # have lapsed by now; the day-long one still holds the row back from
+        # the escalation.
+        h.clock.advance(NO_RESET_FALLBACK_S)
+        assert self._tick(h, counts, usage, errors) is TickOutcome.BLOCKED
+        assert counts["2"] == 1
+
+    def test_an_enabled_no_plan_slot_is_re_asked_once_a_day(
+        self, temp_home, monkeypatch
+    ):
+        # Frequent re-asks draw an hour-long 429, so each 403 backs off a
+        # day again.
+        h = self._harness(temp_home, monkeypatch, accounts=2)
+        h.switcher._usage_store.record(
+            {"2": FetchRecord(error=poll_policy.NO_PLAN_ERROR)},
+            {"2": ("b@example.com", "")},
+        )
+        usage = {"1": _usage(50), "2": _usage(10)}
+        errors = {"2": poll_policy.NO_PLAN_ERROR}
+        counts: dict[str, int] = {}
+        day = poll_policy.NO_PLAN_BACKOFF_S
+        for advance, expected in (
+            (day / 2, 0), (day / 2 + 1, 1), (day / 2, 1), (day / 2, 2)
+        ):
+            h.clock.advance(advance)
+            self._tick(h, counts, usage, errors)
+            assert counts.get("2", 0) == expected
+
+    def test_an_expired_active_no_plan_slot_is_failed_over(
+        self, temp_home, monkeypatch
+    ):
+        # Its day-long backoff keeps the fetch path from renewing the token,
+        # so an idle hold would only delay the failover until its cap.
+        h = self._harness(temp_home, monkeypatch, unhealthy_ticks=1)
+        (h.temp_home / ".claude" / ".credentials.json").write_text(json.dumps({
+            "claudeAiOauth": {
+                "accessToken": "sk-live", "refreshToken": "rt-live",
+                "expiresAt": 1000,
+            },
+        }))
+        h.switcher._usage_store.record(
+            {"1": FetchRecord(error=poll_policy.NO_PLAN_ERROR)},
+            {"1": ("a@example.com", "")},
+        )
+        h.clock.advance(NO_RESET_FALLBACK_S)
+        counts: dict[str, int] = {}
+        outcome = self._tick(h, counts, {"2": _usage(10), "3": _usage(20)})
+        assert outcome is TickOutcome.SWITCHED
+        assert "1" not in counts
+
     def test_consume_first_held_target_switches_though_stale_by_ttl(
         self, temp_home, monkeypatch
     ):
