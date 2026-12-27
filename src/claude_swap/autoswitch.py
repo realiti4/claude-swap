@@ -3444,6 +3444,7 @@ class AutoSwitchEngine:
 
         Any other way out marks the engine off and drops the LIVE lock.
         """
+        failed = False
         try:
             # Once per loop, not per tick: a settings key nothing reads would
             # otherwise leave the loop running on a default with no trace of why.
@@ -3459,24 +3460,31 @@ class AutoSwitchEngine:
                     return 0
                 try:
                     outcome = self.tick()
-                except Exception as e:  # pragma: no cover - tick() already guards
+                    delay = self._next_delay(outcome)
+                    if delay > self.settings.interval_seconds * 1.5:
+                        until = datetime.now(timezone.utc) + timedelta(seconds=delay)
+                        self._emit(
+                            SleepEvent(
+                                seconds=delay,
+                                until=until.isoformat(timespec="seconds").replace(
+                                    "+00:00", "Z"
+                                ),
+                            )
+                        )
+                except Exception as e:
                     self._emit(
                         ErrorEvent(message=f"{type(e).__name__}: {e}", transient=True)
                     )
-                    outcome = TickOutcome.ERROR
-                delay = self._next_delay(outcome)
-                if delay > self.settings.interval_seconds * 1.5:
-                    until = datetime.now(timezone.utc) + timedelta(seconds=delay)
-                    self._emit(
-                        SleepEvent(
-                            seconds=delay,
-                            until=until.isoformat(timespec="seconds").replace(
-                                "+00:00", "Z"
-                            ),
-                        )
+                    # Not `_next_delay`, which may be what raised. Jittered, so
+                    # machines that share a fault do not poll in step.
+                    delay = self.settings.interval_seconds * (
+                        0.9 + 0.2 * random.random()
                     )
                 self._wake.wait(delay)
-        except BaseException as exc:
+        except Exception:
+            failed = True
+            raise
+        finally:
             # Under `stop()`'s lock, so both cannot detach the LIVE lock at once.
             with self._stop_lock:
                 stopped = self._stop.is_set()  # `stop()` does both itself
@@ -3485,12 +3493,9 @@ class AutoSwitchEngine:
                     self.dry_run = True
                     self.demoted_from_live = False
                     self._release_live()
-            # Not for the user's Ctrl-C.
-            if not stopped and isinstance(exc, Exception):
+            # Neither holds for the user's Ctrl-C, which is not reported.
+            if not stopped and (failed or self._consumer_gone):
+                reason = "consumer gone" if self._consumer_gone else "unhandled error"
                 self._emit(
-                    ErrorEvent(
-                        message="engine stopped: unhandled error",
-                        transient=False,
-                    )
+                    ErrorEvent(message=f"engine stopped: {reason}", transient=False)
                 )
-            raise

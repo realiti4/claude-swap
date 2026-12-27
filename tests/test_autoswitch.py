@@ -9258,6 +9258,58 @@ class TestStopWhileATickRuns:
         assert not any(isinstance(e, SwitchEvent) for e in harness.events)
 
 class TestAnEndedLoopDropsTheLock:
+    def test_an_error_in_the_delay_keeps_the_engine_live(
+        self, harness, monkeypatch
+    ):
+        engine = harness.engine
+        ticks: list = []
+        waits: list[float] = []
+
+        def tick():
+            ticks.append((engine.dry_run, harness._make_engine().demoted_from_live))
+            return TickOutcome.NO_ACTION
+
+        def broken_delay(outcome):
+            raise RuntimeError("bad reading")
+
+        def wait(timeout=None):
+            waits.append(timeout)
+            if len(waits) == 2:
+                engine.stop()
+
+        monkeypatch.setattr(engine, "tick", tick)
+        monkeypatch.setattr(engine, "_next_delay", broken_delay)
+        monkeypatch.setattr(engine._wake, "wait", wait)
+
+        assert engine.run_loop() == 0
+        # LIVE on both ticks, and a second engine still finds the lock taken.
+        assert ticks == [(False, True)] * 2
+        interval = engine.settings.interval_seconds
+        assert all(0.9 * interval <= w <= 1.1 * interval for w in waits), waits
+        assert [
+            (e.message, e.transient)
+            for e in harness.events if isinstance(e, ErrorEvent)
+        ] == [("RuntimeError: bad reading", True)] * 2
+
+    def test_a_gone_consumer_leaves_the_lock_free(self, harness):
+        engine = harness.engine
+        seen: list = []
+
+        def broken_pipe(event):
+            seen.append((event, engine.dry_run, engine._live_lock))
+            raise BrokenPipeError
+
+        engine.on_event = broken_pipe
+        with patch.object(
+            harness.switcher, "usage_entries_by_account", return_value={}
+        ):
+            assert engine.run_loop() == 0
+        assert harness._make_engine().demoted_from_live is False
+        event, dry_run, lock = seen[-1]
+        assert event.message == "engine stopped: consumer gone"
+        assert not event.transient
+        assert dry_run is True and lock is None
+
     def test_a_failing_loop_is_off_before_it_says_so(self, harness, monkeypatch):
         engine = harness.engine
         seen: list = []

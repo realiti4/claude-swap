@@ -2105,15 +2105,15 @@ class TestAutoScreen:
 
         die = threading.Event()
 
-        def tick(engine):
-            die.wait(5)
-            return TickOutcome.NO_ACTION
-
-        def next_delay(engine, outcome):
+        def broken_wait(timeout=None):
             raise RuntimeError("boom")
 
+        def tick(engine):
+            die.wait(5)
+            engine._wake.wait = broken_wait
+            return TickOutcome.NO_ACTION
+
         monkeypatch.setattr(AutoSwitchEngine, "tick", tick)
-        monkeypatch.setattr(AutoSwitchEngine, "_next_delay", next_delay)
         fake = FakeSwitcher([make_account(1, active=True)], tmp_path)
         app = make_app(fake)
         async with app.run_test(size=(100, 40)) as pilot:
@@ -2152,17 +2152,17 @@ class TestAutoScreen:
 
         die = threading.Event()
 
-        def tick(engine):
-            die.wait(5)
-            return TickOutcome.NO_ACTION
-
-        def next_delay(engine, outcome):
+        def broken_wait(timeout=None):
             raise RuntimeError("boom")
 
+        def tick(engine):
+            die.wait(5)
+            engine._wake.wait = broken_wait
+            return TickOutcome.NO_ACTION
+
         monkeypatch.setattr(AutoSwitchEngine, "tick", tick)
-        monkeypatch.setattr(AutoSwitchEngine, "_next_delay", next_delay)
         fake = FakeSwitcher([make_account(1, active=True)], tmp_path)
-        holder = FileLock(fake.backup_dir / LIVE_LOCK_FILENAME, timeout=0)
+        holder =FileLock(fake.backup_dir / LIVE_LOCK_FILENAME, timeout=0)
         assert holder.acquire()
         app = make_app(fake)
         async with app.run_test(size=(100, 40)) as pilot:
