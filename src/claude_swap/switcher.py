@@ -1318,9 +1318,11 @@ class ClaudeAccountSwitcher:
         # path re-reads the backup fresh before using it.
         if not self._read_account_credentials(str(account_num), email, cached=True):
             return False
-        if not self._read_account_config(str(account_num), email):
-            return False
-        return True
+        # An unreadable config counts as present: the switch names that slot's fault.
+        try:
+            return bool(self._read_account_config(str(account_num), email))
+        except (OSError, ValueError):
+            return True
 
     def _config_naming_slot(
         self, config: str, account_num: str, email: str

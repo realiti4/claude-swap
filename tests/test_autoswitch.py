@@ -8956,6 +8956,7 @@ class TestASlotFaultIsPassedOver:
 
     FAULTS = {
         "torn-config": "Invalid backup config",
+        "config-not-utf8": "Invalid backup config",
         "no-oauth-account": "Invalid oauthAccount in backup",
         "profile-ahead": "has a session profile whose credential has rotated past",
         "backup-unreadable": "backup is in the macOS Keychain",
@@ -8986,6 +8987,9 @@ class TestASlotFaultIsPassedOver:
             for_slot_2("_session_profile_ahead", lambda: "{}")
         elif fault == "backup-unreadable":
             for_slot_2("_read_account_credentials_ex", lambda: ("", True))
+        elif fault == "config-not-utf8":
+            name = ".claude-config-2-acct2@example.invalid.json"
+            (h.switcher.configs_dir / name).write_bytes(b"\xff")
         else:
             config = "{torn" if fault == "torn-config" else "{}"
             h.switcher._write_account_config(
@@ -8997,7 +9001,7 @@ class TestASlotFaultIsPassedOver:
         return (h.temp_home / ".claude" / ".credentials.json").read_text()
 
     @pytest.mark.parametrize("fault", [
-        "torn-config", "no-oauth-account", "profile-ahead",
+        "torn-config", "config-not-utf8", "no-oauth-account", "profile-ahead",
     ])
     def test_the_next_candidate_is_landed_on(self, temp_home, monkeypatch, fault):
         h = self._harness(temp_home)
