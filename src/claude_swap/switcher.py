@@ -4509,9 +4509,9 @@ class ClaudeAccountSwitcher:
         read does. A backup that is absent or unreadable holds nothing.
 
         While a pin stands, neither label nor ids are asked: a backup, else
-        the sign-in's stamp. The recorded active slot answers only for a store
-        read for certain that holds no login, where nothing can be lost. Once
-        a pin has run and none stands, the stamp is asked before the label,
+        ``_login_stamp_slot``. The recorded active slot answers only for a
+        store read for certain that holds no login, where nothing can be lost.
+        Once a pin has run and none stands, the stamp is asked before the label,
         which then answers only if the login's ids do not rule its slot out.
 
         ``cached`` picks the backup reads: the display cache for views and
@@ -9086,7 +9086,22 @@ class ClaudeAccountSwitcher:
         if not force and data:
             identity = self._get_current_account()
             if identity is not None:
-                cur_slot = self._active_slot(data, identity, cached=False)[0]
+                cur_slot, live = self._active_slot(data, identity, cached=False)
+                # Once a pin has run, a login nobody can place is judged against
+                # the recorded slot, also after a clear, when the ids left on it
+                # rule out the config's name for that slot. Not one read for
+                # certain with no refresh token: a switch there loses no login.
+                recorded = str(data.get("activeAccountNumber"))
+                if cur_slot is None and pin.has_run(self) and (
+                    identity == pin.UNKNOWN[:2]
+                    or self._find_account_slot(data, *identity) == recorded
+                ) and (
+                    live is None or live.value is None
+                    or live.keychain_unavailable or live.degraded
+                    or (oauth.extract_oauth_data(live.value) or {}).get(
+                        "refreshToken")
+                ):
+                    cur_slot = recorded
                 email = (
                     data.get("accounts", {}).get(target_account, {}).get("email", "")
                 )
@@ -9780,7 +9795,19 @@ class ClaudeAccountSwitcher:
     def _login_stamp_slot(
         self, login: str, data: dict, *, cached: bool
     ) -> str | None:
-        """The one slot whose stored login has the live login's sign-in stamp."""
+        """The one slot whose stored login has the live login's sign-in stamp,
+        or its access token when neither has a refresh token."""
+        held = oauth.extract_oauth_data(login) or {}
+        if held.get("accessToken") and not held.get("refreshToken"):
+            # A setup token has no stamp, and its access token never rotates.
+            same = []
+            for num, acct in data.get("accounts", {}).items():
+                own = oauth.extract_oauth_data(self._read_account_credentials(
+                    num, acct.get("email", ""), cached=cached)) or {}
+                if (own.get("accessToken") == held["accessToken"]
+                        and not own.get("refreshToken")):
+                    same.append(num)
+            return same[0] if len(same) == 1 else None
         # Never the older one: a login behind its own backup is proven too.
         live = {**(oauth.extract_oauth_data(login) or {}), "expiresAt": math.inf}
         for num, acct in data.get("accounts", {}).items():
@@ -10142,6 +10169,13 @@ class ClaudeAccountSwitcher:
                         int(candidate_slot),
                         data["accounts"][candidate_slot].get("email", ""),
                     )
+                elif (
+                    unplaced and target_account == current_account
+                    and kind not in ("own-bytes", "own-family", "own-rotated")
+                ):
+                    # A login nobody can place is replaced: that is a switch,
+                    # from an account no slot names.
+                    from_ref = account_ref(None, current_identity[0])
                 if kind in ("foreign", "alien", "known-foreign"):
                     # Positively not this slot's bytes: never into this slot;
                     # never silently destroyed. The safety copy (which raises
