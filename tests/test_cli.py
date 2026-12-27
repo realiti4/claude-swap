@@ -2194,7 +2194,12 @@ class TestAutoCommand:
             "the check"
         )
 
-    def test_one_ctrl_c_says_the_loop_stopped(self, temp_home, capsys):
+    @pytest.mark.parametrize(
+        "name, said", [("SIGINT", True), ("SIGTERM", False)], ids=["sigint", "sigterm"]
+    )
+    def test_one_signal_ends_the_loop_and_only_ctrl_c_says_so(
+        self, temp_home, capsys, name, said
+    ):
         import signal as signal_mod
 
         installed = {}
@@ -2206,7 +2211,7 @@ class TestAutoCommand:
                 pass
 
             def run_loop(self):
-                installed[signal_mod.SIGINT]()
+                installed[getattr(signal_mod, name)]()
                 return 0
 
         with patch.object(signal_mod, "signal", installed.__setitem__), \
@@ -2217,7 +2222,7 @@ class TestAutoCommand:
                 cli.main()
 
         assert excinfo.value.code == 0
-        assert "Auto-switch stopped" in capsys.readouterr().out
+        assert ("Auto-switch stopped" in capsys.readouterr().out) == said
 
     def test_one_ctrl_c_under_json_keeps_stdout_json_lines(
         self, temp_home, capsys

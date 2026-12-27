@@ -1356,6 +1356,7 @@ Exit codes with --once:
   1  error (network trouble, lock contention, ...)
   2  no action needed
   3  blocked: wanted to switch but no viable target / all exhausted
+  130/143  the check was stopped by Ctrl-C/SIGTERM
 
 Examples:
   cswap auto                       # foreground loop, switch at 90% used
@@ -1554,7 +1555,7 @@ Defaults live in settings.json in the backup root; flags override them.
         if args.once:
             outcome = engine.tick()
             if outcome is TickOutcome.NO_ACTION and stopped_by:
-                # A stopped check decided nothing, so report the signal as a
+                # The check may have been cut short, so report the signal as a
                 # shell does and not "no action needed".
                 exit_auto(128 + stopped_by[0])
             exit_auto(outcome.value)
