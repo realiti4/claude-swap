@@ -289,10 +289,12 @@ If several machines share your home directory, run cswap on only one of them at 
 
 </details>
 
-## Menu bar (macOS)
+## Optional features
+
+### Menu bar (macOS)
 
 <details>
-<summary>Optional macOS menu bar app — usage at a glance, click to switch</summary>
+<summary>See usage at a glance and switch accounts with a click</summary>
 
 Needs the `menubar` extra (macOS only):
 
@@ -316,11 +318,16 @@ cswap menubar --foreground          # run attached to this terminal, for debuggi
 
 </details>
 
-## Pin Remote Control and Artifacts to one account (optional, experimental)
+### Pin Remote Control and Artifacts to one account
 
-Remote Control and Artifacts stay on one account while inference follows `cswap switch` and `cswap auto`. This needs [`cswap-pin`](https://github.com/codeslake/cswap-pin), a separate package maintained by [codeslake](https://github.com/codeslake) and not part of claude-swap. It works by routing Claude Code through a local proxy on your machine.
+With [`cswap-pin`](https://github.com/codeslake/cswap-pin), Remote Control and Artifacts stay on the account you choose while `cswap switch` and `cswap auto` change which account handles your requests. Available on macOS and Linux.
 
-Install it with `uv tool install --force 'claude-swap[pin]'` (or `pipx install --force`, `pip install`), then `cswap pin 2`. `cswap pin --clear` removes it. Windows is not supported.
+```bash
+uv tool install --force 'claude-swap[pin]'   # or: pipx install --force 'claude-swap[pin]'
+cswap pin 2
+```
+
+Use `cswap pin --clear` to remove the pin.
 
 ## Advanced
 
