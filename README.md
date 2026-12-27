@@ -132,7 +132,7 @@ The weekly ones exist because weekly quota left unused at its reset is lost.
 - An account whose refresh token has died is quarantined and reported until you [re-add it](#refresh-expired-tokens).
 - API-key accounts are never rotated onto unless you pass `--include-api-key-accounts`.
 
-For cron/systemd timers, `--once` reports the outcome in its exit code (`0` switched, `1` error, `2` nothing to do, `3` blocked — no viable target), and `--json` emits one JSON event per line:
+For cron/systemd timers, `--once` reports the outcome in its exit code (`0` switched, `1` error, `2` nothing to do, `3` blocked: no viable target, `130`/`143` check stopped by Ctrl-C/SIGTERM), and `--json` emits one JSON event per line:
 
 ```bash
 */5 * * * * cswap auto --once --json >> ~/.cswap-auto.log 2>&1
@@ -166,7 +166,7 @@ Sessions use your normal `~/.claude` setup (settings, CLAUDE.md, skills, MCP ser
 - `--no-share` launches without your `~/.claude` setup (settings, skills, MCP servers). Chat history is a separate choice.
 - **Your default account.** Running the account that is already your default login starts plain `claude` on that login instead of a session. `--require-session` refuses instead, for scripts that need the isolation.
 - **Scripting.** cswap's own notices go to stderr, so `cswap run 2 -- -p "…" --output-format json | jq` works.
-- API-key accounts can't be run in session mode.
+- **API-key accounts.** They run in session mode too, also when one is your default login: the profile holds no login, and the key reaches claude as `ANTHROPIC_API_KEY`.
 
 </details>
 
@@ -199,6 +199,8 @@ Subfolders inherit the nearest mapped ancestor. In an unmapped directory, `cswap
 
 Run `cswap` on its own (or `cswap tui`) for the full-screen dashboard: live usage for every account, switching, and the auto-switcher, all keyboard-driven. `cswap watch` opens it straight to the live monitor. Works on macOS, Linux, and Windows.
 
+`cswap tui --auto` opens the auto-switch view **live**, so a TUI restarted unattended (after a reboot, or by a terminal multiplexer) resumes switching. Without the flag nothing switches on its own until you choose "Go live". Leaving the view stops the engine.
+
 <img src="assets/tui-watch.png" width="760" alt="cswap watch — live 5h/7d usage bars for every account, with reset times and the active account marked">
 
 ### Refresh expired tokens
@@ -223,7 +225,7 @@ cswap list --token-status       # Add source-labelled OAuth token diagnostics
 cswap list --usable-first       # Usable accounts first, then those at a limit by when they free up
 cswap status                    # Show current account
 cswap login --email me@x.com    # Sign in to another account, pre-filling its address
-cswap add --slot 3              # Add account to a specific slot (prompts before overwrite)
+cswap add --slot 3              # Add account to a specific slot (asks before it overwrites or moves)
 cswap add --alias dev           # Add account and give it a short alias
 cswap remove 2                  # Remove an account (--yes skips the confirmation prompt)
 cswap disable 2                 # Hold an account out of auto-rotation (keeps its login)
@@ -244,6 +246,7 @@ cswap unclaimed                 # List stashed credential entries (slot + why th
 cswap unclaimed --purge ID      # Drop one (deletes its bytes; recover with `cswap login`)
 cswap tui                       # Interactive dashboard (also: bare `cswap`)
 cswap watch                     # Dashboard, opened on the live watch page
+cswap tui --auto                # Dashboard, opened on the auto-switch view, LIVE
 cswap upgrade                   # Upgrade claude-swap to the latest version
 cswap purge                     # Remove all claude-swap data
 ```
@@ -289,17 +292,19 @@ If several machines share your home directory, run cswap on only one of them at 
 
 </details>
 
-## Menu bar (macOS)
+## Optional features
 
-<details>
-<summary>Optional macOS menu bar app — usage at a glance, click to switch</summary>
+### Menu bar (macOS)
 
-Needs the `menubar` extra (macOS only):
+See usage at a glance and switch accounts with a click.
 
 ```bash
 uv tool install 'claude-swap[menubar]'   # or: pipx install 'claude-swap[menubar]'
 cswap menubar
 ```
+
+<details>
+<summary>How it runs, auto-switch & service commands</summary>
 
 Shows every account's 5h / 7d / spend usage and switches with a click (specific / rotate / best / next-available), plus the TUI's add / disable-enable / remove / refresh actions. `cswap menubar` hands it to launchd and returns: it keeps running after you close the terminal, comes back at login, and is restarted if it crashes. *Quit* in the menu stops it until the next login; *Settings → Start at login* turns the login start off.
 
@@ -315,6 +320,17 @@ cswap menubar --foreground          # run attached to this terminal, for debuggi
 `cswap upgrade` restarts a running menu bar when the build changed. The wrapper app in `/Applications`, file locations, environment handling and the Login Items switch are in [docs/menubar.md](https://github.com/realiti4/claude-swap/blob/main/docs/menubar.md).
 
 </details>
+
+### Pin Remote Control and Artifacts to one account
+
+With [`cswap-pin`](https://github.com/codeslake/cswap-pin), Remote Control and Artifacts stay on the account you choose while `cswap switch` and `cswap auto` change which account handles your requests. It works through a local proxy on your machine. Available on macOS and Linux.
+
+```bash
+uv tool install --force 'claude-swap[pin]'   # or: pipx install --force 'claude-swap[pin]'
+cswap pin 2
+```
+
+Use `cswap pin --clear` to remove the pin.
 
 ## Advanced
 
@@ -357,7 +373,7 @@ cswap import backup.cswap                    # Skips accounts that already exist
 cswap import backup.cswap --force            # Overwrite existing
 ```
 
-The export file is plaintext JSON and, by default, carries only each account's own login — machine-shared MCP/plugin OAuth tokens and the device token stay on the source machine (`--full` keeps everything, for same-PC backups). If you need encryption, pipe through your tool of choice (e.g. `cswap export - | gpg -c > backup.gpg`).
+The export file is plaintext JSON and, by default, carries only each account's own login — machine-shared MCP/plugin OAuth tokens and the device token stay on the source machine (`--full` keeps everything but a pin's proxy settings, for same-PC backups). If you need encryption, pipe through your tool of choice (e.g. `cswap export - | gpg -c > backup.gpg`).
 
 If an imported account is the one you're currently logged in as, activate the imported credentials with `cswap switch N --force` (a plain `switch` to the current account is a safe no-op and won't touch the import).
 
