@@ -1128,6 +1128,17 @@ class TestActiveSlotFromLogin:
         assert s.current_account_number() == "2"
         assert all(call.kwargs["cached"] for call in read.call_args_list)
 
+    def test_a_login_without_a_stamp_costs_no_read_for_the_stamps(
+        self, temp_home, sample_sequence_data, monkeypatch
+    ):
+        s = self._switcher(sample_sequence_data, self._login("rt-renewed"))
+        read = MagicMock(side_effect=s._store._read_account_credentials)
+        monkeypatch.setattr(s._store, "_read_account_credentials", read)
+
+        assert s.current_account_number() == "1"
+        # One each to compare the lineage.
+        assert [call.args[0] for call in read.call_args_list] == ["1", "2"]
+
     def test_stamps_do_not_name_a_slot_a_lookup_ruled_out(
         self, temp_home, sample_sequence_data
     ):
