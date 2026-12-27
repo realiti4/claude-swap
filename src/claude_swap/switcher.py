@@ -10149,9 +10149,9 @@ class ClaudeAccountSwitcher:
                 )
                 # An unusable target is refused before the outgoing login is
                 # handled, or that login's stash row stays behind. Not on a
-                # switch to the current slot: step 1 rewrites its config. A
-                # live login that is the target's own may refill its stored
-                # one, so that one is read after step 1.
+                # switch to the current slot: only some verdicts rewrite its
+                # config in step 1, the others can stash and then fail. The
+                # target's own live login may refill its stored one: read later.
                 target_creds = None
                 if target_account != current_account:
                     if target_account != foreign_slot:
