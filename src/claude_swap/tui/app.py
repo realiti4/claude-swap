@@ -72,8 +72,8 @@ class CswapApp(App):
         self._last_refresh_error = ""
         # The auto-switch lines, drawn as ticks on the status strip's bars
         # everywhere: the threshold on the 5h row, the weekly line (when
-        # set) on the 7d and per-model rows. Missing/invalid settings fall
-        # back to the default.
+        # set) on the 7d and per-model rows. An account's own threshold goes
+        # before the global one. Missing/invalid settings fall back to the default.
         try:
             loaded = load_settings(switcher.backup_dir)
             self.threshold_pct: float | None = loaded.threshold
@@ -318,24 +318,33 @@ class CswapApp(App):
             partial(self.switcher.set_account_disabled, number, target),
         )
 
-    def confirm_remove(self, number: str, email: str) -> None:
+    def confirm_remove(self, acc: AccountSnapshot) -> None:
+        """``acc`` is the account as the picked line showed it."""
+        number = acc.number
         desktop_note = self.switcher.desktop_removal_note(number)
         self.push_screen(
             ConfirmModal(
-                f"Remove account {number} ({email})?\n\n"
+                f"Remove account {number} ({acc.email} [{acc.display_tag}])?\n\n"
                 "Its stored credentials and config backup are deleted."
                 + (f"\n\n{desktop_note}" if desktop_note else ""),
                 title="Remove account",
                 yes_label="Remove",
             ),
-            partial(self._on_remove_confirm, number),
+            partial(self._on_remove_confirm, number, acc.row),
         )
 
-    def _on_remove_confirm(self, number: str, confirmed: bool | None) -> None:
+    def _on_remove_confirm(
+        self, number: str, shown: dict, confirmed: bool | None
+    ) -> None:
         if confirmed:
             self._start_action(
                 f"Remove account {number}",
-                partial(self.switcher.remove_account, number, assume_yes=True),
+                partial(
+                    self.switcher.remove_account,
+                    number,
+                    assume_yes=True,
+                    shown=shown,
+                ),
             )
 
     def action_add_current(self) -> None:
@@ -385,14 +394,25 @@ class CswapApp(App):
         if self.busy:
             self.notify("Another action is still running", severity="warning")
             return
+        error: Exception | None = None
         try:
             with self.suspend():
-                result = run_action(self.switcher.login_account)
+                # Caught in here: ``suspend`` takes the terminal back only
+                # when its body returns.
+                try:
+                    result = run_action(self.switcher.login_account)
+                except Exception as exc:
+                    error = exc
         except SuspendNotSupported:
             self.notify(
                 "This terminal cannot be handed over. Run: cswap login",
                 severity="warning",
             )
+            return
+        if error is not None:
+            # The other actions run in a worker, and on_worker_state_changed
+            # reports what it raised. Raised here, it would end the app.
+            self.notify(f"Action failed: {error}", severity="error")
             return
         self._action_done("Sign in to another account", result, True)
 

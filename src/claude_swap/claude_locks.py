@@ -94,6 +94,11 @@ def config_lock_dir() -> Path:
     return path.parent / (path.name + ".lock")
 
 
+def _delete_pending(exc: OSError) -> bool:
+    """EACCES from a name whose `rmdir` is still delete-pending: Windows only."""
+    return os.name == "nt" and isinstance(exc, PermissionError)
+
+
 def _nap(want: float, start: float, timeout: float) -> None:
     """Sleep at most what is LEFT of the budget, never a full jitter draw.
 
@@ -201,6 +206,11 @@ def proper_lockfile(
             break
         except FileExistsError:
             pass
+        except OSError as exc:
+            # A REFUSED `mkdir` MADE NOTHING, so the name is a peer's and is
+            # never removed here. Delete-pending falls through as contention.
+            if not _delete_pending(exc):
+                raise
         if time.monotonic() - start > timeout:
             raise ClaudeCodeLockTimeout(
                 f"Could not acquire {lock_dir.name} — Claude Code appears "
@@ -208,7 +218,9 @@ def proper_lockfile(
             )
         try:
             held_mtime = os.stat(lock_dir).st_mtime
-        except FileNotFoundError:
+        except OSError as exc:
+            if not isinstance(exc, FileNotFoundError) and not _delete_pending(exc):
+                raise
             # BACK OFF HERE TOO. A dangling symlink at the lock path answers
             # FileExistsError to mkdir and FileNotFoundError to stat, so this
             # arm can repeat for the whole budget.
