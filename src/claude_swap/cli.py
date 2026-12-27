@@ -1381,7 +1381,12 @@ Defaults live in settings.json in the backup root; flags override them.
     )
     args = parser.parse_args(argv)
 
-    from claude_swap.autoswitch import AutoSwitchEngine, AutoSwitchEvent, pct_label
+    from claude_swap.autoswitch import (
+        AutoSwitchEngine,
+        AutoSwitchEvent,
+        TickOutcome,
+        pct_label,
+    )
     from claude_swap.paths import get_claude_settings_path
     from claude_swap.printer import accent, yellowed
     from claude_swap.settings import (
@@ -1443,20 +1448,28 @@ Defaults live in settings.json in the backup root; flags override them.
         # it propagates out of `_perform` between `switch_to` and the state
         # write: the account switched, `lastSwitchAt` never recorded. The next
         # engine then sees no cooldown and can switch again immediately.
-        signal.signal(signal.SIGTERM, lambda *_: engine.stop())
-        interrupted = []
+        stopped_by = []
+
+        def _stop(signum):
+            stopped_by.append(signum)
+            engine.stop()
 
         def _interrupt(*_):
             # ESCALATE. `stop()` again would do nothing. Restoring the default
             # makes a second Ctrl-C abort the check with KeyboardInterrupt.
             signal.signal(signal.SIGINT, signal.default_int_handler)
-            interrupted.append(True)
-            engine.stop()
+            _stop(signal.SIGINT)
 
+        signal.signal(signal.SIGTERM, lambda *_: _stop(signal.SIGTERM))
         signal.signal(signal.SIGINT, _interrupt)
 
         if args.once:
-            exit_auto(engine.tick().value)
+            outcome = engine.tick()
+            if outcome is TickOutcome.NO_ACTION and stopped_by:
+                # A stopped check decided nothing, so report the signal as a
+                # shell does and not "no action needed".
+                exit_auto(128 + stopped_by[0])
+            exit_auto(outcome.value)
 
         if not args.json:
             weekly = (
@@ -1489,7 +1502,7 @@ Defaults live in settings.json in the backup root; flags override them.
                         file=sys.stderr,
                     )
         code = engine.run_loop()
-        if interrupted:
+        if signal.SIGINT in stopped_by:
             # Said here, not in the handler, which may run inside a print.
             _say_stopped()
         exit_auto(code)
