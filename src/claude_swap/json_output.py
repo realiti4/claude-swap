@@ -13,6 +13,7 @@ from datetime import datetime, timezone
 
 from claude_swap import oauth, pace, subscription
 from claude_swap.models import AccountPolicy
+from claude_swap.poll_policy import parse_reset_ts
 
 # Bump only on a breaking change to any payload shape. Scripts key off this.
 SCHEMA_VERSION = 1
@@ -96,9 +97,16 @@ def _weekly_window_to_json(entry: dict, fetched_at: float | None) -> dict:
 
 
 def _scoped_window_to_json(entry: dict, fetched_at: float | None) -> dict:
-    """Project a per-model scoped weekly window, carrying its model name."""
+    """Project a per-model scoped weekly window, carrying its model name.
+
+    ``probeAfter`` marks a row the header probe read as spent and keeps
+    until then instead of asking again (``oauth._add_scoped_limits``). It
+    survives export so a machine importing the reading keeps it too.
+    """
     out = _weekly_window_to_json(entry, fetched_at)
     out["name"] = entry["name"]
+    if "probe_after" in entry:
+        out["probeAfter"] = entry["probe_after"]
     return out
 
 
@@ -227,6 +235,11 @@ def usage_from_json(usage: object) -> dict:
             name = window.get("name")
             if not isinstance(name, str) or not name:
                 raise ValueError(f"{label}.name must be a non-empty string")
+            probe_after = window.get("probeAfter")
+            if probe_after is not None:
+                if not isinstance(probe_after, str) or parse_reset_ts(probe_after) is None:
+                    raise ValueError(f"{label}.probeAfter must be an ISO-8601 time")
+                entry["probe_after"] = probe_after
             scoped.append({"name": name, **entry})
         out["scoped"] = scoped
     if "rejected" in usage:
@@ -388,9 +401,11 @@ def account_row(
     policy: AccountPolicy = AccountPolicy(),
     login_expires_at: str | None = None,
     subscription_plan: dict | None = None,
+    usable_at: str | None = None,
 ) -> dict:
     """A full account row for ``--list``. ``backoff_until`` is the live
-    backoff only; a lapsed one is the caller's to withhold."""
+    backoff only; a lapsed one is the caller's to withhold. ``usable_at`` is
+    ``oauth.Availability.resets_at`` for an account at its limit."""
     status, usage = usage_fields(usage_entry, usage_fetched_at)
     row = {
         "number": number,
@@ -422,6 +437,10 @@ def account_row(
     # (see ``subscription``); a slot never fetched emits no key at all.
     if subscription_plan:
         row["plan"] = subscription_plan_fields(subscription_plan)
+    # Additive field: when an account at its limit can serve requests again,
+    # the ``resetsAt`` of the last full window to reset; absent otherwise.
+    if usable_at:
+        row["usableAt"] = usable_at
     if usage is not None:
         row.update(usage_freshness_fields(usage_fetched_at, usage_age_s))
     else:

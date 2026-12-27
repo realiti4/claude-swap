@@ -31,12 +31,12 @@ from claude_swap.autoswitch import (
     pct_label,
 )
 from claude_swap.lines import binding_window
-from claude_swap.models import AccountsSnapshot
+from claude_swap.models import AccountSnapshot, AccountsSnapshot
 from claude_swap.settings import SETTING_SPECS, load_settings, parse_model_names
 from claude_swap.tui import data
 from claude_swap.tui.modals import ConfirmModal
 from claude_swap.tui.theme import Palette
-from claude_swap.tui.widgets import AccountsPanel
+from claude_swap.tui.widgets import AccountsPanel, fit_login, login_segment
 
 if TYPE_CHECKING:
     from claude_swap.tui.app import CswapApp
@@ -103,8 +103,8 @@ class AutoScreen(Screen):
     def on_mount(self) -> None:
         self.app.set_store_only(True)
         self._settings = load_settings(self.app.switcher.backup_dir)
-        # The bar tick everywhere reads app.threshold_pct, loaded once at app
-        # startup — sync it to the fresh file value so bars and engine agree,
+        # The bar tick reads app.threshold_pct unless the account has its own.
+        # It is loaded once at app startup: sync it so bars and engine agree,
         # and remember that value: unmount restores it (only the session
         # adjustment reverts, not this correction).
         self._configured_threshold = self._settings.threshold
@@ -114,6 +114,7 @@ class AutoScreen(Screen):
         self.app.weekly_threshold_pct = self._settings.weekly_threshold
         self._update_summary()
         self.watch(self.app, "snapshot", self._on_snapshot)
+        self.watch(self.app, "refresh_status", self._on_refresh_status)
         self.watch(self.app, "theme", self._on_theme_change)
         self._start_engine(dry_run=True)
 
@@ -133,6 +134,9 @@ class AutoScreen(Screen):
         snap = self.app.snapshot
         if snap is not None:
             self._on_snapshot(snap)
+
+    def _on_refresh_status(self, _status: str) -> None:
+        self._update_summary()
 
     def action_back(self) -> None:
         if self._adjusting:
@@ -200,6 +204,9 @@ class AutoScreen(Screen):
     def _update_summary(self) -> None:
         palette = Palette.from_theme(self.app.current_theme)
         text = Text()
+        # Leading: #auto-title-row is one line and clips the end of the text.
+        if self.app.refresh_status:
+            text.append(f"{self.app.refresh_status} · ", style=palette.sev_warn)
         text.append("auto-switch · ")
         text.append(
             f"threshold {pct_label(self._settings.threshold)}%",
@@ -319,11 +326,13 @@ class AutoScreen(Screen):
         models = parse_model_names(settings.model) if settings else ()
         threshold = settings.threshold if settings else 90.0
         weekly = settings.weekly_threshold if settings else None
+        candidates = [
+            acc for acc in snap.accounts
+            if acc.number != active_number and acc.switchable
+        ]
         ranked: list[tuple[float, str]] = []  # (sort key: -policy headroom, number)
-        lines: dict[str, Text] = {}
-        for acc in snap.accounts:
-            if acc.number == active_number or not acc.switchable:
-                continue
+        lines: dict[str, tuple[AccountSnapshot, Text, Text]] = {}  # (acc, name, the rest)
+        for acc in candidates:
             line = (
                 acc.policy.threshold if acc.policy.threshold is not None else threshold
             )
@@ -333,12 +342,13 @@ class AutoScreen(Screen):
                 weekly,
                 scale=threshold,
             )
-            entry = Text()
-            entry.append(f"\n  {acc.number:>2}  ", style=palette.foreground)
-            entry.append(acc.email, style=palette.foreground)
+            head, entry = Text(), Text()
+            head.append(f"\n  {acc.number:>2}  ", style=palette.foreground)
+            head.append(acc.email, style=palette.foreground)
             if acc.usage.sentinel is not None:
                 entry.append(
-                    f"  {data.sentinel_label(acc.usage.sentinel)}", style=palette.muted
+                    f"  {data.sentinel_label(acc.usage.sentinel, acc.number)}",
+                    style=palette.muted,
                 )
                 ranked.append((998.0, acc.number))
             elif binding is None:
@@ -357,13 +367,22 @@ class AutoScreen(Screen):
                         f" (line {pct_label(binding.line)}%)", style=palette.muted
                     )
                 ranked.append((-binding.line_headroom, acc.number))
-            lines[acc.number] = entry
+            lines[acc.number] = (acc, head, entry)
 
         text = Text()
         text.append("Next best", style=palette.muted)
         if not ranked:
             text.append("\n  no other switchable accounts", style=palette.muted)
             return text
-        for _pct, number in sorted(ranked):
-            text.append(lines[number])
+        order = [lines[number] for _pct, number in sorted(ranked)]
+        # The box has no width before its first layout; its CSS padding is 2 a side.
+        budget = self.query_one("#candidates", Static).size.width or self.app.size.width - 4
+        for row in fit_login(
+            lambda login: [
+                Text.assemble(head, tail, Text(login_segment(acc, login), style=palette.muted))
+                for acc, head, tail in order
+            ],
+            budget,
+        ):
+            text.append(row)
         return text

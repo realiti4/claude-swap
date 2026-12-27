@@ -207,7 +207,7 @@ def test_maybe_reexec_execs_the_same_command_inside_the_bundle(tmp_path: Path):
         app_bundle.maybe_reexec(backup)
 
     python = str(apps / app_bundle.BUNDLE_DIRNAME / "Contents" / "MacOS" / "python")
-    assert calls == [(python, [python, "-m", "claude_swap", "menubar"])]
+    assert calls == [(python, [python, "-P", "-m", "claude_swap", "menubar"])]
 
 
 def test_maybe_reexec_falls_back_when_the_bundle_cannot_be_built(tmp_path: Path, capsys):
@@ -250,6 +250,14 @@ def test_maybe_reexec_falls_back_when_execv_fails(tmp_path: Path, capsys):
     assert "works as before" in capsys.readouterr().err
 
 
+def test_interpreter_check_runs_with_safe_path(tmp_path: Path):
+    python = tmp_path / "python"
+    with patch.object(app_bundle.subprocess, "run") as run:
+        run.return_value.returncode = 0
+        assert app_bundle.interpreter_error(python) is None
+    assert run.call_args.args[0] == [str(python), "-P", "-c", "import claude_swap"]
+
+
 def test_interpreter_error_reports_an_unrunnable_interpreter(tmp_path: Path):
     exe, prefix, apps = _fake_install(tmp_path)  # "#!fake python" cannot exec
     python = app_bundle.build(tmp_path / "data", executable=exe, prefix=prefix, applications=apps)
@@ -277,3 +285,32 @@ def test_bundle_built_from_the_real_interpreter_starts_and_imports(tmp_path: Pat
     assert proc.returncode == 0, proc.stderr
     assert Path(proc.stdout.strip()) == apps / app_bundle.BUNDLE_DIRNAME / "Contents"
     assert app_bundle.interpreter_error(python) is None
+
+
+# --- remove -------------------------------------------------------------------
+
+
+def test_remove_deletes_the_bundle_from_both_homes(tmp_path):
+    apps, backup = tmp_path / "apps", tmp_path / "data"
+    for home in (apps, backup):
+        (home / app_bundle.BUNDLE_DIRNAME / "Contents" / "MacOS").mkdir(parents=True)
+
+    removed = app_bundle.remove(backup, applications=apps)
+
+    assert sorted(removed) == sorted(
+        [apps / app_bundle.BUNDLE_DIRNAME, backup / app_bundle.BUNDLE_DIRNAME]
+    )
+    assert not (apps / app_bundle.BUNDLE_DIRNAME).exists()
+    assert not (backup / app_bundle.BUNDLE_DIRNAME).exists()
+
+
+def test_remove_is_quiet_when_there_is_no_bundle(tmp_path):
+    assert app_bundle.remove(tmp_path / "data", applications=tmp_path / "apps") == []
+
+
+def test_remove_reads_the_applications_dir_at_call_time(tmp_path, monkeypatch):
+    # So a test (or a future setting) can point it away from /Applications.
+    apps = tmp_path / "apps"
+    (apps / app_bundle.BUNDLE_DIRNAME).mkdir(parents=True)
+    monkeypatch.setattr(app_bundle, "APPLICATIONS_DIR", apps)
+    assert app_bundle.remove(tmp_path / "data") == [apps / app_bundle.BUNDLE_DIRNAME]

@@ -1292,13 +1292,11 @@ class TestADepartureOnTheAccountsOwnLineKeepsTheTargetLoopExits:
     def test_threshold_departure_with_no_viable_target_blocks(self, temp_home):
         live = self._stage(temp_home,
                            expires_at=int(1_000_000.0 * 1000) + 3_600_000)
-        # `ACCOUNT_THRESHOLD_MIN` is 50: the lowest line the store accepts,
+        # 50 is a line the store accepts (`ACCOUNT_THRESHOLD_MIN` is 40),
         # crossed here at 60%.
         live.switcher.set_account_threshold("1", 50.0)
         live.engine = live._make_engine()
-        with patch.object(
-            live.switcher, "live_session_pids_for", return_value=[4242]
-        ):
+        with patch("claude_swap.session.scan_live_sessions", return_value=([4242], 0)):
             outcome, _ = _tick(live, [self._snapshot(active=60.0)])
         assert outcome is TickOutcome.BLOCKED
         assert "no-viable-target" in _reasons(live)

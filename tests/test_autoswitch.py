@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import io
 import json
+import logging
 import os
 import threading
 from dataclasses import replace
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 import pytest
 
@@ -28,10 +30,12 @@ from claude_swap.autoswitch import (
     UnquarantineEvent,
     pct_label,
 )
+from claude_swap.exceptions import LockError
 from claude_swap.json_output import USAGE_FOREIGN_CREDENTIAL, USAGE_TOKEN_EXPIRED
-from claude_swap.usage_store import FetchRecord, UsageEntry
+from claude_swap.usage_store import BACKOFF_CAP_S, FetchRecord, UsageEntry
 from claude_swap.models import Platform
-from claude_swap.settings import AutoSwitchSettings
+from claude_swap.process_detection import ClaudeSession
+from claude_swap.settings import AutoSwitchSettings, settings_path
 from claude_swap.switcher import ClaudeAccountSwitcher
 
 
@@ -71,6 +75,13 @@ def _entry_for(value: dict | str | None, now: float) -> UsageEntry:
     if isinstance(value, str):
         return UsageEntry(sentinel=value)
     return UsageEntry()
+
+
+def _live_session(pid: int) -> ClaudeSession:
+    return ClaudeSession(
+        pid=pid, session_id="s", cwd="/", started_at=0,
+        kind="interactive", entrypoint="cli",
+    )
 
 
 class EngineHarness:
@@ -150,8 +161,13 @@ class EngineHarness:
         self.switcher._write_json(self.switcher.sequence_file, data)
 
     def make_live(self, email: str, num: int) -> None:
+        # The login carries the account's uuid, as one stored by a Claude
+        # Code sign-in does: which slot is active is read from the login.
         (self.temp_home / ".claude" / ".credentials.json").write_text(json.dumps({
-            "claudeAiOauth": {"accessToken": "sk-live", "refreshToken": "rt-live"},
+            "claudeAiOauth": {
+                "accessToken": "sk-live", "refreshToken": "rt-live",
+                "accountUuid": f"uuid-{num}",
+            },
         }))
         (self.temp_home / ".claude.json").write_text(json.dumps({
             "oauthAccount": {"emailAddress": email, "accountUuid": f"uuid-{num}"},
@@ -675,6 +691,46 @@ class TestDecisionTable:
         assert reasons == ["unmanaged-active-account"]
         assert (temp_home / ".claude" / ".credentials.json").read_text() == live_before
 
+    def test_relabelled_config_does_not_change_which_account_is_judged(
+        self, temp_home
+    ):
+        """#489: another host rewrote the config to name account 1 while the
+        login is still account 2's. Account 2 is the one being used up, so it
+        is the one judged and left, for the account the config names."""
+        h = EngineHarness(temp_home)
+        h.seed(1, "a@example.com")
+        h.seed(2, "b@example.com")
+        h.seed(3, "c@example.com")
+        h.make_live("b@example.com", 2)
+        (temp_home / ".claude.json").write_text(json.dumps({
+            "oauthAccount": {"emailAddress": "a@example.com", "accountUuid": "uuid-1"},
+        }))
+        assert h.switcher.current_account_number() == "2"
+        outcome = h.tick_with_usage(
+            {"1": _usage(10), "2": _usage(95), "3": _usage(50)}
+        )
+        assert outcome is TickOutcome.SWITCHED
+        assert h.active_number() == 1
+        assert h.state()["lastSwitchFrom"] == 2
+        assert h.switcher.current_account_number() == "1"
+
+    def test_login_of_no_managed_account_is_never_touched_under_a_managed_name(
+        self, temp_home
+    ):
+        """The config names account 1, but the login's own ids are no
+        managed account's: it is left alone like any login cswap does not
+        manage."""
+        h = EngineHarness(temp_home)
+        h.seed(1, "a@example.com")
+        h.seed(2, "b@example.com")
+        h.make_live("a@example.com", 9)
+        live_before = (temp_home / ".claude" / ".credentials.json").read_text()
+        outcome = h.tick_with_usage({"1": _usage(95), "2": _usage(10)})
+        assert outcome is TickOutcome.NO_ACTION
+        reasons = [e.reason for e in h.events if isinstance(e, NoSwitchEvent)]
+        assert reasons == ["unmanaged-active-account"]
+        assert (temp_home / ".claude" / ".credentials.json").read_text() == live_before
+
     def test_all_exhausted_carries_earliest_reset(self, harness):
         outcome = harness.tick_with_usage({
             "1": _usage(100, "2026-07-03T12:00:00Z"),
@@ -738,6 +794,37 @@ class TestIdleHold:
         switch = next(e for e in harness.events if isinstance(e, SwitchEvent))
         assert switch.trigger == "failover"
 
+    def test_past_the_idle_hold_the_peers_are_read_again(self, harness):
+        # While the hold lasts no candidate is polled, so by its end every
+        # stored reading has aged out: without a read there is nowhere to fail
+        # over to, ever.
+        harness.engine.settings = replace(
+            harness.engine.settings, unhealthy_ticks=1
+        )
+        read: set[str] = set()
+        asked: list[set[str]] = []
+
+        def entries(fetch=None, **_kw):
+            now = harness.clock.now
+            asked.append(set(fetch or ()))
+            read.update(fetch or ())
+            return {
+                "1": UsageEntry(sentinel=USAGE_TOKEN_EXPIRED),
+                "2": _entry_for(_usage(5), now) if "2" in read else UsageEntry(),
+                "3": UsageEntry(),
+            }
+
+        with patch.object(
+            harness.switcher, "usage_entries_by_account", side_effect=entries
+        ):
+            harness.engine._idle_hold_since = harness.clock.now
+            harness.engine._health_account = "1"
+            assert harness.engine.tick() is TickOutcome.NO_ACTION
+            assert set().union(*asked) <= {"1"}  # held: no candidate polled
+            harness.clock.advance(IDLE_HOLD_MAX_S + 1)
+            assert harness.engine.tick() is TickOutcome.SWITCHED
+        assert harness.active_number() == 2
+
     def test_recovery_resets_the_hold_clock(self, harness):
         healthy = {"1": _usage(50), "2": _usage(10), "3": _usage(20)}
         harness.tick_with_usage(self._HELD)
@@ -757,6 +844,174 @@ class TestIdleHold:
         assert harness.tick_with_usage(unknown) is TickOutcome.NO_ACTION
         assert harness.engine._unhealthy_ticks == 1
         assert harness.engine._idle_hold_since is None
+
+    @staticmethod
+    def _expired_entries(last_error, backoff_until=None):
+        return {
+            "1": UsageEntry(
+                sentinel=USAGE_TOKEN_EXPIRED,
+                last_error=last_error,
+                backoff_until=backoff_until,
+                consecutive_failures=3,
+            ),
+            "2": UsageEntry(last_good=_usage(10), fetched_at=0.0, age_s=0.0),
+            "3": UsageEntry(last_good=_usage(20), fetched_at=0.0, age_s=0.0),
+        }
+
+    @classmethod
+    def _outage(cls, harness):
+        # An outage keeps retrying, so each failure record pushes backoff_until.
+        return cls._expired_entries("network", harness.clock.now)
+
+    def test_backoff_cap_is_inside_the_network_hold_window(self):
+        from claude_swap.usage_store import BACKOFF_CAP_S
+
+        assert BACKOFF_CAP_S < IDLE_HOLD_MAX_S
+
+    def test_network_cause_keeps_holding_past_the_cap(self, harness, caplog):
+        """A refresh that failed for lack of network is not a dead token:
+        no unhealthy count, no dead-token line, the cause named once."""
+        with caplog.at_level("INFO", logger="claude-swap"):
+            harness.tick_with_entries(self._outage(harness))
+            harness.clock.advance(IDLE_HOLD_MAX_S + 1)
+            for _ in range(5):
+                outcome = harness.tick_with_entries(self._outage(harness))
+                assert outcome is TickOutcome.NO_ACTION
+                harness.clock.advance(60)
+        assert harness.engine._unhealthy_ticks == 0
+        assert harness.active_number() == 1
+        text = [r.getMessage() for r in caplog.records]
+        assert not any("dead refresh token" in t for t in text)
+        assert sum("network" in t for t in text) == 1
+
+    def test_network_line_returns_for_a_new_outage(self, harness, caplog):
+        healthy = {"1": _usage(50), "2": _usage(10), "3": _usage(20)}
+        with caplog.at_level("INFO", logger="claude-swap"):
+            harness.tick_with_entries(self._outage(harness))
+            harness.clock.advance(IDLE_HOLD_MAX_S + 1)
+            harness.tick_with_entries(self._outage(harness))
+            harness.tick_with_usage(healthy)
+            harness.tick_with_entries(self._outage(harness))
+            harness.clock.advance(IDLE_HOLD_MAX_S + 1)
+            harness.tick_with_entries(self._outage(harness))
+        text = [r.getMessage() for r in caplog.records]
+        assert sum("network" in t for t in text) == 2
+
+    def test_stale_network_mark_past_the_cap_counts_and_logs(
+        self, harness, caplog
+    ):
+        """The network is back and the refresh stays deferred: the old mark
+        must not hold for ever."""
+        store = harness.switcher._usage_store
+        identities = {"1": ("a@example.com", "")}
+        # Before expiry the usage fetch failed for lack of network.
+        claims = store.reserve(["1"], identities, respect_plans=False)
+        store.record({"1": FetchRecord(error="network")}, identities, claims)
+        first = store.entries(identities)["1"]
+        harness.tick_with_entries({
+            **self._expired_entries("network"),
+            "1": replace(first, sentinel=USAGE_TOKEN_EXPIRED),
+        })
+        # Past the failure's own backoff and the hold cap.
+        harness.clock.advance(IDLE_HOLD_MAX_S + BACKOFF_CAP_S + 1)
+        # The network is back; the refresh defers each pass (reserve stamps
+        # lastAttemptAt, the sentinel record leaves lastError alone).
+        claims = store.reserve(["1"], identities, respect_plans=False)
+        store.record(
+            {"1": FetchRecord(sentinel=USAGE_TOKEN_EXPIRED)},
+            identities,
+            claims,
+        )
+        entry = store.entries(identities)["1"]
+        assert entry.last_error == "network"
+        entry = replace(entry, sentinel=USAGE_TOKEN_EXPIRED)
+        entries = self._expired_entries("network")
+        entries["1"] = entry
+        with caplog.at_level("WARNING", logger="claude-swap"):
+            assert harness.tick_with_entries(entries) is TickOutcome.NO_ACTION
+        assert harness.engine._unhealthy_ticks == 1
+        assert any(
+            "dead refresh token" in r.getMessage() for r in caplog.records
+        )
+
+    def test_deferred_ticks_do_not_stretch_the_grace_past_the_failure(
+        self, harness, caplog
+    ):
+        """One network failure, then deferred passes every minute: the hold
+        ends IDLE_HOLD_MAX_S after the failure's backoff_until, not after a
+        second window counted from the last tick."""
+        store = harness.switcher._usage_store
+        identities = {"1": ("a@example.com", "")}
+        claims = store.reserve(["1"], identities, respect_plans=False)
+        store.record({"1": FetchRecord(error="network")}, identities, claims)
+        backoff_until = store.entries(identities)["1"].backoff_until
+        deadline = backoff_until + IDLE_HOLD_MAX_S
+
+        def deferred_tick():
+            claims = store.reserve(["1"], identities, respect_plans=False)
+            store.record(
+                {"1": FetchRecord(sentinel=USAGE_TOKEN_EXPIRED)},
+                identities,
+                claims,
+            )
+            entries = self._expired_entries("network")
+            entries["1"] = replace(
+                store.entries(identities)["1"], sentinel=USAGE_TOKEN_EXPIRED
+            )
+            return harness.tick_with_entries(entries)
+
+        with caplog.at_level("INFO", logger="claude-swap"):
+            assert deferred_tick() is TickOutcome.NO_ACTION
+            while harness.clock.now + 60 <= deadline:
+                harness.clock.advance(60)
+                assert deferred_tick() is TickOutcome.NO_ACTION
+                assert harness.engine._unhealthy_ticks == 0
+            harness.clock.advance(deadline - harness.clock.now + 1)
+            assert deferred_tick() is TickOutcome.NO_ACTION
+        assert harness.engine._unhealthy_ticks == 1
+        assert any(
+            "dead refresh token" in r.getMessage() for r in caplog.records
+        )
+
+    def test_network_hold_restarts_the_grace_clock(self, harness):
+        harness.tick_with_entries(self._outage(harness))
+        harness.clock.advance(IDLE_HOLD_MAX_S + 1)
+        harness.tick_with_entries(self._outage(harness))
+        # The network returns and the failure is of another kind: the full
+        # grace applies from here, not from the start of the outage.
+        harness.clock.advance(60)
+        assert harness.tick_with_entries(
+            self._expired_entries("refresh-failed", harness.clock.now)
+        ) is TickOutcome.NO_ACTION
+        assert harness.engine._unhealthy_ticks == 0
+
+    def test_network_line_once_when_ticks_alternate_with_unknown(
+        self, harness, caplog
+    ):
+        unknown = {"1": None, "2": _usage(10), "3": _usage(20)}
+        with caplog.at_level("INFO", logger="claude-swap"):
+            for _ in range(3):
+                harness.tick_with_entries(self._outage(harness))
+                harness.tick_with_usage(unknown)
+        text = [r.getMessage() for r in caplog.records]
+        assert sum("network" in t for t in text) == 1
+
+    def test_network_hold_detail_names_the_network(self, harness):
+        harness.tick_with_entries(self._outage(harness))
+        detail = harness.events[-1].detail
+        assert "network" in detail
+        assert "idle" not in detail
+
+    def test_dead_grant_past_the_cap_still_counts_and_logs(self, harness, caplog):
+        entries = self._expired_entries("invalid_grant")
+        with caplog.at_level("INFO", logger="claude-swap"):
+            harness.tick_with_entries(entries)
+            harness.clock.advance(IDLE_HOLD_MAX_S + 1)
+            harness.tick_with_entries(entries)
+        assert harness.engine._unhealthy_ticks == 1
+        assert any(
+            "dead refresh token" in r.getMessage() for r in caplog.records
+        )
 
     def test_foreign_credential_sentinel_fails_over_instead_of_holding(
         self, harness
@@ -1028,28 +1283,301 @@ class TestAdaptiveScheduler:
         assert counts["1"] == 3
         assert counts["2"] == 2  # now stale → the escalation refreshes it
 
-    def test_active_in_backoff_keeps_trusted_headroom(self, temp_home, monkeypatch):
-        # The active account's fetches are being refused (429 with a long
-        # Retry-After). Its last-good data ages past STALE_OK_S, but the
-        # staleness is deliberate: headroom stays known, so no unhealthy
-        # ticks and no escalate-all burst while the server is rate limiting.
+    _EMAILS = {"1": "a@example.com", "2": "b@example.com", "3": "c@example.com"}
+
+    def _refuse(self, h, num, retry_after_s=3600.0):
+        """Record a usage 429 for one account, as a refused refresh does."""
+        h.switcher._usage_store.record(
+            {num: FetchRecord(error="http-429", retry_after_s=retry_after_s)},
+            {num: (self._EMAILS[num], "")},
+        )
+
+    @staticmethod
+    def _reasons(h):
+        return [e.reason for e in h.events if isinstance(e, NoSwitchEvent)]
+
+    @staticmethod
+    def _switches(h):
+        return [
+            (e.from_ref["number"], e.to_ref["number"], e.trigger)
+            for e in h.events
+            if isinstance(e, SwitchEvent)
+        ]
+
+    @pytest.mark.parametrize(
+        "shape, pct, known",
+        [
+            ("far from its line", 50, "5h 50% read 8m ago"),
+            # Inside the band where a readable active has every peer refetched.
+            ("near its line", 86, "5h 86% read 8m ago"),
+            # Its window reset inside the backoff: the store drops the reading.
+            ("reading lapsed", 50, "no current reading"),
+        ],
+    )
+    def test_a_blind_active_counts_without_refetching_its_peers(
+        self, temp_home, monkeypatch, shape, pct, known
+    ):
+        # The active account's refreshes are being refused (429 with a long
+        # Retry-After) and its last reading has aged past STALE_OK_S. The
+        # store still trusts that reading as a lower bound, which cannot say
+        # the account is still below its line (#208). The tick counts toward
+        # leaving and says why; the active account's backoff is respected,
+        # and its peers keep their ordinary poll plan while the count runs.
+        h = self._harness(temp_home, monkeypatch)
+        resets = _iso_at(h.clock.now + 300) if shape == "reading lapsed" else None
+        usage = {"1": _usage(pct, resets), "2": _usage(10), "3": _usage(20)}
+        counts: dict[str, int] = {}
+        self._tick(h, counts, usage)
+        h.clock.advance(60)
+        self._tick(h, counts, usage)
+        self._refuse(h, "1", 600.0)
+        h.clock.advance(400)
+        counts.clear()
+        h.events.clear()
+        outcome = self._tick(h, counts, usage)
+        assert outcome is TickOutcome.NO_ACTION
+        assert h.engine._unhealthy_ticks == 1
+        stale = [e for e in h.events if isinstance(e, NoSwitchEvent)]
+        assert [e.reason for e in stale] == ["active-usage-stale"]
+        assert stale[0].detail == (
+            f"{known}, usage refresh rate-limited; 1/3 before "
+            "moving to an account with a recent reading"
+        )
+        assert "1" not in counts  # backoff respected
+        assert sum(counts.values()) == 1  # baseline slot only, no escalate-all
+
+    def test_a_429_frozen_active_reading_moves_to_a_measured_account(
+        self, temp_home, monkeypatch
+    ):
+        # #208 as reported: line 85, the active account's last reading 58%,
+        # then every refresh 429s while the account keeps being used. The
+        # frozen 58% must not keep answering "below the line".
+        h = self._harness(temp_home, monkeypatch, threshold=85.0)
+        usage = {"1": _usage(58), "2": _usage(10), "3": _usage(20)}
+        counts: dict[str, int] = {}
+        self._tick(h, counts, usage)
+        h.clock.advance(60)
+        self._tick(h, counts, usage)
+        h.events.clear()
+        errors = {"1": "http-429"}
+        outcomes = []
+        for _ in range(12):
+            h.clock.advance(60)
+            outcomes.append(self._tick(h, counts, usage, errors))
+            if outcomes[-1] is TickOutcome.SWITCHED:
+                break
+        reasons = self._reasons(h)
+        assert outcomes[-1] is TickOutcome.SWITCHED
+        # While the reading is younger than STALE_OK_S it still decides
+        # ("below-threshold"); once it ages past, two counted ticks, then the
+        # move to the account with the most room, read in that same tick.
+        assert reasons[-2:] == ["active-usage-stale", "active-usage-stale"]
+        assert reasons.count("below-threshold") == len(reasons) - 2
+        assert self._switches(h) == [(1, 2, "active-stale")]
+
+    def test_two_rate_limited_accounts_do_not_swap(self, temp_home, monkeypatch):
+        # Both accounts hold a reading and a refused refresh. Neither can be
+        # measured, so neither is a reason to leave the other: nine ticks, no
+        # switch, and no request sent into either backoff.
+        h = self._harness(temp_home, monkeypatch, accounts=2)
+        usage = {"1": _usage(50), "2": _usage(10)}
+        counts: dict[str, int] = {}
+        self._tick(h, counts, usage)
+        self._refuse(h, "1")
+        self._refuse(h, "2")
+        h.clock.advance(400)
+        counts.clear()
+        h.events.clear()
+        for _ in range(9):
+            assert self._tick(h, counts, usage) is TickOutcome.NO_ACTION
+            h.clock.advance(60)
+        assert self._switches(h) == []
+        assert h.active_number() == 1
+        assert counts == {}
+        assert self._reasons(h) == (
+            ["active-usage-stale"] * 2 + ["no-verified-target"] * 7
+        )
+
+    def test_a_window_reset_during_the_backoff_still_needs_a_measured_account(
+        self, temp_home, monkeypatch
+    ):
+        # The active account's window resets inside the 429's backoff, so the
+        # store stops trusting its reading and the account reads as unknown.
+        # The refusal is the same one: the engine still leaves only for a
+        # measured account with room, never onto the 98% peer the failover
+        # escape would take.
+        h = self._harness(temp_home, monkeypatch, accounts=2)
+        usage = {
+            "1": _usage(50, _iso_at(h.clock.now + 600)),
+            "2": _usage(98),
+        }
+        counts: dict[str, int] = {}
+        self._tick(h, counts, usage)
+        self._refuse(h, "1")
+        h.clock.advance(700)
+        h.events.clear()
+        for _ in range(4):
+            assert self._tick(h, counts, usage) is TickOutcome.NO_ACTION
+            h.clock.advance(60)
+        polls = [e for e in h.events if isinstance(e, PollEvent)]
+        assert polls[-1].headroom["1"] is None
+        reasons = self._reasons(h)
+        assert reasons == ["active-usage-stale"] * 2 + ["no-verified-target"] * 2
+        assert "no current reading" in [
+            e for e in h.events if isinstance(e, NoSwitchEvent)
+        ][-1].detail
+        assert h.active_number() == 1
+        # Once the peer has room, the same state moves to it.
+        usage["2"] = _usage(20)
+        h.clock.advance(200)
+        assert self._tick(h, counts, usage) is TickOutcome.SWITCHED
+        assert self._switches(h) == [(1, 2, "active-stale")]
+
+    def test_an_active_unreadable_for_another_reason_still_fails_over(
+        self, temp_home, monkeypatch
+    ):
+        # Not a 429: nothing says the account is merely being throttled, so
+        # the failover escape keeps its landing rule (any account with quota).
+        h = self._harness(temp_home, monkeypatch, accounts=2, unhealthy_ticks=1)
+        counts: dict[str, int] = {}
+        outcome = self._tick(
+            h, counts, {"2": _usage(98)}, errors_by_num={"1": "timeout"}
+        )
+        assert outcome is TickOutcome.SWITCHED
+        assert self._switches(h) == [(1, 2, "failover")]
+
+    def _leave_blind_for_2(self, h, counts, usage):
+        """Account 1 goes blind and the engine moves to account 2."""
+        self._tick(h, counts, usage)
+        self._refuse(h, "1")
+        h.clock.advance(400)
+        for _ in range(3):
+            outcome = self._tick(h, counts, usage)
+            h.clock.advance(60)
+        assert outcome is TickOutcome.SWITCHED
+        assert h.active_number() == 2
+
+    def test_the_account_left_blind_is_not_returned_to_on_its_old_reading(
+        self, temp_home, monkeypatch
+    ):
+        h = self._harness(temp_home, monkeypatch, accounts=2, cooldown_seconds=0)
+        usage = {"1": _usage(50), "2": _usage(10)}
+        counts: dict[str, int] = {}
+        self._leave_blind_for_2(h, counts, usage)
+        # Now account 2 goes blind, while account 1 is still refused.
+        self._refuse(h, "2")
+        h.clock.advance(400)
+        h.events.clear()
+        for _ in range(6):
+            assert self._tick(h, counts, usage) is TickOutcome.NO_ACTION
+            h.clock.advance(60)
+        assert h.active_number() == 2
+        assert self._reasons(h)[-1] == "no-verified-target"
+
+    def test_the_account_left_blind_is_returned_to_once_it_reads_again(
+        self, temp_home, monkeypatch
+    ):
+        h = self._harness(temp_home, monkeypatch, accounts=2)
+        usage = {"1": _usage(50), "2": _usage(10)}
+        counts: dict[str, int] = {}
+        self._leave_blind_for_2(h, counts, usage)
+        # Account 1's backoff runs out, then account 2 goes blind. Account 1
+        # reads 50% again: no better than when it was left, but measured.
+        h.clock.advance(4200)
+        self._refuse(h, "2")
+        h.clock.advance(400)
+        h.events.clear()
+        for _ in range(3):
+            outcome = self._tick(h, counts, usage)
+            h.clock.advance(60)
+        assert outcome is TickOutcome.SWITCHED
+        assert self._switches(h) == [(2, 1, "active-stale")]
+
+    def test_the_move_off_a_blind_active_waits_out_the_cooldown(
+        self, temp_home, monkeypatch
+    ):
+        h = self._harness(temp_home, monkeypatch, accounts=2)
+        usage = {"1": _usage(50), "2": _usage(10)}
+        counts: dict[str, int] = {}
+        self._tick(h, counts, usage)
+        self._refuse(h, "1")
+        h.clock.advance(400)
+        h.engine._mutate_state(lambda s: s.update(lastSwitchAt=h.clock()))
+        before = counts["2"]
+        for _ in range(5):  # 0s..240s into the 300s cooldown
+            assert self._tick(h, counts, usage) is TickOutcome.NO_ACTION
+            h.clock.advance(60)
+        assert self._reasons(h)[-3:] == ["cooldown"] * 3
+        # Its own poll plan came due once. The landing check, which would
+        # have read it again by now, does not run while the cooldown holds.
+        assert counts["2"] == before + 1
+        assert self._tick(h, counts, usage) is TickOutcome.SWITCHED
+        assert self._switches(h) == [(1, 2, "active-stale")]
+
+    def test_a_refresh_that_gets_through_clears_the_count(
+        self, temp_home, monkeypatch
+    ):
         h = self._harness(temp_home, monkeypatch)
         usage = {"1": _usage(50), "2": _usage(10), "3": _usage(20)}
         counts: dict[str, int] = {}
         self._tick(h, counts, usage)
+        self._refuse(h, "1", 600.0)
+        h.clock.advance(400)
+        self._tick(h, counts, usage)
         h.clock.advance(60)
+        self._tick(h, counts, usage)
+        assert h.engine._unhealthy_ticks == 2
+        h.clock.advance(200)  # past the 600s backoff
+        h.events.clear()
+        assert self._tick(h, counts, usage) is TickOutcome.NO_ACTION
+        assert h.engine._unhealthy_ticks == 0
+        assert self._reasons(h) == ["below-threshold"]
+
+    @pytest.mark.parametrize(
+        "pct, trigger", [(100, "at-limit"), (95, "proactive")]
+    )
+    def test_a_frozen_reading_at_or_over_its_line_leaves_at_once(
+        self, temp_home, monkeypatch, pct, trigger
+    ):
+        # A lower bound does show a crossing. A refused refresh must not make
+        # the engine wait out the count on a reading already at its line, nor
+        # cost it the refresh of every peer that picks the best landing.
+        h = self._harness(temp_home, monkeypatch)
+        reading = _usage(pct, _iso_at(h.clock.now + 3 * 3600))
+        h.switcher._usage_store.record(
+            {"1": FetchRecord(usage=reading)}, {"1": ("a@example.com", "")}
+        )
+        self._refuse(h, "1")
+        h.clock.advance(400)
+        counts: dict[str, int] = {}
+        outcome = self._tick(
+            h, counts, {"1": reading, "2": _usage(40), "3": _usage(10)}
+        )
+        assert outcome is TickOutcome.SWITCHED
+        assert self._switches(h) == [(1, 3, trigger)]
+        assert counts == {"2": 1, "3": 1}
+
+    def test_one_failed_refresh_of_a_recent_active_reading_is_trusted(
+        self, temp_home, monkeypatch
+    ):
+        # A single 429 on a reading younger than STALE_OK_S changes nothing:
+        # the reading is as recent as any trusted one.
+        h = self._harness(temp_home, monkeypatch)
+        usage = {"1": _usage(50), "2": _usage(10), "3": _usage(20)}
+        counts: dict[str, int] = {}
         self._tick(h, counts, usage)
         h.switcher._usage_store.record(
             {"1": FetchRecord(error="http-429", retry_after_s=600.0)},
             {"1": ("a@example.com", "")},
         )
-        h.clock.advance(400)  # active data now well past STALE_OK_S, in backoff
-        counts.clear()
+        h.clock.advance(120)
+        h.events.clear()
         outcome = self._tick(h, counts, usage)
         assert outcome is TickOutcome.NO_ACTION
         assert h.engine._unhealthy_ticks == 0
-        assert "1" not in counts  # backoff respected
-        assert sum(counts.values()) == 1  # baseline slot only, no escalate-all
+        assert [e.reason for e in h.events if isinstance(e, NoSwitchEvent)] == [
+            "below-threshold"
+        ]
 
     def test_a_non_429_ask_is_bounded_at_its_own_trust_ceiling(
         self, temp_home, monkeypatch
@@ -1558,6 +2086,71 @@ class TestAdaptiveScheduler:
         assert self._tick(h, counts, usage) is TickOutcome.BLOCKED
         assert counts["2"] == 1
 
+    def test_escalation_leaves_a_spent_account_on_its_poll_plan(
+        self, temp_home, monkeypatch
+    ):
+        h = self._harness(temp_home, monkeypatch)
+        reset = _iso_at(h.clock.now + 86400)
+        usage = {"1": _usage(80), "2": _usage(100, reset), "3": _usage(20)}
+        counts: dict[str, int] = {}
+        self._tick(h, counts, usage)
+        h.clock.advance(300)  # five minutes short of the spent plan
+        self._tick(h, counts, usage)
+        assert (counts["2"], counts["3"]) == (1, 2)
+        h.clock.advance(400)  # past it
+        self._tick(h, counts, usage)
+        assert counts["2"] == 2
+
+        # The active account at its own limit is left on its plan too.
+        usage["1"] = usage["3"] = _usage(100, reset)
+        h.clock.advance(700)
+        assert self._tick(h, counts, usage) is TickOutcome.BLOCKED
+        read = dict(counts)
+        h.clock.advance(300)
+        assert self._tick(h, counts, usage) is TickOutcome.BLOCKED
+        assert counts == read
+
+    def test_all_exhausted_wake_reads_a_plan_due_just_after_it(
+        self, temp_home, monkeypatch
+    ):
+        h = self._harness(temp_home, monkeypatch)
+        reset = _iso_at(h.clock.now + 86400)
+        usage = {num: _usage(100, reset) for num in ("1", "2", "3")}
+        counts: dict[str, int] = {}
+        outcome = self._tick(h, counts, usage)
+        wake = h.engine._next_delay(outcome)
+        assert wake == poll_policy.EXHAUSTED_INTERVAL_S
+
+        # Poll jitter can put a plan a little past that wake.
+        h.switcher._usage_store.set_poll_plan(
+            {"2": (h.clock.now + wake + 30.0, poll_policy.EXHAUSTED_INTERVAL_S)},
+            {"2": ("b@example.com", "")},
+        )
+        h.clock.advance(wake)
+        assert self._tick(h, counts, usage) is TickOutcome.BLOCKED
+        assert counts["2"] == 2
+
+    def test_escalation_reads_a_spent_account_whose_reset_has_passed(
+        self, temp_home, monkeypatch
+    ):
+        h = self._harness(temp_home, monkeypatch)
+        reset = _iso_at(h.clock.now - 5)
+        usage = {"1": _usage(80), "2": _usage(100, reset), "3": _usage(20)}
+        counts: dict[str, int] = {}
+        self._tick(h, counts, usage)
+        h.clock.advance(200)  # past the serve TTL, well short of the plan
+        self._tick(h, counts, usage)
+        assert counts["2"] == 2
+
+        # A wider plan (repeated 429s) still holds past the reset.
+        h.switcher._usage_store.set_poll_plan(
+            {"2": (h.clock.now + 1800.0, 1800.0)},
+            {"2": ("b@example.com", "")},
+        )
+        h.clock.advance(200)
+        self._tick(h, counts, usage)
+        assert counts["2"] == 2
+
     def test_exhausted_candidate_keeps_a_bounded_poll_plan(
         self, temp_home, monkeypatch
     ):
@@ -1823,6 +2416,45 @@ class TestAdaptiveScheduler:
         sw = next(e for e in h.events if isinstance(e, SwitchEvent))
         assert sw.trigger == "consume-first"
 
+    def test_consume_first_held_target_switches_though_stale_by_ttl(
+        self, temp_home, monkeypatch
+    ):
+        """A target whose reading was adopted with a hold (`cswap
+        import-usage`) is switched to after it ages past ``SERVE_TTL_S``,
+        with no refetch."""
+        h = self._harness(temp_home, monkeypatch, strategy="consume-first")
+        counts: dict[str, int] = {}
+        # Populate the store while the active account resets soonest (holds).
+        view_a = {
+            "1": _usage7(50, 20, _R_SOON),
+            "2": _usage7(10, 10, _R_LATER),
+            "3": _usage7(10, 10, _R_LATEST),
+        }
+        self._tick(h, counts, view_a)          # t0: fetches 1, 2
+        h.clock.advance(60)
+        self._tick(h, counts, view_a)          # t60: fetches 3
+        assert counts == {"1": 1, "2": 1, "3": 1}
+        # #2's reading arrives from another machine, 30s old (newer than the
+        # t0 fetch, so `adopt` takes it) and held for 480s.
+        adopted = h.switcher._usage_store.adopt(
+            {"2": (_usage7(10, 10, _R_LATER), 30.0)},
+            {"2": ("b@example.com", "")},
+            hold_s=480.0,
+        )
+        assert adopted == {"2"}
+        h.clock.advance(181)                   # t241: #2 is 211s old, held
+        h.events.clear()
+        # The active refetch now reports the LATEST reset, so #2 is the pick.
+        view_b = {
+            "1": _usage7(50, 20, _R_LATEST),
+            "2": _usage7(10, 10, _R_LATER),
+            "3": _usage7(10, 10, _R_LATEST),
+        }
+        outcome = self._tick(h, counts, view_b)
+        assert outcome is TickOutcome.SWITCHED
+        assert h.active_number() == 2
+        assert counts["2"] == 1                # the hold kept every refetch off
+
     def test_sentinel_slot_does_not_starve_the_other_alternates(
         self, temp_home, monkeypatch
     ):
@@ -1887,6 +2519,281 @@ class TestAdaptiveScheduler:
         # so a rotated credential is noticed on the next tick, not minutes later.
         assert fetch_sets[:3] == [{"1", "2"}, {"3"}, {"2"}]  # t0, t60, t120
 
+
+
+class TestActiveStaleLanding:
+    """Where the engine may go when a 429 keeps the active account's usage
+    from being read (`_active_reading_blind`), one decision per tick."""
+
+    @staticmethod
+    def _blind(
+        value: dict, now: float, age: float = 900.0, trusted: bool = True
+    ) -> UsageEntry:
+        """The active account: read ``age`` seconds ago, refused since.
+        ``trusted`` is whether the store still serves that reading; it stops
+        once the reading's window has reset."""
+        return UsageEntry(
+            last_good=value, fetched_at=now - age, age_s=age,
+            consecutive_failures=3, last_error="http-429",
+            backoff_until=now + 3000, trust_extended=trusted,
+        )
+
+    @staticmethod
+    def _read(value: dict, now: float, age: float = 0.0, failures: int = 0):
+        """A peer: read ``age`` seconds ago, ``failures`` refusals since."""
+        return UsageEntry(
+            last_good=value, fetched_at=now - age, age_s=age,
+            consecutive_failures=failures,
+            last_error="http-429" if failures else None,
+            trust_extended=bool(failures),
+        )
+
+    def _harness(self, temp_home, accounts=2, **settings) -> EngineHarness:
+        h = EngineHarness(temp_home, **{"unhealthy_ticks": 1, **settings})
+        emails = ["a@example.com", "b@example.com", "c@example.com"]
+        for num in range(1, accounts + 1):
+            h.seed(num, emails[num - 1])
+        h.make_live("a@example.com", 1)
+        return h
+
+    @pytest.mark.parametrize(
+        "peer_pct, age, failures, lands",
+        [
+            # Read in this pass with room under its line. Under `best` the
+            # frozen 70% is not compared against: 74% would not beat it.
+            (74, 0.0, 0, True),
+            (98, 0.0, 0, False),   # over its line
+            (85, 0.0, 0, False),   # under it, by less than the margin
+            (10, 200.0, 0, False),  # a reading older than the serve TTL
+            (10, 60.0, 1, False),  # a recent reading, refused since
+        ],
+    )
+    def test_only_a_measured_account_with_room_is_a_landing(
+        self, temp_home, peer_pct, age, failures, lands
+    ):
+        h = self._harness(temp_home)
+        now = h.clock.now
+        outcome = h.tick_with_entries({
+            "1": self._blind(_usage(70), now),
+            "2": self._read(_usage(peer_pct), now, age, failures),
+        })
+        if lands:
+            assert outcome is TickOutcome.SWITCHED
+            switch = next(e for e in h.events if isinstance(e, SwitchEvent))
+            assert switch.trigger == "active-stale"
+            assert h.active_number() == 2
+        else:
+            # Staying is "nothing to do" for `--once`, never "blocked".
+            assert outcome is TickOutcome.NO_ACTION
+            assert h.active_number() == 1
+            hold = [e for e in h.events if isinstance(e, NoSwitchEvent)]
+            assert [e.reason for e in hold] == ["no-verified-target"]
+            assert hold[0].detail == (
+                "5h 70% read 15m ago, usage refresh rate-limited; staying: "
+                "no other account has a recent reading with room to spare"
+            )
+
+    def test_the_landing_with_the_most_room_wins(self, temp_home):
+        h = self._harness(temp_home, accounts=3)
+        now = h.clock.now
+        outcome = h.tick_with_entries({
+            "1": self._blind(_usage(70), now),
+            "2": self._read(_usage(40), now),
+            "3": self._read(_usage(20), now),
+        })
+        assert outcome is TickOutcome.SWITCHED
+        assert h.active_number() == 3
+
+    def test_a_spent_peer_on_its_plan_is_not_read_for_a_landing(self, temp_home):
+        h = self._harness(temp_home, accounts=3)
+        now = h.clock.now
+        entries = {
+            "1": self._blind(_usage(70), now),
+            "2": replace(
+                self._read(_usage(100), now),
+                next_poll_at=now + 300,
+                poll_interval_s=poll_policy.EXHAUSTED_INTERVAL_S,
+            ),
+            "3": self._read(_usage(20), now),
+        }
+        with patch.object(
+            h.switcher, "usage_entries_by_account", return_value=entries
+        ) as read:
+            assert h.engine.tick() is TickOutcome.SWITCHED
+        fetches = [c.kwargs["fetch"] for c in read.call_args_list]
+        assert {"3"} in fetches
+        assert all("2" not in fetch for fetch in fetches)
+
+    def test_consume_first_lands_on_the_soonest_weekly_reset(self, temp_home):
+        # Every measured account with room qualifies, a later reset than the
+        # active's included: this is a move away, not the below-line nudge.
+        h = self._harness(temp_home, accounts=3, strategy="consume-first")
+        now = h.clock.now
+        outcome = h.tick_with_entries({
+            "1": self._blind(_usage7(20, 20, _R_SOON), now),
+            "2": self._read(_usage7(10, 10, _R_LATEST), now),
+            "3": self._read(_usage7(40, 40, _R_LATER), now),
+        })
+        assert outcome is TickOutcome.SWITCHED
+        assert h.active_number() == 3
+
+    def test_priority_lands_on_the_highest_tier(self, temp_home):
+        h = self._harness(
+            temp_home, accounts=3, strategy="priority-consume-first"
+        )
+        h.switcher.set_account_priority("3", 100)
+        now = h.clock.now
+        outcome = h.tick_with_entries({
+            "1": self._blind(_usage7(20, 20, _R_SOON), now),
+            "2": self._read(_usage7(10, 10, _R_SOON), now),
+            "3": self._read(_usage7(40, 40, _R_LATER), now),
+        })
+        assert outcome is TickOutcome.SWITCHED
+        assert h.active_number() == 3
+
+    @pytest.mark.parametrize(
+        "trusted, known",
+        [(True, "5h 70% read 15m ago"), (False, "no current reading")],
+    )
+    def test_a_blind_account_with_no_peer_says_why_it_stays(
+        self, temp_home, trusted, known
+    ):
+        # Nowhere to go: "nothing to do" (exit code 2), never a "blocked" a
+        # cron wrapper would act on, and not a bare "below-threshold" on a
+        # reading that cannot show it. The same before and after the
+        # reading's window resets inside the backoff.
+        h = self._harness(temp_home, accounts=1)
+        outcome = h.tick_with_entries(
+            {"1": self._blind(_usage(70), h.clock.now, trusted=trusted)}
+        )
+        assert outcome is TickOutcome.NO_ACTION
+        hold = [e for e in h.events if isinstance(e, NoSwitchEvent)]
+        assert [e.reason for e in hold] == ["no-verified-target"]
+        assert hold[0].detail.startswith(f"{known}, usage refresh rate-limited")
+
+    def test_an_api_key_account_is_not_a_landing(self, temp_home):
+        # The last resort is for an account that must be left. A blind one
+        # last read below its line is not that.
+        h = self._harness(temp_home, include_api_key_accounts=True)
+        data = h.switcher._get_sequence_data()
+        data["accounts"]["2"]["kind"] = "api_key"
+        h.switcher._write_json(h.switcher.sequence_file, data)
+        now = h.clock.now
+        outcome = h.tick_with_entries({
+            "1": self._blind(_usage(70), now),
+            "2": UsageEntry(sentinel="api key"),
+        })
+        assert outcome is TickOutcome.NO_ACTION
+        assert h.active_number() == 1
+
+    def test_no_proactive_return_to_the_account_left_blind_until_it_is_read(
+        self, temp_home
+    ):
+        # Account 1 was left on a frozen 70% and is still refused when
+        # account 2 crosses its line. That 70% is the number nobody trusted,
+        # so it is no landing for an ordinary move. The escape at the limit
+        # keeps its rule: any account with quota beats a spent one.
+        h = self._harness(temp_home)
+        now = h.clock.now
+        assert h.tick_with_entries({
+            "1": self._blind(_usage(70), now),
+            "2": self._read(_usage(10), now),
+        }) is TickOutcome.SWITCHED
+        h.clock.advance(400)  # past the cooldown
+        h.events.clear()
+        now = h.clock.now
+        outcome = h.tick_with_entries({
+            "1": self._blind(_usage(70), now, age=1300.0),
+            "2": self._read(_usage(91), now),
+        })
+        assert outcome is TickOutcome.BLOCKED
+        assert h.active_number() == 2
+        assert [e.reason for e in h.events if isinstance(e, NoSwitchEvent)] == [
+            "no-qualifying-candidate"
+        ]
+        outcome = h.tick_with_entries({
+            "1": self._blind(_usage(70), now, age=1300.0),
+            "2": self._read(_usage(100), now),
+        })
+        assert outcome is TickOutcome.SWITCHED
+        assert h.active_number() == 1
+        assert [
+            e.trigger for e in h.events if isinstance(e, SwitchEvent)
+        ] == ["at-limit"]
+
+    def test_a_refresh_landing_while_the_peers_are_read_cancels_the_move(
+        self, temp_home
+    ):
+        # Another surface reads the active account between this tick's own
+        # collection and its reading of the peers. The reason to leave is
+        # gone, so the move is too.
+        h = self._harness(temp_home)
+        now = h.clock.now
+        before = {
+            "1": self._blind(_usage(70), now),
+            "2": self._read(_usage(10), now),
+        }
+        after = {**before, "1": self._read(_usage(12), now)}
+
+        def entries_for(fetch=None, **kwargs):
+            return after if fetch == {"2"} else before
+
+        with patch.object(
+            h.switcher, "usage_entries_by_account", side_effect=entries_for
+        ):
+            outcome = h.engine.tick()
+        assert outcome is TickOutcome.NO_ACTION
+        assert h.active_number() == 1
+        assert h.engine._unhealthy_ticks == 0
+        assert [e.reason for e in h.events if isinstance(e, NoSwitchEvent)] == [
+            "active-usage-refreshed"
+        ]
+
+    def test_a_later_proactive_move_may_return_to_the_account_left_blind(
+        self, temp_home
+    ):
+        # Account 1 was left on a reading nobody trusted (70%). When account
+        # 2 then crosses its line, account 1 at a measured 80% is a fair
+        # landing: the no-return bar must not hold it to the 70% it was left
+        # at, or the engine sits on account 2 until its limit.
+        h = self._harness(temp_home)
+        now = h.clock.now
+        assert h.tick_with_entries({
+            "1": self._blind(_usage(70), now),
+            "2": self._read(_usage(10), now),
+        }) is TickOutcome.SWITCHED
+        h.clock.advance(400)  # past the cooldown
+        now = h.clock.now
+        outcome = h.tick_with_entries({
+            "1": self._read(_usage(80), now),
+            "2": self._read(_usage(91), now),
+        })
+        assert outcome is TickOutcome.SWITCHED
+        assert h.active_number() == 1
+        assert [
+            e.trigger for e in h.events if isinstance(e, SwitchEvent)
+        ] == ["active-stale", "proactive"]
+
+    def test_a_stopped_engine_does_not_read_the_landings(self, temp_home):
+        # The landing read may POST refresh grants, like any other fetch.
+        h = self._harness(temp_home)
+        now = h.clock.now
+        entries = {
+            "1": self._blind(_usage(70), now), "2": self._read(_usage(10), now),
+        }
+        late: list = []
+
+        def read(**kw):
+            if h.engine._stop.is_set() and kw.get("fetch"):
+                late.append(kw["fetch"])
+            if "scheduled" in kw:  # the plan read, the last before the tick decides
+                h.engine.stop()
+            return entries
+
+        with patch.object(h.switcher, "usage_entries_by_account", side_effect=read):
+            h.engine.tick()
+        assert late == []
+        assert h.active_number() == 1
 
 
 class TestApiKeyAccounts:
@@ -2028,9 +2935,12 @@ class TestFreshening:
         h.seed(1, "a@example.com")
         h.seed(2, "b@example.com", expires_at=int(h.clock() * 1000) + 3_600_000)
         h.make_live("a@example.com", 1)
-        with patch.object(
-            h.switcher, "live_session_pids_for", return_value=[4242]
-        ), patch(
+        target_session_dir = h.switcher._session_dir("2", "b@example.com")
+        (target_session_dir / "sessions").mkdir(parents=True)
+        (target_session_dir / "sessions" / "s1.json").write_text(
+            json.dumps({"pid": os.getpid()}), encoding="utf-8"
+        )
+        with patch(
             "claude_swap.autoswitch.oauth.try_refresh_oauth_credentials"
         ) as mock_refresh:
             outcome = h.tick_with_usage({"1": _usage(95), "2": _usage(10)})
@@ -2043,15 +2953,153 @@ class TestFreshening:
         h.seed(1, "a@example.com")
         h.seed(2, "b@example.com", expires_at=1)  # long expired
         h.make_live("a@example.com", 1)
-        with patch.object(
-            h.switcher, "live_session_pids_for", return_value=[4242]
-        ), patch(
+        target_session_dir = h.switcher._session_dir("2", "b@example.com")
+        (target_session_dir / "sessions").mkdir(parents=True)
+        (target_session_dir / "sessions" / "s1.json").write_text(
+            json.dumps({"pid": os.getpid()}), encoding="utf-8"
+        )
+        with patch(
             "claude_swap.autoswitch.oauth.try_refresh_oauth_credentials"
         ) as mock_refresh:
             outcome = h.tick_with_usage({"1": _usage(95), "2": _usage(10)})
         assert outcome is TickOutcome.BLOCKED
         mock_refresh.assert_not_called()
         assert h.active_number() == 1
+
+    def test_live_session_registered_after_freshen_is_stopped_under_state_lock(
+        self, temp_home
+    ):
+        """A `cswap run` session claimed between _freshen_target and _perform
+        must be caught by the recheck inside _state_lock() instead of being
+        activated as the default login (issue #508)."""
+        h = EngineHarness(temp_home)
+        h.seed(1, "a@example.com")
+        h.seed(2, "b@example.com", expires_at=int(h.clock() * 1000) + 3_600_000)
+        h.make_live("a@example.com", 1)
+
+        lock_held_at_recheck: list[bool] = []
+        in_lock = False
+        real_state_lock = h.engine._state_lock
+
+        from contextlib import contextmanager
+
+        @contextmanager
+        def tracking_state_lock():
+            nonlocal in_lock
+            with real_state_lock():
+                in_lock = True
+                try:
+                    yield
+                finally:
+                    in_lock = False
+
+        target_dir = h.switcher._session_dir("2", "b@example.com")
+        calls = 0
+
+        # _freshen_target and the recheck both read the profile through
+        # scan_live_sessions.
+        def racing_scan(session_dir: Path):
+            nonlocal calls
+            if session_dir != target_dir:
+                return [], 0
+            calls += 1
+            if calls == 1:
+                assert not in_lock  # pre-lock check in _freshen_target
+                return [], 0
+            lock_held_at_recheck.append(in_lock)
+            return [_live_session(4242)], 0
+
+        with patch.object(h.engine, "_state_lock", side_effect=tracking_state_lock), \
+             patch("claude_swap.session.scan_live_sessions", side_effect=racing_scan), \
+             patch.object(h.switcher, "switch_to", wraps=h.switcher.switch_to) as spy_switch:
+            outcome = h.tick_with_usage({"1": _usage(95), "2": _usage(10)})
+
+        assert outcome is TickOutcome.NO_ACTION
+        assert lock_held_at_recheck == [True]
+        spy_switch.assert_not_called()
+        assert h.active_number() == 1
+        assert not h.state().get("lastSwitchAt")
+        no_switches = [e for e in h.events if isinstance(e, NoSwitchEvent)]
+        assert any(
+            e.reason == "live-session" and e.detail == "account 2"
+            for e in no_switches
+        )
+
+    def test_live_session_recheck_blocks_at_limit_escape(self, temp_home):
+        """Unlike cooldown, the live-session guard under _state_lock() applies
+        to at-limit escapes too so dual refresh-token ownership is prevented."""
+        h = EngineHarness(temp_home)
+        h.seed(1, "a@example.com")
+        h.seed(2, "b@example.com", expires_at=int(h.clock() * 1000) + 3_600_000)
+        h.make_live("a@example.com", 1)
+
+        target_dir = h.switcher._session_dir("2", "b@example.com")
+        scans = iter([([], 0), ([_live_session(9001)], 0)])
+
+        with patch(
+            "claude_swap.session.scan_live_sessions",
+            side_effect=lambda d: next(scans) if d == target_dir else ([], 0),
+        ), patch.object(
+            h.switcher, "switch_to", wraps=h.switcher.switch_to
+        ) as spy_switch:
+            outcome = h.tick_with_usage({"1": _usage(100), "2": _usage(10)})
+
+        assert outcome is TickOutcome.NO_ACTION
+        spy_switch.assert_not_called()
+        assert h.active_number() == 1
+        assert any(
+            isinstance(e, NoSwitchEvent)
+            and e.reason == "live-session"
+            and e.detail == "account 2"
+            for e in h.events
+        )
+
+    def test_record_unreadable_by_the_recheck_blocks_the_switch(
+        self, temp_home, caplog
+    ):
+        """A session record that turns unreadable while the target's login is
+        being refreshed is caught by the recheck inside _state_lock()."""
+        h = EngineHarness(temp_home)
+        h.seed(1, "a@example.com")
+        h.seed(2, "b@example.com", expires_at=1)  # long expired
+        h.make_live("a@example.com", 1)
+        sessions_dir = h.switcher._session_dir("2", "b@example.com") / "sessions"
+        sessions_dir.mkdir(parents=True)
+        record = sessions_dir / "s1.json"
+        # A pid that is not running: the first look reads it and finds nobody.
+        record.write_text(json.dumps({"pid": 2**22 + 12345}), encoding="utf-8")
+        fresh = json.dumps({"claudeAiOauth": {
+            "accessToken": "sk-2f", "refreshToken": "rt-2f",
+            "expiresAt": 99_999_999_999_000,
+        }})
+
+        def refresh_as_the_record_breaks(*args, **kwargs):
+            record.write_text("{ not json", encoding="utf-8")
+            return oauth.RefreshOutcome(fresh, None)
+
+        with patch(
+            "claude_swap.autoswitch.oauth.try_refresh_oauth_credentials",
+            side_effect=refresh_as_the_record_breaks,
+        ) as mock_refresh, patch.object(
+            h.switcher, "switch_to", wraps=h.switcher.switch_to
+        ) as spy_switch, caplog.at_level(logging.INFO, logger="claude-swap"):
+            outcome = h.tick_with_usage({"1": _usage(95), "2": _usage(10)})
+
+        mock_refresh.assert_called_once()
+        spy_switch.assert_not_called()
+        assert outcome is TickOutcome.NO_ACTION
+        assert h.active_number() == 1
+        assert any(
+            isinstance(e, NoSwitchEvent)
+            and e.reason == "live-session"
+            and e.detail == "account 2"
+            for e in h.events
+        )
+        messages = [r.getMessage() for r in caplog.records]
+        assert any(
+            "Account-2 (b@example.com)" in m and str(sessions_dir) in m
+            for m in messages
+        ), f"no warning names the account and the folder: {messages}"
 
 
 class TestQuarantineLifecycle:
@@ -2092,6 +3140,228 @@ class TestQuarantineLifecycle:
         assert harness.active_number() == 2
         assert "2" not in (harness.state().get("quarantine") or {})
 
+    @staticmethod
+    def _store_login(harness, token: str, *, expires_at=99_999_999_999_000, **ids):
+        harness.switcher._write_account_credentials(
+            "2", "b@example.com",
+            json.dumps({"claudeAiOauth": {
+                "accessToken": f"sk-{token}", "refreshToken": f"rt-{token}",
+                "expiresAt": expires_at, **ids,
+            }}),
+        )
+
+    @staticmethod
+    def _tick_beside_2(harness, active_pct: float = 95) -> TickOutcome:
+        """Slot 2 is the only target: it is switched to unless set aside."""
+        return harness.tick_with_usage({
+            "1": _usage(active_pct), "2": _usage(10), "3": _usage(95),
+        })
+
+    @staticmethod
+    def _record_slot_2(harness, **fields) -> None:
+        data = harness.switcher._get_sequence_data()
+        data["accounts"]["2"].update(fields)
+        harness.switcher._write_json(harness.switcher.sequence_file, data)
+
+    def test_renewing_another_accounts_login_keeps_the_slot_out(self, harness):
+        def token_reply(refresh_token):
+            return lambda *_a, **_kw: io.BytesIO(json.dumps({
+                "access_token": f"sk-{refresh_token}",
+                "refresh_token": refresh_token,
+                "expires_in": 3600,
+                "account": {"uuid": "uuid-other"},
+            }).encode())
+
+        self._store_login(harness, "2", expires_at=0, accountUuid="uuid-other")
+        with patch("claude_swap.oauth.open_no_redirect", token_reply("rt-2b")):
+            self._tick_beside_2(harness)
+        assert harness.state()["quarantine"]["2"]["reason"] == "identity-conflict"
+
+        # It expires, and a usage listing renews it through the consume gate.
+        stored = json.loads(
+            harness.switcher.read_account_credentials("2", "b@example.com")
+        )
+        stored["claudeAiOauth"]["expiresAt"] = 0
+        expired = json.dumps(stored)
+        harness.switcher._write_account_credentials("2", "b@example.com", expired)
+        with patch("claude_swap.oauth.open_no_redirect", token_reply("rt-2c")):
+            renewed = harness.switcher.consume_backup_grant(
+                "2", "b@example.com", expired
+            )
+        assert "rt-2c" in renewed.credentials
+
+        with patch(
+            "claude_swap.oauth.fetch_oauth_profile", return_value=None
+        ) as profile:
+            self._tick_beside_2(harness)
+        assert harness.active_number() == 1
+        assert "2" in harness.state()["quarantine"]
+        profile.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "login, released",
+        [
+            ({"accessToken": "a", "refreshToken": "r",
+              "accountUuid": "uuid-2"}, True),
+            # No renewal makes a login without a refresh token.
+            ({"accessToken": "a"}, True),
+            # Both tokens emptied: no login at all.
+            ({"accessToken": "", "refreshToken": ""}, False),
+            # Expired and naming nobody: nothing to ask with.
+            ({"accessToken": "a", "refreshToken": "r", "expiresAt": 0}, False),
+            # No login read.
+            (None, False),
+            # Bytes that are no login.
+            ("{cut off", False),
+            # An API-key slot holds a key a person stored.
+            ("sk-ant-api03-new", True),
+        ],
+    )
+    def test_conflict_judged_without_a_request(self, harness, login, released):
+        if str(login).startswith("sk-ant-api"):
+            self._record_slot_2(harness, kind="api_key")
+        harness.engine._quarantine("2", "b@example.com", "identity-conflict")
+        if login is None:
+            harness.switcher._delete_account_credentials("2", "b@example.com")
+        else:
+            if isinstance(login, dict):
+                login = json.dumps({"claudeAiOauth": login})
+            harness.switcher._write_account_credentials(
+                "2", "b@example.com", login
+            )
+        with patch(
+            "claude_swap.oauth.fetch_oauth_profile", return_value=None
+        ) as profile:
+            self._tick_beside_2(harness, active_pct=10)
+        assert ("2" not in harness.state()["quarantine"]) is released
+        profile.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "answer_uuid, released",
+        [("uuid-2", True), ("uuid-other", False), (None, False)],
+    )
+    def test_profile_judges_a_login_without_ids(
+        self, harness, answer_uuid, released
+    ):
+        harness.engine._quarantine("2", "b@example.com", "identity-conflict")
+        self._store_login(harness, "new")
+        answer = answer_uuid and {
+            "uuid": answer_uuid, "email": None, "organizationUuid": None,
+        }
+        with patch(
+            "claude_swap.oauth.fetch_oauth_profile", return_value=answer
+        ) as profile:
+            self._tick_beside_2(harness, active_pct=10)
+            self._tick_beside_2(harness, active_pct=10)
+        assert ("2" not in harness.state()["quarantine"]) is released
+        assert profile.call_args_list == [call("sk-new")]
+        assert not any(isinstance(e, ErrorEvent) for e in harness.events)
+
+    @pytest.mark.parametrize(
+        "answer",
+        # No answer, and one too partial for a slot with no recorded uuid.
+        [None, {"uuid": "uuid-2", "email": None, "organizationUuid": None}],
+    )
+    def test_unanswered_lookup_waits_before_asking_again(self, harness, answer):
+        self._record_slot_2(harness, uuid="")
+        harness.engine._quarantine("2", "b@example.com", "identity-conflict")
+        self._store_login(harness, "new")
+        with patch(
+            "claude_swap.oauth.fetch_oauth_profile", return_value=answer
+        ) as profile:
+            self._tick_beside_2(harness, active_pct=10)
+            harness.clock.advance(599)
+            self._tick_beside_2(harness, active_pct=10)
+            assert profile.call_args_list == [call("sk-new")]
+            harness.clock.advance(1)
+            self._tick_beside_2(harness, active_pct=10)
+            assert profile.call_args_list == [call("sk-new")] * 2
+            self._store_login(harness, "newer")
+            self._tick_beside_2(harness, active_pct=10)
+            assert profile.call_args_list[2:] == [call("sk-newer")]
+            # A clock set back does not hold the lookup.
+            harness.clock.advance(-3600)
+            self._tick_beside_2(harness, active_pct=10)
+            assert profile.call_args_list[2:] == [call("sk-newer")] * 2
+
+    def test_failed_uuid_backfill_keeps_the_slot_out(self, harness):
+        # A slot with no recorded uuid records the one the lookup names.
+        self._record_slot_2(harness, uuid="")
+        harness.engine._quarantine("2", "b@example.com", "identity-conflict")
+        self._store_login(harness, "new")
+        with patch(
+            "claude_swap.oauth.fetch_oauth_profile",
+            return_value={"uuid": "uuid-2", "email": "b@example.com",
+                          "organizationUuid": ""},
+        ), patch.object(
+            harness.switcher, "backfill_account_uuid",
+            side_effect=LockError("held"),
+        ) as backfill:
+            outcome = self._tick_beside_2(harness, active_pct=10)
+            self._tick_beside_2(harness, active_pct=10)
+        backfill.assert_called_once()
+        assert outcome is not TickOutcome.ERROR
+        assert "2" in harness.state()["quarantine"]
+
+    def test_release_leaves_an_entry_written_during_the_request(self, harness):
+        harness.engine._quarantine("2", "b@example.com", "identity-conflict")
+        self._store_login(harness, "new")
+
+        def answer(_token):
+            harness.engine._quarantine("2", "b@example.com", "invalid_grant")
+            return {"uuid": "uuid-2", "email": None, "organizationUuid": None}
+
+        with patch("claude_swap.oauth.fetch_oauth_profile", side_effect=answer):
+            self._tick_beside_2(harness, active_pct=10)
+        assert harness.state()["quarantine"]["2"]["reason"] == "invalid_grant"
+        assert not any(isinstance(e, UnquarantineEvent) for e in harness.events)
+
+    @pytest.mark.parametrize(
+        "slot, ids, answer_org, released",
+        [
+            # The login names no organisation and the slot does.
+            ({"organizationUuid": "org-b"}, {"accountUuid": "uuid-2"},
+             "org-other", False),
+            # The slot records no account uuid to hold the login's against.
+            ({"organizationUuid": "org-b", "uuid": ""},
+             {"accountUuid": "uuid-2", "organizationUuid": "org-b"},
+             "org-b", True),
+        ],
+    )
+    def test_ids_that_cannot_settle_a_conflict_ask_the_profile(
+        self, harness, slot, ids, answer_org, released
+    ):
+        self._record_slot_2(harness, **slot)
+        harness.engine._quarantine("2", "b@example.com", "identity-conflict")
+        self._store_login(harness, "new", **ids)
+        with patch(
+            "claude_swap.oauth.fetch_oauth_profile",
+            return_value={"uuid": "uuid-2", "email": "b@example.com",
+                          "organizationUuid": answer_org},
+        ) as profile:
+            self._tick_beside_2(harness, active_pct=10)
+        assert ("2" not in harness.state()["quarantine"]) is released
+        profile.assert_called_once()
+
+    def test_refusal_leaves_an_entry_written_during_the_request(self, harness):
+        harness.engine._quarantine("2", "b@example.com", "identity-conflict")
+        self._store_login(harness, "new")
+
+        def answer(_token):
+            harness.engine._quarantine("2", "b@example.com", "invalid_grant")
+            harness.engine._mutate_state(
+                lambda s: s["quarantine"]["2"].update(
+                    refreshTokenFingerprint="other"
+                )
+            )
+            return {"uuid": "uuid-other", "email": None,
+                    "organizationUuid": None}
+
+        with patch("claude_swap.oauth.fetch_oauth_profile", side_effect=answer):
+            self._tick_beside_2(harness)
+        entry = harness.state()["quarantine"]["2"]
+        assert entry["refreshTokenFingerprint"] == "other"
+
     def test_state_lock_preserves_concurrent_writes(self, harness):
         # Simulate another engine writing between our read and our write: the
         # RMW under the state lock must preserve its quarantine entry.
@@ -2105,6 +3375,109 @@ class TestQuarantineLifecycle:
         state = harness.state()
         assert state["lastSwitchAt"] == 123.0
         assert "3" in state["quarantine"]
+
+    def test_an_unreadable_backup_does_not_lift_a_quarantine(self, harness):
+        """A read that failed is not a replaced login. The plain reader
+        answers "" for a failed read and for an absent login alike."""
+        harness.engine._quarantine("2", "b@example.com", "invalid_grant")
+        harness.events.clear()
+
+        with _failing_reads_of_slot_2(harness, lambda: True):
+            assert harness.switcher._read_account_credentials_ex(
+                "2", "b@example.com") == ("", True)
+            harness.tick_with_usage({
+                "1": _usage(95), "2": _usage(0), "3": _usage(50),
+            })
+
+        assert "2" in (harness.state().get("quarantine") or {}), (
+            "a failed read released the quarantine"
+        )
+        assert not any(isinstance(e, UnquarantineEvent) for e in harness.events)
+
+    @pytest.mark.parametrize(
+        "case",
+        ["invalid_grant", "identity-conflict", "stopped-at-the-conflict",
+         "no-oauth-data"],
+    )
+    def test_a_read_that_fails_after_a_refusal_keeps_the_quarantine(
+        self, harness, case
+    ):
+        """The record names the refused login even when the slot cannot be
+        read by the time it is written, so that login is not judged again."""
+        if case == "no-oauth-data":
+            harness.switcher._write_account_credentials(
+                "2", "b@example.com", '{"other": 1}'
+            )
+        else:
+            self._store_login(harness, "2", expires_at=0)
+        successor = json.dumps({"claudeAiOauth": {
+            "accessToken": "sk-2f", "refreshToken": "rt-2f",
+            "expiresAt": 99_999_999_999_000,
+        }})
+        conflict = case.endswith("conflict")
+        reply = (
+            oauth.RefreshOutcome(
+                successor, None,
+                {"uuid": "uuid-somebody-else", "email": "z@example.com",
+                 "organizationUuid": ""},
+            )
+            if conflict
+            else oauth.RefreshOutcome(None, "invalid_grant")
+        )
+        real_freshen = harness.engine._freshen_target
+        refused: list[str] = []
+
+        def freshen(number: str, email: str) -> str:
+            status = real_freshen(number, email)
+            if number == "2":
+                refused.append(status)
+                if case == "stopped-at-the-conflict":
+                    harness.engine.stop()
+            return status
+
+        usage = {"1": _usage(95), "2": _usage(10), "3": _usage(50)}
+        with patch(
+            "claude_swap.autoswitch.oauth.try_refresh_oauth_credentials",
+            return_value=reply,
+        ), patch.object(
+            harness.engine, "_freshen_target", side_effect=freshen
+        ), _failing_reads_of_slot_2(harness, lambda: bool(refused)):
+            harness.tick_with_usage(usage)
+        assert harness.state()["quarantine"]["2"]["reason"] == (
+            "identity-conflict" if conflict else "invalid_grant"
+        )
+        if case == "stopped-at-the-conflict":
+            harness.engine = harness._make_engine()
+
+        harness.events.clear()
+        with patch(
+            "claude_swap.oauth.fetch_oauth_profile", return_value=None
+        ) as profile:
+            harness.tick_with_usage(usage)
+        assert "2" in (harness.state().get("quarantine") or {}), (
+            "the refused login itself released the quarantine"
+        )
+        assert call("sk-2f") not in profile.call_args_list
+
+        self._store_login(harness, "2-new", accountUuid="uuid-2")
+        harness.tick_with_usage(usage)
+        assert "2" not in (harness.state().get("quarantine") or {})
+        assert any(isinstance(e, UnquarantineEvent) for e in harness.events)
+
+
+def _failing_reads_of_slot_2(harness: EngineHarness, failing):
+    """Fail the store's read of slot 2 while ``failing()`` is true."""
+    store = harness.switcher._store
+    real_read = store._read_account_credentials
+
+    def read(account_num, email, failed=None, cached=False):
+        if account_num == "2" and failing():
+            if failed is not None:
+                failed.append(True)
+            return ""
+        return real_read(account_num, email, failed, cached=cached)
+
+    return patch.object(store, "_read_account_credentials", side_effect=read)
 
 
 class TestDryRunAndNoOp:
@@ -2257,6 +3630,32 @@ class TestRunLoop:
             assert harness.engine.run_loop() == 0
         assert len(ticks) == 2
 
+    def test_loop_logs_settings_keys_nothing_reads_once(self, harness, caplog):
+        settings_path(harness.switcher.backup_dir).write_text(
+            json.dumps({"autoswitch": {"threshold": 98.0, "hysteresisPCT": 5}})
+        )
+        ticks = []
+
+        def fake_tick():
+            ticks.append(1)
+            if len(ticks) >= 3:
+                harness.engine.stop()
+            return TickOutcome.NO_ACTION
+
+        with patch.object(harness.engine, "tick", side_effect=fake_tick), \
+             patch.object(harness.engine._wake, "wait", return_value=None), \
+             caplog.at_level(logging.WARNING, logger="claude-swap"):
+            assert harness.engine.run_loop() == 0
+        assert len(ticks) == 3
+        assert [
+            message
+            for message in (r.getMessage() for r in caplog.records)
+            if message.startswith("settings.json:")
+        ] == [
+            "settings.json: 'autoswitch.hysteresisPCT' is not a key this version "
+            "reads, so it has no effect; did you mean autoswitch.hysteresisPct?"
+        ]
+
     def test_loop_survives_raising_tick(self, harness):
         calls = []
 
@@ -2333,6 +3732,173 @@ class TestRunLoop:
             harness.engine._next_delay(TickOutcome.BLOCKED)
             == poll_policy.EXHAUSTED_INTERVAL_S
         )
+
+
+class TestStoppedEngineDoesNotAct:
+    """``stop()`` leaves a tick in progress running, and the caller may have
+    started the next engine already."""
+
+    def test_a_stopped_engine_writes_no_state_at_all(self, harness):
+        engine = harness.engine
+        engine.stop()
+        with (
+            patch.object(engine, "_release_recovered_quarantines") as release,
+            patch.object(engine, "_collect_scheduled_usage") as collect,
+        ):
+            outcome = engine.tick()
+
+        release.assert_not_called()
+        collect.assert_not_called()
+        assert outcome is TickOutcome.NO_ACTION
+        assert [e.reason for e in harness.events] == ["engine-stopped"]
+        assert harness.events[0].detail == "this check was stopped before it finished"
+
+    def test_stopping_mid_tick_aborts_the_switch(self, harness):
+        """The tick has decided and is entering ``_perform`` when it is
+        stopped."""
+        real_lock = harness.engine._state_lock
+
+        def stop_then_lock():
+            harness.engine.stop()
+            return real_lock()
+
+        with (
+            patch.object(harness.engine, "_state_lock", side_effect=stop_then_lock),
+            patch.object(harness.switcher, "switch_to") as switch_to,
+        ):
+            outcome = harness.tick_with_usage({"1": _usage(95), "2": _usage(5)})
+
+        switch_to.assert_not_called()
+        assert outcome is TickOutcome.NO_ACTION
+
+    def test_the_last_candidates_stop_writes_no_quarantine(self, harness):
+        """The last candidate has no next loop iteration to notice the stop."""
+        engine = harness.engine
+
+        def freshen_then_stop(number, email):
+            engine.stop()  # lands inside the refresh POST
+            return "invalid_grant"
+
+        engine._freshen_target = freshen_then_stop
+        harness.tick_with_usage({"1": _usage(95), "2": _usage(5)})
+
+        assert harness.state().get("quarantine", {}) == {}
+
+    def test_a_stop_keeps_the_identity_conflict_quarantine(self, harness):
+        """Only the refresh that just ran can tell. Its token is saved and
+        fresh, so the next engine would switch onto the slot."""
+        engine = harness.engine
+
+        def freshen_then_stop(number, email):
+            engine.stop()
+            return "identity-conflict"
+
+        engine._freshen_target = freshen_then_stop
+        harness.tick_with_usage({"1": _usage(95), "2": _usage(5)})
+
+        assert set(harness.state().get("quarantine", {})) == {"2"}
+        assert [
+            e.reason for e in harness.events if isinstance(e, NoSwitchEvent)
+        ] == ["engine-stopped"]
+
+    def test_stop_between_candidates_freshens_no_further_candidate(
+        self, harness
+    ):
+        harness.seed(4, "d@example.com")
+        engine = harness.engine
+        calls: list[str] = []
+        real_quarantine = engine._quarantine
+
+        def freshen(number, email):
+            calls.append(number)
+            return "invalid_grant" if number == "3" else "ok"
+
+        def quarantine_then_stop(*args):
+            real_quarantine(*args)
+            engine.stop()  # lands right before the loop's next candidate
+
+        engine._freshen_target = freshen
+        engine._quarantine = quarantine_then_stop
+        harness.tick_with_usage({
+            "1": _usage(95), "2": _usage(50), "3": _usage(10), "4": _usage(80),
+        })
+
+        assert calls == ["3"]
+
+    def test_a_stop_mid_collection_is_not_an_unhealthy_tick(self, harness):
+        """A stop in the collector is neither followed by a fetch nor counted
+        as a failed usage read."""
+        engine = harness.engine
+        fetches: list[list[str]] = []
+
+        def stop_at_the_first_read(fetch=None, **kw):
+            if fetch:
+                fetches.append(sorted(fetch))
+            engine.stop()
+            return {}
+
+        with patch.object(
+            harness.switcher, "usage_entries_by_account",
+            side_effect=stop_at_the_first_read,
+        ):
+            engine.tick()
+
+        assert fetches == []
+        assert engine._unhealthy_ticks == 0
+        assert [
+            e.reason for e in harness.events if isinstance(e, NoSwitchEvent)
+        ] == ["engine-stopped"]
+
+    def test_stop_inside_phase1_fetch_blocks_the_escalation_refetch(
+        self, harness
+    ):
+        engine = harness.engine
+        fetches: list[list[str]] = []
+        canned = {
+            num: _entry_for(_usage(pct), harness.clock.now)
+            for num, pct in {"1": 80, "2": 10, "3": 10}.items()
+        }
+
+        def spy(fetch=None, **kw):
+            if fetch:
+                fetches.append(sorted(fetch))
+                engine.stop()  # lands inside the fetch
+            return canned
+
+        with patch.object(
+            harness.switcher, "usage_entries_by_account", side_effect=spy
+        ):
+            engine.tick()
+
+        assert fetches == [["2"]]
+
+    def test_stop_inside_phase1_fetch_blocks_the_consume_first_recheck(
+        self, harness
+    ):
+        """Below the escalation band, so only consume-first's refetch is
+        left to gate."""
+        harness.settings = replace(harness.settings, strategy="consume-first")
+        engine = harness._make_engine()
+        fetches: list[list[str]] = []
+        canned = {
+            num: _entry_for(_usage7(pct, pct, reset), harness.clock.now)
+            for num, pct, reset in (
+                ("1", 20, _R_LATER), ("2", 10, _R_SOON), ("3", 10, _R_LATEST),
+            )
+        }
+
+        def spy(fetch=None, **kw):
+            if fetch:
+                fetches.append(sorted(fetch))
+                engine.stop()  # lands inside the fetch
+            return canned
+
+        with patch.object(
+            harness.switcher, "usage_entries_by_account", side_effect=spy
+        ):
+            engine.tick()
+
+        assert fetches == [["2"]]
 
 
 class TestLoopObeysThePollPlan:
@@ -2566,7 +4132,7 @@ class TestTokenIdentity:
             "expiresAt": 99_999_999_999_000,
         }})
 
-        def refresh(creds):
+        def refresh(creds, **_kw):
             data = json.loads(creds)["claudeAiOauth"]
             if data["refreshToken"] == "rt-2":
                 return oauth.RefreshOutcome(
@@ -2614,7 +4180,7 @@ class TestTokenIdentity:
             }}),
         )
 
-        def refresh(creds):
+        def refresh(creds, **_kw):
             data = json.loads(creds)["claudeAiOauth"]
             if data["refreshToken"] == "rt-2-dead":
                 return oauth.RefreshOutcome(None, "invalid_grant")
@@ -2630,7 +4196,13 @@ class TestTokenIdentity:
         q = harness.state().get("quarantine", {})
         assert q.get("2", {}).get("reason") == "invalid_grant"
         # The safety copy was not consumed, and the switch landed elsewhere.
-        assert len(harness.switcher.list_unclaimed_credentials()) == 1
+        # The outgoing login carries slot 1's own ids, so the switch backs it
+        # up into slot 1 (own-rotated) and stashes nothing of its own.
+        entries = harness.switcher.list_unclaimed_credentials()
+        assert len(entries) == 1
+        assert "rt-live" in harness.switcher._read_account_credentials(
+            "1", "a@example.com"
+        )
         assert outcome is TickOutcome.SWITCHED
         assert harness.active_number() == 3
 
@@ -6827,6 +8399,25 @@ class TestFreshenRoutesThroughGate:
             "and reads as (network?)"
         )
 
+    def test_a_candidate_holding_the_live_grant_is_passed_over(
+        self, temp_home
+    ):
+        """The gate leaves a grant the live login holds to Claude Code (#590).
+
+        That is neither network trouble nor a dead token, so the candidate is
+        skipped for the tick without an error and without a quarantine.
+        """
+        from claude_swap import oauth as oauth_mod
+
+        harness = EngineHarness(temp_home)
+        harness.seed(2, "b@example.com", expires_at=1)
+        with patch.object(
+            harness.switcher, "consume_backup_grant",
+            return_value=oauth_mod.RefreshOutcome(None, "live-login"),
+        ):
+            status = harness.engine._freshen_target("2", "b@example.com")
+        assert status == "skip-live-login"
+
     def test_invalid_client_is_not_reported_as_network_trouble(
         self, temp_home
     ):
@@ -6976,6 +8567,113 @@ class TestFreshenRoutesThroughGate:
         assert gate_calls["args"][0] == "2"
         assert "called" not in direct, "freshen must not POST outside the gate"
 
+    def test_unreadable_session_record_skip_names_the_slot_and_record(
+        self, temp_home, caplog
+    ):
+        """The fail-closed skip on an unreadable record is silent otherwise:
+        nothing names the slot or the stuck record, so an account can sit out
+        of the fleet forever with no lead to a human. The diagnostic must name
+        both -- and must be VISIBLE on the daemon's default run, which is INFO
+        (logging_config.setup_logging with debug=False), not only under a
+        caplog level forced down to DEBUG."""
+        harness = EngineHarness(temp_home)
+        harness.seed(2, "b@example.com", expires_at=1)  # near-expiry
+        session_dir = harness.switcher._session_dir("2", "b@example.com")
+        (session_dir / "sessions").mkdir(parents=True)
+        (session_dir / "sessions" / "s1.json").write_text(
+            "{ not json", encoding="utf-8"
+        )
+        with caplog.at_level(logging.INFO, logger="claude-swap"):
+            status = harness.engine._freshen_target("2", "b@example.com")
+        assert status == "skip-live-session"
+        messages = [r.getMessage() for r in caplog.records]
+        assert any(
+            "2" in m and "b@example.com" in m and str(session_dir / "sessions") in m
+            for m in messages
+        ), f"skip left no diagnostic naming the slot and the record: {messages}"
+
+
+
+class TestLoginRefusedBySessionLaunch:
+    """`cswap run` refreshes the stored login before it seeds a profile. A
+    refusal there holds for auto-switch too, even though the stored access
+    token has not reached its expiry and the last usage reading is fresh."""
+
+    FAR = 9_999_999_999_000
+    IDENTITIES = {
+        "1": ("a@example.com", ""),
+        "2": ("b@example.com", ""),
+        "3": ("c@example.com", ""),
+    }
+
+    @pytest.fixture
+    def fleet(self, temp_home, monkeypatch):
+        """Account 1 is live and over its line, 2 has the most room, 3 less.
+        ``fleet.refresh`` is what the token endpoint answers."""
+        h = EngineHarness(temp_home)
+        for num, (email, _org) in self.IDENTITIES.items():
+            h.seed(int(num), email, expires_at=self.FAR)
+        h.make_live("a@example.com", 1)
+        h.refresh = oauth.RefreshOutcome(None, "invalid_grant")
+        monkeypatch.setattr(
+            oauth, "try_refresh_oauth_credentials", lambda *a, **k: h.refresh
+        )
+        h.switcher._usage_store.record(
+            {"1": FetchRecord(usage=_usage(95)), "2": FetchRecord(usage=_usage(10)),
+             "3": FetchRecord(usage=_usage(40))},
+            self.IDENTITIES,
+            plans={num: (h.clock.now + 300, 300.0) for num in self.IDENTITIES},
+        )
+        h.engine = h._make_engine(dry_run=True)
+        return h
+
+    @staticmethod
+    def _launch(h: EngineHarness, monkeypatch) -> None:
+        """`cswap run 2` up to the point where it would start claude."""
+        from claude_swap.exceptions import SessionError
+        from claude_swap.session import SessionManager
+
+        verdicts = iter(["invalid", "invalid"])
+        monkeypatch.setattr(
+            SessionManager, "_session_validity",
+            lambda self, *a: next(verdicts, "valid"),
+        )
+        try:
+            SessionManager(h.switcher).setup_session("2", share=False)
+        except SessionError:
+            pass  # whether the launch goes on is not what these tests ask
+
+    @staticmethod
+    def _target(h: EngineHarness) -> int:
+        h.events.clear()
+        assert h.engine.tick() is TickOutcome.SWITCHED
+        return next(e for e in h.events if isinstance(e, SwitchEvent)).to_ref["number"]
+
+    def test_the_refused_account_is_not_a_target(self, fleet, monkeypatch):
+        assert self._target(fleet) == 2
+        self._launch(fleet, monkeypatch)
+        assert self._target(fleet) == 3
+
+    def test_a_login_stored_after_the_refusal_is_a_target_at_once(
+        self, fleet, monkeypatch
+    ):
+        self._launch(fleet, monkeypatch)
+        fleet.switcher._write_account_credentials(
+            "2", "b@example.com",
+            json.dumps({"claudeAiOauth": {
+                "accessToken": "sk-renewed", "refreshToken": "rt-renewed",
+                "expiresAt": self.FAR,
+            }}),
+        )
+        assert self._target(fleet) == 2
+
+    @pytest.mark.parametrize("offline", [True, False])
+    def test_a_refresh_that_got_no_verdict_keeps_the_account(
+        self, fleet, monkeypatch, offline
+    ):
+        fleet.refresh = oauth.RefreshOutcome(None, "transient", offline=offline)
+        self._launch(fleet, monkeypatch)
+        assert self._target(fleet) == 2
 
 
 class TestWeeklyThreshold:
@@ -7159,9 +8857,11 @@ class TestWeeklyThreshold:
         # full refetch: a candidate that crossed its weekly line since the
         # snapshot must not be landed on.
         h = self._harness(temp_home, accounts=(1, 2, 3), strategy="consume-first")
+        # 7d 80% stored: room enough under the 97 line for consume-first to
+        # pick it on the snapshot, so the refetch is what must reject it.
         stored = {
             "1": _usage7(5, 50, _R_LATER),
-            "2": _usage7(5, 90, _R_SOON),
+            "2": _usage7(5, 80, _R_SOON),
             "3": _usage7(5, 50, _R_LATEST),
         }
         fresh = {**stored, "2": _usage7(5, 97, _R_SOON)}
@@ -7431,3 +9131,71 @@ class TestHeaderProbeReadings:
         })
         assert outcome is TickOutcome.SWITCHED
         assert h.active_number() == 3
+
+
+@pytest.fixture
+def no_usage_fetch(harness, monkeypatch):
+    """A tick that is not handed its usage would fetch every seeded account for real."""
+    monkeypatch.setattr(harness.switcher, "_run_usage_fetches", lambda *a, **k: {})
+
+
+class TestARaisingConsumer:
+    """`on_event` belongs to the frontend: an error from it ends no tick."""
+
+    @pytest.mark.usefixtures("no_usage_fetch")
+    def test_a_raising_consumer_does_not_escape_the_tick(self, harness):
+        """`tick()` documents "Never raises" and its try covers only
+        `_tick_inner`.
+
+        An emit from the except handlers (outside it) is caught in `_emit`, so
+        a closed pipe cannot turn `cswap auto --once`'s 0/1/2/3 exit into a
+        traceback.
+        """
+        engine = harness.engine
+        engine.on_event = lambda ev: (_ for _ in ()).throw(
+            BrokenPipeError("consumer went away")
+        )
+        engine.tick()                     # must not raise
+
+    def test_an_unrelated_consumer_error_does_not_end_it(self, harness):
+        """THE CONTROL. Stopping on any consumer error would turn a TUI
+        callback bug into a dead auto-switch engine, which is what the swallow
+        exists to prevent. Asserted on the FLAG, because ending the loop here
+        needs `stop()` and that would pass either way."""
+        engine = harness.engine
+        engine.on_event = lambda ev: (_ for _ in ()).throw(ValueError("a bug"))
+        engine._emit(ConfigWarningEvent(message="x"))
+        assert engine._consumer_gone is False
+
+    @pytest.mark.usefixtures("no_usage_fetch")
+    def test_the_loop_stops_within_the_tick_the_pipe_died_in(
+        self, harness, monkeypatch
+    ):
+        """The flag is read at the TOP of the loop, so the sleep it is set in
+        runs to completion first, up to `MAX_SLEEP_S`, unless `_emit` sets
+        `_wake`."""
+        engine = harness.engine
+        slept: list[float] = []
+        waits: list = []
+
+        real_wait = engine._wake.wait
+
+        def recording_wait(timeout=None):
+            # A loop that fails to end never returns: bound it.
+            waits.append(timeout)
+            assert len(waits) < 5, "the loop did not end"
+            # FAITHFUL TO `Event.wait`: a wait that returns because the event is
+            # SET is not a sleep. Replacing it outright makes `set()` unobservable.
+            if engine._wake.is_set():
+                return real_wait(0)
+            slept.append(timeout or 0.0)
+            return real_wait(0)
+
+        monkeypatch.setattr(engine._wake, "wait", recording_wait)
+        engine.on_event = lambda ev: (_ for _ in ()).throw(BrokenPipeError())
+
+        assert engine.run_loop() == 0
+        assert engine._consumer_gone is True
+        assert slept == [] or max(slept) == 0.0, (
+            f"the loop slept {max(slept):.1f}s after the consumer was gone"
+        )
