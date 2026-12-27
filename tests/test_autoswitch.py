@@ -9413,6 +9413,29 @@ class TestStopWhileATickRuns:
         assert released_mid_switch == [0]
         assert lock.released == 1
 
+    def test_a_stop_during_a_refused_target_frees_the_lock_and_tries_no_other(
+        self, harness
+    ):
+        engine = harness.engine
+        lock = engine._live_lock = _StubLock()
+        released_mid_switch: list[int] = []
+
+        def sigterm_then_refuse(number, **kw):
+            engine.stop()
+            released_mid_switch.append(lock.released)
+            raise TargetSlotError("no usable backup")
+
+        with patch.object(
+            harness.switcher, "switch_to", side_effect=sigterm_then_refuse
+        ) as switch_to:
+            harness.tick_with_usage(
+                {"1": _usage(95), "2": _usage(5), "3": _usage(10)}
+            )
+        assert released_mid_switch == [0]
+        assert lock.released == 1
+        switch_to.assert_called_once()
+        assert harness.active_number() == 1
+
     def test_an_expired_wait_releases_and_says_so(self, harness, caplog):
         # The TUI refuses `on_event` from its own thread, so the log has to
         # carry the warning when the consumer raises.
