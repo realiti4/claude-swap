@@ -1534,7 +1534,21 @@ Defaults live in settings.json in the backup root; flags override them.
             signal.signal(signal.SIGINT, signal.default_int_handler)
             _stop(signal.SIGINT)
 
-        signal.signal(signal.SIGTERM, lambda *_: _stop(signal.SIGTERM))
+        sigterm_at = None
+
+        def _terminate(*_):
+            # `timeout` sends its SIGTERM twice at once, so only one 1 s or more
+            # after the last is a second request, which aborts the check.
+            nonlocal sigterm_at
+            now = _time.monotonic()
+            if sigterm_at is not None and now - sigterm_at < 1:
+                return
+            first, sigterm_at = sigterm_at is None, now
+            if not first:
+                raise KeyboardInterrupt(signal.SIGTERM)
+            _stop(signal.SIGTERM)
+
+        signal.signal(signal.SIGTERM, _terminate)
         signal.signal(signal.SIGINT, _interrupt)
 
         if args.once:
@@ -1587,9 +1601,10 @@ Defaults live in settings.json in the backup root; flags override them.
             else:
                 error(f"Error: {e}")
         exit_auto(1)
-    except KeyboardInterrupt:
+    except KeyboardInterrupt as e:
         _say_stopped()
-        exit_auto(130)
+        # A SIGTERM abort carries its number; Python's Ctrl-C carries none.
+        exit_auto(128 + (e.args[0] if e.args else signal.SIGINT))
 
 
 def _config_command(argv: list[str]) -> None:

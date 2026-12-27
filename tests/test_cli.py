@@ -2347,31 +2347,41 @@ class TestAutoCommand:
         assert json.loads(capsys.readouterr().out)["reason"] == "engine-stopped"
         assert excinfo.value.code == code
 
-    def test_once_signalled_during_the_switch_records_it_and_exits_0(
-        self, temp_home, monkeypatch
-    ):
-        import signal as signal_mod
-
+    def _about_to_switch(self, temp_home, monkeypatch):
+        """A harness whose next `cswap auto` check switches from 1 to 2."""
         harness = EngineHarness(temp_home)
         harness.seed(1, "a@example.com")
         harness.seed(2, "b@example.com")
         harness.make_live("a@example.com", 1)
-        switcher = harness.switcher
-        switch_to = switcher.switch_to
         entries = {
             num: _entry_for(_usage(pct), time.time())
             for num, pct in (("1", 95), ("2", 5))
         }
+        monkeypatch.setattr(
+            harness.switcher, "usage_entries_by_account", lambda **_: entries
+        )
+        monkeypatch.setattr(cli, "ClaudeAccountSwitcher", lambda **_: harness.switcher)
+        return harness
+
+    @pytest.mark.parametrize(
+        "names",
+        [["SIGINT"], ["SIGTERM", "SIGTERM"]],
+        ids=["sigint", "sigterm-twice-at-once"],
+    )
+    def test_once_signalled_during_the_switch_records_it_and_exits_0(
+        self, temp_home, monkeypatch, names
+    ):
+        import signal as signal_mod
+
+        harness = self._about_to_switch(temp_home, monkeypatch)
+        switch_to = harness.switcher.switch_to
 
         def signalled_switch(*args, **kwargs):
-            signal_mod.raise_signal(signal_mod.SIGINT)
+            for name in names:
+                signal_mod.raise_signal(getattr(signal_mod, name))
             return switch_to(*args, **kwargs)
 
-        monkeypatch.setattr(
-            switcher, "usage_entries_by_account", lambda **_: entries
-        )
-        monkeypatch.setattr(switcher, "switch_to", signalled_switch)
-        monkeypatch.setattr(cli, "ClaudeAccountSwitcher", lambda **_: switcher)
+        monkeypatch.setattr(harness.switcher, "switch_to", signalled_switch)
         with patch.object(sys, "argv", ["claude-swap", "auto", "--once", "--json"]):
             with pytest.raises(SystemExit) as excinfo:
                 cli.main()
@@ -2379,6 +2389,42 @@ class TestAutoCommand:
         assert excinfo.value.code == 0
         assert harness.state()["lastSwitchTo"] == "2"
         assert "lastSwitchAt" in harness.state()
+
+    @pytest.mark.parametrize("flags", [["--once"], []], ids=["once", "loop"])
+    @pytest.mark.parametrize(
+        "name, code", [("SIGINT", 130), ("SIGTERM", 143)], ids=["sigint", "sigterm"]
+    )
+    def test_a_second_signal_aborts_the_check(
+        self, temp_home, monkeypatch, capsys, name, code, flags
+    ):
+        import signal as signal_mod
+
+        signum = getattr(signal_mod, name)
+        harness = self._about_to_switch(temp_home, monkeypatch)
+        clock = time.monotonic
+        later = []
+        monkeypatch.setattr(time, "monotonic", lambda: clock() + sum(later))
+        unwound = []
+
+        def stuck_switch(*args, **kwargs):
+            signal_mod.raise_signal(signum)
+            later.append(1.0)
+            try:
+                signal_mod.raise_signal(signum)
+            finally:
+                if name == "SIGTERM":
+                    # The abort's own duplicate must not cut the unwinding short.
+                    signal_mod.raise_signal(signum)
+                    unwound.append(True)
+
+        monkeypatch.setattr(harness.switcher, "switch_to", stuck_switch)
+        with patch.object(sys, "argv", ["claude-swap", "auto", "--json", *flags]):
+            with pytest.raises(SystemExit) as excinfo:
+                cli.main()
+
+        assert excinfo.value.code == code
+        assert "Auto-switch stopped" in capsys.readouterr().err
+        assert bool(unwound) == (name == "SIGTERM")
 
 
 class TestUnclaimedCommand:

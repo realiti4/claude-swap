@@ -73,8 +73,13 @@ _PASS_THROUGH = frozenset(
 _fallback_logged = False
 
 
-def run(cmd: Sequence[str], **kwargs: Any) -> subprocess.CompletedProcess[Any]:
-    """``subprocess.run`` for an argv list; see the module docstring."""
+def run(
+    cmd: Sequence[str], *, rerun_if_signalled: bool = False, **kwargs: Any
+) -> subprocess.CompletedProcess[Any]:
+    """``subprocess.run`` for an argv list; see the module docstring.
+
+    ``rerun_if_signalled`` is set by the Keychain and ``ps`` calls a switch needs.
+    """
     if _spawn_path_applies(cmd, kwargs):
         executable = _resolve(cmd[0], kwargs.get("env"))
         if executable is not None and not _inheritable_fds_above_stdio():
@@ -82,8 +87,8 @@ def run(cmd: Sequence[str], **kwargs: Any) -> subprocess.CompletedProcess[Any]:
             kwargs["close_fds"] = False
     result = subprocess.run(cmd, **kwargs)
     # A terminal's Ctrl-C (SIGINT), or a `timeout` or service stop (SIGTERM), hits
-    # the helper too, and `cswap auto` outlives it. A tick's helpers can rerun.
-    if result.returncode in (-signal.SIGINT, -signal.SIGTERM):
+    # the helper too, and `cswap auto` outlives it.
+    if rerun_if_signalled and result.returncode in (-signal.SIGINT, -signal.SIGTERM):
         result = subprocess.run(cmd, **kwargs)
     return result
 
