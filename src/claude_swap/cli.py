@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import json
+import logging
 import math
 import os
 import sys
@@ -713,11 +714,11 @@ def _print_tokens_report(hours: float, totals: dict, prompts: list) -> None:
 def _unclaimed_command(argv: list[str]) -> None:
     """Handle `cswap unclaimed [--purge ID]` — inspect or drop a stash row.
 
-    The stash holds credential bytes a switch or a consume gate could not
-    attribute to a slot. Rows normally clear themselves (the next gate pass
-    adopts or retires them), but two states need a human: a row whose bytes
-    are unreadable until a keychain is unlocked or a mode is fixed, and one
-    whose metadata was lost, which no pass can ever adopt. ``--json`` lists
+    The stash holds credential bytes a switch or a consume gate did not store
+    in the slot it was working on. Rows normally clear themselves (the next
+    gate pass adopts or retires them), but two states need a human: a row whose
+    bytes are unreadable until a keychain is unlocked or a mode is fixed, and
+    one whose metadata was lost, which no pass can ever adopt. ``--json`` lists
     only bare ids, so without this there is nothing to look at and nothing to
     drop short of hand-editing the manifest.
     """
@@ -1403,6 +1404,15 @@ Defaults live in settings.json in the backup root; flags override them.
             line = dimmed(line)
         print(f"{stamp}  {line}", flush=True)
 
+    def exit_auto(code: int) -> None:
+        # Text a failed write left buffered would make Python's exit flush exit 120.
+        for stream in filter(None, (sys.stdout, sys.stderr)):
+            try:
+                stream.flush()
+            except OSError:
+                os.dup2(os.open(os.devnull, os.O_WRONLY), stream.fileno())
+        sys.exit(code)
+
     try:
         switcher = ClaudeAccountSwitcher(debug=args.debug)
         if sys.platform != "win32":
@@ -1419,7 +1429,7 @@ Defaults live in settings.json in the backup root; flags override them.
         )
 
         if args.once:
-            sys.exit(engine.tick().value)
+            exit_auto(engine.tick().value)
 
         # Loop mode: SIGTERM (systemd stop) exits the loop cleanly.
         signal.signal(signal.SIGTERM, lambda *_: engine.stop())
@@ -1429,40 +1439,45 @@ Defaults live in settings.json in the backup root; flags override them.
                 if settings.weekly_threshold is not None
                 else ""
             )
-            print(
-                dimmed(
-                    f"Auto-switch running: threshold {pct_label(settings.threshold)}%"
-                    f"{weekly}, every {settings.interval_seconds:.0f}s"
-                    f"{' (dry-run)' if args.dry_run else ''} — Ctrl-C to stop"
+            # A lost line must not keep the loop from starting.
+            with contextlib.suppress(OSError):
+                print(
+                    dimmed(
+                        f"Auto-switch running: threshold {pct_label(settings.threshold)}%"
+                        f"{weekly}, every {settings.interval_seconds:.0f}s"
+                        f"{' (dry-run)' if args.dry_run else ''} — Ctrl-C to stop"
+                    )
                 )
-            )
             # Only here: --json and --once feed scripts and cron logs, and a
             # dry run never changes the login.
             if not args.dry_run and account_dialog_hint_due(
                 switcher.backup_dir, get_claude_settings_path()
             ):
-                print(
-                    muted(
-                        "Claude Code may pause open sessions after an account "
-                        "switch. For unattended use, run `cswap config set "
-                        "claude.disableAccountDialog true` before starting "
-                        "Claude Code, or set it to false to hide this note."
-                    ),
-                    file=sys.stderr,
-                )
-        sys.exit(engine.run_loop())
+                with contextlib.suppress(OSError):
+                    print(
+                        muted(
+                            "Claude Code may pause open sessions after an account "
+                            "switch. For unattended use, run `cswap config set "
+                            "claude.disableAccountDialog true` before starting "
+                            "Claude Code, or set it to false to hide this note."
+                        ),
+                        file=sys.stderr,
+                    )
+        exit_auto(engine.run_loop())
     except ClaudeSwitchError as e:
-        if args.json:
-            print(json.dumps(error_envelope(e)))
-        else:
-            error(f"Error: {e}")
-        sys.exit(1)
+        with contextlib.suppress(OSError):
+            if args.json:
+                print(json.dumps(error_envelope(e)))
+            else:
+                error(f"Error: {e}")
+        exit_auto(1)
     except KeyboardInterrupt:
-        print(
-            f"\n{dimmed('Auto-switch stopped')}",
-            file=sys.stderr if args.json else sys.stdout,
-        )
-        sys.exit(130)
+        with contextlib.suppress(OSError):
+            print(
+                f"\n{dimmed('Auto-switch stopped')}",
+                file=sys.stderr if args.json else sys.stdout,
+            )
+        exit_auto(130)
 
 
 def _config_command(argv: list[str]) -> None:
@@ -1710,6 +1725,9 @@ Examples:
         sys.exit(130)
 
 
+_logger = logging.getLogger("claude-swap")
+
+
 def _use_native_tls() -> None:
     """Route TLS trust decisions through the OS-native verifier.
 
@@ -1725,14 +1743,22 @@ def _use_native_tls() -> None:
     with its own bundled roots) is unaffected. ``truststore`` delegates to them.
 
     Best-effort: on any failure fall back to stdlib ``ssl`` rather than block
-    the CLI over a TLS-trust nicety.
+    the CLI over a TLS-trust nicety, but SAY SO, because the fallback is not
+    trust-neutral: a root an administrator added to the OS store (a corporate
+    proxy's CA) may not be trusted by stdlib ``ssl``.
     """
     try:
         import truststore
 
         truststore.inject_into_ssl()
-    except Exception:
-        pass
+    except Exception as e:
+        _logger.warning(
+            "native TLS trust unavailable (%s: %s); falling back to stdlib "
+            "ssl, which may not read the OS certificate store; a CA trusted "
+            "only there may not verify",
+            type(e).__name__,
+            e,
+        )
 
 
 def _menubar_settings_path():

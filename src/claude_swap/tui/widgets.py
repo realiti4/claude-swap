@@ -477,7 +477,12 @@ class AccountsPanel(Static):
             if acc.is_active:
                 blocks.append(
                     fitted_card_text(
-                        acc, width, panel_width, threshold=app.threshold_pct,
+                        acc, width, panel_width,
+                        threshold=(
+                            app.threshold_pct
+                            if acc.policy.threshold is None
+                            else acc.policy.threshold
+                        ),
                         weekly_threshold=app.weekly_threshold_pct, now=now,
                         palette=palette, show_tag=app.tag_shown(acc),
                     )
@@ -534,11 +539,22 @@ class AccountItem(ListItem):
 
 
 class MenuItem(ListItem):
-    """One menu row: a label plus an action id the screen dispatches on."""
+    """One menu row: a label plus an action id the screen dispatches on.
 
-    def __init__(self, label: str, action_id: str, *, muted: bool = False) -> None:
+    ``account`` is the account a line was drawn from, where it names one.
+    """
+
+    def __init__(
+        self,
+        label: str,
+        action_id: str,
+        account: AccountSnapshot | None = None,
+        *,
+        muted: bool = False,
+    ) -> None:
         item = Static(label, markup=False)
         if muted:
             item.add_class("menu-item-muted")
         super().__init__(item)
         self.action_id = action_id
+        self.account = account
