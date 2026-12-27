@@ -139,9 +139,12 @@ def without_wiring(switcher, config: str) -> str:
     with contextlib.suppress(Exception):
         raw = json.loads(config)
         port = raw["env"]["CSWAP_PIN_PORT"]
-        wiring = _wiring(switcher, get_global_config_path(), raw) or (
-            [k for k, v in raw["env"].items() if _pins_own(k, v, port)], {})
-        return json.dumps(_unwired(raw, *wiring), indent=2)
+        wiring = _wiring(switcher, get_global_config_path(), raw)
+        # Not the receipt's keys alone: a text stored under an older wiring
+        # holds entries that this receipt does not list.
+        keys = [k for k, v in raw["env"].items() if _pins_own(k, v, port)]
+        saved = wiring[1] if wiring else {}
+        return json.dumps(_unwired(raw, keys, saved), indent=2)
     return config
 
 

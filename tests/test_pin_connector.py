@@ -1047,6 +1047,18 @@ def test_without_its_receipt_only_the_pins_entries_leave_a_config(
     assert pin.without_wiring(machine.s, text) == text
 
 
+def test_an_entry_the_receipt_does_not_list_leaves_a_config_too(machine, port):
+    """A text stored under an older wiring holds more than this receipt lists."""
+    path = wire(machine, port())
+    receipt = pin._receipt(machine.s, path)
+    listed = [k for k in read(receipt)[MARK] if k != "ALL_PROXY"]
+    machine.s._write_json(receipt, read(receipt) | {MARK: listed})
+
+    kept = json.loads(pin.without_wiring(machine.s, path.read_text()))
+
+    assert kept["env"] == RESTORED
+
+
 def test_a_full_export_of_the_live_config_carries_no_wiring(
         machine, port, temp_home):
     machine.name_in_config("a")
