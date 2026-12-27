@@ -2252,6 +2252,30 @@ class TestAutoCommand:
         assert kinds == ["config-warning"]
         assert "Auto-switch stopped" in err
 
+    def test_one_ctrl_c_with_a_closed_stdout_pipe_exits_0(
+        self, temp_home, monkeypatch
+    ):
+        import signal as signal_mod
+
+        from claude_swap.autoswitch import AutoSwitchEngine
+
+        tick = AutoSwitchEngine.tick
+
+        def interrupted_tick(engine):
+            signal_mod.raise_signal(signal_mod.SIGINT)
+            return tick(engine)
+
+        # The real engine: its loop has to end with the reader gone as well.
+        monkeypatch.setattr(AutoSwitchEngine, "tick", interrupted_tick)
+        with _closed_pipe() as stdout:
+            monkeypatch.setattr(sys, "stdout", stdout)
+            with patch.object(sys, "argv", ["claude-swap", "auto"]):
+                with pytest.raises(SystemExit) as excinfo:
+                    cli.main()
+            stdout.flush()  # Python does this again at exit
+
+        assert excinfo.value.code == 0
+
     def test_once_is_interruptible_too(self, temp_home):
         """The handlers are installed before `--once` ticks.
 
