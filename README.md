@@ -191,12 +191,6 @@ Subfolders inherit the nearest mapped ancestor. In an unmapped directory, `cswap
 
 </details>
 
-### Pin Remote Control and Artifacts to one account
-
-With the optional `cswap-pin` package, Remote Control and Artifacts stay on one account while inference follows `cswap switch` and `cswap auto`.
-
-Install it with `uv tool install --force 'claude-swap[pin]'` (or `pipx install --force`, `pip install`), then `cswap pin 2`. `cswap pin --clear` removes it. Windows is not supported.
-
 ### Claude Desktop, a window per account (macOS and Windows, experimental)
 
 `cswap desktop 2` opens a Claude Desktop window for account 2 beside your normal app; each account's window keeps its own sign-in, and you sign in there once. `cswap desktop` lists the windows. Details and limits are in [docs/desktop.md](https://github.com/realiti4/claude-swap/blob/main/docs/desktop.md).
@@ -321,6 +315,12 @@ cswap menubar --foreground          # run attached to this terminal, for debuggi
 `cswap upgrade` restarts a running menu bar when the build changed. The wrapper app in `/Applications`, file locations, environment handling and the Login Items switch are in [docs/menubar.md](https://github.com/realiti4/claude-swap/blob/main/docs/menubar.md).
 
 </details>
+
+## Pin Remote Control and Artifacts to one account (optional, experimental)
+
+Remote Control and Artifacts stay on one account while inference follows `cswap switch` and `cswap auto`. This needs [`cswap-pin`](https://github.com/codeslake/cswap-pin), a separate package maintained by [codeslake](https://github.com/codeslake) and not part of claude-swap. It works by routing Claude Code through a local proxy on your machine.
+
+Install it with `uv tool install --force 'claude-swap[pin]'` (or `pipx install --force`, `pip install`), then `cswap pin 2`. `cswap pin --clear` removes it. Windows is not supported.
 
 ## Advanced
 
