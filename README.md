@@ -166,7 +166,7 @@ Sessions use your normal `~/.claude` setup (settings, CLAUDE.md, skills, MCP ser
 - `--no-share` launches without your `~/.claude` setup (settings, skills, MCP servers). Chat history is a separate choice.
 - **Your default account.** Running the account that is already your default login starts plain `claude` on that login instead of a session. `--require-session` refuses instead, for scripts that need the isolation.
 - **Scripting.** cswap's own notices go to stderr, so `cswap run 2 -- -p "…" --output-format json | jq` works.
-- API-key accounts can't be run in session mode.
+- **API-key accounts.** They run in session mode too, also when one is your default login: the profile holds no login, and the key reaches claude as `ANTHROPIC_API_KEY`.
 
 </details>
 
