@@ -2086,6 +2086,71 @@ class TestAdaptiveScheduler:
         assert self._tick(h, counts, usage) is TickOutcome.BLOCKED
         assert counts["2"] == 1
 
+    def test_escalation_leaves_a_spent_account_on_its_poll_plan(
+        self, temp_home, monkeypatch
+    ):
+        h = self._harness(temp_home, monkeypatch)
+        reset = _iso_at(h.clock.now + 86400)
+        usage = {"1": _usage(80), "2": _usage(100, reset), "3": _usage(20)}
+        counts: dict[str, int] = {}
+        self._tick(h, counts, usage)
+        h.clock.advance(300)  # five minutes short of the spent plan
+        self._tick(h, counts, usage)
+        assert (counts["2"], counts["3"]) == (1, 2)
+        h.clock.advance(400)  # past it
+        self._tick(h, counts, usage)
+        assert counts["2"] == 2
+
+        # The active account at its own limit is left on its plan too.
+        usage["1"] = usage["3"] = _usage(100, reset)
+        h.clock.advance(700)
+        assert self._tick(h, counts, usage) is TickOutcome.BLOCKED
+        read = dict(counts)
+        h.clock.advance(300)
+        assert self._tick(h, counts, usage) is TickOutcome.BLOCKED
+        assert counts == read
+
+    def test_all_exhausted_wake_reads_a_plan_due_just_after_it(
+        self, temp_home, monkeypatch
+    ):
+        h = self._harness(temp_home, monkeypatch)
+        reset = _iso_at(h.clock.now + 86400)
+        usage = {num: _usage(100, reset) for num in ("1", "2", "3")}
+        counts: dict[str, int] = {}
+        outcome = self._tick(h, counts, usage)
+        wake = h.engine._next_delay(outcome)
+        assert wake == poll_policy.EXHAUSTED_INTERVAL_S
+
+        # Poll jitter can put a plan a little past that wake.
+        h.switcher._usage_store.set_poll_plan(
+            {"2": (h.clock.now + wake + 30.0, poll_policy.EXHAUSTED_INTERVAL_S)},
+            {"2": ("b@example.com", "")},
+        )
+        h.clock.advance(wake)
+        assert self._tick(h, counts, usage) is TickOutcome.BLOCKED
+        assert counts["2"] == 2
+
+    def test_escalation_reads_a_spent_account_whose_reset_has_passed(
+        self, temp_home, monkeypatch
+    ):
+        h = self._harness(temp_home, monkeypatch)
+        reset = _iso_at(h.clock.now - 5)
+        usage = {"1": _usage(80), "2": _usage(100, reset), "3": _usage(20)}
+        counts: dict[str, int] = {}
+        self._tick(h, counts, usage)
+        h.clock.advance(200)  # past the serve TTL, well short of the plan
+        self._tick(h, counts, usage)
+        assert counts["2"] == 2
+
+        # A wider plan (repeated 429s) still holds past the reset.
+        h.switcher._usage_store.set_poll_plan(
+            {"2": (h.clock.now + 1800.0, 1800.0)},
+            {"2": ("b@example.com", "")},
+        )
+        h.clock.advance(200)
+        self._tick(h, counts, usage)
+        assert counts["2"] == 2
+
     def test_exhausted_candidate_keeps_a_bounded_poll_plan(
         self, temp_home, monkeypatch
     ):
@@ -2538,6 +2603,26 @@ class TestActiveStaleLanding:
         })
         assert outcome is TickOutcome.SWITCHED
         assert h.active_number() == 3
+
+    def test_a_spent_peer_on_its_plan_is_not_read_for_a_landing(self, temp_home):
+        h = self._harness(temp_home, accounts=3)
+        now = h.clock.now
+        entries = {
+            "1": self._blind(_usage(70), now),
+            "2": replace(
+                self._read(_usage(100), now),
+                next_poll_at=now + 300,
+                poll_interval_s=poll_policy.EXHAUSTED_INTERVAL_S,
+            ),
+            "3": self._read(_usage(20), now),
+        }
+        with patch.object(
+            h.switcher, "usage_entries_by_account", return_value=entries
+        ) as read:
+            assert h.engine.tick() is TickOutcome.SWITCHED
+        fetches = [c.kwargs["fetch"] for c in read.call_args_list]
+        assert {"3"} in fetches
+        assert all("2" not in fetch for fetch in fetches)
 
     def test_consume_first_lands_on_the_soonest_weekly_reset(self, temp_home):
         # Every measured account with room qualifies, a later reset than the
@@ -3291,6 +3376,109 @@ class TestQuarantineLifecycle:
         assert state["lastSwitchAt"] == 123.0
         assert "3" in state["quarantine"]
 
+    def test_an_unreadable_backup_does_not_lift_a_quarantine(self, harness):
+        """A read that failed is not a replaced login. The plain reader
+        answers "" for a failed read and for an absent login alike."""
+        harness.engine._quarantine("2", "b@example.com", "invalid_grant")
+        harness.events.clear()
+
+        with _failing_reads_of_slot_2(harness, lambda: True):
+            assert harness.switcher._read_account_credentials_ex(
+                "2", "b@example.com") == ("", True)
+            harness.tick_with_usage({
+                "1": _usage(95), "2": _usage(0), "3": _usage(50),
+            })
+
+        assert "2" in (harness.state().get("quarantine") or {}), (
+            "a failed read released the quarantine"
+        )
+        assert not any(isinstance(e, UnquarantineEvent) for e in harness.events)
+
+    @pytest.mark.parametrize(
+        "case",
+        ["invalid_grant", "identity-conflict", "stopped-at-the-conflict",
+         "no-oauth-data"],
+    )
+    def test_a_read_that_fails_after_a_refusal_keeps_the_quarantine(
+        self, harness, case
+    ):
+        """The record names the refused login even when the slot cannot be
+        read by the time it is written, so that login is not judged again."""
+        if case == "no-oauth-data":
+            harness.switcher._write_account_credentials(
+                "2", "b@example.com", '{"other": 1}'
+            )
+        else:
+            self._store_login(harness, "2", expires_at=0)
+        successor = json.dumps({"claudeAiOauth": {
+            "accessToken": "sk-2f", "refreshToken": "rt-2f",
+            "expiresAt": 99_999_999_999_000,
+        }})
+        conflict = case.endswith("conflict")
+        reply = (
+            oauth.RefreshOutcome(
+                successor, None,
+                {"uuid": "uuid-somebody-else", "email": "z@example.com",
+                 "organizationUuid": ""},
+            )
+            if conflict
+            else oauth.RefreshOutcome(None, "invalid_grant")
+        )
+        real_freshen = harness.engine._freshen_target
+        refused: list[str] = []
+
+        def freshen(number: str, email: str) -> str:
+            status = real_freshen(number, email)
+            if number == "2":
+                refused.append(status)
+                if case == "stopped-at-the-conflict":
+                    harness.engine.stop()
+            return status
+
+        usage = {"1": _usage(95), "2": _usage(10), "3": _usage(50)}
+        with patch(
+            "claude_swap.autoswitch.oauth.try_refresh_oauth_credentials",
+            return_value=reply,
+        ), patch.object(
+            harness.engine, "_freshen_target", side_effect=freshen
+        ), _failing_reads_of_slot_2(harness, lambda: bool(refused)):
+            harness.tick_with_usage(usage)
+        assert harness.state()["quarantine"]["2"]["reason"] == (
+            "identity-conflict" if conflict else "invalid_grant"
+        )
+        if case == "stopped-at-the-conflict":
+            harness.engine = harness._make_engine()
+
+        harness.events.clear()
+        with patch(
+            "claude_swap.oauth.fetch_oauth_profile", return_value=None
+        ) as profile:
+            harness.tick_with_usage(usage)
+        assert "2" in (harness.state().get("quarantine") or {}), (
+            "the refused login itself released the quarantine"
+        )
+        assert call("sk-2f") not in profile.call_args_list
+
+        self._store_login(harness, "2-new", accountUuid="uuid-2")
+        harness.tick_with_usage(usage)
+        assert "2" not in (harness.state().get("quarantine") or {})
+        assert any(isinstance(e, UnquarantineEvent) for e in harness.events)
+
+
+def _failing_reads_of_slot_2(harness: EngineHarness, failing):
+    """Fail the store's read of slot 2 while ``failing()`` is true."""
+    store = harness.switcher._store
+    real_read = store._read_account_credentials
+
+    def read(account_num, email, failed=None, cached=False):
+        if account_num == "2" and failing():
+            if failed is not None:
+                failed.append(True)
+            return ""
+        return real_read(account_num, email, failed, cached=cached)
+
+    return patch.object(store, "_read_account_credentials", side_effect=read)
+
 
 class TestDryRunAndNoOp:
     def test_dry_run_mutates_nothing(self, temp_home):
@@ -3625,8 +3813,8 @@ class TestStoppedEngineDoesNotAct:
             calls.append(number)
             return "invalid_grant" if number == "3" else "ok"
 
-        def quarantine_then_stop(number, email, reason):
-            real_quarantine(number, email, reason)
+        def quarantine_then_stop(*args):
+            real_quarantine(*args)
             engine.stop()  # lands right before the loop's next candidate
 
         engine._freshen_target = freshen

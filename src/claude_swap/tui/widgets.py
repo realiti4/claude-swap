@@ -257,6 +257,8 @@ def account_card_text(
         text.append(f"  [{acc.display_tag}]", style=palette.muted)
     if acc.is_active:
         text.append("   ● active", style=f"bold {palette.accent}")
+    if acc.cloud_pinned:
+        text.append("   ○ cloud", style=palette.muted)
     if acc.disabled:
         text.append("   (disabled)", style=palette.muted)
     for badge in _policy_badges(acc, "   "):
@@ -366,6 +368,8 @@ def mini_account_text(
         text.append(acc.email, style=palette.foreground)
     if show_tag:
         text.append(f"  [{acc.display_tag}]", style=palette.muted)
+    if acc.cloud_pinned:
+        text.append("  ○ cloud", style=palette.muted)
     if acc.disabled:
         text.append("  (disabled)", style=palette.muted)
     for badge in _policy_badges(acc, "  "):
