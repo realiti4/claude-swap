@@ -9468,10 +9468,11 @@ class ClaudeAccountSwitcher:
         - ``"foreign"``        — *another* managed slot's (``foreign_slot``),
           which holds a different lineage: resolved by the profile endpoint,
           or, when the endpoint gave no answer, named by the login's own
-          account ids or, for a login without ids, by the stamps. Backing it
-          up here would destroy this slot's only refresh token (issue #117's
-          poisoning). Preserved in a safety copy, never written into this
-          slot. Identity proves ownership, not generation freshness, so
+          account ids or, for a login whose ids are absent or not asked, by
+          the stamps. Backing it up here would destroy this slot's only
+          refresh token (issue #117's poisoning). Preserved in a safety copy,
+          never written into this slot. Identity proves ownership, not
+          generation freshness, so
           :meth:`_rescue_foreign_successor` decides whether the owner's
           backup takes it.
         - ``"foreign-synced"`` — another slot's stored backup already holds
@@ -9858,8 +9859,9 @@ class ClaudeAccountSwitcher:
         is its newer generation. Returns whether the backup was written.
 
         The ``"foreign"`` verdict says the login is ``foreign_slot``'s, by a
-        lookup, its account ids or, without ids, the stamps, and that slot's
-        stored lineage differs (otherwise it would be ``"foreign-synced"``).
+        lookup, its account ids or, when the ids are absent or not asked, the
+        stamps, and that slot's stored lineage differs (otherwise it would be
+        ``"foreign-synced"``).
         Ownership alone never licenses a write — the live bytes could be an
         older generation, or another machine's (#117). The generation
         ordering used elsewhere (``expiresAt`` moves forward on every refresh
