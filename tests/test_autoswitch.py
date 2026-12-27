@@ -4338,16 +4338,31 @@ class TestTokenIdentity:
         def stored() -> str:
             return harness.switcher.read_account_credentials("2", "b@example.com")
 
+        def login(token: str) -> str:
+            # A refresh copies the ids, so only the fingerprint tells the
+            # adopted token from the slot's own login.
+            return json.dumps({"claudeAiOauth": {
+                "accessToken": f"sk-{token}", "refreshToken": f"rt-{token}",
+                "expiresAt": 99_999_999_999_000 if token == "2f" else 0,
+                "accountUuid": "uuid-2",
+            }})
+
+        harness.switcher._write_account_credentials(
+            "2", "b@example.com", login("2"),
+        )
+        renewed = oauth.RefreshOutcome(
+            login("2f"), None, self._OTHER_ACCOUNT.token_account,
+        )
         with patch(
             "claude_swap.autoswitch.oauth.try_refresh_oauth_credentials",
-            return_value=self._OTHER_ACCOUNT,
+            return_value=renewed,
         ), self._first_save_of_2_fails(harness):
             harness.tick_with_usage(self._ONLY_2)
             harness.tick_with_usage(self._ONLY_2)
             assert harness.active_number() == 1
             # What a usage listing does: the gate adopts the set-aside token.
             harness.switcher.consume_backup_grant("2", "b@example.com", stored())
-            assert stored() == self._OTHER_ACCOUNT.credentials
+            assert stored() == renewed.credentials
             harness.tick_with_usage(self._ONLY_2)
         assert harness.active_number() == 1
         assert harness.state()["quarantine"]["2"]["reason"] == "identity-conflict"
