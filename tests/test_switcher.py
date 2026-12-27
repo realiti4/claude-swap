@@ -1134,10 +1134,14 @@ class TestActiveSlotFromLogin:
         assert s.current_account_number() == "2"
         assert all(call.kwargs["cached"] for call in read.call_args_list)
 
+    @pytest.mark.parametrize("live", [
+        _login("rt-renewed"),
+        json.dumps({"claudeAiOauth": {"accessToken": "at-setup"}}),
+    ], ids=["pair", "setup-token"])
     def test_a_login_without_a_stamp_costs_no_read_for_the_stamps(
-        self, temp_home, sample_sequence_data, monkeypatch
+        self, temp_home, sample_sequence_data, monkeypatch, live
     ):
-        s = self._switcher(sample_sequence_data, self._login("rt-renewed"))
+        s = self._switcher(sample_sequence_data, live)
         read = MagicMock(side_effect=s._store._read_account_credentials)
         monkeypatch.setattr(s._store, "_read_account_credentials", read)
 
