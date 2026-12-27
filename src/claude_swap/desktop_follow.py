@@ -649,6 +649,32 @@ def repoint_tool_venvs(tools: tuple[str, ...] = ("claude-swap", "mitmproxy"), ro
     return fixed
 
 
+_ENSURE_LOG_MAX = 200_000
+
+
+def _note(message: str) -> None:
+    """Append a line to ``ensure.log`` for what a run of ``ensure`` did about the proxy. Nothing else
+    records a restart (the proxy runs quiet), so without it a proxy that died overnight leaves no
+    trace of when or why. Best effort; the file is cut to its newest half past ``_ENSURE_LOG_MAX``."""
+    try:
+        path = state_dir() / "ensure.log"
+        state_dir().mkdir(parents=True, exist_ok=True)
+        if path.exists() and path.stat().st_size > _ENSURE_LOG_MAX:
+            path.write_text(path.read_text(encoding="utf-8", errors="ignore")[-_ENSURE_LOG_MAX // 2:], encoding="utf-8")
+        with path.open("a", encoding="utf-8") as log:
+            log.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {message}\n")
+    except OSError:
+        pass
+
+
+def _step(step) -> None:
+    """Run one part of ``ensure``'s upkeep; a failure is noted and does not stop the next part."""
+    try:
+        step()
+    except Exception as e:
+        _note(f"{step.__name__} failed: {e!r}")
+
+
 def ensure(*, port: int | None = None) -> str:
     """Bring a wanted proxy back; give the wiring up when it cannot be.
 
@@ -660,45 +686,57 @@ def ensure(*, port: int | None = None) -> str:
     so a single failed restart is not a reason to give the wiring up: only
     ``_GIVE_UP_AFTER`` failed runs in a row are.
     """
-    repoint_tool_venvs()
     state = load_state()
     if not state.get("enabled"):
+        _step(repoint_tool_venvs)
         return "off"
     port = port or state.get("port") or DEFAULT_PORT
-    _sample_usage()
-    if per_session_on():
-        publish_tokens()
-        prune_sessions()
-    if proxy_alive(port) and proxy_responsive(port) and state.get("addon_sha", addon_sha()) == addon_sha():
+    # The proxy comes first: a hung or failing step of the upkeep below must not keep a dead
+    # proxy from being replaced (the task skips a run while the previous one still runs).
+    listening = proxy_alive(port)
+    answering = listening and proxy_responsive(port)
+    if answering and state.get("addon_sha", addon_sha()) == addon_sha():
         _ensure_marker()
         if state.get("failures"):
             update_state(lambda st: st.pop("failures", None))
-        return "ok"
-    try:
-        # A proxy that no longer listens may still be running, wedged; kill it first.
-        stop_proxy()
-        start_proxy(port)
-        update_state(lambda st: st.pop("failures", None))
-        return "restarted"
-    except Exception:
-        # start_proxy records the new pid before it waits for the port; reload so a start that
-        # timed out does not write the old pid back, and --off can still find the process.
-        state = load_state()
-        state["failures"] = int(state.get("failures") or 0) + 1
-        if state["failures"] < _GIVE_UP_AFTER:
-            save_state(state)
-            return "retry"
-        wrote = state.get("wrote") if isinstance(state.get("wrote"), dict) else {}
+        result = "ok"
+    else:
+        why = "not listening" if not listening else "not answering" if not answering else "addon changed"
         try:
-            if wrote:
-                _edit_global_config(lambda config: remove_env(config, wrote))
-        except Exception:
-            pass
-        marker_path().unlink(missing_ok=True)
-        state.update(enabled=False, wrote={})
-        state.pop("failures", None)
-        save_state(state)
-        return "healed"
+            # A proxy that no longer listens may still be running, wedged; kill it first.
+            stop_proxy()
+            start_proxy(port)
+            update_state(lambda st: st.pop("failures", None))
+            _note(f"proxy {why}: restarted")
+            result = "restarted"
+        except Exception as e:
+            # start_proxy records the new pid before it waits for the port; reload so a start that
+            # timed out does not write the old pid back, and --off can still find the process.
+            state = load_state()
+            state["failures"] = int(state.get("failures") or 0) + 1
+            _note(f"proxy {why}: restart {state['failures']} of {_GIVE_UP_AFTER} failed: {e}")
+            if state["failures"] < _GIVE_UP_AFTER:
+                save_state(state)
+                result = "retry"
+            else:
+                wrote = state.get("wrote") if isinstance(state.get("wrote"), dict) else {}
+                try:
+                    if wrote:
+                        _edit_global_config(lambda config: remove_env(config, wrote))
+                except Exception:
+                    pass
+                marker_path().unlink(missing_ok=True)
+                state.update(enabled=False, wrote={})
+                state.pop("failures", None)
+                save_state(state)
+                _note("gave up: the variables are out of the config, sessions go direct")
+                return "healed"
+    _step(repoint_tool_venvs)
+    _step(_sample_usage)
+    if per_session_on():
+        _step(publish_tokens)
+        _step(prune_sessions)
+    return result
 
 
 def state_word() -> tuple[str, str]:

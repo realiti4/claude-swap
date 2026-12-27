@@ -68,6 +68,53 @@ def test_ensure_restarts_a_dead_proxy(home, monkeypatch):
     assert started == [9]
 
 
+def test_ensure_restarts_a_dead_proxy_before_it_does_its_upkeep(home, monkeypatch):
+    """A step of the upkeep that raises, or never returns, must not keep a dead proxy dead."""
+    df.save_state({"enabled": True, "port": 9})
+    df.set_per_session(True)
+    order = []
+
+    def broken():
+        order.append("publish")
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(df, "proxy_alive", lambda port: False)
+    monkeypatch.setattr(df, "stop_proxy", lambda: order.append("stop"))
+    monkeypatch.setattr(df, "start_proxy", lambda port: order.append("start"))
+    monkeypatch.setattr(df, "_sample_usage", lambda: order.append("sample"))
+    monkeypatch.setattr(df, "publish_tokens", broken)
+    monkeypatch.setattr(df, "prune_sessions", lambda: order.append("prune"))
+    assert df.ensure() == "restarted"
+    assert order == ["stop", "start", "sample", "publish", "prune"]
+    log = (df.state_dir() / "ensure.log").read_text(encoding="utf-8")
+    assert "proxy not listening: restarted" in log
+    assert "failed: RuntimeError('boom')" in log
+
+
+def test_ensure_notes_a_failed_restart_and_the_give_up(home, monkeypatch):
+    df.save_state({"enabled": True, "port": 9})
+
+    def fail(port):
+        raise ClaudeSwitchError("no mitmdump")
+
+    monkeypatch.setattr(df, "proxy_alive", lambda port: False)
+    monkeypatch.setattr(df, "stop_proxy", lambda: None)
+    monkeypatch.setattr(df, "start_proxy", fail)
+    for _ in range(df._GIVE_UP_AFTER):
+        df.ensure()
+    lines = (df.state_dir() / "ensure.log").read_text(encoding="utf-8").splitlines()
+    assert f"restart 1 of {df._GIVE_UP_AFTER} failed: no mitmdump" in lines[0]
+    assert "gave up" in lines[-1]
+
+
+def test_a_healthy_proxy_leaves_no_note(home, monkeypatch):
+    df.save_state({"enabled": True, "port": 9})
+    monkeypatch.setattr(df, "proxy_alive", lambda port: True)
+    monkeypatch.setattr(df, "proxy_responsive", lambda port, timeout=3.0: True)
+    assert df.ensure() == "ok"
+    assert not (df.state_dir() / "ensure.log").exists()
+
+
 def test_ensure_gives_the_wiring_up_when_the_proxy_will_not_start(home, monkeypatch):
     root, config = home
     wrote = df.wanted_env(9)
