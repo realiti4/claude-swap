@@ -181,6 +181,7 @@ def bar_cells(
     stale: bool = False,
     threshold: float | None = None,
     palette: Palette = Palette.DARK,
+    tick_style: str | None = None,
 ) -> Text:
     """Just the bar glyphs: severity-coloured fill, track, optional tick."""
     text = Text()
@@ -198,7 +199,7 @@ def bar_cells(
     fill_style = f"{color} dim" if stale else color
     for i in range(width):
         if tick_at is not None and i == tick_at:
-            text.append(BAR_TICK, style=palette.sev_warn)
+            text.append(BAR_TICK, style=tick_style or palette.sev_warn)
         elif i < full:
             text.append(BAR_FILLED, style=fill_style)
         elif i == full and half:
