@@ -20,6 +20,7 @@ from pathlib import Path
 
 import pytest
 
+from claude_swap import pin
 from claude_swap.autoswitch import NoSwitchEvent, SwitchEvent
 from claude_swap.json_output import USAGE_API_KEY, USAGE_TOKEN_EXPIRED
 from claude_swap.models import AccountPolicy, AccountSnapshot, AccountsSnapshot
@@ -561,6 +562,17 @@ class TestSnapshotSource:
         source.take(store_only=True)
         move(handles, clock, source)
         source.take(**kwargs)
+        assert len(fake.fetch_sets) == 2
+
+    def test_a_rewritten_pin_identity_reads_again(self, tmp_path):
+        # One directory down: writing it moves no stamped directory.
+        fake, source, _, handles = self._stamped(tmp_path)
+        identity = handles["state"] / pin.PIN_DIRNAME / pin.PIN_IDENTITY_FILENAME
+        identity.parent.mkdir()
+        identity.write_bytes(b"x")
+        source.take(store_only=True)
+        _bump(identity)
+        source.take(store_only=True)
         assert len(fake.fetch_sets) == 2
 
     def test_without_a_keychain_stamp_every_poll_reads(self, tmp_path):

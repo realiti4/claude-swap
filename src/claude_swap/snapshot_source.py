@@ -21,7 +21,7 @@ import threading
 import time
 from dataclasses import replace
 
-from claude_swap import macos_keychain
+from claude_swap import macos_keychain, pin
 from claude_swap.json_output import USAGE_TOKEN_EXPIRED
 from claude_swap.models import AccountSnapshot, AccountsSnapshot
 from claude_swap.paths import get_credentials_path
@@ -55,10 +55,11 @@ class SnapshotSource:
     the store without any network eligibility.
 
     On macOS a ``store_only`` poll reads the store again only when the
-    keychain stamp, the plaintext credentials file or the state directories
-    have moved since the last read, or ``STORE_REREAD_S`` has passed, or the
-    caller ``invalidate()``d; otherwise it returns the last snapshot, aged to
-    now. Where there is no keychain stamp every poll reads.
+    keychain stamp, the plaintext credentials file, the state directories or
+    the pin's identity file have moved since the last read, or
+    ``STORE_REREAD_S`` has passed, or the caller ``invalidate()``d; otherwise
+    it returns the last snapshot, aged to now. Where there is no keychain
+    stamp every poll reads.
     """
 
     def __init__(
@@ -85,7 +86,11 @@ class SnapshotSource:
         if kc is None:
             return None
         root = self.switcher.backup_dir
-        paths = (get_credentials_path(), root, root / "cache", root / "credentials")
+        paths = (
+            get_credentials_path(), root, root / "cache", root / "credentials",
+            # One directory down, so writing it moves none of the above.
+            root / pin.PIN_DIRNAME / pin.PIN_IDENTITY_FILENAME,
+        )
         return (kc, *map(_stat, paths))
 
     def take(
