@@ -5253,7 +5253,9 @@ class ClaudeAccountSwitcher:
             # overwrite.
             if (occupant or migrate_from) and not assume_yes:
                 # Not the raw config: under a pin it names the pinned account.
-                shown = json.loads(self._read_config_for_add(identity, asked))
+                text = self._read_config_for_add(identity, asked)
+                self._reject_identity_drift_since_verify(identity, text)
+                shown = json.loads(text)
                 incoming_tag = self._get_display_tag(
                     current_email,
                     (shown.get("oauthAccount") or {}).get("organizationName", ""),
