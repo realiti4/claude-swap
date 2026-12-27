@@ -85,6 +85,7 @@ from claude_swap.exceptions import (
     SessionError,
 )
 from claude_swap.fsutil import (
+    atomic_write_bytes,
     atomic_write_text,
     can_junction,
     can_symlink,
@@ -1478,6 +1479,29 @@ class SessionManager:
                 self._sync_sharing(session_dir, share, share_history)
                 return session_dir, account_num, email
 
+            # Seeding would overwrite another account's login a session is using.
+            # A record that cannot be read may be that session's.
+            if session_identity_drifted(session_dir, email, org_uuid):
+                live, unreadable = scan_live_sessions(session_dir)
+                if live:
+                    raise SessionError(
+                        f"Account-{account_num} ({email}): a Claude session signed "
+                        "in to another account runs in its session profile (PID "
+                        f"{', '.join(str(s.pid) for s in live)}), so nothing in the "
+                        "profile was changed. Exit it and run this again to sign "
+                        f"the profile in as Account-{account_num}. cswap does not "
+                        "copy the other account's login out: to store that account, "
+                        f"sign in to it with cswap login.{session_details(live)}"
+                    )
+                if unreadable:
+                    raise SessionError(
+                        f"Account-{account_num} ({email}): its session profile is "
+                        f"signed in to another account, and {unreadable} session "
+                        "record(s) in it could not be read, so whether a Claude "
+                        "session still runs there cannot be determined. Nothing in "
+                        f"the profile was changed. Inspect {session_dir / 'sessions'} "
+                        "and remove or repair them, then run this again."
+                    )
             self._bootstrap(session_dir, account_num, email, org_uuid)
             self._sync_sharing(session_dir, share, share_history)
 
@@ -1554,10 +1578,6 @@ class SessionManager:
         ):
             raise self._live_login_error(account_num)
 
-        # Claude reads the keychain before the plaintext file — a stale hashed
-        # entry from an earlier profile at this path would shadow the seed.
-        delete_macos_keychain_entry(session_dir)
-
         creds, unreadable = self.switcher._read_account_credentials_ex(
             account_num, email
         )
@@ -1596,9 +1616,6 @@ class SessionManager:
         if sys.platform != "win32":
             os.chmod(session_dir, 0o700)
 
-        creds_path = session_dir / ".credentials.json"
-        atomic_write_text(creds_path, creds)
-
         # Merge the identity seed into any existing .claude.json so a
         # re-bootstrap preserves the profile's own projects/history. The
         # `theme` key is load-bearing: claude shows onboarding when
@@ -1606,10 +1623,51 @@ class SessionManager:
         config_path = session_dir / ".claude.json"
         existing: dict = {}
         if config_path.exists():
+            # A file that cannot be read, or is not a JSON object, is
+            # replaced, so that the launch can go on. It is kept beside its
+            # replacement, never over an earlier copy.
+            kept = config_path.with_name(".claude.json.unreadable")
+            n = 0
+            while kept.exists():
+                n += 1
+                kept = config_path.with_name(f".claude.json.unreadable.{n}")
+            keeping = f"{config_path} could not be used and is kept as {kept}"
             try:
-                existing = json.loads(config_path.read_text(encoding="utf-8")) or {}
-            except (json.JSONDecodeError, OSError):
-                existing = {}
+                raw = config_path.read_bytes()
+            except OSError:
+                try:
+                    os.replace(config_path, kept)
+                except OSError as e:
+                    raise SessionError(
+                        f"{config_path} cannot be read, and it could not be "
+                        f"renamed to keep it: {e}. Fix its permissions, or "
+                        "move it away, then retry."
+                    ) from e
+                self._logger.warning(keeping)
+            else:
+                try:
+                    existing = json.loads(raw.decode("utf-8"))
+                except ValueError:  # also undecodable bytes
+                    existing = None
+                if not isinstance(existing, dict):
+                    try:
+                        atomic_write_bytes(kept, raw)
+                    except OSError as e:
+                        raise SessionError(
+                            f"{config_path} is not a JSON object, and it could "
+                            f"not be copied to keep it: {e}. Fix its "
+                            "permissions, or move it away, then retry."
+                        ) from e
+                    self._logger.warning(keeping)
+                    existing = {}
+
+        # Claude reads the keychain before the plaintext file, so a stale hashed
+        # entry from an earlier profile at this path would shadow the seed.
+        delete_macos_keychain_entry(session_dir)
+
+        creds_path = session_dir / ".credentials.json"
+        atomic_write_text(creds_path, creds)
+
         existing["oauthAccount"] = oauth_account
         existing["hasCompletedOnboarding"] = True
         existing.setdefault("theme", config_data.get("theme") or "dark")
