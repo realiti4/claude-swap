@@ -204,7 +204,7 @@ def proper_lockfile(
     while True:
         try:
             # Wall time, since a suspend counts; taken before the `mkdir`, so
-            # the lock is never older than this says.
+            # that a freeze right after it counts too.
             last_ok = time.time()
             os.mkdir(lock_dir)
             break
@@ -243,6 +243,8 @@ def proper_lockfile(
     # than `staleness`, so a new directory cannot carry it by chance.
     try:
         ours = os.stat(lock_dir).st_mtime_ns
+    except FileNotFoundError:
+        ours = -1  # gone: whatever stands here next is a peer's
     except OSError:
         ours = None  # unknown until the first refresh sets one
     stop_touching = threading.Event()

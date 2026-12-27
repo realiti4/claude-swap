@@ -248,6 +248,38 @@ class TestProperLockfile:
         assert lock_dir.is_dir(), "the old holder removed the new holder's lock"
         assert fake.refused == 1
 
+    def test_a_lock_gone_at_the_first_stat_is_left_to_its_new_holder(
+        self, lock_dir, monkeypatch
+    ):
+        monkeypatch.setattr(claude_locks, "TOUCH_INTERVAL_S", 0.005)
+        fake = _RefusingOs(lock_dir, "posix", "stat", 0)
+        gone = []
+
+        def gone_then_retaken(path, *a, **k):
+            if not gone and str(path) == str(lock_dir):
+                gone.append(True)
+                os.rmdir(lock_dir)
+                try:
+                    return os.stat(path, *a, **k)
+                finally:  # a peer's `mkdir`, right after the answer
+                    os.mkdir(lock_dir)
+                    os.utime(lock_dir, (1, 1))
+            return os.stat(path, *a, **k)
+
+        fake.stat = gone_then_retaken
+        monkeypatch.setattr(claude_locks, "os", fake)
+        before = set(threading.enumerate())
+        with proper_lockfile(lock_dir):
+            ended = _wait_until(lambda: not any(
+                t.name.endswith("(_touch)")
+                for t in set(threading.enumerate()) - before))
+            assert lock_dir.stat().st_mtime == 1, (
+                "the old holder refreshed the new holder's lock"
+            )
+            assert ended
+        assert lock_dir.is_dir(), "the old holder removed the new holder's lock"
+        assert gone
+
     def test_toucher_keeps_mtime_fresh(self, lock_dir, monkeypatch):
         monkeypatch.setattr(claude_locks, "TOUCH_INTERVAL_S", 0.005)
         _made_old(monkeypatch, lock_dir)
