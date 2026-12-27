@@ -105,8 +105,8 @@ class AutoScreen(Screen):
     def on_mount(self) -> None:
         self.app.set_store_only(True)
         self._settings = load_settings(self.app.switcher.backup_dir)
-        # The bar tick everywhere reads app.threshold_pct, loaded once at app
-        # startup — sync it to the fresh file value so bars and engine agree,
+        # The bar tick reads app.threshold_pct unless the account has its own.
+        # It is loaded once at app startup: sync it so bars and engine agree,
         # and remember that value: unmount restores it (only the session
         # adjustment reverts, not this correction).
         self._configured_threshold = self._settings.threshold
@@ -116,6 +116,7 @@ class AutoScreen(Screen):
         self.app.weekly_threshold_pct = self._settings.weekly_threshold
         self._update_summary()
         self.watch(self.app, "snapshot", self._on_snapshot)
+        self.watch(self.app, "refresh_status", self._on_refresh_status)
         self.watch(self.app, "theme", self._on_theme_change)
         # LIVE only for `cswap tui --auto`: the flag is the consent, for that
         # launch alone. No saved setting does this, since one confirmed "Go
@@ -138,6 +139,9 @@ class AutoScreen(Screen):
         snap = self.app.snapshot
         if snap is not None:
             self._on_snapshot(snap)
+
+    def _on_refresh_status(self, _status: str) -> None:
+        self._update_summary()
 
     def action_back(self) -> None:
         if self._adjusting:
@@ -205,6 +209,9 @@ class AutoScreen(Screen):
     def _update_summary(self) -> None:
         palette = Palette.from_theme(self.app.current_theme)
         text = Text()
+        # Leading: #auto-title-row is one line and clips the end of the text.
+        if self.app.refresh_status:
+            text.append(f"{self.app.refresh_status} · ", style=palette.sev_warn)
         text.append("auto-switch · ")
         text.append(
             f"threshold {pct_label(self._settings.threshold)}%",

@@ -166,7 +166,7 @@ Sessions use your normal `~/.claude` setup (settings, CLAUDE.md, skills, MCP ser
 - `--no-share` launches without your `~/.claude` setup (settings, skills, MCP servers). Chat history is a separate choice.
 - **Your default account.** Running the account that is already your default login starts plain `claude` on that login instead of a session. `--require-session` refuses instead, for scripts that need the isolation.
 - **Scripting.** cswap's own notices go to stderr, so `cswap run 2 -- -p "…" --output-format json | jq` works.
-- API-key accounts can't be run in session mode.
+- **API-key accounts.** They run in session mode too, also when one is your default login: the profile holds no login, and the key reaches claude as `ANTHROPIC_API_KEY`.
 
 </details>
 
@@ -292,10 +292,12 @@ If several machines share your home directory, run cswap on only one of them at 
 
 </details>
 
-## Menu bar (macOS)
+## Optional features
+
+### Menu bar (macOS)
 
 <details>
-<summary>Optional macOS menu bar app — usage at a glance, click to switch</summary>
+<summary>See usage at a glance and switch accounts with a click</summary>
 
 Needs the `menubar` extra (macOS only):
 
@@ -318,6 +320,17 @@ cswap menubar --foreground          # run attached to this terminal, for debuggi
 `cswap upgrade` restarts a running menu bar when the build changed. The wrapper app in `/Applications`, file locations, environment handling and the Login Items switch are in [docs/menubar.md](https://github.com/realiti4/claude-swap/blob/main/docs/menubar.md).
 
 </details>
+
+### Pin Remote Control and Artifacts to one account
+
+With [`cswap-pin`](https://github.com/codeslake/cswap-pin), Remote Control and Artifacts stay on the account you choose while `cswap switch` and `cswap auto` change which account handles your requests. Available on macOS and Linux.
+
+```bash
+uv tool install --force 'claude-swap[pin]'   # or: pipx install --force 'claude-swap[pin]'
+cswap pin 2
+```
+
+Use `cswap pin --clear` to remove the pin.
 
 ## Advanced
 
@@ -360,7 +373,7 @@ cswap import backup.cswap                    # Skips accounts that already exist
 cswap import backup.cswap --force            # Overwrite existing
 ```
 
-The export file is plaintext JSON and, by default, carries only each account's own login — machine-shared MCP/plugin OAuth tokens and the device token stay on the source machine (`--full` keeps everything, for same-PC backups). If you need encryption, pipe through your tool of choice (e.g. `cswap export - | gpg -c > backup.gpg`).
+The export file is plaintext JSON and, by default, carries only each account's own login — machine-shared MCP/plugin OAuth tokens and the device token stay on the source machine (`--full` keeps everything but a pin's proxy settings, for same-PC backups). If you need encryption, pipe through your tool of choice (e.g. `cswap export - | gpg -c > backup.gpg`).
 
 If an imported account is the one you're currently logged in as, activate the imported credentials with `cswap switch N --force` (a plain `switch` to the current account is a safe no-op and won't touch the import).
 
