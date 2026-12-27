@@ -194,15 +194,59 @@ class TestProperLockfile:
             assert _wait_until(lambda: touches["n"] > 2)
         assert not lock_dir.exists()
 
-    def test_a_failed_stat_after_the_mkdir_raises_nothing(
+    def test_a_failed_stat_after_the_mkdir_still_releases(
         self, lock_dir, monkeypatch
     ):
         fake = _RefusingOs(lock_dir, "posix", "stat", 1)
         monkeypatch.setattr(claude_locks, "os", fake)
         with proper_lockfile(lock_dir):
-            pass
+            pass  # shorter than a refresh, so no stamp is ever known
         assert fake.refused == 1
-        assert lock_dir.is_dir()  # not known to be ours: left to go stale
+        assert not lock_dir.exists()
+
+    def test_a_failed_stat_after_the_mkdir_keeps_the_heartbeat(
+        self, lock_dir, monkeypatch
+    ):
+        monkeypatch.setattr(claude_locks, "TOUCH_INTERVAL_S", 0.005)
+        _made_old(monkeypatch, lock_dir)  # only a refresh can make it fresh
+        fake = _RefusingOs(lock_dir, "posix", "stat", 1)
+        monkeypatch.setattr(claude_locks, "os", fake)
+        with proper_lockfile(lock_dir):
+            assert _wait_until(
+                lambda: time.time() - lock_dir.stat().st_mtime < 10.0)
+        assert fake.refused == 1
+        assert not lock_dir.exists()
+
+    def test_an_unstamped_lock_past_staleness_is_left_to_its_new_holder(
+        self, lock_dir, monkeypatch
+    ):
+        monkeypatch.setattr(claude_locks, "TOUCH_INTERVAL_S", 0.005)
+        wall = [1000.0]
+        monkeypatch.setattr(claude_locks, "time", SimpleNamespace(
+            time=lambda: wall[0], monotonic=time.monotonic, sleep=time.sleep))
+        fake = _RefusingOs(lock_dir, "posix", "stat", 1)
+        refusing_stat = fake.stat
+
+        def frozen_then_refused(path, *a, **k):
+            # The holder sleeps through its first stat, and is taken over.
+            if not fake.refused and str(path) == str(lock_dir):
+                wall[0] += claude_locks.CONFIG_STALENESS_S + 1
+                _take_over(lock_dir)
+            return refusing_stat(path, *a, **k)
+
+        fake.stat = frozen_then_refused
+        monkeypatch.setattr(claude_locks, "os", fake)
+        before = set(threading.enumerate())
+        with proper_lockfile(lock_dir):
+            ended = _wait_until(lambda: not any(
+                t.name.endswith("(_touch)")
+                for t in set(threading.enumerate()) - before))
+            assert lock_dir.stat().st_mtime == 1, (
+                "the old holder refreshed the new holder's lock"
+            )
+            assert ended
+        assert lock_dir.is_dir(), "the old holder removed the new holder's lock"
+        assert fake.refused == 1
 
     def test_toucher_keeps_mtime_fresh(self, lock_dir, monkeypatch):
         monkeypatch.setattr(claude_locks, "TOUCH_INTERVAL_S", 0.005)
