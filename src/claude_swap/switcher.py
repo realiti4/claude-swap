@@ -2076,10 +2076,7 @@ class ClaudeAccountSwitcher:
 
             # `add` numbers new accounts from the highest slot, so a stray huge
             # target would inflate every future account number.
-            max_slot = max(
-                (int(n) for n in data.get("accounts", {}) if n.isdigit()), default=0
-            )
-            cap = max(99, max_slot)
+            cap = self._move_target_cap(data)
             if int(target) > cap:
                 raise ValidationError(
                     f"Target slot {target} is out of range (1-{cap}): new accounts "
@@ -2097,6 +2094,14 @@ class ClaudeAccountSwitcher:
 
             self._relocate_locked(num_src, target)
             return num_src, target, False
+
+    @staticmethod
+    def _move_target_cap(data: dict) -> int:
+        """Highest slot number :meth:`move_account` accepts."""
+        max_slot = max(
+            (int(n) for n in data.get("accounts", {}) if n.isdigit()), default=0
+        )
+        return max(99, max_slot)
 
     def _relocate_locked(self, num_src: str, target: str) -> None:
         """Move one account from ``num_src`` to the empty slot ``target``.
@@ -5108,15 +5113,20 @@ class ClaudeAccountSwitcher:
             slot: Specify the slot number to store the account in.
                   When None, auto-assigns the next available number.
                   When specified, prompts for confirmation if the slot
-                  is already occupied by a different account. Re-adding
-                  the account that already holds the slot (or moving it
-                  there from another) refreshes the login and keeps the
-                  settings the user put on it: alias, disabled flag,
-                  threshold and priority.
-            assume_yes: Skip that overwrite prompt (callers with their own
+                  is already occupied by a different account, or the
+                  account already lives in another slot (which it empties).
+                  Re-adding the account that already holds the slot (or
+                  moving it there from another) refreshes the login and
+                  keeps the settings the user put on it: alias, disabled
+                  flag, threshold and priority.
+            assume_yes: Skip that confirmation (callers with their own
                   confirmation UI, e.g. the TUI, confirm before calling).
             alias: Optional short display alias to set on this account.
                   When omitted, an existing alias on the slot is preserved.
+
+        Raises:
+            ClaudeSwitchError: the confirmation is needed and stdin is at its
+                  end, or a slot changed while the add was running.
         """
         self._refuse_session_shell()
         self._setup_directories()
@@ -5214,6 +5224,7 @@ class ClaudeAccountSwitcher:
                     migrate_from = old_num
 
             # Check if target slot is occupied by a different account
+            occupant = None
             if account_num in data.get("accounts", {}):
                 existing = data["accounts"][account_num]
                 existing_email = existing.get("email", "unknown")
@@ -5225,45 +5236,72 @@ class ClaudeAccountSwitcher:
                         existing.get("organizationName", ""),
                         existing.get("organizationUuid", ""),
                     )
+                    occupant = f"{existing_email} [{existing_tag}]"
                     warning(f"Slot {slot} already occupied")
                     print(
                         f"{existing_email} {muted(f'[{existing_tag}]')}"
                     )
-                    if not assume_yes:
-                        try:
-                            answer = input(f"Overwrite slot {slot}? [y/N] ").strip().lower()
-                        except (EOFError, KeyboardInterrupt):
-                            print(f"\n{dimmed('Cancelled')}")
-                            return
-                        if answer not in ("y", "yes"):
-                            print(dimmed("Cancelled"))
-                            return
                     displace_slot = (
                         account_num,
                         existing_email,
                         existing.get("organizationUuid", "") or "",
                     )
+
+            # One prompt for everything this add removes. It names the account
+            # being added: the live login is not always the one the caller had
+            # in mind, and a move out of another slot is as destructive as an
+            # overwrite.
+            if (occupant or migrate_from) and not assume_yes:
+                # Not the raw config: under a pin it names the pinned account.
+                text = self._read_config_for_add(identity, asked)
+                self._reject_identity_drift_since_verify(identity, text)
+                shown = json.loads(text)
+                incoming_tag = self._get_display_tag(
+                    current_email,
+                    (shown.get("oauthAccount") or {}).get("organizationName", ""),
+                    current_org_uuid,
+                )
+                notes = []
+                if migrate_from:
+                    profile = (
+                        " and its `cswap run` profile removed"
+                        if self._session_dir(migrate_from, current_email).exists()
+                        else ""
+                    )
+                    notes.append(
+                        f"It lives in slot {migrate_from} now; "
+                        f"slot {migrate_from} will be emptied{profile}."
+                    )
+                if occupant:
+                    notes.append(f"Slot {slot} holds {occupant}; it will be removed.")
+                try:
+                    answer = input(
+                        f"Add {current_email} [{incoming_tag}] to slot {slot}? "
+                        f"{' '.join(notes)} [y/N] "
+                    ).strip().lower()
+                except KeyboardInterrupt:
+                    print(f"\n{dimmed('Cancelled')}")
+                    return
+                except (EOFError, RuntimeError):  # RuntimeError: stdin closed
+                    print()
+                    # Into a free slot, `move` then this add asks nothing.
+                    way = (
+                        f" Run `cswap move {migrate_from} {slot}` first, "
+                        "then the add again."
+                        if migrate_from
+                        and not occupant
+                        and slot <= self._move_target_cap(data)
+                        else ""
+                    )
+                    raise ClaudeSwitchError(
+                        "Nothing was changed: this add needs a yes, and no "
+                        f"answer could be read.{way}"
+                    ) from None
+                if answer not in ("y", "yes"):
+                    print(dimmed("Cancelled"))
+                    return
         else:
             account_num = str(self._get_next_account_number())
-
-        # Capture the settings the user put on the slot before the destructive
-        # cleanup below deletes the old record (same account moving slots, or
-        # refreshing in place). The alias, the disabled flag and the per-account
-        # threshold and priority belong to the account, not to the login being
-        # refreshed, so losing them here would silently return a parked account
-        # to automatic rotation or drop it back onto the global policy. Only a
-        # record belonging to the SAME account is read: a displaced occupant's
-        # lineage ends with it, and the newcomer must not inherit its state.
-        carried: dict = {}
-        if slot is not None:
-            prior = data.get("accounts", {}).get(account_num) or {}
-            if (
-                prior.get("email") == current_email
-                and prior.get("organizationUuid", "") == current_org_uuid
-            ):
-                carried = self._carried_settings(prior)
-            if migrate_from:
-                carried.update(self._carried_settings(data["accounts"][migrate_from]))
 
         if alias is not None:
             conflict = self._alias_in_use(alias, exclude_num=account_num)
@@ -5292,6 +5330,38 @@ class ClaudeAccountSwitcher:
         account_uuid = oauth_data.get("accountUuid", "") or ""
         organization_uuid = oauth_data.get("organizationUuid", "") or ""
         organization_name = oauth_data.get("organizationName", "") or ""
+
+        # Another terminal can reassign a slot, or change its settings, while
+        # the question is open.
+        carried: dict = {}
+        if slot is not None:
+            fresh = self._get_sequence_data()
+            for num in filter(None, (account_num, migrate_from)):
+                self._reject_changed_slot(num, data, fresh)
+
+            # Capture the settings the user put on the slot before the
+            # destructive cleanup below deletes the old record (same account
+            # moving slots, or refreshing in place). The alias, the disabled
+            # flag and the per-account threshold and priority belong to the
+            # account, not to the login being refreshed, so losing them here
+            # would silently return a parked account to automatic rotation or
+            # drop it back onto the global policy. Only a record belonging to
+            # the SAME account is read: a displaced occupant's lineage ends with
+            # it, and the newcomer must not inherit its state.
+            prior = fresh["accounts"].get(account_num) or {}
+            if (
+                prior.get("email") == current_email
+                and prior.get("organizationUuid", "") == current_org_uuid
+            ):
+                carried = self._carried_settings(prior)
+            if migrate_from:
+                carried.update(self._carried_settings(fresh["accounts"][migrate_from]))
+
+        # Both slots are checked before the first delete: a refusal removes nothing.
+        if displace_slot:
+            self._ensure_no_live_session(*displace_slot[:2], "the add")
+        if migrate_from:
+            self._ensure_no_live_session(migrate_from, current_email, "the add")
 
         # Now safe to perform destructive cleanup (new account data is in memory)
         if displace_slot:

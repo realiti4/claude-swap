@@ -223,7 +223,7 @@ cswap list --token-status       # Add source-labelled OAuth token diagnostics
 cswap list --usable-first       # Usable accounts first, then those at a limit by when they free up
 cswap status                    # Show current account
 cswap login --email me@x.com    # Sign in to another account, pre-filling its address
-cswap add --slot 3              # Add account to a specific slot (prompts before overwrite)
+cswap add --slot 3              # Add account to a specific slot (asks before it overwrites or moves)
 cswap add --alias dev           # Add account and give it a short alias
 cswap remove 2                  # Remove an account (--yes skips the confirmation prompt)
 cswap disable 2                 # Hold an account out of auto-rotation (keeps its login)
