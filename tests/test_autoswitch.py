@@ -33,9 +33,14 @@ from claude_swap.autoswitch import (
     UnquarantineEvent,
     pct_label,
 )
-from claude_swap.exceptions import LockError
-from claude_swap.json_output import USAGE_FOREIGN_CREDENTIAL, USAGE_TOKEN_EXPIRED
+from claude_swap.exceptions import LockError, TargetSlotError
+from claude_swap.json_output import (
+    USAGE_FOREIGN_CREDENTIAL,
+    USAGE_TOKEN_EXPIRED,
+    error_envelope,
+)
 from claude_swap.locking import FileLock
+from claude_swap.menubar import should_surface_engine_error
 from claude_swap.usage_store import BACKOFF_CAP_S, FetchRecord, UsageEntry
 from claude_swap.models import Platform
 from claude_swap.process_detection import ClaudeSession
@@ -2090,6 +2095,71 @@ class TestAdaptiveScheduler:
         assert self._tick(h, counts, usage) is TickOutcome.BLOCKED
         assert counts["2"] == 1
 
+    def test_escalation_leaves_a_spent_account_on_its_poll_plan(
+        self, temp_home, monkeypatch
+    ):
+        h = self._harness(temp_home, monkeypatch)
+        reset = _iso_at(h.clock.now + 86400)
+        usage = {"1": _usage(80), "2": _usage(100, reset), "3": _usage(20)}
+        counts: dict[str, int] = {}
+        self._tick(h, counts, usage)
+        h.clock.advance(300)  # five minutes short of the spent plan
+        self._tick(h, counts, usage)
+        assert (counts["2"], counts["3"]) == (1, 2)
+        h.clock.advance(400)  # past it
+        self._tick(h, counts, usage)
+        assert counts["2"] == 2
+
+        # The active account at its own limit is left on its plan too.
+        usage["1"] = usage["3"] = _usage(100, reset)
+        h.clock.advance(700)
+        assert self._tick(h, counts, usage) is TickOutcome.BLOCKED
+        read = dict(counts)
+        h.clock.advance(300)
+        assert self._tick(h, counts, usage) is TickOutcome.BLOCKED
+        assert counts == read
+
+    def test_all_exhausted_wake_reads_a_plan_due_just_after_it(
+        self, temp_home, monkeypatch
+    ):
+        h = self._harness(temp_home, monkeypatch)
+        reset = _iso_at(h.clock.now + 86400)
+        usage = {num: _usage(100, reset) for num in ("1", "2", "3")}
+        counts: dict[str, int] = {}
+        outcome = self._tick(h, counts, usage)
+        wake = h.engine._next_delay(outcome)
+        assert wake == poll_policy.EXHAUSTED_INTERVAL_S
+
+        # Poll jitter can put a plan a little past that wake.
+        h.switcher._usage_store.set_poll_plan(
+            {"2": (h.clock.now + wake + 30.0, poll_policy.EXHAUSTED_INTERVAL_S)},
+            {"2": ("b@example.com", "")},
+        )
+        h.clock.advance(wake)
+        assert self._tick(h, counts, usage) is TickOutcome.BLOCKED
+        assert counts["2"] == 2
+
+    def test_escalation_reads_a_spent_account_whose_reset_has_passed(
+        self, temp_home, monkeypatch
+    ):
+        h = self._harness(temp_home, monkeypatch)
+        reset = _iso_at(h.clock.now - 5)
+        usage = {"1": _usage(80), "2": _usage(100, reset), "3": _usage(20)}
+        counts: dict[str, int] = {}
+        self._tick(h, counts, usage)
+        h.clock.advance(200)  # past the serve TTL, well short of the plan
+        self._tick(h, counts, usage)
+        assert counts["2"] == 2
+
+        # A wider plan (repeated 429s) still holds past the reset.
+        h.switcher._usage_store.set_poll_plan(
+            {"2": (h.clock.now + 1800.0, 1800.0)},
+            {"2": ("b@example.com", "")},
+        )
+        h.clock.advance(200)
+        self._tick(h, counts, usage)
+        assert counts["2"] == 2
+
     def test_exhausted_candidate_keeps_a_bounded_poll_plan(
         self, temp_home, monkeypatch
     ):
@@ -2542,6 +2612,26 @@ class TestActiveStaleLanding:
         })
         assert outcome is TickOutcome.SWITCHED
         assert h.active_number() == 3
+
+    def test_a_spent_peer_on_its_plan_is_not_read_for_a_landing(self, temp_home):
+        h = self._harness(temp_home, accounts=3)
+        now = h.clock.now
+        entries = {
+            "1": self._blind(_usage(70), now),
+            "2": replace(
+                self._read(_usage(100), now),
+                next_poll_at=now + 300,
+                poll_interval_s=poll_policy.EXHAUSTED_INTERVAL_S,
+            ),
+            "3": self._read(_usage(20), now),
+        }
+        with patch.object(
+            h.switcher, "usage_entries_by_account", return_value=entries
+        ) as read:
+            assert h.engine.tick() is TickOutcome.SWITCHED
+        fetches = [c.kwargs["fetch"] for c in read.call_args_list]
+        assert {"3"} in fetches
+        assert all("2" not in fetch for fetch in fetches)
 
     def test_consume_first_lands_on_the_soonest_weekly_reset(self, temp_home):
         # Every measured account with room qualifies, a later reset than the
@@ -3296,6 +3386,109 @@ class TestQuarantineLifecycle:
         assert state["lastSwitchAt"] == 123.0
         assert "3" in state["quarantine"]
 
+    def test_an_unreadable_backup_does_not_lift_a_quarantine(self, harness):
+        """A read that failed is not a replaced login. The plain reader
+        answers "" for a failed read and for an absent login alike."""
+        harness.engine._quarantine("2", "b@example.com", "invalid_grant")
+        harness.events.clear()
+
+        with _failing_reads_of_slot_2(harness, lambda: True):
+            assert harness.switcher._read_account_credentials_ex(
+                "2", "b@example.com") == ("", True)
+            harness.tick_with_usage({
+                "1": _usage(95), "2": _usage(0), "3": _usage(50),
+            })
+
+        assert "2" in (harness.state().get("quarantine") or {}), (
+            "a failed read released the quarantine"
+        )
+        assert not any(isinstance(e, UnquarantineEvent) for e in harness.events)
+
+    @pytest.mark.parametrize(
+        "case",
+        ["invalid_grant", "identity-conflict", "stopped-at-the-conflict",
+         "no-oauth-data"],
+    )
+    def test_a_read_that_fails_after_a_refusal_keeps_the_quarantine(
+        self, harness, case
+    ):
+        """The record names the refused login even when the slot cannot be
+        read by the time it is written, so that login is not judged again."""
+        if case == "no-oauth-data":
+            harness.switcher._write_account_credentials(
+                "2", "b@example.com", '{"other": 1}'
+            )
+        else:
+            self._store_login(harness, "2", expires_at=0)
+        successor = json.dumps({"claudeAiOauth": {
+            "accessToken": "sk-2f", "refreshToken": "rt-2f",
+            "expiresAt": 99_999_999_999_000,
+        }})
+        conflict = case.endswith("conflict")
+        reply = (
+            oauth.RefreshOutcome(
+                successor, None,
+                {"uuid": "uuid-somebody-else", "email": "z@example.com",
+                 "organizationUuid": ""},
+            )
+            if conflict
+            else oauth.RefreshOutcome(None, "invalid_grant")
+        )
+        real_freshen = harness.engine._freshen_target
+        refused: list[str] = []
+
+        def freshen(number: str, email: str) -> str:
+            status = real_freshen(number, email)
+            if number == "2":
+                refused.append(status)
+                if case == "stopped-at-the-conflict":
+                    harness.engine.stop()
+            return status
+
+        usage = {"1": _usage(95), "2": _usage(10), "3": _usage(50)}
+        with patch(
+            "claude_swap.autoswitch.oauth.try_refresh_oauth_credentials",
+            return_value=reply,
+        ), patch.object(
+            harness.engine, "_freshen_target", side_effect=freshen
+        ), _failing_reads_of_slot_2(harness, lambda: bool(refused)):
+            harness.tick_with_usage(usage)
+        assert harness.state()["quarantine"]["2"]["reason"] == (
+            "identity-conflict" if conflict else "invalid_grant"
+        )
+        if case == "stopped-at-the-conflict":
+            harness.engine = harness._make_engine()
+
+        harness.events.clear()
+        with patch(
+            "claude_swap.oauth.fetch_oauth_profile", return_value=None
+        ) as profile:
+            harness.tick_with_usage(usage)
+        assert "2" in (harness.state().get("quarantine") or {}), (
+            "the refused login itself released the quarantine"
+        )
+        assert call("sk-2f") not in profile.call_args_list
+
+        self._store_login(harness, "2-new", accountUuid="uuid-2")
+        harness.tick_with_usage(usage)
+        assert "2" not in (harness.state().get("quarantine") or {})
+        assert any(isinstance(e, UnquarantineEvent) for e in harness.events)
+
+
+def _failing_reads_of_slot_2(harness: EngineHarness, failing):
+    """Fail the store's read of slot 2 while ``failing()`` is true."""
+    store = harness.switcher._store
+    real_read = store._read_account_credentials
+
+    def read(account_num, email, failed=None, cached=False):
+        if account_num == "2" and failing():
+            if failed is not None:
+                failed.append(True)
+            return ""
+        return real_read(account_num, email, failed, cached=cached)
+
+    return patch.object(store, "_read_account_credentials", side_effect=read)
+
 
 class TestDryRunAndNoOp:
     def test_dry_run_mutates_nothing(self, temp_home):
@@ -3630,8 +3823,8 @@ class TestStoppedEngineDoesNotAct:
             calls.append(number)
             return "invalid_grant" if number == "3" else "ok"
 
-        def quarantine_then_stop(number, email, reason):
-            real_quarantine(number, email, reason)
+        def quarantine_then_stop(*args):
+            real_quarantine(*args)
             engine.stop()  # lands right before the loop's next candidate
 
         engine._freshen_target = freshen
@@ -9358,6 +9551,176 @@ class TestAnEndedLoopDropsTheLock:
         harness.engine.stop()
         assert harness.engine.run_loop() == 0
         assert calls == []
+
+
+class TestASlotFaultIsPassedOver:
+    """`switch_to` can refuse one target for a fact about that slot alone, before
+    anything reaches the live login: the tick takes the next candidate."""
+
+    FAULTS = {
+        "torn-config": "Invalid backup config",
+        "config-not-utf8": "Invalid backup config",
+        "no-oauth-account": "Invalid oauthAccount in backup",
+        "profile-ahead": "has a session profile whose credential has rotated past",
+        "backup-unreadable": "backup is in the macOS Keychain",
+    }
+
+    @staticmethod
+    def _harness(temp_home, seats=(1, 2, 3)) -> EngineHarness:
+        h = EngineHarness(temp_home)
+        for n in seats:
+            h.seed(n, f"acct{n}@example.invalid", expires_at=99_999_999_999_999)
+        h.make_live("acct1@example.invalid", 1)
+        return h
+
+    @staticmethod
+    def _break_slot_2(h, monkeypatch, fault) -> None:
+        def for_slot_2(name, answer):
+            real = getattr(h.switcher, name)
+            monkeypatch.setattr(
+                h.switcher, name,
+                lambda num, *a, **k: (
+                    answer() if num == "2" else real(num, *a, **k)
+                ),
+            )
+
+        if fault == "profile-ahead":
+            # The profile rotated past the backup and its adoption is undecidable.
+            for_slot_2("_adopt_session_credential", lambda: None)
+            for_slot_2("_session_profile_ahead", lambda: "{}")
+        elif fault == "backup-unreadable":
+            for_slot_2("_read_account_credentials_ex", lambda: ("", True))
+        elif fault == "config-not-utf8":
+            name = ".claude-config-2-acct2@example.invalid.json"
+            (h.switcher.configs_dir / name).write_bytes(b"\xff")
+        else:
+            config = "{torn" if fault == "torn-config" else "{}"
+            h.switcher._write_account_config(
+                "2", "acct2@example.invalid", config
+            )
+
+    @staticmethod
+    def _live(h) -> str:
+        return (h.temp_home / ".claude" / ".credentials.json").read_text()
+
+    @pytest.mark.parametrize("fault", [
+        "torn-config", "config-not-utf8", "no-oauth-account", "profile-ahead",
+    ])
+    def test_the_next_candidate_is_landed_on(self, temp_home, monkeypatch, fault):
+        h = self._harness(temp_home)
+        self._break_slot_2(h, monkeypatch, fault)
+
+        usage = {"1": _usage(96), "2": _usage(5), "3": _usage(30)}
+        assert h.tick_with_usage(usage) is TickOutcome.SWITCHED
+
+        assert h.active_number() == 3
+        assert "2" not in h.state().get("quarantine", {})
+        skipped = next(e for e in h.events if isinstance(e, ErrorEvent))
+        assert skipped.message.startswith(
+            "Account-2 (acct2@example.invalid) cannot be switched to: "
+        )
+        assert self.FAULTS[fault] in skipped.message
+        # What the menu bar asks before it logs and notifies an event.
+        assert should_surface_engine_error(skipped, {}, now=1000.0)
+
+    def test_a_torn_config_leaves_no_stash_row(self, temp_home, monkeypatch):
+        # The live login is not slot 1's stored one and carries nothing that
+        # says whose it is, so a switch away keeps it in the stash: once, for
+        # the target it lands on.
+        h = self._harness(temp_home, seats=(1, 2, 3, 4))
+        (temp_home / ".claude" / ".credentials.json").write_text(json.dumps({
+            "claudeAiOauth": {"accessToken": "sk-live", "refreshToken": "rt-live"},
+        }))
+        for num in ("2", "3"):
+            h.switcher._write_account_config(
+                num, f"acct{num}@example.invalid", "{torn"
+            )
+        usage = {
+            "1": _usage(96), "2": _usage(5), "3": _usage(10), "4": _usage(30),
+        }
+
+        assert h.tick_with_usage(usage) is TickOutcome.SWITCHED
+
+        assert h.active_number() == 4
+        assert len(h.switcher.list_unclaimed_credentials()) == 1
+
+    def test_an_unreadable_login_leaves_no_stash_row(
+        self, temp_home, monkeypatch
+    ):
+        h = self._harness(temp_home, seats=(1, 2))
+        (temp_home / ".claude" / ".credentials.json").write_text(json.dumps({
+            "claudeAiOauth": {"accessToken": "sk-live", "refreshToken": "rt-live"},
+        }))
+        self._break_slot_2(h, monkeypatch, "backup-unreadable")
+
+        with pytest.raises(TargetSlotError, match=self.FAULTS["backup-unreadable"]):
+            h.switcher.switch_to("2", json_output=True)
+
+        assert not h.switcher.list_unclaimed_credentials()
+
+    def test_no_usable_candidate_blocks_without_spinning(
+        self, temp_home, monkeypatch
+    ):
+        h = self._harness(temp_home, seats=(1, 2))
+        self._break_slot_2(h, monkeypatch, "torn-config")
+        h.seed(3, "other@example.invalid", expires_at=99_999_999_999_999)
+        h.switcher._write_account_config("3", "other@example.invalid", "{torn")
+        before = self._live(h)
+
+        outcome = h.tick_with_usage(
+            {"1": _usage(100), "2": _usage(10), "3": _usage(30)}
+        )
+
+        assert outcome is TickOutcome.BLOCKED
+        assert (h.active_number(), self._live(h)) == (1, before)
+        errors = [e for e in h.events if isinstance(e, ErrorEvent)]
+        # The menu bar drops digits when it looks for a repeat: the same fault
+        # on a second account must still reach the user.
+        surfaced: dict = {}
+        assert [
+            should_surface_engine_error(e, surfaced, now=1000.0) for e in errors
+        ] == [True, True]
+        assert [e.reason for e in h.events if isinstance(e, NoSwitchEvent)] == [
+            "no-viable-target",
+        ]
+        # The ordinary cadence, jitter aside, not a retry at once.
+        assert h.engine._next_delay(outcome) >= 0.9 * h.settings.interval_seconds
+
+    def test_a_rolled_back_switch_still_ends_the_tick(
+        self, temp_home, monkeypatch
+    ):
+        h = self._harness(temp_home)
+        config_path = h.switcher._get_claude_config_path()
+        write_json = h.switcher._write_json
+
+        def fail_the_live_config(path, data):
+            if path == config_path:
+                raise OSError("disk full")
+            write_json(path, data)
+
+        monkeypatch.setattr(h.switcher, "_write_json", fail_the_live_config)
+        usage = {"1": _usage(100), "2": _usage(10), "3": _usage(30)}
+
+        assert h.tick_with_usage(usage) is TickOutcome.ERROR
+
+        assert h.active_number() == 1
+        error = next(e for e in h.events if isinstance(e, ErrorEvent))
+        assert "rolled back" in error.message
+        assert not [e for e in h.events if isinstance(e, NoSwitchEvent)]
+
+    @pytest.mark.parametrize("fault", ["torn-config", "backup-unreadable"])
+    def test_a_hand_switch_still_raises_it_as_a_switch_error(
+        self, temp_home, monkeypatch, fault
+    ):
+        h = self._harness(temp_home)
+        self._break_slot_2(h, monkeypatch, fault)
+        before = self._live(h)
+
+        with pytest.raises(TargetSlotError, match=self.FAULTS[fault]) as raised:
+            h.switcher.switch_to("2", json_output=True)
+
+        assert error_envelope(raised.value)["error"]["type"] == "SwitchError"
+        assert self._live(h) == before
 
 
 @pytest.fixture

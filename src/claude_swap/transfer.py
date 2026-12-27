@@ -188,10 +188,10 @@ def export_accounts(
         switcher: Initialized ClaudeAccountSwitcher.
         destination: File path, or "-" for stdout.
         account: Optional NUM|EMAIL to limit export to a single account.
-        full: When True, include the entire ~/.claude.json snapshot and the
-            entire credential object per account (same-PC backup). Default
-            False writes only oauthAccount and the account's own
-            claudeAiOauth login.
+        full: When True, include the entire ~/.claude.json snapshot, without
+            a pin's wiring, and the entire credential object per account
+            (same-PC backup). Default False writes only oauthAccount and the
+            account's own claudeAiOauth login.
 
     Raises:
         TransferError: malformed/missing data, unknown account.
@@ -273,7 +273,8 @@ def export_accounts(
                 )
                 continue
 
-        config_obj = _parse_payload(config_text, f"config for {email}")
+        config_obj = _parse_payload(
+            pin.without_wiring(switcher, config_text), f"config for {email}")
         if not full:
             config_obj = _slim_config(config_obj, f"config for {email}")
 
