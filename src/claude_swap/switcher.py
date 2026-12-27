@@ -5252,19 +5252,23 @@ class ClaudeAccountSwitcher:
             # in mind, and a move out of another slot is as destructive as an
             # overwrite.
             if (occupant or migrate_from) and not assume_yes:
-                oauth_account = (
-                    self._read_json(self._get_claude_config_path()) or {}
-                ).get("oauthAccount") or {}
+                # Not the raw config: under a pin it names the pinned account.
+                shown = json.loads(self._read_config_for_add(identity, asked))
                 incoming_tag = self._get_display_tag(
                     current_email,
-                    oauth_account.get("organizationName", "") or "",
+                    (shown.get("oauthAccount") or {}).get("organizationName", ""),
                     current_org_uuid,
                 )
                 notes = []
                 if migrate_from:
+                    profile = (
+                        " and its `cswap run` profile removed"
+                        if self._session_dir(migrate_from, current_email).exists()
+                        else ""
+                    )
                     notes.append(
                         f"It lives in slot {migrate_from} now; "
-                        f"slot {migrate_from} will be emptied."
+                        f"slot {migrate_from} will be emptied{profile}."
                     )
                 if occupant:
                     notes.append(f"Slot {slot} holds {occupant}; it will be removed.")
@@ -5329,16 +5333,9 @@ class ClaudeAccountSwitcher:
         # the question is open.
         carried: dict = {}
         if slot is not None:
-            fresh = self._get_sequence_data()["accounts"]
-            for num in (account_num, migrate_from):
-                was, now = data["accounts"].get(num) or {}, fresh.get(num) or {}
-                if (was.get("email"), was.get("organizationUuid")) != (
-                    now.get("email"), now.get("organizationUuid")
-                ):
-                    raise ClaudeSwitchError(
-                        f"Slot {num} no longer holds what it did when this add "
-                        "started. This add changed nothing; run it again."
-                    )
+            fresh = self._get_sequence_data()
+            for num in filter(None, (account_num, migrate_from)):
+                self._reject_changed_slot(num, data, fresh)
 
             # Capture the settings the user put on the slot before the
             # destructive cleanup below deletes the old record (same account
@@ -5349,14 +5346,14 @@ class ClaudeAccountSwitcher:
             # drop it back onto the global policy. Only a record belonging to
             # the SAME account is read: a displaced occupant's lineage ends with
             # it, and the newcomer must not inherit its state.
-            prior = fresh.get(account_num) or {}
+            prior = fresh["accounts"].get(account_num) or {}
             if (
                 prior.get("email") == current_email
                 and prior.get("organizationUuid", "") == current_org_uuid
             ):
                 carried = self._carried_settings(prior)
             if migrate_from:
-                carried.update(self._carried_settings(fresh[migrate_from]))
+                carried.update(self._carried_settings(fresh["accounts"][migrate_from]))
 
         # Both slots are checked before the first delete: a refusal removes nothing.
         if displace_slot:

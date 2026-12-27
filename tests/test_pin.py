@@ -346,6 +346,15 @@ def test_add_gives_a_new_account_nothing_of_the_pinned_one(machine):
     assert "b@example.com" not in configs["4"]
 
 
+def test_add_asks_under_the_logins_own_organization(machine, monkeypatch):
+    ask = Mock(return_value="n")
+    monkeypatch.setattr("builtins.input", ask)
+
+    machine.s.add_account(slot=4)
+
+    assert "Add a@example.com [Org A] to slot 4?" in ask.call_args.args[0]
+
+
 @pytest.mark.parametrize("live, message", [
     (API_KEY, "add-token"),
     ("", "No credentials"),

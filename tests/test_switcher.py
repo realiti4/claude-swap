@@ -7435,8 +7435,15 @@ class TestAddAccountSlot:
             (3, "3", "email", "c@example.com"),
             (3, "3", "organizationUuid", "org-other"),
             (5, "5", "email", "c@example.com"),
+            (3, "1", "uuid", "uuid-other"),
         ],
-        ids=["emptied-slot", "target-slot", "other-org", "free-slot-filled"],
+        ids=[
+            "emptied-slot",
+            "target-slot",
+            "other-org",
+            "free-slot-filled",
+            "other-account-id",
+        ],
     )
     def test_a_slot_reassigned_while_the_question_is_open_deletes_nothing(
         self, temp_home, target, changed, field, value
@@ -7447,17 +7454,50 @@ class TestAddAccountSlot:
 
         def reassign_then_yes(_prompt):
             data = switcher._get_sequence_data()
+            if field == "uuid":
+                assert data["accounts"][changed]["uuid"]  # else no difference
             data["accounts"].setdefault(changed, {})[field] = value
             switcher._write_json(switcher.sequence_file, data)
             edited.update(data)
             return "y"
 
         with patch.object(ClaudeAccountSwitcher, "_delete_account_files") as delete, \
-             pytest.raises(ClaudeSwitchError, match=f"Slot {changed} no longer holds"):
+             pytest.raises(ClaudeSwitchError, match=f"Slot {changed} now holds"):
             self._add(temp_home, "a@example.com", target, side_effect=reassign_then_yes)
 
         delete.assert_not_called()
         assert switcher._get_sequence_data() == edited
+
+    @pytest.mark.parametrize("profile", [True, False], ids=["profile", "none"])
+    def test_the_question_names_the_run_profile_a_move_removes(
+        self, temp_home, profile
+    ):
+        switcher = self._add(temp_home, "a@example.com", 2)
+        if profile:
+            switcher._session_dir("2", "a@example.com").mkdir(parents=True)
+        ask = MagicMock(return_value="n")
+
+        self._add(temp_home, "a@example.com", 5, side_effect=ask)
+
+        removed = " and its `cswap run` profile removed" if profile else ""
+        assert f"slot 2 will be emptied{removed}. [y/N]" in ask.call_args.args[0]
+
+    def test_a_login_made_while_the_question_is_open_deletes_nothing(
+        self, temp_home
+    ):
+        switcher = self._add(temp_home, "a@example.com", 1)
+        before = switcher._get_sequence_data()
+
+        def log_in_then_yes(_prompt):
+            self._make_switcher(temp_home, email="d@example.com")
+            return "y"
+
+        with patch.object(ClaudeAccountSwitcher, "_delete_account_files") as delete, \
+             pytest.raises(ConfigError, match="active account changed"):
+            self._add(temp_home, "a@example.com", 5, side_effect=log_in_then_yes)
+
+        delete.assert_not_called()
+        assert switcher._get_sequence_data() == before
 
     def test_a_disable_made_while_the_question_is_open_is_kept(self, temp_home):
         switcher = self._add(temp_home, "a@example.com", 1)
