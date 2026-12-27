@@ -474,7 +474,8 @@ def _unrecognized(raw: dict) -> list[UnrecognizedKey]:
     """Keys in a parsed settings file that no loader reads, in file order."""
     found = []
     for name, value in raw.items():
-        if name == "schemaVersion":
+        # remoteControl: another tool's section, which may read keys cswap does not.
+        if name in ("schemaVersion", "remoteControl"):
             continue
         known = _SECTION_KEYS.get(name)
         if known is None:
@@ -770,8 +771,8 @@ def setting_spec(dotted_key: str) -> SettingSpec:
 
 
 _BOOL_WORDS = {
-    "true": True, "1": True, "yes": True,
-    "false": False, "0": False, "no": False,
+    "true": True, "1": True, "yes": True, "on": True,
+    "false": False, "0": False, "no": False, "off": False,
 }
 
 
@@ -787,7 +788,7 @@ def parse_setting_value(spec: SettingSpec, raw_value: str):
         parsed = _BOOL_WORDS.get(raw_value.strip().lower())
         if parsed is None:
             raise ConfigError(
-                f"{spec.dotted} expects true or false (or 1/0, yes/no), "
+                f"{spec.dotted} expects true or false (or 1/0, yes/no, on/off), "
                 f"got '{raw_value}'"
             )
         return parsed
