@@ -1190,6 +1190,15 @@ class TestCLI:
         assert "starts at login: yes" in capsys.readouterr().out
 
 
+class TestNativeTlsFallback:
+    def test_a_failed_injection_says_so(self, monkeypatch, caplog):
+        monkeypatch.setitem(sys.modules, "truststore", None)  # import raises
+
+        cli._use_native_tls()
+
+        assert "native TLS trust unavailable" in caplog.text
+
+
 class TestUpdateCheckSetting:
     """The passive update hint honours `updates.check` in settings.json."""
 
