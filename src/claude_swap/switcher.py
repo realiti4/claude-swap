@@ -365,6 +365,13 @@ def _usable_in(avail: oauth.Availability | None, now: float) -> str | None:
     return oauth.format_countdown(avail.resets_ts - now)
 
 
+def _with_own_line(layout: BarLayout | None, policy: AccountPolicy) -> BarLayout | None:
+    """``layout`` with one account's own switch threshold, where it has one."""
+    if layout is None or policy.threshold is None:
+        return layout
+    return dataclasses.replace(layout, threshold=policy.threshold)
+
+
 def _usage_entry_lines(
     entry: UsageEntry,
     login_expires_at: float | None = None,
@@ -1117,20 +1124,21 @@ class ClaudeAccountSwitcher:
         (history is preserved). A LIVE session keeps its own copy untouched — claude
         manages it; pulling credentials out from under a running process would be
         worse than the drift caveat — but gets a stale marker so setup_session
-        re-bootstraps it once it is no longer live.
+        re-bootstraps it once it is no longer live. A profile with a session
+        record that cannot be read is treated as live.
         """
-        if self._live_session_pids(account_num, email):
-            from claude_swap.session import mark_session_stale
+        from claude_swap.session import mark_session_stale, profile_is_quiescent
 
-            if not mark_session_stale(self._session_dir(account_num, email)):
-                self._logger.error(
-                    "Account %s's backup credentials changed but its live "
-                    "session profile could not be marked stale; it may keep "
-                    "serving the superseded generation once it exits.",
-                    account_num,
-                )
-        else:
+        session_dir = self._session_dir(account_num, email)
+        if profile_is_quiescent(session_dir):
             self._invalidate_session_credentials(account_num, email)
+        elif not mark_session_stale(session_dir):
+            self._logger.error(
+                "Account %s's backup credentials changed but its live "
+                "session profile could not be marked stale; it may keep "
+                "serving the superseded generation once it exits.",
+                account_num,
+            )
 
     def _read_account_credentials(
         self, account_num: str, email: str, *, cached: bool = False
@@ -1676,17 +1684,18 @@ class ClaudeAccountSwitcher:
         config_b = self._read_account_config(num_b, email_b)
 
         staging: dict[str, Path] = {}
-        try:
-            if email_a == email_b:
-                # Same email: the two slots' backup keys fully overlap, so
-                # every write below overwrites the other account's material.
-                # Park durable copies first — a failure mid-write can then
-                # never leave a credential existing only in this process's
-                # memory. (Staging fails -> abort before anything changed.)
-                staging = self._stage_overlap_material(
-                    {num_a: (creds_a, config_a), num_b: (creds_b, config_b)}
-                )
+        if email_a == email_b:
+            # Same email: the two slots' backup keys fully overlap, so every
+            # write below overwrites the other account's material. Park
+            # durable copies first: a failure mid-write can then never leave a
+            # credential existing only in this process's memory. Kept outside
+            # the try because it can fail with nothing to roll back: no profile
+            # has moved, and each key still holds its own slot's login.
+            staging = self._stage_overlap_material(
+                {num_a: (creds_a, config_a), num_b: (creds_b, config_b)}
+            )
 
+        try:
             # Move each session profile to its owner's new slot key. When both
             # accounts share an email the two paths swap directly, so stage the
             # first through a temporary name.
@@ -5399,12 +5408,25 @@ class ClaudeAccountSwitcher:
 
         # Synthesize a placeholder email when one isn't provided. These tokens
         # have no real email metadata, so requiring users to invent one is
-        # noise; the slot number gives every default account a unique key.
+        # noise. A swap or move leaves such an address on another slot, and
+        # that does not make the two tokens one account.
         if not email:
-            if slot is None:
+            given = slot is not None
+            if not given:
                 slot = self._get_next_account_number()
             label = "api-key" if is_api_key else "setup-token"
-            email = f"{label}-{slot}{TOKEN_PLACEHOLDER_DOMAIN}"
+            roster = self._get_sequence_data() or {}
+            while True:
+                email = f"{label}-{slot}{TOKEN_PLACEHOLDER_DOMAIN}"
+                other = self._find_account_slot(roster, email, "")
+                if other in (None, str(slot)):
+                    break
+                if given:
+                    raise ClaudeSwitchError(
+                        f"Slot {other} already uses the address {email}; "
+                        "give an email (--email) to name this token."
+                    )
+                slot += 1
 
         # Don't silently overwrite/convert an existing account of the other kind:
         # identity is matched on (email, org) only, so an api-key and an OAuth
@@ -8261,7 +8283,8 @@ class ClaudeAccountSwitcher:
                     markers += f" {muted(f'· usable in {usable_in}')}"
                 print(f"  {num}: {label}{tag}{markers}")
             login_expires_at = oauth.login_expires_at_epoch(creds)
-            for line in _usage_entry_lines(entries[str(num)], login_expires_at, num, layout):
+            own = _with_own_line(layout, self._policy_from_data(seq_data, str(num)))
+            for line in _usage_entry_lines(entries[str(num)], login_expires_at, num, own):
                 print(f"     {line}")
 
             if show_token_status:
@@ -8332,7 +8355,8 @@ class ClaudeAccountSwitcher:
         login expiry). None, for the plain layout, when stdout is not a
         terminal (``list_view``) or when the widest row would not fit the
         window even with the shortest bar. The ticks mark the switch lines
-        poll planning uses."""
+        poll planning uses, until ``_with_own_line`` puts an account's own
+        threshold in."""
         from claude_swap import printer
 
         if not printer.stdout_is_terminal():
@@ -8481,7 +8505,10 @@ class ClaudeAccountSwitcher:
             entry, login_expires_at = self._active_account_usage(
                 account_num, email, org_uuid, live
             )
-            layout = self._bar_layout(indent=2, blocks=[(entry, login_expires_at)])
+            layout = _with_own_line(
+                self._bar_layout(indent=2, blocks=[(entry, login_expires_at)]),
+                self._policy_from_data(data, account_num),
+            )
             for line in _usage_entry_lines(entry, login_expires_at, account_num, layout):
                 print(f"  {line}")
         elif self._find_account_slot(data, current_email, current_org_uuid):
