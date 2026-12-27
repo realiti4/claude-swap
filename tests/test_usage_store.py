@@ -3,19 +3,11 @@
 from __future__ import annotations
 
 import json
-from types import SimpleNamespace
 
 import pytest
 
 from claude_swap import oauth, usage_store
-from claude_swap.poll_policy import (
-    CANDIDATE_MAX_INTERVAL_S,
-    NO_PLAN_ERROR,
-    NO_PLAN_POLL_INTERVAL_S,
-)
-from claude_swap.switcher import ClaudeAccountSwitcher
 from claude_swap.usage_store import (
-    AUTH_DEAD_STRIKES,
     BACKOFF_BASE_S,
     BACKOFF_CAP_S,
     CLAIM_TTL_S,
@@ -2037,103 +2029,24 @@ class TestAdopt:
         assert (row["email"], row["organizationUuid"]) == IDENT["2"]
 
 
-class TestNoPlanSlot:
-    """A slot whose usage answers "not allowed for this organization" has no
-    plan to read: the kind sticks through later failures, and the row is
-    planned a day out instead of every backoff."""
-
-    def test_the_row_is_planned_a_day_out_from_its_latest_answer(
-        self, store, clock
-    ):
-        store.record({"1": FetchRecord(error=NO_PLAN_ERROR)}, IDENT)
-        clock.advance(BACKOFF_CAP_S + 1)
-        store.record(
-            {"1": FetchRecord(error="http-429", retry_after_s=3600.0)}, IDENT
-        )
-        entry = store.entries(IDENT)["1"]
-        assert entry.last_error == NO_PLAN_ERROR
-        assert entry.next_poll_at == clock.now + NO_PLAN_POLL_INTERVAL_S
-        assert entry.poll_interval_s == NO_PLAN_POLL_INTERVAL_S
-        # Past the 429's backoff, the plan is what holds the row, in the
-        # scheduler's escalating mode too.
-        clock.advance(entry.backoff_until - clock.now + 1)
-        assert store.reserve(["1"], IDENT, respect_plans=True) == {}
-        assert store.reserve(["1"], IDENT, respect_plans=False) == {}
-        clock.advance(NO_PLAN_POLL_INTERVAL_S)
-        assert set(store.reserve(["1"], IDENT, respect_plans=True)) == {"1"}
-
-    def test_an_unanswered_daily_ask_is_retried_after_its_backoff(
-        self, store, clock
-    ):
-        store.record({"1": FetchRecord(error=NO_PLAN_ERROR)}, IDENT)
-        clock.advance(NO_PLAN_POLL_INTERVAL_S)
-        store.record({"1": FetchRecord(error="timeout")}, IDENT)
-        assert store.entries(IDENT)["1"].last_error == NO_PLAN_ERROR
-        clock.advance(BACKOFF_CAP_S + 1)
-        claims = store.reserve(["1"], IDENT, respect_plans=True)
-        assert set(claims) == {"1"}
-        # A 429 is the server's answer: that one plans the next day.
-        store.record({"1": FetchRecord(error="http-429")}, IDENT, claims)
-        clock.advance(BACKOFF_CAP_S + 1)
-        assert store.reserve(["1"], IDENT, respect_plans=True) == {}
-
-    def test_the_first_success_is_planned_inside_the_candidate_ceiling(
-        self, store, clock
-    ):
-        # A renewed slot whose usage moved must not halve the day-long
-        # interval (12 h): the plan after its first success starts from the
-        # candidate default, not from the no-plan one.
-        store.record({"1": FetchRecord(usage=USAGE)}, IDENT)
-        store.record({"1": FetchRecord(error=NO_PLAN_ERROR)}, IDENT)
-        pre = store.entries(IDENT)
-        assert pre["1"].poll_interval_s == NO_PLAN_POLL_INTERVAL_S
-        moved = {"five_hour": {"pct": 40.0}, "seven_day": {"pct": 10.0}}
-        stub = SimpleNamespace(
-            _usage_store=store, _poll_policy_inputs=lambda: (90.0, None, ())
-        )
-        plans = ClaudeAccountSwitcher._plans_after_fetch(
-            stub,
-            {"1": FetchRecord(usage=moved)},
-            pre,
-            {"1": (None, None, None, None, False)},
-        )
-        next_poll_at, interval = plans["1"]
-        assert interval <= CANDIDATE_MAX_INTERVAL_S
-        assert next_poll_at <= clock.now + CANDIDATE_MAX_INTERVAL_S
-
-    def test_a_new_login_drops_the_day_long_plan(self, store, clock):
-        store.record({"1": FetchRecord(error=NO_PLAN_ERROR)}, IDENT)
-        clock.advance(BACKOFF_CAP_S + 1)
-        store.clear_dead_token(["1"], IDENT)
-        assert store.entries(IDENT)["1"].next_poll_at is None
-        assert set(store.reserve(["1"], IDENT, respect_plans=True)) == {"1"}
-
-    def test_a_replacement_login_is_tried_before_the_day_is_out(self, store, clock):
-        store.record({"1": FetchRecord(error=NO_PLAN_ERROR)}, IDENT)
-        for _ in range(AUTH_DEAD_STRIKES):
-            store.record({"1": FetchRecord(error="invalid_grant")}, IDENT)
-        clock.advance(BACKOFF_CAP_S + 1)
-        for mode in (
-            {"respect_plans": True},
-            {"respect_plans": False, "repair_overslept": True},
-        ):
-            assert store.reserve(["1"], IDENT, **mode) == {}
-            assert set(store.reserve(["1"], IDENT, struck_ok={"1"}, **mode)) == {"1"}
-            clock.advance(CLAIM_TTL_S + 1)
-
-    def test_a_replan_never_pulls_a_no_plan_row_earlier(self, store, clock):
-        # A slot that once read fine and then lapsed to no plan carries a
-        # failure count, so the switch-time replan lands on `now`: one ask per
-        # switch-in, which is the storm the day-long plan exists to prevent.
-        store.record({"1": FetchRecord(usage=USAGE)}, IDENT)
-        clock.advance(SERVE_TTL_S + 1)
-        store.record({"1": FetchRecord(error=NO_PLAN_ERROR)}, IDENT)
-        day = store.entries(IDENT)["1"].next_poll_at
-        clock.advance(BACKOFF_CAP_S + 1)
-        for plan in ((clock.now, 15.0), (None, None)):
-            store.set_poll_plan({"1": plan}, IDENT)
-            assert store.entries(IDENT)["1"].next_poll_at == day
-            assert store.reserve(["1"], IDENT, respect_plans=True) == {}
-            assert store.reserve(["1"], IDENT, respect_plans=False) == {}
-        store.set_poll_plan({"1": (day + 60.0, 60.0)}, IDENT)  # later is fine
-        assert store.entries(IDENT)["1"].next_poll_at == day + 60.0
+def test_a_no_plan_answer_backs_off_for_a_day(store, clock):
+    no_plan = {"1": FetchRecord(error="oauth_not_allowed_for_organization")}
+    store.record(no_plan, IDENT)
+    # The replan a switch does, to ask at once, does not beat the backoff.
+    store.set_poll_plan({"1": (clock.now, 15.0)}, IDENT)
+    clock.advance(86_400 - 1)
+    assert store.reserve(["1"], IDENT, respect_plans=True) == {}
+    assert store.reserve(["1"], IDENT, respect_plans=False) == {}
+    clock.advance(1)
+    assert set(store.reserve(["1"], IDENT, respect_plans=True)) == {"1"}
+    clock.advance(CLAIM_TTL_S + 1)
+    claims = store.reserve(["1"], IDENT, respect_plans=False)
+    assert set(claims) == {"1"}
+    # A 429 at the daily check waits like any other 429.
+    store.record({"1": FetchRecord(error="http-429")}, IDENT, claims)
+    entry = store.entries(IDENT)["1"]
+    assert entry.last_error == "http-429"
+    assert entry.backoff_until <= clock.now + BACKOFF_CAP_S
+    store.record(no_plan, IDENT)
+    store.clear_dead_token(["1"], IDENT)  # a new login
+    assert set(store.reserve(["1"], IDENT, respect_plans=True)) == {"1"}

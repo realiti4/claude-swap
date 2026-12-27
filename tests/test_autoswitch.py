@@ -2440,8 +2440,8 @@ class TestAdaptiveScheduler:
     def test_an_enabled_no_plan_slot_is_re_asked_once_a_day(
         self, temp_home, monkeypatch
     ):
-        # A sub-day re-ask draws an hour-long 429, so each 403 plans the next
-        # ask a day out again.
+        # A sub-day re-ask draws an hour-long 429, so each 403 backs off a
+        # day again.
         h = self._harness(temp_home, monkeypatch, accounts=2)
         h.switcher._usage_store.record(
             {"2": FetchRecord(error=poll_policy.NO_PLAN_ERROR)},
@@ -2450,7 +2450,7 @@ class TestAdaptiveScheduler:
         usage = {"1": _usage(50), "2": _usage(10)}
         errors = {"2": poll_policy.NO_PLAN_ERROR}
         counts: dict[str, int] = {}
-        day = poll_policy.NO_PLAN_POLL_INTERVAL_S
+        day = poll_policy.NO_PLAN_BACKOFF_S
         for advance, expected in (
             (day / 2, 0), (day / 2 + 1, 1), (day / 2, 1), (day / 2, 2)
         ):
@@ -2461,8 +2461,8 @@ class TestAdaptiveScheduler:
     def test_an_expired_active_no_plan_slot_is_failed_over(
         self, temp_home, monkeypatch
     ):
-        # Its day-long plan keeps the fetch path from renewing the token, so
-        # an idle hold would have nothing to end it.
+        # Its day-long backoff keeps the fetch path from renewing the token,
+        # so an idle hold would have nothing to end it.
         h = self._harness(temp_home, monkeypatch, unhealthy_ticks=1)
         (h.temp_home / ".claude" / ".credentials.json").write_text(json.dumps({
             "claudeAiOauth": {
