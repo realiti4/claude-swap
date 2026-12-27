@@ -9257,6 +9257,7 @@ class TestStopWhileATickRuns:
         ] == ["engine-stopped"]
         assert not any(isinstance(e, SwitchEvent) for e in harness.events)
 
+
 class TestAnEndedLoopDropsTheLock:
     def test_an_error_in_the_delay_keeps_the_engine_live(
         self, harness, monkeypatch

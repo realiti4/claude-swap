@@ -2257,12 +2257,22 @@ class TestAutoScreen:
         async with app.run_test(size=(100, 40)) as pilot:
             await self._open(pilot)
             await settle(pilot)
-            engine = app.screen._engine
-            engine.demoted_from_live = engine.armed = True
+            screen = app.screen
+            engine = screen._engine
+            engine.demoted_from_live = True
+            toggle = screen.action_toggle_live
+
+            def toggle_armed():
+                # Armed at the key press, so no earlier redraw uses it up.
+                engine.armed = True
+                toggle()
+
+            monkeypatch.setattr(screen, "action_toggle_live", toggle_armed)
 
             await pilot.press("l")
             await pilot.pause()
 
+            assert engine.armed
             assert not isinstance(app.screen, ConfirmModal)
             assert engine.stopped and app.screen._engine.dry_run
 
