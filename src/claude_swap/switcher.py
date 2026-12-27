@@ -1392,10 +1392,10 @@ class ClaudeAccountSwitcher:
     def _write_account_config(
         self, account_num: str, email: str, config: str
     ) -> None:
-        """Write account config to backup."""
+        """Write account config to backup, without a pin's wiring."""
         config_file = self.configs_dir / f".claude-config-{account_num}-{email}.json"
         # Atomic: a torn backup config is a broken future restore.
-        atomic_write_text(config_file, config)
+        atomic_write_text(config_file, pin.without_wiring(self, config))
 
     # -- public accessors for session mode (claude_swap.session) ---------
 

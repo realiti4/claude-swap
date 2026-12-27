@@ -127,6 +127,24 @@ def without_ids(switcher, credentials: str) -> str:
     return json.dumps(payload)
 
 
+def without_wiring(switcher, config: str) -> str:
+    """``config`` as stored or exported: with its env from before the pin, so
+    that writing it whole cannot bring back a wiring cleared since. Only now is
+    the receipt with the displaced values sure to be there. Anything without a
+    wiring is returned as it came."""
+    if not has_run(switcher):
+        return config
+    # Text that is no JSON object with a port in its env raises here and holds
+    # no wiring. A switch must not stop on any other failure either.
+    with contextlib.suppress(Exception):
+        raw = json.loads(config)
+        port = raw["env"]["CSWAP_PIN_PORT"]
+        wiring = _wiring(switcher, get_global_config_path(), raw) or (
+            [k for k, v in raw["env"].items() if _pins_own(k, v, port)], {})
+        return json.dumps(_unwired(raw, *wiring), indent=2)
+    return config
+
+
 # -- the names the package takes from here -----------------------------------
 
 
@@ -324,6 +342,17 @@ def _wiring(switcher, path, raw: dict) -> tuple[list[str], dict] | None:
     return None
 
 
+def _unwired(raw: dict, keys: list[str], saved: dict) -> dict:
+    """``raw`` without the wiring: ``keys`` out of its env, ``saved`` back in."""
+    env = {k: v for k, v in raw["env"].items() if k not in keys}
+    new = {k: v for k, v in raw.items()
+           if k not in (_WIRE_MARK, f"{_WIRE_MARK}Saved")}
+    new["env"] = env | saved
+    if not new["env"]:
+        del new["env"]
+    return new
+
+
 def _port_keys() -> dict:
     """``{config path: env keys that are the pin's}`` for each config whose env
     block names its port, receipt or none, and ``[]`` for one that cannot be
@@ -389,14 +418,7 @@ def undo_wiring(
                 wiring = _wiring(switcher, path, raw)
                 if not wiring:
                     continue
-                keys, saved = wiring
-                env = {k: v for k, v in raw["env"].items() if k not in keys}
-                new = {k: v for k, v in raw.items()
-                       if k not in (_WIRE_MARK, f"{_WIRE_MARK}Saved")}
-                new["env"] = env | saved
-                if not new["env"]:
-                    del new["env"]
-                switcher._write_json(path, new)
+                switcher._write_json(path, _unwired(raw, *wiring))
                 undone = True
                 # Only after the config. Emptied, not deleted: the package
                 # reads a missing receipt as "look in the config".

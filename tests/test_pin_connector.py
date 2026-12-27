@@ -7,13 +7,14 @@ import argparse
 import json
 import logging
 import os
+import shutil
 import socket
 import sys
 from unittest.mock import Mock, patch
 
 import pytest
 
-from claude_swap import claude_locks, cli, oauth, pin
+from claude_swap import claude_locks, cli, oauth, pin, transfer
 from claude_swap.exceptions import ClaudeSwitchError
 from claude_swap.locking import FileLock
 from claude_swap.paths import get_credentials_path, get_default_global_config_path
@@ -1004,6 +1005,58 @@ def test_only_the_api_host_takes_the_packages_certificate(
             for h in call.args if hasattr(h, "_context")]
     assert (used == [context]) is trusted
     assert asked == []
+
+
+# -- what a slot stores ------------------------------------------------------
+
+
+@pytest.mark.parametrize("damage", [None, "{"])
+def test_a_switch_back_after_a_clear_brings_no_wiring_back(
+        machine, port, damage):
+    """A stored config is written whole where the live one is lost."""
+    path = wire(machine, port())
+    machine.s.switch_to("3", json_output=True)
+    assert pin_command("--clear") == 0
+    if damage is None:
+        path.unlink()
+    else:
+        path.write_text(damage)
+
+    machine.s.switch_to("1", json_output=True)
+
+    assert read(path)["env"] == RESTORED
+    assert named() == identity("a")
+
+
+@pytest.mark.parametrize("receipt", ["emptied", "gone"])
+def test_without_its_receipt_only_the_pins_entries_leave_a_config(
+        machine, port, receipt):
+    path = wire(machine, port())
+    text = path.read_text()
+    if receipt == "emptied":
+        machine.s._write_json(pin._receipt(machine.s, path), {MARK: []})
+    else:
+        pin._receipt(machine.s, path).unlink()
+
+    kept = json.loads(pin.without_wiring(machine.s, text))
+
+    assert kept["env"] == {"KEEP": "1"}
+    for other in ("not json", "[1]", '{"env": {"KEEP":"1"}}'):
+        assert pin.without_wiring(machine.s, other) == other
+    shutil.rmtree(machine.s.backup_dir / "pin-proxy")
+    assert pin.without_wiring(machine.s, text) == text
+
+
+def test_a_full_export_of_the_live_config_carries_no_wiring(
+        machine, port, temp_home):
+    machine.name_in_config("a")
+    wire(machine, port())
+    out = temp_home / "export.json"
+
+    transfer.export_accounts(machine.s, str(out), account="1", full=True)
+
+    entry = json.loads(out.read_text())["accounts"][0]
+    assert entry["config"]["env"] == RESTORED
 
 
 # -- what stays of #746's rule -----------------------------------------------
